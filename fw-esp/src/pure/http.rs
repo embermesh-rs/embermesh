@@ -257,8 +257,13 @@ pub fn write_response(
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        // The handheld's web page only (a staged upload, a refused request).
+        #[cfg(any(feature = "handheld-ota", not(target_os = "none")))]
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
+        #[cfg(any(feature = "handheld-ota", not(target_os = "none")))]
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",

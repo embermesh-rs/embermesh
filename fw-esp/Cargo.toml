@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112)"
+description = "EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8)"
 autobins = false
 
 # Separate firmware workspace: not a member of the embermesh workspace.
@@ -48,6 +48,13 @@ required-features = ["esp32s3"]
 [[bin]]
 name = "xiao_esp32s3_kiss"
 path = "src/bin/xiao_esp32s3_kiss.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "rak3112_companion"
+path = "src/bin/rak3112_companion.rs"
 test = false
 bench = false
 required-features = ["esp32s3"]
@@ -141,6 +148,24 @@ test = false
 bench = false
 required-features = ["esp32s3", "wifi"]
 
+# The LilyGo T-Deck companion with its display, keyboard and trackball (feature `tdeck-ui`).
+# Development and test only, never released.
+[[bin]]
+name = "lilygo_tdeck_companion"
+path = "src/bin/lilygo_tdeck_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "tdeck-ui"]
+
+# Bench only, never shipped (`cargo xtask build lilygo-tdeck bringup`): the T-Deck companion with
+# the UI under continuous full redraws (feature `ui-stress`), for the shared-bus contention test.
+[[bin]]
+name = "lilygo_tdeck_ui_stress"
+path = "src/bin/lilygo_tdeck_ui_stress.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "ui-stress"]
+
 # The observer images need the WiFi station and the TCP/IP stack (feature `wifi`).
 [[bin]]
 name = "xiao_esp32s3_observer"
@@ -152,6 +177,134 @@ required-features = ["esp32s3", "wifi"]
 [[bin]]
 name = "rak3112_observer"
 path = "src/bin/rak3112_observer.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi"]
+
+# The Heltec WiFi LoRa 32 V3, V4 (V4.2 and V4.3) and V4-R8: the six node images each, headless.
+# The observers need the WiFi station (feature `wifi`), as on the other boards.
+[[bin]]
+name = "heltec_v3_companion"
+path = "src/bin/heltec_v3_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v3_repeater"
+path = "src/bin/heltec_v3_repeater.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v3_room_server"
+path = "src/bin/heltec_v3_room_server.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v3_sensor"
+path = "src/bin/heltec_v3_sensor.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v3_kiss"
+path = "src/bin/heltec_v3_kiss.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v3_observer"
+path = "src/bin/heltec_v3_observer.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi"]
+
+[[bin]]
+name = "heltec_v4_companion"
+path = "src/bin/heltec_v4_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4_repeater"
+path = "src/bin/heltec_v4_repeater.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4_room_server"
+path = "src/bin/heltec_v4_room_server.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4_sensor"
+path = "src/bin/heltec_v4_sensor.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4_kiss"
+path = "src/bin/heltec_v4_kiss.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4_observer"
+path = "src/bin/heltec_v4_observer.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "wifi"]
+
+[[bin]]
+name = "heltec_v4r8_companion"
+path = "src/bin/heltec_v4r8_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4r8_repeater"
+path = "src/bin/heltec_v4r8_repeater.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4r8_room_server"
+path = "src/bin/heltec_v4r8_room_server.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4r8_sensor"
+path = "src/bin/heltec_v4r8_sensor.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4r8_kiss"
+path = "src/bin/heltec_v4r8_kiss.rs"
+test = false
+bench = false
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "heltec_v4r8_observer"
+path = "src/bin/heltec_v4r8_observer.rs"
 test = false
 bench = false
 required-features = ["esp32s3", "wifi"]
@@ -271,14 +424,25 @@ ota = ["net"]
 # companion, repeater and room-server images. The observer and the uplink images have none (their
 # upload page runs on their station), which saves about 19 KiB in each.
 ota-ap = ["ota"]
-# The octal PSRAM (8 MB on both boards) as the first heap region, so the broker sessions' TLS
-# state and buffers go there; internal RAM stays for the WiFi driver. A board without PSRAM boots
-# without it (fewer broker slots, see `net::broker_limit`). Part of `wifi`: the images without the
-# uplink have no use for it.
+# Automatic light sleep between events (the RAK3112 repeater, room server and sensor images; the
+# images that run the WiFi or Bluetooth radio never sleep, as esp-radio holds a wake lock for as
+# long as it runs). esp-rtos sleeps from its idle hook when no wake lock is held; `power` holds
+# one while `powersaving` is off, in the awake window after boot and each user action, while a
+# USB host is on the bus, and while the radio is busy. Gated by the stored `powersaving` setting.
+# Only the repeater, room-server and sensor roles take the sleep path (`light_sleep_role`); a
+# build with the feature in another role never sleeps. An esp-hal I2C, UART, SPI-slave or DMA
+# driver holds a `WakeLock` for its lifetime (the ADC and DMA futures only while they run), so a
+# sensor driver added later would keep the node awake.
+light-sleep = ["dep:xtensa-lx"]
+# The PSRAM as the first heap region, in the mode the board's spec names (`BoardSpec::psram`:
+# octal on the XIAO ESP32-S3, the RAK3112, the T-Deck and the Heltec V4-R8, quad on the Heltec V4),
+# so the broker sessions' TLS state and buffers go there; internal RAM stays for the WiFi driver.
+# A board without PSRAM (the Heltec V3, never probed) boots without it (fewer broker slots, see
+# `net::broker_limit`). Part of `wifi`: the images without the uplink have no use for it.
 psram = []
 # The WiFi station, SNTP and TLS on top of `net`, plus `ota`: the images with the broker uplink.
 # MbedTLS is the `tls-min` profile below.
-wifi = ["wifi-station", "tls-min"]
+wifi = ["wifi-station", "tls-min", "tls-small-records"]
 # The MbedTLS profile of the uplink and observer images, built from C with the Xtensa GCC (needs
 # CMake and libclang too). A TLS 1.2 client with SNI, ECDHE-ECDSA and ECDHE-RSA with AES-GCM,
 # SHA-256 and SHA-384, P-256 and P-384, X.509/PEM parsing and RSA/ECDSA certificate checks.
@@ -313,6 +477,17 @@ tls-min = [
     "mbedtls-rs/alg-rsa",
     "mbedtls-rs/curve-secp256r1",
     "mbedtls-rs/curve-secp384r1",
+]
+# MbedTLS's record buffers of a broker session: 8 KiB in, 2 KiB out instead of 16 KiB each, which
+# saves about 22 KiB of heap per session (`pure::net_limits`; a host test keeps the sizes there
+# and these features equal). The cost is that a record over 8 KiB from the broker (a certificate
+# message larger than that, in one record) fails the handshake; an MQTT or WebSocket session
+# receives only small records. Outgoing data is cut into records of up to 2 KiB (the writers
+# loop on partial writes). NOT for the handheld's update fetcher (`handheld-ota`): a download
+# server sends records of 16 KiB. Not for an image by itself: use `wifi`.
+tls-small-records = [
+    "mbedtls-rs/ssl-in-content-len-8192",
+    "mbedtls-rs/ssl-out-content-len-2048",
 ]
 # `wifi` without a choice of MbedTLS profile (the code is gated on this one). Not for an image
 # by itself: `wifi` or a coex-spike TLS profile picks the MbedTLS features. The network runs on
@@ -361,6 +536,96 @@ coex-spike-tls-min = ["coex-spike", "tls-min"]
 # coex-spike: no OTA hotspot (access point and DHCP server). `start ota` on the companion opens
 # the upload page on the WiFi station's address instead, as on the observer.
 coex-spike-sta-ota = ["coex-spike"]
+# The LilyGo T-Deck companion (`lilygo_tdeck_companion`, development and test only): SPI2 shared
+# between the radio and the ST7789 display (the radio has priority), the display with a boot-time
+# test picture and redraw timings, the keyboard and trackball, and the microSD card store (an
+# encrypted message journal, contact and channel snapshots and age backups: `tdeck::sd_task`,
+# em-sdstore and em-age). Every board of a
+# build with it gets the shared bus (only the T-Deck has a display on it). Not with `ota-ap`,
+# `wifi`, `companion-wifi` or a bridge. Built with `verbose-logs` (`VERBOSE=1 cargo xtask build`),
+# the companion runs its USB as a console so the log can be read; it is then reachable over BLE
+# only. The companion role is built on the PSRAM (internal RAM cannot hold it next to BLE and
+# the display's DMA strips), so the board needs it (the T-Deck has 8 MB). With `handheld-ota`
+# it takes the on-demand WiFi and the update controller too.
+tdeck-ui = [
+    "psram",
+    "em-app/ui",
+    "em-app/sd",
+    "dep:em-ui",
+    "dep:em-sdstore",
+    "dep:em-age",
+    "dep:rand_core",
+    "dep:embedded-graphics-core",
+]
+# The handheld's on-demand WiFi and OTA groundwork, on the T-Deck companion (`tdeck-ui`): a WiFi
+# manager (`handheld::wifi`) that brings the station up next to BLE through esp-radio's
+# coexistence when something asks for it and turns it off again, on a network thread of its own,
+# with the companion's `wifi.ssid` and `wifi.pwd`; and the upload page's HTTP code (`ota`). No
+# OTA hotspot (`ota-ap`) and no `start ota`: an update is installed only by a decision on the
+# device (`handheld::ota`), so the companion's `start ota` answers that this build has no OTA.
+# The station needs the DHCP client, and the update URL's fetcher (`handheld::fetch`) DNS and
+# TLS: the observer's MbedTLS profile (`tls-min`, through `net::tls`), with no certificate check
+# and no hardware accelerator hooks. `heapless/zeroize` wipes the hotspot key the manager
+# reports. The Bluetooth upload (`handheld::ble_ota`): em-app's update service after NUS
+# (`em-app/ble-ota`) and the handheld's PIN rule (`embermesh/handheld-pin`: the app never sets
+# or reads the PIN, which the update trusts). `embermesh/handheld-cli`: `start ota` and `stop ota`
+# are local only, and a reply with the hotspot's key goes to trusted links only.
+handheld-ota = [
+    "tdeck-ui",
+    "ota",
+    "em-app/ble-ota",
+    # Room in the Bluetooth stack for a whole credit window of image writes (see
+    # `handheld::ble_ota`): without it, writes are dropped whenever the executor is held up.
+    "trouble-host/l2cap-rx-queue-size-64",
+    "trouble-host/default-packet-pool-size-64",
+    "embermesh/handheld-pin",
+    "embermesh/handheld-cli",
+    "esp-radio/coex",
+    "dep:esp-radio-rtos-driver",
+    "embassy-net/dhcpv4",
+    "embassy-net/dns",
+    "dep:mbedtls-rs",
+    "tls-min",
+    "heapless/zeroize",
+]
+# The handheld's live hotspot (T-Deck only, over `handheld-ota`): the update page's web window
+# can run on an access point of the handheld's own (`net::softap`'s SSID and address, its DHCP
+# server), always WPA2 with a fresh key from the key-grade TRNG, next to BLE. The UI turns it on
+# and off; the CLI's `start ota` opens it only when nothing else runs and `stop ota` closes only
+# the one it opened (`pure::handheld_ota::hotspot`). xtask builds the T-Deck image with it, since
+# its coexistence measurement passed on the device (heap, Bluetooth link, a message during an upload).
+handheld-hotspot = ["handheld-ota"]
+# Bench only, never in an image for use (the debug-only `lilygo_tdeck_ui_stress` bin, built by
+# `cargo xtask build lilygo-tdeck bringup`; never in `build all`, a release or a signed image):
+# the T-Deck UI redraws the whole screen without pause and walks through its screens on a fixed
+# script, to load the SPI bus the display shares with the radio. Includes `dev-stats` (which marks
+# the image a bench image and runs the companion's USB as a console, so the log can be read) and
+# `verbose-logs` (every record kept).
+# The screen walk pauses while the Storage screen or a backup passphrase is open.
+ui-stress = ["tdeck-ui", "dev-stats", "verbose-logs", "sd-bench"]
+# Bench only, never in an image for use (part of `ui-stress`): the SD card store's bench hooks.
+# Every backup passphrase is logged (so a test can decrypt the backup), and the storage task logs
+# its timings. With `verbose-logs` or this feature the USB console also takes `sd ...` commands
+# (`tdeck::sd_console`).
+sd-bench = ["tdeck-ui"]
+# Bench only, never in an image for use (built only by `cargo xtask build lilygo-tdeck companion
+# --settings-probe`, as `lilygo_tdeck_companion-settings-probe`; never in `build all`; marks the
+# image a bench image, which `cargo xtask sign` refuses): the T-Deck UI loop walks a fixed script
+# through the generic settings API (it CHANGES the node's settings) and logs every step, so the
+# bench can watch the backlight and read the values back. Also needs the build-time variable
+# `EM_UI_SETTINGS_PROBE` (the walk) or `EM_UI_SETTINGS_PROBE_RESET` (brightness and screen
+# timeout back to their defaults only).
+settings-probe = ["tdeck-ui", "verbose-logs"]
+# Bench only, never in an image for use (built only by `cargo xtask build lilygo-tdeck companion
+# --ota-bench`, as `lilygo_tdeck_companion-ota-bench`; never in `build all`, a release or a
+# signed image; marks the image a bench image, which `cargo xtask sign` refuses): the USB
+# console of the T-Deck's update bench (`tdeck::ota_bench`). `wifi creds` saves the WiFi name
+# and password through the update page's settings save; `ui key`, `ui type` inject keyboard and
+# trackball events into the UI, so every update decision is still made on the real sheets with
+# the UI's capability; `ui state` prints the update state, INCLUDING the web window's code (a
+# per-window secret: this is what makes the image bench only); `bench panic` panics, so the
+# bench can make a new image fail its boots and roll back.
+ota-bench = ["handheld-ota", "verbose-logs"]
 # `radio_test_esp` only (needs `EM_TEST_RADIO`): the dev radio bring-up image. Never in a node image.
 radio-test = []
 # `ota_test_esp` only (needs EM_OTA_TEST_PKG_A and EM_OTA_TEST_PKG_B). Never in a node image.
@@ -368,6 +633,15 @@ ota-test = []
 
 [dependencies]
 em-app = { path = "../em-app", features = ["ble", "serial"] }
+# Feature `tdeck-ui`: the T-Deck's on-device UI.
+em-ui = { path = "../em-ui", optional = true }
+# Feature `tdeck-ui`: the microSD card store (format, journal, snapshots, backup export) and the
+# age writer for its backups.
+em-sdstore = { path = "../em-sdstore", optional = true }
+em-age = { path = "../em-age", optional = true }
+# Feature `tdeck-ui`: the colour type of em-ui (already in the tree through it), for the bench
+# builds' test picture.
+embedded-graphics-core = { version = "0.4", optional = true, default-features = false }
 em-radio = { path = "../em-radio" }
 embermesh = { path = "../embermesh" }
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore", default-features = false }
@@ -399,6 +673,9 @@ esp-storage = { version = "=0.10.0" }
 # Feature `wifi`: creates the network's esp-rtos thread (esp-rtos 0.4 has no public thread API;
 # this is the scheduler interface esp-radio itself uses, already in the tree through it).
 esp-radio-rtos-driver = { version = "=0.4.2", optional = true }
+# Feature `light-sleep`: the CPU cycle counter (it stops while the chip sleeps), to measure the time
+# asleep for `get pm`. The version esp-hal uses, already in the tree.
+xtensa-lx = { version = "=0.13.0", optional = true }
 # Feature `net`: the TCP/IP stack (the OTA hotspot: TCP for the upload page, UDP for its own DHCP
 # server). Feature `wifi` adds the DHCP client and DNS for the observer's station (TCP, UDP for
 # SNTP); left out of the companion, repeater and room-server images they save about 14 KiB.
@@ -416,7 +693,8 @@ embassy-net = { version = "=0.9.1", optional = true, default-features = false, f
 mbedtls-rs = { version = "=0.4.0", optional = true, default-features = false }
 # Feature `wifi`: the SHA and RSA accelerators behind MbedTLS's hooks.
 mbedtls-rs-sys-esp = { version = "=0.1.0", optional = true, features = ["esp32s3", "esp-hal"] }
-# Feature `wifi`: the RNG traits MbedTLS takes (the adapter over the tested TRNG).
+# Features `wifi` and `tdeck-ui`: the RNG traits MbedTLS, the SD store and the age writer take
+# (adapters over the tested TRNG).
 rand_core = { version = "0.10.1", optional = true, default-features = false }
 # The vendored copy. ESP has no P-256 assembly backend, so LESC uses RustCrypto `p256`.
 # `host-rng-seed`: the pairing CSPRNG seed also takes a value from the tested TRNG, not only the
@@ -443,6 +721,9 @@ littlefs2 = { path = "../vendor/littlefs2" }
 curve25519-dalek = { path = "../../ember-meshcore/vendor/curve25519-dalek" }
 # Vendored trouble-host 0.8.0 (LESC secrets wiped). See its PATCHES.md.
 trouble-host = { path = "../vendor/trouble-host" }
+# Vendored embedded-sdmmc 0.10.0 (the T-Deck card): out-of-range clusters and looped chains on an
+# untrusted card are errors, not panics or endless loops. See its PATCHES.md.
+embedded-sdmmc = { path = "../vendor/embedded-sdmmc" }
 
 # Size first: "z" for everything (the role logic, the CLI, the mesh crates, embassy, core), with
 # the exceptions below where speed matters or "s" is not larger. Under fat LTO the level of the

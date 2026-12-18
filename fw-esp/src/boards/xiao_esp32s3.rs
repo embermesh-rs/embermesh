@@ -18,7 +18,9 @@ use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
 use embermesh::ext::battery_curve::OCV_GENERIC;
 use heapless::Vec;
 
-use crate::board::{BoardDef, BoardParts, BoardSpec, Leds, LoraPins, set_leds_active_high};
+use crate::board::{
+    BoardDef, BoardParts, BoardSpec, Leds, LoraPins, PsramKind, WiredKind, set_leds_active_high,
+};
 use crate::chip::{ChipParts, chip_parts};
 use crate::pure::partition::{XIAO_ESP32S3_BONDS, XIAO_ESP32S3_LFS, XIAO_ESP32S3_OTA};
 
@@ -58,6 +60,13 @@ pub const SPEC: BoardSpec = BoardSpec {
     lora_nreset: 42,
     // No switched rail: power-off only holds the LoRa NRESET low.
     off_pins: &[],
+    default_tx_dbm: None,
+    // 8 MB octal PSRAM (ESP32-S3R8).
+    psram: PsramKind::Octal8M,
+    wired: WiredKind::UsbJtag,
+    marker: None,
+    efuse_guard: false,
+    battery: None,
 };
 
 impl BoardDef for XiaoEsp32s3 {
@@ -75,6 +84,8 @@ impl BoardDef for XiaoEsp32s3 {
             busy: p.GPIO40.into(),
             dio1: p.GPIO39.into(),
             rx_en: Some(p.GPIO38.into()),
+            tx_en: None,
+            lna_bypass: None,
         };
         let board = BoardParts {
             spec: &SPEC,
@@ -84,13 +95,17 @@ impl BoardDef for XiaoEsp32s3 {
                 radio: None,
             },
             wake: Some(p.GPIO21.into()),
-            parked: Vec::new(), // The RS-232 bridge: UART1 on D6 = GPIO43 (TX), D7 = GPIO44 (RX).
+            parked: Vec::new(),
+            uart0_pins: None,
+            off_pin: None,
+            battery: None,
+            // The RS-232 bridge: UART1 on D6 = GPIO43 (TX), D7 = GPIO44 (RX).
             #[cfg(feature = "rs232-bridge")]
-            bridge_uart: crate::bridge::uart::BridgeUartHw {
+            bridge_uart: Some(crate::bridge::uart::BridgeUartHw {
                 uart: p.UART1,
                 tx: p.GPIO43.into(),
                 rx: p.GPIO44.into(),
-            },
+            }),
         };
         (board, chip_parts!(p))
     }

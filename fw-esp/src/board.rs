@@ -16,7 +16,11 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Instant, Timer};
 use embermesh::board::Board;
-#[cfg(feature = "ota")]
+#[cfg(any(
+    feature = "ota-ap",
+    feature = "wifi-station",
+    feature = "handheld-hotspot"
+))]
 use embermesh::cli::{OtaStart, OtaStop};
 use embermesh::prefs::NodePrefs;
 use embermesh::role::RoleKind;
@@ -25,7 +29,9 @@ use esp_hal::gpio::{AnyPin, Level, Output, OutputConfig};
 use heapless::String;
 
 use crate::chip::ChipParts;
+use crate::chip::battery::BatteryHw;
 use crate::chip::temp;
+use crate::pure::battery_adc::BatterySpec;
 use crate::pure::blink::{
     HEARTBEAT_ON_MS, HEARTBEAT_PERIOD_MS, find_lit, find_next_change_ms, flash_end, flash_left_ms,
     heartbeat_lit,
@@ -33,12 +39,13 @@ use crate::pure::blink::{
 use crate::pure::ota_path::{OtaBuild, OtaRole, hotspot_role, station_role};
 use crate::pure::reset::REASON_LEN;
 
+pub use crate::pure::board_hw::{ProjectNames, PsramKind, WiredKind};
 pub use crate::pure::partition::{OtaParts, Part};
 
 /// What a board is: names and capability values. Shared code branches on these only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardSpec {
-    /// Board identifier: `"xiao_esp32s3"` or `"rak3112"` (the binary name prefix).
+    /// Board identifier: the binary name prefix (`"xiao_esp32s3"`, `"rak3112"`, `"heltec_v3"`).
     pub name: &'static str,
     /// The board as `cargo xtask` names it (`"xiao-esp32s3"`, `"rak3112"`): the board field an
     /// OTA package for this board carries.
@@ -67,8 +74,29 @@ pub struct BoardSpec {
     pub ota: Option<OtaParts>,
     /// The LoRa chip's NRESET GPIO, driven low before deep sleep.
     pub lora_nreset: u8,
-    /// GPIOs driven to a fixed level just before deep sleep, as `(gpio, level)`.
+    /// GPIOs driven to a fixed level just before deep sleep, as `(gpio, level)`, after the one a
+    /// board only knows at boot ([`BoardParts::off_pin`]).
     pub off_pins: &'static [(u8, Level)],
+    /// The SX126x setting a fresh node starts with, dBm, when the board has its own (a FEM adds
+    /// its gain to it); `None` for ZephCore's 22. Never above `lora.max_power_dbm`.
+    pub default_tx_dbm: Option<i8>,
+    /// The PSRAM the board carries: whether and in which mode `early_init` sets it up (in the
+    /// builds with feature `psram`).
+    pub psram: PsramKind,
+    /// The peripheral behind the board's USB connector: the wired link runs on it.
+    pub wired: WiredKind,
+    /// The app descriptor's project names, for a board whose images carry a board marker
+    /// (`embermesh-<alias>-<role>`); `None` for the unmarked `embermesh-<role>`.
+    pub marker: Option<&'static ProjectNames>,
+    /// Check the chip's embedded PSRAM (eFuse) against [`psram`](Self::psram) before any board
+    /// pin is taken, and halt on a chip whose PSRAM bus this image would drive
+    /// ([`crate::pure::board_hw::psram_verdict`]). For boards whose images could reach another
+    /// board's pin map on the same chip and flash size (the Heltec V3, V4 and V4-R8).
+    pub efuse_guard: bool,
+    /// The battery divider on GPIO1 (ADC1 channel 0) the battery task reads
+    /// ([`crate::chip::battery`]); `None` for a board without one, or with its own reading (the
+    /// T-Deck's `tdeck::battery`).
+    pub battery: Option<BatterySpec>,
 }
 
 /// The LoRa radio's SPI bus and pins, type-erased so the radio task is one concrete type for
@@ -92,12 +120,21 @@ pub struct LoraPins {
     pub dio1: AnyPin<'static>,
     /// RF switch RX enable, if the board has one.
     pub rx_en: Option<AnyPin<'static>>,
+    /// A FEM's TX select (the GC1109's CPS), driven low by the board from the start: the radio
+    /// driver raises it while transmitting.
+    pub tx_en: Option<Output<'static>>,
+    /// A FEM's receive-path select (the KCT8103L's CTX), driven low (through the LNA) by the
+    /// board from the start: the radio driver raises it while transmitting and while
+    /// `radio.fem.rxgain` is off.
+    pub lna_bypass: Option<Output<'static>>,
 }
 
 impl core::fmt::Debug for LoraPins {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LoraPins")
             .field("rx_en", &self.rx_en.is_some())
+            .field("tx_en", &self.tx_en.is_some())
+            .field("lna_bypass", &self.lna_bypass.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -134,9 +171,30 @@ pub struct BoardParts {
     pub wake: Option<AnyPin<'static>>,
     /// Rails and other pins held at a fixed level. Only here to stay driven.
     pub parked: Parked,
-    /// The RS-232 bridge's UART (feature `rs232-bridge`).
+    /// UART0's TX and RX pins, on a board whose wired link is UART0 ([`WiredKind::Uart0`]).
+    pub uart0_pins: Option<Uart0Pins>,
+    /// A pin driven to a fixed level just before deep sleep that the board only knows at boot
+    /// (the Heltec V4's FEM control line, after its probe), held before the spec's `off_pins`.
+    pub off_pin: Option<(u8, Level)>,
+    /// The battery divider's pins, on a board whose spec has a [`BoardSpec::battery`].
+    pub battery: Option<BatteryHw>,
+    /// The RS-232 bridge's UART (feature `rs232-bridge`), on a board that has one.
     #[cfg(feature = "rs232-bridge")]
-    pub bridge_uart: crate::bridge::uart::BridgeUartHw,
+    pub bridge_uart: Option<crate::bridge::uart::BridgeUartHw>,
+}
+
+/// The pins of a wired link on UART0.
+pub struct Uart0Pins {
+    /// TX (GPIO43 on every ESP32-S3 board: UART0's default).
+    pub tx: AnyPin<'static>,
+    /// RX (GPIO44).
+    pub rx: AnyPin<'static>,
+}
+
+impl core::fmt::Debug for Uart0Pins {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Uart0Pins").finish_non_exhaustive()
+    }
 }
 
 impl core::fmt::Debug for BoardParts {
@@ -154,6 +212,10 @@ pub trait BoardDef {
 
     /// Takes the pins, parking rails and LEDs first, and returns what is left for the chip layer.
     fn take(p: esp_hal::peripherals::Peripherals) -> (BoardParts, ChipParts);
+
+    /// Logs what [`take`](Self::take) found (a probe's result), once the logger is up. Nothing
+    /// by default.
+    fn log_boot() {}
 }
 
 /// Drives `pin` to `level` and keeps the driver in `parked` for the whole run.
@@ -202,6 +264,16 @@ pub const fn ota_sta_role(kind: RoleKind) -> bool {
     station_role(ota_role(kind), OtaBuild::current())
 }
 
+// The handheld (`handheld-ota`) has neither OTA path: its companion's `start ota` answers that
+// the build has no OTA, as before the handheld had WiFi. An update there is installed only by a
+// decision on the device (`crate::handheld::ota`), never by a reboot into the OTA hotspot that
+// any companion or Bluetooth client could ask for.
+#[cfg(feature = "handheld-ota")]
+const _: () = assert!(
+    !ota_ap_role(RoleKind::Companion) && !ota_sta_role(RoleKind::Companion),
+    "the handheld must not offer `start ota`"
+);
+
 /// The network (the WiFi station) was started this boot: always on the observer, on the repeater
 /// and room server only with `uplink.enable on` (read at boot). Set by [`note_station_on`].
 #[cfg(feature = "wifi-station")]
@@ -225,7 +297,7 @@ pub fn note_ota_prefs(prefs: &NodePrefs) {
 }
 
 /// Whether this build takes unsigned updates (a dev build: no OTA key built in).
-#[cfg(feature = "ota")]
+#[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
 fn dev_build() -> bool {
     matches!(
         crate::chip::ota::key_policy(),
@@ -235,11 +307,13 @@ fn dev_build() -> bool {
 
 #[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
 const _: () = assert!(crate::net::softap::KEY_LEN == embermesh::cli::OTA_AP_KEY_LEN);
+#[cfg(feature = "handheld-hotspot")]
+const _: () = assert!(crate::net::softap::KEY_LEN == embermesh::cli::OTA_AP_KEY_LEN);
 
 /// Whether the slot writer could take an update now (`chip::ota::update_possible`), as the
 /// `start ota` error otherwise: [`OTA_ERR_REFUSED`] for a node that refuses OTA,
 /// [`OTA_ERR_NOT_RUNNING`] for the rest (logged).
-#[cfg(feature = "ota")]
+#[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
 fn ota_possible() -> Result<(), OtaStart> {
     use crate::chip::ota::OtaError;
     crate::chip::ota::update_possible().map_err(|e| {
@@ -294,6 +368,9 @@ pub struct EspBoard {
     kind: RoleKind,
     /// This boot runs the OTA mode (the hotspot instead of BLE).
     ota_mode: bool,
+    /// The roles' handle on the GPS task, when the board has a receiver (the T-Deck).
+    #[cfg(feature = "tdeck-ui")]
+    gps: Option<em_app::gps::GpsHandle>,
 }
 
 impl EspBoard {
@@ -312,7 +389,15 @@ impl EspBoard {
             shutdown_reason: "None",
             kind,
             ota_mode,
+            #[cfg(feature = "tdeck-ui")]
+            gps: None,
         }
+    }
+
+    /// The board has a GPS receiver and its task runs: the roles may reach it.
+    #[cfg(feature = "tdeck-ui")]
+    pub fn set_gps(&mut self) {
+        self.gps = Some(em_app::gps::GpsHandle);
     }
 
     /// The role this image runs.
@@ -336,10 +421,15 @@ impl Board for EspBoard {
         self.spec.manufacturer
     }
 
-    /// No board measures its battery yet: the XIAO has no divider, and the RAK3112's is on ADC1,
-    /// which the entropy source holds for the whole run.
+    /// The XIAO has no divider, and the RAK3112's is on ADC1, which the entropy source holds for
+    /// the whole run: not read. The T-Deck (feature `tdeck-ui`) and the Heltec boards
+    /// ([`BoardSpec::battery`]) borrow ADC1 for their reading: the last one, at most 30 s old.
     fn battery_mv(&mut self) -> Option<u16> {
-        None
+        #[cfg(feature = "tdeck-ui")]
+        if let Some(mv) = crate::tdeck::battery::mv() {
+            return Some(mv);
+        }
+        crate::chip::battery::mv()
     }
 
     fn mcu_temperature_c(&mut self) -> Option<f32> {
@@ -354,12 +444,43 @@ impl Board for EspBoard {
         &self.reset_reason
     }
 
+    /// `get pm` (feature `light-sleep`).
+    #[cfg(feature = "light-sleep")]
+    fn pm_stats(&mut self, out: &mut dyn core::fmt::Write) -> bool {
+        crate::light_sleep_role(self.kind) && crate::power::write_pm(out)
+    }
+
+    #[cfg(feature = "light-sleep")]
+    fn pm_set_powersaving(&mut self, on: bool) {
+        crate::power::set_enabled(on);
+    }
+
+    #[cfg(feature = "light-sleep")]
+    fn pm_window_remaining_s(&self) -> u32 {
+        crate::power::window_remaining_s()
+    }
+
     fn shutdown_reason(&self) -> &str {
         self.shutdown_reason
     }
 
     fn storage_kb(&self) -> Option<StorageUsage> {
         STORAGE.lock(Cell::get)
+    }
+
+    /// The T-Deck's receiver (feature `tdeck-ui`), as on the nRF boards with one.
+    #[cfg(feature = "tdeck-ui")]
+    fn gps(&self) -> Option<&dyn embermesh::gps::GpsLink> {
+        self.gps.as_ref().map(|g| g as &dyn embermesh::gps::GpsLink)
+    }
+
+    /// The GPS position for a requester with `TELEM_PERM_LOCATION` (the T-Deck), as on the nRF
+    /// boards with a receiver.
+    #[cfg(feature = "tdeck-ui")]
+    fn query_sensors(&mut self, perm_mask: u8, out: &mut embermesh::board::TelemetryLpp) -> bool {
+        self.gps
+            .as_ref()
+            .is_some_and(|g| embermesh::gps::append_location(g, perm_mask, out))
     }
 
     /// The companion's WiFi station has a lease (feature `companion-wifi`; `get wifi.status`).
@@ -384,13 +505,16 @@ impl Board for EspBoard {
     /// observer, and the repeater and room server of the uplink images, open the upload page on
     /// their station address; with the uplink off this boot, or no address yet, the uplink images
     /// say which settings it needs. The sensor and the KISS modem have none. A dev build (no OTA key) on an unauthenticated network warns in the reply and the
-    /// log. The key is never logged.
-    #[cfg(feature = "ota")]
+    /// log. The key is never logged. Not in the handheld build (`handheld-ota`, which has
+    /// neither path): there the board's default answers that the build has no OTA, or, with
+    /// `handheld-hotspot`, the hotspot's `ota_start` below does.
+    #[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
     fn ota_start(&mut self) -> OtaStart {
         #[cfg(feature = "wifi-station")]
         use crate::net::ota_http::OTA;
         #[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
         use crate::net::softap::{AP_ADDR, AP_MODE_PASSWORD};
+        #[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
         let dev = dev_build();
         // The observer image has no hotspot code (no `ota-ap`); `ota_ap_role` is false for it.
         // coex-spike: `coex-spike-sta-ota` has no hotspot.
@@ -478,9 +602,67 @@ impl Board for EspBoard {
         OtaStart::Unavailable
     }
 
+    /// The handheld's live hotspot (feature `handheld-hotspot`): `start ota` opens a WPA2
+    /// hotspot window with a fresh key and code, only when nothing else runs (a window the user
+    /// opened, a session, a staged image or a download: error -5), and says it is already active
+    /// for the hotspot it opened. The reply carries the key; the code is on the device's screen
+    /// only. The key is never logged.
+    #[cfg(feature = "handheld-hotspot")]
+    fn ota_start(&mut self) -> OtaStart {
+        self.ota_start_from(false)
+    }
+
+    /// As `ota_start`, from the app link when `app_link`: refused (error -5, as for a busy
+    /// flow) while the Bluetooth PIN is the default, because the reply carries the WPA2 key.
+    #[cfg(feature = "handheld-hotspot")]
+    fn ota_start_from(&mut self, app_link: bool) -> OtaStart {
+        use crate::handheld::ota::{HotspotStart, Opener, hotspot};
+        use crate::pure::handheld_ota::hotspot::cli_start_allowed;
+        // Both PIN facts come from one place; `cli_start_allowed` takes them apart for tests.
+        let default = crate::handheld::ble_ota::pin_is_default();
+        if !cli_start_allowed(app_link, default, default) {
+            log::info!("ota: start ota refused over the app link: default Bluetooth PIN");
+            return OtaStart::WifiError(OTA_ERR_NOT_RUNNING);
+        }
+        match hotspot(Opener::Cli, true) {
+            HotspotStart::Started { key } => {
+                log::info!("ota: hotspot window opened from the CLI");
+                OtaStart::WifiStarted {
+                    addr: crate::net::softap::AP_ADDR,
+                    reboot: false,
+                    wpa2_key: Some(embermesh::cli::OtaApKey(*key)),
+                    unsigned: matches!(
+                        crate::chip::ota::key_policy(),
+                        embermesh::ota_image::KeyPolicy::DevUnsigned
+                    ),
+                }
+            }
+            HotspotStart::Already => OtaStart::WifiAlready,
+            r @ (HotspotStart::Busy
+            | HotspotStart::Refused(_)
+            | HotspotStart::NoEntropy
+            | HotspotStart::Stopped
+            | HotspotStart::NotActive) => {
+                log::info!("ota: start ota refused: {r:?}");
+                OtaStart::WifiError(OTA_ERR_NOT_RUNNING)
+            }
+        }
+    }
+
+    /// The handheld's live hotspot: `stop ota` closes only the hotspot window `start ota`
+    /// opened, and not while an upload runs.
+    #[cfg(feature = "handheld-hotspot")]
+    fn ota_stop(&mut self) -> OtaStop {
+        use crate::handheld::ota::{HotspotStart, Opener, hotspot};
+        match hotspot(Opener::Cli, false) {
+            HotspotStart::Stopped => OtaStop::WifiStopped { reboot: false },
+            _ => OtaStop::NotActive,
+        }
+    }
+
     /// The access point roles leave the OTA mode by a reboot; the station roles (the observer,
     /// the uplink images) close their page.
-    #[cfg(feature = "ota")]
+    #[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
     fn ota_stop(&mut self) -> OtaStop {
         use crate::net::ota_http::OTA;
         if ota_ap_role(self.kind) {

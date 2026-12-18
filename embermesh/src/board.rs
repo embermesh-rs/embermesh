@@ -60,9 +60,31 @@ pub trait Board {
     fn ota_start(&mut self) -> OtaStart {
         OtaStart::Unavailable
     }
+    /// `start ota` from `app_link` (the phone app's link) or not (the USB console). A platform
+    /// that answers the app link differently overrides this; the default is [`Self::ota_start`].
+    fn ota_start_from(&mut self, _app_link: bool) -> OtaStart {
+        self.ota_start()
+    }
+    /// The UF2 bootloader version token (`0.9.2-OTAFIX2.3-BP1.4`, `gdfu-...`), if known.
+    fn bootloader_version(&self) -> Option<&str> {
+        None
+    }
     /// `stop ota`.
     fn ota_stop(&mut self) -> OtaStop {
         OtaStop::NotSupported
+    }
+    /// `get pm`: writes the light-sleep statistics (the `> ...` reply without a newline); false on
+    /// a build with no light sleep.
+    fn pm_stats(&mut self, _out: &mut dyn fmt::Write) -> bool {
+        false
+    }
+    /// `powersaving on|off` on a light-sleep build: applies the setting at once (it is also read
+    /// from the stored settings after every step).
+    fn pm_set_powersaving(&mut self, _on: bool) {}
+    /// Seconds left of the awake window that keeps light sleep off after boot and after each user
+    /// action (0 when none is open).
+    fn pm_window_remaining_s(&self) -> u32 {
+        0
     }
     /// Companion WiFi: the station has a DHCP lease (`get wifi.status`).
     fn wifi_connected(&self) -> bool {

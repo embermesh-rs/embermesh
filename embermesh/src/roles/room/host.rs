@@ -87,6 +87,9 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     fn ota_start(&mut self) -> OtaStart {
         self.sys.board.ota_start()
     }
+    fn bootloader_version(&self) -> Option<&str> {
+        self.sys.board.bootloader_version()
+    }
     fn ota_stop(&mut self) -> OtaStop {
         self.sys.board.ota_stop()
     }
@@ -96,6 +99,7 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     }
     /// A manual set arms the sync's 7-day suppression (`MeshTimeSync::noteManualSync`).
     fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError> {
+        let before = self.sys.env.rtc.now();
         self.sys.env.rtc.set(secs, src)?;
         // A manual or admin set, a companion sync, GPS or a retained clock are trusted; the mesh
         // time sync never goes through here. What the uplink signs with follows only the local
@@ -108,7 +112,8 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
             let h = self.zc.inner_mut();
             h.anchor.set(secs, now_ms);
             if !self.remote {
-                h.sign_anchor.set(secs, now_ms);
+                // An earlier time is slewed to: what is signed never goes back with it.
+                h.sign_anchor.set_slewed(secs, now_ms, secs < before);
             }
         }
         if src == TimeSource::Manual {
@@ -116,6 +121,10 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
             self.zc.inner_mut().timesync.note_manual_sync(now);
         }
         Ok(())
+    }
+
+    fn build_epoch(&self) -> u32 {
+        self.inner().timesync.build_epoch()
     }
 
     fn mesh_time_sync_available(&self) -> bool {
@@ -149,6 +158,15 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     }
     fn external_powered(&mut self) -> bool {
         self.usb_power.unwrap_or(false)
+    }
+    fn format_pm_stats(&mut self, out: &mut dyn fmt::Write, _cap: usize) -> bool {
+        self.sys.board.pm_stats(out)
+    }
+    fn pm_set_powersaving(&mut self, on: bool) {
+        self.sys.board.pm_set_powersaving(on);
+    }
+    fn pm_console_window_remaining_s(&self) -> u32 {
+        self.sys.board.pm_window_remaining_s()
     }
     fn reset_reason(&self) -> &str {
         self.sys.board.reset_reason()

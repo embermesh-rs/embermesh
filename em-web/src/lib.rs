@@ -13,6 +13,7 @@
 // wasm-bindgen copies the Rust names into the generated .d.ts.
 #![allow(non_snake_case)]
 
+use em_age::{AgeError, DEFAULT_MAX_LOG_N};
 use em_backup::archive::{pack_archive, unpack_archive};
 use em_backup::drive::{
     AppKind, BootInfo, Known, app_from_current_uf2, bond_from_current_uf2, check_boot_info,
@@ -23,8 +24,9 @@ use em_backup::layout::Space;
 use em_backup::manifest::board_text as make_board_text;
 use em_backup::otafix::{Pinned, otafix_after_check, otafix_check};
 use em_flashrules::{
-    Code, Confirm, Finding, Format, NodeFacts, Step, TableKind, Verdict, check, esp_release_layout,
-    esp_table_kind,
+    AppBoard, BoardGate, Chip, Code, Confirm, EmbeddedPsram, Finding, Format, NodeFacts,
+    PsramCheck, Step, TableKind, Verdict, check, esp_app_board, esp_board_gate, esp_psram_check,
+    esp_release_layout, esp_table_kind,
 };
 use em_maint::Receiver;
 use em_maint::args::Info;
@@ -61,6 +63,8 @@ export interface BackupFile {
   addr: number;
   size: number;
 }
+export type BoardReleaseStatus = "released" | "untested" | "unreleased";
+
 export interface BoardInfo {
   name: string;
   alias: string;
@@ -70,6 +74,15 @@ export interface BoardInfo {
   data: Region[];
   ext: Region | null;
   backupFiles: BackupFile[];
+  status: BoardReleaseStatus;
+  /** How the board's USB port reaches the chip; null for the nRF boards (no ESP32-S3). */
+  usb: "usb-serial-jtag" | "uart-bridge" | null;
+  /** USB vendor and product ids of the port in `usb` (the bridge's, or the chip's own). */
+  usbIds: { vid: number; pid: number }[];
+  /** Bytes of PSRAM inside the chip's package, as the board's chip variant has it; null when the board does not declare it. */
+  embeddedPsram: number | null;
+  /** The start of the project name in the app descriptor of this board's images; null for a board whose images carry no marker. */
+  appMarker: string | null;
 }
 
 export type Format = "EspMerged" | "EspApp" | "Uf2" | "IntelHex" | "Elf" | "RawBin";
@@ -90,6 +103,19 @@ export interface Verdict {
   refusals: Finding[];
 }
 export type TableKind = { kind: "ours" } | { kind: "foreign"; why: string } | { kind: "blank" };
+/** What an ESP32-S3 app's descriptor says about its board; `board` is the canonical name. */
+export type EspAppBoard =
+  | { kind: "none" }
+  | { kind: "unmarked" }
+  | { kind: "marked"; alias: string; board: string };
+/** The board gate for an image onto a node whose table is ours: go on, go on only with a current backup of the node, or the refusal code. */
+export type EspBoardGate = "pass" | "needs-backup" | "E_ESP_OTHER_BOARD";
+/** The chip's embedded PSRAM against the board's. */
+export type EspPsramCheck =
+  | { kind: "notChecked" }
+  | { kind: "match"; found: string }
+  | { kind: "unread"; expected: string }
+  | { kind: "contradiction"; expected: string; found: string; looksLike: string | null };
 export interface EspReleaseLayout {
   boot: Region;
   appSlot: Region;
@@ -103,6 +129,16 @@ export interface OtaInfo {
   version: string;
   bodyOffset: 160;
   bodyLen: number;
+}
+
+export interface OtaInspect {
+  board: string;
+  role: string;
+  version: string;
+  bodyOffset: 160;
+  bodyLen: number;
+  sha256: string;
+  unsigned: boolean;
 }
 
 export interface BootInfo {
@@ -169,6 +205,73 @@ fn space_name(s: Space) -> &'static str {
     }
 }
 
+/// The release status of every board, by canonical name: `released`, `untested` (released, marked
+/// untested: not tested on hardware or not soaked yet) or `unreleased` (development and test
+/// only). It repeats `Board::status` in `xtask/src/table.rs`; an xtask test keeps the two equal.
+pub const BOARD_STATUS: &[(&str, &str)] = &[
+    ("xiao-nrf52840", "released"),
+    ("heltec-t1", "released"),
+    ("rak3401-1w", "released"),
+    ("lilygo-techo", "released"),
+    ("xiao-nrf54l15", "released"),
+    ("ablabs-xiao-nrf54l15-lr2021", "unreleased"),
+    ("xiao-esp32s3", "released"),
+    ("rak3112", "untested"),
+    ("rak4631", "untested"),
+    ("lilygo-tdeck", "untested"),
+    ("heltec-t096", "released"),
+    ("heltec-v3", "untested"),
+    ("heltec-v4", "untested"),
+    ("heltec-v4r8", "untested"),
+    ("seeed-t1000e", "untested"),
+];
+
+/// How a board's USB port reaches its chip, and what else the flasher may check about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardUsb {
+    /// `usb-serial-jtag` (the ESP32-S3's own port) or `uart-bridge` (a USB-UART chip in front of
+    /// UART0); `None` for a board that is not an ESP32-S3.
+    pub kind: Option<&'static str>,
+    /// The `(vendor id, product id)` pairs the port shows.
+    pub ids: &'static [(u16, u16)],
+    /// Bytes of PSRAM inside the chip's package; `None` when not declared for the board.
+    pub embedded_psram: Option<u32>,
+}
+
+/// The USB facts of the board `name` (canonical name). An unknown name and the nRF boards have
+/// none.
+pub fn board_usb(name: &str) -> BoardUsb {
+    const JTAG: &[(u16, u16)] = &[(0x303A, 0x1001)];
+    /// The CP2102 on the Heltec V3.
+    const CP210X: &[(u16, u16)] = &[(0x10C4, 0xEA60)];
+    const MIB: u32 = 1024 * 1024;
+    let (kind, ids, embedded_psram) = match name {
+        // ESP32-S3FN8: no PSRAM.
+        "heltec-v3" => (Some("uart-bridge"), CP210X, Some(0)),
+        // ESP32-S3R2: 2 MB quad PSRAM.
+        "heltec-v4" => (Some("usb-serial-jtag"), JTAG, Some(2 * MIB)),
+        // ESP32-S3R8: 8 MB octal PSRAM.
+        "heltec-v4r8" => (Some("usb-serial-jtag"), JTAG, Some(8 * MIB)),
+        // ESP32-S3R8 and ESP32-S3FN16R8: 8 MB octal PSRAM.
+        "xiao-esp32s3" | "lilygo-tdeck" => (Some("usb-serial-jtag"), JTAG, Some(8 * MIB)),
+        // The RAK3112's PSRAM is not confirmed: not declared, not checked.
+        "rak3112" => (Some("usb-serial-jtag"), JTAG, None),
+        _ => (None, &[][..], None),
+    };
+    BoardUsb {
+        kind,
+        ids,
+        embedded_psram,
+    }
+}
+
+/// The release status of the board `name` (see [`BOARD_STATUS`]); `None` for an unknown name.
+pub fn board_status(name: &str) -> Option<&'static str> {
+    BOARD_STATUS
+        .iter()
+        .find_map(|&(n, status)| (n == name).then_some(status))
+}
+
 /// Every board: name, alias, chip, flash size, app window, data windows, external flash and the
 /// files a backup of it holds. The single source of the site's board layouts.
 #[wasm_bindgen(unchecked_return_type = "BoardInfo[]")]
@@ -204,6 +307,30 @@ pub fn boards() -> JsValue {
                 Some(o)
             });
         set(&o, "backupFiles", array(files));
+        let usb = board_usb(b.name);
+        set(&o, "usb", usb.kind.map_or(JsValue::NULL, JsValue::from_str));
+        set(
+            &o,
+            "usbIds",
+            array(usb.ids.iter().map(|&(vid, pid)| {
+                let o = obj();
+                set(&o, "vid", vid);
+                set(&o, "pid", pid);
+                o
+            })),
+        );
+        set(
+            &o,
+            "embeddedPsram",
+            usb.embedded_psram.map_or(JsValue::NULL, JsValue::from),
+        );
+        set(
+            &o,
+            "appMarker",
+            b.marker_prefix.map_or(JsValue::NULL, JsValue::from_str),
+        );
+        // A board missing from the table is withheld, never shown as released.
+        set(&o, "status", board_status(b.name).unwrap_or("unreleased"));
         o
     });
     array(list).into()
@@ -350,6 +477,130 @@ pub fn esp_release_layout_js(
     Ok(o.into())
 }
 
+/// The canonical name of the ESP32-S3 board `board`.
+fn esp_board(board: &str) -> Out<&'static em_flashrules::BoardSpec> {
+    let spec = canonical_board(board)?;
+    if spec.chip != Chip::Esp32s3 {
+        return Err(WebError::input(format!("{board} is not an ESP32-S3 board")));
+    }
+    Ok(spec)
+}
+
+/// The JS value of what an app descriptor says about its board.
+fn app_board_value(a: AppBoard<'_>) -> Object {
+    let o = obj();
+    match a {
+        AppBoard::None => set(&o, "kind", "none"),
+        AppBoard::Unmarked => set(&o, "kind", "unmarked"),
+        AppBoard::Marked(alias) => {
+            set(&o, "kind", "marked");
+            set(&o, "alias", alias);
+            // Every marker is a board's alias (or name); a legacy marker maps to its board too.
+            let name = em_flashrules::board(alias).map_or(alias, |b| b.name);
+            set(&o, "board", name);
+        }
+    }
+    o
+}
+
+/// Which board the app descriptor at the start of an ESP32-S3 app (`head`: the first bytes of
+/// the slot the bootloader starts, at least 0x70) marks. Never throws: a short or hostile
+/// buffer is `{ kind: "none" }` or `{ kind: "unmarked" }`.
+#[wasm_bindgen(js_name = espAppBoard, unchecked_return_type = "EspAppBoard")]
+pub fn esp_app_board_js(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] head: &[u8],
+) -> JsValue {
+    app_board_value(esp_app_board(head)).into()
+}
+
+/// The words of the board gate's verdict.
+pub fn board_gate_word(g: Result<BoardGate, Code>) -> &'static str {
+    match g {
+        Ok(BoardGate::Pass) => "pass",
+        Ok(BoardGate::NeedsBackup) => "needs-backup",
+        Err(c) => c.as_str(),
+    }
+}
+
+/// The board gate (`cargo xtask flash`'s) for an image for `board` onto a node of ours (its
+/// partition table is ours for `board`: `espTableKind` said `ours`) whose active app starts with
+/// `head`: `"pass"`, `"needs-backup"` (go on only with a current backup of the node) or the
+/// refusal code `"E_ESP_OTHER_BOARD"` (refused, backup or not). Throws `E_BOARD_UNKNOWN` for an
+/// unknown board and `E_INPUT` for a board that is not an ESP32-S3.
+#[wasm_bindgen(js_name = espBoardGate, unchecked_return_type = "EspBoardGate")]
+pub fn esp_board_gate_js(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] head: &[u8],
+) -> Out<String> {
+    let spec = esp_board(board)?;
+    Ok(board_gate_word(esp_board_gate(spec, esp_app_board(head))).to_owned())
+}
+
+/// The eFuse reading of [`esp_psram_check_js`]: both words, or `None` (unread) when `word5` is
+/// absent. A missing word is never read as zero bits, which would decode as "no PSRAM".
+///
+/// # Errors
+///
+/// `E_INPUT` for a word that is not an integer from 0 to 2^32 - 1.
+pub fn psram_reading(word4: f64, word5: Option<f64>) -> Out<Option<EmbeddedPsram>> {
+    let w4 = uint("word4", word4, u64::from(u32::MAX))?;
+    let Some(w5) = word5 else {
+        return Ok(None);
+    };
+    let w5 = uint("word5", w5, u64::from(u32::MAX))?;
+    // `uint` bounded both by u32::MAX.
+    Ok(Some(EmbeddedPsram::from_efuse(w4 as u32, w5 as u32)))
+}
+
+/// Judges the chip's embedded PSRAM, from eFuse block 1 words 4 and 5 (`0x60007054` and
+/// `0x60007058`), for `board`. Leave `word5` out (`undefined` or `null`) when it was not read:
+/// the result is then `unread` (warn and go on), never a reading of "no PSRAM". `contradiction`
+/// refuses. Throws `E_BOARD_UNKNOWN` for an unknown board, `E_INPUT` for a board that is not an
+/// ESP32-S3 or a word that is not a 32-bit unsigned integer.
+#[wasm_bindgen(js_name = espPsramCheck, unchecked_return_type = "EspPsramCheck")]
+pub fn esp_psram_check_js(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "number")] word4: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number | undefined")] word5: &JsValue,
+) -> Out<JsValue> {
+    let spec = esp_board(board)?;
+    let w4 = number("word4", word4)?;
+    let w5 = if word5.is_undefined() || word5.is_null() {
+        None
+    } else {
+        Some(number("word5", word5)?)
+    };
+    let found = psram_reading(w4, w5)?;
+    let o = obj();
+    match esp_psram_check(spec, found) {
+        PsramCheck::NotChecked => set(&o, "kind", "notChecked"),
+        PsramCheck::Match => {
+            set(&o, "kind", "match");
+            // A match always has a reading.
+            set(&o, "found", found.map_or("", EmbeddedPsram::label));
+        }
+        PsramCheck::Unread { expected } => {
+            set(&o, "kind", "unread");
+            set(&o, "expected", expected.label());
+        }
+        PsramCheck::Contradiction {
+            expected,
+            found,
+            looks_like,
+        } => {
+            set(&o, "kind", "contradiction");
+            set(&o, "expected", expected.label());
+            set(&o, "found", found.label());
+            set(
+                &o,
+                "looksLike",
+                looks_like.map_or(JsValue::NULL, JsValue::from_str),
+            );
+        }
+    }
+    Ok(o.into())
+}
+
 // ---- OTA package and manifest ----
 
 /// Checks an ESP32-S3 OTA package as the device does, under the OTA public key. `role` is the
@@ -368,6 +619,26 @@ pub fn verify_ota(
     set(&o, "version", c.version);
     set(&o, "bodyOffset", ota_image_header_len());
     set(&o, "bodyLen", c.body_len);
+    Ok(o.into())
+}
+
+/// Checks an ESP32-S3 OTA package for `board` and `role` (the xtask role name) without its
+/// signature, which the device checks itself: for a page that sends a local file to a device.
+#[wasm_bindgen(js_name = inspectOta, unchecked_return_type = "OtaInspect")]
+pub fn inspect_ota(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] pkg: &[u8],
+    board: &str,
+    role: &str,
+) -> Out<JsValue> {
+    let i = rules::inspect_ota(pkg, board, role)?;
+    let o = obj();
+    set(&o, "board", i.checked.board);
+    set(&o, "role", i.checked.role);
+    set(&o, "version", i.checked.version);
+    set(&o, "bodyOffset", ota_image_header_len());
+    set(&o, "bodyLen", i.checked.body_len);
+    set(&o, "sha256", i.sha256);
+    set(&o, "unsigned", i.unsigned);
     Ok(o.into())
 }
 
@@ -743,6 +1014,46 @@ pub fn pack_archive_js(
     Ok(take_bytes(tar))
 }
 
+/// The error of a failed [`decrypt_backup`], with a stable code and a message for the user.
+fn age_error(e: AgeError) -> WebError {
+    match e {
+        AgeError::Format => WebError::new(
+            "E_AGE_FORMAT",
+            "this is not an EmberMesh backup file (an age file encrypted to a passphrase)",
+        ),
+        AgeError::WorkFactor => WebError::new(
+            "E_AGE_WORK_FACTOR",
+            "this file asks for more memory than this page opens (scrypt work factor too high)",
+        ),
+        AgeError::BadPassphrase => WebError::new(
+            "E_AGE_BAD_PASSPHRASE",
+            "wrong passphrase: it does not open this file",
+        ),
+        AgeError::Corrupt => {
+            WebError::new("E_AGE_CORRUPT", "the backup file is damaged or incomplete")
+        }
+        AgeError::Memory => WebError::no_memory(),
+        // The writer's error; the reader never returns it. Not a panic, whatever happens.
+        AgeError::Sink => WebError::new("E_AGE_INTERNAL", "could not read the backup file"),
+    }
+}
+
+/// Opens a T-Deck backup file (age v1, one scrypt passphrase stanza, work factor up to 2^18)
+/// and returns its payload (JSON Lines). The passphrase is taken by value and zeroed, and so
+/// is the plaintext once copied out; the returned array is the caller's to drop.
+/// Throws `E_AGE_FORMAT`, `E_AGE_WORK_FACTOR`, `E_AGE_BAD_PASSPHRASE`, `E_AGE_CORRUPT` or
+/// `E_NO_MEMORY`.
+#[wasm_bindgen(js_name = decryptBackup, unchecked_return_type = "Uint8Array")]
+pub fn decrypt_backup(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] file: &[u8],
+    passphrase: String,
+) -> Out<Uint8Array> {
+    let passphrase = Zeroizing::new(passphrase);
+    let plain =
+        em_age::decrypt(file, passphrase.as_bytes(), DEFAULT_MAX_LOG_N).map_err(age_error)?;
+    Ok(take_bytes(plain))
+}
+
 /// Reads and checks a backup archive (a ustar tar) for the board. The tar is taken by value
 /// and zeroed before it is freed, so the files (private keys) do not stay in this module's
 /// memory.
@@ -839,6 +1150,122 @@ pub fn envelope_parse_js(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_board_gate_words_are_the_declared_ones() {
+        assert_eq!(board_gate_word(Ok(BoardGate::Pass)), "pass");
+        assert_eq!(board_gate_word(Ok(BoardGate::NeedsBackup)), "needs-backup");
+        assert_eq!(
+            board_gate_word(Err(Code::EspOtherBoard)),
+            "E_ESP_OTHER_BOARD"
+        );
+    }
+
+    #[test]
+    fn a_missing_word5_is_unread_never_absent() {
+        // Word 4 all zero would decode as "no PSRAM" with any word 5; without word 5 it is unread.
+        assert_eq!(psram_reading(0.0, None), Ok(None));
+        assert_eq!(
+            psram_reading(0.0, Some(0.0)),
+            Ok(Some(EmbeddedPsram::Absent))
+        );
+        assert_eq!(
+            psram_reading(f64::from(0x108u32), Some(0.0)),
+            Ok(Some(EmbeddedPsram::Octal8M))
+        );
+        assert_eq!(
+            psram_reading(f64::from(u32::MAX), Some(f64::from(u32::MAX))),
+            Ok(Some(EmbeddedPsram::Unknown(7)))
+        );
+        // Word 4 is checked even when word 5 is missing.
+        for bad in [-1.0, 0.5, f64::NAN, f64::INFINITY, 4_294_967_296.0] {
+            assert_eq!(psram_reading(bad, None).unwrap_err().code, "E_INPUT");
+            assert_eq!(psram_reading(0.0, Some(bad)).unwrap_err().code, "E_INPUT");
+        }
+    }
+
+    #[test]
+    fn decrypt_backup_opens_a_reference_file_and_maps_errors() {
+        let file = include_bytes!("../../em-age/tests/fixtures/age-go-logn10.age");
+        let pass = "em-age-fixture-passphrase";
+        let plain = em_age::decrypt(file, pass.as_bytes(), DEFAULT_MAX_LOG_N).unwrap();
+        assert!(plain.starts_with(b"em-age interop fixture\n"));
+
+        let wrong = em_age::decrypt(file, b"nope", DEFAULT_MAX_LOG_N).unwrap_err();
+        assert_eq!(age_error(wrong).code, "E_AGE_BAD_PASSPHRASE");
+        let junk = em_age::decrypt(b"not age", b"x", DEFAULT_MAX_LOG_N).unwrap_err();
+        assert_eq!(age_error(junk).code, "E_AGE_FORMAT");
+        let mut cut = file.to_vec();
+        cut.truncate(cut.len() - 5);
+        let e = em_age::decrypt(&cut, pass.as_bytes(), DEFAULT_MAX_LOG_N).unwrap_err();
+        assert_eq!(age_error(e).code, "E_AGE_CORRUPT");
+        let big = include_bytes!("../../em-age/tests/fixtures/age-go-logn18.age");
+        let e = em_age::decrypt(big, pass.as_bytes(), 10).unwrap_err();
+        assert_eq!(age_error(e).code, "E_AGE_WORK_FACTOR");
+        assert_eq!(age_error(AgeError::Memory).code, "E_NO_MEMORY");
+        assert_eq!(age_error(AgeError::Sink).code, "E_AGE_INTERNAL");
+    }
+
+    #[test]
+    fn every_board_has_a_release_status() {
+        for b in em_flashrules::BOARDS {
+            let s = board_status(b.name)
+                .unwrap_or_else(|| panic!("{} has no entry in BOARD_STATUS", b.name));
+            assert!(
+                matches!(s, "released" | "untested" | "unreleased"),
+                "{}",
+                b.name
+            );
+        }
+        assert_eq!(BOARD_STATUS.len(), em_flashrules::BOARDS.len());
+        assert_eq!(board_status("nope"), None);
+    }
+
+    #[test]
+    fn usb_facts_follow_the_chip_and_the_heltec_boards() {
+        for b in em_flashrules::BOARDS {
+            let u = board_usb(b.name);
+            // Only the ESP32-S3 boards have a USB link to describe, and each has its ids.
+            assert_eq!(
+                u.kind.is_some(),
+                b.chip == em_flashrules::Chip::Esp32s3,
+                "{}",
+                b.name
+            );
+            assert_eq!(u.ids.is_empty(), u.kind.is_none(), "{}", b.name);
+            // A marked board declares its PSRAM too, so the flasher can check the chip.
+            if b.marker_prefix.is_some() && b.name.starts_with("heltec") {
+                assert!(u.embedded_psram.is_some(), "{}", b.name);
+            }
+            // The PSRAM declared here is the one the flash rules check the chip's eFuse against.
+            use em_flashrules::EmbeddedPsram as P;
+            let rules = em_flashrules::expected_psram(b).map(|p| match p {
+                P::Absent => 0,
+                P::Quad2M => 2 << 20,
+                P::Octal8M => 8 << 20,
+                other => panic!("{}: {other:?}", b.name),
+            });
+            assert_eq!(u.embedded_psram, rules, "{}", b.name);
+        }
+        let v3 = board_usb("heltec-v3");
+        assert_eq!(
+            (v3.kind, v3.ids, v3.embedded_psram),
+            (Some("uart-bridge"), &[(0x10C4, 0xEA60)][..], Some(0))
+        );
+        let v4 = board_usb("heltec-v4");
+        assert_eq!(
+            (v4.kind, v4.ids, v4.embedded_psram),
+            (
+                Some("usb-serial-jtag"),
+                &[(0x303A, 0x1001)][..],
+                Some(2 << 20)
+            )
+        );
+        assert_eq!(board_usb("heltec-v4r8").embedded_psram, Some(8 << 20));
+        assert_eq!(board_usb("rak3112").kind, Some("usb-serial-jtag"));
+        assert_eq!(board_usb("xiao-nrf52840").kind, None);
+        assert_eq!(board_usb("nope"), board_usb("heltec-t1"));
+    }
 
     #[test]
     fn every_board_has_a_backup_layout_with_the_same_chip() {

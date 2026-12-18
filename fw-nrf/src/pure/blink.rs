@@ -119,7 +119,7 @@ mod tests {
     fn find_led_sleeps_to_the_next_change() {
         for t in 0..2 * FIND_PERIOD_MS {
             let wait = find_next_change_ms(t);
-            assert!(wait >= 1 && wait <= FIND_PERIOD_MS - FIND_ON_MS, "t={t}");
+            assert!((1..=FIND_PERIOD_MS - FIND_ON_MS).contains(&wait), "t={t}");
             assert_ne!(find_lit(t), find_lit(t + wait), "t={t}");
             assert_eq!(find_lit(t), find_lit(t + wait - 1), "t={t}");
         }

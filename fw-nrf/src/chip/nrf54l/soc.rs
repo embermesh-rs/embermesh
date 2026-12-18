@@ -32,6 +32,14 @@ pub const DFU: DfuSupport = DfuSupport::None;
 /// Whether `start ota` reboots into a BLE OTA mode (`NrfBoard::ota_start`): there is none on
 /// this chip, so `start ota` answers "no OTA in this build".
 pub const OTA_REBOOT: bool = false;
+/// The UF2 bootloader version: there is no bootloader on this chip.
+pub fn bootloader_version() -> Option<&'static str> {
+    None
+}
+/// The GDFU target ID: unused, `start ota` is unavailable here (`OTA_REBOOT`).
+pub fn gdfu_target_id() -> u32 {
+    0
+}
 /// Whether `get pwrmgt.*` is supported (ZephCore: nRF52 only; the nRF54L answers unsupported).
 pub const PWRMGT: bool = false;
 /// The RESETREAS bit table of this chip, for `pure::reset::reset_reason_text`.

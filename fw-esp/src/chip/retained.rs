@@ -1,6 +1,6 @@
 //! The retained wall clock and boot marker in RTC fast memory.
 //!
-//! Nine words: three of clock (`em_app::clock::encode`: magic, time, check word), one of boot
+//! Eleven words (the tenth keeps the handheld's Bluetooth update lock and is unused elsewhere, the last holds the slew lead): three of clock (`em_app::clock::encode`: magic, time, check word), one of boot
 //! marker (magic, check byte, marker byte), one OTA-mode request (magic, check byte, 1), which
 //! the next boot takes and clears, and four of the OTA hotspot's key seed (three random words and
 //! a check word), which the next boot takes and clears as well. The block is a `#[ram(unstable(rtc_fast, persistent))]`
@@ -17,8 +17,16 @@
 //! never touch the block. The one `unsafe` block of this module is the volatile access to it.
 
 /// Words of the block: three of clock (`em_app::clock::encode`), one of boot marker, one of OTA
-/// request, four of OTA key seed.
-pub(crate) const WORDS: usize = 9;
+/// request, four of OTA key seed, one of the handheld's Bluetooth update gate (unused on the
+/// other images), and one of slew lead.
+pub(crate) const WORDS: usize = 11;
+/// Index of the handheld's Bluetooth update gate word (`BleGate::to_word`: its own magic and
+/// check byte; anything else, such as power-on zero, is a clean gate).
+#[cfg(feature = "handheld-ota")]
+pub(crate) const BLE_GATE_WORD: usize = 9;
+/// Index of the slew-lead word (`em_app::clock::encode_lead`). Older images do not know it.
+/// Index 9 is the handheld's gate word, so this one sits after it on every image.
+pub(crate) const LEAD_WORD: usize = 10;
 /// Index of the boot-marker word.
 pub(crate) const MARK_WORD: usize = 3;
 /// Index of the OTA-mode request word.
@@ -114,6 +122,8 @@ mod hw {
     /// The last time passed to [`store`] and the uptime in milliseconds when it was.
     static LAST_SECS: AtomicU32 = AtomicU32::new(0);
     static LAST_AT_MS: AtomicU32 = AtomicU32::new(0);
+    /// The slew lead stored with `LAST_SECS` (0 for none).
+    static LAST_LEAD: AtomicU32 = AtomicU32::new(0);
 
     fn now_ms() -> u32 {
         // The wrapping millisecond clock the mesh uses.
@@ -126,7 +136,7 @@ mod hw {
     fn word(i: usize, new: Option<u32>) -> u32 {
         assert!(i < WORDS, "retained word index out of range");
         let base = (&raw mut RETAINED).cast::<u32>();
-        // SAFETY: `base` points at the 36-byte, 4-byte aligned static `RETAINED` in RTC fast
+        // SAFETY: `base` points at the `4 * WORDS`-byte, 4-byte aligned static `RETAINED` in RTC fast
         // memory (data bus address, word access), which is only ever accessed through this
         // function's volatile reads and writes (no references to it exist), and `i < WORDS`
         // (asserted above). Only core 0 runs this firmware; an interrupt or a scheduler switch
@@ -197,15 +207,34 @@ mod hw {
         decode(access(None))
     }
 
-    /// Saves `t` (Unix seconds) in the retained block. A time outside `em_app::clock::is_storable`
+    /// Saves `t` (Unix seconds) in the retained block, and returns whether it did. A time outside `em_app::clock::is_storable`
     /// (not after 2026-03-01, or more than 20 years past the build) is refused.
-    pub fn store(t: u32) {
+    pub fn store(t: u32) -> bool {
         if !is_storable(t, crate::BUILD_EPOCH) {
-            return;
+            return false;
         }
+        LAST_LEAD.store(0, Ordering::Relaxed);
         LAST_AT_MS.store(now_ms(), Ordering::Relaxed);
         LAST_SECS.store(t, Ordering::Relaxed);
         access(Some(encode(t)));
+        // A time stored on its own (a step) ends any slew the lead word described.
+        word(super::LEAD_WORD, Some(0));
+        true
+    }
+
+    /// Saves the part of a slew still to run (`lead_secs`, 0 for none) with the time `shown` that
+    /// was stored with it, so a reset in the middle of a slew can resume it.
+    pub fn store_lead(shown: u32, lead_secs: u32) {
+        LAST_LEAD.store(lead_secs, Ordering::Relaxed);
+        word(
+            super::LEAD_WORD,
+            Some(em_app::clock::encode_lead(shown, lead_secs)),
+        );
+    }
+
+    /// The slew-lead word, for `em_app::clock::restore_slew` at boot.
+    pub fn load_lead_word() -> u32 {
+        word(super::LEAD_WORD, None)
     }
 
     /// Saves the best estimate of the current time: the last stored time plus the uptime since.
@@ -222,7 +251,26 @@ mod hw {
         // Never encode an implausible time, whatever the statics held.
         if is_storable(est, crate::BUILD_EPOCH) {
             access(Some(encode(est)));
+            // The lead word is bound to the time it was stored with: re-bind it to the estimate.
+            let last = LAST_SECS.load(Ordering::Relaxed);
+            let lead = em_app::clock::lead_after(last, LAST_LEAD.load(Ordering::Relaxed), est);
+            word(
+                super::LEAD_WORD,
+                Some(em_app::clock::encode_lead(est, lead)),
+            );
         }
+    }
+
+    /// The handheld's Bluetooth update gate word, as stored (decoded by `BleGate::from_word`).
+    #[cfg(feature = "handheld-ota")]
+    pub fn load_ble_gate_word() -> u32 {
+        word(super::BLE_GATE_WORD, None)
+    }
+
+    /// Stores the handheld's Bluetooth update gate word.
+    #[cfg(feature = "handheld-ota")]
+    pub fn store_ble_gate_word(w: u32) {
+        word(super::BLE_GATE_WORD, Some(w));
     }
 
     /// The raw words of the retained block, for `em_app::clock::restore` at boot.
@@ -293,12 +341,15 @@ mod tests {
 
     #[test]
     fn layout_is_clock_marker_ota_request_then_key_seed() {
-        assert_eq!(WORDS, 9);
+        assert_eq!(WORDS, 11);
         assert_eq!(MARK_WORD, 3);
         assert_eq!(OTA_WORD, 4);
         assert_eq!(KEY_WORD, OTA_WORD + 1);
         assert_eq!(KEY_CHECK_WORD, KEY_WORD + 3);
-        assert_eq!(KEY_CHECK_WORD, WORDS - 1);
+        assert_eq!(KEY_CHECK_WORD, 8);
+        // The gate word (9) and the slew word come after the key seed.
+        assert_eq!(LEAD_WORD + 1, WORDS);
+        assert!(LEAD_WORD > KEY_CHECK_WORD + 1);
     }
 
     #[test]

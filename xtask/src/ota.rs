@@ -70,6 +70,10 @@ pub fn package_names(img: &Image) -> Option<(&'static str, &'static str)> {
     let board = match img.board {
         table::Board::XiaoEsp32s3 => ota_image::BOARD_XIAO_ESP32S3,
         table::Board::Rak3112 => ota_image::BOARD_RAK3112,
+        table::Board::LilygoTdeck => ota_image::BOARD_LILYGO_TDECK,
+        table::Board::HeltecV3 => ota_image::BOARD_HELTEC_V3,
+        table::Board::HeltecV4 => ota_image::BOARD_HELTEC_V4,
+        table::Board::HeltecV4R8 => ota_image::BOARD_HELTEC_V4R8,
         _ => return None,
     };
     let kind = match img.role.base() {
@@ -694,7 +698,10 @@ mod tests {
     #[test]
     fn package_names_are_the_table_names() {
         let mut boards = std::collections::HashSet::new();
-        for i in table::IMAGES.iter().filter(|i| i.chip == Chip::Esp32s3) {
+        for i in table::IMAGES
+            .iter()
+            .filter(|i| i.chip == Chip::Esp32s3 && i.shipped)
+        {
             assert_eq!(
                 package_names(i),
                 Some((i.board.name(), i.role.base().name())),
@@ -708,6 +715,14 @@ mod tests {
         want.sort_unstable();
         got.sort_unstable();
         assert_eq!(got, want);
+        // The debug-only ESP32-S3 rows (the T-Deck UI stress bench image) carry none.
+        for i in table::IMAGES
+            .iter()
+            .filter(|i| i.chip == Chip::Esp32s3 && !i.shipped)
+        {
+            assert_eq!(package_names(i), None, "{}", i.bin);
+            assert!(!gets_ota(i), "{}", i.bin);
+        }
         // Images without OTA packages have no names on another chip.
         for i in table::IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
             assert_eq!(package_names(i), None, "{}", i.bin);
@@ -936,7 +951,6 @@ mod tests {
             (BOARD, "sensor"),
             (BOARD, "kiss"),
             (BOARD, "room_server"),
-            ("rak3112", "companion"),
             ("nowhere", "repeater"),
         ] {
             let mut p = package_unsigned(&a, board, role, "v1").unwrap();
@@ -948,6 +962,7 @@ mod tests {
             (BOARD, "room-server"),
             (BOARD, "observer"),
             ("rak3112", "repeater"),
+            ("rak3112", "companion"),
         ] {
             let mut p = package_unsigned(&a, board, role, "v1").unwrap();
             sign_package(&mut p, &seed()).unwrap();

@@ -19,7 +19,7 @@ Roles: **companion** (phone app over BLE or USB), **repeater**, **room server**,
 packet as JSON to an MQTT broker over WiFi; ZephCore-compatible; released for the XIAO ESP32-S3; see
 [docs/observer.md](docs/observer.md)). Separate **bridge repeater** images join two repeaters over
 a serial cable (RS232) or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
-ESP32-S3; the RAK3112 ones are for development and test only (see
+ESP32-S3; the RAK3112 ones too, marked Untested (see
 [docs/bridges.md](docs/bridges.md)).
 
 > [!NOTE]
@@ -34,12 +34,15 @@ ESP32-S3; the RAK3112 ones are for development and test only (see
 | Heltec Mesh Node T1 | nRF52840 | SX1262 | all five | UF2 |
 | LilyGo T-Echo | nRF52840 | SX1262 | all five | UF2 |
 | RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
-| RAK4631 WisBlock core | nRF52840 | SX1262 | all five, with RAK1901 and RAK1906 sensor support | UF2. Untested on hardware: development and test only, built but not released |
+| RAK4631 WisBlock core | nRF52840 | SX1262 | all five, with RAK1901 and RAK1906 sensor support | UF2. Untested on hardware: released, marked Untested |
 | Heltec Mesh Node T096 | nRF52840 | SX1262 + KCT8103L PA/LNA | all five | UF2 |
-| Seeed T1000-E | nRF52840 | LR1110 (GPS: Airoha AG3335) | companion (no screen), repeater | UF2. Untested on hardware: development and test only, built but not released |
+| Seeed T1000-E | nRF52840 | LR1110 (GPS: Airoha AG3335) | companion (no screen), repeater | UF2. Untested on hardware: released, marked Untested |
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five, the observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB (`espflash`) |
-| RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | repeater, room server, sensor, KISS, observer | Development and test only: built, not released |
+| RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
+| Heltec WiFi LoRa 32 V3 | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested; its USB port is a CP2102 bridge: `cargo xtask` needs `--port` besides `--serial` |
+| Heltec WiFi LoRa 32 V4 | ESP32-S3 | SX1262 + PA/LNA | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
+| Heltec WiFi LoRa 32 V4-R8 | ESP32-S3 | SX1262 + KCT8103L PA/LNA | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
 
 The RAK4631 images read WisBlock environment sensors: a RAK1901 (SHTC3: temperature, humidity) and
 a RAK1906 (BME680: temperature, humidity, pressure, altitude, gas resistance), as telemetry for
@@ -55,6 +58,13 @@ The Heltec Mesh Node T096 images use the T1's screen UI (one button, no buzzer) 
 end adds gain to the radio's setting: a new node starts at 9 dBm, and `set tx` stops at 22 dBm
 (about 28 dBm out), as in ZephCore and MeshCore; see
 [docs/flashing.md](docs/flashing.md#heltec-t096).
+
+The Heltec WiFi LoRa 32 V3, V4 and V4-R8 run headless (the display stays off), with no GPS and no
+light sleep. One V4 image serves the V4.2 and the V4.3. The V3 and V4 companions have BLE only; the
+V4-R8 companion also has the companion's WiFi. A new V4 or V4-R8 starts at 10 dBm and `set tx` stops
+at 22 dBm (about 28 dBm out). Do not put a V4 image on a V4-R8 or the reverse. See
+[docs/flashing.md](docs/flashing.md#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port) and
+[docs/differences.md](docs/differences.md#boards).
 
 The nRF54L15 and ESP32-S3 ports are the newest. Back up the node before you flash it, and read the
 status note in [docs/flashing.md](docs/flashing.md#xiao-nrf54l15-swd) and the
@@ -77,7 +87,9 @@ Espressif toolchain; `cargo xtask build all --no-esp` skips them
    `cargo xtask flash <board> <role> --serial <SERIAL>`. `--serial` is required: it is the board's
    USB serial from `/dev/serial/by-id/`, and the command never guesses a board. Or put the board in
    the UF2 bootloader (a 1200-baud touch on its USB serial port, or double-tap reset) and copy
-   `fw-nrf/out/<board>_<role>.uf2` to the drive that appears. Do not erase the whole chip. The XIAO
+   `fw-nrf/out/<board>_<role>.uf2` to the drive that appears. In a terminal you can leave out `--serial`
+   (xtask lists the connected boards and asks which), or run `cargo xtask` for a menu that builds and
+   flashes. Do not erase the whole chip. The XIAO
    nRF54L15 is flashed over SWD (`cargo xtask flash xiao54 <role>`, after a backup). An ESP32-S3 board
    is flashed with `cargo xtask flash <board> <role> --serial <MAC>` (the board's MAC address); a node
    that runs another firmware also needs `--backup <dir>`. Per-board steps:

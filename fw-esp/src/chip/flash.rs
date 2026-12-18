@@ -115,6 +115,16 @@ enum Region {
     Data(Window),
     /// The inactive OTA slot.
     Slot,
+    /// The running OTA slot, for reads only (the T-Deck's System info reads its image header).
+    #[cfg(feature = "tdeck-ui")]
+    Booted,
+}
+
+/// Whether [`write`] and [`erase`] may touch the region: not the running slot, which only reads
+/// (only the T-Deck's build has it).
+#[cfg(feature = "tdeck-ui")]
+const fn writable(r: Region) -> bool {
+    !matches!(r, Region::Booted)
 }
 
 impl Installed {
@@ -124,6 +134,8 @@ impl Installed {
             Region::Data(Window::Bonds) => Ok(self.bonds),
             Region::Data(Window::Lfs) => Ok(self.lfs),
             Region::Slot => self.ota.map(|o| o.inactive).ok_or(FlashFault::ReadOnly),
+            #[cfg(feature = "tdeck-ui")]
+            Region::Booted => self.ota.map(|o| o.booted).ok_or(FlashFault::ReadOnly),
         }
     }
 }
@@ -287,6 +299,13 @@ fn read(w: Region, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
 /// programmed, so a source in PSRAM (or in mapped flash) could not be read then; stacks are
 /// always in internal RAM (esp-rtos allocates them from internal memory).
 fn write(w: Region, off: u32, data: &[u8]) -> Result<(), FlashFault> {
+    #[cfg(feature = "tdeck-ui")]
+    {
+        debug_assert!(writable(w), "write to a read-only region");
+        if !writable(w) {
+            return Err(FlashFault::ReadOnly);
+        }
+    }
     let len = with(|i| Ok(i.part(w)?.len))?;
     check_write(len, IO as u32, off, data.len()).map_err(map_range)?;
     for (n, piece) in data.chunks(CHUNK).enumerate() {
@@ -309,6 +328,13 @@ fn write(w: Region, off: u32, data: &[u8]) -> Result<(), FlashFault> {
 
 /// Erases `len` bytes at `off` of region `w`, block aligned, one sector per critical section.
 fn erase(w: Region, off: u32, len: u32) -> Result<(), FlashFault> {
+    #[cfg(feature = "tdeck-ui")]
+    {
+        debug_assert!(writable(w), "erase of a read-only region");
+        if !writable(w) {
+            return Err(FlashFault::ReadOnly);
+        }
+    }
     let wlen = with(|i| Ok(i.part(w)?.len))?;
     check_erase(wlen, SECTOR, off, len).map_err(map_range)?;
     for at in (off..off + len).step_by(BLOCK) {
@@ -434,6 +460,17 @@ pub(crate) fn slot_program(off: u32, data: &[u8]) -> Result<(), FlashFault> {
 /// As [`slot_erase`].
 pub(crate) fn slot_read(off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
     read(Region::Slot, off, buf)
+}
+
+/// Reads `buf.len()` bytes at `off` of the running application slot (read-only; there is no way
+/// to write or erase it). Only the T-Deck's System info uses it, to read its image header.
+///
+/// # Errors
+///
+/// [`FlashFault::ReadOnly`] without OTA slots; [`FlashFault::OutOfRange`] past the slot.
+#[cfg(feature = "tdeck-ui")]
+pub(crate) fn booted_read(off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
+    read(Region::Booted, off, buf)
 }
 
 /// Runs `f` on an `OtaUpdater` over the installed flash: the only way this firmware writes

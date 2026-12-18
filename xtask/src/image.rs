@@ -144,7 +144,25 @@ pub struct Options {
     /// Experimental: add the `crypto-v2` feature and write `<stem>-cryptov2` files. Set only for
     /// one nRF52840 companion (see `cli`); [`features`] never adds it.
     pub crypto_v2: bool,
+    /// Bench only: add the `settings-probe` feature and write `<stem>-settings-probe` files.
+    /// Set only for the T-Deck companion (see `cli`); [`features`] never adds it.
+    pub settings_probe: bool,
+    /// Bench only: add the `ota-bench` feature and write `<stem>-ota-bench` files. Set only for
+    /// the T-Deck companion (see `cli`); [`features`] never adds it.
+    pub ota_bench: bool,
 }
+
+/// The file-name suffix of the T-Deck update bench image.
+pub const OTA_BENCH_SUFFIX: &str = "-ota-bench";
+/// Printed whenever the update bench image is built or flashed.
+pub const OTA_BENCH_WARNING: &str = "BENCH IMAGE (ota-bench): its USB console drives the update \
+     flow and prints the web upload window's code; never flash it to a node in use";
+
+/// The file-name suffix of the T-Deck settings-probe bench image.
+pub const SETTINGS_PROBE_SUFFIX: &str = "-settings-probe";
+/// Printed whenever the settings-probe image is built or flashed.
+pub const SETTINGS_PROBE_WARNING: &str = "BENCH IMAGE (settings-probe): it changes the node's \
+     settings on a fixed script; never flash it to a node in use";
 
 /// The file-name suffix of an experimental `crypto-v2` image.
 pub const CRYPTO_V2_SUFFIX: &str = "-cryptov2";
@@ -347,7 +365,7 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
     let target = kib_bytes("--target-kib", opts.target_kib.unwrap_or(img.target_kib))?;
     let fail = match opts.fail_kib {
         Some(k) => kib_bytes("--fail-kib", k)?,
-        None => chip.fail_bytes(),
+        None => img.fail_bytes(),
     };
     let mut warned = false;
     print!(
@@ -703,7 +721,10 @@ pub fn elf_has_fault_test(elf: &[u8]) -> bool {
 pub fn partition_csv(fw: &Path, board: Board) -> Result<PathBuf> {
     let name = match board {
         Board::XiaoEsp32s3 => "xiao_esp32s3.csv",
-        Board::Rak3112 => "rak3112.csv",
+        Board::Rak3112 | Board::HeltecV4 | Board::HeltecV4R8 => "rak3112.csv",
+        // ZephCore's V3 map: the bond store and /lfs at the top of its 8 MB flash.
+        Board::HeltecV3 => "heltec_v3.csv",
+        Board::LilygoTdeck => "lilygo_tdeck.csv",
         b => return Err(Error::from(format!("{b} is not an ESP32-S3 board"))),
     };
     let p = fw.join("partitions").join(name);
@@ -727,8 +748,32 @@ pub fn esp_elf_path(fw: &Path, img: &Image) -> PathBuf {
 /// apply: the heap is sized in the firmware and logged at boot.
 pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built> {
     let chip = img.chip;
-    let stem = img.stem(false);
-    let feats = features(img, false, opts.verbose).join(",");
+    let mut stem = img.stem(false);
+    // The update bench reads its log on the console: it keeps every record, as with VERBOSE=1
+    // (a plain companion compiles them out with `quiet-logs`).
+    let mut feats = features(img, false, opts.verbose || opts.ota_bench).join(",");
+    if opts.settings_probe {
+        if img.board != Board::LilygoTdeck || img.role != Role::Companion {
+            return Err(Error::from(format!(
+                "--settings-probe only exists for the LilyGo T-Deck companion image, not {}",
+                img.bin
+            )));
+        }
+        feats.push_str(",settings-probe");
+        stem.push_str(SETTINGS_PROBE_SUFFIX);
+        println!("    {SETTINGS_PROBE_WARNING}");
+    }
+    if opts.ota_bench {
+        if img.board != Board::LilygoTdeck || img.role != Role::Companion || opts.settings_probe {
+            return Err(Error::from(format!(
+                "--ota-bench only exists for the LilyGo T-Deck companion image, alone, not {}",
+                img.bin
+            )));
+        }
+        feats.push_str(",ota-bench");
+        stem.push_str(OTA_BENCH_SUFFIX);
+        println!("    {OTA_BENCH_WARNING}");
+    }
     println!("==> {stem} (ESP32-S3, base {:#x})", img.base);
     let mut cargo = tools.command("cargo");
     cargo.args([
@@ -773,14 +818,16 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
     };
     let bin = out(format!("{stem}.bin"));
     save(bin.clone(), false)?;
+    crate::appdesc::check(&std::fs::read(&bin)?, img.board, img.role)?;
     let used = u32::try_from(std::fs::metadata(&bin)?.len())
         .map_err(|_| Error::from(format!("{} is too large", bin.display())))?;
     let target = kib_bytes("--target-kib", opts.target_kib.unwrap_or(img.target_kib))?;
     let fail = match opts.fail_kib {
         Some(k) => kib_bytes("--fail-kib", k)?,
-        None => chip.fail_bytes(),
+        None => img.fail_bytes(),
     };
-    let region = chip.limit() - img.base;
+    // The image's slot: the chip's window, or the board's own larger limit (the T-Deck).
+    let region = img.fail_bytes().max(chip.limit() - img.base);
     let mut warned = false;
     print!(
         "    flash: {used} bytes ({} KiB) of {region} ({} KiB free)",
@@ -1117,7 +1164,13 @@ mod tests {
             for dev in [false, true] {
                 for verbose in [false, true] {
                     let f = features(i, dev, verbose);
-                    for bad in ["fault-test", "dev-stats", "dmg-test"] {
+                    for bad in [
+                        "fault-test",
+                        "dev-stats",
+                        "dmg-test",
+                        "settings-probe",
+                        "ota-bench",
+                    ] {
                         assert!(
                             !f.contains(&bad),
                             "{} (dev {dev}, verbose {verbose}): {f:?}",
@@ -1144,7 +1197,7 @@ mod tests {
         );
         assert_eq!(
             feats(Board::Rak3112, Role::RoomServer, false, false),
-            "esp32s3,ota-ap,stack-logs,warn-logs"
+            "esp32s3,ota-ap,light-sleep,stack-logs,warn-logs"
         );
         // The uplink images are the plain ones with `wifi` (station and TLS) in place of the
         // hotspot: they update over the station.
@@ -1159,6 +1212,10 @@ mod tests {
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Sensor, false, false),
             "esp32s3,stack-logs,info-logs"
+        );
+        assert_eq!(
+            feats(Board::Rak3112, Role::Sensor, false, false),
+            "esp32s3,light-sleep,stack-logs,info-logs"
         );
         // The bridge images are the repeater with a bridge feature (`espnow-bridge` implies
         // `ota-ap`), with the repeater's log set.
@@ -1205,6 +1262,35 @@ mod tests {
             }
         }
         assert!(partition_csv(&fw, Board::Xiao).is_err());
+        // The Heltec V3 has its own 8 MB table (ZephCore's V3 map), the V4 and V4-R8 the
+        // RAK3112's 16 MB table; the six node images of each take the same features as the other
+        // boards'.
+        if fw.join("partitions").is_dir() {
+            for (b, csv) in [
+                (Board::HeltecV3, "heltec_v3.csv"),
+                (Board::HeltecV4, "rak3112.csv"),
+                (Board::HeltecV4R8, "rak3112.csv"),
+            ] {
+                let p = partition_csv(&fw, b).unwrap();
+                assert_eq!(p.file_name().unwrap(), csv, "{b}");
+            }
+        }
+        assert_eq!(
+            feats(Board::HeltecV3, Role::Companion, false, false),
+            "esp32s3,ota-ap,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::HeltecV4R8, Role::Companion, false, false),
+            "esp32s3,ota-ap,companion-wifi,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::HeltecV4, Role::Repeater, false, false),
+            "esp32s3,ota-ap,stack-logs,warn-logs"
+        );
+        assert_eq!(
+            feats(Board::HeltecV4, Role::Observer, false, false),
+            "esp32s3,wifi,stack-logs,warn-logs"
+        );
         let i = table::find(Board::Rak3112, Role::Repeater).unwrap();
         assert!(
             esp_elf_path(&fw, i)

@@ -32,7 +32,7 @@ fn skip_leading_spaces(s: &[u8]) -> &[u8] {
 /// Repeater, room server and sensor: `RepeaterMesh::handleCommand`,
 /// `RoomServerMesh::handleCommand` and the upstream sensor's `SensorMesh::handleCommand` (`io`;
 /// there is no "magic" example command). `setperm` takes both formats and `get acl` is local.
-pub(crate) fn server(cx: &mut Cx<'_>, command: &[u8], role: Role) {
+pub(crate) fn server<const FILTER: bool>(cx: &mut Cx<'_>, command: &[u8], role: Role) {
     // A `region load` in progress takes every line first; an unindented name-like line aborts
     // it and runs as a command.
     let mut command = command;
@@ -51,7 +51,9 @@ pub(crate) fn server(cx: &mut Cx<'_>, command: &[u8], role: Role) {
     let (tag, command) = take_tag(command);
     cx.set_tag(tag);
 
-    if command.starts_with(b"setperm ") {
+    if FILTER && filter_cli(cx, command) {
+        // answered
+    } else if command.starts_with(b"setperm ") {
         setperm(cx, &command[8..]);
     } else if cx.sender_ts == 0 && command == b"get acl" {
         cx.host.console_write(b"ACL:\r\n");
@@ -99,6 +101,19 @@ pub(crate) fn server(cx: &mut Cx<'_>, command: &[u8], role: Role) {
     } else {
         handle_command(cx, command);
     }
+}
+
+/// `filter ...` (ZephCore 1.19.1 `RepeaterMesh::handleCommand`, before every other command): the
+/// dead-pair filter. The switch is a pref; the table is kept and grows whether it is on or off.
+/// The reply has the room of a remote reply less the request tag, for a local command too. False
+/// if the line is not a filter command.
+fn filter_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
+    let Some((save, text)) = cx.host.filter_command(command, cx.base) else {
+        return false;
+    };
+    cx.fx.save |= save;
+    cx.r.set_str(cx.base, text);
+    true
 }
 
 /// The sensor's `io` (MeshCore 1.19: the whole word, `io` or `io <args>`): `io` replies the
@@ -357,6 +372,12 @@ fn vcontact_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
         );
         return true;
     }
+    // The contact overflow exists only on the on-device UI build (the T-Deck); elsewhere these
+    // are unknown commands, as on ZephCore. The pref itself is read and written everywhere.
+    #[cfg(any(test, feature = "ui-tap"))]
+    if overflow_cli(cx, line) {
+        return true;
+    }
     if line == b"get v.batteryalert" {
         let pref = cx.host.prefs().v_battery_alert_mv;
         if pref == 0 {
@@ -396,6 +417,45 @@ fn vcontact_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
         } else {
             reply!(cx, "OK - v.batteryalert {v} mV");
         }
+        return true;
+    }
+    false
+}
+
+/// `get`/`set contacts.overflow` (on-device UI builds only). Returns whether `line` was one.
+#[cfg(any(test, feature = "ui-tap"))]
+fn overflow_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
+    if line == b"get contacts.overflow" {
+        let on = cx.host.prefs().contact_overflow != 0;
+        say!(
+            cx,
+            if on {
+                "contacts.overflow: on"
+            } else {
+                "contacts.overflow: off"
+            }
+        );
+        return true;
+    }
+    if let Some(arg) = line.strip_prefix(b"set contacts.overflow ") {
+        let en = match skip_space(arg) {
+            b"on" | b"1" => true,
+            b"off" | b"0" => false,
+            _ => {
+                say!(cx, "ERROR: use on|off|1|0");
+                return true;
+            }
+        };
+        cx.host.prefs_mut().contact_overflow = u8::from(en);
+        cx.fx.save |= SaveMask::PREFS;
+        say!(
+            cx,
+            if en {
+                "OK - contacts.overflow on"
+            } else {
+                "OK - contacts.overflow off"
+            }
+        );
         return true;
     }
     false

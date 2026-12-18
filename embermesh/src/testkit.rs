@@ -385,6 +385,14 @@ pub struct FakeBoard {
     pub env_now_ms: u64,
     /// The companion WiFi station's IPv4 address, when it has a lease.
     pub wifi_ip: Option<[u8; 4]>,
+    /// The `get pm` reply of a light-sleep board; `None`: no light sleep.
+    pub pm_text: Option<&'static str>,
+    /// The awake window a light-sleep board has left, seconds.
+    pub pm_window_s: u32,
+    /// The last `powersaving` setting the CLI applied.
+    pub pm_set: Option<bool>,
+    /// The UF2 bootloader version token the board reports.
+    pub bootloader: Option<&'static str>,
 }
 
 impl Default for FakeBoard {
@@ -403,6 +411,10 @@ impl Default for FakeBoard {
             env: None,
             env_now_ms: 0,
             wifi_ip: None,
+            pm_text: None,
+            pm_window_s: 0,
+            pm_set: None,
+            bootloader: None,
         }
     }
 }
@@ -429,6 +441,18 @@ impl Board for FakeBoard {
     }
     fn shutdown_reason(&self) -> &str {
         self.shutdown_reason
+    }
+    fn pm_stats(&mut self, out: &mut dyn core::fmt::Write) -> bool {
+        self.pm_text.is_some_and(|t| out.write_str(t).is_ok())
+    }
+    fn pm_set_powersaving(&mut self, on: bool) {
+        self.pm_set = Some(on);
+    }
+    fn pm_window_remaining_s(&self) -> u32 {
+        self.pm_window_s
+    }
+    fn bootloader_version(&self) -> Option<&str> {
+        self.bootloader
     }
     fn gps(&self) -> Option<&dyn crate::gps::GpsLink> {
         self.gps.as_ref().map(|g| g as &dyn crate::gps::GpsLink)

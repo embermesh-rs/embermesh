@@ -279,8 +279,14 @@ pub const OTA_AP_KEY_LEN: usize = 16;
 
 /// A one-session WPA2 key of the OTA hotspot, ASCII. Its `Debug` hides it: it may only reach the
 /// `start ota` reply.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OtaApKey(pub [u8; OTA_AP_KEY_LEN]);
+
+impl Drop for OtaApKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
 
 impl OtaApKey {
     /// The key as text (`?` if it is not ASCII, which a key made by the firmware never is).
@@ -298,7 +304,7 @@ impl core::fmt::Debug for OtaApKey {
 /// The `start ota` reply for [`OtaStart::WifiStarted`]: ZephCore's `Started: http://a.b.c.d/update`,
 /// then, in parentheses, this port's additions: the hotspot's one-session WPA2 key, and a warning
 /// when a build without an OTA key accepts unsigned updates from an unauthenticated network.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct OtaStartedReply {
     /// The server address.
     pub addr: [u8; 4],
@@ -312,7 +318,7 @@ impl core::fmt::Display for OtaStartedReply {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let [a, b, c, d] = self.addr;
         write!(f, "Started: http://{a}.{b}.{c}.{d}/update")?;
-        match (self.wpa2_key, self.unsigned) {
+        match (self.wpa2_key.as_ref(), self.unsigned) {
             (None, false) => Ok(()),
             (Some(k), false) => write!(f, " (WPA2 key {})", k.as_str()),
             (None, true) => f.write_str(" (WARNING: dev build, unsigned updates accepted)"),
@@ -329,7 +335,7 @@ impl core::fmt::Display for OtaStartedReply {
 
 /// The reply to `start ota` or `stop ota` for an outcome, and the reboot it schedules: one
 /// mapping for every CLI (the shared one and the observer's). `Display` writes the reply text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OtaReply {
     /// `start ota`.
     Start(OtaStart),
@@ -342,7 +348,9 @@ impl OtaReply {
     pub fn reboot(&self) -> Option<crate::effects::RebootKind> {
         use crate::effects::RebootKind;
         match *self {
-            Self::Start(OtaStart::RebootToDfu) => Some(RebootKind::BleOta),
+            Self::Start(OtaStart::RebootToDfu | OtaStart::RebootToGdfu { .. }) => {
+                Some(RebootKind::BleOta)
+            }
             Self::Start(OtaStart::WifiStarted { reboot: true, .. }) => Some(RebootKind::WifiOta),
             Self::Stop(OtaStop::WifiStopped { reboot: true }) => Some(RebootKind::Normal),
             _ => None,
@@ -352,18 +360,21 @@ impl OtaReply {
 
 impl core::fmt::Display for OtaReply {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {
+        match self {
             Self::Start(s) => match s {
                 OtaStart::RebootToDfu => f.write_str("OK - rebooting to BLE OTA DFU"),
+                // `OK: 0x%08lx`: lower-case hex, 8 digits.
+                OtaStart::RebootToGdfu { target_id } => write!(f, "OK: 0x{target_id:08x}"),
                 OtaStart::WifiStarted {
                     addr,
                     wpa2_key,
                     unsigned,
                     ..
                 } => OtaStartedReply {
-                    addr,
-                    wpa2_key,
-                    unsigned,
+                    addr: *addr,
+                    // The copy wipes itself when the temporary drops.
+                    wpa2_key: wpa2_key.clone(),
+                    unsigned: *unsigned,
                 }
                 .fmt(f),
                 OtaStart::WifiAlready => f.write_str("OTA already active"),
@@ -392,10 +403,16 @@ impl core::fmt::Display for OtaReply {
 }
 
 /// Outcome of `start ota`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OtaStart {
     /// nRF52: reboot into BLE OTA DFU (the CLI schedules the reboot).
     RebootToDfu,
+    /// nRF52 with the GDFU bootloader: reboot into its GFSK radio DFU (the CLI schedules the
+    /// reboot). The reply names the ID the bootloader beacons (FICR `DEVICEADDR[0]`).
+    RebootToGdfu {
+        /// FICR `DEVICEADDR[0]`.
+        target_id: u32,
+    },
     /// ESP32: the WiFi OTA server is up (or will be after the reboot) at this IPv4 address.
     WifiStarted {
         /// The server address.
@@ -493,9 +510,13 @@ pub trait CliHost {
     /// Wall-clock seconds.
     fn clock_now(&self) -> u32;
     /// Sets the wall clock. A [`TimeSource::Manual`] set must also run ZephCore's
-    /// `time_sync_report(TIME_SYNC_CLI)` and `MeshTimeSync::noteManualSync`; the CLI only calls it
-    /// after checking the time moves forward (`clkreboot` uses [`TimeSource::ClockReboot`]).
+    /// `time_sync_report(TIME_SYNC_CLI)` and `MeshTimeSync::noteManualSync`. The CLI calls it
+    /// with an earlier time too: the clock slews to it instead of stepping back, and only
+    /// `clkreboot` ([`TimeSource::ClockReboot`]) steps back.
     fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError>;
+    /// The firmware's build day, Unix seconds (`FIRMWARE_BUILD_EPOCH`): `time` and `clock sync`
+    /// refuse to set the clock to an earlier time than that. 0 refuses nothing.
+    fn build_epoch(&self) -> u32;
 
     /// Battery voltage in mV, 0 when there is no reading.
     fn battery_mv(&mut self) -> u16;
@@ -527,7 +548,7 @@ pub trait CliHost {
     fn boot_voltage_mv(&self) -> u16 {
         0
     }
-    /// The bootloader version string, if the board knows it.
+    /// The UF2 bootloader version token (`0.9.2-OTAFIX2.3-BP1.4`, `gdfu-...`), if the board knows it.
     fn bootloader_version(&self) -> Option<&str> {
         None
     }
@@ -583,6 +604,18 @@ pub trait CliHost {
 
     /// Clears every statistics counter (`clear stats`).
     fn clear_stats(&mut self);
+
+    /// Runs a `filter ...` command on the repeater's dead-pair filter, `base` being the bytes the
+    /// request tag takes of a remote reply (the reply has the rest): the mask says what to save and the text is the reply. `None` if the line is not
+    /// a filter command, which every other role answers (so the filter's code stays out of
+    /// those images).
+    fn filter_command(
+        &mut self,
+        _line: &[u8],
+        _base: usize,
+    ) -> Option<(crate::effects::SaveMask, &str)> {
+        None
+    }
     /// `stats-core` data; `None` replies `not available`.
     fn core_stats(&mut self) -> Option<CoreStats> {
         None

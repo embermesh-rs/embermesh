@@ -111,12 +111,24 @@ struct Sinks {
 
 static SINKS: Mutex<Cs, Cell<Option<Sinks>>> = Mutex::new(Cell::new(None));
 
+/// Whether a line of the Bluetooth stack may be logged: only warnings and errors. Its info and
+/// debug lines name peers by their full address and identity (a connection, an encryption with
+/// a bond, the device address), which a log must not carry where bonds gate firmware updates.
+#[cfg(any(feature = "ble-ota", test))]
+fn stack_line_kept(metadata: &Metadata<'_>) -> bool {
+    !metadata.target().starts_with("trouble_host") || metadata.level() <= log::Level::Warn
+}
+
 struct RingLogger;
 
 static LOGGER: RingLogger = RingLogger;
 
 impl Log for RingLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        #[cfg(feature = "ble-ota")]
+        if !stack_line_kept(metadata) {
+            return false;
+        }
         metadata.level() <= log::max_level()
     }
 
@@ -324,6 +336,27 @@ mod tests {
         let n = r.drain(&mut out);
         out.truncate(n);
         out
+    }
+
+    #[test]
+    fn the_stack_keeps_only_warnings_and_errors() {
+        let m = |target, level| {
+            log::MetadataBuilder::new()
+                .target(target)
+                .level(level)
+                .build()
+        };
+        for l in [log::Level::Info, log::Level::Debug, log::Level::Trace] {
+            assert!(!stack_line_kept(&m("trouble_host::host", l)), "{l}");
+            assert!(
+                !stack_line_kept(&m("trouble_host::security_manager", l)),
+                "{l}"
+            );
+            assert!(stack_line_kept(&m("em_app::ble::host", l)), "{l}");
+        }
+        for l in [log::Level::Warn, log::Level::Error] {
+            assert!(stack_line_kept(&m("trouble_host::host", l)), "{l}");
+        }
     }
 
     #[test]

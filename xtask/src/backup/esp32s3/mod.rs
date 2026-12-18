@@ -1,15 +1,18 @@
 //! The ESP32-S3 backend of `cargo xtask backup | restore | recover`, over `espflash` on the
-//! board's USB-Serial-JTAG port.
+//! board's USB-Serial-JTAG port, or on the Heltec V3 its CP2102 USB-UART bridge.
 //!
-//! The board is found by its MAC address only (`--serial`, the by-id port), and every job starts
-//! by checking what `board-info` reports: an ESP32-S3, that MAC, and the layout's flash size.
+//! The board is found by its MAC address only (`--serial`, the by-id port); the Heltec V3, whose
+//! bridge's port name carries no MAC, also needs `--port`, its by-id path. Every job starts by
+//! checking what `board-info` reports: an ESP32-S3, that MAC, and the layout's flash size, and
+//! on the Heltec boards the embedded PSRAM of the chip's eFuse
+//! (`em_flashrules::esp_psram_check`).
 //!
 //! - **backup:** read the whole flash twice into a private scratch directory; the two reads must
 //!   agree. `full.bin` is that read, `bond.bin` and `lfs.bin` are cut from it. Then `board.txt`
 //!   (with `device=<MAC>`) and, last, the manifest. Then reset the board.
 //! - **restore:** verify a private copy of the backup, which must be for this board and, unless
 //!   `--clone-identity`, this node. Take a safety backup of the board as it is (stop if that
-//!   fails), write `full.bin` at 0 (with `--data-only`: `bond.bin`, then `lfs.bin`), read each
+//!   fails), write `full.bin` from 0 in chunks, erasing its long erased runs (see [`chunks`]) (with `--data-only`: `bond.bin`, then `lfs.bin`), read each
 //!   written window back and compare SHA-256, reset.
 //! - **recover:** as restore of `full.bin`, but erase the whole flash first and read all of it
 //!   back. There is no safety backup: run `backup` first.
@@ -17,6 +20,7 @@
 //! Nothing here writes outside the flash, and the only partial erase is of the bond store and
 //! `/lfs` ([`erase_data`], for `flash --erase-data`).
 
+mod chunks;
 pub mod espflash;
 #[cfg(test)]
 mod sim;
@@ -25,7 +29,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub use espflash::{ChipInfo, EspTool, Espflash, mac_arg, mac_colon, mac_hex, port_for};
+pub use espflash::{ChipInfo, EspTool, Espflash, mac_arg, mac_colon, mac_hex, port_for, uart_port};
 
 use super::args::{BackupCommand, RecoverImage};
 use super::hash::sha256_hex;
@@ -53,37 +57,87 @@ fn backup_names() -> Vec<&'static str> {
 /// of a chip that is not the one asked for.
 const LEFT: &str = "the board was left in its ROM loader; press its reset button";
 
-/// Checks what the board says it is: an ESP32-S3, with this MAC and the layout's flash size.
+/// Checks what the board says it is: an ESP32-S3, with this MAC and the layout's flash size,
+/// and on the boards that are checked against it, the PSRAM of the board (a PSRAM that could
+/// not be read only warns).
 ///
 /// # Errors
 ///
-/// The board does not answer, or it is not the board asked for. Nothing has been written then,
-/// and the board is left as it is (no reset).
+/// The board does not answer, or it is not the board asked for. Nothing has been written then.
+/// A board behind a USB-UART bridge is reset into its firmware (the reset writes nothing to the
+/// chip); one on its USB-Serial-JTAG port is left in its ROM loader.
 pub fn check_target(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6]) -> Result<ChipInfo> {
     let (_, size) = window(l, "full.bin")?;
     let info = tool.board_info()?;
+    match target_refusal(l, size, mac, &info) {
+        None => Ok(info),
+        Some(why) => Err(match tool.reset_refused() {
+            Ok(true) => Error::from(format!("{why}; the board was reset")),
+            Ok(false) => Error::from(format!("{why}; {LEFT}")),
+            Err(e) => Error::from(format!(
+                "{why}; also, the reset failed ({e}): press the reset button"
+            )),
+        }),
+    }
+}
+
+/// Why `info` is not the board `l` with this MAC and `size` bytes of flash, if it is not. Prints
+/// the warning of a PSRAM that was not read.
+fn target_refusal(l: &Layout, size: u32, mac: &[u8; 6], info: &ChipInfo) -> Option<String> {
+    use em_flashrules::PsramCheck;
     if info.chip != ESP32S3 {
-        return Err(Error::from(format!(
-            "the board is an {}, not an {ESP32S3}; {LEFT}",
-            info.chip
-        )));
+        return Some(format!("the board is an {}, not an {ESP32S3}", info.chip));
     }
     if info.mac != *mac {
-        return Err(Error::from(format!(
-            "the board reports MAC {}, not {}; {LEFT}",
+        return Some(format!(
+            "the board reports MAC {}, not {}",
             mac_colon(&info.mac),
             mac_colon(mac)
-        )));
+        ));
     }
     if info.flash_size != size {
-        return Err(Error::from(format!(
-            "the board has {} KiB of flash, a {} has {} KiB: is this the right board? {LEFT}",
+        return Some(format!(
+            "the board has {} KiB of flash, a {} has {} KiB: is this the right board?",
             info.flash_size / 1024,
             l.board,
             size / 1024
-        )));
+        ));
     }
-    Ok(info)
+    let spec = em_flashrules::board(l.board.name())?;
+    match em_flashrules::esp_psram_check(spec, info.psram) {
+        PsramCheck::NotChecked | PsramCheck::Match => None,
+        PsramCheck::Unread { expected } => {
+            eprintln!(
+                "warning: the chip's embedded PSRAM is unknown, so it was not checked against \
+                 {}'s ({}). What still stands is the flash size check (it tells an 8 MB board \
+                 such as the V3 from a 16 MB one such as the V4) and the image's own boot guard \
+                 (it halts the image only on a chip whose octal PSRAM does not fit it): make \
+                 sure this is a {}",
+                l.board,
+                expected.label(),
+                l.board
+            );
+            None
+        }
+        PsramCheck::Contradiction {
+            expected,
+            found,
+            looks_like,
+        } => {
+            let like = looks_like.map_or_else(
+                || "none of the Heltec boards".to_owned(),
+                |b| format!("a {b}"),
+            );
+            Some(format!(
+                "the chip reports {} in its eFuse, but a {} has {}: this looks like {like}, not \
+                 a {}. Nothing was written",
+                found.label(),
+                l.board,
+                expected.label(),
+                l.board
+            ))
+        }
+    }
 }
 
 /// Reads `len` bytes at `addr` through a new file in `dir`, which is removed again.
@@ -134,6 +188,7 @@ fn read_into(
     source: &str,
 ) -> Result<PathBuf> {
     let full = read_twice(tool, l, dir.scratch())?;
+    check_label(l, &full, mac)?;
     for name in FILES {
         let data = cut(l, &full, name)?;
         dir.stage(name, data)?;
@@ -289,24 +344,114 @@ pub struct RestoreRun<'a> {
 }
 
 /// Writes `name` of the verified backup and reads its window back. Returns an error that says
-/// which window differs. The read-back goes to `scratch`.
+/// which window differs. The read-back goes to `scratch`. `full.bin` goes in steps, see
+/// [`write_full`]; the data windows are written whole.
+/// `erased` says the flash was erased whole just before (`recover`), so erase steps are skipped.
 fn write_and_check(
     tool: &dyn EspTool,
     l: &Layout,
     v: &Verified,
     scratch: &Path,
     name: &str,
+    erased: bool,
 ) -> Result<()> {
     let (addr, len) = window(l, name)?;
-    let want = sha256_hex(&v.read(l, name)?);
-    tool.write_bin(addr, &v.path(name))?;
+    let image = v.read(l, name)?;
+    if name == "full.bin" {
+        write_full(tool, addr, &image, scratch, erased)?;
+    } else {
+        tool.write_bin(addr, &v.path(name))?;
+    }
     let back = read_window(tool, scratch, name, addr, len)?;
-    if sha256_hex(&back) != want {
+    if sha256_hex(&back) != sha256_hex(&image) {
+        let at = chunks::first_difference(&image, &back).map_or(String::new(), |d| {
+            format!(
+                " (first difference in the sector at {:#x})",
+                u64::from(addr) + d as u64
+            )
+        });
         return Err(Error::from(format!(
-            "{name} reads back differently from the backup"
+            "{name} reads back differently from the backup{at}"
         )));
     }
     eprintln!("{name}: written, read back, SHA-256 matches");
+    Ok(())
+}
+
+/// Writes the whole-flash `image` that starts at flash address `base`, by the plan of
+/// [`chunks::plan`]: runs of erased flash are erased, the rest is written in chunks, each from a
+/// private file in `scratch`. Nothing but the image's own window is touched, and the steps cover
+/// it all, so the flash then holds the image whatever it held before. With `erased` (the whole
+/// flash was just erased) the erase steps are skipped, as they would change nothing.
+///
+/// # Errors
+///
+/// A step fails. The error names the address range from the start of that step to the end of the
+/// image: that is what may not be written; everything before it is. The chip is left in its ROM
+/// loader with a mixed image, so the caller must not reset it. Running the same command again
+/// writes it all again.
+fn write_full(
+    tool: &dyn EspTool,
+    base: u32,
+    image: &[u8],
+    scratch: &Path,
+    erased: bool,
+) -> Result<()> {
+    let steps = chunks::plan(image);
+    let total = steps.len();
+    let to_u32 = |n: usize| {
+        u32::try_from(n).map_err(|_| Error::from("full.bin: a step is outside the address space"))
+    };
+    let file = scratch.join("chunk.write");
+    for (i, step) in steps.iter().enumerate() {
+        let (addr, len) = (base + to_u32(step.addr())?, to_u32(step.len())?);
+        let done = match *step {
+            chunks::Step::Erase { .. } if erased => continue,
+            chunks::Step::Erase { .. } => {
+                // The plan only erases what the image holds as 0xFF; check it once more, as an
+                // erase is the one step that destroys what is there.
+                if image[step.addr()..step.end()].iter().any(|b| *b != 0xFF) {
+                    return Err(Error::from(format!(
+                        "restore plan error: erase of {addr:#x} (+{len:#x}) over data; \
+                         nothing was erased"
+                    )));
+                }
+                tool.erase_blank(addr, len)
+            }
+            chunks::Step::Write { .. } => {
+                let data = &image[step.addr()..step.end()];
+                let _ = fs::remove_file(&file);
+                let written = write_private(&file, data).and_then(|()| tool.write_bin(addr, &file));
+                let _ = fs::remove_file(&file);
+                written
+            }
+        };
+        if let Err(e) = done {
+            return Err(Error::from(format!(
+                "{e} (step {} of {total}: {} {addr:#x}..{:#x}). Flash from {addr:#x} to {:#x} may \
+                 not be written, and the flash now holds a mix of old and new data. Do not reset \
+                 or unplug the board; run the same command again to finish",
+                i + 1,
+                if matches!(step, chunks::Step::Erase { .. }) {
+                    "erase"
+                } else {
+                    "write"
+                },
+                u64::from(addr) + u64::from(len),
+                u64::from(base) + image.len() as u64,
+            )));
+        }
+        eprintln!(
+            "step {} of {total}: {} {addr:#x}..{:#x}",
+            i + 1,
+            if matches!(step, chunks::Step::Erase { .. }) {
+                "erased"
+            } else {
+                "written"
+            },
+            u64::from(addr) + u64::from(len)
+        );
+    }
     Ok(())
 }
 
@@ -385,7 +530,7 @@ pub fn restore(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], run: &RestoreRun<'
         })?;
     }
     for name in names {
-        write_and_check(tool, l, &v, scratch.path(), name).map_err(|e| {
+        write_and_check(tool, l, &v, scratch.path(), name, false).map_err(|e| {
             Error::from(format!(
                 "restore stopped: {e}. Run the same command again to finish; the board as it \
                  was is in {}",
@@ -442,7 +587,7 @@ pub fn recover(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], run: &RecoverRun<'
     let scratch = private_in(run.dir)?;
     eprintln!("erasing the whole flash, then writing full.bin");
     tool.erase_flash()
-        .and_then(|()| write_and_check(tool, l, &v, scratch.path(), "full.bin"))
+        .and_then(|()| write_and_check(tool, l, &v, scratch.path(), "full.bin", true))
         .map_err(|e| {
             Error::from(format!(
                 "recover stopped: {e}. Run the same command again to finish"
@@ -551,21 +696,26 @@ pub struct FlashOpts<'a> {
     pub erase_data: bool,
     /// A verified full backup of this node.
     pub backup: Option<&'a Path>,
+    /// `--port`: the by-id port of a board behind a USB-UART bridge ([`needs_port`]).
+    pub port: Option<&'a Path>,
 }
 
 impl FlashOpts<'_> {
-    /// Whether any option was given.
+    /// Whether `--erase-data` or `--backup` was given.
     pub fn any(&self) -> bool {
         self.erase_data || self.backup.is_some()
     }
 
     /// The one place that says where these options belong: they are for the ESP32-S3 boards,
-    /// and `--erase-data` needs `--backup`.
+    /// `--erase-data` needs `--backup`, and `--port` is only for a bridge board.
     ///
     /// # Errors
     ///
-    /// An option is given for another chip, or `--erase-data` has no backup.
+    /// An option is given for another chip or board, or `--erase-data` has no backup.
     pub fn check_board(&self, board: Board) -> Result<()> {
+        if self.port.is_some() && !needs_port(board) {
+            check_port_arg(board, None, self.port)?;
+        }
         if self.any() && super::layout::layout(board).chip != ESP32S3 {
             return Err(Error::from(format!(
                 "--erase-data and --backup are for the ESP32-S3 boards, not {board}"
@@ -634,14 +784,18 @@ fn bin_prefix(board: Board) -> &'static str {
     match board {
         Board::XiaoEsp32s3 => "xiao_esp32s3",
         Board::Rak3112 => "rak3112",
+        Board::LilygoTdeck => "lilygo_tdeck",
+        Board::HeltecV3 => "heltec_v3",
+        Board::HeltecV4 => "heltec_v4",
+        Board::HeltecV4R8 => "heltec_v4r8",
         _ => "",
     }
 }
 
 /// Checks that `elf` is an ELF for the Xtensa and that it was built for `board`: its file name
-/// starts with the board's image prefix (`xiao_esp32s3_`, `rak3112_`; `bringup_esp` is for
-/// either). An image for the other board would pass every other check, since both have an
-/// ESP32-S3.
+/// starts with the board's image prefix (`xiao_esp32s3_`, `rak3112_`, `lilygo_tdeck_`;
+/// `bringup_esp` is for any). An image for another board would pass every other check, since
+/// all have an ESP32-S3.
 ///
 /// # Errors
 ///
@@ -717,6 +871,369 @@ fn otadata_window(l: &Layout, text: &str) -> Result<Option<(u32, u32)>> {
     Ok(found)
 }
 
+/// The project name the T-Deck images carry in their app descriptor (`fw-esp`'s
+/// `TDECK_PROJECT_NAME`). The RAK3112 has the same partition table, so the table check cannot
+/// tell the two boards apart; this name can.
+pub const TDECK_PROJECT: &str = "embermesh-tdeck-companion";
+/// The project name of the T-Deck images built before the descriptor carried the firmware
+/// version: a node flashed with one of those still counts as a T-Deck.
+pub const TDECK_PROJECT_LEGACY: &str = "lilygo-tdeck";
+/// The ESP-IDF app descriptor's magic word (the tests build descriptors).
+#[cfg(test)]
+const APP_DESC_MAGIC: u32 = 0xABCD_5432;
+/// Where the app descriptor sits in an app image (the tests build descriptors).
+#[cfg(test)]
+const APP_DESC_AT: usize = 0x20;
+/// Where the descriptor's 32-byte project name sits in the image (the tests build descriptors).
+#[cfg(test)]
+const PROJECT_AT: usize = APP_DESC_AT + 0x30;
+/// How much of an app slot is read to see its descriptor.
+const APP_HEAD_LEN: u32 = em_flashrules::ESP_APP_HEAD_LEN as u32;
+
+/// The rules of `board` in `em-flashrules`.
+fn rules_spec(board: Board) -> Result<&'static em_flashrules::BoardSpec> {
+    em_flashrules::board(board.name())
+        .ok_or_else(|| Error::from(format!("the flash rules do not know {board}")))
+}
+
+/// The other ESP32-S3 boards, of `l`'s flash size, whose own partition table `table` is (by its
+/// bond store and `/lfs` rows, as [`check_table`] compares them): an EmberMesh node of another
+/// board, such as a Heltec V3 (its own 8 MB table) read as a XIAO ESP32-S3. Boards that share a
+/// table (the RAK3112, the T-Deck, the Heltec V4 and V4-R8) list each other.
+fn other_boards_of_table(l: &Layout, table: &[u8]) -> Vec<Board> {
+    let size = window(l, "full.bin").ok();
+    Board::ALL
+        .into_iter()
+        .filter(|b| *b != l.board)
+        .filter(|b| {
+            let o = super::layout::layout(*b);
+            o.chip == ESP32S3
+                && window(o, "full.bin").ok() == size
+                && check_table(o, table) == TableVerdict::Ours
+        })
+        .collect()
+}
+
+/// The refusal for a node whose partition table is another board's (`others`, from
+/// [`other_boards_of_table`]) and whose active app is not marked for `l`'s board.
+fn other_table_error(l: &Layout, others: &[Board], mac: &[u8; 6], done: &str) -> Error {
+    let names: Vec<String> = others.iter().map(ToString::to_string).collect();
+    let first = others.first().map_or_else(String::new, ToString::to_string);
+    Error::from(format!(
+        "the node {} has the partition table of {} (its bond store and /lfs are where that \
+         board keeps them), not {}'s: it runs an EmberMesh image for another board. {done}. Name \
+         the board `{first}` in the command instead",
+        mac_colon(mac),
+        names.join(", "),
+        l.board,
+    ))
+}
+
+/// Whether `board` is reached through a USB-UART bridge (the Heltec V3's CP2102), and so needs
+/// `--port` besides `--serial`: the bridge's by-id name carries no MAC. Every other ESP32-S3
+/// board is found by the MAC in the by-id name of its own USB-Serial-JTAG port.
+pub fn needs_port(board: Board) -> bool {
+    board == Board::HeltecV3
+}
+
+/// The `--serial` and `--port` words that name the node `mac` of `board` in a command the user
+/// is told to run.
+fn node_args(board: Board, mac: &[u8; 6]) -> String {
+    if needs_port(board) {
+        format!(
+            "--serial {} --port /dev/serial/by-id/{}x_...",
+            mac_colon(mac),
+            espflash::CP210X_PREFIX
+        )
+    } else {
+        format!("--serial {}", mac_colon(mac))
+    }
+}
+
+/// Checks `--serial` and `--port` against the board, before anything is looked for: `--port` is
+/// only for a board behind a USB-UART bridge ([`needs_port`]), and such a board needs both.
+/// The port itself is checked by [`uart_port`] when the command runs.
+///
+/// # Errors
+///
+/// `--port` for another board, or a bridge board without `--serial` or `--port`.
+pub fn check_port_arg(board: Board, serial: Option<&str>, port: Option<&Path>) -> Result<()> {
+    if needs_port(board) {
+        if serial.is_none() || port.is_none() {
+            return Err(Error::from(format!(
+                "{board} needs both --serial <MAC> and --port /dev/serial/by-id/{}x_...: its USB \
+                 port is a CP2102 USB-UART bridge, whose name does not carry the MAC (it is \
+                 checked once the chip answers). Nothing was touched",
+                espflash::CP210X_PREFIX
+            )));
+        }
+    } else if port.is_some() {
+        return Err(Error::from(format!(
+            "--port is only for heltec-v3 (a CP2102 USB-UART bridge); {board} is found by \
+             --serial alone. Nothing was touched"
+        )));
+    }
+    Ok(())
+}
+
+/// The tool for the node `mac` of the board with layout `l`: on the board's USB-Serial-JTAG port
+/// found by the MAC, or on the checked bridge port `port` ([`needs_port`]).
+///
+/// # Errors
+///
+/// See [`check_port_arg`], [`port_for`] and [`uart_port`]; or the tool cannot be set up.
+fn open_tool(l: &'static Layout, mac: &[u8; 6], port: Option<&Path>) -> Result<Espflash> {
+    match port {
+        Some(p) if needs_port(l.board) => Espflash::over_uart(uart_port(p)?, l, *mac),
+        None if !needs_port(l.board) => Espflash::new(port_for(mac)?, l),
+        _ => Err(check_port_arg(l.board, Some(&mac_colon(mac)), port)
+            .err()
+            .unwrap_or_else(|| Error::from("--port does not fit this board"))),
+    }
+}
+
+/// One row of a binary ESP-IDF partition table: type, subtype, offset, size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TableRow {
+    kind: u8,
+    sub: u8,
+    addr: u32,
+    len: u32,
+}
+
+/// The rows of the binary partition table `table`, up to the first entry without the magic.
+fn table_rows(table: &[u8]) -> Vec<TableRow> {
+    table
+        .as_chunks::<ENTRY_LEN>()
+        .0
+        .iter()
+        .take_while(|e| e[..2] == ENTRY_MAGIC)
+        .map(|e| {
+            let word = |i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
+            TableRow {
+                kind: e[2],
+                sub: e[3],
+                addr: word(4),
+                len: word(8),
+            }
+        })
+        .collect()
+}
+
+/// The `otadata` row (`data`, subtype `ota`) of `rows`.
+fn otadata_row(rows: &[TableRow]) -> Option<TableRow> {
+    rows.iter().copied().find(|r| r.kind == 1 && r.sub == 0)
+}
+
+/// The OTA app slots (`app`, subtypes `ota_0`, `ota_1`, ...) of `rows`, in slot order.
+fn ota_slots(rows: &[TableRow]) -> Vec<TableRow> {
+    let mut slots: Vec<TableRow> = rows
+        .iter()
+        .copied()
+        .filter(|r| r.kind == 0 && (0x10..0x20).contains(&r.sub))
+        .collect();
+    slots.sort_by_key(|r| r.sub);
+    slots
+}
+
+/// The CRC the ESP-IDF bootloader keeps over an `otadata` entry's sequence number: CRC-32
+/// (reflected, polynomial 0xEDB88320) with initial value 0 and the result inverted, as the ROM's
+/// `crc32_le(u32::MAX, ..)`.
+fn otadata_crc(seq: u32) -> u32 {
+    let mut crc = 0u32;
+    for b in seq.to_le_bytes() {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// The sequence number of the usable `otadata` entry with the highest one, or `None` if neither
+/// entry is usable (blank, a wrong CRC, or an image the bootloader marked invalid or aborted).
+/// The entries are 32 bytes at the start of each of the two 4 KiB sectors of `otadata`.
+pub fn otadata_seq(otadata: &[u8]) -> Option<u32> {
+    [0usize, 0x1000]
+        .into_iter()
+        .filter_map(|at| otadata.get(at..at + 32))
+        .filter_map(|e| {
+            let word = |i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
+            let (seq, state, crc) = (word(0), word(24), word(28));
+            // ESP_OTA_IMG_INVALID (3) and ESP_OTA_IMG_ABORTED (4) are never booted.
+            let usable = seq != u32::MAX && !matches!(state, 3 | 4) && crc == otadata_crc(seq);
+            usable.then_some(seq)
+        })
+        .max()
+}
+
+/// The address of the app the bootloader starts, from the binary partition table `table` and
+/// the `otadata` bytes (`None` when the table has no `otadata`): the OTA slot the highest usable
+/// sequence number selects; with none, a `factory` app if there is one, else `ota_0`. `None` if
+/// the table has no app at all.
+fn active_app(table: &[u8], otadata: Option<&[u8]>) -> Option<u32> {
+    let rows = table_rows(table);
+    let slots = ota_slots(&rows);
+    if let (Some(seq), false) = (otadata.and_then(otadata_seq), slots.is_empty()) {
+        let i = (seq.wrapping_sub(1) as usize) % slots.len();
+        return Some(slots[i].addr);
+    }
+    rows.iter()
+        .find(|r| r.kind == 0 && r.sub == 0)
+        .or(slots.first())
+        .map(|r| r.addr)
+}
+
+/// The first bytes of the app a node starts: reads `otadata` (if the table has one) and the
+/// first bytes of the active slot. Empty if the table has no app (it reads as
+/// [`em_flashrules::AppBoard::None`]).
+fn node_app(tool: &dyn EspTool, scratch: &Path, table: &[u8]) -> Result<Vec<u8>> {
+    let otadata = match otadata_row(&table_rows(table)) {
+        Some(r) => Some(read_window(tool, scratch, "otadata", r.addr, r.len)?),
+        None => None,
+    };
+    let Some(addr) = active_app(table, otadata.as_deref()) else {
+        return Ok(Vec::new());
+    };
+    read_window(tool, scratch, "app", addr, APP_HEAD_LEN)
+}
+
+/// The T-Deck's manufacturer string, which every T-Deck image carries (from before the board
+/// marker too) and a RAK3112 image does not.
+const TDECK_NAME_IN_IMAGE: &[u8] = b"LilyGo T-Deck";
+
+/// The board label check of a backup or a restore's safety backup: `full` is the node's whole
+/// flash, `l` the board it is read as. On a node of ours (this board's partition table, or
+/// another ESP32-S3 board's) the active app's marker must not name another board. A node whose
+/// active app says `lilygo-tdeck` is a T-Deck; an unmarked one is a T-Deck only if its app holds
+/// the T-Deck's manufacturer string (an image from before the marker). A node with another
+/// board's table counts as that board's unless its app is marked for `l`'s board. A foreign node
+/// (no board's table) is read as asked: nothing on it says which board it is.
+///
+/// # Errors
+///
+/// A T-Deck read as another board, a node of ours that is not a T-Deck read as one, a node whose
+/// app is marked for another board, or a node with another board's table and no marker for this
+/// one.
+pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
+    let (ta, tl) = (TABLE_ADDR as usize, TABLE_LEN as usize);
+    let Some(table) = full.get(ta..ta + tl) else {
+        return Ok(());
+    };
+    let ours = check_table(l, table) == TableVerdict::Ours;
+    let others = if ours {
+        Vec::new()
+    } else {
+        other_boards_of_table(l, table)
+    };
+    if !ours && others.is_empty() {
+        return Ok(());
+    }
+    let otadata = otadata_row(&table_rows(table))
+        .and_then(|r| full.get(r.addr as usize..(r.addr + r.len) as usize));
+    let Some(addr) = active_app(table, otadata) else {
+        return Ok(());
+    };
+    let a = addr as usize;
+    let head = full.get(a..a + APP_HEAD_LEN as usize).unwrap_or(&[]);
+    let app = em_flashrules::esp_app_board(head);
+    let slot_len = table_rows(table)
+        .iter()
+        .find(|r| r.addr == addr)
+        .map_or(0, |r| r.len as usize);
+    let image = full.get(a..(a + slot_len).min(full.len())).unwrap_or(&[]);
+    let names_tdeck = image
+        .windows(TDECK_NAME_IN_IMAGE.len())
+        .any(|w| w == TDECK_NAME_IN_IMAGE);
+    let spec = rules_spec(l.board)?;
+    match app {
+        em_flashrules::AppBoard::Marked(m) if m != spec.alias && m != spec.name => {
+            Err(Error::from(format!(
+                "the node {} runs {} (app descriptor {}): read it as `{}`, not {}. Nothing was kept",
+                mac_colon(mac),
+                marked_image(m),
+                descriptor_names(m),
+                em_flashrules::board(m).map_or(m, |b| b.name),
+                l.board
+            )))
+        }
+        // Another board's table, and no marker for this board on the app: that board's node.
+        em_flashrules::AppBoard::Unmarked | em_flashrules::AppBoard::None if !ours => {
+            Err(other_table_error(l, &others, mac, "Nothing was kept"))
+        }
+        // An image from before the marker counts as a T-Deck's when it holds the T-Deck's name.
+        em_flashrules::AppBoard::Unmarked
+            if spec.marker_prefix.is_some() && !(spec.alias == "tdeck" && names_tdeck) =>
+        {
+            let what = if spec.alias == "tdeck" {
+                "a T-Deck's (no board marker, no T-Deck name in it; a RAK3112 has the same \
+                 partition table)"
+                    .to_owned()
+            } else {
+                format!("{}'s (no board marker for it)", l.board)
+            };
+            Err(Error::from(format!(
+                "the node {} runs an EmberMesh image that is not {what}: read it as its own \
+                 board. Nothing was kept",
+                mac_colon(mac)
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The project names a message gives as the marker of `alias`.
+fn descriptor_names(alias: &str) -> String {
+    if alias == "tdeck" {
+        format!("`{TDECK_PROJECT}` or `{TDECK_PROJECT_LEGACY}`")
+    } else {
+        "with a board marker".to_owned()
+    }
+}
+
+/// How a message names an image marked for `alias`.
+fn marked_image(alias: &str) -> String {
+    if alias == "tdeck" {
+        "a LilyGo T-Deck image".to_owned()
+    } else {
+        format!("an EmberMesh image marked for `{alias}`")
+    }
+}
+
+pub use em_flashrules::BoardGate;
+
+/// The board gate for an image for `board` onto a node of ours (the table check said so) whose
+/// active app starts with `app_head` ([`node_app`]); the rules are
+/// [`em_flashrules::esp_board_gate`].
+///
+/// # Errors
+///
+/// A node whose image is marked for another board gets an image for `board`: refused, backup or
+/// not (`E_ESP_OTHER_BOARD`).
+pub fn board_gate(board: Board, app_head: &[u8], mac: &[u8; 6]) -> Result<BoardGate> {
+    let node = em_flashrules::esp_app_board(app_head);
+    em_flashrules::esp_board_gate(rules_spec(board)?, node).map_err(|_| {
+        let marked = match node {
+            em_flashrules::AppBoard::Marked(m) => m,
+            _ => "",
+        };
+        // The board's canonical name, for the command to run instead.
+        let name = em_flashrules::board(marked).map_or(marked, |b| b.name);
+        Error::from(format!(
+            "the node {} runs {} (app descriptor {}): an image for {board} has another pin map \
+             and would drive the other board's bus wrongly. Nothing was touched. Flash it with \
+             `cargo xtask flash {name} ...`",
+            mac_colon(mac),
+            marked_image(marked),
+            descriptor_names(marked),
+        ))
+    })
+}
+
 /// Blanks `otadata` (every byte 0xFF) after the image was flashed, so the bootloader starts
 /// `ota_0`, where `espflash` wrote the image, whatever slot the node ran last or whatever an old
 /// image left in `otadata`; then reads it back. The chip stays in its ROM loader.
@@ -771,20 +1288,75 @@ pub fn flash_with(
         };
         let table = read_window(tool, scratch.path(), "table", TABLE_ADDR, TABLE_LEN)?;
         let verdict = check_table(l, &table);
-        if !opts.erase_data && verdict == TableVerdict::Ours {
+        // A node of ours (this board's table, or another ESP32-S3 board's): the app's descriptor
+        // says which board it is. Boards with one partition table between them are told apart
+        // only by it; a node with another board's table (a Heltec V3's, read as a XIAO
+        // ESP32-S3) is refused unless its app is marked for this board.
+        // Only the app the bootloader starts counts: a stale image in the other slot neither
+        // refuses nor passes the flash.
+        let others = if verdict == TableVerdict::Ours {
+            Vec::new()
+        } else {
+            other_boards_of_table(l, &table)
+        };
+        let mut gate = BoardGate::Pass;
+        if verdict == TableVerdict::Ours || !others.is_empty() {
+            let head = node_app(tool, scratch.path(), &table)?;
+            gate = board_gate(l.board, &head, mac)?;
+            if !others.is_empty()
+                && !matches!(
+                    em_flashrules::esp_app_board(&head),
+                    em_flashrules::AppBoard::Marked(_)
+                )
+            {
+                return Err(other_table_error(l, &others, mac, "Nothing was touched"));
+            }
+        }
+        let needs_backup = gate == BoardGate::NeedsBackup;
+        if !opts.erase_data && verdict == TableVerdict::Ours && !needs_backup {
             return Ok(false);
         }
         let Some(dir) = opts.backup else {
+            if needs_backup {
+                let (what, other) = if l.board == Board::LilygoTdeck {
+                    (
+                        "a LilyGo T-Deck image (a RAK3112's has the same partition table, as had \
+                         T-Deck images built before the marker)"
+                            .to_owned(),
+                        "a RAK3112",
+                    )
+                } else {
+                    (
+                        format!("an image for {} (no board marker for it)", l.board),
+                        "another board",
+                    )
+                };
+                return Err(Error::from(format!(
+                    "the node {} runs an EmberMesh image that is not marked as {what}: flashing \
+                     an image for {} onto {other} would drive its pins wrongly. Nothing was \
+                     touched. If this is a {}, back it up with \
+                     `cargo xtask backup {} {} <dir>`, then flash again with --backup <dir>",
+                    mac_colon(mac),
+                    l.board,
+                    if l.board == Board::LilygoTdeck {
+                        "T-Deck".to_owned()
+                    } else {
+                        l.board.to_string()
+                    },
+                    l.board,
+                    node_args(l.board, mac)
+                )));
+            }
             let TableVerdict::Foreign(why) = verdict else {
                 unreachable!("--erase-data has a backup")
             };
             return Err(Error::from(format!(
                 "the node {} runs a foreign image ({why}): flashing would put another layout over \
-                 its data. Nothing was touched. Back it up with `cargo xtask backup {} --serial \
-                 {} <dir>`, then flash again with --backup <dir>",
+                 its data. Nothing was touched. Back it up with `cargo xtask backup {} {} \
+                 <dir>`, then flash again with --backup <dir>",
                 mac_colon(mac),
                 l.board,
-                mac_colon(mac)
+                node_args(l.board, mac)
             )));
         };
         if let TableVerdict::Foreign(why) = &verdict {
@@ -794,7 +1366,7 @@ pub fn flash_with(
             );
         }
         let v = check_backup_for(l, dir, mac)?;
-        if matches!(verdict, TableVerdict::Foreign(_)) {
+        if matches!(verdict, TableVerdict::Foreign(_)) || needs_backup {
             // The backup must be of the node as it is now, not of an earlier image.
             let (a, n) = (TABLE_ADDR as usize, TABLE_LEN as usize);
             if v.read(l, "full.bin")?.get(a..a + n) != Some(&table[..]) {
@@ -815,10 +1387,10 @@ pub fn flash_with(
             let dir = opts.backup.map_or_else(String::new, |d| d.display().to_string());
             Error::from(format!(
                 "{e}. The bond store and /lfs were erased first: their data is in the backup {dir}. \
-                 Put it back with `cargo xtask restore {} --serial {} {dir} --data-only` once \
+                 Put it back with `cargo xtask restore {} {} {dir} --data-only` once \
                  the node runs an image of this layout, or `recover` for the whole flash",
                 l.board,
-                mac_colon(mac)
+                node_args(l.board, mac)
             ))
         } else {
             e
@@ -827,6 +1399,8 @@ pub fn flash_with(
     })?;
     // Only an image that is on the node gets here; a failed flash left otadata as it was. The
     // flash left the chip in its ROM loader, so no slot has run since: blank otadata, then reset.
+    // On the USB-Serial-JTAG port the reset clears FORCE_DOWNLOAD_BOOT first (`esptool
+    // write-mem`); behind a USB-UART bridge it is the EN-line reset alone, which clears it.
     if let Some((addr, len)) = otadata {
         blank_otadata(tool, addr, len).map_err(|e| {
             reset_after(
@@ -857,8 +1431,8 @@ pub fn flash_with(
 ///
 /// # Errors
 ///
-/// See [`flash_with`]; also a missing or bad `--serial`, a missing ELF or CSV, no port for the
-/// MAC, or no usable `espflash`.
+/// See [`flash_with`]; also a missing or bad `--serial` (or, on the Heltec V3, `--port`), a
+/// missing ELF or CSV, no port for the MAC, or no usable `espflash`.
 pub fn flash(
     root: &Path,
     board: Board,
@@ -870,6 +1444,7 @@ pub fn flash(
     if l.chip != ESP32S3 {
         return Err(Error::from(format!("{board} is not an ESP32-S3 board")));
     }
+    check_port_arg(board, serial, opts.port)?;
     let mac = serial_mac(serial)?;
     if !elf.is_file() {
         return Err(Error::from(format!("{} is not a file", elf.display())));
@@ -879,7 +1454,7 @@ pub fn flash(
     let elf = &fs::canonicalize(elf).map_err(|e| Error::from(format!("{}: {e}", elf.display())))?;
     let csv = crate::image::partition_csv(&root.join("fw-esp"), board)?;
     let csv = fs::canonicalize(&csv).map_err(|e| Error::from(format!("{}: {e}", csv.display())))?;
-    let tool = Espflash::new(port_for(&mac)?, l)?;
+    let tool = open_tool(l, &mac, opts.port)?;
     tool.check_version()?;
     install_signal_cleanup()?;
     flash_with(&tool, l, &mac, elf, &csv, opts)
@@ -983,11 +1558,9 @@ fn run_foreign_plan(
                     .get(from as usize..from as usize + len as usize)
                     .ok_or_else(|| Error::from("a write of the plan is outside the image"))?;
                 let tag = format!("foreign-{i}");
-                let file = scratch.join(format!("{tag}.bin"));
-                write_private(&file, data)?;
-                let written = tool.write_bin(addr, &file);
-                let _ = fs::remove_file(&file);
-                written?;
+                // In chunks, with the erased runs of the image erased: a merged image can be as
+                // long as the app slot (several MB), the case that timed out on a restore.
+                write_full(tool, addr, data, scratch, false)?;
                 let back = read_window(tool, scratch, &tag, addr, len)?;
                 if sha256_hex(&back) != sha256_hex(data) {
                     return Err(Error::from(format!(
@@ -1055,9 +1628,9 @@ pub fn flash_foreign_with(
             tool,
             Error::from(format!(
                 "flash --foreign stopped part-way: {e}. The node may not start. Put EmberMesh \
-                 back with `cargo xtask restore {} --serial {} {}`",
+                 back with `cargo xtask restore {} {} {}`",
                 l.board,
-                mac_colon(mac),
+                node_args(l.board, mac),
                 run.backup.display()
             )),
         )
@@ -1072,14 +1645,17 @@ pub fn flash_foreign_with(
     Ok(())
 }
 
-/// Flashes a foreign image to the ESP32-S3 `board` at the MAC `serial`, over `espflash`.
+/// Flashes a foreign image to the ESP32-S3 `board` at the MAC `serial` (and, on the Heltec V3,
+/// the bridge port `port`), over `espflash`.
 ///
 /// # Errors
 ///
-/// See [`flash_foreign_with`]; also a bad MAC, no port for it, or no usable `espflash`.
+/// See [`flash_foreign_with`]; also a bad MAC or `--port`, no port for it, or no usable
+/// `espflash`.
 pub fn flash_foreign(
     board: Board,
     serial: &str,
+    port: Option<&Path>,
     run: &ForeignRun<'_>,
     announce: &mut dyn FnMut(&em_flashrules::Verdict) -> Result<()>,
 ) -> Result<()> {
@@ -1087,8 +1663,9 @@ pub fn flash_foreign(
     if l.chip != ESP32S3 {
         return Err(Error::from(format!("{board} is not an ESP32-S3 board")));
     }
+    check_port_arg(board, Some(serial), port)?;
     let mac = mac_arg(serial)?;
-    let tool = Espflash::new(port_for(&mac)?, l)?;
+    let tool = open_tool(l, &mac, port)?;
     tool.check_version()?;
     install_signal_cleanup()?;
     flash_foreign_with(&tool, l, &mac, run, announce)
@@ -1152,17 +1729,14 @@ fn serial_mac(serial: Option<&str>) -> Result<[u8; 6]> {
 ///
 /// # Errors
 ///
-/// See [`backup`], [`restore`] and [`recover`]; also a missing or bad `--serial`, an option for
-/// another chip, no port for the MAC, or no usable `espflash`.
+/// See [`backup`], [`restore`] and [`recover`]; also a missing or bad `--serial` (or, on the
+/// Heltec V3, `--port`), an option for another chip, no port for the MAC, or no usable
+/// `espflash`.
 pub fn run(_root: &Path, l: &'static Layout, cmd: &BackupCommand) -> Result<()> {
+    check_port_arg(l.board, cmd.serial(), cmd.port())?;
     check_opts(l, cmd)?;
-    let serial = match cmd {
-        BackupCommand::Backup { serial, .. }
-        | BackupCommand::Restore { serial, .. }
-        | BackupCommand::Recover { serial, .. } => serial.as_deref(),
-    };
-    let mac = serial_mac(serial)?;
-    let tool = Espflash::new(port_for(&mac)?, l)?;
+    let mac = serial_mac(cmd.serial())?;
+    let tool = open_tool(l, &mac, cmd.port())?;
     tool.check_version()?;
     install_signal_cleanup()?;
     let allow_no_git = allow_no_git_from_env();
@@ -1292,7 +1866,9 @@ mod tests {
     use super::sim::{Call, SimEsp, noise};
     use super::*;
     use crate::backup::args;
-    use crate::backup::layout::{RAK3112, XIAO_S3};
+    use crate::backup::layout::{
+        HELTEC_V3, HELTEC_V4, HELTEC_V4R8, LILYGO_TDECK, RAK3112, XIAO_S3,
+    };
     use crate::backup::manifest::{board_text_from, make_manifest, verify_manifest};
     use crate::backup::safety::cleanup_under;
 
@@ -1382,6 +1958,7 @@ mod tests {
                         | Call::EraseFlash
                         | Call::EraseRegion(..)
                         | Call::EraseOtadata(..)
+                        | Call::EraseBlank(..)
                         | Call::FlashElf
                 )),
                 "{calls:?}"
@@ -1531,16 +2108,91 @@ mod tests {
         verify_manifest(&safety, &XIAO_S3).unwrap();
         assert!(fs::read(safety.join("full.bin")).unwrap() == changed);
         let calls = rig.sim.calls();
+        let n = calls.len();
         assert_eq!(
-            calls,
+            calls[..3],
             [
                 Call::BoardInfo,
                 Call::Read(0, 0x80_0000),
-                Call::Read(0, 0x80_0000),
-                Call::Write(0, 0x80_0000),
-                Call::Read(0, 0x80_0000),
-                Call::Reset,
+                Call::Read(0, 0x80_0000)
             ]
+        );
+        assert_eq!(calls[n - 2..], [Call::Read(0, 0x80_0000), Call::Reset]);
+        // Between them: chunked writes and erases of the erased runs, no whole-image write.
+        let steps = &calls[3..n - 2];
+        assert!(steps.len() > 1);
+        assert!(steps.iter().all(|c| match c {
+            Call::Write(_, len) => *len <= chunks::CHUNK as u32,
+            Call::EraseBlank(..) => true,
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn a_failed_chunk_names_what_is_not_written_and_a_rerun_finishes() {
+        let rig = Rig::new("restore-resume", &RAK3112, MAC);
+        let dir = rig.backup("b").unwrap();
+        let saved = rig.flash();
+        // The node changes in the head and in /lfs after the backup.
+        rig.sim.state().flash[0x10_0000..0x10_2000].fill(0x11);
+        rig.sim.state().flash[0xFA_1000..0xFA_2000].fill(0x22);
+        // A write that covers an address in the data window fails, as the timeout did.
+        rig.sim.state().fail_write_at = Some(0xFA_0000);
+        let e = err(rig.restore(&dir, false, false, "S1"));
+        assert!(e.contains("Timeout while running FlashDeflData"), "{e}");
+        assert!(
+            e.contains("write 0xf9c000..0x1000000") && e.contains("Flash from 0xf9c000"),
+            "{e}"
+        );
+        assert!(
+            e.contains("may not be written") && e.contains("Do not reset or unplug"),
+            "{e}"
+        );
+        assert!(e.contains("run the same command again to finish"), "{e}");
+        assert!(rig.sim.calls().last() != Some(&Call::Reset));
+        // Everything below the failed step is written; the rest is not.
+        assert!(rig.flash()[..0xF9_C000] == saved[..0xF9_C000]);
+        assert!(rig.flash() != saved);
+        // The same command again, with the fault gone, finishes: byte-exact.
+        rig.sim.state().fail_write_at = None;
+        rig.restore(&dir, false, false, "S2").unwrap();
+        assert!(rig.flash() == saved);
+    }
+
+    #[test]
+    fn a_failed_erase_step_is_named_and_a_rerun_finishes() {
+        let rig = Rig::new("restore-erase-fail", &RAK3112, MAC);
+        let dir = rig.backup("b").unwrap();
+        let saved = rig.flash();
+        // Stale data in an erased run of the backup.
+        rig.sim.state().flash[0x7E_8000..0x7E_9000].fill(0x33);
+        rig.sim.state().fail_write_at = Some(0x7E_8000);
+        let e = err(rig.restore(&dir, false, false, "S1"));
+        assert!(e.contains("erase 0x700000..0x800000"), "{e}");
+        assert!(
+            e.contains("Flash from 0x700000 to 0x1000000 may not be written"),
+            "{e}"
+        );
+        assert!(e.contains("Do not reset or unplug"), "{e}");
+        assert!(rig.sim.calls().last() != Some(&Call::Reset));
+        assert!(rig.flash()[..0x70_0000] == saved[..0x70_0000]);
+        assert!(rig.flash() != saved);
+        rig.sim.state().fail_write_at = None;
+        rig.restore(&dir, false, false, "S2").unwrap();
+        assert!(rig.flash() == saved);
+    }
+
+    #[test]
+    fn recover_skips_the_erase_steps_after_the_whole_flash_erase() {
+        let rig = Rig::new("recover-noerase", &RAK3112, MAC);
+        let dir = rig.backup("b").unwrap();
+        rig.sim.state().calls.clear();
+        rig.recover(&dir, false, "S0").unwrap();
+        assert!(
+            !rig.sim
+                .calls()
+                .iter()
+                .any(|c| matches!(c, Call::EraseBlank(..)))
         );
     }
 
@@ -1701,15 +2353,14 @@ mod tests {
         rig.sim.state().calls.clear();
         rig.recover(&dir, false, "S0").unwrap();
         assert!(rig.flash() == saved);
-        assert_eq!(
-            rig.sim.calls(),
-            [
-                Call::BoardInfo,
-                Call::EraseFlash,
-                Call::Write(0, 0x80_0000),
-                Call::Read(0, 0x80_0000),
-                Call::Reset
-            ]
+        let calls = rig.sim.calls();
+        let n = calls.len();
+        assert_eq!(calls[..2], [Call::BoardInfo, Call::EraseFlash]);
+        assert_eq!(calls[n - 2..], [Call::Read(0, 0x80_0000), Call::Reset]);
+        assert!(
+            calls[2..n - 2]
+                .iter()
+                .all(|c| matches!(c, Call::Write(..) | Call::EraseBlank(..)))
         );
         rig.sim.state().corrupt_writes = true;
         let e = err(rig.recover(&dir, false, "S0"));
@@ -1837,6 +2488,19 @@ mod tests {
             let e = &mut t[i * ENTRY_LEN..(i + 1) * ENTRY_LEN];
             e.fill(0);
             e[..2].copy_from_slice(&ENTRY_MAGIC);
+            // The type and subtype the firmware's tables give each row.
+            let (ty, sub) = match *label {
+                "nvs" => (1, 2),
+                "otadata" => (1, 0),
+                "phy_init" => (1, 1),
+                "ota_0" => (0, 0x10),
+                "ota_1" => (0, 0x11),
+                "factory" => (0, 0),
+                "lfs" => (1, 0x83),
+                _ => (1, 6),
+            };
+            e[2] = ty;
+            e[3] = sub;
             e[4..8].copy_from_slice(&off.to_le_bytes());
             e[8..12].copy_from_slice(&size.to_le_bytes());
             e[12..12 + label.len()].copy_from_slice(label.as_bytes());
@@ -1848,8 +2512,12 @@ mod tests {
     fn our_table(l: &Layout) -> Vec<u8> {
         let (ba, bl) = window(l, "bond.bin").unwrap();
         let (la, ll) = window(l, "lfs.bin").unwrap();
-        let (s0, s1) = if l.board == Board::Rak3112 {
+        // The 16 MB boards' slots are larger than the 8 MB boards'; the Heltec V3's 8 MB table
+        // fills its flash, the XIAO's stops at 4 MB.
+        let (s0, s1) = if window(l, "full.bin").unwrap().1 > 0x80_0000 {
             ((0x10000, 0x7C_6000), (0x7E_0000, 0x7B_C000))
+        } else if l.board == Board::HeltecV3 {
+            ((0x10000, 0x3C_6000), (0x3E_0000, 0x3B_C000))
         } else {
             ((0x10000, 0x1C_6000), (0x1E_0000, 0x1B_C000))
         };
@@ -1932,6 +2600,14 @@ mod tests {
                            ota_1,    app,  ota_1,     0x1E0000, 0x1BC000\n\
                            bonds,    data, undefined, 0x39C000, 0x4000\n\
                            lfs,      data, littlefs,  0x3A0000, 0x60000\n";
+    /// The partition CSV of the Heltec V3 (`fw-esp/partitions/heltec_v3.csv`).
+    const V3_CSV: &str = "nvs,      data, nvs,       0x9000,   0x4000\n\
+                          otadata,  data, ota,       0xD000,   0x2000\n\
+                          phy_init, data, phy,       0xF000,   0x1000\n\
+                          ota_0,    app,  ota_0,     0x10000,  0x3C6000\n\
+                          ota_1,    app,  ota_1,     0x3E0000, 0x3BC000\n\
+                          bonds,    data, undefined, 0x79C000, 0x4000\n\
+                          lfs,      data, littlefs,  0x7A0000, 0x60000\n";
     /// The partition CSV from before the OTA rows.
     const FACTORY_CSV: &str =
         "bonds, data, undefined, 0x39C000, 0x4000\nlfs, data, littlefs, 0x3A0000, 0x60000\n";
@@ -1966,12 +2642,16 @@ mod tests {
         let before = f.rig.flash();
         f.run(&FlashOpts::default()).unwrap();
         let calls = f.rig.sim.calls();
-        // The image is flashed first; only then is otadata erased, read back, and the board reset.
+        // On a node of ours the active app's descriptor is read (otadata, then the slot's head)
+        // for the board gate. The image is flashed first; only then is otadata
+        // erased, read back, and the board reset.
         assert_eq!(
             calls,
             [
                 Call::BoardInfo,
                 Call::Read(0x8000, 0x1000),
+                Call::Read(0xD000, 0x2000),
+                Call::Read(0x1_0000, APP_HEAD_LEN),
                 Call::FlashElf,
                 Call::EraseOtadata(0xD000, 0x2000),
                 Call::Read(0xD000, 0x2000),
@@ -1997,6 +2677,8 @@ mod tests {
             [
                 Call::BoardInfo,
                 Call::Read(0x8000, 0x1000),
+                Call::Read(0xD000, 0x2000),
+                Call::Read(0x1_0000, APP_HEAD_LEN),
                 Call::FlashElf,
                 Call::Reset
             ]
@@ -2012,9 +2694,11 @@ mod tests {
         f.rig.sim.state().flash[0x8000..0x9000].copy_from_slice(&old);
         f.run(&FlashOpts::default()).unwrap();
         let calls = f.rig.sim.calls();
+        // The old table has no otadata: the head of its one app is read.
         assert_eq!(
             calls[2..],
             [
+                Call::Read(0x1_0000, APP_HEAD_LEN),
                 Call::FlashElf,
                 Call::EraseOtadata(0xD000, 0x2000),
                 Call::Read(0xD000, 0x2000),
@@ -2088,6 +2772,7 @@ mod tests {
         f.run(&FlashOpts {
             erase_data: true,
             backup: Some(&mine),
+            port: None,
         })
         .unwrap();
         let calls = f.rig.sim.calls();
@@ -2220,6 +2905,7 @@ mod tests {
         let e = err(f.run(&FlashOpts {
             erase_data: false,
             backup: Some(&theirs),
+            port: None,
         }));
         assert!(e.contains("not a backup of"), "{e}");
         f.rig.no_writes();
@@ -2227,6 +2913,7 @@ mod tests {
         let e = err(f.run(&FlashOpts {
             erase_data: false,
             backup: Some(&f.rig.root),
+            port: None,
         }));
         assert!(e.contains("--backup"), "{e}");
         f.rig.no_writes();
@@ -2235,6 +2922,7 @@ mod tests {
         f.run(&FlashOpts {
             erase_data: false,
             backup: Some(&mine),
+            port: None,
         })
         .unwrap();
         assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
@@ -2246,6 +2934,7 @@ mod tests {
         let e = err(f.run(&FlashOpts {
             erase_data: true,
             backup: None,
+            port: None,
         }));
         assert!(e.contains("needs --backup"), "{e}");
         assert!(
@@ -2257,6 +2946,7 @@ mod tests {
         f.run(&FlashOpts {
             erase_data: true,
             backup: Some(&mine),
+            port: None,
         })
         .unwrap();
         let mut after = f.rig.flash();
@@ -2281,6 +2971,1014 @@ mod tests {
         );
         assert!(!calls.contains(&Call::EraseFlash));
         assert_eq!(calls.last(), Some(&Call::Reset));
+    }
+
+    /// The RAK3112's and the T-Deck's partition table (one file for both).
+    const SIXTEEN_MB_CSV: &str = include_str!("../../../../fw-esp/partitions/rak3112.csv");
+    /// Where that table puts `otadata`, `ota_0` and `ota_1`.
+    const OTADATA: usize = 0xD000;
+    const OTA0: usize = 0x1_0000;
+    const OTA1: usize = 0x7E_0000;
+
+    /// The first bytes of an app slot whose descriptor names `project`.
+    fn app_head(project: &str) -> Vec<u8> {
+        let mut h = vec![0u8; APP_HEAD_LEN as usize];
+        h[APP_DESC_AT..APP_DESC_AT + 4].copy_from_slice(&APP_DESC_MAGIC.to_le_bytes());
+        h[PROJECT_AT..PROJECT_AT + project.len()].copy_from_slice(project.as_bytes());
+        h
+    }
+
+    /// One 32-byte `otadata` entry: `seq`, state `state`, and a right or wrong CRC.
+    fn ota_entry(seq: u32, state: u32, good_crc: bool) -> [u8; 32] {
+        let mut e = [0xFFu8; 32];
+        e[..4].copy_from_slice(&seq.to_le_bytes());
+        e[24..28].copy_from_slice(&state.to_le_bytes());
+        let crc = otadata_crc(seq) ^ u32::from(!good_crc);
+        e[28..32].copy_from_slice(&crc.to_le_bytes());
+        e
+    }
+
+    /// `otadata` (two sectors) with `first` and `second` as its entries (`None`: blank).
+    fn otadata_of(first: Option<[u8; 32]>, second: Option<[u8; 32]>) -> Vec<u8> {
+        let mut d = vec![0xFFu8; 0x2000];
+        if let Some(e) = first {
+            d[..32].copy_from_slice(&e);
+        }
+        if let Some(e) = second {
+            d[0x1000..0x1020].copy_from_slice(&e);
+        }
+        d
+    }
+
+    /// A node of ours on a 16 MB board with layout `l`: `ota_0` holds an app named `ota0` and
+    /// `ota_1` one named `ota1` (or nothing), `otadata` is blank (so `ota_0` runs), and an ELF named
+    /// `elf` to flash with the 16 MB table.
+    fn rig16(
+        tag: &str,
+        l: &'static Layout,
+        elf: &str,
+        ota0: Option<&str>,
+        ota1: Option<&str>,
+    ) -> FlashRig {
+        let rig = Rig::new(tag, l, MAC);
+        {
+            let mut s = rig.sim.state();
+            let n = APP_HEAD_LEN as usize;
+            for (at, app) in [(OTA0, ota0), (OTA1, ota1)] {
+                match app {
+                    Some(p) => s.flash[at..at + n].copy_from_slice(&app_head(p)),
+                    None => s.flash[at..at + n].fill(0xFF),
+                }
+            }
+            s.flash[OTADATA..OTADATA + 0x2000].fill(0xFF);
+        }
+        let elf = rig.elf_in(elf);
+        let csv = rig.dir("t.csv");
+        fs::write(&csv, SIXTEEN_MB_CSV).unwrap();
+        FlashRig { rig, elf, csv }
+    }
+
+    impl FlashRig {
+        /// Makes `otadata` select slot `seq`'s (a valid entry with that sequence number).
+        fn select(&self, seq: u32) {
+            let d = otadata_of(Some(ota_entry(seq, 2, true)), None);
+            self.rig.sim.state().flash[OTADATA..OTADATA + 0x2000].copy_from_slice(&d);
+        }
+
+        /// Writes the T-Deck's manufacturer string into `ota_0`'s image (as every T-Deck image,
+        /// from before the board marker too, carries it).
+        fn name_tdeck_in_ota0(&self) {
+            let at = OTA0 + 0x1000;
+            self.rig.sim.state().flash[at..at + TDECK_NAME_IN_IMAGE.len()]
+                .copy_from_slice(TDECK_NAME_IN_IMAGE);
+        }
+    }
+
+    #[test]
+    fn slot_descriptors_are_read_by_magic_and_project_name() {
+        use em_flashrules::{AppBoard, esp_app_board};
+        let tdeck = AppBoard::Marked("tdeck");
+        assert_eq!(esp_app_board(&app_head(TDECK_PROJECT)), tdeck);
+        assert_eq!(esp_app_board(&app_head(TDECK_PROJECT_LEGACY)), tdeck);
+        // The marker xtask stamps is the one the rules read.
+        let spec = em_flashrules::board("tdeck").unwrap();
+        assert!(TDECK_PROJECT.starts_with(spec.marker_prefix.unwrap()));
+        assert_eq!(esp_app_board(&app_head("fw-esp")), AppBoard::Unmarked);
+        // The other EmberMesh images (a RAK3112 runs one of these) are not a T-Deck's.
+        for other in [
+            "embermesh-companion",
+            "embermesh-repeater",
+            "embermesh-bridge-espnow",
+            "embermesh-bringup",
+        ] {
+            assert_eq!(
+                esp_app_board(&app_head(other)),
+                AppBoard::Unmarked,
+                "{other}"
+            );
+        }
+        // A longer legacy name, and a name that is only the start of the marker, are other apps.
+        assert_eq!(
+            esp_app_board(&app_head("lilygo-tdeck2")),
+            AppBoard::Unmarked
+        );
+        assert_eq!(
+            esp_app_board(&app_head("embermesh-tdeck")),
+            AppBoard::Unmarked
+        );
+        // The marker is a prefix now (`embermesh-<alias>-<role>`): another role reads as marked.
+        assert_eq!(
+            esp_app_board(&app_head("embermesh-tdeck-companion2")),
+            tdeck
+        );
+        assert_eq!(
+            esp_app_board(&[0xFF; APP_HEAD_LEN as usize]),
+            AppBoard::None
+        );
+        let mut h = app_head(TDECK_PROJECT);
+        h[APP_DESC_AT] ^= 1;
+        assert_eq!(esp_app_board(&h), AppBoard::None);
+        // Too short to hold the name.
+        assert_eq!(
+            esp_app_board(&app_head(TDECK_PROJECT)[..PROJECT_AT]),
+            AppBoard::None
+        );
+        // The 16 MB boards (the RAK3112, the T-Deck, the V4 and the V4-R8) share one table; the
+        // two 8 MB boards (the XIAO and the V3) each have their own, and neither is the other's.
+        let names = |l: &Layout| other_boards_of_table(l, &our_table(l));
+        assert_eq!(names(&XIAO_S3), []);
+        assert_eq!(names(&HELTEC_V3), []);
+        assert_eq!(
+            other_boards_of_table(&XIAO_S3, &our_table(&HELTEC_V3)),
+            [Board::HeltecV3]
+        );
+        assert_eq!(
+            other_boards_of_table(&HELTEC_V3, &our_table(&XIAO_S3)),
+            [Board::XiaoEsp32s3]
+        );
+        assert_eq!(
+            names(&RAK3112),
+            [Board::LilygoTdeck, Board::HeltecV4, Board::HeltecV4R8]
+        );
+        assert_eq!(names(&HELTEC_V4).len(), 3);
+        // A 16 MB table on an 8 MB board's layout names no board, nor does a foreign table.
+        assert_eq!(other_boards_of_table(&XIAO_S3, &our_table(&RAK3112)), []);
+        assert_eq!(other_boards_of_table(&XIAO_S3, &[0xFF; 0x1000]), []);
+    }
+
+    #[test]
+    fn otadata_picks_the_highest_usable_sequence() {
+        // The CRC is the ROM's crc32_le(u32::MAX, ..) over the sequence number (as Python's
+        // zlib.crc32(data, 0xFFFFFFFF)).
+        assert_eq!(otadata_crc(1), 0x4743_989A);
+        assert_eq!(otadata_crc(2), 0x55F6_3774);
+        assert_eq!(otadata_seq(&otadata_of(None, None)), None);
+        assert_eq!(
+            otadata_seq(&otadata_of(Some(ota_entry(1, 2, true)), None)),
+            Some(1)
+        );
+        assert_eq!(
+            otadata_seq(&otadata_of(None, Some(ota_entry(2, 2, true)))),
+            Some(2)
+        );
+        let both = otadata_of(Some(ota_entry(3, 2, true)), Some(ota_entry(4, 0, true)));
+        assert_eq!(otadata_seq(&both), Some(4));
+        // A wrong CRC, an invalid or aborted image: not usable.
+        let bad = otadata_of(Some(ota_entry(3, 2, true)), Some(ota_entry(4, 2, false)));
+        assert_eq!(otadata_seq(&bad), Some(3));
+        for state in [3, 4] {
+            let d = otadata_of(Some(ota_entry(1, 2, true)), Some(ota_entry(2, state, true)));
+            assert_eq!(otadata_seq(&d), Some(1), "state {state}");
+        }
+        // The slot: sequence 1 is ota_0, 2 is ota_1, 3 is ota_0 again; none: ota_0.
+        let t = our_table(&RAK3112);
+        let pick = |d: Option<&[u8]>| active_app(&t, d);
+        assert_eq!(pick(None), Some(OTA0 as u32));
+        assert_eq!(pick(Some(&otadata_of(None, None))), Some(OTA0 as u32));
+        for (seq, want) in [(1, OTA0), (2, OTA1), (3, OTA0)] {
+            let d = otadata_of(Some(ota_entry(seq, 2, true)), None);
+            assert_eq!(pick(Some(&d)), Some(want as u32), "seq {seq}");
+        }
+    }
+
+    #[test]
+    fn an_image_for_another_board_is_refused_on_a_tdeck() {
+        // A RAK3112 image onto a node whose running app says T-Deck: refused.
+        let f = rig16(
+            "tdk-rak",
+            &RAK3112,
+            "rak3112_repeater.elf",
+            Some(TDECK_PROJECT),
+            None,
+        );
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("LilyGo T-Deck image") && e.contains("lilygo-tdeck"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        // ... and it cannot be backed up as a RAK3112 either (so no backup lets the flash by).
+        let e = err(f.rig.backup("mine"));
+        assert!(e.contains("read it") && e.contains("lilygo-tdeck"), "{e}");
+        // When otadata selects the T-Deck image in ota_1, the same.
+        let f = rig16(
+            "tdk-rak1",
+            &RAK3112,
+            "rak3112_repeater.elf",
+            Some("fw-esp"),
+            Some(TDECK_PROJECT),
+        );
+        f.select(2);
+        assert!(err(f.run(&FlashOpts::default())).contains("LilyGo T-Deck image"));
+        f.rig.no_writes();
+        // A stale T-Deck image in the slot that does not run does not refuse the flash.
+        let f = rig16(
+            "tdk-rak2",
+            &RAK3112,
+            "rak3112_repeater.elf",
+            Some("fw-esp"),
+            Some(TDECK_PROJECT),
+        );
+        f.run(&FlashOpts::default()).unwrap();
+        assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
+    }
+
+    #[test]
+    fn a_tdeck_image_onto_an_unmarked_node_needs_its_backup() {
+        // A T-Deck image onto a node of ours whose running app is not marked (a T-Deck image
+        // from before the marker here): only with a current backup of that node.
+        let f = rig16(
+            "rak-tdk",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            Some("fw-esp"),
+            None,
+        );
+        f.name_tdeck_in_ota0();
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("not marked") && e.contains("--backup"), "{e}");
+        f.rig.no_writes();
+        // A backup of another node does not do.
+        let other = Rig::new("rak-tdk-o", &LILYGO_TDECK, OTHER);
+        let theirs = other.backup("b").unwrap();
+        let e = err(f.run(&FlashOpts {
+            erase_data: false,
+            backup: Some(&theirs),
+            port: None,
+        }));
+        assert!(e.contains("not a backup of"), "{e}");
+        f.rig.no_writes();
+        let mine = f.rig.backup("mine").unwrap();
+        f.run(&FlashOpts {
+            erase_data: false,
+            backup: Some(&mine),
+            port: None,
+        })
+        .unwrap();
+        assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
+        // A marked T-Deck image in the slot that does not run does not count.
+        let f = rig16(
+            "rak-tdk-s",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            Some("fw-esp"),
+            Some(TDECK_PROJECT),
+        );
+        assert!(err(f.run(&FlashOpts::default())).contains("not marked"));
+        f.rig.no_writes();
+        // An empty node of ours (no app descriptor) is not marked either.
+        let f = rig16(
+            "rak-tdk-e",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            None,
+            None,
+        );
+        assert!(err(f.run(&FlashOpts::default())).contains("not marked"));
+        f.rig.no_writes();
+    }
+
+    #[test]
+    fn a_rak3112_cannot_be_backed_up_as_a_tdeck() {
+        // An unmarked node of ours without the T-Deck's name in its image is a RAK3112.
+        let f = rig16(
+            "bk-rak",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            Some("fw-esp"),
+            None,
+        );
+        let e = err(f.rig.backup("b"));
+        assert!(
+            e.contains("not a T-Deck") && e.contains("Nothing was kept"),
+            "{e}"
+        );
+        assert!(!f.rig.dir("b").join("full.bin").exists());
+        // The same node read as a RAK3112 is fine.
+        let r = rig16(
+            "bk-rak2",
+            &RAK3112,
+            "rak3112_repeater.elf",
+            Some("fw-esp"),
+            None,
+        );
+        r.rig.backup("b").unwrap();
+        // A pre-marker T-Deck image (the T-Deck name in it) may be read as a T-Deck.
+        f.name_tdeck_in_ota0();
+        f.rig.backup("b2").unwrap();
+        // A foreign node (another table) is read as asked.
+        let g = rig16(
+            "bk-foreign",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            Some("fw-esp"),
+            None,
+        );
+        g.rig.sim.state().flash[0x8000..0x9000].fill(0xFF);
+        g.rig.backup("b").unwrap();
+    }
+
+    #[test]
+    fn matching_boards_flash_as_before() {
+        // A T-Deck image onto a T-Deck: no backup needed. Only the running slot is read.
+        let f = rig16(
+            "tdk-tdk",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            Some(TDECK_PROJECT),
+            None,
+        );
+        f.run(&FlashOpts::default()).unwrap();
+        let calls = f.rig.sim.calls();
+        assert_eq!(
+            calls[..4],
+            [
+                Call::BoardInfo,
+                Call::Read(0x8000, 0x1000),
+                Call::Read(OTADATA as u32, 0x2000),
+                Call::Read(OTA0 as u32, APP_HEAD_LEN),
+            ],
+            "{calls:?}"
+        );
+        assert_eq!(calls.last(), Some(&Call::Reset));
+        // After an OTA into ota_1, that slot is the one read.
+        let f = rig16(
+            "tdk-tdk1",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            None,
+            Some(TDECK_PROJECT),
+        );
+        f.select(2);
+        f.run(&FlashOpts::default()).unwrap();
+        assert!(
+            f.rig
+                .sim
+                .calls()
+                .contains(&Call::Read(OTA1 as u32, APP_HEAD_LEN))
+        );
+        // A RAK3112 image onto a RAK3112 (an app that is not a T-Deck's, or none).
+        for ota0 in [Some("fw-esp"), None] {
+            let f = rig16("rak-rak", &RAK3112, "rak3112_repeater.elf", ota0, None);
+            f.run(&FlashOpts::default()).unwrap();
+            assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
+        }
+    }
+
+    #[test]
+    fn the_legacy_and_the_current_tdeck_names_both_mark_a_tdeck() {
+        for (i, name) in [TDECK_PROJECT, TDECK_PROJECT_LEGACY]
+            .into_iter()
+            .enumerate()
+        {
+            // A T-Deck image onto a T-Deck running either name: no backup needed.
+            let f = rig16(
+                &format!("both-tdk-{i}"),
+                &LILYGO_TDECK,
+                "lilygo_tdeck_companion.elf",
+                Some(name),
+                None,
+            );
+            f.run(&FlashOpts::default()).unwrap();
+            assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset), "{name}");
+            // It backs up as a T-Deck.
+            let f = rig16(
+                &format!("both-tdk-b{i}"),
+                &LILYGO_TDECK,
+                "lilygo_tdeck_companion.elf",
+                Some(name),
+                None,
+            );
+            f.rig.backup("b").unwrap();
+            // A RAK3112 image onto it is refused, and it cannot be backed up as a RAK3112.
+            let f = rig16(
+                &format!("both-rak-{i}"),
+                &RAK3112,
+                "rak3112_repeater.elf",
+                Some(name),
+                None,
+            );
+            let e = err(f.run(&FlashOpts::default()));
+            assert!(e.contains("LilyGo T-Deck image"), "{name}: {e}");
+            f.rig.no_writes();
+            assert!(err(f.rig.backup("b")).contains("read it"), "{name}");
+        }
+        // A RAK3112 running a current EmberMesh image (`embermesh-<role>`) is not a T-Deck: a
+        // T-Deck image onto it needs its backup, and it cannot be backed up as a T-Deck ...
+        let f = rig16(
+            "both-new-rak",
+            &LILYGO_TDECK,
+            "lilygo_tdeck_companion.elf",
+            Some("embermesh-repeater"),
+            None,
+        );
+        assert!(err(f.run(&FlashOpts::default())).contains("not marked"));
+        f.rig.no_writes();
+        assert!(err(f.rig.backup("b")).contains("not a T-Deck"));
+        // ... but a RAK3112 image flashes onto it as before.
+        let r = rig16(
+            "both-new-rak2",
+            &RAK3112,
+            "rak3112_repeater.elf",
+            Some("embermesh-companion"),
+            None,
+        );
+        r.run(&FlashOpts::default()).unwrap();
+        assert_eq!(r.rig.sim.calls().last(), Some(&Call::Reset));
+    }
+
+    /// The Heltec V4 and V4-R8 share the RAK3112's table and tell themselves apart by the app
+    /// descriptor's marker: each refuses the other's node, and an image name for one is not an
+    /// image for the other (`heltec_v4_` against `heltec_v4r8_`).
+    #[test]
+    fn the_heltec_v4_and_v4r8_refuse_each_others_images() {
+        // A V4 image onto a node that runs a V4-R8 image: refused, backup or not.
+        let f = rig16(
+            "hv4-on-r8",
+            &HELTEC_V4,
+            "heltec_v4_repeater.elf",
+            Some("embermesh-hv4r8-repeater"),
+            None,
+        );
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("marked for `hv4r8`") && e.contains("cargo xtask flash heltec-v4r8"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        // ... and the V4-R8's node cannot be backed up as a V4.
+        assert!(err(f.rig.backup("b")).contains("read it"));
+        // The other way round.
+        let f = rig16(
+            "hr8-on-v4",
+            &HELTEC_V4R8,
+            "heltec_v4r8_repeater.elf",
+            Some("embermesh-hv4-companion"),
+            None,
+        );
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("cargo xtask flash heltec-v4 "), "{e}");
+        f.rig.no_writes();
+        // A RAK3112 or T-Deck node is refused the same way.
+        let f = rig16(
+            "hv4-on-tdeck",
+            &HELTEC_V4,
+            "heltec_v4_repeater.elf",
+            Some(TDECK_PROJECT),
+            None,
+        );
+        assert!(err(f.run(&FlashOpts::default())).contains("cargo xtask flash lilygo-tdeck"));
+        f.rig.no_writes();
+        // Onto a node that runs its own marked image, it flashes.
+        let f = rig16(
+            "hv4-on-hv4",
+            &HELTEC_V4,
+            "heltec_v4_repeater.elf",
+            Some("embermesh-hv4-repeater"),
+            None,
+        );
+        f.run(&FlashOpts::default()).unwrap();
+        assert_eq!(f.rig.sim.calls().last(), Some(&Call::Reset));
+        // Onto a node with an unmarked image of ours (a RAK3112's), only with its backup.
+        let f = rig16(
+            "hv4-on-rak",
+            &HELTEC_V4R8,
+            "heltec_v4r8_repeater.elf",
+            Some("embermesh-repeater"),
+            None,
+        );
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("not marked") && e.contains("heltec-v4r8") && e.contains("--backup"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        // Image names: `heltec_v4_` is not a prefix of `heltec_v4r8_...`.
+        let rig = Rig::new("hv4-elf", &HELTEC_V4, MAC);
+        let elf = rig.elf_in("heltec_v4r8_repeater.elf");
+        assert!(err(check_elf(Board::HeltecV4, &elf)).contains("not an image for heltec-v4"));
+        check_elf(Board::HeltecV4R8, &elf).unwrap();
+        check_elf(Board::HeltecV4, &rig.elf_in("heltec_v4_kiss.elf")).unwrap();
+        assert!(err(check_elf(Board::Rak3112, &elf)).contains("not an image for rak3112"));
+    }
+
+    /// A `--port` that cannot exist on any machine: the tests never reach a real port.
+    const NO_PORT: &str = "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_\
+                           Controller_EMBERMESH_TEST_NONEXISTENT-if00-port0";
+
+    /// The Heltec V3 needs `--serial` and `--port`; `--port` is refused for every other board.
+    /// Both refusals come before any port is looked for.
+    #[test]
+    fn the_heltec_v3_needs_serial_and_port_and_no_other_board_takes_a_port() {
+        let port = Some(Path::new(NO_PORT));
+        let mac = Some("aa:bb:cc:dd:ee:ff");
+        check_port_arg(Board::HeltecV3, mac, port).unwrap();
+        for (serial, port) in [(mac, None), (None, port), (None, None)] {
+            let e = err(check_port_arg(Board::HeltecV3, serial, port));
+            assert!(
+                e.contains("needs both --serial <MAC> and --port")
+                    && e.contains("usb-Silicon_Labs_CP210")
+                    && e.contains("Nothing was touched"),
+                "{e}"
+            );
+        }
+        for b in Board::ALL.into_iter().filter(|b| *b != Board::HeltecV3) {
+            assert!(!needs_port(b), "{b}");
+            check_port_arg(b, mac, None).unwrap();
+            check_port_arg(b, None, None).unwrap();
+            let e = err(check_port_arg(b, mac, port));
+            assert!(e.contains("--port is only for heltec-v3"), "{b}: {e}");
+            let opts = FlashOpts {
+                port,
+                ..FlashOpts::default()
+            };
+            assert!(
+                err(opts.check_board(b)).contains("--port is only for heltec-v3"),
+                "{b}"
+            );
+        }
+        assert!(needs_port(Board::HeltecV3));
+        // A command the user is told to run names the port for the V3 only.
+        assert!(node_args(Board::HeltecV3, &MAC).contains("--port /dev/serial/by-id/"));
+        assert!(!node_args(Board::HeltecV4, &MAC).contains("--port"));
+    }
+
+    /// Every entry point refuses a V3 without `--port` (and a native board with one) before a
+    /// port is looked for or the board is contacted.
+    #[test]
+    fn every_entry_point_checks_the_port_first() {
+        let root = Path::new("/");
+        const WHY: &str = "needs both --serial <MAC> and --port";
+        let elf = Path::new("heltec_v3_repeater.elf");
+        let e = err(flash(
+            root,
+            Board::HeltecV3,
+            elf,
+            Some("aa:bb:cc:dd:ee:ff"),
+            &FlashOpts::default(),
+        ));
+        assert!(e.contains(WHY), "{e}");
+        // With no serial either: the port refusal names both.
+        let e = err(flash(
+            root,
+            Board::HeltecV3,
+            elf,
+            None,
+            &FlashOpts::default(),
+        ));
+        assert!(e.contains(WHY), "{e}");
+        // A native board with a port.
+        let with_port = FlashOpts {
+            port: Some(Path::new(NO_PORT)),
+            ..FlashOpts::default()
+        };
+        for b in [Board::HeltecV4, Board::HeltecV4R8, Board::XiaoEsp32s3] {
+            let e = err(flash(root, b, elf, Some("aa:bb:cc:dd:ee:ff"), &with_port));
+            assert!(e.contains("--port is only for heltec-v3"), "{b}: {e}");
+        }
+        // A foreign image.
+        let foreign = ForeignRun {
+            spec: em_flashrules::board("heltec-v3").unwrap(),
+            image: &[],
+            given: &[],
+            backup: Path::new("/nonexistent-backup-dir"),
+        };
+        let e = err(flash_foreign(
+            Board::HeltecV3,
+            "aa:bb:cc:dd:ee:ff",
+            None,
+            &foreign,
+            &mut |_| Ok(()),
+        ));
+        assert!(e.contains(WHY), "{e}");
+        let e = err(flash_foreign(
+            Board::HeltecV4,
+            "aa:bb:cc:dd:ee:ff",
+            Some(Path::new(NO_PORT)),
+            &ForeignRun {
+                spec: em_flashrules::board("heltec-v4").unwrap(),
+                ..foreign
+            },
+            &mut |_| Ok(()),
+        ));
+        assert!(e.contains("--port is only for heltec-v3"), "{e}");
+        // Backup, restore and recover: the parse refuses a V3 without --port...
+        for sub in ["backup", "restore", "recover"] {
+            let words = "hv3 /nonexistent-backup-dir --serial 02:00:00:00:00:01";
+            let e = args::parse(sub, words.split_whitespace().map(String::from)).unwrap_err();
+            assert!(e.contains(WHY), "{sub}: {e}");
+            let words =
+                format!("hv4 /nonexistent-backup-dir --serial 02:00:00:00:00:01 --port {NO_PORT}");
+            let e = args::parse(sub, words.split_whitespace().map(String::from)).unwrap_err();
+            assert!(e.contains("--port is only for heltec-v3"), "{sub}: {e}");
+            // ... and with one, the run stops at the port, which does not exist.
+            let words =
+                format!("hv3 /nonexistent-backup-dir --serial 02:00:00:00:00:01 --port {NO_PORT}");
+            let c = args::parse(sub, words.split_whitespace().map(String::from)).unwrap();
+            assert_eq!(c.port(), Some(Path::new(NO_PORT)));
+            let e = err(run(root, &HELTEC_V3, &c));
+            assert!(e.contains("is the board plugged in?"), "{sub}: {e}");
+        }
+    }
+
+    /// A V3 rig: the V3's own table behind a UART bridge, the chip an ESP32-S3FN8 (no PSRAM).
+    fn v3_rig(tag: &str) -> Rig {
+        let rig = Rig::new(tag, &HELTEC_V3, MAC);
+        {
+            let mut s = rig.sim.state();
+            s.uart = true;
+            s.info.psram = Some(em_flashrules::EmbeddedPsram::Absent);
+        }
+        rig
+    }
+
+    /// Over a UART bridge a refused board is reset (that reset writes nothing to the chip) and
+    /// nothing is read or written; on the chip's own USB-Serial-JTAG port it is left in its ROM
+    /// loader, as before.
+    #[test]
+    fn a_refused_v3_is_reset_and_nothing_is_read() {
+        use em_flashrules::EmbeddedPsram as P;
+        type Tamper = fn(&mut super::sim::State);
+        let cases: [(&str, Tamper, &str); 6] = [
+            ("chip", |s| s.info.chip = "ESP32".into(), "not an ESP32-S3"),
+            ("mac", |s| s.info.mac[0] ^= 1, "reports MAC"),
+            ("size", |s| s.info.flash_size = 0x100_0000, "16384 KiB"),
+            (
+                "octal",
+                |s| s.info.psram = Some(P::Octal8M),
+                "looks like a heltec-v4r8",
+            ),
+            (
+                "quad",
+                |s| s.info.psram = Some(P::Quad2M),
+                "looks like a heltec-v4",
+            ),
+            (
+                "odd",
+                |s| s.info.psram = Some(P::Octal16M),
+                "none of the Heltec boards",
+            ),
+        ];
+        for (tag, tamper, want) in cases {
+            let rig = v3_rig(&format!("v3r-{tag}"));
+            tamper(&mut rig.sim.state());
+            let e = err(rig.backup("b"));
+            assert!(
+                e.contains(want) && e.contains("the board was reset"),
+                "{tag}: {e}"
+            );
+            assert_eq!(rig.sim.calls(), [Call::BoardInfo, Call::Reset], "{tag}");
+            assert!(!rig.dir("b").exists());
+        }
+        // A failing reset is reported with the refusal.
+        let rig = v3_rig("v3r-rf");
+        {
+            let mut s = rig.sim.state();
+            s.info.psram = Some(P::Quad2M);
+            s.reset_fails = true;
+        }
+        let e = err(rig.backup("b"));
+        assert!(
+            e.contains("looks like a heltec-v4") && e.contains("the reset failed"),
+            "{e}"
+        );
+        // The same refusal on the USB-Serial-JTAG port (the V4) leaves the board alone.
+        let rig = Rig::new("v4r-oct", &HELTEC_V4, MAC);
+        rig.sim.state().info.psram = Some(P::Octal8M);
+        let e = err(rig.backup("b"));
+        assert!(
+            e.contains("looks like a heltec-v4r8") && e.contains("left in its ROM loader"),
+            "{e}"
+        );
+        assert_eq!(rig.sim.calls(), [Call::BoardInfo]);
+    }
+
+    /// The V3 backs up, restores and flashes like the other boards once the chip is its own.
+    #[test]
+    fn the_v3_works_behind_its_bridge() {
+        let rig = v3_rig("v3ok");
+        let dir = rig.backup("b").unwrap();
+        verify_manifest(&dir, &HELTEC_V3).unwrap();
+        rig.restore(&dir, true, false, "20261218T000000Z").unwrap();
+        assert_eq!(rig.sim.calls().last(), Some(&Call::Reset));
+        // A PSRAM that was not read only warns.
+        let rig = v3_rig("v3unread");
+        rig.sim.state().info.psram = None;
+        rig.backup("b").unwrap();
+        // Flashing a V3 image over the V3's own marked image.
+        let f = FlashRig {
+            elf: Rig::elf_in(&rig, "heltec_v3_repeater.elf"),
+            csv: {
+                let c = rig.dir("t.csv");
+                fs::write(&c, V3_CSV).unwrap();
+                c
+            },
+            rig,
+        };
+        {
+            let mut s = f.rig.sim.state();
+            let n = APP_HEAD_LEN as usize;
+            s.flash[OTA0..OTA0 + n].copy_from_slice(&app_head("embermesh-hv3-repeater"));
+            s.flash[0xD000..0xF000].fill(0xFF);
+        }
+        f.run(&FlashOpts::default()).unwrap();
+        let calls = f.rig.sim.calls();
+        assert!(calls.contains(&Call::FlashElf), "{calls:?}");
+        assert_eq!(calls.last(), Some(&Call::Reset));
+    }
+
+    /// A XIAO rig whose `ota_0` holds an app named `project` (blank `otadata`, so it runs), and
+    /// a XIAO image to flash with the XIAO's table.
+    fn xiao_rig_running(tag: &str, project: &str) -> FlashRig {
+        let rig = Rig::new(tag, &XIAO_S3, MAC);
+        {
+            let mut s = rig.sim.state();
+            let n = APP_HEAD_LEN as usize;
+            s.flash[OTA0..OTA0 + n].copy_from_slice(&app_head(project));
+            s.flash[0xD000..0xF000].fill(0xFF);
+        }
+        let elf = rig.elf_in("xiao_esp32s3_repeater.elf");
+        let csv = rig.dir("t.csv");
+        fs::write(&csv, OTA_CSV).unwrap();
+        FlashRig { rig, elf, csv }
+    }
+
+    /// A node with the XIAO's table that runs a V3 image (a V3 flashed before it had a table of
+    /// its own): a XIAO image onto it is refused, backup or not, and it cannot be backed up as a
+    /// XIAO.
+    #[test]
+    fn a_xiao_image_is_refused_on_a_node_marked_for_the_v3() {
+        let f = xiao_rig_running("xiao-on-hv3", "embermesh-hv3-repeater");
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("marked for `hv3`") && e.contains("cargo xtask flash heltec-v3"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        // With a backup too (the refusal comes before the backup is looked at).
+        let dir = f.rig.dir("any-backup");
+        fs::create_dir_all(&dir).unwrap();
+        let opts = FlashOpts {
+            backup: Some(&dir),
+            ..FlashOpts::default()
+        };
+        assert!(err(f.run(&opts)).contains("marked for `hv3`"));
+        f.rig.no_writes();
+        // The backup is refused by the label check, and so is the label check itself.
+        let e = err(f.rig.backup("b"));
+        assert!(e.contains("read it as `heltec-v3`"), "{e}");
+        let full = f.rig.flash();
+        let e = err(check_label(&XIAO_S3, &full, &MAC));
+        assert!(e.contains("read it as `heltec-v3`"), "{e}");
+        // The gate alone says the same.
+        let head = app_head("embermesh-hv3-companion");
+        assert!(err(board_gate(Board::XiaoEsp32s3, &head, &MAC)).contains("heltec-v3"));
+    }
+
+    /// A rig read as `l` whose flash has `table_l`'s partition table and an `ota_0` app named
+    /// `project` (blank `otadata`, so it runs), with an image `elf` and the CSV `csv` to flash.
+    fn rig_on_table(
+        tag: &str,
+        l: &'static Layout,
+        table_l: &Layout,
+        project: &str,
+        elf: &str,
+        csv: &str,
+    ) -> FlashRig {
+        let rig = Rig::new(tag, l, MAC);
+        {
+            let mut s = rig.sim.state();
+            s.flash[0x8000..0x9000].copy_from_slice(&our_table(table_l));
+            let n = APP_HEAD_LEN as usize;
+            s.flash[OTA0..OTA0 + n].copy_from_slice(&app_head(project));
+            s.flash[0xD000..0xF000].fill(0xFF);
+            if l.board == Board::HeltecV3 {
+                s.uart = true;
+                s.info.psram = Some(em_flashrules::EmbeddedPsram::Absent);
+            }
+        }
+        let elf = rig.elf_in(elf);
+        let path = rig.dir("t.csv");
+        fs::write(&path, csv).unwrap();
+        FlashRig {
+            rig,
+            elf,
+            csv: path,
+        }
+    }
+
+    /// The XIAO ESP32-S3 and the Heltec V3 have different 8 MB tables now (the V3's is ZephCore's
+    /// V3 map). A XIAO image onto a V3 node (its table, a V3 image) is still refused, backup or
+    /// not, by the V3 image's marker; the node cannot be backed up as a XIAO either. The PSRAM
+    /// check is left out here (an unread eFuse) to show the table and marker rules alone.
+    #[test]
+    fn a_xiao_image_is_refused_on_a_v3_node_with_its_own_table() {
+        let f = rig_on_table(
+            "xiao-on-v3t",
+            &XIAO_S3,
+            &HELTEC_V3,
+            "embermesh-hv3-repeater",
+            "xiao_esp32s3_repeater.elf",
+            OTA_CSV,
+        );
+        f.rig.sim.state().info.psram = None;
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("marked for `hv3`") && e.contains("cargo xtask flash heltec-v3"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        let dir = f.rig.dir("any-backup");
+        fs::create_dir_all(&dir).unwrap();
+        let opts = FlashOpts {
+            backup: Some(&dir),
+            ..FlashOpts::default()
+        };
+        assert!(err(f.run(&opts)).contains("marked for `hv3`"));
+        f.rig.no_writes();
+        let e = err(f.rig.backup("b"));
+        assert!(e.contains("read it as `heltec-v3`"), "{e}");
+        let e = err(check_label(&XIAO_S3, &f.rig.flash(), &MAC));
+        assert!(e.contains("read it as `heltec-v3`"), "{e}");
+        // The same node read as a V3 passes.
+        check_label(&HELTEC_V3, &f.rig.flash(), &MAC).unwrap();
+    }
+
+    /// A V3 image onto a XIAO node (the XIAO's table, an unmarked XIAO image): refused, backup or
+    /// not, because the table says it is a XIAO; nor can it be backed up as a V3.
+    #[test]
+    fn a_v3_image_is_refused_on_a_xiao_node() {
+        let f = rig_on_table(
+            "v3-on-xiao",
+            &HELTEC_V3,
+            &XIAO_S3,
+            "embermesh-repeater",
+            "heltec_v3_repeater.elf",
+            V3_CSV,
+        );
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(
+            e.contains("has the partition table of xiao-esp32s3")
+                && e.contains("Nothing was touched"),
+            "{e}"
+        );
+        f.rig.no_writes();
+        let dir = f.rig.dir("any-backup");
+        fs::create_dir_all(&dir).unwrap();
+        let opts = FlashOpts {
+            backup: Some(&dir),
+            ..FlashOpts::default()
+        };
+        assert!(err(f.run(&opts)).contains("has the partition table of xiao-esp32s3"));
+        f.rig.no_writes();
+        let e = err(check_label(&HELTEC_V3, &f.rig.flash(), &MAC));
+        assert!(
+            e.contains("has the partition table of xiao-esp32s3") && e.contains("Nothing was kept"),
+            "{e}"
+        );
+        // An empty app slot on the XIAO's table is no V3 node either.
+        let mut full = f.rig.flash();
+        full[OTA0..OTA0 + APP_HEAD_LEN as usize].fill(0xFF);
+        assert!(err(check_label(&HELTEC_V3, &full, &MAC)).contains("xiao-esp32s3"));
+        // Read as a XIAO it is fine.
+        check_label(&XIAO_S3, &f.rig.flash(), &MAC).unwrap();
+    }
+
+    /// A V3 flashed from a build that still used the XIAO's table (its app marked for the V3)
+    /// backs up as a V3, and a V3 image onto it is a foreign-layout flash: it needs a backup.
+    #[test]
+    fn a_v3_on_the_old_xiao_table_backs_up_and_needs_a_backup_to_flash() {
+        let f = rig_on_table(
+            "v3-old-table",
+            &HELTEC_V3,
+            &XIAO_S3,
+            "embermesh-hv3-repeater",
+            "heltec_v3_repeater.elf",
+            V3_CSV,
+        );
+        check_label(&HELTEC_V3, &f.rig.flash(), &MAC).unwrap();
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("foreign image") && e.contains("--backup"), "{e}");
+        f.rig.no_writes();
+    }
+
+    /// A XIAO node with an unmarked image of ours (or none) still flashes and backs up as
+    /// before: the XIAO has no marker, so no backup is asked for.
+    #[test]
+    fn a_xiao_image_onto_an_unmarked_xiao_passes_as_before() {
+        for project in ["embermesh-repeater", "embermesh-companion"] {
+            let f = xiao_rig_running(&format!("xiao-on-xiao-{project}"), project);
+            check_label(&XIAO_S3, &f.rig.flash(), &MAC).unwrap();
+            f.run(&FlashOpts::default()).unwrap();
+            let calls = f.rig.sim.calls();
+            assert!(calls.contains(&Call::FlashElf), "{calls:?}");
+            assert_eq!(calls.last(), Some(&Call::Reset));
+        }
+        let f = xiao_rig_running("xiao-bk", "embermesh-repeater");
+        f.rig.backup("b").unwrap();
+        for head in [
+            app_head("embermesh-repeater"),
+            vec![0xFF; APP_HEAD_LEN as usize],
+        ] {
+            assert_eq!(
+                board_gate(Board::XiaoEsp32s3, &head, &MAC).unwrap(),
+                BoardGate::Pass
+            );
+        }
+        // A V3 image onto that XIAO node still needs its backup, as before.
+        let head = app_head("embermesh-repeater");
+        assert_eq!(
+            board_gate(Board::HeltecV3, &head, &MAC).unwrap(),
+            BoardGate::NeedsBackup
+        );
+    }
+
+    /// A XIAO image onto a Heltec V3's chip (same flash size, the XIAO's table, an app without a
+    /// marker): refused by the chip's PSRAM before anything is read.
+    #[test]
+    fn a_xiao_flash_onto_a_v3_chip_is_refused_by_its_psram() {
+        let f = xiao_rig_running("xiao-on-v3chip", "fw-esp");
+        f.rig.sim.state().info.psram = Some(em_flashrules::EmbeddedPsram::Absent);
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("looks like a heltec-v3"), "{e}");
+        assert_eq!(f.rig.sim.calls(), [Call::BoardInfo]);
+    }
+
+    /// The PSRAM check of the V4 and V4-R8 on their USB-Serial-JTAG port: each refuses the
+    /// other's chip, accepts its own, and only warns when the eFuse was not read.
+    #[test]
+    fn the_v4_and_v4r8_check_the_chips_psram() {
+        use em_flashrules::EmbeddedPsram as P;
+        for (l, own, other, looks) in [
+            (&HELTEC_V4, P::Quad2M, P::Octal8M, "heltec-v4r8"),
+            (&HELTEC_V4R8, P::Octal8M, P::Quad2M, "heltec-v4"),
+            (&HELTEC_V4, P::Quad2M, P::Absent, "heltec-v3"),
+            (&HELTEC_V4R8, P::Octal8M, P::Absent, "heltec-v3"),
+        ] {
+            let rig = Rig::new(&format!("ps-{}-{looks}", l.board), l, MAC);
+            rig.sim.state().info.psram = Some(other);
+            let e = err(check_target(&rig.sim, rig.l, &rig.mac));
+            assert!(
+                e.contains(&format!("looks like a {looks}, not a {}", l.board))
+                    && e.contains(other.label())
+                    && e.contains(own.label()),
+                "{e}"
+            );
+            rig.sim.state().info.psram = Some(own);
+            check_target(&rig.sim, rig.l, &rig.mac).unwrap();
+            rig.sim.state().info.psram = None;
+            check_target(&rig.sim, rig.l, &rig.mac).unwrap();
+        }
+        // The RAK3112 is not checked: it accepts any reading.
+        let rig = Rig::new("ps-rak3112", &RAK3112, MAC);
+        for p in [P::Absent, P::Quad2M, P::Octal8M] {
+            rig.sim.state().info.psram = Some(p);
+            check_target(&rig.sim, rig.l, &rig.mac).unwrap();
+        }
+        // The XIAO ESP32-S3 and the T-Deck expect octal PSRAM: a V3's chip (none) or a V4's
+        // (quad) is refused before anything is read, an octal one passes, an unread one warns.
+        for (l, other, looks) in [
+            (&XIAO_S3, P::Absent, "heltec-v3"),
+            (&XIAO_S3, P::Quad2M, "heltec-v4"),
+            (&LILYGO_TDECK, P::Absent, "heltec-v3"),
+            (&LILYGO_TDECK, P::Quad2M, "heltec-v4"),
+        ] {
+            let rig = Rig::new(&format!("ps-{}-{looks}", l.board), l, MAC);
+            rig.sim.state().info.psram = Some(other);
+            let e = err(check_target(&rig.sim, rig.l, &rig.mac));
+            assert!(
+                e.contains(&format!("looks like a {looks}, not a {}", l.board))
+                    && e.contains(P::Octal8M.label())
+                    && e.contains("Nothing was written"),
+                "{e}"
+            );
+            assert!(err(rig.backup("b")).contains(looks));
+            rig.no_writes();
+            for ok in [Some(P::Octal8M), Some(P::Octal16M), None] {
+                rig.sim.state().info.psram = ok;
+                check_target(&rig.sim, rig.l, &rig.mac).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -2345,6 +4043,7 @@ mod tests {
         let opts = FlashOpts {
             erase_data: false,
             backup: Some(&mine),
+            port: None,
         };
         f.run(&opts).unwrap();
         // The node changes (another image goes on) after the backup: it is stale now.
@@ -2368,6 +4067,7 @@ mod tests {
         let opts = FlashOpts {
             erase_data: true,
             backup: Some(&mine),
+            port: None,
         };
         let e = err(f.run(&opts));
         assert!(
@@ -2389,6 +4089,7 @@ mod tests {
         let e = err(f.run(&FlashOpts {
             erase_data: true,
             backup: Some(&mine),
+            port: None,
         }));
         assert!(e.contains("espflash flash: failed"), "{e}");
         assert!(e.contains("were erased first"), "{e}");
@@ -2869,9 +4570,13 @@ mod tests {
         r.unwrap();
         assert_eq!(seen.runs, 1);
         let w = writes(&rig.sim.calls());
-        assert_eq!(w[0], Call::Write(0, image.len() as u32));
+        // In steps: writes and erases of the image's blank runs, from 0, then the otadata erase.
+        assert!(matches!(w[0], Call::Write(0, _)), "{w:?}");
         assert!(
-            w[1..].iter().all(|c| matches!(c, Call::EraseOtadata(..))),
+            w.iter().all(|c| matches!(
+                c,
+                Call::Write(..) | Call::EraseBlank(..) | Call::EraseOtadata(..)
+            )),
             "{w:?}"
         );
         assert!(rig.flash()[..image.len()] == image[..]);

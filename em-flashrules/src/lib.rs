@@ -32,10 +32,18 @@ mod bytes;
 mod elf;
 mod esp;
 mod ihex;
+mod psram;
 mod sha256;
 mod uf2;
 
-pub use esp::{EspReleaseLayout, TableKind, esp_release_layout, esp_table_kind};
+pub use esp::{
+    AppBoard, BoardGate, ESP_APP_HEAD_LEN, EspReleaseLayout, TableKind, esp_app_board,
+    esp_board_gate, esp_release_layout, esp_table_kind,
+};
+pub use psram::{
+    ESP32S3_EFUSE_BLOCK1_WORD4, ESP32S3_EFUSE_BLOCK1_WORD5, EmbeddedPsram, PsramCheck,
+    esp_psram_check, expected_psram, psram_board,
+};
 
 use alloc::format;
 use alloc::string::String;
@@ -140,6 +148,11 @@ pub struct BoardSpec {
     /// The external QSPI flash (2 MiB, on the XIAO nRF52840 and the T-Echo), which holds `/ext`;
     /// `None` on boards without one. The addresses are in the part's own space, from 0.
     pub ext: Option<Region>,
+    /// ESP32-S3 boards that share a partition table with another board, and the Heltec V3: the
+    /// start of the project name in the app descriptor of this board's images,
+    /// `embermesh-<alias>-`, for example `embermesh-tdeck-`. `None` for a board whose images
+    /// carry no board marker.
+    pub marker_prefix: Option<&'static str>,
 }
 
 /// nRF52840: the bond store, below `/lfs`.
@@ -171,6 +184,7 @@ const fn nrf52(name: &'static str, alias: &'static str, base: u32) -> BoardSpec 
         app: Region::new(base, NRF52_APP_END - base),
         data: NRF52_DATA,
         ext: None,
+        marker_prefix: None,
     }
 }
 
@@ -183,6 +197,7 @@ const fn nrf54(name: &'static str, alias: &'static str) -> BoardSpec {
         app: NRF54_APP,
         data: NRF54_DATA,
         ext: None,
+        marker_prefix: None,
     }
 }
 
@@ -214,6 +229,7 @@ pub const BOARDS: &[BoardSpec] = &[
             Region::new(0x3A_0000, 0x6_0000),
         ],
         ext: None,
+        marker_prefix: None,
     },
     BoardSpec {
         name: "rak3112",
@@ -226,11 +242,70 @@ pub const BOARDS: &[BoardSpec] = &[
             Region::new(0xFA_0000, 0x6_0000),
         ],
         ext: None,
+        marker_prefix: None,
     },
     // The RAK4631 WisBlock core: the RAK3401's layout. No short alias: `rak` is the RAK3401's.
     nrf52("rak4631", "rak4631", 0x2_6000),
+    // The LilyGo T-Deck: the RAK3112's 16 MB partition table.
+    BoardSpec {
+        name: "lilygo-tdeck",
+        alias: "tdeck",
+        chip: Chip::Esp32s3,
+        flash_size: 0x100_0000,
+        app: Region::new(0, 0x100_0000),
+        data: &[
+            Region::new(0xF9_C000, 0x4000),
+            Region::new(0xFA_0000, 0x6_0000),
+        ],
+        ext: None,
+        marker_prefix: Some("embermesh-tdeck-"),
+    },
     // The Heltec Mesh Node T096: the T1's layout (S140 6.1.1, app at 0x26000, no external flash).
     nrf52("heltec-t096", "t096", 0x2_6000),
+    // The Heltec WiFi LoRa 32 V3: its own 8 MB partition table, with the bond store and `/lfs`
+    // where ZephCore's V3 keeps them (the top of the flash, not the XIAO's windows). Its images
+    // still carry a marker, so an image for another board is refused on a V3 node.
+    BoardSpec {
+        name: "heltec-v3",
+        alias: "hv3",
+        chip: Chip::Esp32s3,
+        flash_size: 0x80_0000,
+        app: Region::new(0, 0x80_0000),
+        data: &[
+            Region::new(0x79_C000, 0x4000),
+            Region::new(0x7A_0000, 0x6_0000),
+        ],
+        ext: None,
+        marker_prefix: Some("embermesh-hv3-"),
+    },
+    // The Heltec WiFi LoRa 32 V4 and V4-R8: the RAK3112's 16 MB partition table, marked like the
+    // T-Deck's. The two have another pin map, so each refuses the other's images.
+    BoardSpec {
+        name: "heltec-v4",
+        alias: "hv4",
+        chip: Chip::Esp32s3,
+        flash_size: 0x100_0000,
+        app: Region::new(0, 0x100_0000),
+        data: &[
+            Region::new(0xF9_C000, 0x4000),
+            Region::new(0xFA_0000, 0x6_0000),
+        ],
+        ext: None,
+        marker_prefix: Some("embermesh-hv4-"),
+    },
+    BoardSpec {
+        name: "heltec-v4r8",
+        alias: "hv4r8",
+        chip: Chip::Esp32s3,
+        flash_size: 0x100_0000,
+        app: Region::new(0, 0x100_0000),
+        data: &[
+            Region::new(0xF9_C000, 0x4000),
+            Region::new(0xFA_0000, 0x6_0000),
+        ],
+        ext: None,
+        marker_prefix: Some("embermesh-hv4r8-"),
+    },
     // The Seeed T1000-E: the XIAO nRF52840's app base (S140 7.3.0, 0x27000), no external flash.
     nrf52("seeed-t1000e", "t1000e", 0x2_7000),
 ];
@@ -372,6 +447,9 @@ pub enum Code {
     EspNodeTable,
     /// `E_ESP_APP_SLOT_SIZE`: the app is larger than its slot.
     EspAppSlotSize,
+    /// `E_ESP_OTHER_BOARD`: the node runs an EmberMesh image marked for another board (same
+    /// partition table, other pin map).
+    EspOtherBoard,
     /// `E_UF2_MALFORMED`: bad magic, a payload that is not 256 bytes, misalignment, bad
     /// numbering or conflicting duplicate blocks.
     Uf2Malformed,
@@ -421,6 +499,7 @@ impl Code {
         Code::EspSecureBoot,
         Code::EspNodeTable,
         Code::EspAppSlotSize,
+        Code::EspOtherBoard,
         Code::Uf2Malformed,
         Code::Uf2Family,
         Code::Uf2Base,
@@ -453,6 +532,7 @@ impl Code {
             Code::EspSecureBoot => "E_ESP_SECURE_BOOT",
             Code::EspNodeTable => "E_ESP_NODE_TABLE",
             Code::EspAppSlotSize => "E_ESP_APP_SLOT_SIZE",
+            Code::EspOtherBoard => "E_ESP_OTHER_BOARD",
             Code::Uf2Malformed => "E_UF2_MALFORMED",
             Code::Uf2Family => "E_UF2_FAMILY",
             Code::Uf2Base => "E_UF2_BASE",
@@ -487,6 +567,7 @@ impl Code {
                 | Code::EspSecureBoot
                 | Code::EspNodeTable
                 | Code::EspAppSlotSize
+                | Code::EspOtherBoard
                 | Code::Uf2Malformed
                 | Code::Uf2Family
                 | Code::Uf2Base
@@ -827,13 +908,54 @@ mod tests {
                 assert!(d.end() <= u64::from(b.flash_size), "{}", b.name);
             }
         }
-        assert_eq!(BOARDS.len(), 11);
+        assert_eq!(BOARDS.len(), 15);
         for b in BOARDS {
             let want = matches!(b.name, "xiao-nrf52840" | "lilygo-techo");
             assert_eq!(b.ext, want.then(|| Region::new(0, 0x20_0000)), "{}", b.name);
         }
         assert_eq!(board("nope"), None);
         assert_eq!(board(""), None);
+    }
+
+    /// The Heltec WiFi LoRa 32 V4 and V4-R8 share the RAK3112's partition table and tell
+    /// themselves apart by the marker. The V3 has its own windows (ZephCore's V3 map), and a
+    /// marker too.
+    #[test]
+    fn the_heltec_boards_carry_a_marker_and_the_v4s_share_a_table() {
+        let xiao = board("xiaos3").unwrap();
+        let rak = board("rak3112").unwrap();
+        for (name, alias, same, prefix) in [
+            ("heltec-v4", "hv4", rak, "embermesh-hv4-"),
+            ("heltec-v4r8", "hv4r8", rak, "embermesh-hv4r8-"),
+        ] {
+            let b = board(name).unwrap();
+            assert_eq!(board(alias), Some(b));
+            assert_eq!(b.chip, Chip::Esp32s3);
+            assert_eq!(
+                (b.flash_size, b.app, b.data),
+                (same.flash_size, same.app, same.data),
+                "{name}"
+            );
+            assert_eq!(b.marker_prefix, Some(prefix));
+        }
+        let v3 = board("hv3").unwrap();
+        assert_eq!(v3.name, "heltec-v3");
+        assert_eq!(v3.marker_prefix, Some("embermesh-hv3-"));
+        assert_eq!((v3.flash_size, v3.app), (xiao.flash_size, xiao.app));
+        assert_eq!(
+            v3.data,
+            &[
+                Region::new(0x79_C000, 0x4000),
+                Region::new(0x7A_0000, 0x6_0000)
+            ]
+        );
+        assert!(
+            v3.data
+                .iter()
+                .all(|w| xiao.data.iter().all(|x| !w.overlaps(x)))
+        );
+        // /lfs ends at the end of the V3's flash, as in ZephCore's V3 map.
+        assert_eq!(v3.data[1].end(), u64::from(v3.flash_size));
     }
 
     #[test]

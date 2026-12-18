@@ -130,7 +130,7 @@ pub(crate) const fn parse_u32(s: &str) -> u32 {
 #[cfg(feature = "nrf52840")]
 pub type CompanionRoleT = CompanionRole<PortRadio>;
 /// The companion role of the nRF54L15 binaries: ZephCore's `CONFIG_ZEPHCORE_MAX_CONTACTS=450` for
-/// this board, so a ZephCore `contacts3` imports untruncated.
+/// this board, so a ZephCore contact list imports untruncated.
 #[cfg(feature = "nrf54l15")]
 pub type CompanionRoleT = CompanionRole<
     PortRadio,
@@ -542,11 +542,11 @@ struct HooksUi {
 }
 
 impl MeshHooks for Hooks {
-    fn after_step(&mut self, prefs: &NodePrefs, now_secs: u32) {
+    fn after_step(&mut self, prefs: &NodePrefs, now_secs: u32, slew_lead_secs: u32) {
         wdt::beat();
         // Only a plausible time: an unset clock must not overwrite a valid retained one.
-        if now_secs > MIN_VALID_TIME {
-            retained::store(now_secs);
+        if now_secs > MIN_VALID_TIME && retained::store(now_secs) {
+            retained::store_lead(now_secs, slew_lead_secs);
         }
         if let Some(ble) = self.ble {
             ble.set_name(ble_params(prefs).name);
@@ -897,6 +897,11 @@ where
 
     // The battery: first reading before the role boots (`get pwrmgt.bootmv`).
     let mut nrf_board = NrfBoard::new(spec, chip::soc::reset_text(reset.reason, reset.panic));
+    // The bootloader's version, scanned from flash once (nRF52 only; `None` on the nRF54L15). The
+    // KISS modem has no CLI to show it, so it skips the scan.
+    if Ro::KIND != RoleKind::KissModem {
+        nrf_board.set_bootloader_version(chip::soc::bootloader_version());
+    }
     #[cfg(feature = "gps")]
     if gps.is_some() && Ro::KIND != RoleKind::KissModem {
         nrf_board.set_gps();
@@ -930,15 +935,22 @@ where
     let mut wall = WallClock::with_sink(
         EmbassyMillis,
         RetainedSink {
-            store: retained::store,
+            store: |t| {
+                retained::store(t);
+            },
         },
         0,
     );
     // A clock that survived a warm reset is a trusted anchor for the servers' replay floor.
-    let mut clock_restored = false;
-    if let Some(t) = em_app::clock::restore(&mut wall, retained::load_words()) {
-        info!("clock restored from retained RAM: {t}");
-        clock_restored = true;
+    // A reset in the middle of a backward slew resumes it (the lead was kept with the clock).
+    let clock_restored = em_app::clock::restore_slew(
+        &mut wall,
+        retained::load_words(),
+        retained::load_lead_word(),
+        BUILD_EPOCH,
+    );
+    if let Some(r) = clock_restored {
+        info!("clock restored from retained RAM: {}", r.shown);
     }
 
     // (11) The role boots in place.
@@ -973,9 +985,17 @@ where
         // (step 6) and `erase` becomes available.
         panic!("role boot failed: {e}");
     }
-    if clock_restored {
+    if let Some(r) = clock_restored {
         use meshcore::time::{MillisClock, RtcClock};
-        driver.role_mut().trust_clock(io.wall.now(), ms.millis());
+        match r.target {
+            // Slewing: the time shown is ahead of the true time by the lead left.
+            Some(target) => {
+                driver
+                    .role_mut()
+                    .trust_clock_slewing(io.wall.now(), target, ms.millis());
+            }
+            None => driver.role_mut().trust_clock(io.wall.now(), ms.millis()),
+        }
     }
 
     // (12) The radio service on the radio executor.

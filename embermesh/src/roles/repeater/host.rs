@@ -89,6 +89,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
     fn ota_start(&mut self) -> OtaStart {
         self.sys.board.ota_start()
     }
+    fn bootloader_version(&self) -> Option<&str> {
+        self.sys.board.bootloader_version()
+    }
     fn ota_stop(&mut self) -> OtaStop {
         self.sys.board.ota_stop()
     }
@@ -98,6 +101,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
     }
     /// A manual set arms the sync's 7-day suppression (`MeshTimeSync::noteManualSync`).
     fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError> {
+        let before = self.sys.env.rtc.now();
         self.sys.env.rtc.set(secs, src)?;
         // A manual or admin set, a companion sync, GPS or a retained clock are trusted; the mesh
         // time sync never goes through here. What the uplink signs with follows only the local
@@ -110,7 +114,8 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
             let h = self.zc.inner_mut();
             h.anchor.set(secs, now_ms);
             if !self.remote {
-                h.sign_anchor.set(secs, now_ms);
+                // An earlier time is slewed to: what is signed never goes back with it.
+                h.sign_anchor.set_slewed(secs, now_ms, secs < before);
             }
         }
         if src == TimeSource::Manual {
@@ -118,6 +123,10 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
             self.zc.inner_mut().timesync.note_manual_sync(now);
         }
         Ok(())
+    }
+
+    fn build_epoch(&self) -> u32 {
+        self.inner().timesync.build_epoch()
     }
 
     fn mesh_time_sync_available(&self) -> bool {
@@ -151,6 +160,15 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
     }
     fn external_powered(&mut self) -> bool {
         self.usb_power.unwrap_or(false)
+    }
+    fn format_pm_stats(&mut self, out: &mut dyn fmt::Write, _cap: usize) -> bool {
+        self.sys.board.pm_stats(out)
+    }
+    fn pm_set_powersaving(&mut self, on: bool) {
+        self.sys.board.pm_set_powersaving(on);
+    }
+    fn pm_console_window_remaining_s(&self) -> u32 {
+        self.sys.board.pm_window_remaining_s()
     }
     fn reset_reason(&self) -> &str {
         self.sys.board.reset_reason()
@@ -195,6 +213,22 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
         self.mesh.tables_mut().reset_stats();
         self.zc.flood_retry_mut().reset_stats();
         self.zc.inner_mut().flood_filter.reset_stats();
+        self.zc.inner_mut().dead_pair.clear_counters();
+        self.zc.inner_mut().req_limit.clear_counters();
+        self.zc.inner_mut().twins_refused = 0;
+    }
+    fn filter_command(
+        &mut self,
+        line: &[u8],
+        base: usize,
+    ) -> Option<(crate::effects::SaveMask, &str)> {
+        let cap = crate::cli::REMOTE_REPLY_MAX + 1 - base.min(crate::cli::REMOTE_REPLY_MAX);
+        let h = self.zc.inner_mut();
+        if super::handler::is_twin_cmd(line) {
+            return Some(h.twin_cli(line));
+        }
+        h.dead_pair
+            .run_cli(line, cap, h.dead_pair_min, &mut h.prefs, &mut h.req_limit)
     }
     fn flood_retry_stats(&self) -> Option<FloodRetryStats> {
         Some(self.zc.flood_retry().stats())

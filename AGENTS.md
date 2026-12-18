@@ -35,26 +35,42 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
 - Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo`
   (`techo`), `xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`),
   `xiao-esp32s3` (`xiaos3`), `rak3112`, `rak4631` (no alias: `rak` is the RAK3401), `heltec-t096`
-  (`t096`; nRF52840 with a KCT8103L PA, all five roles, the T1's features; released) and
-  `seeed-t1000e` (`t1000e`). The RAK3112 (the
+  (`t096`; nRF52840 with a KCT8103L PA, all five roles, the T1's features; released), `lilygo-tdeck`
+  (`tdeck`; companion only, with the on-device UI, features `tdeck-ui` and `handheld-hotspot` (the
+  on-demand WiFi and the update controller with its web upload, and the live WPA2 hotspot that a
+  local `start ota` or the device opens; a mesh contact never reaches `start ota`)),
+  `heltec-v3` (`hv3`), `heltec-v4` (`hv4`; one image for the V4.2 with a GC1109 FEM and the V4.3 with a
+  KCT8103L) and `heltec-v4r8` (`hv4r8`): the Heltec WiFi LoRa 32 boards, ESP32-S3 with an SX1262,
+  `untested`, six images each (`companion`, `repeater`, `room-server`, `sensor`, `kiss`,
+  `observer`), headless (the display stays off), with no light sleep, uplink or bridge images and no
+  GPS. The V3 (8 MB flash, no PSRAM) and the V4 (2 MB quad PSRAM) have no companion WiFi; the R8
+  (8 MB octal PSRAM) has it. `seeed-t1000e` (`t1000e`): the Seeed T1000-E (nRF52840 with an LR1110
+  radio and an AG3335 GPS, no screen; feature `lr1110`; roles `companion` (display-less),
+  `repeater`, `maint` and `wipe`, plus the `bringup_t1000e` dev image, the first image to flash on
+  new hardware), `untested`.
+  Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
+  `cargo xtask list --json`): `released`, `untested` or `unreleased`. The RAK3112 (the
   module on the RAK3312 core), the RAK4631 (WisBlock core, nRF52840; all five roles with feature
-  `env-sensors`, untested on hardware), the Seeed T1000-E (nRF52840 with an LR1110 radio and an
-  AG3335 GPS, no screen; feature `lr1110`; roles `companion` (display-less), `repeater`, `maint` and
-  `wipe`, plus the `bringup_t1000e` dev image, the first image to flash on new hardware; untested on
-  hardware) and the AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
+  `env-sensors`), the T-Deck, the three Heltec WiFi LoRa 32 boards and the Seeed T1000-E are `untested`: they are released and the web flasher offers them,
+  but the release notes and the flasher mark them "Untested" (not tested on hardware, or not soaked
+  yet; expect bugs), to attract testers. The AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
-  `bringup_nrf54_lr2021` dev image) are for development and test: their images are built, never
-  released (`release.yml` refuses `rak4631_*` files), until soaked (and, for the LR2021, until the PRAM licence review is done). Roles: `companion`, `repeater`, `room-server`, `sensor`,
+  `bringup_nrf54_lr2021` dev image) is `unreleased`: its images are built, never released, until soaked.
+  A new board gets a status in `Board::status` and in `em_web::BOARD_STATUS` (a test keeps the two
+  equal). The LR2021 carrier's Semtech PRAM patch (`em-radio/src/lr2021/pram.rs`) is under the Clear BSD licence, which grants no patent licence; that is accepted as a known limitation. Roles: `companion`, `repeater`, `room-server`, `sensor`,
   `kiss`, the uplink images `repeater-uplink` and `room-server-uplink` (ESP32-S3 boards only,
   feature `wifi`, about 1.1 MB; the same node role as `repeater` and `room-server`, so an OTA moves
   a node between them; released on the XIAO ESP32-S3 (`UPLINK_RELEASED` in
-  `xtask/src/table.rs`), the RAK3112 ones are dev and test only), and `observer` (ESP32-S3 boards only, feature `wifi`; released on the XIAO ESP32-S3 (`OBSERVER_RELEASED`
-  in `xtask/src/table.rs`), the RAK3112 one is dev and test only; about 1.0 MB), and the bridge repeaters
+  `xtask/src/table.rs`), the RAK3112 ones too, marked untested), and `observer` (ESP32-S3 boards only, feature `wifi`; released on the XIAO ESP32-S3 (`OBSERVER_RELEASED`
+  in `xtask/src/table.rs`), the RAK3112 one too, marked untested; about 1.0 MB), and the bridge repeaters
   `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, XIAO ESP32-S3, RAK3112; feature `rs232-bridge`)
   and `repeater-bridge-espnow` (ESP32-S3 boards; feature `espnow-bridge`), the same node role as
-  `repeater`, released on the XIAO nRF52840, RAK3401 and XIAO ESP32-S3 (`BRIDGE_RELEASED` in
-  `xtask/src/table.rs`); the RAK3112 ones are dev and test only; `bringup` and
-  `p256-selftest` are debug-only and never shipped. `maint` and `wipe` are nRF52840 tool images (never
+  `repeater`. They are enabled in the image table (`BRIDGE_RELEASED` in `xtask/src/table.rs`) but
+  not yet collected into releases; build them yourself. `bringup` and
+  `p256-selftest` are debug-only and never shipped. The RAK3112 has a `companion` too (BLE and the
+  companion's WiFi, the XIAO's image on the other board; released, marked untested). The RAK3112 `repeater`,
+  `room-server` and `sensor` images have automatic light sleep (feature `light-sleep`, gated by
+  `powersaving`, on by default for a new repeater or room server; the XIAO's get it after the RAK3112 soak; `docs/differences.md`). `maint` and `wipe` are nRF52840 tool images (never
   nodes, published only in the tools bundle); `wipe` erases identity, contacts and bonds on boot, so
   never flash it to a node that was not backed up (`xtask flash` refuses it).
 - Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
@@ -89,6 +105,8 @@ cargo test --locked --workspace
 cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo test --locked --manifest-path fw-nrf/tools/p256-vectors/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
+cargo test --locked -p embermesh --features handheld-pin,handheld-cli
+cargo test --locked -p em-app --features ble,ble-ota
 python3 -I fw-nrf/tools/tests/test_tools.py
 cargo build --locked -p em-flashrules --target wasm32-unknown-unknown
 cargo xtask build all 2>&1 | tee /tmp/xtask.log; ! grep WARN /tmp/xtask.log
@@ -133,6 +151,12 @@ cargo clippy --locked --release --bins --features ota-ap -- -D warnings
 cargo clippy --locked --release --bins --features wifi,ota-ap -- -D warnings
 cargo clippy --locked --release --bins --features ota-ap,rs232-bridge -- -D warnings
 cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
+cargo clippy --locked --release --bins --features ota-ap,light-sleep -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_companion --features tdeck-ui -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-ota -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_companion --features ota-bench -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
 cargo build --locked --release
 ```
 
@@ -221,7 +245,13 @@ A mistake here can brick a board or flash someone else's.
 - Do not erase the whole chip on nRF52840. The firmware keeps identity, prefs and bonds outside the app area.
 - On the ESP32-S3 boards, use only `cargo xtask {backup,flash,restore,recover} <board> --serial <MAC>`.
   Address a board by its MAC, which is in `/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_<MAC>-if00`.
-  Never use `/dev/ttyACMn`. Never run `espflash erase-flash` (or any erase) by hand: xtask erases
+  Never use `/dev/ttyACMn`. The exception is the Heltec V3: its USB port is a CP2102 bridge whose
+  by-id name carries no MAC, so give `--serial <MAC>` and `--port /dev/serial/by-id/usb-Silicon_Labs_CP210*`
+  (the full by-id path), never `/dev/ttyUSBn`. `--port` is refused for every other board. Several
+  CP2102s report the same USB serial: with two V3s plugged in, unplug one. Never flash a V4 image to a
+  V4-R8 or the reverse: the R8's GPIO33 to GPIO37 are its octal PSRAM, where the V4 has its LED, its Vext
+  switch and its battery switch. xtask refuses by the image name and by the chip's PSRAM eFuse; do not
+  work around either. Never run `espflash erase-flash` (or any erase) by hand: xtask erases
   only in `recover` (the whole flash, from a verified backup) and in `flash --erase-data` (the bond
   store and `/lfs`).
 - Flashing an ESP32-S3 node that runs another image (ZephCore, Arduino MeshCore, an RNode, a blank
@@ -245,16 +275,26 @@ A mistake here can brick a board or flash someone else's.
   board can still be backed up, check the by-id serial is that board's, and once EmberMesh runs,
   use `cargo xtask restore --data-only` if its data needs putting back. Only EmberMesh packages
   go this way; foreign images still go through `flash --foreign`.
-- Bench features `dev-stats`, `fault-test` and `dmg-test` of `fw-esp` never go into an image you flash
-  to a node the user uses. The same goes for `dmg-test` on nRF52840: only
+- Bench features `dev-stats`, `fault-test`, `dmg-test`, `sd-bench`, `settings-probe` and `ota-bench`
+  of `fw-esp` never go into an image you flash to a node the user uses (`sd-bench` logs every T-Deck backup
+  passphrase; it compiles only together with `ui-stress`; `settings-probe` changes the node's
+  settings on a script, and only `cargo xtask build lilygo-tdeck companion --settings-probe` builds
+  it, as a `-settings-probe` image, never in `build all` or a signed image; `ota-bench` is the T-Deck
+  update bench: its USB console injects keys into the UI, saves WiFi settings and prints the web
+  upload window's code, and only `cargo xtask build lilygo-tdeck companion --ota-bench` builds it,
+  as an `-ota-bench` image, never in `build all`, a release or a signed image; its hardware test is
+  `fw-esp/tools/hil/tdeck-ota/tdeck-ota.sh`, which follows the WiFi env-file rules of "Observer
+  hardware tests" and uses throwaway OTA keys only). The same goes for `dmg-test` on nRF52840: only
   `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
   `build all`), for the bench. The experimental `crypto-v2` companion is kept out the same way:
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112, RAK4631 and Seeed T1000-E images are for development and test. Do not publish them.
-  The T1000-E bootloader may not read its button (it expects the opposite polarity): enter it with
-  a 1200-baud touch or `start dfu`.
+- RAK3112, RAK4631, LilyGo T-Deck, Heltec V3, V4 and V4-R8 and Seeed T1000-E images are released, marked Untested (`Board::status`). Only
+  the AB Labs LR2021 carrier is unreleased: do not publish its images. The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
+  feature `ui-stress`) never goes on a node the user uses. The T1000-E's `bringup_t1000e` image is
+  dev only and never shipped. The T1000-E bootloader may not read its button (it expects the
+  opposite polarity): enter it with a 1200-baud touch or `start dfu`.
 - `start dfu` and the fault console's `dfu` leave an ESP32-S3 in its ROM loader. Press EN/RESET or
   power-cycle the board, or run an xtask flash or reset, which clears it. `poweroff` on the RAK3112
   (no button) also needs EN/RESET or a power cycle to wake.
@@ -280,7 +320,7 @@ reflash every node in the field.
   repo), built into the test image with `EM_OTA_PUBKEY=<its public key>`. Never test with the
   release key, and never put the release key on a bench.
 - `cargo xtask sign` refuses dev images (no key built in), bench images (`fault-test`,
-  `dev-stats`, `dmg-test`) and images built for another key. Do not work around this. A dev image accepts
+  `dev-stats`, `dmg-test`, `settings-probe`, `ota-bench`) and images built for another key. Do not work around this. A dev image accepts
   unsigned updates from anyone in range: never flash one to a node the user uses.
 - Release signing happens only in the Release workflow, in the protected `release` environment (the
   variable `EM_OTA_PUBKEY`, the secret `EM_OTA_SIGNING_KEY`). Do not move the secret elsewhere, add
@@ -294,7 +334,9 @@ reflash every node in the field.
 - After every radio change, reboot the node and check `get radio.active` shows `tx_enabled=1 (open)`.
 - Respect each board's TX power cap. The RAK3401 1 W board is capped at 22 dBm. The Heltec T096
   (KCT8103L PA) is capped at 22 dBm too, about 28 dBm out, and starts at 9 dBm; test it at low
-  power first.
+  power first. The Heltec V4 and V4-R8 (GC1109 or KCT8103L FEM) are capped at 22 dBm as well, about
+  28 dBm out, and start at 10 dBm; test them at low power first. The V3 has no FEM: 22 dBm is the
+  chip's own output.
 - Never drive a node you were not told to use.
 
 ## Observer hardware tests
@@ -334,5 +376,7 @@ WiFi network and a broker, and they handle secrets.
 
 ## Review
 
-Crypto, pairing, the RNG, and flash tooling (`xtask/src/flash.rs`, `em-flashrules/`, `fw-nrf/tools/`) need a review
-before merge. Say so in the PR and do not self-merge.
+Crypto, pairing, the RNG, and flash tooling (`xtask/src/flash.rs`, `xtask/src/backup/esp32s3/`
+including the `espflash.rs` `--port` handling, `em-flashrules/`, `fw-nrf/tools/`) need a review
+before merge. The ADC1 lend of the battery reading (`fw-esp/src/chip/battery.rs`, `adc1_oneshot`) borrows
+the RNG's entropy source, so it needs a review too. Say so in the PR and do not self-merge.

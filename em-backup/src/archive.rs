@@ -51,15 +51,11 @@ fn cap(layout: &Layout, name: &str) -> Option<usize> {
     Some(f.size.unwrap_or(MAX_STOCK) as usize)
 }
 
-/// Builds the archive of a backup: `files` (`board.txt` and the layout's files) plus the `.crc`
-/// that lists them.
-///
-/// # Errors
-///
-/// A name the layout does not have, a repeated name, `.crc` among the files (it is made here),
-/// a missing `board.txt` or `lfs.bin`, a `board.txt` that is not for this board, or a file of
-/// the wrong size.
-pub fn pack_archive(layout: &Layout, files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+/// Checks `files` (everything but `.crc`) against `layout` and returns the `board.txt` entry.
+fn check_files<'f, 'a>(
+    layout: &Layout,
+    files: &'f [(&'a str, &'a [u8])],
+) -> Result<&'f (&'a str, &'a [u8])> {
     for (i, (name, data)) in files.iter().enumerate() {
         if *name == MANIFEST {
             return Err(err(format!("{MANIFEST} is made by the packer")));
@@ -81,16 +77,87 @@ pub fn pack_archive(layout: &Layout, files: &[(&str, &[u8])]) -> Result<Vec<u8>>
     let text = core::str::from_utf8(board.1)
         .map_err(|_| Error::new(ErrorKind::BoardTxt, format!("{BOARD_FILE}: not ASCII")))?;
     check_board_text(text, layout)?;
-    // board.txt first, then the layout's order.
+    Ok(board)
+}
+
+/// `board.txt` first, then the layout's order.
+fn ordered<'a>(
+    layout: &Layout,
+    files: &[(&'a str, &'a [u8])],
+    board: (&'a str, &'a [u8]),
+) -> Vec<(&'a str, &'a [u8])> {
     let mut ordered: Vec<(&str, &[u8])> = Vec::with_capacity(files.len() + 1);
-    ordered.push(*board);
+    ordered.push(board);
     for spec in layout.files {
         if let Some(f) = files.iter().find(|(n, _)| *n == spec.name) {
             ordered.push(*f);
         }
     }
+    ordered
+}
+
+/// Builds the archive of a backup: `files` (`board.txt` and the layout's files) plus the `.crc`
+/// that lists them.
+///
+/// # Errors
+///
+/// A name the layout does not have, a repeated name, `.crc` among the files (it is made here),
+/// a missing `board.txt` or `lfs.bin`, a `board.txt` that is not for this board, or a file of
+/// the wrong size.
+pub fn pack_archive(layout: &Layout, files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    let board = *check_files(layout, files)?;
+    let mut ordered = ordered(layout, files, board);
     let crc = make_manifest(layout, &ordered)?;
     ordered.push((MANIFEST, crc.as_bytes()));
+    tar::pack(&ordered)
+}
+
+/// Builds the archive of a backup like [`pack_archive`], but keeps the `.crc` bytes `manifest`
+/// as they are (any line order) instead of making one. The manifest is checked, not compared
+/// byte for byte: it must parse, list `lfs.bin`, list exactly `files`, and every line must
+/// match its file's size and SHA-256.
+///
+/// # Errors
+///
+/// Those of [`pack_archive`], plus a manifest that is not ASCII, does not parse, lists a file
+/// that is not in `files`, misses one that is, or does not match a file.
+pub fn pack_archive_with_manifest(
+    layout: &Layout,
+    files: &[(&str, &[u8])],
+    manifest: &[u8],
+) -> Result<Vec<u8>> {
+    let board = *check_files(layout, files)?;
+    let text = core::str::from_utf8(manifest)
+        .ok()
+        .filter(|t| t.is_ascii())
+        .ok_or_else(|| Error::new(ErrorKind::Manifest, format!("{MANIFEST}: not ASCII")))?;
+    let listed = parse_manifest(text, layout)?;
+    if !listed.iter().any(|e| e.name == REQUIRED) {
+        return Err(Error::new(
+            ErrorKind::Manifest,
+            format!("{MANIFEST} has no {REQUIRED} entry"),
+        ));
+    }
+    for e in &listed {
+        let (_, data) = files.iter().find(|(n, _)| *n == e.name).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Manifest,
+                format!("{}: listed in {MANIFEST} but not in the archive", e.name),
+            )
+        })?;
+        e.check(data)?;
+    }
+    if let Some((n, _)) = files
+        .iter()
+        .find(|(n, _)| !listed.iter().any(|e| e.name == *n))
+    {
+        return Err(Error::new(
+            ErrorKind::Manifest,
+            format!("{n}: not listed in {MANIFEST}"),
+        ));
+    }
+    let mut ordered = ordered(layout, files, board);
+    ordered.push((MANIFEST, manifest));
     tar::pack(&ordered)
 }
 
@@ -218,6 +285,48 @@ mod tests {
         // The tar's own order: board.txt, layout order, .crc last.
         let names: Vec<_> = tar::unpack(&tar).unwrap().iter().map(|e| e.name).collect();
         assert_eq!(names, ["board.txt", "lfs.bin", "bond.bin", ".crc"]);
+    }
+
+    #[test]
+    fn pack_with_manifest_keeps_any_line_order() {
+        let (t, lfs, bond) = files();
+        let f: [(&str, &[u8]); 3] = [("lfs.bin", &lfs), ("board.txt", &t), ("bond.bin", &bond)];
+        let own = make_manifest(
+            s3(),
+            &[("board.txt", &t), ("lfs.bin", &lfs), ("bond.bin", &bond)],
+        )
+        .unwrap();
+        // Lines in an order the packer would not make.
+        let crc = make_manifest(
+            s3(),
+            &[("bond.bin", &bond), ("lfs.bin", &lfs), ("board.txt", &t)],
+        )
+        .unwrap();
+        assert_ne!(crc, own);
+        let tar = pack_archive_with_manifest(s3(), &f, crc.as_bytes()).unwrap();
+        let e = tar::unpack(&tar).unwrap();
+        assert_eq!(e.last().unwrap().data, crc.as_bytes());
+        assert_eq!(unpack_archive(s3(), &tar).unwrap().files.len(), 3);
+        // Refused: a changed file, a missing line, an extra line, no lfs.bin line, junk.
+        let r = |f: &[(&str, &[u8])], c: &str| {
+            pack_archive_with_manifest(s3(), f, c.as_bytes())
+                .unwrap_err()
+                .to_string()
+        };
+        let bad: Vec<u8> = lfs.iter().map(|b| b ^ 1).collect();
+        let changed: [(&str, &[u8]); 3] =
+            [("lfs.bin", &bad), ("board.txt", &t), ("bond.bin", &bond)];
+        assert!(r(&changed, &crc).contains("SHA-256"));
+        let drop = |name: &str| -> String {
+            crc.lines()
+                .filter(|l| !l.ends_with(name))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
+        assert!(r(&f, &drop("bond.bin")).contains("not listed"));
+        assert!(r(&f[..2], &own).contains("not in the archive"));
+        assert!(r(&f, &drop("lfs.bin")).contains("lfs.bin"));
+        assert!(r(&f, "garbage").contains("line 1"));
     }
 
     #[test]

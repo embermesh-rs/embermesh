@@ -83,6 +83,9 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
     fn ota_start(&mut self) -> OtaStart {
         self.sys.board.ota_start()
     }
+    fn bootloader_version(&self) -> Option<&str> {
+        self.sys.board.bootloader_version()
+    }
     fn ota_stop(&mut self) -> OtaStop {
         self.sys.board.ota_stop()
     }
@@ -107,6 +110,10 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
             self.zc.inner_mut().timesync.note_manual_sync(now);
         }
         Ok(())
+    }
+
+    fn build_epoch(&self) -> u32 {
+        self.inner().timesync.build_epoch()
     }
 
     fn mesh_time_sync_available(&self) -> bool {
@@ -140,6 +147,15 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
     }
     fn external_powered(&mut self) -> bool {
         self.usb_power.unwrap_or(false)
+    }
+    fn format_pm_stats(&mut self, out: &mut dyn fmt::Write, _cap: usize) -> bool {
+        self.sys.board.pm_stats(out)
+    }
+    fn pm_set_powersaving(&mut self, on: bool) {
+        self.sys.board.pm_set_powersaving(on);
+    }
+    fn pm_console_window_remaining_s(&self) -> u32 {
+        self.sys.board.pm_window_remaining_s()
     }
     fn reset_reason(&self) -> &str {
         self.sys.board.reset_reason()

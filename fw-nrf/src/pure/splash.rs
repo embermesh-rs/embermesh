@@ -215,7 +215,7 @@ mod tests {
             let b = bbox(&fb, 0, 0, WIDTH, ly + h).expect("logo ink");
             assert!(b.0 >= lx && b.2 <= lx + w && b.1 >= ly && b.3 <= ly + h);
         } else {
-            assert!(h >= 64 && h <= HEIGHT);
+            assert!((64..=HEIGHT).contains(&h));
             // The TFT's logo is sent separately: the text column starts right of it, and the
             // logo does not reach the version row.
             assert!(lx + w < TX);

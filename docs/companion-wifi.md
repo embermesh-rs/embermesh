@@ -7,8 +7,9 @@ when they have room, as with Bluetooth and USB together, except replies that car
 [Security](#security)).
 
 WiFi is part of the normal `xiao_esp32s3_companion` image. There is no separate image. It stays off
-until you set a network name (SSID). Only the XIAO ESP32-S3 has it: no other board has a companion
-WiFi.
+until you set a network name (SSID). Only the ESP32-S3 companions have it: the XIAO ESP32-S3 and
+the RAK3112 (`rak3112_companion`, marked Untested). No other board
+has a companion WiFi.
 
 Read [Security](#security) before you turn it on.
 

@@ -758,6 +758,16 @@ impl RadioControl {
         self.shared.tx_open.load(Ordering::Acquire)
     }
 
+    /// Whether the radio is not at rest: the service has not brought the chip up yet (or has put
+    /// it to sleep), a frame is being sent, or the receive gate has seen a frame or a busy channel
+    /// in progress. A platform that sleeps its CPU between events keeps awake while this is true.
+    pub fn is_busy(&self) -> bool {
+        let s = self.shared;
+        !s.ready.load(Ordering::Acquire)
+            || s.tx_active.load(Ordering::Acquire)
+            || s.rx_busy.load(Ordering::Acquire)
+    }
+
     /// Frames refused by the closed gate since boot.
     pub fn tx_blocked(&self) -> u32 {
         self.shared.tx_blocked.load(Ordering::Relaxed)
@@ -1164,6 +1174,26 @@ mod tests {
         assert!(!p.is_receiving());
         assert!(!p.is_in_recv_mode());
         assert_eq!(p.shared.take_requests(), Request::RECOVER);
+    }
+
+    #[test]
+    fn control_is_busy_until_ready_and_while_sending_or_receiving() {
+        let p = port(Some(cfg(8)));
+        let ctl = p.control();
+        // Not brought up yet.
+        assert!(ctl.is_busy());
+        p.shared.ready.store(true, Ordering::Release);
+        assert!(!ctl.is_busy());
+        p.shared.tx_active.store(true, Ordering::Release);
+        assert!(ctl.is_busy());
+        p.shared.tx_active.store(false, Ordering::Release);
+        p.shared.rx_busy.store(true, Ordering::Release);
+        assert!(ctl.is_busy());
+        p.shared.rx_busy.store(false, Ordering::Release);
+        assert!(!ctl.is_busy());
+        // Put to sleep for power-off: not ready again.
+        p.shared.ready.store(false, Ordering::Release);
+        assert!(ctl.is_busy());
     }
 
     #[test]

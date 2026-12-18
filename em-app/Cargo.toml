@@ -38,9 +38,22 @@ rtt-log = []
 frame-hexdump = []
 # Experimental crypto v2 policy (see the `embermesh` feature). Never in a shipped image.
 crypto-v2 = ["embermesh/crypto-v2", "meshcore/crypto-v2"]
+# The on-device chat UI bridge (`ui_bridge`): a heap message history over the companion's UI tap,
+# implementing em-ui's `UiNode`. Needs a global allocator from the firmware (the T-Deck image).
+ui = ["dep:em-ui", "embermesh/ui-tap"]
+# The microSD card side of the UI bridge (`ui_bridge::sd`): the message journal outbox, the contacts
+# and channels snapshots, the contact overflow restore, status, commands and the backup passphrase
+# hand-off for the firmware storage task. Only the T-Deck image enables it.
+sd = ["ui", "dep:em-sdstore", "zeroize/alloc"]
+# The Bluetooth update service (`ble::ota_proto`, `ble::ota_port`) after NUS: the firmware's
+# update controller behind a port. Only the T-Deck image enables it (through fw-esp's
+# `handheld-ota`).
+ble-ota = ["ble"]
 
 [dependencies]
 embermesh = { path = "../embermesh" }
+em-ui = { path = "../em-ui", optional = true }
+em-sdstore = { path = "../em-sdstore", optional = true }
 em-radio = { path = "../em-radio" }
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore", default-features = false }
 embassy-futures = { version = "0.1.2", default-features = false }
@@ -78,9 +91,20 @@ littlefs2-sys = { version = "=0.4.1", features = ["tinyrlibc"] }
 [dev-dependencies]
 # Host tests: a std critical section for embassy-sync and a mock time driver.
 critical-section = { version = "1.2", features = ["std"] }
-# Test doubles and the in-memory storage for the mesh loop tests.
-embermesh = { path = "../embermesh", features = ["testkit", "ram"] }
+# Test doubles and the in-memory storage for the mesh loop tests; the split contacts layout for
+# the littlefs contacts tests.
+embermesh = { path = "../embermesh", features = ["testkit", "ram", "ui-tap", "contacts-split"] }
+# The UI bridge is always unit tested.
+em-ui = { path = "../em-ui" }
+# The card side of the bridge (`ui_bridge::sd`) is always unit tested.
+em-sdstore = { path = "../em-sdstore" }
+# The RNG trait of `em_sdstore::passphrase`, for a deterministic test RNG (already in the tree
+# through em-sdstore).
+rand_core_010 = { package = "rand_core", version = "0.10.1", default-features = false }
 embassy-time = { version = "0.5.1", features = ["mock-driver", "generic-queue-8"] }
+# The Bluetooth update service's golden vectors (`tests/data/ble_ota_vectors.json`); already in
+# the tree through embermesh's tests.
+serde_json = "1"
 # The vendored trouble-host needs a P-256 backend with `security`; the firmware picks its own
 # (fw-nrf the Cortex-M4 assembly, fw-esp RustCrypto), host builds take RustCrypto.
 trouble-host = { version = "0.8", default-features = false, features = ["peripheral", "security-rustcrypto"] }

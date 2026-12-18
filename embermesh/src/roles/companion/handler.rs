@@ -23,8 +23,8 @@ use meshcore::companion::{
     PUSH_CODE_TELEMETRY_RESPONSE, PUSH_CODE_TRACE_DATA, path_byte_len, strzcpy,
 };
 use meshcore::consts::{
-    MAX_FRAME_SIZE, MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, PATH_COUNT_MASK, PAYLOAD_TYPE_RESPONSE,
-    PUB_KEY_SIZE,
+    MAX_FRAME_SIZE, MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, PATH_COUNT_MASK, PAYLOAD_TYPE_ACK,
+    PAYLOAD_TYPE_RESPONSE, PUB_KEY_SIZE,
 };
 use meshcore::identity::{GroupChannel, Identity};
 use meshcore::lpp::CayenneLpp;
@@ -42,6 +42,7 @@ use super::crypto_pol::{CryptoPolTable, LastTs};
 use super::dmg::DmgTarget;
 use super::dmg_host::IntactNote;
 use super::find::{Find, HOPS_UNKNOWN, RxInfo, parse_find_me, split_tag};
+use super::route_hold::{RouteHold, TextRepeats, route_fingerprint};
 use crate::cli::offgrid::offgrid_active;
 use crate::ext::timesync::MeshTimeSync;
 use crate::link::Frame;
@@ -309,6 +310,14 @@ struct AckEntry {
     sent_time: u32,
     pub_key: [u8; PUB_KEY_SIZE],
     active: bool,
+    /// Sent over the contact's stored route (ZephCore 1.19.0 route hold).
+    direct: bool,
+    /// Its wait ran out, and the miss was counted against that route.
+    missed: bool,
+    /// [`route_fingerprint`] of that route.
+    route_fp: u32,
+    /// The estimated timeout the app was given.
+    wait_ms: u32,
 }
 
 impl AckEntry {
@@ -317,7 +326,20 @@ impl AckEntry {
         sent_time: 0,
         pub_key: [0; PUB_KEY_SIZE],
         active: false,
+        direct: false,
+        missed: false,
+        route_fp: 0,
+        wait_ms: 0,
     };
+}
+
+/// How a text with a pending ACK went out, for [`CompanionHandler::add_pending_ack`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AckRoute {
+    /// Flooded: it proves no stored route.
+    Flood,
+    /// Sent over the contact's stored route, of this fingerprint, with this wait in ms.
+    Direct { route_fp: u32, wait_ms: u32 },
 }
 
 /// A recently heard advert's path (`AdvertPath`).
@@ -389,6 +411,10 @@ pub struct CompanionHandler {
     /// The last peeked offline message is not yet acknowledged by the app.
     pub(crate) sync_pending: bool,
     acks: [AckEntry; ACK_TABLE_SIZE],
+    /// Routes that delivered a direct text (ZephCore 1.19.0); RAM only.
+    pub(crate) route_hold: RouteHold,
+    /// Texts received lately, to tell a repeat whose ACK was lost (ZephCore 1.19.0); RAM only.
+    text_repeats: TextRepeats,
     pub(crate) advert_paths: [AdvertPathEntry; ADVERT_PATH_TABLE_SIZE],
     /// `adv_blobs`: puts waiting for [`SaveMask::BLOBS`](crate::effects::SaveMask::BLOBS) and
     /// the records changed since the file was last written.
@@ -447,7 +473,7 @@ pub struct CompanionHandler {
     /// must not be lost across a reboot.
     pub(crate) find_retry: Option<u32>,
     pub(crate) dirty_find: Option<u32>,
-    /// Most contacts the contacts file can still be rewritten with (`None`: no limit known).
+    /// Most contacts the contacts files can still be rewritten with (`None`: no limit known).
     pub(crate) contacts_max: Option<usize>,
     /// A `contacts3` save failed: re-arm the lazy write after this many ms.
     pub(crate) contacts_retry: Option<u32>,
@@ -491,6 +517,52 @@ pub struct CompanionHandler {
     /// entries, is not silently overwritten), and nothing is upgraded.
     #[cfg(feature = "crypto-v2")]
     pub(crate) crypto_damaged: bool,
+    /// What the on-device UI has not drained yet: received messages and matched ACKs.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_tap: crate::ui_tap::TapRing,
+    /// The last flooded chat packets this node sent, for the on-device UI's repeat count and
+    /// resend.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_sent: crate::ui_tap::SentLog,
+    /// The tag of the trace the on-device UI sent and waits for (0: none). The answer is
+    /// tapped only when it carries this tag.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_trace_tag: u32,
+    /// Moves on every contact or channel table change, so the UI knows to copy them again.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_gen: u32,
+    /// Contacts evicted from the full table while a card holds the full list (see
+    /// [`overflow`](super::overflow)). Inactive and empty unless the platform turned it on.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ov: super::overflow::Overflow,
+    /// Key and timestamp of the verified advert being handled (from the time-sample hook, the
+    /// only one that sees the key before the table decides), while the overflow is active.
+    #[cfg(any(test, feature = "ui-tap"))]
+    ov_seen: Option<([u8; PUB_KEY_SIZE], u32)>,
+    /// The advert being handled is from this overflow contact: it is swapped back in.
+    #[cfg(any(test, feature = "ui-tap"))]
+    ov_swap: core::cell::Cell<Option<[u8; PUB_KEY_SIZE]>>,
+    /// The advert being handled is a replay of an overflow contact's: ignored, as a replay of a
+    /// table contact is.
+    #[cfg(any(test, feature = "ui-tap"))]
+    ov_replay: core::cell::Cell<bool>,
+    /// The UI changed the overflow preference: the prefs file is saved at the next step.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ov_save: bool,
+    /// What a settings change from the screen left to do (`ui_setting` runs between steps): the
+    /// saves its CLI command asked for, done at the next step.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_save: crate::effects::SaveMask,
+    /// The screen's `reboot` asked for a restart, done at the next step (a plain flag, not an
+    /// `Option<RebootKind>`, so a blank role stays all zero; `reboot` is always a normal one).
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_reboot: bool,
+    /// The screen's `poweroff` asked to power off, done at the next step.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_power_off: bool,
+    /// The screen's factory reset (`erase`) asked to erase and restart, done at the next step.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) ui_factory_reset: bool,
 }
 
 impl fmt::Debug for CompanionHandler {
@@ -520,6 +592,8 @@ impl CompanionHandler {
             offline: OfflineQueue::new(),
             sync_pending: false,
             acks: [AckEntry::EMPTY; ACK_TABLE_SIZE],
+            route_hold: RouteHold::new(),
+            text_repeats: TextRepeats::new(),
             advert_paths: [AdvertPathEntry::EMPTY; ADVERT_PATH_TABLE_SIZE],
             blobs: AdvBlobs::new(),
             blob_io: BlobIo::new(),
@@ -580,6 +654,32 @@ impl CompanionHandler {
             last_ts: LastTs::new(),
             #[cfg(feature = "crypto-v2")]
             crypto_damaged: false,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_tap: crate::ui_tap::TapRing::new(),
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_sent: crate::ui_tap::SentLog::new(),
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_trace_tag: 0,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_gen: 0,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ov: super::overflow::Overflow::new(0),
+            #[cfg(any(test, feature = "ui-tap"))]
+            ov_seen: None,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ov_swap: core::cell::Cell::new(None),
+            #[cfg(any(test, feature = "ui-tap"))]
+            ov_replay: core::cell::Cell::new(false),
+            #[cfg(any(test, feature = "ui-tap"))]
+            ov_save: false,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_save: crate::effects::SaveMask::NONE,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_reboot: false,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_power_off: false,
+            #[cfg(any(test, feature = "ui-tap"))]
+            ui_factory_reset: false,
         }
     }
 
@@ -703,6 +803,10 @@ impl CompanionHandler {
 
     /// `markContactsDirty`.
     pub(crate) fn mark_contacts_dirty(&mut self, now: u32, substantive: bool) {
+        #[cfg(any(test, feature = "ui-tap"))]
+        {
+            self.ui_gen = self.ui_gen.wrapping_add(1);
+        }
         if substantive {
             self.dirty_contacts = Some(now.wrapping_add(LAZY_WRITE_DELAY_MS));
         } else if self.dirty_contacts.is_none() {
@@ -720,15 +824,79 @@ impl CompanionHandler {
         self.contacts_max.is_none_or(|m| count < m)
     }
 
+    /// Whether the contact overflow works: the preference is on and the card's contacts were
+    /// loaded. With the preference off the loaded contacts stay as they are (they are still
+    /// listed in the card snapshot) and every hook behaves as MeshCore's does.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) fn ov_on(&self) -> bool {
+        self.prefs.contact_overflow != 0 && self.ov.is_active()
+    }
+
+    /// The overflow's say on the advert being handled: `Some(true)` swaps a known overflow
+    /// contact back in (whatever the auto-add filter), `Some(false)` refuses it (a replayed
+    /// advert, or no room in the contacts file), `None` leaves it to the normal rules.
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn overflow_advert(&self) -> Option<bool> {
+        if !self.ov_on() {
+            return None;
+        }
+        let (key, ts) = self.ov_seen?;
+        let r = self.ov.get(&key)?;
+        let at = super::overflow::rec::LAST_ADVERT;
+        let last = u32::from_le_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]]);
+        if ts <= last {
+            self.ov_replay.set(true);
+            return Some(false);
+        }
+        if !self.contacts_room(self.known_contacts) {
+            self.full_pending.set(true);
+            return Some(false);
+        }
+        self.ov_swap.set(Some(key));
+        Some(true)
+    }
+
+    /// The overflow contact `key` was just added back to the table from its advert: takes its
+    /// record out of the overflow and restores what the advert does not carry (flags, path,
+    /// sync watermark).
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn overflow_swap_in(&mut self, ctx: &mut ChatCtx<'_, '_>, key: &[u8; PUB_KEY_SIZE]) {
+        use super::overflow::rec;
+        let Some(r) = self.ov.take(key) else { return };
+        let Some(c) = ctx.tables().lookup_contact_by_pub_key(key, PUB_KEY_SIZE) else {
+            // Not in the table after all: keep it in the overflow.
+            self.ov.insert(r);
+            return;
+        };
+        c.flags = r[rec::FLAGS];
+        let s = rec::SYNC_SINCE;
+        c.sync_since = u32::from_le_bytes([r[s], r[s + 1], r[s + 2], r[s + 3]]);
+        c.out_path_len = r[rec::OUT_PATH_LEN];
+        let n = c.out_path.len();
+        c.out_path
+            .copy_from_slice(&r[rec::OUT_PATH..rec::OUT_PATH + n]);
+    }
+
     /// `markChannelsDirty`.
     pub(crate) fn mark_channels_dirty(&mut self, now: u32) {
+        #[cfg(any(test, feature = "ui-tap"))]
+        {
+            self.ui_gen = self.ui_gen.wrapping_add(1);
+        }
         self.dirty_channels = Some(now.wrapping_add(LAZY_WRITE_DELAY_MS));
     }
 
     // ---- ACKs ---------------------------------------------------------------------------
 
-    /// `addPendingAck`: a free slot, else the one waiting longest.
-    pub(crate) fn add_pending_ack(&mut self, expected: u32, pub_key: [u8; PUB_KEY_SIZE], now: u32) {
+    /// `addPendingAck`: a free slot, else the one waiting longest. `route` says whether the
+    /// text went over the contact's stored route, which a matching ACK then proves.
+    pub(crate) fn add_pending_ack(
+        &mut self,
+        expected: u32,
+        pub_key: [u8; PUB_KEY_SIZE],
+        route: AckRoute,
+        now: u32,
+    ) {
         let idx = match self.acks.iter().position(|a| !a.active) {
             Some(i) => i,
             None => {
@@ -745,12 +913,45 @@ impl CompanionHandler {
                 idx
             }
         };
+        let (direct, route_fp, wait_ms) = match route {
+            AckRoute::Flood => (false, 0, 0),
+            AckRoute::Direct { route_fp, wait_ms } => (true, route_fp, wait_ms),
+        };
         self.acks[idx] = AckEntry {
             expected,
             sent_time: now,
             pub_key,
             active: true,
+            direct,
+            missed: false,
+            route_fp,
+            wait_ms,
         };
+    }
+
+    /// `countMissedAcks`: a direct text whose wait ran out without an ACK counts once against
+    /// the route it was sent over. The entry stays, so a late ACK is still confirmed. Run after
+    /// each mesh poll, as ZephCore runs it after the mesh loop.
+    pub(crate) fn count_missed_acks(&mut self, now: u32) {
+        for e in self.acks.iter_mut() {
+            if !e.active || !e.direct || e.missed || now.wrapping_sub(e.sent_time) < e.wait_ms {
+                continue;
+            }
+            e.missed = true;
+            // Keyed by public key, not ZephCore's table index, on purpose: if the table is
+            // compacted while the ACK is pending, the miss is never charged to another contact.
+            // A miss for a contact no longer held changes nothing.
+            self.route_hold.missed(&e.pub_key, e.route_fp);
+        }
+    }
+
+    /// When the next direct text's wait runs out, so its miss is counted on time.
+    pub(crate) fn ack_wait_deadline(&self, now: u32) -> Option<u32> {
+        self.acks
+            .iter()
+            .filter(|e| e.active && e.direct && !e.missed)
+            .map(|e| e.sent_time.wrapping_add(e.wait_ms))
+            .min_by_key(|t| t.wrapping_sub(now) as i32)
     }
 
     fn find_and_remove_ack(&mut self, ack: u32) -> Option<AckEntry> {
@@ -854,6 +1055,7 @@ impl CompanionHandler {
     }
 
     /// `sendFloodScopedDefault`.
+    #[cfg(not(any(test, feature = "ui-tap")))]
     fn send_flood_scoped_default(&self, ctx: &mut MeshCtx<'_>, pkt: PacketHandle, delay_ms: u32) {
         let scope = if self.send_scope_force_unscoped {
             TransportKey::default()
@@ -862,6 +1064,31 @@ impl CompanionHandler {
         } else {
             self.send_scope
         };
+        self.send_flood_with_scope(ctx, &scope, pkt, delay_ms);
+    }
+
+    /// `sendFloodScopedDefault`, which also remembers a chat packet before it is queued, for the
+    /// on-device UI's repeat count and resend.
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn send_flood_scoped_default(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        pkt: PacketHandle,
+        delay_ms: u32,
+    ) {
+        let scope = if self.send_scope_force_unscoped {
+            TransportKey::default()
+        } else if self.send_scope.is_null() {
+            self.default_scope()
+        } else {
+            self.send_scope
+        };
+        if crate::ui_tap::SentLog::is_chat(ctx.packet(&pkt).payload_type()) {
+            let size = self.prefs.path_hash_mode.wrapping_add(1);
+            let codes = (!scope.is_null()).then(|| [scope.calc_packet_code(ctx.packet(&pkt)), 0]);
+            let built = ctx.packet(&pkt).clone();
+            self.ui_sent.record(&built, codes, size);
+        }
         self.send_flood_with_scope(ctx, &scope, pkt, delay_ms);
     }
 
@@ -900,6 +1127,52 @@ impl CompanionHandler {
         let mut frame = [0u8; MAX_FRAME_SIZE];
         if let Some(n) = msg.encode(&mut frame) {
             self.offline.push(&frame[..n], self.sync_pending);
+        }
+        #[cfg(any(test, feature = "ui-tap"))]
+        self.ui_tap.push_msg(
+            crate::ui_tap::TapFrom::Contact(msg.sender_prefix),
+            txt_type,
+            sender_timestamp,
+            msg.path_len,
+            msg.snr_x4,
+            text,
+        );
+        #[cfg(any(test, feature = "ui-tap"))]
+        self.ui_tap
+            .note_rx(Self::tap_path(pkt), self.last_rssi as i16);
+    }
+
+    /// Taps the answer to the trace the on-device UI sent: per hop, the first (up to 3) bytes of
+    /// its hash and the SNR it heard the packet at. `path_sz` is the trace's `flags & 3` (a hash
+    /// is `1 << path_sz` bytes); `hashes` is the whole planned path.
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn tap_trace(&mut self, tag: u32, path_sz: u8, snrs: &[u8], hashes: &[u8], end_snr_x4: i8) {
+        use crate::ui_tap::{TAP_TRACE_HOPS, TapTrace};
+        let full = 1usize << path_sz;
+        let keep = full.min(3);
+        let mut t = TapTrace {
+            tag,
+            size: keep as u8, // at most 3
+            hops: 0,
+            hashes: [0; TAP_TRACE_HOPS * 3],
+            snrs: [0; TAP_TRACE_HOPS],
+            end_snr_x4,
+        };
+        for (i, h) in hashes.chunks_exact(full).take(TAP_TRACE_HOPS).enumerate() {
+            t.hashes[i * keep..(i + 1) * keep].copy_from_slice(&h[..keep]);
+            t.snrs[i] = snrs.get(i).map_or(0, |&b| b as i8);
+            t.hops += 1;
+        }
+        self.ui_tap.push_trace(t);
+    }
+
+    /// The flood path of `pkt` as the UI tap keeps it (empty for a direct packet).
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn tap_path(pkt: &Packet) -> &[u8] {
+        if pkt.is_route_flood() {
+            &pkt.path[..pkt.path_byte_len().min(pkt.path.len())]
+        } else {
+            &[]
         }
     }
 
@@ -1070,6 +1343,29 @@ impl ZcConfigSource for CompanionHandler {
 }
 
 impl MeshHandler for CompanionHandler {
+    /// Every received packet comes through here before it is handled: the advert key noted for
+    /// the overflow belongs to one advert only, so it is forgotten here. The packet's header
+    /// facts (no payload) go to the on-device UI's packet log; `log_rx_raw` ran just before
+    /// with the same frame, so `last_rssi` is this packet's.
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn log_rx(&mut self, p: &Packet, _len: usize, _score: f32) {
+        self.ov_seen = None;
+        if let Some(h) = self.ui_sent.heard(p) {
+            self.ui_tap.push_heard(h);
+        }
+        let t = p.payload_type();
+        let n = usize::from(p.payload_len).min(p.payload.len());
+        self.ui_tap.push_packet(crate::ui_tap::TapPacket {
+            payload_type: t,
+            from: crate::ui_tap::TapPacket::sender_of(t, &p.payload[..n]),
+            hops: p.path_hash_count(),
+            snr_x4: p.snr_q4,
+            // A float-to-int `as` saturates; RSSI is far inside i16.
+            rssi_dbm: self.last_rssi as i16,
+            time: (self.now_secs >= self.timesync.build_epoch()).then_some(self.now_secs),
+        });
+    }
+
     fn allow_packet_forward(&mut self, _ctx: &mut MeshCtx<'_>, _p: &Packet) -> bool {
         offgrid_active(&self.prefs)
     }
@@ -1123,6 +1419,17 @@ impl MeshHandler for CompanionHandler {
         buf[i] = snr_x4(p.snr());
         i += 1;
         self.push(&buf[..i]);
+        #[cfg(any(test, feature = "ui-tap"))]
+        if self.ui_trace_tag != 0 && self.ui_trace_tag == tag {
+            self.ui_trace_tag = 0;
+            self.tap_trace(
+                tag,
+                path_sz,
+                snrs,
+                &hashes[..path_len],
+                snr_x4(p.snr()) as i8,
+            );
+        }
     }
 
     fn on_control_data_recv(&mut self, _ctx: &mut MeshCtx<'_>, p: &Packet) {
@@ -1160,6 +1467,10 @@ impl ChatHandler for CompanionHandler {
     }
 
     fn should_auto_add_contact_type(&self, adv_type: u8) -> bool {
+        #[cfg(any(test, feature = "ui-tap"))]
+        if let Some(swap) = self.overflow_advert() {
+            return swap;
+        }
         let wanted = if self.prefs.manual_add_contacts & 1 == 0 {
             true
         } else {
@@ -1186,14 +1497,35 @@ impl ChatHandler for CompanionHandler {
     }
 
     fn should_overwrite_when_full(&self) -> bool {
+        // With the overflow on an evicted contact is kept (on the card), so a full table
+        // always makes room, whatever the "overwrite oldest" preference says.
+        #[cfg(any(test, feature = "ui-tap"))]
+        if self.ov_on() {
+            return true;
+        }
         self.prefs.autoadd_config & AUTO_ADD_OVERWRITE_OLDEST != 0
     }
 
     fn auto_add_max_hops(&self) -> u8 {
+        // A known contact coming back from the overflow is not a new one: no hop limit.
+        #[cfg(any(test, feature = "ui-tap"))]
+        if self.ov_swap.get().is_some() {
+            return 0;
+        }
         self.prefs.autoadd_max_hops
     }
 
-    fn on_contact_overwrite(&mut self, _ctx: &mut ChatCtx<'_, '_>, pub_key: &[u8; PUB_KEY_SIZE]) {
+    fn on_contact_overwrite(&mut self, ctx: &mut ChatCtx<'_, '_>, pub_key: &[u8; PUB_KEY_SIZE]) {
+        // The evicted contact goes to the overflow (the card) instead of being lost.
+        #[cfg(any(test, feature = "ui-tap"))]
+        if self.ov_on()
+            && let Some(i) = ctx.tables().contact_index(pub_key, PUB_KEY_SIZE)
+        {
+            let r = ctx.contacts()[i].to_record();
+            self.ov.insert(r);
+        }
+        #[cfg(not(any(test, feature = "ui-tap")))]
+        let _ = ctx;
         // `deleteBlobByKey` is a stub in ZephCore: the slot is reused by a later advert.
         self.overwrote = true;
         // Its crypto policy goes with it, so the slot is free for another peer.
@@ -1218,6 +1550,20 @@ impl ChatHandler for CompanionHandler {
         path_len: u8,
         path: &[u8],
     ) {
+        #[cfg(any(test, feature = "ui-tap"))]
+        {
+            let swap = self.ov_swap.take();
+            self.ov_seen = None;
+            if self.ov_replay.take() {
+                return;
+            }
+            if let Some(k) = swap
+                && !not_added
+                && contact.id.pub_key == k
+            {
+                self.overflow_swap_in(ctx, &k);
+            }
+        }
         // The refusal flag belongs to this one advert: taken here whatever the outcome, so it
         // cannot fire for a later one.
         let refused_for_room = self.full_pending.take();
@@ -1278,11 +1624,25 @@ impl ChatHandler for CompanionHandler {
         if let Some(e) = self.find_and_remove_ack(ack) {
             // Confirmed to the app even if the contact was deleted meanwhile (upstream).
             let now = ctx.mesh().millis();
+            // A direct text acknowledged while the route it went over is still stored: that
+            // route delivered, and a path return will not replace it (ZephCore 1.19.0). The
+            // contact is found by public key, not ZephCore's table index, on purpose: a table
+            // compacted while the ACK was pending cannot credit the delivery to another contact.
+            if e.direct
+                && let Some(c) = ctx
+                    .tables()
+                    .lookup_contact_by_pub_key(&e.pub_key, PUB_KEY_SIZE)
+                && route_fingerprint(&c.out_path, c.out_path_len) == e.route_fp
+            {
+                self.route_hold.delivered(&e.pub_key, e.route_fp, now);
+            }
             let mut buf = [0u8; 9];
             buf[0] = PUSH_CODE_SEND_CONFIRMED;
             buf[1..5].copy_from_slice(data);
             buf[5..9].copy_from_slice(&now.wrapping_sub(e.sent_time).to_le_bytes());
             self.push(&buf);
+            #[cfg(any(test, feature = "ui-tap"))]
+            self.ui_tap.push_ack(ack, now.wrapping_sub(e.sent_time));
             return ctx.tables().contact_index(&e.pub_key, PUB_KEY_SIZE);
         }
         ctx.check_connections_ack(data)
@@ -1333,6 +1693,23 @@ impl ChatHandler for CompanionHandler {
             }
             return false; // no reciprocal path
         }
+        // ZephCore 1.19.0: a route that delivered stays when a path return brings another one.
+        // What the path return carries is still taken, and the reciprocal path still sent.
+        if from.out_path_len != OUT_PATH_UNKNOWN {
+            let held = route_fingerprint(&from.out_path, from.out_path_len);
+            if self.route_hold.holds(&from.id.pub_key, held)
+                && route_fingerprint(out_path, out_path_len) != held
+            {
+                if extra_type == PAYLOAD_TYPE_ACK {
+                    if let Some(ack) = extra.first_chunk::<4>() {
+                        self.process_ack(ctx, ack);
+                    }
+                } else if extra_type == PAYLOAD_TYPE_RESPONSE && !extra.is_empty() {
+                    self.on_contact_response(ctx, from, extra);
+                }
+                return true;
+            }
+        }
         default_on_contact_path_recv(
             self,
             ctx,
@@ -1344,6 +1721,16 @@ impl ChatHandler for CompanionHandler {
             extra_type,
             extra,
         )
+    }
+
+    /// ZephCore 1.19.0: the first repeat of a text already received means the contact never
+    /// saw our ACK, so the route back lost it: it is no longer held, and this ACK floods.
+    fn is_repeated_text(&mut self, from: &ContactInfo, sender_timestamp: u32) -> bool {
+        if !self.text_repeats.repeat(&from.id.pub_key, sender_timestamp) {
+            return false;
+        }
+        self.route_hold.release(&from.id.pub_key);
+        true
     }
 
     fn on_message_recv(
@@ -1498,6 +1885,19 @@ impl ChatHandler for CompanionHandler {
         self.push_msg_waiting(now);
         if idx != 0xFF {
             self.note_intact(DmgTarget::Channel(idx), timestamp, text);
+        }
+        #[cfg(any(test, feature = "ui-tap"))]
+        if idx != 0xFF {
+            self.ui_tap.push_msg(
+                crate::ui_tap::TapFrom::Channel(idx),
+                msg.txt_type,
+                timestamp,
+                msg.path_len,
+                msg.snr_x4,
+                text,
+            );
+            self.ui_tap
+                .note_rx(Self::tap_path(pkt), self.last_rssi as i16);
         }
     }
 
@@ -1728,6 +2128,10 @@ impl ChatHandler for CompanionHandler {
     }
 
     fn on_advert_time_sample(&mut self, id: &Identity, timestamp: u32, hops: u8) {
+        #[cfg(any(test, feature = "ui-tap"))]
+        if self.ov_on() {
+            self.ov_seen = Some((id.pub_key, timestamp));
+        }
         let now = self.now_ms;
         self.timesync.note_advert(&id.pub_key, timestamp, hops, now);
     }

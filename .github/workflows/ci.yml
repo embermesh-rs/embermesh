@@ -20,7 +20,7 @@ env:
   # The ZephCore tree the host oracle tests compile C++ from (the same pin as ember-meshcore's
   # conformance workflow; the repository is public).
   ZEPHCORE_URL: https://github.com/liquidraver/zephcore
-  ZEPHCORE_SHA: 0076c9213a4357e5e413382ec64faf12863ef4e5 # 1.19.0-zephcore
+  ZEPHCORE_SHA: e6da09fa619fb4dcc12b84a7ca6d89b840e9c42d # 1.19.1-zephcore
 
 # Layout: both repositories side by side, because the crates depend on ../../ember-meshcore:
 #   $GITHUB_WORKSPACE/embermesh        (this repository)
@@ -92,6 +92,13 @@ jobs:
       # tests only run with the feature.
       - name: cargo test (crypto-v2)
         run: cargo test --locked -p embermesh -p em-host --features embermesh/crypto-v2,em-host/crypto-v2
+      # The T-Deck's Bluetooth update: the companion's PIN rule, its local-only update commands
+      # and em-app's update service (the GATT table, the codec and its golden vectors) only build
+      # with their features.
+      - name: cargo test (handheld-pin, handheld-cli)
+        run: cargo test --locked -p embermesh --features handheld-pin,handheld-cli
+      - name: cargo test (ble-ota)
+        run: cargo test --locked -p em-app --features ble,ble-ota
       # The xtask unit tests ran above (it is a workspace member); this checks the image table loads.
       - name: cargo xtask list
         run: cargo --locked xtask list
@@ -129,19 +136,41 @@ jobs:
         run: node --test em-web/js-tests/*.test.mjs
 
   release-scripts:
-    name: Release scripts (manifest tests, collect-assets and manifest agree)
+    name: Release scripts (manifest and board tests, collect-assets and manifest agree)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # Builds the xtask for its board table (`xtask list --json`).
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: embermesh
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: embermesh
           persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-root-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-root-
       - name: Unit tests of release-manifest.py
         run: python3 -I .github/scripts/test_release_manifest.py
+      - name: Unit tests of check-release-boards.py
+        run: python3 -I .github/scripts/test_check_release_boards.py
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      # The board table the release reads: each board's status and which images are released.
+      - name: The board table (xtask list --json)
+        run: cargo run --locked -q -p xtask -- list --json > "$RUNNER_TEMP/boards.json"
       # collect-assets.sh on stub files, then release-manifest.py over what it collected: every
-      # collected file is listed (or is on the not-listed list) and every listed file exists.
-      - name: collect-assets.sh and release-manifest.py agree
-        run: python3 -I .github/scripts/check_release_consistency.py
+      # collected file is listed (or is on the not-listed list) and every listed file exists; and
+      # check-release-boards.py accepts what it collected (released and untested boards only).
+      - name: collect-assets.sh, release-manifest.py and the board table agree
+        run: python3 -I .github/scripts/check_release_consistency.py --boards "$RUNNER_TEMP/boards.json"
 
   thumb:
     name: no_std build (thumbv8m.main-none-eabihf)
@@ -219,13 +248,15 @@ jobs:
         with:
           path: embermesh
           persist-credentials: false
+      # The tests link embermesh (battery curve, OTA package checks), which needs ember-meshcore.
+      - uses: ./embermesh/.github/actions/ember-meshcore
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-fw-esp-host-${{ hashFiles('embermesh/fw-esp/host-tests/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-fw-esp-host-${{ hashFiles('embermesh/fw-esp/host-tests/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-fw-esp-host-
       # From the repository root, not fw-esp: fw-esp/.cargo/config.toml sets the Xtensa target and
       # build-std, so a host cargo test inside fw-esp fails. These tests run on the stable

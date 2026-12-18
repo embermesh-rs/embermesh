@@ -1,0 +1,575 @@
+//! Port of ZephCore's `tests/unit/filter_tests.cpp` (UNIT-FILTER-001 to 008), plus cases for the
+//! stored format and the bounds of every packet read.
+
+use std::cell::RefCell;
+use std::string::String as StdString;
+use std::thread_local;
+use std::vec::Vec;
+
+use heapless::String;
+use meshcore::consts::{
+    PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_ANON_REQ, PAYLOAD_TYPE_GRP_TXT,
+    PAYLOAD_TYPE_PATH, PAYLOAD_TYPE_REQ, PAYLOAD_TYPE_RESPONSE, PAYLOAD_TYPE_TXT_MSG,
+    PH_TYPE_SHIFT, PUB_KEY_SIZE, ROUTE_TYPE_DIRECT, ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD,
+};
+
+use super::*;
+
+const SELF: u8 = 0x42;
+
+fn mk(ty: u8, route: u8, payload: &[u8], len: usize) -> Packet {
+    let mut p = Packet::new();
+    p.header = route | (ty << PH_TYPE_SHIFT);
+    p.payload[..payload.len()].copy_from_slice(payload);
+    p.payload_len = len as u8;
+    p
+}
+
+fn req_on(dst: u8, src: u8, route: u8) -> Packet {
+    mk(PAYLOAD_TYPE_REQ, route, &[dst, src], 20)
+}
+
+fn req(dst: u8, src: u8) -> Packet {
+    req_on(dst, src, ROUTE_TYPE_FLOOD)
+}
+
+fn anon(dst: u8, key: u32) -> Packet {
+    let k = key.to_be_bytes();
+    mk(
+        PAYLOAD_TYPE_ANON_REQ,
+        ROUTE_TYPE_FLOOD,
+        &[dst, k[0], k[1], k[2], k[3]],
+        1 + PUB_KEY_SIZE + 2 + 16,
+    )
+}
+
+fn reply(ty: u8, dst: u8, src: u8, route: u8) -> Packet {
+    mk(ty, route, &[dst, src], 20)
+}
+
+/// Sends `n` requests `gap` minutes apart from `*t`; returns how many were refused.
+fn burst(
+    f: &mut DeadPairFilter,
+    p: &Packet,
+    t: &mut u16,
+    n: usize,
+    gap: u16,
+    enforce: bool,
+) -> usize {
+    let mut refused = 0;
+    for _ in 0..n {
+        refused += usize::from(f.on_request(p, *t, enforce, SELF));
+        *t = t.wrapping_add(gap);
+    }
+    refused
+}
+
+fn run(f: &mut DeadPairFilter, line: &str, now: u16, on: bool) -> (Cmd, StdString) {
+    let mut out = String::<REPLY_CAP>::new();
+    let c = f.command(line.as_bytes(), &mut out, REPLY_CAP, now, on);
+    (c, out.as_str().into())
+}
+
+/// UNIT-FILTER-001.
+#[test]
+fn dead_after_eight_unanswered_over_two_hours_one_per_hour_passes() {
+    let mut f = DeadPairFilter::new();
+    let p = req(0x80, 0xB1);
+    let mut t = 0;
+    // 8 requests within an hour: many, but not old enough.
+    assert_eq!(burst(&mut f, &p, &mut t, 8, 5, true), 0);
+    assert_eq!(f.num_dead(), 0);
+    // Still unanswered at 2 h: dead. The last forward was 85 min ago, so this one passes as the
+    // hour's probe; the hold then counts from it.
+    assert!(!f.on_request(&p, 120, true, SELF));
+    assert_eq!(f.num_dead(), 1);
+    assert!(f.urgent());
+    assert_eq!(f.probes(), 1);
+    assert!(f.on_request(&p, 150, true, SELF));
+    assert!(f.on_request(&p, 179, true, SELF));
+    assert!(!f.on_request(&p, 180, true, SELF));
+    assert_eq!(f.probes(), 2);
+    assert!(f.on_request(&p, 181, true, SELF));
+    assert_eq!((f.refused_req(), f.refused_anon()), (3, 0));
+    // Seven unanswered over many hours is not enough.
+    let mut g = DeadPairFilter::new();
+    let q = req(0x15, 0xB1);
+    t = 0;
+    assert_eq!(burst(&mut g, &q, &mut t, 7, 60, true), 0);
+    assert_eq!(g.num_dead(), 0);
+    // Off: the state still grows and the pair dies, nothing is refused.
+    let mut h = DeadPairFilter::new();
+    t = 0;
+    assert_eq!(burst(&mut h, &p, &mut t, 20, 15, false), 0);
+    assert_eq!(h.num_dead(), 1);
+    assert_eq!((h.refused_req(), h.probes()), (0, 0));
+    // Switched on later it uses what it gathered.
+    assert!(h.on_request(&p, t, true, SELF));
+}
+
+/// UNIT-FILTER-002.
+#[test]
+fn any_reply_from_the_target_revives_the_pair() {
+    let mut f = DeadPairFilter::new();
+    let p = req(0x80, 0xB1);
+    let mut t = 0;
+    burst(&mut f, &p, &mut t, 10, 15, true);
+    assert_eq!(f.num_dead(), 1);
+    f.mark_saved();
+    // Replies for other pairs change nothing.
+    let other = reply(PAYLOAD_TYPE_RESPONSE, 0x80, 0xB1, ROUTE_TYPE_DIRECT); // wrong way round
+    f.note_reply(&other, t);
+    assert_eq!(f.num_dead(), 1);
+    let ack = reply(PAYLOAD_TYPE_ACK, 0xB1, 0x80, ROUTE_TYPE_DIRECT);
+    f.note_reply(&ack, t);
+    assert_eq!(f.num_dead(), 1);
+    // A direct RESPONSE, a flooded PATH or a TXT_MSG from 80 to B1 revives it.
+    for ty in [
+        PAYLOAD_TYPE_RESPONSE,
+        PAYLOAD_TYPE_PATH,
+        PAYLOAD_TYPE_TXT_MSG,
+    ] {
+        let route = if ty == PAYLOAD_TYPE_PATH {
+            ROUTE_TYPE_FLOOD
+        } else {
+            ROUTE_TYPE_DIRECT
+        };
+        let r = reply(ty, 0xB1, 0x80, route);
+        burst(&mut f, &p, &mut t, 10, 15, true);
+        assert_eq!(f.num_dead(), 1);
+        f.mark_saved();
+        f.note_reply(&r, t);
+        assert_eq!(f.num_dead(), 0);
+        assert!(f.urgent());
+        assert!(!f.on_request(&p, t, true, SELF));
+    }
+    // ANON_REQ: keyed by 4 bytes of the sender key, revived by a reply to its first byte.
+    let mut g = DeadPairFilter::new();
+    let a1 = anon(0xAF, 0x3E2F_C4FF);
+    let a2 = anon(0xAF, 0x3E00_0001);
+    t = 0;
+    burst(&mut g, &a1, &mut t, 10, 15, true);
+    assert_eq!(g.num_dead(), 1);
+    // Same first byte, other key: its own pair.
+    assert!(!g.on_request(&a2, t, true, SELF));
+    assert!(g.on_request(&a1, t, true, SELF));
+    assert_eq!(g.refused_anon(), 3);
+    let r = reply(PAYLOAD_TYPE_RESPONSE, 0x3E, 0xAF, ROUTE_TYPE_DIRECT);
+    g.note_reply(&r, t);
+    assert_eq!(g.num_dead(), 0);
+}
+
+/// UNIT-FILTER-003.
+#[test]
+fn only_flood_requests_to_others_are_tracked() {
+    let mut f = DeadPairFilter::new();
+    let mut t = 0;
+    let mine = req(SELF, 0xB1);
+    let direct = req_on(0x80, 0xB1, ROUTE_TYPE_DIRECT);
+    let txt = reply(PAYLOAD_TYPE_TXT_MSG, 0x80, 0xB1, ROUTE_TYPE_FLOOD);
+    let grp = mk(PAYLOAD_TYPE_GRP_TXT, ROUTE_TYPE_FLOOD, &[0x80, 0xB1], 20);
+    let mut shortanon = anon(0x80, 1);
+    shortanon.payload_len = PUB_KEY_SIZE as u8;
+    let mut shortreq = req(0x80, 0xB1);
+    shortreq.payload_len = 1;
+    let advert = mk(PAYLOAD_TYPE_ADVERT, ROUTE_TYPE_FLOOD, &[0x80, 0xB1], 100);
+    for p in [&mine, &direct, &txt, &grp, &shortanon, &shortreq, &advert] {
+        let mut u = t;
+        assert_eq!(burst(&mut f, p, &mut u, 20, 15, true), 0);
+    }
+    assert_eq!(f.num_used(), 0);
+    assert!(f.last_slot().is_none());
+    let tr = req_on(0x80, 0xB1, ROUTE_TYPE_TRANSPORT_FLOOD);
+    burst(&mut f, &tr, &mut t, 1, 1, true);
+    assert_eq!(f.num_used(), 1);
+    assert_eq!(f.last_slot().map(|s| s.dst), Some(0x80));
+}
+
+/// A packet whose `payload_len` is larger than the buffer, or zero, is never indexed past it.
+#[test]
+fn payload_lengths_are_bounds_checked() {
+    let mut f = DeadPairFilter::new();
+    for len in [0usize, 1, 2, 32, 33, 34, 184, 255] {
+        for ty in [
+            PAYLOAD_TYPE_REQ,
+            PAYLOAD_TYPE_ANON_REQ,
+            PAYLOAD_TYPE_RESPONSE,
+            PAYLOAD_TYPE_PATH,
+            PAYLOAD_TYPE_TXT_MSG,
+        ] {
+            let p = mk(ty, ROUTE_TYPE_FLOOD, &[], 0);
+            let mut p = p;
+            p.payload_len = len as u8;
+            f.on_request(&p, 1, true, SELF);
+            f.note_reply(&p, 1);
+            let _ = is_addressed_to(&p, SELF);
+        }
+    }
+}
+
+/// UNIT-FILTER-004.
+#[test]
+fn full_table_evicts_one_offs_before_busy_and_recently_dead_pairs() {
+    let mut f = DeadPairFilter::new();
+    let mut t = 0;
+    let dead = req(0x80, 0xB1);
+    burst(&mut f, &dead, &mut t, 10, 15, true); // dead, heard at t = 135
+    let busy = req(0x67, 0x22);
+    for _ in 0..20 {
+        // answered every time
+        f.on_request(&busy, t, true, SELF);
+        let r = reply(PAYLOAD_TYPE_RESPONSE, 0x22, 0x67, ROUTE_TYPE_DIRECT);
+        f.note_reply(&r, t);
+    }
+    for i in 0..400usize {
+        // one-offs
+        let p = req((i & 0xFF) as u8, (0x10 + (i >> 8)) as u8);
+        f.on_request(&p, t + 1, true, SELF);
+    }
+    assert_eq!(f.num_used(), SLOTS);
+    assert_eq!(f.num_dead(), 1);
+    assert!((0..SLOTS).any(|i| f.slot(i).key[0] == 0x22 && f.slot(i).dst == 0x67));
+    // Against busier live pairs, a dead pair keeps its slot only while it was heard within 6 h
+    // (last heard at 135).
+    for later in [135 + 6 * 60 - 1, 135 + 6 * 60] {
+        let mut g = DeadPairFilter::new();
+        t = 0;
+        burst(&mut g, &dead, &mut t, 10, 15, true);
+        for i in 0..SLOTS - 1 {
+            let b = req(0x77, i as u8);
+            let r = reply(PAYLOAD_TYPE_RESPONSE, i as u8, 0x77, ROUTE_TYPE_DIRECT);
+            for _ in 0..30 {
+                g.on_request(&b, later, true, SELF);
+                g.note_reply(&r, later);
+            }
+        }
+        assert_eq!(g.num_used(), SLOTS);
+        let n = req(0x99, 0x98);
+        g.on_request(&n, later, true, SELF);
+        assert_eq!(g.num_dead(), usize::from(later < 135 + 6 * 60));
+    }
+}
+
+/// UNIT-FILTER-005.
+#[test]
+fn hourly_halves_rates_forgets_old_pairs_and_the_clock_wraps() {
+    let mut f = DeadPairFilter::new();
+    let p = req(0x80, 0xB1);
+    let mut t = 0xFF00u16; // across the 16-bit wrap
+    burst(&mut f, &p, &mut t, 10, 15, true);
+    assert_eq!(f.num_dead(), 1);
+    let last = t.wrapping_sub(15);
+    let rate = f.slot(0).rate;
+    f.hourly(t);
+    assert_eq!(f.slot(0).rate, rate / 2);
+    assert_ne!(f.slot(0).flags & F_SPAN, 0);
+    f.hourly(last.wrapping_add(TIMEOUT_MIN - 1));
+    assert_eq!(f.num_used(), 1);
+    f.mark_saved();
+    f.hourly(last.wrapping_add(TIMEOUT_MIN));
+    assert_eq!(f.num_used(), 0);
+    assert_eq!(f.timed_out(), 1);
+    assert!(f.dirty());
+    assert!(f.urgent());
+    // A reply keeps the pair alive past the timeout.
+    let mut g = DeadPairFilter::new();
+    t = 0;
+    burst(&mut g, &p, &mut t, 1, 1, true);
+    let r = reply(PAYLOAD_TYPE_PATH, 0xB1, 0x80, ROUTE_TYPE_DIRECT);
+    g.note_reply(&r, 5000);
+    g.hourly(TIMEOUT_MIN + 10);
+    assert_eq!(g.num_used(), 1);
+}
+
+fn save(f: &DeadPairFilter, now: u16) -> Vec<u8> {
+    f.save_to_vec::<BLOB_MAX>(now).to_vec()
+}
+
+/// UNIT-FILTER-006.
+#[test]
+fn save_and_load_keep_pairs_and_ages_anything_else_loads_empty() {
+    let mut f = DeadPairFilter::new();
+    let mut t = 100;
+    let p = req(0x80, 0xB1);
+    burst(&mut f, &p, &mut t, 10, 15, true);
+    f.on_request(&p, t, true, SELF); // refused once
+    let a = anon(0xAF, 0x3E2F_C4FF);
+    burst(&mut f, &a, &mut t, 2, 5, true);
+    let m = save(&f, t);
+    assert_eq!(m.len(), HDR_SIZE + 2 * REC_SIZE);
+    // Loaded after a reboot (clock at 3): same pairs, same ages.
+    let mut g = DeadPairFilter::new();
+    assert!(g.load_from_slice(&m, 3));
+    assert_eq!((g.num_used(), g.num_dead()), (2, 1));
+    assert!(!g.dirty());
+    let (_, r1) = run(&mut f, "filter dead", t, true);
+    let (_, r2) = run(&mut g, "filter dead", 3, true);
+    assert_eq!(r1, r2);
+    assert!(g.on_request(&p, 3, true, SELF)); // still inside the hold
+    // The largest table fits the stated maximum.
+    let mut full = DeadPairFilter::new();
+    for i in 0..SLOTS {
+        let q = req(1, i as u8);
+        full.on_request(&q, 0, true, SELF);
+    }
+    assert_eq!(save(&full, 0).len(), BLOB_MAX);
+    // Ages are kept across a reboot (time switched off does not count); pairs saved past the
+    // timeout are dropped at load, and the file is due a rewrite.
+    let old = save(&f, t.wrapping_add(TIMEOUT_MIN));
+    let mut h = DeadPairFilter::new();
+    assert!(h.load_from_slice(&old, 0));
+    assert_eq!(h.num_used(), 0);
+    assert!(h.dirty());
+    // Not a v2 table: refused, and the table is empty.
+    let mut extra = m.clone();
+    extra.push(0);
+    let bad: Vec<Vec<u8>> = std::vec![
+        std::vec![],
+        std::vec![b'F', 1, 0, 0, 0, 0], // the old blacklist format
+        std::vec![b'F', 2, 1, 0],
+        std::vec![b'X', 2, 0, 0],
+        std::vec![b'F', 2, 0, 1],
+        std::vec![b'F', 2, 200, 0],
+        m[..m.len() - 1].to_vec(),
+        extra,
+    ];
+    for b in bad {
+        let mut k = DeadPairFilter::new();
+        let mut u = t;
+        burst(&mut k, &p, &mut u, 1, 1, true);
+        assert!(!k.load_from_slice(&b, 0), "{b:?}");
+        assert_eq!(k.num_used(), 0);
+    }
+}
+
+/// The byte layout of a stored pair, from ZephCore's `FwdFilter::save`.
+#[test]
+fn stored_layout_is_zephcores() {
+    let mut f = DeadPairFilter::new();
+    let a = anon(0xAF, 0x3E2F_C4FF);
+    let mut t = 10;
+    burst(&mut f, &a, &mut t, 3, 4, true); // t_streak 10, t_fwd 18, t_use 18, streak 3, rate 3
+    let b = save(&f, 30);
+    assert_eq!(
+        b,
+        [
+            b'F',
+            2,
+            1,
+            0, // header
+            0x3E,
+            0x2F,
+            0xC4,
+            0xFF,
+            0xAF,                // key, dst
+            (1 << 0) | (3 << 3), // ANON (bit 1 of flags is bit 0 here), streak 3
+            3,                   // rate
+            0,
+            0, // refused
+            20,
+            0,
+            12,
+            0,
+            12,
+            0, // ages of t_streak, t_fwd, t_use
+        ]
+    );
+}
+
+/// UNIT-FILTER-007.
+#[test]
+fn commands_status_on_off_dead_top_clear() {
+    let mut f = DeadPairFilter::new();
+    assert_eq!(run(&mut f, "get filter", 0, true).0, Cmd::NotOurs);
+    assert_eq!(run(&mut f, "filters", 0, true).0, Cmd::NotOurs);
+    let (c, r) = run(&mut f, "filter", 0, true);
+    assert_eq!(c, Cmd::Done);
+    assert_eq!(
+        r,
+        "> on, pairs 0/128, dead 0, refused req:0 anon:0, probes 0, timed out 0"
+    );
+    let (c, r) = run(&mut f, "filter status", 0, false);
+    assert_eq!(c, Cmd::Done);
+    assert!(r.starts_with("> off,"));
+    assert_eq!(
+        run(&mut f, "filter on", 0, true),
+        (Cmd::On, "OK - filter on".into())
+    );
+    assert_eq!(
+        run(&mut f, "filter off ", 0, true),
+        (Cmd::Off, "OK - filter off".into())
+    );
+    assert_eq!(
+        run(&mut f, "filter dead", 0, true),
+        (Cmd::Done, "> (none)".into())
+    );
+    assert_eq!(
+        run(&mut f, "filter top", 0, true),
+        (Cmd::Done, "> (none)".into())
+    );
+    assert_eq!(
+        run(&mut f, "filter rpt add dead", 0, true),
+        (
+            Cmd::Done,
+            "Err - filter [on|off|status|dead|top|clear]".into()
+        )
+    );
+
+    let mut t = 0;
+    let p = req(0x80, 0xB1);
+    burst(&mut f, &p, &mut t, 10, 15, true);
+    f.on_request(&p, t, true, SELF);
+    let a = anon(0xAF, 0x3E2F_C4FF);
+    let mut u = 0;
+    burst(&mut f, &a, &mut u, 3, 1, true);
+    assert_eq!(run(&mut f, "filter dead", t + 5, true).1, "> b1>80 r3 5m");
+    assert_eq!(
+        run(&mut f, "filter top", 0, true).1,
+        "> b1>80 6/h dead 3e2fc4ff>af 2/h u3"
+    );
+    assert_eq!(
+        run(&mut f, "filter", 0, true).1,
+        "> on, pairs 2/128, dead 1, refused req:3 anon:0, probes 0, timed out 0"
+    );
+
+    // A long list stops at the reply size with '+'.
+    for i in 0..40u8 {
+        let q = req(i, 0x55);
+        let mut v = 0;
+        burst(&mut f, &q, &mut v, 10, 15, true);
+    }
+    let r = run(&mut f, "filter dead", t, true).1;
+    assert!(r.len() < REPLY_CAP);
+    assert!(r.ends_with('+'));
+
+    assert_eq!(run(&mut f, "filter clear", 0, true).0, Cmd::Cleared);
+    assert_eq!((f.num_used(), f.refused_req()), (0, 0));
+    f.clear_counters();
+    assert_eq!(f.probes(), 0);
+}
+
+/// The reply of a command after a request tag has less room: nothing is cut inside an item.
+#[test]
+fn lists_respect_a_smaller_capacity() {
+    let mut f = DeadPairFilter::new();
+    for i in 0..40u8 {
+        let q = req(i, 0x55);
+        let mut v = 0;
+        burst(&mut f, &q, &mut v, 10, 15, true);
+    }
+    let mut out = String::<REPLY_CAP>::new();
+    let cap = REPLY_CAP - 3;
+    f.command(b"filter dead", &mut out, cap, 200, true);
+    assert!(out.len() < cap);
+    assert!(out.ends_with('+'));
+    assert!(!out.ends_with(" +") || out.len() >= 2);
+}
+
+/// The 255+ rate shows with a plus, and `top` ranks by rate.
+#[test]
+fn top_marks_a_saturated_rate() {
+    let mut f = DeadPairFilter::new();
+    let p = req(0x80, 0xB1);
+    for _ in 0..300 {
+        f.on_request(&p, 0, false, SELF);
+    }
+    assert_eq!(f.slot(0).rate, 255);
+    assert_eq!(run(&mut f, "filter top", 0, true).1, "> b1>80 128+/h u31");
+}
+
+/// The age format of `filter dead`: minutes, hours, days.
+#[test]
+fn dead_list_ages() {
+    let mut f = DeadPairFilter::new();
+    let p = req(0x80, 0xB1);
+    let mut t = 0;
+    burst(&mut f, &p, &mut t, 10, 15, true);
+    let heard = t - 15;
+    for (add, text) in [
+        (0u16, "0m"),
+        (59, "59m"),
+        (60, "1h"),
+        (48 * 60 - 1, "47h"),
+        (48 * 60, "2d"),
+    ] {
+        assert_eq!(
+            run(&mut f, "filter dead", heard + add, true).1,
+            std::format!("> b1>80 r2 {text}")
+        );
+    }
+}
+
+thread_local! {
+    static EVENTS: RefCell<StdString> = const { RefCell::new(StdString::new()) };
+}
+
+fn record(ev: Event, s: &Slot, _now: u16) {
+    EVENTS.with(|e| {
+        e.borrow_mut()
+            .push_str(&std::format!("{}:{}:{} ", ev.name(), PairFmt(s), s.streak));
+    });
+}
+
+fn events() -> StdString {
+    EVENTS.with(|e| core::mem::take(&mut *e.borrow_mut()))
+}
+
+/// UNIT-FILTER-008.
+#[test]
+fn event_hook_sees_deaths_probes_answers_revivals_evictions_and_timeouts() {
+    let mut f = DeadPairFilter::new();
+    events();
+    f.set_event_hook(Some(record));
+    let p = req(0x80, 0xB1);
+    let mut t = 0;
+    burst(&mut f, &p, &mut t, 8, 15, true); // t = 0..105, streak 8
+    f.on_request(&p, 200, true, SELF); // dead, and the hour's probe
+    let r = reply(PAYLOAD_TYPE_RESPONSE, 0xB1, 0x80, ROUTE_TYPE_DIRECT);
+    f.note_reply(&r, 201); // revived
+    f.on_request(&p, 202, true, SELF);
+    f.on_request(&p, 203, true, SELF);
+    f.note_reply(&r, 204); // answered after 2
+    f.note_reply(&r, 205); // nothing outstanding: no event
+    assert_eq!(
+        events(),
+        "dead:b1>80:8 probe:b1>80:8 alive:b1>80:9 answer:b1>80:2 "
+    );
+    for i in 0..SLOTS {
+        let q = req(1, i as u8);
+        f.on_request(&q, 206, true, SELF);
+    }
+    assert!(events().starts_with("evict:"));
+    f.hourly(206 + TIMEOUT_MIN);
+    assert!(events().starts_with("timeout:"));
+    assert_eq!(f.num_used(), 0);
+}
+
+/// A reply revives every pair with the same requester and target bytes, REQ and ANON alike (a
+/// one-byte hash collides; the error is on the cautious side).
+#[test]
+fn a_reply_revives_colliding_pairs() {
+    let mut f = DeadPairFilter::new();
+    let p = req(0xAF, 0x3E);
+    let a = anon(0xAF, 0x3E00_0001);
+    let mut t = 0;
+    burst(&mut f, &p, &mut t, 10, 15, true);
+    burst(&mut f, &a, &mut t, 10, 15, true);
+    assert_eq!(f.num_dead(), 2);
+    let r = reply(PAYLOAD_TYPE_RESPONSE, 0x3E, 0xAF, ROUTE_TYPE_DIRECT);
+    f.note_reply(&r, t);
+    assert_eq!(f.num_dead(), 0);
+}
+
+/// The span is latched, so a pair does not forget it spanned two hours when the clock wraps.
+#[test]
+fn span_survives_the_clock_wrap() {
+    let mut f = DeadPairFilter::new();
+    let p = req(0x80, 0xB1);
+    let mut t = 0u16;
+    burst(&mut f, &p, &mut t, 8, 1, true); // streak 8, started at 0
+    f.hourly(130); // latches the span
+    // The clock wraps and the streak start is seen as only 70 minutes old: the latch still counts.
+    let later = 70;
+    assert!(!f.on_request(&p, later, true, SELF));
+    assert_eq!(f.num_dead(), 1);
+}

@@ -117,6 +117,18 @@ impl ConfigSchema for Zc<'_> {
                 if !saving || p.dmg != 0 {
                     v.def_u8("dmg", &mut p.dmg);
                 }
+                // Contact overflow onto the card (this port's key): written only while on,
+                // always read; a file without it reads as off.
+                #[cfg(any(test, feature = "ui-tap"))]
+                if !saving || p.contact_overflow != 0 {
+                    v.def_u8("ovf", &mut p.contact_overflow);
+                }
+                // The screen's named time zone (this port's key): written only while one is
+                // chosen, always read; a file without it is the manual offset (0).
+                #[cfg(any(test, feature = "ui-tap"))]
+                if !saving || p.tz_zone != 0 {
+                    v.def_u8("tzn", &mut p.tz_zone);
+                }
             }
             ZcKind::Server => {
                 v.def_f32("tz_offset", &mut p.tz_offset);
@@ -124,6 +136,10 @@ impl ConfigSchema for Zc<'_> {
                 v.def_u32("disc_ts", &mut p.discovery_mod_timestamp);
                 v.def_u8("gps_set", &mut p.gps_enabled_set);
                 v.def_u8("twin", &mut p.twin_guard);
+                v.def_u8("fwd_filter", &mut p.fwd_filter);
+                // The Radiacode settings, kept for the round trip (ZephCore 1.19.1 writes both).
+                v.def_u8("rad", &mut p.rad_on);
+                v.def_u32("rad_int", &mut p.rad_duty);
                 // This port's own key (the OTA hotspot's security), written only while it is on
                 // so that a file with it off is byte-identical to ZephCore's; always read.
                 if !saving || p.ota_ap != 0 {
@@ -141,6 +157,10 @@ impl ConfigSchema for Zc<'_> {
                 }
                 if !saving || p.flood_rate != 0 {
                     v.def_u8("f_rate", &mut p.flood_rate);
+                }
+                // The request rate limiter's switch (this port's key): written only while off.
+                if !saving || p.req_limit == 0 {
+                    v.def_u8("req_lim", &mut p.req_limit);
                 }
             }
         }
@@ -745,6 +765,85 @@ mod tests {
     }
 
     #[test]
+    fn contact_overflow_is_written_only_while_on_and_always_read() {
+        let mut p = sample();
+        assert_eq!(p.contact_overflow, 0, "off by default");
+        assert_eq!(NodePrefs::BLANK.contact_overflow, 0);
+        assert!(!companion_text(&p).contains("ovf"), "off: ZephCore's bytes");
+        p.contact_overflow = 1;
+        let text = companion_text(&p);
+        assert!(text.ends_with(",ovf:1}}"), "{text}");
+        let mut q = companion_defaults();
+        load_companion(&mut q, &text).unwrap();
+        assert_eq!(q.contact_overflow, 1);
+        assert_eq!(companion_text(&q), text);
+        q.contact_overflow = 0;
+        let off = companion_text(&q);
+        assert!(!off.contains("ovf"));
+        // Servers never carry it.
+        assert!(!server_text(&p).contains("ovf"));
+    }
+
+    #[test]
+    fn the_time_zone_name_is_written_only_while_chosen_and_always_read() {
+        let mut p = sample();
+        assert_eq!(p.tz_zone, 0, "manual offset by default");
+        assert_eq!(NodePrefs::BLANK.tz_zone, 0);
+        assert!(
+            !companion_text(&p).contains("tzn"),
+            "none: ZephCore's bytes"
+        );
+        p.tz_zone = 6;
+        let text = companion_text(&p);
+        assert!(text.ends_with(",tzn:6}}"), "{text}");
+        let mut q = companion_defaults();
+        load_companion(&mut q, &text).unwrap();
+        assert_eq!(q.tz_zone, 6);
+        assert_eq!(companion_text(&q), text);
+        // The offset is kept beside it, as before.
+        assert_eq!(q.tz_offset, p.tz_offset);
+        // With the overflow key too, in either order of reading.
+        q.contact_overflow = 1;
+        q.tz_zone = 49;
+        let both = companion_text(&q);
+        assert!(both.contains("ovf:1") && both.contains("tzn:49"), "{both}");
+        let mut r = companion_defaults();
+        load_companion(&mut r, &both).unwrap();
+        assert_eq!((r.contact_overflow, r.tz_zone), (1, 49));
+        // Back to the manual offset: the key goes.
+        q.tz_zone = 0;
+        assert!(!companion_text(&q).contains("tzn"));
+        // Servers never carry it.
+        assert!(!server_text(&p).contains("tzn"));
+    }
+
+    #[test]
+    fn prefs_files_without_the_time_zone_name_load_as_manual() {
+        for text in [golden::COMPANION_DEFAULT, golden::COMPANION_SAMPLE] {
+            let mut q = companion_defaults();
+            load_companion(&mut q, text).unwrap();
+            assert_eq!(q.tz_zone, 0, "an old file has no zone");
+        }
+        // An id the screen does not know is kept as it is: the screen reads it as manual.
+        let mut q = companion_defaults();
+        load_companion(&mut q, "{zc:{tzn:200}}").unwrap();
+        assert_eq!(q.tz_zone, 200);
+    }
+
+    #[test]
+    fn prefs_files_without_the_overflow_key_load_as_off() {
+        // ZephCore's own files, and a file with junk in the key.
+        for text in [golden::COMPANION_DEFAULT, golden::COMPANION_SAMPLE] {
+            let mut q = companion_defaults();
+            load_companion(&mut q, text).unwrap();
+            assert_eq!(q.contact_overflow, 0);
+        }
+        let mut q = companion_defaults();
+        load_companion(&mut q, "{zc:{ovf:7}}").unwrap();
+        assert_eq!(q.contact_overflow, 0, "not a boolean: off");
+    }
+
+    #[test]
     fn dmg_is_written_only_while_on_and_always_read() {
         // Off: the companion file is ZephCore's bytes.
         let p = sample();
@@ -773,6 +872,76 @@ mod tests {
         load_server(&mut s, "{zc:{dmg:3}}").unwrap();
         assert_eq!(s.dmg, 0, "servers do not read zc.dmg");
         assert_eq!(NodePrefs::BLANK.dmg, 0);
+    }
+
+    #[test]
+    fn fwd_filter_and_rad_are_written_always_and_read() {
+        // ZephCore 1.19.1 writes `fwd_filter`, `rad` and `rad_int` after `twin`, on or off.
+        let mut p = NodePrefs::repeater(&build());
+        assert_eq!(p.fwd_filter, 1);
+        let on = server_text(&p);
+        assert!(
+            on.contains("twin:1,fwd_filter:1,rad:0,rad_int:3600"),
+            "{on}"
+        );
+        // Off: the key reads back.
+        p.fwd_filter = 0;
+        let text = server_text(&p);
+        assert!(text.contains("twin:1,fwd_filter:0,rad:0"), "{text}");
+        let mut q = NodePrefs::repeater(&build());
+        load_server(&mut q, &text).unwrap();
+        assert_eq!(q.fwd_filter, 0);
+        assert_eq!(server_text(&q), text);
+        // Any non-zero value counts as on, as ZephCore's `saneBool` makes it.
+        load_server(&mut q, "{zc:{fwd_filter:7}}").unwrap();
+        assert_ne!(q.fwd_filter, 0, "out of range: on");
+        // A file without the key leaves the default on.
+        let mut r = NodePrefs::repeater(&build());
+        load_server(&mut r, "{zc:{twin:0}}").unwrap();
+        assert_eq!(r.fwd_filter, 1);
+        // The Radiacode settings are kept for the round trip, with ZephCore's clamps: 0 stays 0,
+        // 1..29 s become 30, more than a week becomes a week, junk `rad` falls back to off.
+        load_server(&mut r, "{zc:{rad:1,rad_int:900}}").unwrap();
+        assert_eq!((r.rad_on, r.rad_duty), (1, 900));
+        assert!(server_text(&r).contains("rad:1,rad_int:900"));
+        for (given, kept) in [
+            (0, 0),
+            (1, 30),
+            (29, 30),
+            (30, 30),
+            (604_800, 604_800),
+            (604_801, 604_800),
+        ] {
+            load_server(&mut r, &format!("{{zc:{{rad_int:{given}}}}}")).unwrap();
+            assert_eq!(r.rad_duty, kept, "rad_int {given}");
+        }
+        load_server(&mut r, "{zc:{rad:9}}").unwrap();
+        assert_eq!(r.rad_on, 0);
+    }
+
+    #[test]
+    fn req_lim_is_written_only_while_off_and_always_read() {
+        // On (the default): the server file is the same bytes as without the limiter.
+        let mut p = NodePrefs::repeater(&build());
+        assert_eq!(p.req_limit, 1);
+        assert!(!server_text(&p).contains("req_lim"));
+        // Off: the key follows `f_rate`, and reads back.
+        p.req_limit = 0;
+        let text = server_text(&p);
+        assert!(text.contains("req_lim:0"), "{text}");
+        let mut q = NodePrefs::repeater(&build());
+        load_server(&mut q, &text).unwrap();
+        assert_eq!(q.req_limit, 0);
+        assert_eq!(server_text(&q), text);
+        // On reads as on, junk as the default, and a file without the key keeps it on.
+        load_server(&mut q, "{zc:{req_lim:1}}").unwrap();
+        assert_eq!(q.req_limit, 1);
+        load_server(&mut q, "{zc:{req_lim:0}}").unwrap();
+        load_server(&mut q, "{zc:{req_lim:7}}").unwrap();
+        assert_ne!(q.req_limit, 0, "out of range: on");
+        let mut r = NodePrefs::repeater(&build());
+        load_server(&mut r, "{zc:{twin:0}}").unwrap();
+        assert_eq!(r.req_limit, 1);
     }
 
     #[test]

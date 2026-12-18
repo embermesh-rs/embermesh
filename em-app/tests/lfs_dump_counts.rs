@@ -1,4 +1,6 @@
-//! Host mount test for a real ZephCore `/lfs` dump: prints the length of the three data files.
+//! Host mount test for a real ZephCore or EmberMesh `/lfs` dump: prints the length of the three
+//! data files, the contacts overflow files and migration marker of EmberMesh's split contacts
+//! layout, and the number of contacts in all of them.
 //!
 //! The companion of `lfs_dump.rs`. It never prints file contents. Without `EM_LFS_DUMP` it does
 //! nothing and passes.
@@ -61,7 +63,39 @@ fn zephcore_lfs_dump_file_lengths() {
     let mut img = Img::new();
     img.as_mut_slice().copy_from_slice(&bytes);
     let (mut store, _r) = LfsStore::<_, NoExt>::open(ReadOnly(img), None);
-    for name in ["/prefs.json", "/contacts3", "/channels2"] {
+    for name in ["/prefs.json", "/channels2"] {
         eprintln!("LEN {name} {:?}", block_on(store.len(name)));
     }
+    contacts_files(&mut store);
+}
+
+/// Prints each contacts file that exists (the single `/contacts3` of older firmware, the
+/// chunks `/contacts3.000` and up, the migration marker) with its length (never its contents),
+/// and returns the whole records in all of them together.
+fn contacts_files<S: Storage>(store: &mut S) -> usize {
+    use embermesh::datastore::{
+        CONTACT_CHUNKS_MAX, CONTACT_RECORD_SIZE, contacts_chunk_path, paths,
+    };
+    let mut records = 0;
+    let mut names: Vec<String> = vec![paths::CONTACTS.to_string()];
+    names.extend((0..CONTACT_CHUNKS_MAX).map(|i| contacts_chunk_path(i).as_str().to_string()));
+    for (i, path) in names.iter().enumerate() {
+        match block_on(store.len(path)) {
+            Ok(n) => {
+                eprintln!("{path} present, {n} bytes");
+                records += n as usize / CONTACT_RECORD_SIZE;
+            }
+            // The chunks are contiguous from 000; the single file may be absent.
+            Err(_) if i == 0 => {}
+            Err(_) => break,
+        }
+    }
+    if let Ok(n) = block_on(store.len(paths::CONTACTS_MIG)) {
+        eprintln!(
+            "{} present, {n} bytes (a contacts migration did not finish)",
+            paths::CONTACTS_MIG
+        );
+    }
+    eprintln!("contacts in all contacts files: {records}");
+    records
 }

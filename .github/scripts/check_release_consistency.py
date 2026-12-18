@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pin release-manifest.py to collect-assets.sh.
 
-    python3 -I .github/scripts/check_release_consistency.py
+    python3 -I .github/scripts/check_release_consistency.py [--boards <boards.json>]
 
 Runs collect-assets.sh over stub files shaped like the release inputs (an xtask output directory,
 the nRF54 tools, the signed ESP32-S3 files, the maint and wipe packages, the OTAFIX updater
@@ -10,11 +10,14 @@ release-manifest.py over what it collected, and checks that
   - every collected file is listed in the manifest, or is on the short list below of files that
     are published but deliberately not listed;
   - every listed file exists: directly in dist, or as a member of the tools bundle;
-  - the manifest and SHA256SUMS cover the same files.
+  - the manifest and SHA256SUMS cover the same files;
+  - with --boards (the output of `cargo xtask list --json`), check-release-boards.py accepts the
+    collected files, as the release workflow runs it: only released and untested boards.
 A file that collect-assets.sh starts to publish, or that the manifest table starts to list, without
 the other side changing makes this fail. Standard library only; no key, no network.
 """
 
+import argparse
 import fnmatch
 import json
 import os
@@ -51,13 +54,20 @@ def dfu(path, image="application", sd_req=182):
 def stub_inputs(root):
     out, tools, esp, maint, emweb, otafix = (os.path.join(root, d) for d in
                                              ("out", "fw-nrf/tools", "esp", "maint", "emweb", "otafix"))
-    for board in ("xiao_nrf52840", "heltec_t1", "heltec_t096", "lilygo_techo", "rak3401_1w"):
+    for board in ("xiao_nrf52840", "heltec_t1", "heltec_t096", "lilygo_techo", "rak3401_1w", "rak4631"):
         for role in ROLES:
             put(os.path.join(out, f"{board}_{role}.uf2"))
             dfu(os.path.join(out, f"{board}_{role}-ota.zip"))
         dfu(os.path.join(maint, f"{board}_maint-ota.zip"))
         dfu(os.path.join(maint, f"{board}_wipe-ota.zip"))
         put(os.path.join(maint, f"{board}_WIPE-identity-and-contacts.uf2"))
+    # The Seeed T1000-E (untested) builds the repeater and companion only, and its tool images.
+    for role in ("repeater", "companion"):
+        put(os.path.join(out, f"seeed_t1000e_{role}.uf2"))
+        dfu(os.path.join(out, f"seeed_t1000e_{role}-ota.zip"))
+    dfu(os.path.join(maint, "seeed_t1000e_maint-ota.zip"))
+    dfu(os.path.join(maint, "seeed_t1000e_wipe-ota.zip"))
+    put(os.path.join(maint, "seeed_t1000e_WIPE-identity-and-contacts.uf2"))
     with open(LOCK, encoding="utf-8") as f:
         lock = json.load(f)
     for e in lock["entries"]:
@@ -67,17 +77,30 @@ def stub_inputs(root):
         for ext in ("hex", "elf"):
             put(os.path.join(out, f"xiao_nrf54l15_{role}.{ext}"))
     # Files that must never be published: collect-assets.sh must not pick them up.
-    for name in ("xiao_nrf54l15_companion-dev.hex", "p256_selftest.uf2", "bringup.uf2",
+    for name in ("xiao_nrf54l15_companion-dev.hex", "p256_selftest.uf2", "bringup.uf2", "bringup_t1000e.uf2",
                  "xiao_nrf52840_maint.uf2", "xiao_nrf52840_companion-dmg-test.uf2",
                  "xiao_nrf52840_wipe.uf2", "xiao_nrf52840_wipe-ota.zip",
                  "xiao_nrf52840_WIPE-identity-and-contacts.uf2"):
         put(os.path.join(out, name))
-    for role in ("companion", "repeater", "room_server", "repeater_uplink", "room_server_uplink",
-                 "sensor", "kiss", "observer"):
-        put(os.path.join(esp, f"xiao_esp32s3_{role}-merged.bin"))
-        put(os.path.join(esp, f"xiao_esp32s3_{role}.ota"))
-    put(os.path.join(esp, "rak3112_repeater-merged.bin"))
-    put(os.path.join(esp, "xiao_esp32s3_repeater_bridge_rs232-merged.bin"))
+    for board in ("xiao_esp32s3", "rak3112"):
+        for role in ("companion", "repeater", "room_server", "repeater_uplink", "room_server_uplink",
+                     "sensor", "kiss", "observer"):
+            put(os.path.join(esp, f"{board}_{role}-merged.bin"))
+            put(os.path.join(esp, f"{board}_{role}.ota"))
+        put(os.path.join(esp, f"{board}_repeater_bridge_rs232-merged.bin"))
+    for board in ("heltec_v3", "heltec_v4", "heltec_v4r8"):
+        for role in ("companion", "repeater", "room_server", "sensor", "kiss", "observer"):
+            put(os.path.join(esp, f"{board}_{role}-merged.bin"))
+        for role in ("companion", "repeater", "room_server", "observer"):
+            put(os.path.join(esp, f"{board}_{role}.ota"))
+        put(os.path.join(esp, f"{board}_repeater_uplink-merged.bin"))
+    put(os.path.join(esp, "lilygo_tdeck_companion-merged.bin"))
+    put(os.path.join(esp, "lilygo_tdeck_companion.ota"))
+    put(os.path.join(esp, "lilygo_tdeck_ui_stress-merged.bin"))
+    # The unreleased LR2021 carrier's images must never be collected.
+    for role in ("companion", "repeater"):
+        for ext in ("hex", "elf"):
+            put(os.path.join(out, f"ablabs_xiao_nrf54l15_lr2021_{role}.{ext}"))
     for name in ("nrf54-backup.sh", "nrf54-common.sh", "nrf54-flash.sh", "nrf54-recover.sh",
                  "elf-guard.py", "words2bin.py"):
         put(os.path.join(tools, name))
@@ -86,6 +109,9 @@ def stub_inputs(root):
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Pin release-manifest.py to collect-assets.sh.")
+    ap.add_argument("--boards", help="the output of `cargo xtask list --json`, for check-release-boards.py")
+    args = ap.parse_args()
     failures = []
     with tempfile.TemporaryDirectory() as root:
         out, tools, esp, maint, emweb, otafix = stub_inputs(root)
@@ -122,9 +148,17 @@ def main():
         if sums != {c for c in collected if c != "SHA256SUMS"}:
             failures.append("SHA256SUMS does not list exactly the collected files")
         for c in collected:
-            if any(bad in c for bad in ("rak3112", "rak4631", "seeed_t1000e", "_bridge_", "_maint", "_wipe", "_WIPE", "update-otafix", "-dev", "selftest",
-                                "bringup", "dmg")):
+            if any(bad in c for bad in ("ablabs_xiao_nrf54l15_lr2021", "_bridge_", "_maint", "_wipe", "_WIPE",
+                                        "update-otafix", "-dev", "selftest", "bringup", "dmg", "ui_stress")):
                 failures.append(f"a file that must not be published was collected: {c}")
+
+        if args.boards:
+            r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "check-release-boards.py"),
+                                args.boards, dist, TAG], capture_output=True, text=True, check=False)
+            if r.returncode != 0:
+                failures.append(f"check-release-boards.py refused the collected files:\n{r.stdout}{r.stderr}")
+        else:
+            print("no --boards: check-release-boards.py was not run over the collected files")
 
         print(f"collected {len(collected)} files, the manifest lists {len(listed)}")
     if failures:

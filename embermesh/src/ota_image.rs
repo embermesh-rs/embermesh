@@ -73,8 +73,23 @@ pub const FLAVOUR_BENCH: u8 = 1;
 pub const BOARD_XIAO_ESP32S3: &str = "xiao-esp32s3";
 /// The board field of a package for the RAK3112.
 pub const BOARD_RAK3112: &str = "rak3112";
+/// The board field of a package for the Heltec WiFi LoRa 32 V3.
+pub const BOARD_HELTEC_V3: &str = "heltec-v3";
+/// The board field of a package for the Heltec WiFi LoRa 32 V4.
+pub const BOARD_HELTEC_V4: &str = "heltec-v4";
+/// The board field of a package for the Heltec WiFi LoRa 32 V4-R8.
+pub const BOARD_HELTEC_V4R8: &str = "heltec-v4r8";
+/// The board field of a package for the LilyGo T-Deck.
+pub const BOARD_LILYGO_TDECK: &str = "lilygo-tdeck";
 /// Every board an OTA package may name.
-pub const ESP_BOARDS: [&str; 2] = [BOARD_XIAO_ESP32S3, BOARD_RAK3112];
+pub const ESP_BOARDS: [&str; 6] = [
+    BOARD_XIAO_ESP32S3,
+    BOARD_RAK3112,
+    BOARD_LILYGO_TDECK,
+    BOARD_HELTEC_V3,
+    BOARD_HELTEC_V4,
+    BOARD_HELTEC_V4R8,
+];
 
 /// The role field of a package for an image of role `kind` (its `cargo xtask` role name). The
 /// firmware compares a package against it, and `cargo xtask` writes it.
@@ -513,6 +528,18 @@ mod tests {
         high[1] = 0xC3;
         assert_eq!(text_str(&high), None);
         assert_eq!(text_str(&text_field("a b").unwrap()), Some("a b"));
+    }
+
+    #[test]
+    fn every_esp_board_name_fits_the_text_field() {
+        for b in ESP_BOARDS {
+            assert!(b.len() < TEXT_LEN, "{b}");
+            assert!(text_field(b).is_some(), "{b}");
+        }
+        // No two names are alike, so no package fits two boards.
+        for (i, a) in ESP_BOARDS.iter().enumerate() {
+            assert!(!ESP_BOARDS[i + 1..].contains(a), "{a}");
+        }
     }
 
     #[test]

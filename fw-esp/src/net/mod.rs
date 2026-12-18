@@ -34,21 +34,32 @@
 
 #[cfg(feature = "wifi-station")]
 pub mod conn;
-// coex-spike: `coex-spike-sta-ota` has no hotspot.
-#[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
+// coex-spike: `coex-spike-sta-ota` has no hotspot. The handheld's live hotspot uses it too.
+#[cfg(any(
+    all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")),
+    feature = "handheld-hotspot"
+))]
 pub mod dhcpd;
 #[cfg(feature = "ota")]
 pub mod ota_http;
 #[cfg(feature = "wifi-station")]
 pub mod sntp;
-// coex-spike: `coex-spike-sta-ota` has no hotspot.
-#[cfg(all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")))]
+// coex-spike: `coex-spike-sta-ota` has no hotspot. The handheld's live hotspot uses it too.
+#[cfg(any(
+    all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")),
+    feature = "handheld-hotspot"
+))]
 pub mod softap;
 #[cfg(feature = "companion-wifi")]
 pub mod tcp_companion;
-#[cfg(feature = "wifi-station")]
+// The handheld's update URL fetcher uses the same TLS session code (`handheld::fetch`).
+#[cfg(any(feature = "wifi-station", feature = "handheld-ota"))]
 pub mod tls;
-#[cfg(any(feature = "wifi-station", feature = "companion-wifi"))]
+#[cfg(any(
+    feature = "wifi-station",
+    feature = "companion-wifi",
+    feature = "handheld-ota"
+))]
 pub mod wifi;
 
 /// Why bringing the network up failed. The mesh runs on without it in every case.
@@ -124,11 +135,14 @@ pub(crate) fn apply_max_tx_power(ctl: &mut esp_radio::wifi::WifiController<'_>, 
     }
 }
 
-/// The WiFi driver's buffers next to BLE (feature `companion-wifi`): 8 static and 16 dynamic RX
-/// buffers, 16 dynamic TX buffers, A-MPDU on receive and off on transmit. A little more than the
-/// coexistence trial's 6/12/12 (which also had TLS sessions in internal RAM); provisional until
-/// the hardware test measures the internal heap with both radios up.
-#[cfg(all(target_os = "none", feature = "companion-wifi"))]
+/// The WiFi driver's buffers next to BLE (features `companion-wifi` and `handheld-ota`): 8 static
+/// and 16 dynamic RX buffers, 16 dynamic TX buffers, A-MPDU on receive and off on transmit. A
+/// little more than the coexistence trial's 6/12/12 (which also had TLS sessions in internal
+/// RAM); provisional until the hardware test measures the internal heap with both radios up.
+#[cfg(all(
+    target_os = "none",
+    any(feature = "companion-wifi", feature = "handheld-ota")
+))]
 pub fn coex_wifi_config(c: esp_radio::wifi::ControllerConfig) -> esp_radio::wifi::ControllerConfig {
     c.with_static_rx_buf_num(8)
         .with_dynamic_rx_buf_num(16)
@@ -208,8 +222,10 @@ pub(crate) type NetStack = embassy_net::Stack<'static>;
 /// (never a panic, unlike `Box::new`). `v` is built on the stack first.
 #[cfg(all(
     target_os = "none",
-    feature = "ota-ap",
-    not(feature = "coex-spike-sta-ota")
+    any(
+        all(feature = "ota-ap", not(feature = "coex-spike-sta-ota")),
+        feature = "handheld-ota"
+    )
 ))]
 pub(crate) fn try_leak<T>(v: T) -> Option<&'static mut T> {
     extern crate alloc;
@@ -281,9 +297,26 @@ mod hw {
     const SOCKETS: usize = net_limits::sockets(MAX_BROKERS);
     const _: () = assert!(net_limits::SLOTS_WITH_PSRAM <= MAX_BROKERS);
 
-    /// The network thread's stack (esp-rtos allocates it from internal memory). A TLS handshake
-    /// with the WiFi driver's calls peaks at about 10 KiB.
-    const NET_STACK: usize = 16 * 1024;
+    /// The network thread's stack (esp-rtos allocates it from internal memory), 20 KiB.
+    ///
+    /// What it has to hold, from a static stack-depth analysis of the images (bytes, rounded):
+    ///
+    /// - A TLS handshake with the WiFi driver's calls peaks at about 10 KiB.
+    /// - The signed upload is deeper: the upload page's `http_task` poll takes 5,900, then
+    ///   `Identity::verify` (the package's Ed25519 check) 5,300 and the NAF table it builds 2,000,
+    ///   for a peak of about 14,100 on the thread alone. With the stack at 16 KiB the usable part
+    ///   (before esp-rtos's guard) is 16,400, which leaves 2,300 spare.
+    /// - The thread does not own all of that room. The radio's interrupt executor (level 2: the
+    ///   `radio_task` poll, about 3,300 with its context) and the level-1 handlers (GPIO, the WiFi
+    ///   MAC, up to about 1,500) run on the stack of whatever they interrupt, and the signature
+    ///   check can be interrupted at its deepest. Both nested: about 4,800 more, so the worst
+    ///   case is 1,000 to 2,600 past the guard at 16 KiB. That reset a T-Deck during signature
+    ///   checks. Splitting the frames with `#[inline(never)]` did not shrink them on these images
+    ///   (measured), so the stack grows instead: at 20 KiB the worst case has about 1,500 left.
+    ///
+    /// Cost: 4 KiB of internal RAM, taken from the heap the WiFi driver and the TLS sessions
+    /// share; `net: up` logs what is free after it. It changes the WiFi images only.
+    const NET_STACK: usize = 20 * 1024;
     /// The stack guard offset esp-rtos builds with: `ESP_HAL_CONFIG_STACK_GUARD_OFFSET` when
     /// set for the build (as esp-rtos reads it), else its default.
     const GUARD_OFFSET: usize = match option_env!("ESP_HAL_CONFIG_STACK_GUARD_OFFSET") {

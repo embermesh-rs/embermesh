@@ -5,9 +5,11 @@
 //! join it tries again in 10 s, after a drop in 5 s, as ZephCore's observer does. A new WiFi
 //! generation (the settings changed) disconnects and joins again 200 ms later.
 //!
-//! One loop serves two credential sources: the broker uplink's settings (`wifi_task`, the
-//! observer and the uplink images) and the companion's `wifi.ssid` / `wifi.pwd`, fixed at boot
-//! (`companion_wifi_task`, feature `companion-wifi`).
+//! One loop serves three credential sources: the broker uplink's settings (`wifi_task`, the
+//! observer and the uplink images), the companion's `wifi.ssid` / `wifi.pwd`, fixed at boot
+//! (`companion_wifi_task`, feature `companion-wifi`), and the same prefs on the handheld, whose
+//! WiFi manager runs the loop only while the WiFi is wanted (`handheld_station`, feature
+//! `handheld-ota`).
 //!
 //! The logs carry the SSID's length at most, never the SSID or the PSK. The PSK passes through
 //! esp-radio's station configuration, a plain array without zeroize that this task cannot wipe
@@ -152,6 +154,8 @@ pub const fn pause_ms(p: Pause) -> u64 {
 pub(crate) use hw::wifi_task;
 #[cfg(all(target_os = "none", feature = "companion-wifi"))]
 pub(crate) use hw::{companion_wifi_task, set_companion_creds};
+#[cfg(all(target_os = "none", feature = "handheld-ota"))]
+pub(crate) use hw::{handheld_creds_set, handheld_station, set_handheld_creds, set_handheld_ssid};
 
 /// Bench feature `wifi-link-stats`: raised to log the link quality at once (the OTA timing
 /// probe does it on a socket read stall).
@@ -241,7 +245,7 @@ mod hw {
         /// Asks the driver for the mode the upload page's state calls for, if it is not in
         /// effect yet, and logs the answer. A refusal is logged and tried again on the next
         /// change or join.
-        fn apply(ctl: &mut WifiController<'static>) {
+        fn apply(ctl: &mut WifiController<'_>) {
             let want = OTA.is_enabled();
             if want == PS_NONE.load(Ordering::Relaxed) {
                 return;
@@ -292,7 +296,7 @@ mod hw {
         /// The disconnect wait is restarted after each switch: a drop in that instant would
         /// be seen only at the next one (acceptable for a bench build).
         pub(super) async fn hold_link(
-            ctl: &mut WifiController<'static>,
+            ctl: &mut WifiController<'_>,
             creds: &impl StaCreds,
             wgen: u32,
         ) -> Either<Result<DisconnectedInfo, WifiError>, ()> {
@@ -341,7 +345,7 @@ mod hw {
 
         /// One line: `wifi link: rssi <dBm> ch <primary>[/<secondary>] bssid <aa:..> [reason]`.
         /// The SSID is never logged. TX power and retry counters are not in the public API.
-        pub(super) fn log_link(ctl: &WifiController<'static>, reason: &str) {
+        pub(super) fn log_link(ctl: &WifiController<'_>, reason: &str) {
             match ctl.ap_info() {
                 Ok(ap) => {
                     let b = ap.bssid;
@@ -372,7 +376,7 @@ mod hw {
         /// wake: a drop in that instant is seen at the next wait.
         #[cfg(not(feature = "ota-ps-none"))]
         pub(super) async fn hold_link(
-            ctl: &mut WifiController<'static>,
+            ctl: &mut WifiController<'_>,
             creds: &impl StaCreds,
             wgen: u32,
         ) -> Either<Result<DisconnectedInfo, WifiError>, ()> {
@@ -393,10 +397,47 @@ mod hw {
         }
     }
 
+    /// The handheld (feature `handheld-ota`): while the link is held, the power saving follows
+    /// the WiFi manager's holds (`crate::handheld::wifi`).
+    #[cfg(feature = "handheld-ota")]
+    mod handheld_ps {
+        use embassy_futures::select::{Either, Either3, select3};
+        use esp_radio::wifi::sta::DisconnectedInfo;
+        use esp_radio::wifi::{WifiController, WifiError};
+
+        use super::{StaCreds, gen_changed};
+        use crate::handheld::wifi::{apply_power_save, holds_changed};
+
+        /// Holds the link as the plain loop does (until it drops or the configuration changes),
+        /// setting the power saving for the holds at the start and on every change of them. A
+        /// drop while the power saving is being set is seen at once: the disconnect wait
+        /// returns at its start when the station is no longer connected.
+        pub(super) async fn hold_link(
+            ctl: &mut WifiController<'_>,
+            creds: &impl StaCreds,
+            wgen: u32,
+        ) -> Either<Result<DisconnectedInfo, WifiError>, ()> {
+            loop {
+                apply_power_save(ctl);
+                match select3(
+                    ctl.wait_for_disconnect_async(),
+                    gen_changed(creds, wgen),
+                    holds_changed(),
+                )
+                .await
+                {
+                    Either3::First(r) => return Either::First(r),
+                    Either3::Second(()) => return Either::Second(()),
+                    Either3::Third(()) => {}
+                }
+            }
+        }
+    }
+
     /// The station: joins, holds the link, rejoins (see the module docs). Shared by the uplink
     /// and the companion; `creds` decides where the settings come from.
     async fn station_loop(
-        ctl: &mut WifiController<'static>,
+        ctl: &mut WifiController<'_>,
         stack: NetStack,
         creds: &impl StaCreds,
     ) -> ! {
@@ -442,7 +483,14 @@ mod hw {
                 }
             };
             if let Err(e) = joined {
-                warn!("wifi: join failed: {e:?}");
+                // The reason and the signal only: the driver's failure info carries the SSID,
+                // which never goes in a log (as on a drop, below).
+                match e {
+                    esp_radio::wifi::ConnectionError::Failed(info) => {
+                        warn!("wifi: join failed ({:?}, rssi {})", info.reason, info.rssi)
+                    }
+                    e => warn!("wifi: join failed: {e:?}"),
+                }
                 pause(creds, Pause::Failed, wgen).await;
                 continue;
             }
@@ -461,9 +509,16 @@ mod hw {
                         info!("wifi: address {}", v4.address);
                     }
                     creds.on_link(true);
-                    #[cfg(not(any(feature = "ota-ps-none", feature = "wifi-link-stats")))]
+                    #[cfg(not(any(
+                        feature = "ota-ps-none",
+                        feature = "wifi-link-stats",
+                        feature = "handheld-ota"
+                    )))]
                     let held =
                         select(ctl.wait_for_disconnect_async(), gen_changed(creds, wgen)).await;
+                    // The handheld: the power saving follows the WiFi manager's holds.
+                    #[cfg(feature = "handheld-ota")]
+                    let held = handheld_ps::hold_link(ctl, creds, wgen).await;
                     #[cfg(all(feature = "wifi-link-stats", not(feature = "ota-ps-none")))]
                     let held = stats::hold_link(ctl, creds, wgen).await;
                     #[cfg(feature = "ota-ps-none")]
@@ -586,6 +641,79 @@ mod hw {
         stack: NetStack,
     ) -> ! {
         station_loop(&mut ctl, stack, &CompanionCreds).await
+    }
+
+    /// The handheld's SSID and PSK, copied from its prefs at boot by [`set_handheld_creds`]
+    /// (`wifi.ssid` and `wifi.pwd` apply on reboot, as on the companion). All zero until then.
+    #[cfg(feature = "handheld-ota")]
+    static HANDHELD_CREDS: embassy_sync::blocking_mutex::Mutex<
+        embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+        core::cell::RefCell<StaSecret>,
+    > = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new(StaSecret::BLANK));
+
+    /// Sets the handheld station's SSID and PSK (each cut at its first NUL); false, with nothing
+    /// set, when either is too long.
+    #[cfg(feature = "handheld-ota")]
+    pub(crate) fn set_handheld_creds(ssid: &[u8], psk: &[u8]) -> bool {
+        HANDHELD_CREDS.lock(|c| c.borrow_mut().set(ssid, psk))
+    }
+
+    /// Replaces the handheld station's SSID (cut at its first NUL), keeping its PSK: the PSK's
+    /// length, or `None` (nothing set) when the SSID is too long.
+    #[cfg(feature = "handheld-ota")]
+    pub(crate) fn set_handheld_ssid(ssid: &[u8]) -> Option<usize> {
+        HANDHELD_CREDS.lock(|c| {
+            let mut c = c.borrow_mut();
+            let ssid = super::field(ssid);
+            if ssid.len() > super::SECRET_FIELD {
+                return None;
+            }
+            c.ssid.zeroize();
+            c.ssid[..ssid.len()].copy_from_slice(ssid);
+            Some(c.psk().len())
+        })
+    }
+
+    /// Whether the handheld has an SSID to join.
+    #[cfg(feature = "handheld-ota")]
+    pub(crate) fn handheld_creds_set() -> bool {
+        HANDHELD_CREDS.lock(|c| c.borrow().is_set())
+    }
+
+    /// The handheld's fixed settings: one generation for the run; the link state goes to its
+    /// WiFi manager.
+    #[cfg(feature = "handheld-ota")]
+    struct HandheldCreds;
+
+    #[cfg(feature = "handheld-ota")]
+    impl StaCreds for HandheldCreds {
+        fn wifi_gen(&self) -> u32 {
+            1
+        }
+
+        async fn changed(&self) {
+            core::future::pending::<()>().await;
+        }
+
+        fn snapshot(&self, out: &mut StaSecret) -> u32 {
+            HANDHELD_CREDS.lock(|c| {
+                let c = c.borrow();
+                out.ssid = c.ssid;
+                out.psk = c.psk;
+                u32::from(c.is_set())
+            })
+        }
+
+        fn on_link(&self, up: bool) {
+            crate::handheld::wifi::note_link(up);
+        }
+    }
+
+    /// The handheld's station on a started controller: joins, holds the link and rejoins until
+    /// the caller drops the future (the WiFi manager does when the WiFi is no longer wanted).
+    #[cfg(feature = "handheld-ota")]
+    pub(crate) async fn handheld_station(ctl: &mut WifiController<'_>, stack: NetStack) -> ! {
+        station_loop(ctl, stack, &HandheldCreds).await
     }
 }
 

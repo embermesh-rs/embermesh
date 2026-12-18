@@ -27,7 +27,9 @@ use embassy_executor::Spawner;
 use esp_hal::peripherals::BT;
 use esp_radio::ble::controller::BleConnector;
 use log::error;
-use static_cell::{ConstStaticCell, StaticCell};
+#[cfg(not(feature = "tdeck-ui"))]
+use static_cell::ConstStaticCell;
+use static_cell::StaticCell;
 use trouble_host::prelude::{Address, DefaultPacketPool, HostResources, Runner, Stack};
 use zeroize::Zeroizing;
 
@@ -121,6 +123,7 @@ pub fn start(
     params: BleParams,
     model: &'static str,
 ) -> Result<(), BleError> {
+    #[cfg(not(feature = "tdeck-ui"))]
     static RESOURCES: ConstStaticCell<ThreadOnly<Resources>> =
         ConstStaticCell::new(ThreadOnly(Resources::new()));
     static STACK: StaticCell<ThreadOnly<BleStack>> = StaticCell::new();
@@ -142,7 +145,16 @@ pub fn start(
 
     // TrouBLE copies the seed once into its security manager and wipes it after use; `seed`
     // wipes itself on drop (also on the error returns above).
-    let builder = trouble_host::new(controller, &mut RESOURCES.take().0)
+    // The T-Deck keeps the host resources (3.7 KiB of packet and channel state, used by the host
+    // tasks only, never by an interrupt or the radio's DMA) in the PSRAM, off internal RAM.
+    #[cfg(feature = "tdeck-ui")]
+    let resources = &mut crate::reexport::alloc::boxed::Box::leak(
+        crate::reexport::alloc::boxed::Box::new(ThreadOnly(Resources::new())),
+    )
+    .0;
+    #[cfg(not(feature = "tdeck-ui"))]
+    let resources = &mut RESOURCES.take().0;
+    let builder = trouble_host::new(controller, resources)
         .set_random_address(Address::random(identity_address()))
         .set_random_generator_seed(&seed);
     drop(seed);
@@ -157,6 +169,11 @@ pub fn start(
     let server = new_server(name.as_str(), info).map_err(|_| BleError::Gatt)?;
     let server: &'static NusServer<'static> = &SERVER.init(ThreadOnly(server)).0;
 
+    // The passkey the stack runs with for this boot (the Bluetooth update gate reads it), set
+    // before its tasks can run; a failed spawn below puts "default" (refusing) back.
+    #[cfg(feature = "handheld-ota")]
+    let passkey =
+        crate::handheld::ble_ota::BootPasskey::arm(params.passkey == em_app::ble::DEFAULT_PASSKEY);
     spawner.spawn(ble_host_task(stack.runner()).map_err(|_| BleError::Spawn)?);
     spawner.spawn(
         ble_task(
@@ -168,5 +185,7 @@ pub fn start(
         )
         .map_err(|_| BleError::Spawn)?,
     );
+    #[cfg(feature = "handheld-ota")]
+    passkey.keep();
     Ok(())
 }

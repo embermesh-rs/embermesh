@@ -258,7 +258,10 @@ fn device_query_reports_device_info() {
     assert_eq!(d.firmware_ver_code, 14);
     assert_eq!(d.max_contacts_div2, (24 - 8) / 2);
     assert_eq!(d.max_group_channels, 4);
+    #[cfg(not(feature = "handheld-pin"))]
     assert_eq!(d.ble_pin, 123_456);
+    #[cfg(feature = "handheld-pin")]
+    assert_eq!(d.ble_pin, 0);
     assert_eq!(&d.build_date[..11], b"24 Nov 2026");
     assert_eq!(d.build_date[11], 0);
     assert_eq!(&d.manufacturer[..19], b"Seeed Xiao nRF52840");
@@ -1302,11 +1305,21 @@ fn radio_and_tuning_settings() {
 
     let mut pin = vec![CMD_SET_DEVICE_PIN];
     pin.extend_from_slice(&654_321u32.to_le_bytes());
-    assert_eq!(n.one(&pin), [RESP_CODE_OK]);
-    pin[1..5].copy_from_slice(&99_999u32.to_le_bytes());
-    assert_eq!(n.one(&pin), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
-    let d = DeviceInfo::decode(&n.one(&[CMD_DEVICE_QUERY, 3])).expect("info");
-    assert_eq!((d.ble_pin, d.path_hash_mode), (654_321, 2));
+    #[cfg(not(feature = "handheld-pin"))]
+    {
+        assert_eq!(n.one(&pin), [RESP_CODE_OK]);
+        pin[1..5].copy_from_slice(&99_999u32.to_le_bytes());
+        assert_eq!(n.one(&pin), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+        let d = DeviceInfo::decode(&n.one(&[CMD_DEVICE_QUERY, 3])).expect("info");
+        assert_eq!((d.ble_pin, d.path_hash_mode), (654_321, 2));
+    }
+    #[cfg(feature = "handheld-pin")]
+    {
+        assert_eq!(n.one(&pin), [RESP_CODE_DISABLED]);
+        let d = DeviceInfo::decode(&n.one(&[CMD_DEVICE_QUERY, 3])).expect("info");
+        assert_eq!((d.ble_pin, d.path_hash_mode), (0, 2));
+        assert_eq!(n.role.prefs().ble_pin, 0);
+    }
 
     let mut ll = vec![CMD_SET_ADVERT_LATLON];
     ll.extend_from_slice(&45_000_000i32.to_le_bytes());
@@ -1323,6 +1336,33 @@ fn radio_and_tuning_settings() {
 }
 
 #[test]
+fn the_app_may_set_an_earlier_time_but_not_one_before_the_build_day() {
+    let mut cfg = cfg();
+    cfg.build_epoch = T0_RTC - 1_000;
+    let (mut n, _) = Node::boot_with(17, configured_store(), 0, &cfg);
+    n.rig.link.connect();
+    n.step();
+    let set = |n: &mut Node, t: u32| {
+        let mut f = vec![CMD_SET_DEVICE_TIME];
+        f.extend_from_slice(&t.to_le_bytes());
+        n.one(&f)
+    };
+    // Later: a step. Earlier, from the build day on: accepted (the clock slews to it).
+    assert_eq!(set(&mut n, T0_RTC + 500), [RESP_CODE_OK]);
+    assert_eq!(n.rig.rtc.0, T0_RTC + 500);
+    assert_eq!(set(&mut n, T0_RTC - 1_000), [RESP_CODE_OK]);
+    assert_eq!(n.rig.rtc.0, T0_RTC - 1_000);
+    // Before the build day and not after the clock: refused, the clock untouched.
+    assert_eq!(
+        set(&mut n, T0_RTC - 1_001),
+        [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]
+    );
+    assert_eq!(n.rig.rtc.0, T0_RTC - 1_000);
+    // A time after the clock is never refused.
+    assert_eq!(set(&mut n, T0_RTC - 999), [RESP_CODE_OK]);
+}
+
+#[test]
 fn time_and_scope_and_custom_vars() {
     let mut n = Node::new(16);
     assert_eq!(
@@ -1333,8 +1373,11 @@ fn time_and_scope_and_custom_vars() {
     st.extend_from_slice(&(T0_RTC + 100).to_le_bytes());
     assert_eq!(n.one(&st), [RESP_CODE_OK]);
     assert_eq!(n.rig.rtc.0, T0_RTC + 100);
+    // An earlier time is accepted (the clock slews to it; the test clock shows it at once),
+    // as the build epoch here is 0.
     st[1..5].copy_from_slice(&(T0_RTC).to_le_bytes());
-    assert_eq!(n.one(&st), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    assert_eq!(n.one(&st), [RESP_CODE_OK]);
+    assert_eq!(n.rig.rtc.0, T0_RTC);
 
     assert_eq!(
         n.one(&[CMD_GET_DEFAULT_FLOOD_SCOPE]),
@@ -1485,6 +1528,26 @@ fn bootreason_reports_the_board_shutdown_reason() {
     assert_eq!(
         n.rig.console.output_str(),
         "get pwrmgt.bootreason\r\n  -> > Reset: power-on; Shutdown: Low Voltage\r\n"
+    );
+}
+
+#[test]
+fn bootloader_ver_comes_from_the_board() {
+    let mut n = Node::new(24);
+    n.rig.console.push_input(b"get bootloader.ver\r");
+    n.step();
+    assert_eq!(
+        n.rig.console.output_str(),
+        "get bootloader.ver\r\n  -> > unknown\r\n"
+    );
+    n.rig.board.bootloader = Some("0.9.2-OTAFIX2.3-BP1.4");
+    n.rig.console.push_input(b"get bootloader.ver\r");
+    n.step();
+    assert!(
+        n.rig
+            .console
+            .output_str()
+            .ends_with("get bootloader.ver\r\n  -> > 0.9.2-OTAFIX2.3-BP1.4\r\n")
     );
 }
 
@@ -1685,6 +1748,7 @@ fn tcp_cannot_grant_remote_cli() {
 #[test]
 fn tcp_refuses_signing_pin_and_find_allow() {
     let mut n = wifi_node(35);
+    #[cfg(not(feature = "handheld-pin"))]
     n.one(&[CMD_SET_DEVICE_PIN, 0x40, 0xE2, 0x01, 0x00]); // 123456 over a trusted link
     n.rig.link.trust = crate::link::LinkTrust::Untrusted;
     for cmd in [
@@ -1696,6 +1760,7 @@ fn tcp_refuses_signing_pin_and_find_allow() {
     ] {
         assert_eq!(n.one(&cmd), [RESP_CODE_DISABLED], "{cmd:02x?}");
     }
+    #[cfg(not(feature = "handheld-pin"))]
     assert_eq!(n.role.prefs().ble_pin, 123_456);
     let q = n.one(&[CMD_DEVICE_QUERY, 3]);
     let info = DeviceInfo::decode(&q).expect("device info");
@@ -1717,10 +1782,59 @@ fn tcp_refuses_signing_pin_and_find_allow() {
     assert_eq!(n.one(&[CMD_SIGN_DATA, 1]), [RESP_CODE_OK]);
     assert_eq!(n.one(&[CMD_SIGN_FINISH])[0], RESP_CODE_SIGNATURE);
     let q = n.one(&[CMD_DEVICE_QUERY, 3]);
+    #[cfg(not(feature = "handheld-pin"))]
     assert_eq!(
         DeviceInfo::decode(&q).expect("device info").ble_pin,
         123_456
     );
+    #[cfg(feature = "handheld-pin")]
+    assert_eq!(DeviceInfo::decode(&q).expect("device info").ble_pin, 0);
+}
+
+/// The handheld: the app command never sets the PIN, on any link (Bluetooth, USB, TCP), for any
+/// value, and the PIN is reported on none; the screen still sets it.
+#[cfg(feature = "handheld-pin")]
+#[test]
+fn the_handheld_takes_the_pin_from_no_link() {
+    let mut n = wifi_node(39);
+    let pin = |v: u32| {
+        let mut f = vec![CMD_SET_DEVICE_PIN];
+        f.extend_from_slice(&v.to_le_bytes());
+        f
+    };
+    // The test rig has one link kind per trust: trusted stands for Bluetooth and USB alike.
+    for trust in [
+        crate::link::LinkTrust::Trusted,
+        crate::link::LinkTrust::Untrusted,
+    ] {
+        n.rig.link.trust = trust;
+        for f in [
+            pin(654_321),
+            pin(0),
+            pin(123_456),
+            pin(99_999),
+            vec![CMD_SET_DEVICE_PIN],
+            vec![CMD_SET_DEVICE_PIN, 1, 2],
+        ] {
+            assert_eq!(n.one(&f), [RESP_CODE_DISABLED], "{trust:?} {f:02x?}");
+        }
+        assert_eq!(n.role.prefs().ble_pin, 0);
+        let q = n.one(&[CMD_DEVICE_QUERY, 3]);
+        assert_eq!(DeviceInfo::decode(&q).expect("device info").ble_pin, 0);
+    }
+    // A PIN of the user's (set on the screen) is not reported either.
+    let prefs = NodePrefs {
+        ble_pin: 654_321,
+        ..NodePrefs::default()
+    };
+    let mut n = Node::boot_with(40, store_with(&prefs), 0, &cfg()).0;
+    n.rig.link.connect();
+    n.step();
+    assert_eq!(n.role.prefs().ble_pin, 654_321);
+    assert_eq!(n.one(&pin(0)), [RESP_CODE_DISABLED]);
+    assert_eq!(n.role.prefs().ble_pin, 654_321);
+    let q = n.one(&[CMD_DEVICE_QUERY, 3]);
+    assert_eq!(DeviceInfo::decode(&q).expect("device info").ble_pin, 0);
 }
 
 /// Over TCP the factory reset (app command and CLI `erase`) is refused and changes nothing;
@@ -2328,7 +2442,7 @@ fn contacts_dirtied_after_a_reboot_request_are_saved() {
     }
     assert!(saves.contains(SaveMask::CONTACTS));
     block_on(b.role.save(saves, &mut b.store)).expect("save");
-    let file = b.store.get("/contacts3").expect("contacts file");
+    let file = b.store.get("/contacts3.000").expect("contacts file");
     assert_eq!(&file[..32], &a.pub_key());
 }
 
@@ -2420,6 +2534,7 @@ fn cli_console_output_goes_to_the_console_only() {
             factory_reset_ok: true,
             secret: false,
             to_console,
+            app_link: false,
             vc: &mut n.role.vc,
         };
         host.console_write(b"ACL:\r\n");
@@ -2700,6 +2815,54 @@ fn gps_fix_sets_clock_position_and_blocks_phone_time() {
         assert_eq!(n.rig.rtc.0, before, "{utc:?}");
         assert!((n.role.h().prefs.node_lat - 1.0).abs() < 1e-9);
     }
+}
+
+/// The GPS position goes into the self advert only when the location policy says so: with the
+/// default prefs (`advert.loc none`) a fix moves `node_lat`/`node_lon` but no advert carries it.
+#[test]
+fn a_gps_fix_stays_out_of_the_advert_unless_the_policy_shares_it() {
+    use crate::gps::GpsFix;
+    use meshcore::advert::AdvertDataParser;
+    fn self_advert(n: &mut Node) -> AdvertDataParser<'static> {
+        n.radio().tx_log.clear();
+        assert_eq!(n.one(&[CMD_SEND_SELF_ADVERT, 0]), [RESP_CODE_OK]);
+        n.t += 10;
+        n.step();
+        let sent = n.radio().tx_log.pop_front().expect("advert on air");
+        let mut p = meshcore::packet::Packet::new();
+        p.read_from(&sent).expect("packet");
+        assert_eq!(p.payload_type(), meshcore::consts::PAYLOAD_TYPE_ADVERT);
+        // Public key, timestamp and signature, then the app data.
+        let app = p.payload[100..usize::from(p.payload_len)].to_vec();
+        AdvertDataParser::parse(Vec::leak(app)).expect("app data")
+    }
+    let mut n = Node::new(44);
+    assert_eq!(
+        n.role.h().prefs.advert_loc_policy,
+        crate::prefs::ADVERT_LOC_NONE
+    );
+    fake_gps(&mut n).available.set(true);
+    fake_gps(&mut n).enabled.set(true);
+    let at_ms = n.t;
+    fake_gps(&mut n).fix.set(Some(GpsFix {
+        lat_ndeg: 48_117_300_000,
+        lon_ndeg: 11_516_666_667,
+        sats: 8,
+        at_ms,
+        ..GpsFix::default()
+    }));
+    n.step();
+    assert!((n.role.h().prefs.node_lat - 48.1173).abs() < 1e-9);
+    let a = self_advert(&mut n);
+    assert!(
+        !a.has_lat_lon(),
+        "location in an advert with advert.loc none"
+    );
+    // With the policy set to share it, the same position goes out.
+    n.role.h().prefs.advert_loc_policy = crate::prefs::ADVERT_LOC_PREFS;
+    let a = self_advert(&mut n);
+    assert!(a.has_lat_lon());
+    assert_eq!(a.lat_e6(), 48_117_300);
 }
 
 #[test]
@@ -5534,4 +5697,205 @@ mod crypto_v2 {
         assert!(n.rig.link.push_rx(b"\x13reboot"));
         assert!(n.step().save.contains(SaveMask::CRYPTO));
     }
+}
+
+// ---- route hold and flooded ACKs for repeats (ZephCore 1.19.0) --------------------------------
+//
+// The oracle transcripts (`route_hold`, `route_hold_lru`, `repeat_ack` in companion.json) check
+// these rules against ZephCore frame by frame; these tests cover the firmware side of them.
+
+/// The fingerprint of the route to `who` stored on `n`.
+fn route_fp_on(n: &mut Node, who: &[u8; 32]) -> u32 {
+    let mut t = n.role.zc.inner_mut().tables();
+    let c = t.lookup_contact_by_pub_key(who, 32).expect("contact");
+    super::route_hold::route_fingerprint(&c.out_path, c.out_path_len)
+}
+
+/// A pair that has learned direct routes both ways (a flooded DM each way, acked by a path).
+fn routed_pair() -> (Box<Node>, Box<Node>) {
+    let (mut a, mut b) = pair();
+    a.one(&send_txt(&b.pub_key(), TXT_TYPE_PLAIN, T0_RTC, b"x"));
+    run(&mut a, &mut b, 3000);
+    b.one(&send_txt(&a.pub_key(), TXT_TYPE_PLAIN, T0_RTC, b"y"));
+    run(&mut a, &mut b, 3000);
+    a.drain();
+    b.drain();
+    (a, b)
+}
+
+/// `a` sends `b` a direct text that `b` acknowledges; returns its `SENT` frame.
+fn delivered_direct(a: &mut Node, b: &mut Node, ts: u32) -> SentFrame {
+    let s = SentFrame::decode(&a.one(&send_txt(&b.pub_key(), TXT_TYPE_PLAIN, ts, b"direct")))
+        .expect("sent");
+    assert_eq!(s.is_flood, 0);
+    run(a, b, 3000);
+    assert!(
+        a.drain().iter().any(|f| f[0] == PUSH_CODE_SEND_CONFIRMED),
+        "not confirmed"
+    );
+    s
+}
+
+#[test]
+fn an_acked_direct_text_holds_its_route() {
+    let (mut a, mut b) = routed_pair();
+    let bk = b.pub_key();
+    let fp = route_fp_on(&mut a, &bk);
+    // A flooded text proved no route.
+    assert!(!a.role.handler().route_hold.holds(&bk, fp));
+    delivered_direct(&mut a, &mut b, T0_RTC + 1);
+    assert!(a.role.handler().route_hold.holds(&bk, fp));
+    // Not for another route, and not for another contact.
+    assert!(!a.role.handler().route_hold.holds(&bk, fp ^ 1));
+    assert!(!a.role.handler().route_hold.holds(&a.pub_key(), fp));
+}
+
+#[test]
+fn reset_path_lets_a_held_route_go() {
+    let (mut a, mut b) = routed_pair();
+    let bk = b.pub_key();
+    delivered_direct(&mut a, &mut b, T0_RTC + 1);
+    let fp = route_fp_on(&mut a, &bk);
+    assert_eq!(a.one(&key_cmd(CMD_RESET_PATH, &bk)), [RESP_CODE_OK]);
+    assert!(!a.role.handler().route_hold.holds(&bk, fp));
+    // An unknown contact: NOT_FOUND, as before.
+    assert_eq!(
+        a.one(&key_cmd(CMD_RESET_PATH, &[0x99; 32])),
+        [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
+    );
+}
+
+#[test]
+fn two_unanswered_direct_texts_let_a_held_route_go() {
+    let (mut a, mut b) = routed_pair();
+    let bk = b.pub_key();
+    delivered_direct(&mut a, &mut b, T0_RTC + 1);
+    let fp = route_fp_on(&mut a, &bk);
+    for (k, still_held) in [(2, true), (3, false)] {
+        // The other node never hears it (the frame is dropped), so no ACK comes back.
+        let s = SentFrame::decode(&a.one(&send_txt(&bk, TXT_TYPE_PLAIN, T0_RTC + k, b"lost")))
+            .expect("sent");
+        assert_eq!(s.is_flood, 0);
+        let sent_at = a.t;
+        // The role asks to be woken when the wait runs out, so the miss counts on time.
+        assert_eq!(
+            a.role
+                .next_deadline(a.t)
+                .map(|t| t.wrapping_sub(sent_at) <= s.est_timeout_ms),
+            Some(true)
+        );
+        assert_eq!(
+            a.role.handler().ack_wait_deadline(a.t),
+            Some(sent_at + s.est_timeout_ms)
+        );
+        a.t += s.est_timeout_ms - 1;
+        a.step();
+        assert!(a.role.handler().route_hold.holds(&bk, fp)); // not yet run out
+        a.t += 1;
+        a.step();
+        assert_eq!(a.role.handler().route_hold.holds(&bk, fp), still_held);
+        assert_eq!(a.role.handler().ack_wait_deadline(a.t), None); // counted once
+        a.radio().tx_log.clear();
+    }
+}
+
+#[test]
+fn a_flooded_text_has_no_ack_wait_deadline() {
+    let (mut a, b) = pair();
+    let s = SentFrame::decode(&a.one(&send_txt(&b.pub_key(), TXT_TYPE_PLAIN, T0_RTC, b"f")))
+        .expect("sent");
+    assert_eq!(s.is_flood, 1);
+    assert_eq!(a.role.handler().ack_wait_deadline(a.t), None);
+}
+
+#[test]
+fn a_restart_forgets_held_routes() {
+    big_stack(|| {
+        let (mut a, mut b) = routed_pair();
+        let bk = b.pub_key();
+        delivered_direct(&mut a, &mut b, T0_RTC + 1);
+        let fp = route_fp_on(&mut a, &bk);
+        assert!(a.role.handler().route_hold.holds(&bk, fp));
+        // The route itself is saved with the contacts; the hold is RAM only.
+        block_on(a.role.save(SaveMask::CONTACTS, &mut a.store)).expect("save");
+        let Node { store, .. } = *a;
+        let (mut m, _) = Node::boot_on(1, store, 0);
+        assert_eq!(route_fp_on(&mut m, &bk), fp);
+        assert!(!m.role.handler().route_hold.holds(&bk, fp));
+    });
+}
+
+/// The app on `b` sends `a` a text with this attempt number; returns the route type of the ACK
+/// `a` sends back (the only packet it sends).
+fn ack_route_for_attempt(a: &mut Node, b: &mut Node, ts: u32, attempt: u8) -> u8 {
+    let mut f = send_txt(&a.pub_key(), TXT_TYPE_PLAIN, ts, b"are you there");
+    f[2] = attempt;
+    let s = SentFrame::decode(&b.one(&f)).expect("sent");
+    assert_eq!(s.is_flood, 0);
+    let mut sent = Vec::new();
+    for _ in 0..300 {
+        a.t += 10;
+        b.t += 10;
+        a.step();
+        b.step();
+        while let Some(f) = b.radio().tx_log.pop_front() {
+            a.radio().push_rx(&f, 32, -60);
+        }
+        while let Some(f) = a.radio().tx_log.pop_front() {
+            // A flood whose echo is not heard is sent again, byte for byte: one packet.
+            if !sent.iter().any(|s: &Vec<u8>| s[..] == f[..]) {
+                sent.push(f.to_vec());
+            }
+            b.radio().push_rx(&f, 32, -60);
+        }
+    }
+    assert_eq!(sent.len(), 1, "{sent:02x?}");
+    let hdr = sent[0][0];
+    assert_eq!((hdr >> 2) & 0x0F, meshcore::consts::PAYLOAD_TYPE_ACK);
+    hdr & 0x03
+}
+
+#[test]
+fn only_the_first_repeat_of_a_dm_gets_a_flooded_ack() {
+    use meshcore::consts::{ROUTE_TYPE_DIRECT, ROUTE_TYPE_FLOOD};
+    let (mut a, mut b) = routed_pair();
+    let ts = T0_RTC + 50;
+    assert_eq!(
+        ack_route_for_attempt(&mut a, &mut b, ts, 0),
+        ROUTE_TYPE_DIRECT
+    );
+    assert_eq!(
+        ack_route_for_attempt(&mut a, &mut b, ts, 1),
+        ROUTE_TYPE_FLOOD
+    );
+    assert_eq!(
+        ack_route_for_attempt(&mut a, &mut b, ts, 2),
+        ROUTE_TYPE_DIRECT
+    );
+    assert_eq!(
+        ack_route_for_attempt(&mut a, &mut b, ts, 3),
+        ROUTE_TYPE_DIRECT
+    );
+    // Another text: direct again, and its own first repeat floods.
+    assert_eq!(
+        ack_route_for_attempt(&mut a, &mut b, ts + 1, 0),
+        ROUTE_TYPE_DIRECT
+    );
+    assert_eq!(
+        ack_route_for_attempt(&mut a, &mut b, ts + 1, 1),
+        ROUTE_TYPE_FLOOD
+    );
+}
+
+#[test]
+fn a_repeated_dm_lets_our_held_route_go() {
+    let (mut a, mut b) = routed_pair();
+    let bk = b.pub_key();
+    delivered_direct(&mut a, &mut b, T0_RTC + 1);
+    let fp = route_fp_on(&mut a, &bk);
+    assert!(a.role.handler().route_hold.holds(&bk, fp));
+    ack_route_for_attempt(&mut a, &mut b, T0_RTC + 60, 0);
+    assert!(a.role.handler().route_hold.holds(&bk, fp)); // a first copy is no sign
+    ack_route_for_attempt(&mut a, &mut b, T0_RTC + 60, 1);
+    assert!(!a.role.handler().route_hold.holds(&bk, fp)); // the ACK never got there
 }

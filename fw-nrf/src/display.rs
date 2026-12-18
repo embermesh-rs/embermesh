@@ -93,7 +93,8 @@ trait UiPanel {
     async fn present(&mut self, fb: &mut FrameBuf) -> Result<(), Error>;
     /// Shows the whole of `fb` now (a notice before a halt).
     async fn show_all(&mut self, fb: &mut FrameBuf) -> Result<(), Error>;
-    /// The screen goes dark: a TFT sleeps, an e-paper (already asleep between refreshes) stays.
+    /// The screen goes dark: a TFT sleeps, an e-paper's controller goes to deep sleep (its picture
+    /// stays; the next refresh wakes it). Does nothing if already asleep.
     async fn idle(&mut self) -> Result<(), Error>;
     /// Undoes [`idle`](Self::idle).
     async fn resume(&mut self) -> Result<(), Error>;
@@ -166,9 +167,10 @@ impl<S: SpiBus, O: embedded_hal::digital::OutputPin, B: embedded_hal_async::digi
     }
 
     async fn idle(&mut self) -> Result<(), Error> {
-        Ok(())
+        self.deep_sleep().await
     }
 
+    /// The controller wakes at the next refresh, which resets it.
     async fn resume(&mut self) -> Result<(), Error> {
         Ok(())
     }
@@ -999,6 +1001,12 @@ pub async fn display_task(
                 drawn = Some(frame);
             }
             forced = false;
+        }
+        // A bistable panel redrawn with the light off (a message, say) wakes the controller for
+        // that refresh; it goes back to sleep at once. Not during the splash, whose next refresh
+        // would then be a full one.
+        if Lcd::BISTABLE && !u.light.lit() && splash_until.is_none() && lcd.idle().await.is_err() {
+            log::warn!("display: bus error going to sleep");
         }
         if u.light.tick(now.as_millis() as u32) {
             set(&mut backlight, spec.backlight_active_low, false);

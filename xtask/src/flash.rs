@@ -18,7 +18,7 @@ use crate::table::{Chip, Role};
 use crate::{Error, Result, run};
 
 pub(crate) const SERIAL_DIR: &str = "/dev/serial/by-id";
-const DISK_DIR: &str = "/dev/disk/by-id";
+pub(crate) const DISK_DIR: &str = "/dev/disk/by-id";
 /// Prefix of the USB CDC port names of EmberMesh firmware.
 const CDC_PREFIX: &str = "usb-EmberMesh_";
 /// Prefix of the Adafruit UF2 bootloader drive names.
@@ -234,6 +234,7 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
     let esp = FlashOpts {
         erase_data: args.erase_data,
         backup: args.backup.as_deref(),
+        port: args.port.as_deref(),
     };
     esp.check_board(img.board)?;
     if img.role == Role::Wipe {
@@ -247,13 +248,29 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
     }
     match img.chip {
         Chip::Esp32s3 => {
-            let elf = root.join("fw-esp/out").join(format!("{stem}.elf"));
+            let mut name = stem.clone();
+            if args.settings_probe {
+                println!("    {}", crate::image::SETTINGS_PROBE_WARNING);
+                name.push_str(crate::image::SETTINGS_PROBE_SUFFIX);
+            }
+            if args.ota_bench {
+                println!("    {}", crate::image::OTA_BENCH_WARNING);
+                name.push_str(crate::image::OTA_BENCH_SUFFIX);
+            }
+            let elf = root.join("fw-esp/out").join(format!("{name}.elf"));
             if !elf.is_file() {
                 return Err(Error::from(format!(
-                    "{} not found; run `cargo xtask build {} {}` first",
+                    "{} not found; run `cargo xtask build {} {}{}` first",
                     elf.display(),
                     img.board,
-                    img.role
+                    img.role,
+                    if args.settings_probe {
+                        " --settings-probe"
+                    } else if args.ota_bench {
+                        " --ota-bench"
+                    } else {
+                        ""
+                    }
                 )));
             }
             crate::backup::flash_elf(root, img.board, &elf, args.serial.as_deref(), &esp)
@@ -474,7 +491,7 @@ struct ForeignReport<'a> {
     spec: &'static em_flashrules::BoardSpec,
     /// The node as the user named it, normalised (MAC, board serial or probe).
     node: String,
-    /// The `--serial` value for the restore command.
+    /// The `--serial` value for the restore command (with `--port` where the board needs one).
     serial: &'a str,
     backup: &'a Path,
 }
@@ -584,17 +601,23 @@ pub fn flash_foreign(root: &Path, args: &crate::cli::FlashForeignArgs) -> Result
         em_flashrules::Chip::Nrf52840 => format!("node {}", args.serial.to_ascii_uppercase()),
         em_flashrules::Chip::Nrf54l15 => format!("probe {}", args.serial),
     };
+    // The restore command names the bridge port too (the Heltec V3).
+    let restore_target = match &args.port {
+        Some(p) => format!("{} --port {}", args.serial, p.display()),
+        None => args.serial.clone(),
+    };
     let report = ForeignReport {
         file: &args.file,
         image: &image,
         spec,
         node,
-        serial: &args.serial,
+        serial: &restore_target,
         backup: &args.backup,
     };
     let f = crate::backup::Foreign {
         board: args.board,
         serial: &args.serial,
+        port: args.port.as_deref(),
         spec,
         image: crate::backup::ForeignImage {
             bytes: &image,
@@ -629,10 +652,13 @@ mod tests {
                 image: crate::table::find(board, crate::table::Role::Wipe).unwrap(),
                 dev: false,
                 serial: Some("ABC".into()),
+                port: None,
                 erase_data: false,
                 backup: None,
                 dmg_test: false,
                 crypto_v2: false,
+                settings_probe: false,
+                ota_bench: false,
             };
             // Refused before the (missing) image or the serial is looked at.
             let e = flash(Path::new("/nonexistent-root"), &args)
@@ -648,10 +674,13 @@ mod tests {
             image: crate::table::find(board, crate::table::Role::Repeater).unwrap(),
             dev: false,
             serial: serial.map(String::from),
+            port: None,
             erase_data: false,
             backup: None,
             dmg_test: false,
             crypto_v2: false,
+            settings_probe: false,
+            ota_bench: false,
         };
         // Refused before the (missing) image is even looked for.
         let e = flash(
@@ -818,6 +847,7 @@ mod tests {
             board,
             file: file.to_path_buf(),
             serial: "AA:BB:CC:DD:EE:FF".into(),
+            port: None,
             backup: PathBuf::from("/nonexistent-backup"),
             replace_bootloader: rb,
             image_for,

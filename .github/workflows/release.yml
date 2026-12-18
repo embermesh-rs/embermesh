@@ -2,13 +2,17 @@ name: Release
 
 # Pushing a pre-release tag (v1.19.0.1-rc.1) builds every image and makes a GitHub pre-release with
 # the nRF52840 UF2 images and OTA packages (*-ota.zip), the nRF54L15 hex and ELF images, the
-# XIAO ESP32-S3 signed OTA packages (.ota) and merged images (-merged.bin), the nRF54 flashing
-# tools, the tools bundle (embermesh-tools-<tag>.tar.gz: the nRF52 maint and wipe tools, the pinned
+# ESP32-S3 signed OTA packages (.ota) and merged images (-merged.bin), the nRF54 flashing tools,
+# the tools bundle (embermesh-tools-<tag>.tar.gz: the nRF52 maint and wipe tools, the pinned
 # OTAFIX bootloader updaters (.github/otafix.lock) and em-web.tar.gz, the web flasher's wasm package),
 # SHA256SUMS and the signed
 # manifest.json (+ manifest.json.sig), with notes generated from the commits since the previous tag. The Prerelease
 # workflow starts it by hand on the tag it makes (Run workflow, on a tag, does the same as pushing
 # that tag). Only -rc.<n> tags are accepted: a final release is a decision for a later change here.
+# Boards whose status is `untested` (Board::status in xtask/src/table.rs; `xtask list --json`: the
+# RAK3112, the RAK4631, the LilyGo T-Deck, the Heltec WiFi LoRa 32 V3, V4 and V4-R8 and the Seeed
+# T1000-E) are published too, marked Untested in the notes and
+# by the web flasher; `unreleased` boards (the AB Labs LR2021 carrier) never are.
 #
 # Signing keys. Two keys, both made offline with `cargo xtask ota-keygen <dir>` (the dir outside any
 # git work tree), the seeds kept offline:
@@ -30,7 +34,8 @@ name: Release
 #     signer binary built by `signer`, and two scripts uploaded by `scripts` from a checkout of
 #     this commit that ran nothing else), then generate, sign and verify. The signing key is in the
 #     environment of one step each; GH_TOKEN only in the steps that run `gh`.
-#   - assemble: no environment; collects and checks the files, no key.
+#   - assemble: no environment; collects and checks the files, no key. It runs the signer's xtask
+#     only for `xtask list --json` (the board table the checks and the notes read).
 #   - publish: contents: write, no environment, no secret; creates a DRAFT release with every file
 #     and the signed manifest, and publishes it last, so a published release always has its
 #     manifest. If the job dies between the draft and the publish step, a draft is left: delete
@@ -167,7 +172,9 @@ jobs:
     needs: check
     if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Thirty-five images (XIAO ESP32-S3 and RAK3112, eight roles each, the three Heltec WiFi LoRa 32
+    # boards, six roles each, and the T-Deck companion).
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
@@ -205,10 +212,25 @@ jobs:
       # The xtask that drives the build (the signer is built by its own job).
       - name: Build the xtask
         run: cargo build --locked -p xtask --release
-      # Only the images the release publishes (not the RAK3112 or the `_bridge_` images). A size-gate WARN fails the build, as in build.yml.
-      - name: Build the XIAO ESP32-S3 images with the release key
+      # Only the images the release publishes: the XIAO ESP32-S3 and the untested RAK3112 (not their
+      # `_bridge_` images) and the untested T-Deck companion. A size-gate WARN fails the build, as
+      # in build.yml.
+      - name: Build the published ESP32-S3 images with the release key
         env:
-          ONLY: xiao_esp32s3_companion xiao_esp32s3_repeater xiao_esp32s3_room_server xiao_esp32s3_repeater_uplink xiao_esp32s3_room_server_uplink xiao_esp32s3_sensor xiao_esp32s3_kiss xiao_esp32s3_observer
+          ONLY: >-
+            xiao_esp32s3_companion xiao_esp32s3_repeater xiao_esp32s3_room_server
+            xiao_esp32s3_repeater_uplink xiao_esp32s3_room_server_uplink xiao_esp32s3_sensor
+            xiao_esp32s3_kiss xiao_esp32s3_observer
+            rak3112_companion rak3112_repeater rak3112_room_server
+            rak3112_repeater_uplink rak3112_room_server_uplink rak3112_sensor
+            rak3112_kiss rak3112_observer
+            heltec_v3_companion heltec_v3_repeater heltec_v3_room_server
+            heltec_v3_sensor heltec_v3_kiss heltec_v3_observer
+            heltec_v4_companion heltec_v4_repeater heltec_v4_room_server
+            heltec_v4_sensor heltec_v4_kiss heltec_v4_observer
+            heltec_v4r8_companion heltec_v4r8_repeater heltec_v4r8_room_server
+            heltec_v4r8_sensor heltec_v4r8_kiss heltec_v4r8_observer
+            lilygo_tdeck_companion
         run: |
           set -euo pipefail
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
@@ -218,16 +240,33 @@ jobs:
             echo "::error::xtask build all reported size-gate warnings"
             exit 1
           fi
-          for role in companion repeater room_server sensor kiss; do
-            test -s "fw-esp/out/xiao_esp32s3_${role}-merged.bin" || { echo "::error::missing xiao_esp32s3_${role}-merged.bin"; exit 1; }
+          for board in xiao_esp32s3 rak3112; do
+            for role in companion repeater room_server repeater_uplink room_server_uplink sensor kiss observer; do
+              test -s "fw-esp/out/${board}_${role}-merged.bin" || { echo "::error::missing ${board}_${role}-merged.bin"; exit 1; }
+            done
+            for role in companion repeater room_server repeater_uplink room_server_uplink observer; do
+              test -s "fw-esp/out/${board}_${role}.ota" || { echo "::error::missing ${board}_${role}.ota"; exit 1; }
+            done
           done
-          for role in companion repeater room_server; do
-            test -s "fw-esp/out/xiao_esp32s3_${role}.ota" || { echo "::error::missing xiao_esp32s3_${role}.ota"; exit 1; }
+          for board in heltec_v3 heltec_v4 heltec_v4r8; do
+            for role in companion repeater room_server sensor kiss observer; do
+              test -s "fw-esp/out/${board}_${role}-merged.bin" || { echo "::error::missing ${board}_${role}-merged.bin"; exit 1; }
+            done
+            for role in companion repeater room_server observer; do
+              test -s "fw-esp/out/${board}_${role}.ota" || { echo "::error::missing ${board}_${role}.ota"; exit 1; }
+            done
+          done
+          for ext in -merged.bin .ota; do
+            test -s "fw-esp/out/lilygo_tdeck_companion${ext}" || { echo "::error::missing lilygo_tdeck_companion${ext}"; exit 1; }
           done
       # The app and merged images carry the release key. (The .ota files are checked by esp-sign,
       # after they are signed, with the merged images again.)
       - name: Every ESP32-S3 image carries the release key
-        run: python3 -I .github/scripts/verify-esp-key.py "$EM_OTA_PUBKEY" fw-esp/out/xiao_esp32s3_*.bin
+        run: >-
+          python3 -I .github/scripts/verify-esp-key.py "$EM_OTA_PUBKEY"
+          fw-esp/out/xiao_esp32s3_*.bin fw-esp/out/rak3112_*.bin
+          fw-esp/out/heltec_v3_*.bin fw-esp/out/heltec_v4_*.bin fw-esp/out/heltec_v4r8_*.bin
+          fw-esp/out/lilygo_tdeck_companion*.bin
       # The published ones only: the OTA packages (unsigned here) and the merged images.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -235,6 +274,16 @@ jobs:
           path: |
             embermesh/fw-esp/out/xiao_esp32s3_*.ota
             embermesh/fw-esp/out/xiao_esp32s3_*-merged.bin
+            embermesh/fw-esp/out/rak3112_*.ota
+            embermesh/fw-esp/out/rak3112_*-merged.bin
+            embermesh/fw-esp/out/heltec_v3_*.ota
+            embermesh/fw-esp/out/heltec_v3_*-merged.bin
+            embermesh/fw-esp/out/heltec_v4_*.ota
+            embermesh/fw-esp/out/heltec_v4_*-merged.bin
+            embermesh/fw-esp/out/heltec_v4r8_*.ota
+            embermesh/fw-esp/out/heltec_v4r8_*-merged.bin
+            embermesh/fw-esp/out/lilygo_tdeck_companion.ota
+            embermesh/fw-esp/out/lilygo_tdeck_companion-merged.bin
           if-no-files-found: error
           retention-days: 1
 
@@ -278,15 +327,34 @@ jobs:
         run: |
           set -euo pipefail
           ulimit -c 0
-          printf '%s\n' "$EM_OTA_SIGNING_KEY" | env -u EM_OTA_SIGNING_KEY signer/xtask sign --key-stdin images/xiao_esp32s3_*.ota
+          printf '%s\n' "$EM_OTA_SIGNING_KEY" | env -u EM_OTA_SIGNING_KEY signer/xtask sign --key-stdin \
+            images/xiao_esp32s3_*.ota images/rak3112_*.ota images/heltec_v3_*.ota \
+            images/heltec_v4_*.ota images/heltec_v4r8_*.ota images/lilygo_tdeck_companion.ota
       - name: Every ESP32-S3 file carries the release key
-        run: python3 -I scripts/verify-esp-key.py "$EM_OTA_PUBKEY" images/xiao_esp32s3_*.ota images/xiao_esp32s3_*-merged.bin
+        run: >-
+          python3 -I scripts/verify-esp-key.py "$EM_OTA_PUBKEY"
+          images/xiao_esp32s3_*.ota images/xiao_esp32s3_*-merged.bin
+          images/rak3112_*.ota images/rak3112_*-merged.bin
+          images/heltec_v3_*.ota images/heltec_v3_*-merged.bin
+          images/heltec_v4_*.ota images/heltec_v4_*-merged.bin
+          images/heltec_v4r8_*.ota images/heltec_v4r8_*-merged.bin
+          images/lilygo_tdeck_companion.ota images/lilygo_tdeck_companion-merged.bin
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: firmware-images-esp-release
           path: |
             images/xiao_esp32s3_*.ota
             images/xiao_esp32s3_*-merged.bin
+            images/rak3112_*.ota
+            images/rak3112_*-merged.bin
+            images/heltec_v3_*.ota
+            images/heltec_v3_*-merged.bin
+            images/heltec_v4_*.ota
+            images/heltec_v4_*-merged.bin
+            images/heltec_v4r8_*.ota
+            images/heltec_v4r8_*-merged.bin
+            images/lilygo_tdeck_companion.ota
+            images/lilygo_tdeck_companion-merged.bin
           if-no-files-found: error
           retention-days: 7
 
@@ -377,7 +445,7 @@ jobs:
   # the publish job publishes.
   assemble:
     name: Collect the release files
-    needs: [build, esp-sign, em-web, otafix]
+    needs: [build, esp-sign, em-web, otafix, signer]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -397,7 +465,8 @@ jobs:
       # come from build; firmware-images-esp-release (signed and checked by esp-sign, not
       # firmware-images-esp) from esp-sign; em-web-tools (the web flasher's wasm package, for the
       # tools bundle) from em-web; otafix-tools (the OTAFIX bootloader updater packages, for the
-      # tools bundle) from otafix.
+      # tools bundle) from otafix; xtask-signer (only for `xtask list --json`, the board table:
+      # this job has no key) from signer.
       - name: Download the build artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -408,6 +477,13 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images-esp-release --dir images-esp
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name em-web-tools --dir images-em-web
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name otafix-tools --dir images-otafix
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
+          chmod 0755 signer/xtask
+
+      # The board table of this commit: each board's status (released, untested, unreleased) and
+      # which of its images are released. The release checks and the notes read it.
+      - name: The board table (xtask list --json)
+        run: signer/xtask list --json > "$RUNNER_TEMP/boards.json"
 
       - name: Collect the files to publish
         run: .github/scripts/collect-assets.sh images fw-nrf/tools "$TAG" dist images-esp images-tools images-em-web images-otafix .github/otafix.lock
@@ -428,9 +504,9 @@ jobs:
             exit 1
           fi
           expected="$({
-            printf 'tools/%s_maint-ota.zip\n' heltec_t1 heltec_t096 lilygo_techo rak3401_1w xiao_nrf52840
-            printf 'tools/%s_wipe-ota.zip\n' heltec_t1 heltec_t096 lilygo_techo rak3401_1w xiao_nrf52840
-            printf 'tools/%s_WIPE-identity-and-contacts.uf2\n' heltec_t1 heltec_t096 lilygo_techo rak3401_1w xiao_nrf52840
+            printf 'tools/%s_maint-ota.zip\n' heltec_t1 heltec_t096 lilygo_techo rak3401_1w rak4631 seeed_t1000e xiao_nrf52840
+            printf 'tools/%s_wipe-ota.zip\n' heltec_t1 heltec_t096 lilygo_techo rak3401_1w rak4631 seeed_t1000e xiao_nrf52840
+            printf 'tools/%s_WIPE-identity-and-contacts.uf2\n' heltec_t1 heltec_t096 lilygo_techo rak3401_1w rak4631 seeed_t1000e xiao_nrf52840
             python3 -I .github/scripts/otafix_lock.py --names .github/otafix.lock | sed 's|^|tools/|'
             echo tools/em-web.tar.gz
           } | LC_ALL=C sort)"
@@ -440,31 +516,17 @@ jobs:
             exit 1
           fi
 
-      # RAK3112 images are for development and test until soaked, and RAK4631 images until the
-      # board is tested on hardware (`release: false` in xtask/src/table.rs), and the `repeater_bridge_*` images stay unpublished (BRIDGE_RELEASED
-      # there). They are not in the collect script's list; this refuses one that slips in.
-      - name: No RAK3112, RAK4631, T1000-E or bridge images in the release
-        run: |
-          set -euo pipefail
-          if find dist -name 'rak3112_*' | grep -q . || grep -q 'rak3112_' dist/SHA256SUMS; then
-            echo "::error::RAK3112 images are dev and test only and must not be published"
-            exit 1
-          fi
-          if find dist -name 'rak4631_*' | grep -q . || grep -q 'rak4631_' dist/SHA256SUMS; then
-            echo "::error::RAK4631 images are untested on hardware and must not be published"
-            exit 1
-          fi
-          if find dist -name 'seeed_t1000e_*' | grep -q . || grep -q 'seeed_t1000e_' dist/SHA256SUMS; then
-            echo "::error::Seeed T1000-E images are untested on hardware and must not be published"
-            exit 1
-          fi
-          if find dist -name '*_bridge_*' | grep -q . || grep -q '_bridge_' dist/SHA256SUMS; then
-            echo "::error::bridge images are not released yet (BRIDGE_RELEASED in xtask/src/table.rs)"
-            exit 1
-          fi
+      # Only images of released and untested boards (Board::status in xtask/src/table.rs), of
+      # roles with `release: true`, and not the `repeater_bridge_*` images (BRIDGE_RELEASED allows
+      # them, but the collect script does not publish them yet); besides those only SHA256SUMS and
+      # the two tool bundles. The collect script lists the files by name; this refuses one that
+      # slips into dist or SHA256SUMS, an unreleased board's image (the AB Labs LR2021 carrier), or
+      # a board status the script does not know.
+      - name: Only released and untested boards in the release
+        run: python3 -I .github/scripts/check-release-boards.py "$RUNNER_TEMP/boards.json" dist "$TAG"
 
       - name: Release notes
-        run: .github/scripts/release-notes.sh "$TAG" > "$RUNNER_TEMP/notes.md"
+        run: .github/scripts/release-notes.sh "$TAG" "$RUNNER_TEMP/boards.json" > "$RUNNER_TEMP/notes.md"
 
       # The manifest-sign job signs exactly these files, and publish uploads exactly these.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

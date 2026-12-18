@@ -65,13 +65,42 @@ impl Chip {
 
     /// Image size in bytes above which the build fails. On the ESP32-S3 it is the size of the
     /// `.bin` (flash from the application base) against the smallest OTA slot (the XIAO's
-    /// `ota_1`), so every image can be installed into either slot.
+    /// `ota_1`), so every image can be installed into either slot. A board with larger slots can
+    /// set its own limit ([`Board::fail_bytes`]); [`Image::fail_bytes`] picks the one that applies.
     pub const fn fail_bytes(self) -> u32 {
         match self {
             Chip::Nrf52840 => 640 * 1024,
             Chip::Nrf54l15 => self.limit(),
             Chip::Esp32s3 => 0x1B_C000,
         }
+    }
+}
+
+/// How far a board has come towards a supported release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoardStatus {
+    /// Tested on hardware and soaked: released without a caveat.
+    Released,
+    /// Built and released, but marked "Untested" in the release notes and the web flasher: not
+    /// tested on hardware, or not soaked yet. Expect bugs.
+    Untested,
+    /// Built for development and test only; never released.
+    Unreleased,
+}
+
+impl BoardStatus {
+    /// The status name used in `list --json` and by the web flasher.
+    pub const fn name(self) -> &'static str {
+        match self {
+            BoardStatus::Released => "released",
+            BoardStatus::Untested => "untested",
+            BoardStatus::Unreleased => "unreleased",
+        }
+    }
+
+    /// Whether the board's node images go into the release assets.
+    pub const fn releasable(self) -> bool {
+        matches!(self, BoardStatus::Released | BoardStatus::Untested)
     }
 }
 
@@ -92,25 +121,49 @@ pub enum Board {
     Xiao54Lr2021,
     /// Seeed XIAO ESP32-S3 with the Wio-SX1262 (8 MB flash).
     XiaoEsp32s3,
-    /// RAK3112 (ESP32-S3R8, 16 MB flash). Its images are for development and test until soaked.
+    /// RAK3112 (ESP32-S3R8, 16 MB flash). Released, marked untested.
     Rak3112,
-    /// RAK4631 WisBlock core (nRF52840, SX1262; the RAK4631 module on a WisBlock base). Its
-    /// images are for development and test until soaked. Its stock bootloader reports the same
+    /// RAK4631 WisBlock core (nRF52840, SX1262; the RAK4631 module on a WisBlock base). Released,
+    /// marked untested. Its stock bootloader reports the same
     /// board identity as the RAK3401's, so a bootloader cannot tell the two apart.
     Rak4631,
+    /// LilyGo T-Deck (ESP32-S3, SX1262, ST7789 display, keyboard and trackball; 16 MB flash).
+    /// Released, marked untested (the companion only, with the display).
+    LilygoTdeck,
     /// Heltec Mesh Node T096 (nRF52840, SX1262 behind a KCT8103L PA/LNA). Released, as the T1.
     HeltecT096,
+    /// Heltec WiFi LoRa 32 V3 (ESP32-S3FN8: 8 MB flash, no PSRAM; the USB port is a CP2102 UART
+    /// bridge, not the chip's own USB). Released, marked untested.
+    HeltecV3,
+    /// Heltec WiFi LoRa 32 V4 (ESP32-S3R2: 16 MB flash, 2 MB quad PSRAM; native USB-Serial-JTAG).
+    /// Released, marked untested.
+    HeltecV4,
+    /// Heltec WiFi LoRa 32 V4-R8 (ESP32-S3R8: 16 MB flash, 8 MB octal PSRAM; another pinout than
+    /// the V4). Released, marked untested.
+    HeltecV4R8,
     /// Seeed SenseCAP T1000-E tracker (nRF52840, LR1110 radio with GNSS and WiFi scanning; S140
-    /// 7.3.0 and a UF2 bootloader with the app at 0x27000, no external flash). Its images are for
-    /// development and test until soaked. Its bootloader names the board `T1000-E` but also says
+    /// 7.3.0 and a UF2 bootloader with the app at 0x27000, no external flash). Released, marked
+    /// untested. Its bootloader names the board `T1000-E` but also says
     /// `Seeed`, like the XIAO nRF52840's, at the same flash base: the flash rules tell them apart
     /// by the word `t1000` (`em-backup`'s family words).
     SeeedT1000e,
 }
 
 impl Board {
+    /// The board's own fail limit in bytes, in place of its chip's ([`Chip::fail_bytes`]); `None`
+    /// for the chip's. The LilyGo T-Deck (16 MB flash, its own partition table) fails at its
+    /// smaller OTA slot, `ota_1` (0x7BC000 in `fw-esp/partitions/lilygo_tdeck.csv`): its image
+    /// carries the display UI, BLE and the WiFi driver, larger than the XIAO's `ota_1`, and it is
+    /// never installed on another board (its app descriptor names the board).
+    pub const fn fail_bytes(self) -> Option<u32> {
+        match self {
+            Board::LilygoTdeck => Some(0x7B_C000),
+            _ => None,
+        }
+    }
+
     /// Every board, in table order.
-    pub const ALL: [Board; 11] = [
+    pub const ALL: [Board; 15] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -120,7 +173,11 @@ impl Board {
         Board::XiaoEsp32s3,
         Board::Rak3112,
         Board::Rak4631,
+        Board::LilygoTdeck,
         Board::HeltecT096,
+        Board::HeltecV3,
+        Board::HeltecV4,
+        Board::HeltecV4R8,
         Board::SeeedT1000e,
     ];
 
@@ -136,8 +193,54 @@ impl Board {
             Board::XiaoEsp32s3 => "xiao-esp32s3",
             Board::Rak3112 => "rak3112",
             Board::Rak4631 => "rak4631",
+            Board::LilygoTdeck => "lilygo-tdeck",
             Board::HeltecT096 => "heltec-t096",
             Board::SeeedT1000e => "seeed-t1000e",
+            Board::HeltecV3 => "heltec-v3",
+            Board::HeltecV4 => "heltec-v4",
+            Board::HeltecV4R8 => "heltec-v4r8",
+        }
+    }
+
+    /// The board's release status. The match is exhaustive: a new board must pick one.
+    pub const fn status(self) -> BoardStatus {
+        match self {
+            Board::Xiao
+            | Board::HeltecT1
+            | Board::Rak3401
+            | Board::Techo
+            | Board::Xiao54
+            | Board::XiaoEsp32s3
+            | Board::HeltecT096 => BoardStatus::Released,
+            Board::Rak3112
+            | Board::Rak4631
+            | Board::LilygoTdeck
+            | Board::HeltecV3
+            | Board::HeltecV4
+            | Board::HeltecV4R8
+            | Board::SeeedT1000e => BoardStatus::Untested,
+            Board::Xiao54Lr2021 => BoardStatus::Unreleased,
+        }
+    }
+
+    /// Human-readable board name, for release notes and the web flasher.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Board::Xiao => "Seeed XIAO nRF52840",
+            Board::HeltecT1 => "Heltec Mesh Node T1",
+            Board::Rak3401 => "RAK3401 1 W",
+            Board::Techo => "LilyGo T-Echo",
+            Board::Xiao54 => "Seeed XIAO nRF54L15",
+            Board::Xiao54Lr2021 => "AB Labs XIAO LR2021 carrier",
+            Board::XiaoEsp32s3 => "Seeed XIAO ESP32-S3",
+            Board::Rak3112 => "RAK3112",
+            Board::Rak4631 => "RAK4631 WisBlock",
+            Board::LilygoTdeck => "LilyGo T-Deck",
+            Board::HeltecT096 => "Heltec Mesh Node T096",
+            Board::HeltecV3 => "Heltec WiFi LoRa 32 V3",
+            Board::HeltecV4 => "Heltec WiFi LoRa 32 V4",
+            Board::HeltecV4R8 => "Heltec WiFi LoRa 32 V4-R8",
+            Board::SeeedT1000e => "Seeed T1000-E",
         }
     }
 
@@ -153,11 +256,19 @@ impl Board {
             | Board::Techo => Some(0x00B6),
             // s140 7.3.0
             Board::Xiao | Board::SeeedT1000e => Some(0x0123),
-            Board::Xiao54 | Board::Xiao54Lr2021 | Board::XiaoEsp32s3 | Board::Rak3112 => None,
+            Board::Xiao54
+            | Board::Xiao54Lr2021
+            | Board::XiaoEsp32s3
+            | Board::Rak3112
+            | Board::LilygoTdeck
+            | Board::HeltecV3
+            | Board::HeltecV4
+            | Board::HeltecV4R8 => None,
         }
     }
 
-    const fn alias(self) -> &'static str {
+    /// Short command-line alias.
+    pub const fn alias(self) -> &'static str {
         match self {
             Board::Xiao => "xiao",
             Board::HeltecT1 => "t1",
@@ -169,7 +280,11 @@ impl Board {
             // No short alias: `rak` is the RAK3401's, and the two share a bootloader identity.
             Board::Rak3112 => "rak3112",
             Board::Rak4631 => "rak4631",
+            Board::LilygoTdeck => "tdeck",
             Board::HeltecT096 => "t096",
+            Board::HeltecV3 => "hv3",
+            Board::HeltecV4 => "hv4",
+            Board::HeltecV4R8 => "hv4r8",
             Board::SeeedT1000e => "t1000e",
         }
     }
@@ -182,6 +297,20 @@ impl Board {
     /// into the LR2021 carrier's DIO8). So flash, backup, restore and recover on it never guess.
     pub const fn requires_probe_serial(self) -> bool {
         matches!(self, Board::Xiao54Lr2021)
+    }
+
+    /// The chip the board carries.
+    pub const fn chip(self) -> Chip {
+        match self {
+            Board::Xiao54 | Board::Xiao54Lr2021 => Chip::Nrf54l15,
+            Board::XiaoEsp32s3
+            | Board::Rak3112
+            | Board::LilygoTdeck
+            | Board::HeltecV3
+            | Board::HeltecV4
+            | Board::HeltecV4R8 => Chip::Esp32s3,
+            _ => Chip::Nrf52840,
+        }
     }
 
     /// Looks a board up by its canonical name or short alias.
@@ -368,6 +497,21 @@ pub enum Feature {
     /// The companion's WiFi station and TCP companion port next to BLE (`fw-esp`
     /// `companion-wifi`; the XIAO ESP32-S3 companion).
     CompanionWifi,
+    /// The T-Deck's display, keyboard and trackball, and the SPI bus the display shares with the
+    /// radio (`fw-esp` `tdeck-ui`; the T-Deck companion only).
+    TdeckUi,
+    /// Bench only: the T-Deck UI redrawing the whole screen without pause (`fw-esp` `ui-stress`,
+    /// which includes `tdeck-ui`, `dev-stats` and `verbose-logs`). Only the debug-only
+    /// `lilygo_tdeck_ui_stress` row has it: never shipped, released or signed.
+    UiStress,
+    /// The handheld's on-demand WiFi next to BLE, its update controller and its live WPA2 update
+    /// hotspot (`fw-esp` `handheld-hotspot`, which includes `handheld-ota`, `tdeck-ui` and the
+    /// upload page's `ota`, but not the rebooting OTA hotspot `ota-ap`; the T-Deck companion
+    /// only).
+    HandheldOta,
+    /// Automatic light sleep between events (`fw-esp` `light-sleep`; the ESP32-S3 repeater, room
+    /// server and sensor images), gated at run time by the stored `powersaving` setting.
+    LightSleep,
 }
 
 impl Feature {
@@ -388,6 +532,10 @@ impl Feature {
             Feature::EnvSensors => "env-sensors",
             Feature::Lr1110 => "lr1110",
             Feature::CompanionWifi => "companion-wifi",
+            Feature::TdeckUi => "tdeck-ui",
+            Feature::UiStress => "ui-stress",
+            Feature::HandheldOta => "handheld-hotspot",
+            Feature::LightSleep => "light-sleep",
         }
     }
 }
@@ -417,8 +565,8 @@ pub struct Image {
     pub target_kib: u32,
     /// Whether the image is a shipped node image; debug-only and tool images are not.
     pub shipped: bool,
-    /// Whether the image goes into the release assets. A shipped image that is still for
-    /// development and test (the RAK3112) is built but not released.
+    /// Whether the image goes into the release assets. A shipped image of an unreleased board
+    /// (the LR2021 carrier) is built but not released.
     pub release: bool,
 }
 
@@ -430,29 +578,21 @@ const fn img(
     base: u32,
     target_kib: u32,
 ) -> Image {
-    let chip = match board {
-        Board::Xiao54 | Board::Xiao54Lr2021 => Chip::Nrf54l15,
-        Board::XiaoEsp32s3 | Board::Rak3112 => Chip::Esp32s3,
-        _ => Chip::Nrf52840,
-    };
     Image {
         board,
         role,
         bin,
-        chip,
+        chip: board.chip(),
         features,
         base,
         target_kib,
         shipped: !role.is_dev() && !role.is_tool(),
-        // RAK3112, RAK4631, T1000-E and LR2021-carrier images are dev and test only until they have been soaked; so
-        // are the observer images until `OBSERVER_RELEASED`, the `*-uplink` images until
+        // Images of an unreleased board (the LR2021 carrier) are dev and test only; untested
+        // boards are released, marked as such. So are the observer images until `OBSERVER_RELEASED`, the `*-uplink` images until
         // `UPLINK_RELEASED` and the `repeater-bridge-*` images until `BRIDGE_RELEASED`.
         release: !role.is_dev()
             && !role.is_tool()
-            && !matches!(
-                board,
-                Board::Rak3112 | Board::Rak4631 | Board::SeeedT1000e | Board::Xiao54Lr2021
-            )
+            && board.status().releasable()
             && (OBSERVER_RELEASED || !matches!(role, Role::Observer))
             && (UPLINK_RELEASED || !matches!(role, Role::RepeaterUplink | Role::RoomServerUplink))
             && (BRIDGE_RELEASED || !role.is_bridge()),
@@ -482,8 +622,66 @@ const ESP_BASE: u32 = 0x10000;
 /// writes (the changed-record set, its one-pass write and the flush before a halt): about 3.1 KB.
 /// Raised from 1232 to 1236 KiB for replies routed to the app that asked (ZephCore 1.19: the reply
 /// target through the nested USB/BLE/TCP fan-out, copies where they fit, the pinned contact
-/// dump): 1,680 bytes, measured 1,262,688 bytes against 1,261,008 before.
-const ESP_COMPANION_TARGET: u32 = 1236;
+/// dump): 1,680 bytes, measured 1,262,688 bytes against 1,261,008 before. Raised from 1236 to
+/// 1237 KiB for ZephCore 1.19's route hold and flooded ACK of a repeated message (the two
+/// eight-entry tables, the route and wait in the ACK table, the path-return check): 656 bytes,
+/// measured 1,266,176 bytes against 1,265,520 before (built with the CI stand-in OTA key).
+/// Raised from 1237 to 1245 KiB for ZephCore 1.19.1's contacts chunk files, which keep a node's
+/// whole contact list when it moves between ZephCore 1.19.1 and EmberMesh: the chunk load, the
+/// changed-chunk save and the power-cut-safe conversion of ZephCore's single `contacts3`, about
+/// 9.2 KB on this image, measured 1,274,864 bytes against 1,265,680 before (CI stand-in key).
+/// The split-layout conversion of the nRF development builds is compiled out here.
+/// Raised from 1245 to 1246 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the
+/// 64-bit arithmetic of its 1/12 rate and the `time`/`clock sync` replies, about 0.7 KiB): measured
+/// 1,275,312 bytes against 1,274,656 before (built with the CI stand-in OTA key).
+/// Raised from 1246 to 1247 KiB for ZephCore 1.19.1's `prefs.json`: `fwd_filter` is now always
+/// written, and the Radiacode `rad`/`rad_int` settings are kept and saved so a node moved from
+/// ZephCore and back loses none: measured 1,276,112 bytes (CI stand-in key).
+/// Raised from 1247 to 1248 KiB for the battery reading of the Heltec boards: the RNG's ADC lend
+/// path (the RNG gives ADC1 to the battery task for a reading) is compiled on every board, with
+/// the board spec's battery field: measured 1,277,056 bytes against 1,276,496 before (CI stand-in
+/// key, the XIAO ESP32-S3 companion).
+/// The RAK3112 companion has the same features (BLE, the OTA hotspot and the companion's WiFi: both
+/// boards have the 8 MB PSRAM), so it shares this target: its first build measured 1,265,808 bytes
+/// (1236 KiB) with the CI stand-in key, 1,277,088 bytes with the battery reading's shared code.
+const ESP_COMPANION_TARGET: u32 = 1248;
+// The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
+// battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
+// larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
+// for its companion.
+/// Warn target (KiB) of the Heltec V3 companion: BLE and the OTA hotspot, without the companion's
+/// WiFi (the V3's ESP32-S3FN8 has no PSRAM for it). Measured 1,246,640 bytes (1217.4 KiB).
+const HELTEC_V3_COMPANION_TARGET: u32 = 1218;
+/// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
+/// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,240,432 bytes (1211.4 KiB).
+const HELTEC_V4_COMPANION_TARGET: u32 = 1212;
+/// Warn target (KiB) of the Heltec V4-R8 companion: the XIAO's companion (BLE, the OTA hotspot and
+/// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
+/// switching, the eFuse PSRAM guard, the battery reading). Measured 1,282,528 bytes (1252.5 KiB),
+/// over [`ESP_COMPANION_TARGET`], hence its own target.
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1253;
+/// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
+/// [`ESP_OTA_TARGET`]). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
+/// server 870,592 bytes (850.2 KiB).
+const HELTEC_V3_OTA_TARGET: u32 = 870;
+/// Warn target (KiB) of the Heltec V4 and V4-R8 repeater and room server (WiFi OTA, as
+/// [`ESP_OTA_TARGET`], plus the FEM code). Measured: the repeaters 883,904 bytes (V4, 863.2 KiB,
+/// which sets it) and 883,520 bytes (V4-R8), the room servers 864,464 and 864,064 bytes.
+const HELTEC_V4_OTA_TARGET: u32 = 864;
+/// Warn target (KiB) of the Heltec V3 sensor and KISS modem (no WiFi, as [`ESP_TARGET`]).
+/// Measured: the sensor 455,088 bytes (444.4 KiB), which sets it, the KISS modem 308,944 bytes
+/// (301.7 KiB).
+const HELTEC_V3_TARGET: u32 = 445;
+/// Warn target (KiB) of the Heltec V4 and V4-R8 sensor and KISS modem (no WiFi, as
+/// [`ESP_TARGET`]). Measured: the sensors 449,296 bytes (V4, 438.8 KiB, which sets it) and
+/// 448,960 bytes (V4-R8), the KISS modems 303,760 and 303,504 bytes.
+const HELTEC_V4_TARGET: u32 = 439;
+/// Warn target (KiB) of the Heltec V3 observer (as [`ESP_OBSERVER_TARGET`]). Measured 1,027,424
+/// bytes (1003.3 KiB).
+const HELTEC_V3_OBSERVER_TARGET: u32 = 1004;
+/// Warn target (KiB) of the Heltec V4 and V4-R8 observers (as [`ESP_OBSERVER_TARGET`]). Measured
+/// 1,025,248 bytes (V4, 1001.2 KiB, which sets it) and 1,024,752 bytes (V4-R8).
+const HELTEC_V4_OBSERVER_TARGET: u32 = 1002;
 /// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
@@ -499,8 +697,35 @@ const ESP_COMPANION_TARGET: u32 = 1236;
 /// ring and the `acl_sh` sidecar): measured 839.7 KiB (859,872 bytes on the RAK3112, from about
 /// 857,600). Raised from 841 to 843 KiB for
 /// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
-/// release measure: the RAK3112 repeater 841.6 KiB (861,824 bytes).
-const ESP_OTA_TARGET: u32 = 843;
+/// release measure: the RAK3112 repeater 841.6 KiB (861,824 bytes). Raised from 843 to 853 KiB for
+/// ZephCore 1.19.1's dead-pair filter (the table and its rules, the `filter` commands and the
+/// streamed `/repeater/filter` write; about 9.6 KiB on the xtensa code, 2 KiB of it the write):
+/// the XIAO ESP32-S3 repeater measured 872,016 bytes against 862,576 before. Measured keyed (`EM_OTA_PUBKEY` set), as CI and the release build.
+/// ZephCore's filter is the same 2 KiB table and rules in 428 lines of C++ (`FwdFilter.cpp`); its
+/// image delta was not measured. The Rust port costs about 9 KiB of code: the list commands
+/// with their `core::fmt` use, the streamed atomic write (the largest piece, about 2 KiB on
+/// xtensa) and the load checks.
+/// Raised from 853 to 854 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock with its
+/// 64-bit arithmetic, the anchor guard that keeps what the uplink signs from going back, and the
+/// `time`/`clock sync` replies; 0.8 KiB on the xtensa code): the XIAO ESP32-S3 repeater measured
+/// 873,968 bytes against 873,168 before, keyed (`EM_OTA_PUBKEY` set).
+/// Raised again from 854 to 855 KiB for the retained slew lead that survives a panic or halt
+/// (`LAST_LEAD` and its re-binding in `store_estimate`): measured keyed, 874,560 bytes (64 over 854 KiB).
+/// Raised again from 855 to 856 KiB for ZephCore 1.19.1's twin guard (the 16-entry table of 32 bytes, its CRC-32, the receive and forward hooks and `get/set
+/// twin.guard`; about 2 KiB on xtensa): measured keyed, the RAK3112 repeater 876,384 bytes (855.8 KiB), 1,824 over the slew-only 874,560. ZephCore's twin guard is the same table and rules in 101 lines of C++
+/// (`TwinGuard.cpp`); its image delta was not measured.
+/// Raised again from 856 to 857 KiB for the OTA start hardening (the hotspot key wiped on drop, so
+/// the OTA replies carry drop code, and the start origin passed to the board): measured with the
+/// CI stand-in key, the XIAO ESP32-S3 repeater 876,704 bytes against 876,448 before.
+const ESP_OTA_TARGET: u32 = 857;
+/// Warn target (KiB) of the RAK3112 repeater and room server, which have automatic light sleep
+/// (feature `light-sleep`: the esp-rtos idle hook with esp-hal's sleep code, the wake policy, the
+/// USB probe, the sleep meter and `get pm`, the button task): [`ESP_OTA_TARGET`] plus 5 KiB. The
+/// first builds measured +5.4 KB: the repeater 846.9 KiB (867,248 bytes) with the CI stand-in
+/// key, when [`ESP_OTA_TARGET`] was 843 KiB. The XIAO ESP32-S3 images have none of it yet and keep [`ESP_OTA_TARGET`].
+/// Raised from 861 to 862 KiB with [`ESP_OTA_TARGET`] for the OTA start hardening: measured with
+/// the CI stand-in key, the RAK3112 repeater 881,840 bytes against 881,600 before.
+const ESP_OTA_SLEEP_TARGET: u32 = 862;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -521,8 +746,15 @@ const ESP_OTA_TARGET: u32 = 843;
 /// measured 1103.4 KiB (1,129,872 bytes, from 1,119,264). Raised from 1105 to 1108 KiB because
 /// the release build, with `EM_OTA_PUBKEY` built in, is about 0.6 KiB larger than the dev build
 /// that local and CI builds measure: the repeater uplink was 1,131,296 bytes as a dev build and
-/// 1,131,936 bytes (1105.4 KiB) in the release job, which failed the gate.
-const ESP_UPLINK_TARGET: u32 = 1108;
+/// 1,131,936 bytes (1105.4 KiB) in the release job, which failed the gate. Raised from 1108 to
+/// 1118 KiB for ZephCore 1.19.1's dead-pair filter, as the plain repeater: the XIAO repeater
+/// uplink 1,142,816 bytes against 1,134,016 before. Measured keyed (`EM_OTA_PUBKEY` set); the cost is the plain
+/// repeater's, compared with ZephCore there.
+/// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the XIAO repeater uplink 1,145,344 bytes against 1,143,888 before.
+/// Raised from 1121 to 1122 KiB for the board layer for the Heltec boards (PSRAM, wired-link and battery fields, the RNG's ADC1 lend path now compiled on every board): measured with the CI stand-in key,
+/// the XIAO ESP32-S3 repeater-uplink 1,148,304 bytes against 1,147,696 before, the RAK3112's 1,148,464 against 1,147,744.
+const ESP_UPLINK_TARGET: u32 = 1122;
+/// Raised again from 1119 to 1121 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 repeater uplink 1,147,232 bytes (1120.3 KiB) keyed.
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
 /// with opt-level "z" for most crates (the sensor was 421 KiB). The KISS modem builds with the
@@ -537,7 +769,17 @@ const ESP_UPLINK_TARGET: u32 = 1108;
 /// Raised from 428 to 429 KiB for the FEM receive-gain plumbing (`radio.fem.rxgain`: the radio
 /// request, the role CLI and KISS paths, compiled into every SX126x image): measured with the
 /// CI stand-in key, the RAK3112 sensor 428.1 KiB (438,416 bytes).
-const ESP_TARGET: u32 = 429;
+/// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the XIAO sensor 439,808 bytes against 439,168 before.
+/// Raised from 430 to 431 KiB for the board layer for the Heltec boards (PSRAM, wired-link and battery fields, the RNG's ADC1 lend path now compiled on every board): measured with the CI stand-in key,
+/// the XIAO ESP32-S3 sensor 440,576 bytes against 440,304 before.
+const ESP_TARGET: u32 = 431;
+/// Warn target (KiB) of the RAK3112 sensor, which has automatic light sleep (see
+/// [`ESP_OTA_SLEEP_TARGET`]): [`ESP_TARGET`] plus 5 KiB. The first build measured +4.9 KB, 432.9 KiB
+/// (443,312 bytes) with the CI stand-in key, when [`ESP_TARGET`] was 429 KiB. Separate from [`ESP_TARGET`], so the KISS modem's
+/// gate is not loosened.
+/// Raised from 435 to 436 KiB for the OTA start hardening (as [`ESP_OTA_TARGET`]): measured with
+/// the CI stand-in key, the RAK3112 sensor 445,696 bytes against 445,440 before.
+const ESP_SENSOR_SLEEP_TARGET: u32 = 436;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
@@ -550,15 +792,15 @@ const ESP_TARGET: u32 = 429;
 /// measured 993 KiB.
 const ESP_OBSERVER_TARGET: u32 = 997;
 /// Whether the observer images go into the release assets. They passed the hardware tests and a
-/// 24 h soak (the XIAO one; the RAK3112 observer stays dev and test only).
+/// 24 h soak (the XIAO one; the RAK3112 observer is released with it, marked untested).
 const OBSERVER_RELEASED: bool = true;
 /// Whether the `*-uplink` repeater and room-server images go into the release assets. They passed
-/// the hardware tests and a 24 h soak (the XIAO ones; the RAK3112 images stay dev and test only).
+/// the hardware tests and a 24 h soak (the XIAO ones; the RAK3112's are released with them, marked untested).
 const UPLINK_RELEASED: bool = true;
 /// Whether the `repeater-bridge-rs232` and `repeater-bridge-espnow` images go into the release
 /// assets. They passed the hardware tests (two bridged repeaters, interop with stock upstream
 /// MeshCore bridge nodes) and a soak (the XIAO nRF52840, RAK3401 and XIAO ESP32-S3 ones; the
-/// RAK3112 images stay dev and test only).
+/// RAK3112 ones are released with them, marked untested).
 const BRIDGE_RELEASED: bool = true;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-rs232` images: 850 KiB. The first builds
 /// measured 853 KiB (874,080 to 874,096 bytes), 20 KiB above the plain repeater's 834 KiB: the
@@ -570,8 +812,17 @@ const BRIDGE_RELEASED: bool = true;
 /// (876,992 bytes). Raised from 858 to 861 KiB for the read-only replay marks that survive guest
 /// churn and reboots, as the plain repeater: measured 859.2 KiB (879,792 bytes). Raised from 861 to 863 KiB for
 /// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
-/// release measure: the RAK3112 RS232 bridge 860.9 KiB (881,568 bytes).
-const ESP_BRIDGE_RS232_TARGET: u32 = 863;
+/// release measure: the RAK3112 RS232 bridge 860.9 KiB (881,568 bytes). Raised from 863 to
+/// 873 KiB for ZephCore 1.19.1's dead-pair filter, as the plain repeater: the RAK3112 bridge
+/// 891,600 bytes (870.7 KiB). Measured keyed (`EM_OTA_PUBKEY` set); the cost is the plain
+/// repeater's, compared with ZephCore there.
+/// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the RAK3112 RS232 bridge 893,968 bytes.
+/// Raised again from 874 to 875 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 RS232 bridge 895,920 bytes (874.9 KiB) keyed.
+/// Raised from 875 to 876 KiB for ZephCore 1.19.1's `prefs.json` (`fwd_filter` always written, the
+/// Radiacode `rad`/`rad_int` settings kept and saved): the RAK3112 RS232 bridge 896,240 bytes keyed.
+/// Raised from 876 to 877 KiB for the board layer for the Heltec boards (PSRAM, wired-link and battery fields, the RNG's ADC1 lend path now compiled on every board): measured with the CI stand-in key,
+/// the RAK3112 repeater-bridge-rs232 897,136 bytes against 896,672 before.
+const ESP_BRIDGE_RS232_TARGET: u32 = 877;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
@@ -583,12 +834,72 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 863;
 /// the read-only replay marks that survive guest churn and reboots, as the plain repeater:
 /// measured 864.3 KiB (885,088 bytes). Raised from 866 to 868 KiB for
 /// the SX1262 0x08B5 receive fix (+0.6 KiB) measured with an OTA key built in, as CI and the
-/// release measure: the RAK3112 ESP-NOW bridge 866.2 KiB (886,976 bytes).
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 868;
+/// release measure: the RAK3112 ESP-NOW bridge 866.2 KiB (886,976 bytes). Raised from 868 to
+/// 878 KiB for ZephCore 1.19.1's dead-pair filter, as the plain repeater: the RAK3112 bridge
+/// 897,072 bytes (876.0 KiB). Measured keyed (`EM_OTA_PUBKEY` set); the cost is the plain
+/// repeater's, compared with ZephCore there.
+/// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the RAK3112 ESP-NOW bridge 899,408 bytes.
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 881;
+/// Raised again from 879 to 881 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 ESP-NOW bridge 901,200 bytes (880.1 KiB) keyed.
+/// Warn target (KiB) of the T-Deck companion (feature `tdeck-ui`, no OTA hotspot, no WiFi): the
+/// first build measured 863.6 KiB (884,352 bytes): the companion without the WiFi driver blobs
+/// (about 380 KiB less than the XIAO companion), plus the PSRAM heap, the shared SPI bus, the
+/// ST7789 driver with its boot test picture, and the keyboard and trackball. Raised from 866 to
+/// 1058 KiB for the on-device UI: em-ui (screens, widgets, text layout and its font tables) and
+/// em-app's UI bridge with the companion's UI tap: measured 1054.4 KiB (1,079,680 bytes), about
+/// 191 KiB more. Raised from 1058 to 1236 KiB for the microSD card store: the SD-over-SPI driver,
+/// embedded-sdmmc, the encrypted journal, snapshots, manifests and recovery (em-sdstore, about
+/// 60 KiB), the storage task with its backup and rollback-counter logic (about 32 KiB), the age
+/// writer with scrypt, XChaCha20-Poly1305, HKDF and HMAC (about 11 KiB), the 2048-word passphrase
+/// list, and the bridge's journal, snapshot and contact-overflow side: measured 1231.6 KiB
+/// (1,261,184 bytes), about 174 KiB more. Raised from 1236 to 1268 KiB for the COARSE UI (the
+/// tile home with its traffic strip and quick reply, the six sections, the Settings pages, the
+/// Radio packet log and the boot splash with its logo bitmaps) and the bridge's 64-packet log,
+/// the companion's packet tap and the card's message recount: measured 1266.0 KiB (1,296,368
+/// bytes), about 34 KiB more. Raised from 1268 to 1280 KiB for the storage review fixes: the
+/// hardened FAT code (range-checked clusters and bounded chain walks in the vendored
+/// embedded-sdmmc, the geometry checks), the stepped history and snapshot reads, the backup export
+/// that skips damaged data with `damaged` lines, the final snapshot at a halt and the rebuilt-card
+/// hold: measured 1274.8 KiB (1,305,392 bytes, with the em-ui work of the same day), about 9 KiB
+/// more. Raised from 1280 to 1320 KiB (the measured size rounded up to the next 8 KiB) for the
+/// battery reading (ADC1 lent by the entropy source), the polish (the settings editors with their
+/// preset list, chat day dividers, the panel's sleep on screen timeout) and the GPS (em-app's duty
+/// cycle and NMEA reader, the UART1 port with its speed probe and module query, the Device page's
+/// GPS rows, the telemetry location): measured 1318.1 KiB (1,349,744 bytes), about 43 KiB more.
+/// Raised from 1320 to 1336 KiB after the review fixes of that work (the GPS log allow-list and
+/// probe memory, the settings wait, the name editor's note, the 64-bit storage timers): measured
+/// 1319.3 KiB (1,350,960 bytes), so 1320 left under 1 KiB. The T-Deck image is development only
+/// and still growing (GPS, then the apps), and a target within a KiB of the image warns on every
+/// small change; 1336 KiB is the measured size plus 16 KiB, rounded up to the next 8 KiB.
+/// Raised from 1336 to 1408 KiB for the full on-screen settings: the generic settings API
+/// (em-ui's setting descriptors and checks, the bridge's copy of every setting), the node's
+/// setters (each CLI-backed setting run as its CLI line, the app-only ones checked and written
+/// directly), the editors and pages of the COARSE UI's Settings (numbers, enums, bits, text, PIN,
+/// lists, custom radio, the danger zone) and the backlight's pulse dimmer: measured 1390.5 KiB
+/// (1,423,824 bytes), about 71 KiB more; 1408 KiB is that plus 16 KiB, rounded up to the next
+/// 8 KiB.
+/// Raised from 1408 to 1848 KiB for the handheld's on-demand WiFi and OTA groundwork
+/// (`handheld-ota`): the WiFi driver blobs with coexistence, the TCP/IP stack with DHCP, the OTA
+/// hotspot with its DHCP server and upload page, the slot writer, the WiFi manager and its
+/// network thread: measured 1783.5 KiB (1,826,272 bytes), about 393 KiB more. That is over the
+/// chip-wide 1776 KiB limit (the XIAO's `ota_1`), so the T-Deck fails at its own smaller OTA
+/// slot instead ([`Board::fail_bytes`], 7920 KiB). 1848 KiB is the measured size plus 64 KiB,
+/// for the URL fetcher, TLS and the web page that build on it.
+/// Raised from 1848 to 1920 KiB when the Update screen was wired to the update controller: that
+/// made the WiFi station, the web upload listener and its gzipped page reachable for the first
+/// time, while dropping the old hotspot (`ota-ap`): measured 1855.5 KiB (1,900,064 bytes);
+/// 1920 KiB keeps 64 KiB for the URL fetcher and TLS still to come.
+/// Raised from 1920 to 2096 KiB for the self-update from a URL over `http` and `https`: the
+/// fetcher with DNS (1893.25 KiB, 1,938,688 bytes, with `http` alone), and MbedTLS for `https`
+/// (133.6 KiB more: the TLS client, ECC, RSA, X.509 parsing, the C SHA and AES code): measured
+/// 2026.8 KiB (2,075,456 bytes); 2096 KiB is that plus 64 KiB, rounded up to the next 8 KiB.
+/// Kept at 2096 KiB through Bluetooth upload and the live hotspot (`handheld-hotspot`): measured
+/// 2072.7 KiB (2,122,464 bytes), leaving about 23 KiB.
+const ESP_TDECK_TARGET: u32 = 2096;
 
 use Board::{
-    HeltecT1, HeltecT096, Rak3112, Rak3401, Rak4631, SeeedT1000e, Techo, Xiao, Xiao54,
-    Xiao54Lr2021, XiaoEsp32s3,
+    HeltecT1, HeltecT096, HeltecV3, HeltecV4, HeltecV4R8, LilygoTdeck, Rak3112, Rak3401, Rak4631,
+    SeeedT1000e, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3,
 };
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
@@ -604,7 +915,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 77] = [
+pub const IMAGES: [Image; 98] = [
     img(
         Xiao,
         Repeater,
@@ -754,7 +1065,7 @@ pub const IMAGES: [Image; 77] = [
         S140V6_BASE,
         450,
     ),
-    // The RAK4631 WisBlock core: built, never released (dev and test only until soaked). Its
+    // The RAK4631 WisBlock core: released, marked untested. Its
     // images carry the WisBlock environment sensors (`env-sensors`); size targets are the
     // role targets, as the RAK3401's and the T1's.
     img(
@@ -832,7 +1143,7 @@ pub const IMAGES: [Image; 77] = [
         360,
     ),
     img(HeltecT096, Kiss, "heltec_t096_kiss", &[], S140V6_BASE, 240),
-    // The Seeed T1000-E tracker (LR1110): built, never released (dev and test only until soaked).
+    // The Seeed T1000-E tracker (LR1110): released, marked untested (`Board::status`).
     // S140 7.3.0 like the XIAO nRF52840, so the app starts at 0x27000. Companion and repeater only.
     img(
         SeeedT1000e,
@@ -927,8 +1238,8 @@ pub const IMAGES: [Image; 77] = [
         0,
         0,
     ),
-    // The AB Labs XIAO LR2021 carrier (XIAO nRF54L15): built, never released until the hardware
-    // tests, a 24 h soak and the PRAM licence review pass. Size targets are the role targets, as
+    // The AB Labs XIAO LR2021 carrier (XIAO nRF54L15): built, never released (unreleased status) until the
+    // hardware tests and a 24 h soak pass. Size targets are the role targets, as
     // the xiao54's; the first builds measured 381 KiB (companion) and 231 KiB (repeater), about
     // 7 KiB below the xiao54's.
     img(
@@ -1036,23 +1347,40 @@ pub const IMAGES: [Image; 77] = [
         ESP_BASE,
         ESP_BRIDGE_ESPNOW_TARGET,
     ),
+    // The RAK3112 companion (BLE, with the XIAO's companion WiFi): the same features and target as
+    // the XIAO ESP32-S3 companion; released, marked untested, like every RAK3112 image.
+    img(
+        Rak3112,
+        Companion,
+        "rak3112_companion",
+        &[Feature::Ota, Feature::CompanionWifi],
+        ESP_BASE,
+        ESP_COMPANION_TARGET,
+    ),
     img(
         Rak3112,
         Repeater,
         "rak3112_repeater",
-        &[Feature::Ota],
+        &[Feature::Ota, Feature::LightSleep],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        ESP_OTA_SLEEP_TARGET,
     ),
     img(
         Rak3112,
         RoomServer,
         "rak3112_room_server",
-        &[Feature::Ota],
+        &[Feature::Ota, Feature::LightSleep],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        ESP_OTA_SLEEP_TARGET,
     ),
-    img(Rak3112, Sensor, "rak3112_sensor", &[], ESP_BASE, ESP_TARGET),
+    img(
+        Rak3112,
+        Sensor,
+        "rak3112_sensor",
+        &[Feature::LightSleep],
+        ESP_BASE,
+        ESP_SENSOR_SLEEP_TARGET,
+    ),
     img(Rak3112, Kiss, "rak3112_kiss", &[], ESP_BASE, ESP_TARGET),
     img(
         Rak3112,
@@ -1094,7 +1422,186 @@ pub const IMAGES: [Image; 77] = [
         ESP_BASE,
         ESP_BRIDGE_ESPNOW_TARGET,
     ),
+    // The Heltec WiFi LoRa 32 boards: the six node images each, released and marked untested.
+    // The V4-R8 has the 8 MB PSRAM the companion's WiFi needs; the V3 (no PSRAM) and the V4 (2 MB
+    // quad) do not, so their companions are BLE and the OTA hotspot only. No light sleep, uplink
+    // or bridge images.
+    img(
+        HeltecV3,
+        Companion,
+        "heltec_v3_companion",
+        &[Feature::Ota],
+        ESP_BASE,
+        HELTEC_V3_COMPANION_TARGET,
+    ),
+    img(
+        HeltecV3,
+        Repeater,
+        "heltec_v3_repeater",
+        &[Feature::Ota],
+        ESP_BASE,
+        HELTEC_V3_OTA_TARGET,
+    ),
+    img(
+        HeltecV3,
+        RoomServer,
+        "heltec_v3_room_server",
+        &[Feature::Ota],
+        ESP_BASE,
+        HELTEC_V3_OTA_TARGET,
+    ),
+    img(
+        HeltecV3,
+        Sensor,
+        "heltec_v3_sensor",
+        &[],
+        ESP_BASE,
+        HELTEC_V3_TARGET,
+    ),
+    img(
+        HeltecV3,
+        Kiss,
+        "heltec_v3_kiss",
+        &[],
+        ESP_BASE,
+        HELTEC_V3_TARGET,
+    ),
+    img(
+        HeltecV3,
+        Observer,
+        "heltec_v3_observer",
+        &[Feature::Wifi],
+        ESP_BASE,
+        HELTEC_V3_OBSERVER_TARGET,
+    ),
+    img(
+        HeltecV4,
+        Companion,
+        "heltec_v4_companion",
+        &[Feature::Ota],
+        ESP_BASE,
+        HELTEC_V4_COMPANION_TARGET,
+    ),
+    img(
+        HeltecV4,
+        Repeater,
+        "heltec_v4_repeater",
+        &[Feature::Ota],
+        ESP_BASE,
+        HELTEC_V4_OTA_TARGET,
+    ),
+    img(
+        HeltecV4,
+        RoomServer,
+        "heltec_v4_room_server",
+        &[Feature::Ota],
+        ESP_BASE,
+        HELTEC_V4_OTA_TARGET,
+    ),
+    img(
+        HeltecV4,
+        Sensor,
+        "heltec_v4_sensor",
+        &[],
+        ESP_BASE,
+        HELTEC_V4_TARGET,
+    ),
+    img(
+        HeltecV4,
+        Kiss,
+        "heltec_v4_kiss",
+        &[],
+        ESP_BASE,
+        HELTEC_V4_TARGET,
+    ),
+    img(
+        HeltecV4,
+        Observer,
+        "heltec_v4_observer",
+        &[Feature::Wifi],
+        ESP_BASE,
+        HELTEC_V4_OBSERVER_TARGET,
+    ),
+    img(
+        HeltecV4R8,
+        Companion,
+        "heltec_v4r8_companion",
+        &[Feature::Ota, Feature::CompanionWifi],
+        ESP_BASE,
+        HELTEC_V4R8_COMPANION_TARGET,
+    ),
+    img(
+        HeltecV4R8,
+        Repeater,
+        "heltec_v4r8_repeater",
+        &[Feature::Ota],
+        ESP_BASE,
+        HELTEC_V4_OTA_TARGET,
+    ),
+    img(
+        HeltecV4R8,
+        RoomServer,
+        "heltec_v4r8_room_server",
+        &[Feature::Ota],
+        ESP_BASE,
+        HELTEC_V4_OTA_TARGET,
+    ),
+    img(
+        HeltecV4R8,
+        Sensor,
+        "heltec_v4r8_sensor",
+        &[],
+        ESP_BASE,
+        HELTEC_V4_TARGET,
+    ),
+    img(
+        HeltecV4R8,
+        Kiss,
+        "heltec_v4r8_kiss",
+        &[],
+        ESP_BASE,
+        HELTEC_V4_TARGET,
+    ),
+    img(
+        HeltecV4R8,
+        Observer,
+        "heltec_v4r8_observer",
+        &[Feature::Wifi],
+        ESP_BASE,
+        HELTEC_V4_OBSERVER_TARGET,
+    ),
+    // The T-Deck: the companion only, with the display; released, marked untested.
+    img(
+        LilygoTdeck,
+        Companion,
+        "lilygo_tdeck_companion",
+        &[Feature::TdeckUi, Feature::HandheldOta],
+        ESP_BASE,
+        ESP_TDECK_TARGET,
+    ),
+    // Bench only: the T-Deck companion with the UI under continuous full redraws, for the
+    // shared-bus contention test (`cargo xtask build lilygo-tdeck bringup`). Debug-only: never
+    // in `build all`, a release or a signed image (`ui-stress` includes `dev-stats`).
+    img(
+        LilygoTdeck,
+        Bringup,
+        "lilygo_tdeck_ui_stress",
+        &[Feature::UiStress],
+        ESP_BASE,
+        0,
+    ),
 ];
+
+impl Image {
+    /// Image size in bytes above which the build fails: the board's own limit where it has one
+    /// ([`Board::fail_bytes`]), else the chip's ([`Chip::fail_bytes`]).
+    pub const fn fail_bytes(&self) -> u32 {
+        match self.board.fail_bytes() {
+            Some(b) => b,
+            None => self.chip.fail_bytes(),
+        }
+    }
+}
 
 /// Finds the image for a board and role.
 pub fn find(board: Board, role: Role) -> Option<&'static Image> {
@@ -1122,6 +1629,39 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    /// `sd-bench` (every T-Deck backup passphrase in the log) comes only through `ui-stress`, and
+    /// only on the debug-only T-Deck bench row: never in `build all`, a release or a signed
+    /// image. (fw-esp also refuses to compile `sd-bench` without `ui-stress`.)
+    #[test]
+    fn sd_bench_is_only_in_the_bench_row() {
+        for i in IMAGES {
+            for f in i.features {
+                assert_ne!(
+                    f.name(),
+                    "sd-bench",
+                    "{}: never a feature of its own",
+                    i.bin
+                );
+            }
+            if i.features.contains(&Feature::UiStress) {
+                assert_eq!(
+                    (i.board, i.role),
+                    (Board::LilygoTdeck, Role::Bringup),
+                    "{}",
+                    i.bin
+                );
+                assert!(!i.shipped && !i.release, "{}", i.bin);
+            }
+        }
+        assert_eq!(
+            IMAGES
+                .iter()
+                .filter(|i| i.features.contains(&Feature::UiStress))
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn counts_match_the_shipped_set() {
         let count = |chip| {
@@ -1136,7 +1676,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (31, 7, 19)
+            (31, 7, 39)
         );
     }
 
@@ -1162,7 +1702,12 @@ mod tests {
             let want = match i.board {
                 Board::Xiao | Board::SeeedT1000e => 0x27000,
                 Board::Xiao54 | Board::Xiao54Lr2021 => 0,
-                Board::XiaoEsp32s3 | Board::Rak3112 => 0x10000,
+                Board::XiaoEsp32s3
+                | Board::Rak3112
+                | Board::LilygoTdeck
+                | Board::HeltecV3
+                | Board::HeltecV4
+                | Board::HeltecV4R8 => 0x10000,
                 _ => 0x26000,
             };
             assert_eq!(i.base, want, "{}", i.bin);
@@ -1183,7 +1728,11 @@ mod tests {
                 Board::XiaoEsp32s3 => "xiao_esp32s3",
                 Board::Rak3112 => "rak3112",
                 Board::Rak4631 => "rak4631",
+                Board::LilygoTdeck => "lilygo_tdeck",
                 Board::HeltecT096 => "heltec_t096",
+                Board::HeltecV3 => "heltec_v3",
+                Board::HeltecV4 => "heltec_v4",
+                Board::HeltecV4R8 => "heltec_v4r8",
                 Board::SeeedT1000e => "seeed_t1000e",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
@@ -1192,7 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn rak4631_rows_are_built_never_released() {
+    fn rak4631_rows_are_released_as_untested() {
         let want = [
             (Role::Companion, "rak4631_companion", 560, true),
             (Role::Repeater, "rak4631_repeater", 450, true),
@@ -1211,7 +1760,7 @@ mod tests {
             let i = find(Board::Rak4631, role).unwrap();
             assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, 0x26000));
             assert_eq!(i.chip, Chip::Nrf52840);
-            assert!(!i.release, "{bin}");
+            assert_eq!(i.release, sensors, "{bin}");
             assert_eq!(i.shipped, sensors, "{bin}");
             // `env-sensors` on the node images, nothing on the tool images.
             let feats: &[Feature] = if sensors { &[Feature::EnvSensors] } else { &[] };
@@ -1277,7 +1826,7 @@ mod tests {
     }
 
     #[test]
-    fn seeed_t1000e_rows_are_built_never_released() {
+    fn seeed_t1000e_node_rows_are_released_as_untested() {
         let want = [
             (Role::Companion, "seeed_t1000e_companion", 560, true),
             (Role::Repeater, "seeed_t1000e_repeater", 450, true),
@@ -1294,7 +1843,8 @@ mod tests {
             let i = find(Board::SeeedT1000e, role).unwrap();
             assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, 0x27000));
             assert_eq!(i.chip, Chip::Nrf52840);
-            assert!(!i.release, "{bin}");
+            // The node images are released (marked untested); the tools and the bring-up never.
+            assert_eq!(i.release, node, "{bin}");
             assert_eq!(i.shipped, node, "{bin}");
             let feats: &[Feature] = if node || role == Role::Bringup {
                 &[Feature::Lr1110, Feature::Gps]
@@ -1304,6 +1854,8 @@ mod tests {
             assert_eq!(i.features, feats, "{bin}");
         }
         assert_eq!(Feature::Lr1110.name(), "lr1110");
+        assert_eq!(Board::SeeedT1000e.status(), BoardStatus::Untested);
+        assert_eq!(Board::SeeedT1000e.title(), "Seeed T1000-E");
         // The XIAO's SoftDevice (S140 7.3.0) and app base, so its legacy DFU packages.
         assert_eq!(Board::SeeedT1000e.sd_fwid(), Some(0x0123));
         assert_eq!(Board::SeeedT1000e.sd_fwid(), Board::Xiao.sd_fwid());
@@ -1353,6 +1905,10 @@ mod tests {
                                 | Feature::Rs232Bridge
                                 | Feature::EspnowBridge
                                 | Feature::CompanionWifi
+                                | Feature::TdeckUi
+                                | Feature::UiStress
+                                | Feature::HandheldOta
+                                | Feature::LightSleep
                         ),
                         "{} has {f}",
                         i.bin
@@ -1396,10 +1952,11 @@ mod tests {
             // The OTA hotspot (`ota-ap`) on the companion, repeater, room server and the RS-232
             // bridge (the ESP-NOW bridge has it through `espnow-bridge`); not the observer and the
             // uplink images (their upload page runs on their station), the
-            // sensor or the KISS modem.
+            // sensor, the KISS modem or the T-Deck companion (no WiFi on it).
             assert_eq!(
                 i.features.contains(&Feature::Ota),
                 i.chip == Chip::Esp32s3
+                    && i.board != Board::LilygoTdeck
                     && matches!(
                         i.role,
                         Role::Companion
@@ -1410,10 +1967,47 @@ mod tests {
                 "{}",
                 i.bin
             );
-            // The companion's WiFi exactly on the ESP32-S3 companion (only the XIAO has one).
+            // The companion's WiFi exactly on the XIAO ESP32-S3, RAK3112 and Heltec V4-R8 companions
+            // (they have the 8 MB PSRAM it needs; the Heltec V3 and V4 do not; the T-Deck's has no WiFi).
             assert_eq!(
                 i.features.contains(&Feature::CompanionWifi),
-                i.chip == Chip::Esp32s3 && i.role == Role::Companion,
+                matches!(
+                    i.board,
+                    Board::XiaoEsp32s3 | Board::Rak3112 | Board::HeltecV4R8
+                ) && i.role == Role::Companion,
+                "{}",
+                i.bin
+            );
+            // Light sleep exactly on the RAK3112 repeater, room-server and sensor images (dev and
+            // test until it has soaked; the XIAO's get it with a one-line change here). The
+            // uplink, observer, bridge, companion and KISS images never sleep: esp-radio holds a
+            // wake lock while it runs, and KISS is a USB link.
+            assert_eq!(
+                i.features.contains(&Feature::LightSleep),
+                i.chip == Chip::Esp32s3
+                    && i.board == Board::Rak3112
+                    && matches!(i.role, Role::Repeater | Role::RoomServer | Role::Sensor),
+                "{}",
+                i.bin
+            );
+            // The T-Deck UI exactly on the T-Deck companion, and its stress bench feature exactly
+            // on the T-Deck's debug-only row.
+            assert_eq!(
+                i.features.contains(&Feature::TdeckUi),
+                i.board == Board::LilygoTdeck && i.role == Role::Companion,
+                "{}",
+                i.bin
+            );
+            // The handheld WiFi and OTA groundwork exactly on the T-Deck companion.
+            assert_eq!(
+                i.features.contains(&Feature::HandheldOta),
+                i.board == Board::LilygoTdeck && i.role == Role::Companion,
+                "{}",
+                i.bin
+            );
+            assert_eq!(
+                i.features.contains(&Feature::UiStress),
+                i.board == Board::LilygoTdeck && i.role == Role::Bringup,
                 "{}",
                 i.bin
             );
@@ -1531,6 +2125,36 @@ mod tests {
         }
     }
 
+    /// The T-Deck has one image, the companion with the display UI: built by `build all`, released
+    /// (marked untested), and the only image with `tdeck-ui`.
+    #[test]
+    fn the_tdeck_companion_is_released_as_untested() {
+        let rows: Vec<_> = IMAGES
+            .iter()
+            .filter(|i| i.board == Board::LilygoTdeck && i.shipped)
+            .collect();
+        assert_eq!(rows.len(), 1);
+        let t = rows[0];
+        assert_eq!(
+            (t.bin, t.role, t.chip, t.base),
+            (
+                "lilygo_tdeck_companion",
+                Role::Companion,
+                Chip::Esp32s3,
+                ESP_BASE
+            )
+        );
+        assert!(t.shipped && t.release);
+        assert_eq!(t.features, &[Feature::TdeckUi, Feature::HandheldOta]);
+        assert!(t.target_kib > 0 && t.target_kib * 1024 < t.fail_bytes());
+        assert_eq!(t.fail_bytes(), 0x7B_C000);
+        for i in IMAGES.iter().filter(|i| i.board != Board::LilygoTdeck) {
+            assert!(!i.features.contains(&Feature::TdeckUi), "{}", i.bin);
+        }
+        assert_eq!(Board::parse("tdeck"), Some(Board::LilygoTdeck));
+        assert_eq!(Board::LilygoTdeck.sd_fwid(), None);
+    }
+
     /// The limits and targets the retired `build-uf2.sh` used: `report()` (role targets and free-RAM
     /// minimums), its `image_target_kib` overrides, `limit`, `fail_bytes` and `ram_start`.
     #[test]
@@ -1584,9 +2208,17 @@ mod tests {
             ("xiao-esp32s3", Board::XiaoEsp32s3),
             ("xiaos3", Board::XiaoEsp32s3),
             ("rak3112", Board::Rak3112),
-            ("rak4631", Board::Rak4631),
+            ("lilygo-tdeck", Board::LilygoTdeck),
+            ("tdeck", Board::LilygoTdeck),
             ("heltec-t096", Board::HeltecT096),
             ("t096", Board::HeltecT096),
+            ("heltec-v3", Board::HeltecV3),
+            ("hv3", Board::HeltecV3),
+            ("heltec-v4", Board::HeltecV4),
+            ("hv4", Board::HeltecV4),
+            ("heltec-v4r8", Board::HeltecV4R8),
+            ("hv4r8", Board::HeltecV4R8),
+            ("rak4631", Board::Rak4631),
             ("seeed-t1000e", Board::SeeedT1000e),
             ("t1000e", Board::SeeedT1000e),
         ] {
@@ -1598,15 +2230,47 @@ mod tests {
 
     #[test]
     fn esp32s3_rows_and_the_release_set() {
-        let esp: Vec<_> = IMAGES.iter().filter(|i| i.chip == Chip::Esp32s3).collect();
-        assert_eq!(esp.len(), 19);
+        let esp: Vec<_> = IMAGES
+            .iter()
+            .filter(|i| i.chip == Chip::Esp32s3 && i.shipped)
+            .collect();
+        assert_eq!(esp.len(), 39);
+        // The one debug-only ESP32-S3 row: the T-Deck UI stress bench image.
+        let bench: Vec<_> = IMAGES
+            .iter()
+            .filter(|i| i.chip == Chip::Esp32s3 && !i.shipped)
+            .map(|i| (i.board, i.role, i.bin, i.features, i.release))
+            .collect();
+        assert_eq!(
+            bench,
+            [(
+                Board::LilygoTdeck,
+                Role::Bringup,
+                "lilygo_tdeck_ui_stress",
+                &[Feature::UiStress][..],
+                false
+            )]
+        );
         for i in &esp {
             assert!(i.shipped && i.base == 0x10000, "{}", i.bin);
             let want: &[Feature] = match i.role {
+                // The T-Deck companion: the display UI, no OTA hotspot.
+                Role::Companion if i.board == Board::LilygoTdeck => {
+                    &[Feature::TdeckUi, Feature::HandheldOta]
+                }
                 // The station images: the upload page runs on the station, no hotspot.
                 Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
+                // The Heltec V3 and V4 have too little PSRAM for the companion's WiFi.
+                Role::Companion if matches!(i.board, Board::HeltecV3 | Board::HeltecV4) => {
+                    &[Feature::Ota]
+                }
                 Role::Companion => &[Feature::Ota, Feature::CompanionWifi],
+                // Light sleep on the RAK3112 servers that run no radio stack beyond the OTA hotspot.
+                Role::Repeater | Role::RoomServer if i.board == Board::Rak3112 => {
+                    &[Feature::Ota, Feature::LightSleep]
+                }
                 Role::Repeater | Role::RoomServer => &[Feature::Ota],
+                Role::Sensor if i.board == Board::Rak3112 => &[Feature::LightSleep],
                 Role::RepeaterBridgeRs232 => &[Feature::Ota, Feature::Rs232Bridge],
                 Role::RepeaterBridgeEspnow => &[Feature::EspnowBridge],
                 _ => &[],
@@ -1615,34 +2279,55 @@ mod tests {
             assert_eq!(i.stem(false), i.bin);
             assert!(!i.dev_only());
         }
-        // Only the XIAO ESP32-S3 images are released, and the observer and uplink images only
-        // while `OBSERVER_RELEASED` and `UPLINK_RELEASED` are set; the RAK3112 has no companion.
-        let released: Vec<_> = esp.iter().filter(|i| i.release).map(|i| i.board).collect();
+        // The XIAO ESP32-S3 and RAK3112 images are released, the observer, uplink and bridge
+        // images only while `OBSERVER_RELEASED`, `UPLINK_RELEASED` and `BRIDGE_RELEASED` are set,
+        // and the T-Deck's one companion; the RAK3112 has no light-sleep-less extras to count
+        // apart: it has the same role set as the XIAO plus kiss.
+        let released = |b: Board| esp.iter().filter(|i| i.release && i.board == b).count();
+        let per_board = 5
+            + usize::from(OBSERVER_RELEASED)
+            + 2 * usize::from(UPLINK_RELEASED)
+            + 2 * usize::from(BRIDGE_RELEASED);
+        assert_eq!(released(Board::XiaoEsp32s3), per_board);
+        assert_eq!(released(Board::Rak3112), per_board);
+        assert_eq!(released(Board::LilygoTdeck), 1);
+        // The three Heltec boards: the six node images each, all released.
+        for b in [Board::HeltecV3, Board::HeltecV4, Board::HeltecV4R8] {
+            assert_eq!(released(b), 6, "{b}");
+        }
         assert_eq!(
-            released.len(),
-            5 + usize::from(OBSERVER_RELEASED)
-                + 2 * usize::from(UPLINK_RELEASED)
-                + 2 * usize::from(BRIDGE_RELEASED),
-            "{released:?}"
+            esp.iter().filter(|i| i.release).count(),
+            2 * per_board + 1 + 18
         );
-        assert!(released.iter().all(|&b| b == Board::XiaoEsp32s3));
-        assert!(find(Board::Rak3112, Role::Companion).is_none());
+        // The RAK3112 companion is the XIAO's companion on the other board: same features, same
+        // target, released as untested too.
+        let (xc, rc) = (
+            find(Board::XiaoEsp32s3, Role::Companion).unwrap(),
+            find(Board::Rak3112, Role::Companion).unwrap(),
+        );
+        assert_eq!((rc.bin, rc.release), ("rak3112_companion", true));
+        assert_eq!(
+            (rc.features, rc.target_kib),
+            (xc.features, ESP_COMPANION_TARGET)
+        );
         assert_eq!(
             find(Board::Rak3112, Role::Kiss).map(|i| i.release),
-            Some(false)
+            Some(true)
         );
-        // The observer: one row per ESP32-S3 board, never on the RAK3112's release list.
+        // The observer: one row per ESP32-S3 board, released with the same flag.
         let xo = find(Board::XiaoEsp32s3, Role::Observer).unwrap();
         assert_eq!(
             (xo.bin, xo.release),
             ("xiao_esp32s3_observer", OBSERVER_RELEASED)
         );
         let ro = find(Board::Rak3112, Role::Observer).unwrap();
-        assert_eq!((ro.bin, ro.release), ("rak3112_observer", false));
+        assert_eq!(
+            (ro.bin, ro.release),
+            ("rak3112_observer", OBSERVER_RELEASED)
+        );
         assert!(xo.target_kib > ESP_TARGET && xo.target_kib == ro.target_kib);
         // The plain rows share the OTA target and the uplink rows the uplink target; the uplink
-        // images are released like the plain ones while `UPLINK_RELEASED` (so the RAK3112's stay
-        // test-only), and each is named for its plain image.
+        // images are released like the plain ones while `UPLINK_RELEASED` (the RAK3112's too), and each is named for its plain image.
         for (plain, up) in [
             (Role::Repeater, Role::RepeaterUplink),
             (Role::RoomServer, Role::RoomServerUplink),
@@ -1651,7 +2336,12 @@ mod tests {
             assert_eq!(plain.base(), plain);
             for b in [Board::XiaoEsp32s3, Board::Rak3112] {
                 let (p, u) = (find(b, plain).unwrap(), find(b, up).unwrap());
-                assert_eq!(p.target_kib, ESP_OTA_TARGET, "{b} {plain}");
+                let want = if b == Board::Rak3112 {
+                    ESP_OTA_SLEEP_TARGET
+                } else {
+                    ESP_OTA_TARGET
+                };
+                assert_eq!(p.target_kib, want, "{b} {plain}");
                 assert_eq!(u.target_kib, ESP_UPLINK_TARGET, "{b} {up}");
                 assert_eq!(u.bin, format!("{}_uplink", p.bin));
                 assert_eq!(u.release, p.release && UPLINK_RELEASED, "{b} {up}");
@@ -1659,11 +2349,7 @@ mod tests {
         }
         assert_eq!(Role::Repeater.base(), Role::Repeater);
         for i in &esp {
-            assert!(
-                i.target_kib * 1024 < Chip::Esp32s3.fail_bytes(),
-                "{}",
-                i.bin
-            );
+            assert!(i.target_kib * 1024 < i.fail_bytes(), "{}", i.bin);
         }
         assert_eq!(Role::Observer.min_free_kib(), 64);
         for b in [
@@ -1680,14 +2366,10 @@ mod tests {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
         // Every nRF image is released exactly when it is shipped (the Heltec T096's too), except
-        // the LR2021 carrier's (built, never released until the hardware tests, the soak and the
-        // PRAM licence review), the RAK4631's (untested) and the bridge images (until
-        // `BRIDGE_RELEASED`).
+        // the LR2021 carrier's (built, never released until the hardware tests and the soak) and
+        // the bridge images (until `BRIDGE_RELEASED`).
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
-            if matches!(
-                i.board,
-                Board::Xiao54Lr2021 | Board::Rak4631 | Board::SeeedT1000e
-            ) {
+            if i.board == Board::Xiao54Lr2021 {
                 assert!(!i.release, "{}", i.bin);
             } else if i.role.is_bridge() {
                 assert_eq!(i.release, i.shipped && BRIDGE_RELEASED, "{}", i.bin);
@@ -1703,6 +2385,122 @@ mod tests {
         assert_eq!(Chip::Esp32s3.limit() - 0x10000, Chip::Esp32s3.fail_bytes());
     }
 
+    /// The marker an ESP32-S3 image carries is `embermesh-<alias>-`, and the bins are told apart
+    /// by prefix (`heltec_v4_` against `heltec_v4r8_`): no board's `<prefix>_` starts another
+    /// board's bin.
+    #[test]
+    fn no_esp_bin_prefix_is_a_prefix_of_another_boards_bins() {
+        let boards: Vec<_> = Board::ALL
+            .into_iter()
+            .filter(|b| b.chip() == Chip::Esp32s3)
+            .collect();
+        for a in &boards {
+            let pre = format!("{}_", a.name().replace('-', "_"));
+            for i in IMAGES.iter().filter(|i| i.chip == Chip::Esp32s3) {
+                assert_eq!(i.bin.starts_with(&pre), i.board == *a, "{pre} vs {}", i.bin);
+            }
+            for b in boards.iter().filter(|b| *b != a) {
+                let other = format!("{}_", b.name().replace('-', "_"));
+                assert!(!other.starts_with(&pre), "{pre} vs {other}");
+                // The markers end in `-`, so an alias that extends another's stays distinct.
+                let (ma, mb) = (
+                    format!("embermesh-{}-", a.alias()),
+                    format!("embermesh-{}-", b.alias()),
+                );
+                assert!(!mb.starts_with(&ma), "{ma} vs {mb}");
+            }
+        }
+    }
+
+    /// The Heltec WiFi LoRa 32 rows: six released images per board, untested; the BLE-only
+    /// companions on the boards without the PSRAM for the companion's WiFi.
+    #[test]
+    fn heltec_wifi_lora_rows_are_released_as_untested() {
+        for (b, alias, title, pre, wifi) in [
+            (
+                Board::HeltecV3,
+                "hv3",
+                "Heltec WiFi LoRa 32 V3",
+                "heltec_v3",
+                false,
+            ),
+            (
+                Board::HeltecV4,
+                "hv4",
+                "Heltec WiFi LoRa 32 V4",
+                "heltec_v4",
+                false,
+            ),
+            (
+                Board::HeltecV4R8,
+                "hv4r8",
+                "Heltec WiFi LoRa 32 V4-R8",
+                "heltec_v4r8",
+                true,
+            ),
+        ] {
+            assert_eq!((b.alias(), b.title()), (alias, title));
+            assert_eq!(b.status(), BoardStatus::Untested);
+            assert_eq!(b.chip(), Chip::Esp32s3);
+            assert_eq!(b.sd_fwid(), None);
+            let rows: Vec<_> = IMAGES.iter().filter(|i| i.board == b).collect();
+            assert_eq!(rows.len(), 6, "{b}");
+            for role in [
+                "companion",
+                "repeater",
+                "room_server",
+                "sensor",
+                "kiss",
+                "observer",
+            ] {
+                let i = rows
+                    .iter()
+                    .find(|i| i.bin == format!("{pre}_{role}"))
+                    .unwrap();
+                assert!(i.shipped && i.release, "{}", i.bin);
+            }
+            let c = find(b, Role::Companion).unwrap();
+            assert_eq!(c.features.contains(&Feature::CompanionWifi), wifi);
+            // The Heltec targets: the V4-R8 shares the V4's but for its companion.
+            let (comp, ota, plain, obs) = match b {
+                Board::HeltecV3 => (
+                    HELTEC_V3_COMPANION_TARGET,
+                    HELTEC_V3_OTA_TARGET,
+                    HELTEC_V3_TARGET,
+                    HELTEC_V3_OBSERVER_TARGET,
+                ),
+                Board::HeltecV4 => (
+                    HELTEC_V4_COMPANION_TARGET,
+                    HELTEC_V4_OTA_TARGET,
+                    HELTEC_V4_TARGET,
+                    HELTEC_V4_OBSERVER_TARGET,
+                ),
+                _ => (
+                    HELTEC_V4R8_COMPANION_TARGET,
+                    HELTEC_V4_OTA_TARGET,
+                    HELTEC_V4_TARGET,
+                    HELTEC_V4_OBSERVER_TARGET,
+                ),
+            };
+            let target = |r| find(b, r).unwrap().target_kib;
+            assert_eq!(target(Role::Companion), comp, "{b}");
+            assert_eq!(
+                (target(Role::Repeater), target(Role::RoomServer)),
+                (ota, ota),
+                "{b}"
+            );
+            assert_eq!((target(Role::Sensor), target(Role::Kiss)), (plain, plain));
+            assert_eq!(target(Role::Observer), obs, "{b}");
+            for role in [
+                Role::RepeaterUplink,
+                Role::RepeaterBridgeRs232,
+                Role::RepeaterBridgeEspnow,
+            ] {
+                assert!(find(b, role).is_none(), "{b} {role}");
+            }
+        }
+    }
+
     /// The ESP32-S3 size limit is the smallest OTA slot of the firmware's partition tables, and
     /// the image base is `ota_0`, the slot a USB flash writes.
     #[test]
@@ -1710,7 +2508,7 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");
         let num = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).unwrap();
         let mut smallest = u32::MAX;
-        for file in ["xiao_esp32s3.csv", "rak3112.csv"] {
+        for file in ["xiao_esp32s3.csv", "rak3112.csv", "lilygo_tdeck.csv"] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();
             let mut slots = 0;
             for line in text.lines() {
@@ -1733,8 +2531,54 @@ mod tests {
             IMAGES
                 .iter()
                 .filter(|i| i.chip == Chip::Esp32s3)
-                .all(|i| i.base == ESP_BASE && i.target_kib * 1024 < smallest)
+                .all(|i| i.base == ESP_BASE && i.target_kib * 1024 < i.fail_bytes())
         );
+        // Without a board limit, every ESP32-S3 image fits the smallest slot of all tables.
+        for i in IMAGES.iter().filter(|i| i.chip == Chip::Esp32s3) {
+            if i.board.fail_bytes().is_none() {
+                assert!(i.target_kib * 1024 < smallest, "{}", i.bin);
+            }
+        }
+    }
+
+    /// The smallest app slot of one partition table in `fw-esp/partitions`.
+    fn smallest_slot(file: &str) -> u32 {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");
+        let num = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).unwrap();
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        text.lines()
+            .map(|l| l.split('#').next().unwrap().split(',').collect::<Vec<_>>())
+            .filter(|c| c.len() == 5 && c[1].trim() == "app")
+            .map(|c| num(c[4]))
+            .min()
+            .unwrap()
+    }
+
+    /// A board's own fail limit is the smallest OTA slot of its own partition table, and only
+    /// the T-Deck has one: every other image keeps its chip's limit.
+    #[test]
+    fn board_fail_limits_follow_their_own_slots() {
+        assert_eq!(Board::LilygoTdeck.fail_bytes(), Some(0x7B_C000));
+        assert_eq!(smallest_slot("lilygo_tdeck.csv"), 0x7B_C000);
+        // Larger than the chip-wide limit, so the override only ever loosens the T-Deck's gate.
+        assert!(0x7B_C000 > Chip::Esp32s3.fail_bytes());
+        for b in Board::ALL {
+            if b != Board::LilygoTdeck {
+                assert_eq!(b.fail_bytes(), None, "{b}");
+            }
+        }
+        for i in IMAGES {
+            let want = if i.board == Board::LilygoTdeck {
+                0x7B_C000
+            } else {
+                i.chip.fail_bytes()
+            };
+            assert_eq!(i.fail_bytes(), want, "{}", i.bin);
+        }
+        // The chip-wide limits are unchanged.
+        assert_eq!(Chip::Esp32s3.fail_bytes(), 0x1B_C000);
+        assert_eq!(Chip::Nrf52840.fail_bytes(), 640 * 1024);
+        assert_eq!(Chip::Nrf54l15.fail_bytes(), 0x14_A000);
     }
 
     #[test]
@@ -1780,6 +2624,7 @@ mod tests {
         );
         assert_eq!(Feature::Wifi.name(), "wifi");
         assert_eq!(Feature::CompanionWifi.name(), "companion-wifi");
+        assert_eq!(Feature::HandheldOta.name(), "handheld-hotspot");
         assert_eq!(Role::parse("nope"), None);
     }
 
@@ -1828,7 +2673,7 @@ mod tests {
     /// The bridge images: RS-232 on the XIAO nRF52840, the RAK3401 and both ESP32-S3 boards,
     /// ESP-NOW on the ESP32-S3 boards only; none on the T1, the T-Echo or the nRF54L15 boards (no
     /// free UART pins). Each runs the repeater role, so OTA moves a node between it and the plain
-    /// repeater, and they are released only while `BRIDGE_RELEASED` (never on the RAK3112).
+    /// repeater, and they are released only while `BRIDGE_RELEASED` (on the RAK3112 too, marked untested).
     #[test]
     fn bridge_rows_are_as_designed() {
         let rows: Vec<_> = IMAGES
@@ -1874,12 +2719,7 @@ mod tests {
         for i in IMAGES.iter().filter(|i| i.role.is_bridge()) {
             assert_eq!(i.role.base(), Role::Repeater, "{}", i.bin);
             assert!(i.shipped, "{}", i.bin);
-            assert_eq!(
-                i.release,
-                BRIDGE_RELEASED && i.board != Board::Rak3112,
-                "{}",
-                i.bin
-            );
+            assert_eq!(i.release, BRIDGE_RELEASED, "{}", i.bin);
             let plain = find(i.board, Role::Repeater).unwrap();
             assert_eq!(i.base, plain.base, "{}", i.bin);
             assert_eq!(

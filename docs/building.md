@@ -119,20 +119,21 @@ nRF52840 images (33):
 | Heltec Mesh Node T1 | `heltec_t1_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | LilyGo T-Echo | `lilygo_techo_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | RAK3401 + RAK13302 1 W | `rak3401_1w_{repeater,companion}`, `rak3401_1w_repeater_bridge_rs232` | `0x26000` |
-| RAK4631 WisBlock core (untested; development and test only) | `rak4631_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
+| RAK4631 WisBlock core (untested) | `rak4631_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | Heltec Mesh Node T096 | `heltec_t096_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
-| Seeed T1000-E (untested; development and test only) | `seeed_t1000e_{repeater,companion,maint,wipe}`, and the dev-only `bringup_t1000e` | `0x27000` |
+| Seeed T1000-E (untested) | `seeed_t1000e_{repeater,companion,maint,wipe}`, and the dev-only `bringup_t1000e` | `0x27000` |
 
-The RAK4631 images are built (also by `build all`) and never released. They carry the
-`env-sensors` feature. The T1000-E images are built the same way and never released. The companion
-and repeater carry the `lr1110` and `gps` features; `maint` and `wipe` carry neither. The T1000-E has no screen, so
+The RAK4631 images are built (also by `build all`) and released, marked Untested. They carry the
+`env-sensors` feature. The T1000-E's companion and repeater are built the same way and released,
+marked Untested; they carry the `lr1110` and `gps` features. Its `maint` and `wipe` carry neither
+and go into the tools bundle, as the other nRF52840 boards' tools. The T1000-E has no screen, so
 its companion is the display-less one. `bringup_t1000e` is the first image to flash on new
-hardware: it checks the radio, GPS and battery and never transmits. It is added separately and
-may not be in your checkout yet; `cargo xtask list` shows what exists. The Heltec T096 images have the T1's features (`display` on the companion,
+hardware: it checks the radio, GPS and battery and never transmits; it is dev only and never
+shipped. The Heltec T096 images have the T1's features (`display` on the companion,
 `gps` on every role but KISS) and size targets.
 
 The `repeater_bridge_rs232` images are the repeater with an RS232 bridge: see
-[bridges.md](bridges.md). They are released for the XIAO nRF52840 and the RAK3401.
+[bridges.md](bridges.md). They are enabled in the image table (`BRIDGE_RELEASED`) but not yet collected into releases: build them yourself.
 
 nRF54L15 images (7, plus a `-dev` copy of each): `xiao_nrf54l15_{repeater,companion,room_server,sensor,kiss}` and, for the
 AB Labs XIAO LR2021 carrier (`xiao54lr`, feature `lr2021`), `ablabs_xiao_nrf54l15_lr2021_{companion,repeater}`. The carrier's
@@ -141,17 +142,61 @@ The app starts at address 0. Do not flash the `-dev` copies on a node you use: t
 `uart-companion`, `debug-awake`, `rtt` and `hang-test` (the `hang` and `panic` console commands), and the
 companion keeps its log records at the DEBUG level, for hardware testing (log over RTT: [`rtt.md`](rtt.md)).
 
-ESP32-S3 images (19, built last):
+ESP32-S3 images (20, built last):
 
 | Board | Images | Status |
 |---|---|---|
-| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer`, `xiao_esp32s3_repeater_bridge_{rs232,espnow}` | The release board. The observer, the `_uplink` images and the bridge images are released. |
-| RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer`, `rak3112_repeater_bridge_{rs232,espnow}` | Development and test only. Built, never released, until it has been soaked. No companion image. |
+| Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer`, `xiao_esp32s3_repeater_bridge_{rs232,espnow}` | The release board. The observer and the `_uplink` images are released; the bridge images are not yet collected into releases. |
+| RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{companion,repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer`, `rak3112_repeater_bridge_{rs232,espnow}` | Released, marked Untested (not soaked yet; expect bugs; its bridge images are not yet collected into releases). The companion (BLE, the companion's WiFi and the OTA hotspot, as the XIAO's) is untested on hardware. |
+| LilyGo T-Deck (16 MB, 8 MB PSRAM) | `lilygo_tdeck_companion` | Released, marked Untested. The companion with the on-device UI on the display, keyboard and trackball (feature `tdeck-ui`), and a WiFi station started on demand next to BLE with the on-device update controller (feature `handheld-hotspot`): a web upload page, a self-update from a URL, a Bluetooth upload and a live WPA2 hotspot for the upload page, opened on the device or by a local `start ota`. An update installs only by a decision on the device; see [ota.md](ota.md#lilygo-t-deck). Its size limit is its own smaller OTA slot (7920 KiB), not the XIAO's. |
+
+The T-Deck's display shares the SPI bus with the radio; the radio has priority. Its companion
+image runs the role on the PSRAM.
+
+The T-Deck's Apps tile lists the apps the node offers; the first is System info: the firmware
+version and build, the running slot with the image size against the slot size, the static RAM (`.data` and `.bss` without the heap array that lies in `.bss`, which the heap rows count; the label says "Static, no heap"),
+the internal and PSRAM heaps (used of size, with a bar), the least free space the main stack has
+had since boot, the last reset reason, the uptime and the card. The page is not live: it reads
+the node when it opens and about every 5 s while it is open. The stack figure covers the main
+stack, which the main executor's tasks share; the BLE controller's threads and the radio's
+interrupt executor are not measured.
+
+A GPS module fitted to the T-Deck (an NMEA module on UART1: GPIO43 to the module's RX, GPIO44
+from its TX, as upstream MeshCore wires it) works like the GPS of the T1 and the T-Echo: the same
+`gps` commands, prefs and duty cycle, the GPS clock, the position in telemetry for a requester
+with the location permission, and in adverts only as `gps advert` (`advert.loc`) allows (`none`
+by default). The receiver is off until `gps on` (or the app's GPS switch). At the first switch-on
+the firmware listens at 38400, 115200 and 9600 baud in turn and keeps the first speed that brings
+NMEA until the next restart; if none does, it tries once more at the next switch-on, then counts
+the module as not fitted until a restart (no more probing at each wake). It asks the module for
+its version once (MediaTek, CASIC, Quectel and u-blox queries, none of which changes a setting)
+and logs the identification replies (`TXT` sentences and the version replies); of any other
+proprietary sentence it logs only the name, never the fields, which can hold a position. The T-Deck has no GPS supply switch: the module
+runs whenever the board is on, and `gps off` only stops reading it. Settings, Device shows the
+GPS state and the last position. `VERBOSE=1 cargo xtask build lilygo-tdeck companion` builds it
+with every log record and its USB as a console (BLE only for the app); it also shows a test
+picture at boot and logs the display's redraw timings. `cargo xtask build lilygo-tdeck bringup`
+builds the bench-only `lilygo_tdeck_ui_stress` image (feature `ui-stress`: full-screen redraws
+without pause, for the bus contention test; built with the environment variable
+`EM_UI_STRESS_SETTINGS` set, it first walks once through the settings editors and changes the
+node's name and back, its radio preset to "USA" and its TX power by +1 dB, saved for the next boot:
+set the radio and the power back over the console before it restarts; with `sd-bench` it logs every backup passphrase and
+takes `sd dump <n>` and `sd rm <n>` on its console); it is never in `build all`, a release or a
+signed image, and never goes on a node in use; `sd-bench` cannot be built without `ui-stress`
+(a `compile_error!`), and the image warns at boot that it logs passphrases. The verbose and
+bench builds also take `sd status`, `sd use`, `sd accept`, `sd backup`, `sd backup id`,
+`sd delete-backup` and `sd delete-old` on the USB console, the Storage screen's actions. **These
+console commands are for development only:** they act at once, without the confirmations the
+Storage screen asks for, and anyone with the USB cable can use them: `sd backup id` writes a
+backup that holds the node's private key (its passphrase shows on the screen) and `sd delete-old`
+deletes the card folders of other identities. Never leave a verbose image on a node in use. The
+microSD card is described in [flashing.md](flashing.md#the-t-decks-microsd-card). Flash it with `cargo xtask flash lilygo-tdeck --image fw-esp/out/lilygo_tdeck_ui_stress.elf
+--serial <MAC>`.
 
 The `repeater_bridge_rs232` and `repeater_bridge_espnow` images are the repeater with a bridge to a
 second repeater: see [bridges.md](bridges.md). They are the node role `repeater`, so an OTA moves a
 node between them and the plain repeater. Their warn targets are 858 KiB (RS232) and 863 KiB
-(ESP-NOW). They keep the OTA hotspot of the plain repeater, and log at WARN like it. The XIAO nRF52840, RAK3401 and XIAO ESP32-S3 bridge images are released; the RAK3112 ones are dev and test only (`BRIDGE_RELEASED` in `xtask/src/table.rs`).
+(ESP-NOW). They keep the OTA hotspot of the plain repeater, and log at WARN like it. The bridge images are enabled in the image table (`BRIDGE_RELEASED` in `xtask/src/table.rs`) but not yet collected into releases; build them yourself.
 
 The `repeater` and `room_server` images carry WiFi OTA only (about 835 KiB, warn target 838 KiB). The
 `repeater_uplink` and `room_server_uplink` images are the same roles with the MQTT broker uplink
@@ -159,7 +204,7 @@ The `repeater` and `room_server` images carry WiFi OTA only (about 835 KiB, warn
 warn target 1105 KiB; the uplink stays off until `uplink.enable on`. They have no OTA hotspot:
 they take updates over the uplink's WiFi station ([ota.md](ota.md#uplink-images)), so OTA needs the
 uplink on. They are built and signed like the plain images, and the XIAO ESP32-S3 ones are released (`UPLINK_RELEASED` in
-`xtask/src/table.rs`; the RAK3112 ones are dev and test only). A node can
+`xtask/src/table.rs`; the RAK3112 ones too, marked Untested). A node can
 move between the two over the air: the `.ota`
 package of an `_uplink` image names the plain role (`repeater`, `room-server`), so the node accepts
 it ([ota.md](ota.md#switching-between-feature-sets)).
@@ -188,7 +233,7 @@ either slot. It is measured on the `.bin`. The targets:
 | repeater, room server | 843 KiB |
 | RS232 bridge repeater | 863 KiB |
 | ESP-NOW bridge repeater | 868 KiB |
-| sensor, KISS | 429 KiB |
+| sensor, KISS | 430 KiB |
 | observer | 997 KiB |
 | repeater and room server uplink | 1108 KiB |
 
@@ -219,13 +264,14 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask build <board> <role> [--dev]` | One image. `--dev` is the nRF54L15 `-dev` variant. |
 | `cargo xtask build <board> companion --dmg-test` | Bench only: an nRF52840 companion with the radio's `dmg-test` feature, written as `<image>-dmg-test.uf2` (and `.elf`, `-ota.zip`). Copy the UF2 to the board's bootloader drive by hand; `flash` does not pick it up. Never for a node in use. |
 | `cargo xtask build <board> companion --crypto-v2` | Experimental: an nRF52840 companion with the `crypto-v2` feature (FluxCore-compatible v2 crypto and the `get/set crypto*` commands, see [differences.md](differences.md#experimental-crypto-v2-bench-image-only)), written as `<image>-cryptov2.uf2` (and `.elf`, `-ota.zip`); with `--dmg-test` too, `<image>-dmg-test-cryptov2`. `cargo xtask flash <board> companion --crypto-v2 --serial <SERIAL>` flashes it. Never in `build all` or a release. Never for a node in use. |
-| `cargo xtask list` | The table: board, role, binary, chip, base, size target, shipped or debug-only, features. |
-| `cargo xtask flash <board> <role> [--dev] [--serial <SERIAL>] [--backup <dir>] [--erase-data]` | Flash one built image (see below). `--backup` and `--erase-data` are for the ESP32-S3 boards. |
+| `cargo xtask` or `cargo xtask menu` | In a terminal: choose a board, role and build, then build and flash it (see [flashing.md](flashing.md#build-and-flash-from-a-menu)). Without a terminal, `cargo xtask` prints the usage. |
+| `cargo xtask list [--json]` | The table: board, role, binary, chip, base, size target, shipped or debug-only, features. `--json` prints the boards (with their release status: `released`, `untested` or `unreleased`) and the images as one JSON document, for the release scripts. |
+| `cargo xtask flash <board> <role> [--dev] [--serial <SERIAL>] [--backup <dir>] [--erase-data]` | Flash one built image (see below). `--backup` and `--erase-data` are for the ESP32-S3 boards. In a terminal, without `--serial` it lists the connected boards and asks which ([board picker](flashing.md#the-board-picker)). |
 | `cargo xtask sign <file.ota>... [--key-file <path> \| --key-stdin]` | Sign ESP32-S3 OTA packages in place. See [OTA packages](#ota-packages). |
 | `cargo xtask ota-keygen <dir>` | Make an OTA signing key in `<dir>` and print its public key. |
 
 Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `heltec-t096` (`t096`), `rak3401-1w` (`rak`), `rak4631` (no alias: `rak` is the RAK3401), `seeed-t1000e` (`t1000e`), `lilygo-techo` (`techo`),
-`xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`. Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), the bridge repeaters
+`xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`, `lilygo-tdeck` (`tdeck`). Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), the bridge repeaters
 `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow`
 (ESP32-S3 boards only), and the debug-only `bringup` and `p256-selftest`.
 
@@ -312,6 +358,28 @@ another key. The key file must be outside any git work tree and not readable by 
 Release signing runs in CI, with the key on standard input: see
 [ota.md](ota.md#signing-releases).
 
+### The ESP32-S3 app descriptor
+
+Every ESP32-S3 image carries an ESP-IDF app descriptor (`esp_app_desc_t`) at the start of its
+app image, so a flasher, `esptool image-info` and OTA tools can tell what a file or a board runs:
+
+| Field | Value |
+|-------|-------|
+| `version` | The firmware version, as `ver` reports it without the `v`: `1.19.0.1`. A pre-release (`-rc.<n>` tag) carries the same version. |
+| `project_name` | `embermesh-<role>`, the role as in `cargo xtask list`: `embermesh-companion`, `-repeater`, `-room-server`, `-sensor`, `-kiss`, `-observer`, `-repeater-uplink`, `-room-server-uplink`. The two bridge images are `embermesh-bridge-rs232` and `embermesh-bridge-espnow` (the field holds 31 bytes). The dev bins are `embermesh-bringup`, `-radio-test`, `-ota-test`, `-chiptest` and `-net-spike`. The LilyGo T-Deck images (`lilygo_tdeck_companion` and the bench image `lilygo_tdeck_ui_stress`) name the board instead: `embermesh-tdeck-companion`, which `cargo xtask flash` and `backup` read from a node to tell a T-Deck from a RAK3112 (they also take `lilygo-tdeck`, the name of older T-Deck images). |
+| `time`, `date` | The build time and date in UTC (`HH:MM:SS`, `YYYY-MM-DD`), from `SOURCE_DATE_EPOCH` when set, so the same sources give the same image. |
+
+```sh
+esptool --chip esp32s3 image-info fw-esp/out/xiao_esp32s3_repeater.bin
+# Project name: embermesh-repeater
+# App version: 1.19.0.1
+```
+
+The version comes from `embermesh/src/version.rs`, the one place that defines it. `cargo xtask build`
+reads the descriptor back from each ESP32-S3 app image and fails when it does not carry that
+version and the image's name. The descriptor is not part of the OTA package check: the package
+header and the key block do not depend on it.
+
 ### Size gates
 
 `cargo xtask build` prints each image's flash use and the RAM left between the statics and the 24 KB stack.
@@ -358,7 +426,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `uart-companion` | nRF54L15 only: the companion also answers on the UART. | `-dev` images only |
 | `debug-awake` | A power-off ends in an awake loop so a probe can attach. | `-dev` images only |
 | `rtt` | nRF54L15 only: mirrors the log and the panic cause to RTT. | `-dev` images only |
-| `env-sensors` | WisBlock environment sensors on I2C (TWIM0): RAK1901 SHTC3 and RAK1906 BME680, sampled every 60 s. nRF52840 only. | the five `rak4631_*` role images (never released) |
+| `env-sensors` | WisBlock environment sensors on I2C (TWIM0): RAK1901 SHTC3 and RAK1906 BME680, sampled every 60 s. nRF52840 only. | the five `rak4631_*` role images (released, marked Untested) |
 | `rs232-bridge` | The repeater's RS232 bridge on the board's UART (uses UARTE0, so not with `gps`). | `repeater_bridge_rs232` images (XIAO nRF52840, RAK3401) |
 | `p256-selftest` | On-target P-256 known-answer test image. | never |
 | `dev-stats` | Log stack high-water and free RAM periodically. | never |
@@ -381,10 +449,16 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `esp32s3` | The chip. Default. | all |
 | `stack-logs`, `quiet-logs`, `info-logs`, `verbose-logs` | The same log sets as on nRF (companions `quiet-logs`; the sensor `stack-logs,info-logs`; `VERBOSE=1` gives `verbose-logs`). | by role |
 | `warn-logs` | Compile out INFO, DEBUG and TRACE records in release builds. The console shows warnings and errors, and on every boot the version line and the reset reason (logged at WARN for this), and an OTA activation. About 7.5 KiB smaller than `info-logs` on the repeater, 9 KiB on the uplink images and the observer. Build with `VERBOSE=1` for the full log. | repeater, room server, their `_uplink` and `_bridge_*` images, observer, KISS |
+| `light-sleep` | Automatic light sleep between events, gated by the stored `powersaving` setting (esp-rtos idle hook with a wake lock the firmware holds while a reason to stay awake stands; `get pm`). See [Light sleep](differences.md#esp32-s3-light-sleep). | none yet (RAK3112 repeater, room server and sensor: released, marked untested) |
 | `dev-stats` | Logs heap use and dropped USB chunks every 60 s. A companion with it uses its USB port as a console and works over BLE only. | never |
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `dmg-test` | As on nRF (the radio's `dmg-test`). A bench image: `sign` refuses it. | never |
 | `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
+| `tdeck-ui` | The T-Deck: SPI2 shared by the radio, the ST7789 display and the microSD card, the on-device UI (em-ui and em-app's UI bridge), the keyboard and trackball, a fitted GPS module on UART1, the encrypted card store (em-sdstore) and its age backups (em-age); the role on the PSRAM. Not with `ota-ap`, `wifi`, `companion-wifi` or a bridge. | `lilygo_tdeck_companion` (released, marked untested) |
+| `handheld-ota` | The T-Deck's on-demand WiFi: a station next to BLE (esp-radio coexistence) on its own network thread, started when something asks for it and stopped after (10 minutes idle), with the companion's `wifi.ssid` and `wifi.pwd` (set on the device's Update settings, which also write them to the prefs); the update controller with its web upload page on the station address, the self-update from a URL (`http` and `https`, through MbedTLS) and the Bluetooth upload (`ota`, not the hotspot `ota-ap`; the Bluetooth PIN is set on the device only: `SET_DEVICE_PIN` is disabled; `start ota` and `stop ota` are local only). Without `handheld-hotspot`, `start ota` answers that the build has no OTA. Includes `tdeck-ui`. | as part of `handheld-hotspot` |
+| `handheld-hotspot` | `handheld-ota` with a live WPA2 hotspot for the upload page (a fresh key per window), next to BLE and without a reboot; opened from the device's update app or by a local `start ota` (USB console or the app's command line, never a mesh contact). | `lilygo_tdeck_companion` (released, marked untested) |
+| `ui-stress` | Bench only: the T-Deck UI redraws the whole screen without pause and walks through its screens. Includes `tdeck-ui`, `dev-stats`, `verbose-logs` and `sd-bench`. | never |
+| `sd-bench` | Bench only: the T-Deck card store logs every backup passphrase and can hex-dump or delete a backup from the USB console. | never (part of `ui-stress`) |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
 | `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`, with the upload page on the station. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
 | `ota` | WiFi OTA updates: the upload page, the signed-package checks and the slot writer. Not for an image by itself. | every image with `ota-ap` or `wifi` |
@@ -437,6 +511,22 @@ the chip), and the chip features `nrf52840` and `nrf54l15` cannot be on together
 is `cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features
 --features nrf54l15,uart-companion,debug-awake -- -D warnings` (and once more with `,rtt` added, and with `lr2021` added for the LR2021 carrier; more feature sets:
 [`fw-nrf/README.md`](../fw-nrf/README.md)).
+
+See also [Contributing](develop/contributing.md#gates-before-a-commit) for the full list of checks
+before a commit.
+
+### Screen simulator
+
+The T1 / T096 (160x80 colour TFT) and T-Echo (200x200 e-paper) screens can be rendered to PNG on a
+Linux host with the firmware's own drawing code, for the website and for review. Each screen is
+written at 1x and at 4x (`@4x`):
+
+```sh
+cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu \
+  --example render_screens -- <out-dir>                    # t1-*.png
+cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu \
+  --features epd --example render_screens -- <out-dir>     # techo-*.png
+```
 
 ## Patched crates
 

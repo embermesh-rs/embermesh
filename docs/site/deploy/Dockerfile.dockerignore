@@ -1,0 +1,13 @@
+# Used by BuildKit for docs/site/deploy/Dockerfile (build context: repository root).
+# Allow-list: only the docs (Markdown sources and the site), nothing else from the repository.
+*
+!docs
+**/node_modules
+**/dist
+**/.astro
+docs/site/deploy
+!docs/site/deploy/Caddyfile
+!docs/site/deploy/csp-inline.allow
+**/.env
+**/.env.*
+**/.DS_Store

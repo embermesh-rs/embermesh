@@ -27,12 +27,19 @@ pub mod dmg;
 mod dmg_host;
 mod find;
 mod handler;
+#[cfg(any(test, feature = "ui-tap"))]
+pub mod overflow;
 mod protocol;
+mod route_hold;
 #[cfg(test)]
 mod routing_tests;
 #[cfg(test)]
 mod tests;
 mod timesync;
+#[cfg(any(test, feature = "ui-tap"))]
+mod ui_host;
+#[cfg(any(test, feature = "ui-tap"))]
+mod ui_settings;
 pub mod vcontact;
 
 use core::fmt;
@@ -42,7 +49,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use meshcore::chat::{ChannelDetails, ChatCtx, ChatMesh, ContactInfo, MAX_ANON_CONTACTS};
 use meshcore::companion::PUSH_CODE_CONTACTS_FULL;
-use meshcore::consts::PRV_KEY_SIZE;
+use meshcore::consts::{PRV_KEY_SIZE, PUB_KEY_SIZE};
 use meshcore::dispatcher::Wake;
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::Mesh;
@@ -307,6 +314,15 @@ pub const FIND_TS_WINDOW_S: u32 = 300;
 pub const CRYPTO_POL_DAMAGED: &str =
     "Crypto policy file damaged: every contact and channel is legacy until set crypto reset\r\n";
 
+/// The boot report of a contacts migration that did not finish (it is retried before the next
+/// contacts save; no contact is lost).
+pub const CONTACTS_MIGRATION_FAILED: &str =
+    "Contacts: converting contacts3 to chunk files failed, retried at the next save\r\n";
+
+/// The boot report of contacts on flash that the table could not take: the load stopped at the
+/// first one, and the next save does not keep the rest (as ZephCore).
+pub const CONTACTS_OVER_CAPACITY: &str = "Contacts: more contacts stored than the table holds; the rest are dropped at the next save\r\n";
+
 /// Attempts at a usable key before giving up (ZephCore gives up after 100).
 const IDENTITY_ATTEMPTS: u32 = 100;
 
@@ -458,7 +474,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     /// as ZephCore: GPS jitter would otherwise rewrite the prefs on nearly every fix. The switch goes
     /// to the prefs. Also keeps what telemetry reports of the receiver.
     fn gps_step(&mut self, sys: &mut Sys<'_>, fx: &mut Effects) {
-        let p = crate::gps::poll(sys);
+        let p = crate::gps::poll(sys, self.h().timesync.build_epoch());
         let now_ms = sys.env.ms.millis();
         let h = self.h();
         let mut clock_set = false;
@@ -612,9 +628,10 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 factory_reset_ok: !untrusted,
                 secret: false,
                 to_console: !gated,
+                app_link: source == CliSource::App,
                 vc: &mut self.vc,
             };
-            let cfx = cli::handle_bytes(line, sender_ts, &mut reply.0, &mut host);
+            let cfx = cli::handle_bytes_no_filter(line, sender_ts, &mut reply.0, &mut host);
             self.cli_secret = host.secret;
             (cfx, host.save)
         };
@@ -862,6 +879,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             self.h().v2_pending = None;
         }
         let now = sys.env.ms.millis();
+        // After the mesh, as ZephCore's loop: what this poll received is handled before a wait
+        // that ran out in the meantime counts as a miss.
+        self.h().count_missed_acks(now);
         self.wake = match w {
             Wake::Now => Some(now),
             Wake::At(t) => Some(t),
@@ -1497,16 +1517,34 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
             prefs.node_name[..8].copy_from_slice(name.as_bytes());
         }
 
+        // Contacts: convert a single `contacts3` (or an earlier split layout) to chunk files
+        // first. A failure is not fatal: the load still delivers every contact, and the next
+        // save retries the conversion before it writes anything.
+        if store.migrate_contacts().await.is_err() {
+            sys.console.write(CONTACTS_MIGRATION_FAILED.as_bytes());
+        }
         let mut added_public = false;
+        let mut dup_dropped = false;
         {
             let mut t = self.zc.inner_mut().tables();
             let max_real = C - MAX_ANON_CONTACTS;
-            store
+            let loaded = store
                 .load_contacts(|rec| {
+                    // A power cut during a save can leave a contact in two chunks; the first
+                    // copy is the newer one, so a key already held is skipped.
+                    if t.lookup_contact_by_pub_key(&rec.pub_key, PUB_KEY_SIZE)
+                        .is_some()
+                    {
+                        dup_dropped = true;
+                        return true;
+                    }
                     t.num_contacts() < max_real
                         && t.load_contact(ContactInfo::from_record(&rec.to_bytes()))
                 })
                 .await?;
+            if loaded.refused {
+                sys.console.write(CONTACTS_OVER_CAPACITY.as_bytes());
+            }
             store
                 .load_channels(|idx, rec| {
                     let i = usize::from(idx);
@@ -1602,6 +1640,11 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
         // Forward-only, as ZephCore's companion; wall times before the build time count as a dead clock.
         self.h().timesync = MeshTimeSync::new(true).with_build_epoch(cfg.build_epoch);
         self.h().known_contacts = self.zc.inner_mut().tables().num_contacts();
+        // A key found twice (a save cut by a power loss) is written once by a save soon after
+        // boot, so the copies do not stay on flash.
+        if dup_dropped {
+            self.h().mark_contacts_dirty(now, true);
+        }
         // The v-contact key follows the identity. It is stamped now only if the clock is already
         // valid (a battery-backed RTC); otherwise it waits for the first time source.
         self.vc = VContact::new();
@@ -1662,6 +1705,23 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
             self.send_self_advert(false, sys);
         }
         self.ui_requests(ev, sys, &mut fx);
+        #[cfg(any(test, feature = "ui-tap"))]
+        {
+            if core::mem::take(&mut self.h().ov_save) {
+                fx.save |= SaveMask::PREFS;
+            }
+            // A settings change from the screen: its saves and its restart, as the CLI's.
+            fx.save |= core::mem::replace(&mut self.h().ui_save, SaveMask::NONE);
+            if core::mem::take(&mut self.h().ui_reboot) {
+                fx.reboot = fx.reboot.or(Some(crate::effects::RebootKind::Normal));
+            }
+            // `poweroff` and `erase` from the screen, as the CLI asks for them.
+            fx.power_off |= core::mem::take(&mut self.h().ui_power_off);
+            if core::mem::take(&mut self.h().ui_factory_reset) {
+                fx.factory_reset = true;
+                fx.reboot = fx.reboot.or(Some(crate::effects::RebootKind::Normal));
+            }
+        }
         // Any press on the device ends the find-me alert (and holds off remote restarts).
         if ev.contains(crate::ui::EV_FIND_STOP) {
             let now = sys.env.ms.millis();
@@ -1762,6 +1822,11 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         self.zc.inner().handler().find.until_ms()
     }
 
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn ui_role(&mut self) -> Option<&mut dyn crate::ui_tap::UiRole> {
+        Some(self)
+    }
+
     fn ui_snapshot(&mut self, out: &mut crate::ui::UiSnap, rtc_now: u32) {
         use crate::ui::{RECENT_N, RECENT_NAME, Recent};
         self.zc.inner().handler().ui_fill(out, rtc_now);
@@ -1822,6 +1887,9 @@ impl<R: Radio, const C: usize, const CH: usize> Role for CompanionRole<R, C, CH>
         }
         let h = self.zc.inner().handler();
         if let Some(t) = h.dirty_contacts {
+            note(t);
+        }
+        if let Some(t) = h.ack_wait_deadline(now_ms) {
             note(t);
         }
         if let Some(t) = h.dirty_channels {
@@ -1903,15 +1971,31 @@ fn retry_delay(e: StoreError) -> u32 {
 }
 
 impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
-    /// Re-measures how many contacts the file can still be saved with. When the volume cannot
-    /// be measured, no contact is added beyond the ones held now (a stale larger limit could
-    /// accept contacts the file can no longer hold) until the next successful measurement.
+    /// Re-measures how many contacts can still be saved. When the volume cannot be measured,
+    /// no contact is added beyond the ones held now (a stale larger limit could accept
+    /// contacts the volume can no longer hold) until the next successful measurement.
     async fn refresh_contacts_room<S: Storage>(&mut self, storage: &mut S) {
         let r = storage.free_blocks(crate::datastore::paths::CONTACTS).await;
+        let block = storage.block_size(crate::datastore::paths::CONTACTS);
+        let held = CompanionStore::new(&mut *storage, self.cfg.get().build)
+            .contacts_chunk_count()
+            .await;
+        // `ADV_TYPE_NONE`: a transient contact, never saved. It takes a table slot but no room
+        // on flash, so the table may hold that many more than the saved limit.
+        let transient = self
+            .zc
+            .inner_mut()
+            .tables()
+            .contacts()
+            .iter()
+            .filter(|c| c.adv_type == 0)
+            .count();
         let h = self.h();
-        h.contacts_max = match r {
-            Ok(f) => f.map(|f| max_saveable_contacts(f.free, f.block_size)),
-            Err(_) => Some(h.known_contacts),
+        h.contacts_max = match (r, held) {
+            (Ok(f), Ok(held)) => {
+                f.map(|f| max_saveable_contacts(f.free, block, held).saturating_add(transient))
+            }
+            _ => Some(h.known_contacts),
         };
     }
 

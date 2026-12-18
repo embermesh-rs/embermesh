@@ -159,6 +159,48 @@ pub fn verify_ota(
     let key: [u8; 32] = pubkey
         .try_into()
         .map_err(|_| WebError::input("the OTA public key must be 32 bytes"))?;
+    check_ota(pkg, board, role, Some(&key)).map(|(c, _)| c)
+}
+
+/// What [`inspect_ota`] finds in a package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtaInspected {
+    /// The checked fields.
+    pub checked: OtaChecked,
+    /// The image's SHA-256 (from the header, matched by the body), 64 lowercase hex digits.
+    pub sha256: String,
+    /// The package says it is not signed.
+    pub unsigned: bool,
+}
+
+/// Checks an OTA package for `board` and `role` without its signature (the device checks that
+/// itself): the header, board and role, the length, the app prefix and the body's SHA-256. For a
+/// page that sends a local file to a device, so it refuses a wrong file before the transfer.
+///
+/// # Errors
+///
+/// As [`verify_ota`], without `E_OTA_SIGNATURE` and `E_OTA_UNSIGNED`.
+pub fn inspect_ota(pkg: &[u8], board: &str, role: &str) -> Result<OtaInspected, WebError> {
+    let (checked, header) = check_ota(pkg, board, role, None)?;
+    let sha256 = header
+        .image_sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(OtaInspected {
+        checked,
+        sha256,
+        unsigned: header.flags & ota_image::FLAG_UNSIGNED != 0,
+    })
+}
+
+/// [`verify_ota`]'s checks; the signature only with a `key`.
+fn check_ota(
+    pkg: &[u8],
+    board: &str,
+    role: &str,
+    key: Option<&[u8; 32]>,
+) -> Result<(OtaChecked, OtaHeader), WebError> {
     if !ota_image::ESP_BOARDS.contains(&board) {
         return Err(WebError::new(
             "E_OTA_BOARD",
@@ -181,7 +223,9 @@ pub fn verify_ota(
     let body_len = u32::try_from(body.len())
         .map_err(|_| WebError::new("E_OTA_TOO_LARGE", "the package is too large"))?;
     check_header(&header, board, role, body_len, u32::MAX).map_err(ota_err)?;
-    check_signature(raw, &header, &KeyPolicy::Release(key)).map_err(ota_err)?;
+    if let Some(key) = key {
+        check_signature(raw, &header, &KeyPolicy::Release(*key)).map_err(ota_err)?;
+    }
     let prefix = body
         .first_chunk::<{ ota_image::APP_PREFIX_LEN }>()
         .ok_or(HeaderError::NotAppImage)
@@ -197,12 +241,13 @@ pub fn verify_ota(
         s.map(str::to_owned)
             .ok_or_else(|| WebError::new("E_OTA_TEXT", "a header text field is not printable"))
     };
-    Ok(OtaChecked {
+    let checked = OtaChecked {
         board: text(header.board_str())?,
         role: text(header.role_str())?,
         version: text(header.version_str())?,
         body_len,
-    })
+    };
+    Ok((checked, header))
 }
 
 // ---- maint codec ----
@@ -447,6 +492,67 @@ mod tests {
         b[0] = 0xE9;
         b[12] = 9;
         b
+    }
+
+    #[test]
+    fn inspect_checks_everything_but_the_signature() {
+        let k = key(7);
+        let body = app();
+        let pkg = package(&k, "lilygo-tdeck", "companion", &body);
+        let i = inspect_ota(&pkg, "lilygo-tdeck", "companion").unwrap();
+        assert_eq!(
+            (
+                i.checked.board.as_str(),
+                i.checked.role.as_str(),
+                i.checked.body_len
+            ),
+            ("lilygo-tdeck", "companion", 64)
+        );
+        let hex: String = sha256(&body).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(i.sha256, hex);
+        assert_eq!(i.sha256.len(), 64);
+        assert!(
+            i.sha256
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        );
+        assert!(!i.unsigned);
+        // Any signature, or none: the device decides.
+        let mut forged = pkg.clone();
+        forged[100] ^= 1;
+        assert!(inspect_ota(&forged, "lilygo-tdeck", "companion").is_ok());
+        let mut unsigned = pkg.clone();
+        unsigned[10] |= 1;
+        assert!(
+            inspect_ota(&unsigned, "lilygo-tdeck", "companion")
+                .unwrap()
+                .unsigned
+        );
+        // Everything else as verify_ota.
+        let code = |p: &[u8], b: &str, r: &str| inspect_ota(p, b, r).unwrap_err().code;
+        assert_eq!(code(&pkg, "lilygo-tdeck", "repeater"), "E_OTA_ROLE");
+        assert_eq!(code(&pkg, "xiao-esp32s3", "companion"), "E_OTA_BOARD");
+        assert_eq!(code(&pkg, "xiao-nrf52840", "companion"), "E_OTA_BOARD");
+        assert_eq!(code(&pkg, "lilygo-tdeck", "bringup"), "E_INPUT");
+        assert_eq!(code(&[], "lilygo-tdeck", "companion"), "E_OTA_MAGIC");
+        assert_eq!(
+            code(&pkg[..159], "lilygo-tdeck", "companion"),
+            "E_OTA_MAGIC"
+        );
+        let mut cut = pkg.clone();
+        cut.pop();
+        assert_eq!(code(&cut, "lilygo-tdeck", "companion"), "E_OTA_LENGTH");
+        let mut flipped = pkg.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        assert_eq!(code(&flipped, "lilygo-tdeck", "companion"), "E_OTA_HASH");
+        let not_app = package(&k, "lilygo-tdeck", "companion", &[0u8; 64]);
+        assert_eq!(code(&not_app, "lilygo-tdeck", "companion"), "E_OTA_NOT_APP");
+        let mut flags = pkg.clone();
+        flags[11] = 0x80;
+        assert_eq!(code(&flags, "lilygo-tdeck", "companion"), "E_OTA_FORMAT");
+        let mut big = pkg.clone();
+        big.resize(OTA_MAX + 1, 0);
+        assert_eq!(code(&big, "lilygo-tdeck", "companion"), "E_OTA_TOO_LARGE");
     }
 
     #[test]

@@ -17,6 +17,13 @@
 //!
 //! The logs name no station: a station's MAC address is the phone's or laptop's, so only the
 //! number of associated stations is logged.
+//!
+//! The handheld's live hotspot (feature `handheld-hotspot`) reuses the SSID, the address, the
+//! DHCP server and the station list, without a reboot: its WiFi manager builds the stack once
+//! ([`handheld_ap_stack`]), and for each hotspot it starts the driver with
+//! [`handheld_ap_config`] (WPA2 only: there is no open branch, and no key means no hotspot),
+//! follows the stations ([`watch_stations`]) and drops the driver at the end. Its key is
+//! [`hotspot_key`], from 12 fresh bytes of the key-grade TRNG, wiped after use.
 
 /// The access point's SSID.
 pub const AP_SSID: &str = "EmberMesh-OTA";
@@ -56,6 +63,24 @@ pub fn passphrase(seed: [u32; 3]) -> [u8; KEY_LEN] {
 pub fn seed_of(bytes: &[u8; 12]) -> [u32; 3] {
     let w = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
     [w(0), w(4), w(8)]
+}
+
+/// The handheld hotspot's WPA2 key for 12 random bytes: the same key as
+/// `passphrase(seed_of(bytes))`, with the seed words and the working copy of the bits wiped
+/// before it returns. Copies the compiler makes while moving the result are out of reach.
+#[cfg(any(feature = "handheld-hotspot", test))]
+pub fn hotspot_key(bytes: &[u8; 12]) -> zeroize::Zeroizing<[u8; KEY_LEN]> {
+    use zeroize::Zeroize as _;
+    let mut seed = zeroize::Zeroizing::new(seed_of(bytes));
+    let mut bits = (u128::from(seed[0]) << 64) | (u128::from(seed[1]) << 32) | u128::from(seed[2]);
+    seed.zeroize();
+    let mut out = zeroize::Zeroizing::new([0u8; KEY_LEN]);
+    for c in out.iter_mut() {
+        *c = KEY_ALPHABET[(bits & 0x1F) as usize];
+        bits >>= 5;
+    }
+    bits.zeroize();
+    out
 }
 
 /// How the access point authenticates stations.
@@ -164,8 +189,10 @@ impl Stations {
     }
 }
 
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", feature = "ota-ap"))]
 pub use hw::{ap_up, start_ap};
+#[cfg(all(target_os = "none", feature = "handheld-hotspot"))]
+pub(crate) use hw::{handheld_ap_config, handheld_ap_stack, reset_stations, watch_stations};
 
 #[cfg(target_os = "none")]
 pub(crate) use hw::with_state;
@@ -173,21 +200,30 @@ pub(crate) use hw::with_state;
 #[cfg(target_os = "none")]
 mod hw {
     use core::cell::RefCell;
+    #[cfg(feature = "ota-ap")]
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use embassy_executor::Spawner;
     use embassy_net::{Config, Ipv4Address, Ipv4Cidr, Runner, StackResources, StaticConfigV4};
     use embassy_sync::blocking_mutex::CriticalSectionMutex;
+    #[cfg(feature = "ota-ap")]
     use esp_hal::peripherals::WIFI;
+    #[cfg(feature = "ota-ap")]
+    use esp_radio::wifi::ControllerConfig;
     use esp_radio::wifi::ap::AccessPointConfig;
     use esp_radio::wifi::event::{EventInfo, MessageResult};
     use esp_radio::wifi::{
-        AuthenticationMethodConfig, Config as WifiConfig, ControllerConfig, Interface, Password,
-        Ssid, WifiController,
+        AuthenticationMethodConfig, Config as WifiConfig, Interface, Password, Ssid, WifiController,
     };
-    use log::{error, info, warn};
+    #[cfg(feature = "ota-ap")]
+    use log::error;
+    use log::{info, warn};
 
-    use super::{AP_ADDR, AP_CHANNEL, AP_MAX_STATIONS, AP_PREFIX, AP_SSID, ApAuth, Stations};
+    #[cfg(feature = "ota-ap")]
+    use super::ApAuth;
+    #[cfg(feature = "handheld-hotspot")]
+    use super::KEY_LEN;
+    use super::{AP_ADDR, AP_CHANNEL, AP_MAX_STATIONS, AP_PREFIX, AP_SSID, Stations};
     use crate::net::dhcpd::{self, DhcpTap};
     use crate::net::{NetStack, StartError};
     use crate::pure::dhcp::Pool;
@@ -212,6 +248,7 @@ mod hw {
         }));
 
     /// Whether [`start_ap`] brought the access point up.
+    #[cfg(feature = "ota-ap")]
     static AP_UP: AtomicBool = AtomicBool::new(false);
 
     /// Runs `f` on the shared hotspot state.
@@ -220,11 +257,13 @@ mod hw {
     }
 
     /// Whether the OTA access point runs.
+    #[cfg(feature = "ota-ap")]
     pub fn ap_up() -> bool {
         AP_UP.load(Ordering::Acquire)
     }
 
     /// The driver's settings for `auth`; `None` if it refuses the passphrase.
+    #[cfg(feature = "ota-ap")]
     fn ap_config(auth: ApAuth<'_>) -> Option<WifiConfig> {
         let ssid = Ssid::try_from(AP_SSID).ok()?;
         let authentication = match auth {
@@ -246,6 +285,7 @@ mod hw {
     /// needs far fewer than the defaults (10 static receive buffers of about 1.6 KB each, up to
     /// 32 dynamic ones). The OTA mode's memory all comes from the heap that BLE uses otherwise
     /// (the companion's is the tightest: 80 KiB in all).
+    #[cfg(feature = "ota-ap")]
     fn controller_config() -> ControllerConfig {
         ControllerConfig::default()
             .with_static_rx_buf_num(6)
@@ -261,6 +301,7 @@ mod hw {
     /// # Errors
     ///
     /// [`StartError`] for the step that failed; the WiFi driver is shut down again then.
+    #[cfg(feature = "ota-ap")]
     pub fn start_ap(
         spawner: Spawner,
         wifi: WIFI<'static>,
@@ -323,6 +364,7 @@ mod hw {
 
     /// Keeps the WiFi controller (dropping it would stop the access point) and the station list
     /// current; frees the DHCP lease of a station that leaves.
+    #[cfg(feature = "ota-ap")]
     #[embassy_executor::task]
     async fn ap_task(controller: WifiController<'static>) -> ! {
         let mut events = match controller.subscribe() {
@@ -360,6 +402,100 @@ mod hw {
                         s.stations.len()
                     });
                     info!("ota ap: a station left ({n} associated)");
+                }
+                MessageResult::Message(_) => {}
+            }
+        }
+    }
+
+    /// The handheld hotspot's driver settings: WPA2 with `key`, always. `None` if the driver
+    /// refuses the SSID or the key; there is no open fallback.
+    #[cfg(feature = "handheld-hotspot")]
+    pub(crate) fn handheld_ap_config(key: &[u8; KEY_LEN]) -> Option<WifiConfig> {
+        let ssid = Ssid::try_from(AP_SSID).ok()?;
+        let password = Password::try_from(&key[..]).ok()?;
+        Some(WifiConfig::AccessPoint(
+            AccessPointConfig::default()
+                .with_ssid(ssid)
+                .with_channel(AP_CHANNEL)
+                .with_max_connections(AP_MAX_STATIONS)
+                .with_authentication(AuthenticationMethodConfig::Wpa2Personal(password)),
+        ))
+    }
+
+    /// The handheld hotspot's TCP/IP stack on [`AP_ADDR`]/[`AP_PREFIX`] (no DHCP client), with
+    /// its runner and the DHCP server task on `spawner`. Call once, on the network thread; the
+    /// stack stays for the run and sees its link go up and down with each hotspot. Its
+    /// resources come from the heap, whose first region is the PSRAM.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`] for the step that failed.
+    #[cfg(feature = "handheld-hotspot")]
+    pub(crate) fn handheld_ap_stack(spawner: Spawner, seed: u64) -> Result<NetStack, StartError> {
+        let iface = Interface::try_access_point().ok_or(StartError::Wifi)?;
+        let resources: &'static mut StackResources<SOCKETS> =
+            crate::net::try_leak(StackResources::new()).ok_or(StartError::NoMemory)?;
+        let [a, b, c, d] = AP_ADDR;
+        let config = Config::ipv4_static(StaticConfigV4 {
+            address: Ipv4Cidr::new(Ipv4Address::new(a, b, c, d), AP_PREFIX),
+            gateway: None,
+            dns_servers: heapless::Vec::new(),
+        });
+        let (stack, runner) = embassy_net::new(DhcpTap::new(iface), config, resources, seed);
+        spawner.spawn(ap_runner_task(runner).map_err(|_| StartError::Spawn)?);
+        dhcpd::spawn(spawner, stack)?;
+        Ok(stack)
+    }
+
+    /// Starts a hotspot's station list and DHCP leases afresh.
+    #[cfg(feature = "handheld-hotspot")]
+    pub(crate) fn reset_stations() {
+        with_state(|s| {
+            s.stations = Stations::new();
+            s.pool = Pool::new(AP_ADDR);
+        });
+    }
+
+    /// Keeps the station list current while the handheld's hotspot runs on `controller`, and
+    /// frees the DHCP lease of a station that leaves. Never returns: the caller drops it with
+    /// the driver.
+    #[cfg(feature = "handheld-hotspot")]
+    pub(crate) async fn watch_stations(controller: &WifiController<'_>) -> ! {
+        let mut events = match controller.subscribe() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                warn!("hotspot: no event subscription ({e:?}); leases are never reclaimed");
+                with_state(|s| s.stations.mark_uncertain());
+                None
+            }
+        };
+        loop {
+            let Some(sub) = events.as_mut() else {
+                core::future::pending::<()>().await;
+                continue;
+            };
+            match sub.next_event().await {
+                MessageResult::Lagged(n) => {
+                    warn!("hotspot: {n} WiFi events missed; leases are no longer reclaimed");
+                    with_state(|s| s.stations.mark_uncertain());
+                }
+                MessageResult::Message(EventInfo::AccessPointStationConnected { mac, .. }) => {
+                    let n = with_state(|s| {
+                        s.stations.join(mac);
+                        s.stations.len()
+                    });
+                    info!("hotspot: a station joined ({n} associated)");
+                }
+                MessageResult::Message(EventInfo::AccessPointStationDisconnected {
+                    mac, ..
+                }) => {
+                    let n = with_state(|s| {
+                        s.stations.leave(&mac);
+                        s.pool.release(&mac);
+                        s.stations.len()
+                    });
+                    info!("hotspot: a station left ({n} associated)");
                 }
                 MessageResult::Message(_) => {}
             }
@@ -421,6 +557,22 @@ mod tests {
             assert_eq!(passphrase(seed) != base, bit < 80, "bit {bit}");
         }
         assert_eq!(seed_of(&[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]), [1, 2, 3]);
+    }
+
+    #[test]
+    fn the_hotspot_key_is_the_passphrase_of_its_bytes() {
+        for bytes in [
+            [0u8; 12],
+            [0xFF; 12],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            [
+                0x5A, 0, 0xA5, 0x10, 0x20, 0x30, 0x40, 0x7F, 0x80, 0x81, 0xFE, 0x01,
+            ],
+        ] {
+            let k = hotspot_key(&bytes);
+            assert_eq!(*k, passphrase(seed_of(&bytes)));
+            assert!(k.iter().all(|c| KEY_ALPHABET.contains(c)));
+        }
     }
 
     #[test]

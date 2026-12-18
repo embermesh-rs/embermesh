@@ -118,6 +118,41 @@ pub const RAK3112: Layout = Layout {
     implemented: true,
 };
 
+/// The LilyGo T-Deck (16 MB flash): the RAK3112's partition table (ZephCore's 16 MB map), so
+/// the same files at the same addresses, under its own board name.
+pub const LILYGO_TDECK: Layout = Layout {
+    board: Board::LilygoTdeck,
+    chip: ESP32S3,
+    files: em_backup::layout::LILYGO_TDECK_FILES,
+    implemented: true,
+};
+
+/// The Heltec WiFi LoRa 32 V3 (8 MB flash): its own partition table, with the bond store and
+/// `/lfs` where ZephCore's V3 keeps them (0x79C000, 0x7A0000), so an in-place upgrade keeps
+/// `/lfs`. Its USB port is a CP2102 UART bridge, reached with `--port` (see `esp32s3::needs_port`).
+pub const HELTEC_V3: Layout = Layout {
+    board: Board::HeltecV3,
+    chip: ESP32S3,
+    files: em_backup::layout::HELTEC_V3_FILES,
+    implemented: true,
+};
+
+/// The Heltec WiFi LoRa 32 V4 (16 MB flash): the RAK3112's partition table.
+pub const HELTEC_V4: Layout = Layout {
+    board: Board::HeltecV4,
+    chip: ESP32S3,
+    files: em_backup::layout::HELTEC_V4_FILES,
+    implemented: true,
+};
+
+/// The Heltec WiFi LoRa 32 V4-R8 (16 MB flash): the RAK3112's partition table.
+pub const HELTEC_V4R8: Layout = Layout {
+    board: Board::HeltecV4R8,
+    chip: ESP32S3,
+    files: em_backup::layout::HELTEC_V4R8_FILES,
+    implemented: true,
+};
+
 /// The layout of `board`.
 pub const fn layout(board: Board) -> &'static Layout {
     match board {
@@ -130,7 +165,11 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::XiaoEsp32s3 => &XIAO_S3,
         Board::Rak3112 => &RAK3112,
         Board::Rak4631 => &RAK4631,
+        Board::LilygoTdeck => &LILYGO_TDECK,
         Board::HeltecT096 => &T096,
+        Board::HeltecV3 => &HELTEC_V3,
+        Board::HeltecV4 => &HELTEC_V4,
+        Board::HeltecV4R8 => &HELTEC_V4R8,
         Board::SeeedT1000e => &T1000E,
     }
 }
@@ -301,7 +340,10 @@ mod tests {
         assert_eq!(at(&RAK3112, "full.bin"), (0, 0x100_0000));
         assert_eq!(at(&RAK3112, "lfs.bin"), (0xFA_0000, 0x6_0000));
         assert_eq!(at(&RAK3112, "bond.bin"), (0xF9_C000, 0x4000));
-        for l in [&XIAO_S3, &RAK3112] {
+        assert_eq!(at(&HELTEC_V3, "full.bin"), (0, 0x80_0000));
+        assert_eq!(at(&HELTEC_V3, "lfs.bin"), (0x7A_0000, 0x6_0000));
+        assert_eq!(at(&HELTEC_V3, "bond.bin"), (0x79_C000, 0x4000));
+        for l in [&XIAO_S3, &RAK3112, &HELTEC_V3] {
             assert_eq!(l.chip, ESP32S3);
             let (full, size) = at(l, "full.bin");
             for n in ["lfs.bin", "bond.bin"] {
@@ -387,10 +429,23 @@ mod tests {
     fn the_layouts_match_the_firmware_partition_tables() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");
         assert!(dir.is_dir(), "{} is missing", dir.display());
-        for (l, file) in [(&XIAO_S3, "xiao_esp32s3.csv"), (&RAK3112, "rak3112.csv")] {
+        for (l, file) in [
+            (&XIAO_S3, "xiao_esp32s3.csv"),
+            (&RAK3112, "rak3112.csv"),
+            (&LILYGO_TDECK, "lilygo_tdeck.csv"),
+            (&HELTEC_V3, "heltec_v3.csv"),
+            (&HELTEC_V4, "rak3112.csv"),
+            (&HELTEC_V4R8, "rak3112.csv"),
+        ] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();
             check(l, &text);
         }
+        // The two 8 MB tables refuse each other's layout: the V3's windows are ZephCore's V3
+        // map, the XIAO's ZephCore's XIAO map.
+        let v3 = std::fs::read_to_string(dir.join("heltec_v3.csv")).unwrap();
+        let xiao = std::fs::read_to_string(dir.join("xiao_esp32s3.csv")).unwrap();
+        assert!(check_csv(&XIAO_S3, &v3).is_err());
+        assert!(check_csv(&HELTEC_V3, &xiao).is_err());
     }
 
     #[test]
@@ -399,7 +454,12 @@ mod tests {
         // area below the slots and does not touch the bond store or /lfs.
         use super::super::esp32s3::espflash::OTADATA_AREA;
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");
-        for (l, file) in [(&XIAO_S3, "xiao_esp32s3.csv"), (&RAK3112, "rak3112.csv")] {
+        for (l, file) in [
+            (&XIAO_S3, "xiao_esp32s3.csv"),
+            (&RAK3112, "rak3112.csv"),
+            (&LILYGO_TDECK, "lilygo_tdeck.csv"),
+            (&HELTEC_V3, "heltec_v3.csv"),
+        ] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();
             let row = |name: &str| -> (u32, u32) {
                 let line = text

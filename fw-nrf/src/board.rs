@@ -433,6 +433,8 @@ pub struct NrfBoard {
     reset_reason: String<REASON_LEN>,
     /// Why the previous run powered off (`get pwrmgt.bootreason`).
     shutdown_reason: &'static str,
+    /// The UF2 bootloader's version token, scanned from flash once at boot.
+    bootloader: Option<&'static str>,
     /// The roles' handle on the GPS task, when the board has a receiver.
     #[cfg(feature = "gps")]
     gps: Option<em_app::gps::GpsHandle>,
@@ -447,6 +449,7 @@ impl NrfBoard {
             boot_mv: 0,
             reset_reason,
             shutdown_reason: "None",
+            bootloader: None,
             #[cfg(feature = "gps")]
             gps: None,
         }
@@ -463,6 +466,12 @@ impl NrfBoard {
         self.shutdown_reason = text;
     }
 
+    /// Records the bootloader version token read at boot (`get bootloader.ver`; a `gdfu-` token
+    /// changes the `start ota` reply).
+    pub fn set_bootloader_version(&mut self, v: Option<&'static str>) {
+        self.bootloader = v;
+    }
+
     /// Records the battery voltage measured at boot (`get pwrmgt.bootmv`).
     pub fn set_boot_voltage(&mut self, mv: u16) {
         self.boot_mv = mv;
@@ -470,11 +479,15 @@ impl NrfBoard {
 }
 
 impl Board for NrfBoard {
-    /// `start ota` reboots into the BLE OTA DFU bootloader where the chip has one
-    /// (`soc::OTA_REBOOT`: the nRF52); the nRF54L15 has none.
+    /// `start ota` reboots into the bootloader's OTA DFU mode where the chip has one
+    /// (`soc::OTA_REBOOT`: the nRF52; the GDFU bootloader gets its own reply); the nRF54L15 has
+    /// none.
     fn ota_start(&mut self) -> OtaStart {
         if crate::chip::soc::OTA_REBOOT {
-            OtaStart::RebootToDfu
+            embermesh::bootloader::nrf52_ota_start(
+                self.bootloader,
+                crate::chip::soc::gdfu_target_id(),
+            )
         } else {
             OtaStart::Unavailable
         }
@@ -482,6 +495,10 @@ impl Board for NrfBoard {
 
     fn ota_stop(&mut self) -> OtaStop {
         OtaStop::NotSupported
+    }
+
+    fn bootloader_version(&self) -> Option<&str> {
+        self.bootloader
     }
 
     fn manufacturer(&self) -> &str {

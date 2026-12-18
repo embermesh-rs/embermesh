@@ -129,8 +129,33 @@ class Table(unittest.TestCase):
 
     def test_no_dev_or_unreleased_images(self):
         for p, *_ in rm.table():
-            for bad in ("rak3112", "rak4631", "seeed_t1000e", "_bridge_", "_maint", "-dev", "selftest"):
+            for bad in ("ablabs", "lr2021", "_bridge_", "_maint", "-dev", "selftest", "ui_stress",
+                        "bench", "settings-probe"):
                 self.assertNotIn(bad, p)
+
+    def test_untested_boards_are_listed(self):
+        rows = list(rm.table())
+        by_board = {}
+        for path, kind, board, role in rows:
+            by_board.setdefault(board, set()).add((kind, role))
+        nrf = {(k, r) for k in ("nrf-uf2", "nrf-dfu")
+               for r in ("repeater", "companion", "room-server", "sensor", "kiss")}
+        self.assertEqual(by_board["rak4631"], nrf)
+        # The Seeed T1000-E has the repeater and companion only, as the RAK3401.
+        self.assertEqual(by_board["seeed-t1000e"], by_board["rak3401-1w"])
+        self.assertEqual(by_board["seeed-t1000e"],
+                         {(k, r) for k in ("nrf-uf2", "nrf-dfu") for r in ("repeater", "companion")})
+        self.assertEqual(by_board["rak3112"], by_board["xiao-esp32s3"])
+        # The Heltec WiFi LoRa 32 boards have the six node roles and no uplink images.
+        heltec = ({("esp-merged", r) for r in ("companion", "repeater", "room-server", "sensor", "kiss", "observer")}
+                  | {("esp-ota", r) for r in ("companion", "repeater", "room-server", "observer")})
+        for b in ("heltec-v3", "heltec-v4", "heltec-v4r8"):
+            self.assertEqual(by_board[b], heltec, b)
+        self.assertEqual(by_board["lilygo-tdeck"], {("esp-merged", "companion"), ("esp-ota", "companion")})
+        tools = {(kind, board) for _, kind, board in rm.tool_table()}
+        self.assertTrue({("maint-dfu", "rak4631"), ("wipe-dfu", "rak4631"), ("wipe-uf2", "rak4631")} <= tools)
+        self.assertTrue({("maint-dfu", "seeed-t1000e"), ("wipe-dfu", "seeed-t1000e"),
+                         ("wipe-uf2", "seeed-t1000e")} <= tools)
 
 
 class Main(unittest.TestCase):

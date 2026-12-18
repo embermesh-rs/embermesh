@@ -10,12 +10,16 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Heltec Mesh Node T1 | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
 | RAK3401 + RAK13302 1 W | nRF52840 | UF2 drive (serial DFU if the factory app is still on) | [RAK3401](#rak3401-with-the-factory-app) |
 | LilyGo T-Echo | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
-| RAK4631 WisBlock core | nRF52840 | UF2 drive. Untested on hardware; development and test only, not released | [RAK4631](#rak4631-untested) |
+| RAK4631 WisBlock core | nRF52840 | UF2 drive. Untested on hardware: released, marked Untested | [RAK4631](#rak4631-untested) |
 | Heltec Mesh Node T096 | nRF52840 | UF2 drive | [Heltec T096](#heltec-t096) |
-| Seeed T1000-E | nRF52840 | UF2 drive (label `T1000-E`). Untested on hardware; development and test only, not released | [Seeed T1000-E](#seeed-t1000-e-untested) |
+| Seeed T1000-E | nRF52840 | UF2 drive (label `T1000-E`). Untested on hardware: released, marked Untested | [Seeed T1000-E](#seeed-t1000-e-untested) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
-| RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Development and test only; not released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| LilyGo T-Deck | ESP32-S3 | `cargo xtask flash` over USB, or the signed `.ota` from the device's Firmware update app. Released, marked Untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| Heltec WiFi LoRa 32 V3 | ESP32-S3 | `cargo xtask flash` over USB with `--serial` and `--port` (its USB port is a CP2102 bridge). Released, marked Untested | [Heltec V3](#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port) |
+| Heltec WiFi LoRa 32 V4 (V4.2 and V4.3) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
+| Heltec WiFi LoRa 32 V4-R8 | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
 
 ## Web flasher
 
@@ -39,7 +43,9 @@ it), `docs/security.md` and `docs/maintaining.md` (for maintainers).
   RAK3401 has only `companion` and `repeater`; the RAK4631 and the Heltec T096 have the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
   nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow` (ESP32-S3 boards) join two
   repeaters over a wire or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
-  ESP32-S3; the RAK3112 ones are dev and test only ([bridges.md](bridges.md)).
+  ESP32-S3; the RAK3112 ones too, marked Untested ([bridges.md](bridges.md)). The three Heltec
+  WiFi LoRa 32 boards have the six node roles (`companion`, `repeater`, `room_server`, `sensor`,
+  `kiss`, `observer`) and no uplink or bridge images.
 - Do not erase the whole chip. The firmware keeps its identity, settings, contacts and BLE bonds in
   flash outside the app area, and a UF2 flash of an EmberMesh image leaves them alone. Another
   firmware's UF2 may not: it can erase or reformat them, so use [`flash --foreign`](#flashing-other-firmware-foreign-images)
@@ -81,7 +87,8 @@ check. The stock RAK bootloader reports the same identity on a RAK3401 and a RAK
 two the board name and `--serial` are the only guard: `rak` is the RAK3401, and the RAK4631 is
 `rak4631`. For the Heltec T1 (`t1`) and T096 (`t096`) a bootloader that names its board is
 checked (a T1 id is refused for the T096 and the other way round), but one that only says
-"Heltec" is accepted for both. Without `--serial` it lists the attached serials and stops. The serial is the one in the
+"Heltec" is accepted for both. Without `--serial`, in a script or CI (no terminal), it lists the attached serials and
+stops; in a terminal it offers the [board picker](#the-board-picker). The serial is the one in the
 board's `/dev/serial/by-id/usb-EmberMesh_*_<SERIAL>-if00` name (or in its UF2 drive name,
 `/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`, if it is already in the bootloader).
 
@@ -93,6 +100,85 @@ in `fw-nrf/out/` first. For the nRF54L15 the same command runs `elf-guard.py` an
 `tools/nrf54-flash.sh` (see [XIAO nRF54L15](#xiao-nrf54l15-swd)); back up first.
 
 To do it by hand, follow the steps below.
+
+### The board picker
+
+In a terminal, `flash`, `backup`, `restore` and `recover` without `--serial` list the boards that are
+plugged in and ask which one. The list names each board by its USB serial (nRF52840), probe selector
+`VID:PID:SERIAL` (nRF54L15) or MAC (ESP32-S3), with its `/dev/serial/by-id` name, never a
+`/dev/ttyACMn`. Only boards of the chip of the `<board>` you typed are numbered; the rest are listed
+under "Not offered" with the reason, and so are serial ports xtask does not know (stock firmware,
+ZephCore). With exactly one match it is still shown and you confirm it. Before anything is written
+the summary names the board you typed, the serial or MAC and what USB says it is (for `restore` and `recover`, also the backup directory, and for `recover` how far it erases), and asks
+`Proceed? [y/N]`; anything but `y` stops with nothing written. `q` quits at any prompt.
+
+```
+$ cargo xtask flash xiao companion
+Boards found for xiao-nrf52840:
+  1) 0123456789ABCDEF  EmberMesh Companion, EmberMesh firmware running
+       type: nRF52840, board type unknown (USB cannot tell it)
+       port: /dev/serial/by-id/usb-EmberMesh_EmberMesh_Companion_0123456789ABCDEF-if00
+Not offered:
+  - AA:BB:CC:DD:EE:01  USB JTAG/serial debug unit (ESP32-S3): not a xiao-nrf52840 board
+Only one matching board is connected.
+About to flash companion (xiao_nrf52840_companion):
+  board     xiao-nrf52840 (nRF52840)
+  serial    0123456789ABCDEF
+  detected  EmberMesh Companion, EmberMesh firmware running; nRF52840, board type unknown (USB cannot tell it)
+  port      /dev/serial/by-id/usb-EmberMesh_EmberMesh_Companion_0123456789ABCDEF-if00
+  note      USB cannot tell the board type; `xiao-nrf52840` is what you named, so check it is right
+Proceed? [y/N]
+```
+
+What xtask can tell, from the USB ids and strings alone (it opens no port): EmberMesh firmware on an
+nRF52840 board (`2fe3`, manufacturer `EmberMesh`) or the Adafruit UF2 bootloader (`239a`, product "nRF UF2", and its drive present) is an
+nRF52840 board; the XIAO's CMSIS-DAP probe (`2886:0066`, "nrf54") is an nRF54L15 (`xiao54` or
+`xiao54lr`); the chip's own USB-Serial-JTAG port (`303a:1001`) is an ESP32-S3 (XIAO ESP32-S3,
+RAK3112 or T-Deck). None of these says which board it is, so the type shows as unknown and the board
+is the one you named: check the serial is that board's. The picker never offers the xiao54 default
+probe for `xiao54lr`. For `xiao54` the default probe is a numbered choice, and it is what is used
+when no probe is found, as before. With no terminal, or with `CI` or `EMBERMESH_NO_PROMPT` set to
+any non-empty value, nothing is asked and nothing changes: `--serial` is required as above. Set
+`EMBERMESH_NO_PROMPT=1` to keep the commands (and bare `cargo xtask`) scriptable from a terminal.
+
+### Build and flash from a menu
+
+`cargo xtask` with no arguments in a terminal (it used to print the usage; `cargo xtask help` still
+does) or `cargo xtask menu` asks for the board, its type,
+the role and the build, then builds and flashes through the same code as `cargo xtask build` and
+`cargo xtask flash`, after one summary and `[y/N]`. Without a terminal, `cargo xtask` prints the
+usage as before and `menu` is an error. It offers node images only (no foreign files, `maint` or
+`wipe`, bench variants, `--backup`, `--erase-data`, or bootloader options). The nRF54L15 can be built
+as the release or the DEV variant (flagged). An ESP32-S3 build is signed or not by `EM_OTA_PUBKEY`;
+without it the summary says `DEV, UNSIGNED` and warns that it accepts unsigned updates; with it, it
+says the image is signed with that key, and a stand-in or throwaway key is not for a node in use. The
+summary also reminds you that an ESP32-S3 node running another image needs `cargo xtask backup`
+and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, RAK4631, T-Deck, the Heltec WiFi LoRa 32 boards, T1000-E) say so, and the LR2021 carrier's, which
+are built but not released, say that.
+
+```
+$ cargo xtask
+Connected boards:
+  1) 0123456789ABCDEF  EmberMesh Companion, EmberMesh firmware running
+  ...
+Which board? [1-2, q to quit] 1
+USB shows a nRF52840; which board is it?
+  1) xiao-nrf52840
+  ...
+Board type? [1-6, q to quit] 1
+Roles for xiao-nrf52840:
+  1) repeater
+  2) companion
+  ...
+Role? [1-6, q to quit] 2
+Build:
+  1) release
+About to build and flash companion (xiao_nrf52840_companion):
+  ...
+Build, then write it to this board? [y/N] y
+```
+
+A node that runs another firmware still needs the existing steps (`--backup`, `--foreign`).
 
 ### 1. Enter the bootloader
 
@@ -155,7 +241,7 @@ cargo xtask recover <board> --serial <SERIAL> <dir>
 ```
 
 `<board>` is `xiao`, `t1`, `rak` or `techo` (the long names from `cargo xtask list` work too).
-`--serial` is required and the board is never guessed. Find the serial as described in
+`--serial` is required (in a terminal, without it you get the [board picker](#the-board-picker)) and the board is never guessed. Find the serial as described in
 [The quick way](#the-quick-way-cargo-xtask-flash). `<dir>` is the backup directory, for example
 `~/em-backup/xiao`.
 
@@ -311,6 +397,11 @@ run's safety backup (`<dir>.before-*`) may hold the app too.
 - **Going back with a downloaded UF2.** `--image <stock ZephCore UF2>` has not been tested on
   hardware. The reliable way to return to stock ZephCore is a backup of it taken before you flash
   EmberMesh.
+- **The GDFU bootloader (these tools untested with it).** The tools do not install, back up specially or
+  recognise it. On a board that already has it, the bootloader's version (`gdfu-...`) cannot be
+  compared with OTAFIX's, so the web flasher's OTAFIX bootloader install refuses it; that is the safe
+  outcome, nothing is written. Backup, flash and restore go through the UF2 drive as before, and
+  are as safe as the GDFU bootloader's own UF2 mode (see [ota.md](ota.md#nrf52840-with-the-gdfu-bootloader)).
 - **ESP32-S3.** These nRF52840 steps do not apply to ESP32-S3 boards. They have their own commands:
   see [ESP32-S3 backup, restore and recover](#esp32-s3-backup-restore-and-recover).
 - **No whole-chip erase.** The firmware keeps identity, settings and bonds outside the app area,
@@ -347,8 +438,8 @@ once on first boot if needed, without an erase, which costs one extra reset.
 
 ## RAK4631 (untested)
 
-No one has run the RAK4631 images on hardware. They are for development and test: `cargo xtask build`
-makes them, and releases never include them. Flash one as any nRF52840 board, with the full board
+No one has run the RAK4631 images on hardware. They are released, marked Untested, so expect bugs
+and please report what you find. `cargo xtask build` makes them too. Flash one as any nRF52840 board, with the full board
 name (the app base is `0x26000`):
 
 ```sh
@@ -368,8 +459,9 @@ cargo xtask flash rak4631 sensor --serial <SERIAL>
 
 ## Seeed T1000-E (untested)
 
-No one has run the T1000-E images on hardware. They are for development and test: `cargo xtask build`
-makes them, and releases never include them. The board has an nRF52840, an LR1110 radio and an
+No one has run the T1000-E images on hardware. The companion and repeater are released, marked
+Untested, so expect bugs and please report what you find; `cargo xtask build` makes them too. The
+`bringup_t1000e` image is dev only and never released. The board has an nRF52840, an LR1110 radio and an
 AG3335 GPS, and no screen. Its bootloader is the Adafruit UF2 bootloader with SoftDevice S140
 7.3.0, so the app base is `0x27000`, as on the XIAO. Flash with the full board name or the alias
 `t1000e`:
@@ -380,7 +472,7 @@ cargo xtask flash t1000e repeater --serial <SERIAL>
 ```
 
 On new hardware, flash `bringup_t1000e` first (it never transmits) and check its radio, GPS and
-battery output before you flash a node image. It is added separately: check `cargo xtask list`.
+battery output before you flash a node image.
 
 - **Enter the bootloader by serial, not by the button.** Use the 1200-baud touch or `start dfu`
   (see [Enter the bootloader](#1-enter-the-bootloader)). Holding the button while you plug the
@@ -606,23 +698,37 @@ A locked SWD port needs a power cycle before an erase-all works.
 
 ## ESP32-S3 (XIAO ESP32-S3 and RAK3112)
 
-Two boards, one tool. You flash over the chip's USB-Serial-JTAG port with `espflash`, through
-`cargo xtask`. Nothing needs a debug probe or a bootloader drive.
+Several boards, one tool (the T-Deck and the Heltec WiFi LoRa 32 boards are listed below with them).
+You flash over the chip's USB-Serial-JTAG port with `espflash`, through `cargo xtask`. The Heltec V3
+is the exception: its USB port is a CP2102 bridge (see [its section](#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port)).
+Nothing needs a debug probe or a bootloader drive.
 
 - **Seeed XIAO ESP32-S3 + Wio-SX1262** (8 MB flash) is the release board. Roles: `companion`,
   `repeater`, `room_server`, `sensor`, `kiss`, the uplink images `repeater-uplink` and
   `room-server-uplink` (their files are `xiao_esp32s3_repeater_uplink` and
   `xiao_esp32s3_room_server_uplink`), `observer`, and the bridge images `repeater-bridge-rs232` and
   `repeater-bridge-espnow` (`xiao_esp32s3_repeater_bridge_rs232` and
-  `xiao_esp32s3_repeater_bridge_espnow`). All are released ([bridges.md](bridges.md)).
+  `xiao_esp32s3_repeater_bridge_espnow`). All but the bridge images are released; the bridge images are not yet collected into releases ([bridges.md](bridges.md)).
 - **RAK3112** (16 MB flash; it is the module on the RAK3312 core) has `repeater`, `room_server`,
-  `sensor`, `kiss`, the two uplink images, the two bridge images and `observer`, and no companion. Its images are for development and test. They are built but
-  never released until they have been soaked. Do not put them on a node you rely on.
+  `sensor`, `kiss`, the two uplink images, the two bridge images, `observer` and `companion` (BLE,
+  with the companion's WiFi as on the XIAO; untested on hardware). Its images are released, marked Untested: not soaked yet, so do not put one on a node you rely on.
+- **LilyGo T-Deck** (`lilygo-tdeck`, alias `tdeck`; 16 MB flash, the RAK3112's partition table)
+  has one image, `companion` (`lilygo_tdeck_companion`), with the on-device UI. It is released,
+  marked Untested. Flash it over USB with `cargo xtask`. A release also publishes a signed
+  `lilygo_tdeck_companion.ota`, which the device's own Firmware update app installs (web upload, a URL,
+  Bluetooth or its live hotspot; see [ota.md](ota.md#lilygo-t-deck)).
+- **Heltec WiFi LoRa 32 V3, V4 and V4-R8** (`heltec-v3`, `heltec-v4`, `heltec-v4r8`; aliases `hv3`,
+  `hv4`, `hv4r8`) have `companion`, `repeater`, `room_server`, `sensor`, `kiss` and `observer`. Their
+  images are released, marked Untested. They run headless: the display stays off. There is no light
+  sleep, no GPS and no uplink or bridge image. The companion has BLE only on the V3 and V4 and also
+  the companion's WiFi on the V4-R8. The V3 has 8 MB flash and no PSRAM, the V4 16 MB and 2 MB PSRAM,
+  the V4-R8 16 MB and 8 MB PSRAM. The V3 has its own partition table (ZephCore's V3 offsets), the
+  V4 and V4-R8 the RAK3112's.
 
 A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
 room server, their `_uplink` images, the bridge images and the observer (for [OTA updates](ota.md)). The
-RAK3112 images are not published. To flash
+RAK3112 images are released too, marked Untested. To flash
 with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
 in `fw-esp/out/`.
 
@@ -655,6 +761,62 @@ ZephCore XIAO companion uses the native USB port instead. **Hold the BOOT button
 board in** (or send `start dfu` on its console). The ROM loader then shows the port, and you run the
 command again.
 
+#### Heltec WiFi LoRa 32 V3 (`heltec-v3`, CP2102 port)
+
+The V3 has no USB-Serial-JTAG port: its USB connector goes through a CP2102 USB-UART bridge, whose
+`/dev/serial/by-id` name carries no MAC. Give both `--serial` (the MAC) and `--port` (the bridge's
+by-id path); `--port` is refused for every other board. Never use `/dev/ttyUSBn`. Without both
+options the command stops before it touches anything.
+
+```sh
+ls /dev/serial/by-id/
+# usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
+cargo xtask flash hv3 repeater --serial AA:BB:CC:DD:EE:FF \
+  --port /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
+```
+
+xtask opens only that port (opening a bridge's port resets the board behind it, so it never lists
+or tries others). It must be a CP210x name in `/dev/serial/by-id` that leads to a serial device. The
+MAC is checked once the chip answers: a different MAC, flash size (the V3 has 8 MB) or PSRAM stops
+the job before anything is read or written, and the board is reset. Many CP2102s report the same USB
+serial (`0001`), so with two V3s plugged in, unplug one. Transfers run at 921600 baud. After a
+refusal the board is reset into its firmware.
+
+On the V3 the same USB port is the wired link of the running firmware, at 115200 baud: the KISS
+modem, the repeater and room-server console, and the companion's USB frames all use it.
+
+**Moving a V3 from ZephCore.** EmberMesh's V3 keeps its bond store and `/lfs` at `0x79C000` and
+`0x7A0000`, where ZephCore's V3 keeps them, so a node flashed in place from ZephCore keeps `/lfs`
+(identity, prefs, contacts), as a XIAO ESP32-S3 does. These offsets are checked against ZephCore's V3
+partition map; the round trip itself has not been run on a V3 yet, so back the node up first.
+Flashing a node that runs another firmware needs `--backup <dir>` (see [Flash](#flash)). The V3's
+table is not the XIAO ESP32-S3's: xtask refuses a XIAO image on a V3 node and a V3 image on a XIAO
+node, backup or not.
+
+The Heltec V3, V4 and V4-R8 are also checked against the chip's eFuse: a V3 has no embedded PSRAM, a
+V4 has 2 MB quad PSRAM and a V4-R8 has 8 MB octal PSRAM. Another reading stops the job and names the
+board the chip looks like; a reading that fails only warns.
+
+#### Heltec WiFi LoRa 32 V4 and V4-R8
+
+Both boards use the chip's USB-Serial-JTAG port, so they are found by `--serial <MAC>` alone, like the
+XIAO. Do not give `--port`.
+
+```sh
+cargo xtask build hv4 repeater
+cargo xtask flash hv4 repeater --serial AA:BB:CC:DD:EE:FF
+```
+
+- **One V4 image fits the V4.2 and the V4.3.** The node reads its front-end module at boot and drives
+  the one it has (GC1109 on the V4.2, KCT8103L on the V4.3). The V4-R8 always has the KCT8103L.
+- **Do not mix the V4 and the V4-R8.** Their pin maps differ: the R8's GPIO33 to GPIO37 are its octal
+  PSRAM. xtask refuses the other board's image (by its name and by the board marker in a node that
+  already runs EmberMesh) and checks the chip's PSRAM eFuse before it writes. If a wrong image does
+  get onto a chip, it halts at boot and prints the reason on the USB-Serial-JTAG port (a V3 shows
+  nothing, as its port is behind the bridge). Flash the right image.
+- **Transmit power.** A new V4 or V4-R8 starts at 10 dBm and `set tx` stops at 22 dBm, about 28 dBm
+  out of the front end. Test at low power. See [differences.md](differences.md#boards).
+
 ### Flash
 
 ```sh
@@ -666,11 +828,13 @@ cargo xtask flash xiaos3 repeater --serial AA:BB:CC:DD:EE:FF
 `espflash` writes its own second-stage bootloader. To flash an ELF by path:
 `cargo xtask flash xiaos3 --image <elf> --serial <MAC>`. Before it writes, xtask checks that:
 
-- the file is an Xtensa ELF and its name starts with the board's prefix (`xiao_esp32s3_` or
-  `rak3112_`), so an image for the other board is refused;
+- the file is an Xtensa ELF and its name starts with the board's prefix (`xiao_esp32s3_`,
+  `rak3112_`, `lilygo_tdeck_`, `heltec_v3_`, `heltec_v4_` or `heltec_v4r8_`), so an image for another board is refused;
 - the partition CSV puts the bond store and `/lfs` where the board's backup layout has them;
 - the board is the one `--serial` names (see above);
-- the node already runs an image of this layout, or you gave `--backup`.
+- the node already runs an image of this layout, or you gave `--backup`;
+- on a node of ours, the app it runs is not marked for another board, and its partition table is
+  not another board's (a XIAO ESP32-S3 node's table is refused for a Heltec V3 image).
 
 It ends with `flash ok`, and the node restarts into the new firmware.
 
@@ -679,6 +843,91 @@ It ends with `flash ok`, and the node restarts into the new firmware.
 image into `ota_0`. The first USB flash of a node that has the older, one-slot table installs the
 new table and blanks `otadata`; the node's `/lfs` and BLE bonds are not touched. After that the node
 can take [OTA updates](ota.md), which write into the slot that is not running.
+
+**The T-Deck's first flash.** A T-Deck as shipped runs LilyGo's Launcher (or another firmware it
+started), which keeps its own data where EmberMesh puts the bond store and `/lfs`. Back it up,
+then flash with that backup and `--erase-data` (which gives the node a new identity):
+
+```sh
+cargo xtask backup lilygo-tdeck --serial AA:BB:CC:DD:EE:FF tdeck-backup
+cargo xtask build lilygo-tdeck companion
+cargo xtask flash lilygo-tdeck companion --serial AA:BB:CC:DD:EE:FF --erase-data --backup tdeck-backup
+```
+
+The node then boots with no radio preset and does not transmit until you `set radio` and reboot.
+To put the old firmware back, `cargo xtask restore lilygo-tdeck --serial AA:BB:CC:DD:EE:FF
+tdeck-backup` writes the backup's whole flash. The display shares the SPI bus with the radio,
+so an image for another board must never run on it (the name check above refuses one).
+
+**T-Deck or RAK3112?** The two boards have the same flash size and partition table, so the table
+check cannot tell their nodes apart. The T-Deck images name the board in their app descriptor
+(project name `embermesh-tdeck-companion`; T-Deck images built before the descriptor carried the
+firmware version say `lilygo-tdeck`, and xtask takes either as a T-Deck). On a node of either
+board that runs an EmberMesh image, xtask reads the descriptor of the app the bootloader starts
+(the slot `otadata` selects, or `ota_0` when `otadata` is blank); an image in the other slot does
+not count.
+
+- `flash`: an image for another board onto a node whose app names the T-Deck is refused, with
+  or without `--backup`. A T-Deck image onto a node of ours whose app is not marked needs
+  `--backup`, a current backup of that node, as for a foreign image.
+- `backup` (and the safety backup `restore` takes): a node whose app names the T-Deck is read
+  only as `lilygo-tdeck`. An unmarked node of ours is read as `lilygo-tdeck` only if its app
+  carries the T-Deck's name (`LilyGo T-Deck`, in every T-Deck image), else it is a RAK3112. A node
+  with a foreign image is read as the board you name.
+
+#### The T-Deck's microSD card
+
+The T-Deck companion keeps its message history, contacts and channels on a microSD card, if one
+is in the slot and you allow it.
+
+- **FAT32 only** (FAT16 also works). exFAT, the format of most cards over 32 GB, is not read: the
+  device says the card is not FAT32. Format such a card as FAT32 on a computer (on Windows over
+  32 GB this needs a FAT32 tool). The device never formats a card.
+- **Put the card in with the power off.** The card is looked for at boot (and every 10 s while
+  the slot is empty); a card that stops answering is looked for every 2 s.
+- **First use:** the device asks once ("Use this card?"). Only then does it create `EMBER/` (a
+  `README.TXT` and one folder per node identity). It never touches other files on the card,
+  except `BACKUPS/` at the root.
+- **Key loss:** the folder is encrypted with a key that comes from the node's private key. If the
+  node is reset (`erase`, `--erase-data`) or gets another identity, the folder can never be read
+  again, by anyone. Make backups. A folder from another identity is left alone; the Storage screen
+  offers to delete such folders.
+- **Card almost full:** the device warns at 80% full and deletes its oldest message history (in
+  1 MiB pieces) at 90%.
+
+**Backups.** Storage screen, "Back up now" (the node key is included only if you switch "Include
+node key" on). The device shows an 8-word passphrase once and asks for words 3 and 7; it is not
+stored anywhere, so write it down. The backup is `BACKUPS/BACKUPnn.AGE` at the card root, an
+[age](https://age-encryption.org) file. On a computer, with the card in a reader:
+
+```sh
+age -d -o backup.jsonl BACKUP01.AGE     # or: rage -d -o backup.jsonl BACKUP01.AGE
+```
+
+Both ask for the passphrase (the words joined with `-`, as shown). `backup.jsonl` has one JSON
+object per line: `meta` (node name, public key, firmware), `identity` (only if you included the
+node key: its 64-byte private key in hex, the value `set prv.key` takes), then every `contact`,
+`channel` (with its secret), `message`, `delivery` and `read` line. A backup with the node key
+or with channels holds secrets: keep the decrypted file private.
+
+Data on the card that fails to authenticate (damaged, or changed on a computer) does not stop a
+backup. It is left out, and a `damaged` line says what was skipped, where it would have been:
+
+```json
+{"type":"damaged","what":"contacts","from":3,"to":4}
+{"type":"damaged","what":"messages","segment":7,"from":120,"to":122}
+```
+
+`what` is `contacts`, `channels` or `messages`. For contacts and channels, `from` and `to` (not
+included) count 472-byte pieces of that list; contacts or channels that lie partly in a skipped
+piece are left out. For messages they count journal entries in the journal file numbered
+`segment`. The Storage screen also says that some stored data is damaged.
+
+**The transition.** A T-Deck that runs a T-Deck image built before the marker reads as unmarked:
+back it up (`cargo xtask backup lilygo-tdeck ...`; its image carries the T-Deck's name), then flash
+with `--backup` once. From then on its app is marked. If a gate stops a board you cannot otherwise
+flash, `cargo xtask recover <board> --serial <MAC> <backup>` writes a verified backup of that
+very node back, whole.
 
 **A node that runs another image needs a backup.** If the node has no EmberMesh partition table, or
 its bond store and `/lfs` sit elsewhere, it runs a "foreign" image: stock ZephCore, Arduino
@@ -755,6 +1004,11 @@ and broker settings; a repeater keeps its identity.
   reset as the nRF UF2 bootloader has.
 - `poweroff` is deep sleep. The XIAO wakes on its user button. The RAK3112 has no button, so it
   needs EN/RESET or a power cycle to wake.
+- A repeater, room server or sensor with `powersaving on` sleeps between events once its awake
+  window (10 minutes after boot, a button press or typed console input) has run out, and while no
+  USB host is on the bus. Flashing and the console are not affected while a host is attached; if
+  you plug a cable into a sleeping node and the host fails to see it, replug the cable, press the
+  XIAO's button or reset the board ([Light sleep](differences.md#esp32-s3-light-sleep)).
 
 ## Encrypted backup files (`backup-seal`, `backup-open`)
 
@@ -828,7 +1082,10 @@ In order, it:
    `bond.bin` and `lfs.bin`). Nothing touches the board before this passes;
 2. takes a safety backup of the board as it is now into `<dir>.before-<UTC>` next to the backup, or
    into `--safety-backup <dir>`. If this fails, nothing is changed;
-3. writes `full.bin` at address 0 and reads it back, comparing SHA-256;
+3. writes `full.bin` and reads it back, comparing SHA-256. The image is not sent in one piece:
+   long runs of erased flash (`0xFF`) are erased, and the rest is written in chunks of at most
+   512 KiB, each printed as `step N of M: written 0x...`. The result is the same image,
+   byte for byte, including `otadata` and both app slots;
 4. resets the board.
 
 The board then runs the firmware that was in the backup, with its data. This is how you go back to
@@ -839,8 +1096,14 @@ the partition table on the chip first and refuses if the node runs a foreign lay
 backup's windows would then not be this node's bond store and `/lfs`. Use a full restore or
 `recover` in that case. The safety backup is taken first either way.
 
-If a write does not read back, `restore` stops and says so. Run the same command again to finish.
-The board as it was is in the safety backup.
+If a write does not read back, `restore` stops and says so. If a step fails (for example
+`Timeout while running FlashDeflData`), the error names the step and the address range that may
+not be written (`Flash from 0x... to 0x... may not be written`); everything below it is. The flash
+now holds a mix of old and new data and the chip stays in its ROM loader: do not reset or unplug
+the board. Run the same command again to finish: it writes the whole image again, and takes a new safety backup. The board
+as it was is in the first safety backup. (A single write of the whole 16 MB image stopped with that timeout on the RAK3112. The cause is
+not confirmed and this fix has not been verified on hardware yet; it likely comes from how
+`espflash` times the deflate blocks of the long erased tail, which the chunked restore avoids.)
 
 Restore also stops, with nothing written, when:
 
@@ -858,7 +1121,7 @@ Restore also stops, with nothing written, when:
 cargo xtask recover xiaos3 --serial AA:BB:CC:DD:EE:FF ~/em-backup/xiaos3
 ```
 
-It erases the whole flash, writes `full.bin`, reads all of it back and compares, then resets. It
+It erases the whole flash, writes `full.bin` (in the same steps as `restore`, minus the erases, which the whole-flash erase made redundant), reads all of it back and compares, then resets. It
 is the only command that erases the whole flash. For a backup of the same node it takes no safety
 backup, so run `backup` first if the board still answers. With `--clone-identity`, a backup of
 another node is accepted and the board is backed up first, as in `restore`. If the board does not answer, hold
@@ -983,6 +1246,7 @@ write goes on. Do not look for a way around a refusal; get the right file instea
 | `E_ESP_SECURE_BOOT` | The app of a merged image carries a secure-boot signature block. EmberMesh's releases are not signed, so the layout of the web flasher refuses it instead of cutting the signature off |
 | `E_ESP_NODE_TABLE` | An app `.bin`, but the node's partition table is missing, invalid or EmberMesh's own, so there is no slot for it. Use the `-merged.bin` |
 | `E_ESP_APP_SLOT_SIZE` | The app is larger than its slot |
+| `E_ESP_OTHER_BOARD` | The node runs an EmberMesh image marked for another board (its app descriptor names that board, for example `embermesh-tdeck-companion`) that shares this board's partition table. An image for this board would drive the other board's pins. Flash the other board's image, or use that board's name. Refused with or without a backup |
 | `E_UF2_MALFORMED` | A bad UF2 file (magic, block size, alignment, numbering or duplicate blocks) |
 | `E_UF2_FAMILY` | A UF2 block that is not for the nRF52840 |
 | `E_UF2_BASE` | The lowest address is not the board's app base. The file is for another bootloader layout or board |
@@ -1050,4 +1314,5 @@ value and the console warns about it at every boot.
 
 The default BLE PIN is 123456. Change it from the app if the node is in a place others can reach.
 
-Next: [cli.md](cli.md) for every command.
+Next: [cli.md](cli.md) for every command, or [Set up a node](guides/setup.md) for the whole path
+from a new board to the phone app.

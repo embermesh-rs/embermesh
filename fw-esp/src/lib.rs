@@ -1,4 +1,5 @@
-//! EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112).
+//! EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112,
+//! LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8).
 //!
 //! The chip layer lives in [`chip`], the board descriptions in [`board`] and [`boards`]; one
 //! binary per board and role calls [`firmware!`]. Shared code branches on [`board::BoardSpec`]
@@ -7,19 +8,31 @@
 //! # Boot order
 //!
 //! The entry point of [`firmware!`] calls [`early_init`]: (1) the HAL, the reset reason and the
-//! unclean-boot marker, the board (rails and LEDs parked), the heap (the PSRAM first in the
-//! `psram` builds, then the internal regions), the logger; then the
-//! esp-rtos scheduler and the thread executor, which runs [`run`]: (2) the flash windows and the
-//! OTA boot check (a new image that keeps crashing is reverted), then the fault console after
-//! repeated unclean boots, (3) the USB-Serial-JTAG link and the watchdog (fed by the boot steps
-//! from here on), (4) the entropy source and its confirmation, (5) the stores, (6) the radio, (7)
-//! the retained wall clock, (8) the role boot, (9) the radio service on its interrupt executor,
+//! unclean-boot marker, the embedded PSRAM guard (`chip::efuse`: before any board pin is taken),
+//! the board (rails and LEDs parked), the heap (the PSRAM first in the `psram` builds, then the
+//! internal regions), the logger; then the esp-rtos scheduler and the thread executor, which runs
+//! [`run`]: (2) the flash windows and the OTA boot check (a new image that keeps crashing is
+//! reverted), then the fault console after repeated unclean boots, (3) the wired link
+//! (USB-Serial-JTAG or UART0) and the watchdog (fed by the boot steps from here on), (4) the
+//! entropy source and its confirmation, (5) the stores, (6) the radio, (7) the retained wall
+//! clock, (8) the role boot, (9) the radio service on its interrupt executor,
 //! (10) BLE (companion), the OTA hotspot (companion, repeater, room server in their OTA mode,
 //! feature `ota-ap`), the companion's WiFi station and TCP port after BLE (feature
 //! `companion-wifi`, see [`net::wifi::companion_station_wanted`]) or the broker uplink on its
 //! own thread (observer; repeater and room server with `uplink.enable on`; feature `wifi`; see
-//! [`net_wanted`]), (11) the board task (takes the
+//! [`net_wanted`]), the T-Deck's on-demand WiFi handed to its manager, which starts nothing until
+//! asked (feature `handheld-ota`, see [`handheld::wifi`]), (11) the board task (takes the
 //! watchdog over, gated on the mesh loop; healthy-run mark) and the LED task, (12) the mesh loop.
+//!
+//! With feature `tdeck-ui` (the LilyGo T-Deck companion) the radio shares SPI2 with the display
+//! (`chip::shared_spi`). The display task starts in step (6), as soon as the radio's build has
+//! set up the shared bus: it waits until the peripheral rail has been up for
+//! `tdeck::POWER_SETTLE_MS`, puts the microSD card into SPI mode (`tdeck::wake_card_once`) and
+//! draws the boot splash; the boot waits for that first frame (at most
+//! `tdeck::FIRST_FRAME_WAIT_MS`) before the role boots, so the splash is drawn at full speed. Step (9) waits the same way (the card is woken
+//! once, by whichever comes first), and the input and storage tasks start right after the radio
+//! service. The storage task reads its rollback counters (`/sd_ctr`) from the store at
+//! step (5); the mesh loop writes them back (`Hooks::take_platform_file`).
 //!
 //! # OTA mode
 //!
@@ -50,12 +63,42 @@ pub mod boards;
 #[cfg(any(feature = "rs232-bridge", feature = "espnow-bridge"))]
 pub mod bridge;
 pub mod chip;
+// The handheld's on-demand WiFi (the T-Deck).
+#[cfg(feature = "handheld-ota")]
+pub mod handheld;
 #[cfg(feature = "net")]
 pub mod net;
+// Automatic light sleep (feature `light-sleep`).
+#[cfg(feature = "light-sleep")]
+pub mod power;
 pub mod pure;
 // coex-spike: the throwaway BLE + WiFi coexistence spike.
 #[cfg(feature = "coex-spike")]
 pub mod spike;
+#[cfg(feature = "tdeck-ui")]
+pub mod tdeck;
+// The T-Deck companion: no WiFi station of the uplink's or the XIAO companion's, no bridge, and
+// no OTA hotspot (`ota-ap`): `handheld-ota` does not enable it.
+#[cfg(all(
+    feature = "tdeck-ui",
+    any(
+        feature = "ota-ap",
+        feature = "wifi-station",
+        feature = "companion-wifi",
+        feature = "coex-spike",
+        feature = "rs232-bridge",
+        feature = "espnow-bridge"
+    )
+))]
+compile_error!(
+    "feature `tdeck-ui` does not go with `ota-ap`, `wifi`, `companion-wifi`, `coex-spike` or a bridge"
+);
+// `start ota` opens the live hotspot and replies with its key, so it must come only from a local
+// link: the USB console or the app over Bluetooth. A mesh contact is refused by the CLI itself
+// (`embermesh/handheld-cli`); the companion's TCP link has no authentication, so it is left out
+// altogether (`tdeck-ui` excludes it as well).
+#[cfg(all(feature = "handheld-hotspot", feature = "companion-wifi"))]
+compile_error!("feature `handheld-hotspot` does not go with `companion-wifi`");
 // coex-spike: the MbedTLS profile is chosen by exactly one feature (see Cargo.toml).
 #[cfg(all(
     feature = "coex-spike",
@@ -141,6 +184,31 @@ pub use embermesh::roles::observer::ObserverRole;
 pub use embermesh::roles::repeater::RepeaterRole;
 pub use embermesh::roles::room::RoomServerRole;
 pub use embermesh::roles::sensor::SensorRole;
+
+/// The board the `tdeck-ui` images are for: their app descriptor names it
+/// ([`TDECK_PROJECT_NAME`]), so only a T-Deck binary may be built with the feature (checked in
+/// [`firmware!`]).
+#[cfg(feature = "tdeck-ui")]
+#[doc(hidden)]
+pub const TDECK_BOARD_NAME: &str = embermesh::ota_image::BOARD_LILYGO_TDECK;
+
+/// Whether `a` and `b` are the same string, at compile time (for the check above).
+#[cfg(feature = "tdeck-ui")]
+#[doc(hidden)]
+pub const fn same_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// Firmware version string reported by `ver`.
 pub const FIRMWARE_VERSION: &str = embermesh::version::FIRMWARE_VERSION;
@@ -347,6 +415,82 @@ pub fn companion_link() -> CompanionLinkT {
 /// The hardware entropy source in its cell.
 pub(crate) static RNG: RngCell<EspEntropy> = RngCell::new();
 
+/// The app descriptor's project name of the T-Deck images (feature `tdeck-ui`, the companion
+/// only). It names the board, because the RAK3112 has the same partition table: `cargo xtask`
+/// reads it from a node to tell the two apart (`TDECK_PROJECT` in xtask, which also accepts the
+/// older `lilygo-tdeck`).
+pub const TDECK_PROJECT_NAME: &str = pure::board_hw::TDECK_NAMES.companion;
+
+/// The app descriptor's project name for the role this image is built as on `spec`'s board.
+///
+/// A board with a marker ([`BoardSpec::marker`]: the T-Deck, the Heltec V4 and V4-R8, which share
+/// a partition table with another board, and the Heltec V3) names itself, `embermesh-<alias>-<role>`, so a flasher
+/// can tell its images apart. Those boards have no uplink or bridge images (`cargo xtask` builds
+/// none, and the longest such name would not fit); a build of one for checks carries the plain
+/// role's name, which still names the right board. Every other board's image is
+/// `embermesh-<role>`, with the role as `cargo xtask` names it (the descriptor field holds 31
+/// bytes, so the two bridge images are `embermesh-bridge-rs232` and `embermesh-bridge-espnow`).
+/// The uplink and bridge images share a binary with the plain role: their features tell them
+/// apart.
+pub const fn project_name(spec: &BoardSpec, kind: RoleKind) -> &'static str {
+    if let Some(n) = spec.marker {
+        return match kind {
+            RoleKind::Companion => n.companion,
+            RoleKind::Repeater => n.repeater,
+            RoleKind::RoomServer => n.room_server,
+            RoleKind::Sensor => n.sensor,
+            RoleKind::KissModem => n.kiss,
+            RoleKind::Observer => n.observer,
+        };
+    }
+    match kind {
+        RoleKind::Companion => "embermesh-companion",
+        RoleKind::Repeater if cfg!(feature = "espnow-bridge") => "embermesh-bridge-espnow",
+        RoleKind::Repeater if cfg!(feature = "rs232-bridge") => "embermesh-bridge-rs232",
+        RoleKind::Repeater if cfg!(feature = "wifi-station") => "embermesh-repeater-uplink",
+        RoleKind::Repeater => "embermesh-repeater",
+        RoleKind::RoomServer if cfg!(feature = "wifi-station") => "embermesh-room-server-uplink",
+        RoleKind::RoomServer => "embermesh-room-server",
+        RoleKind::Sensor => "embermesh-sensor",
+        RoleKind::KissModem => "embermesh-kiss",
+        RoleKind::Observer => "embermesh-observer",
+    }
+}
+
+/// Emits the ESP-IDF app descriptor (`esp_app_desc_t`) of an EmberMesh image: the firmware
+/// version from `embermesh::version` (what `ver` reports, without the `v`), `$name` as the
+/// project name, and the build date and time from `SOURCE_DATE_EPOCH` (else the build time), so a
+/// flasher, `esptool image_info` or an OTA tool can tell what an image is. Fails the build when
+/// a string does not fit its field (version and project name 31 bytes, date and time 15).
+#[macro_export]
+macro_rules! app_desc {
+    ($name:expr) => {
+        const _: () = {
+            assert!(
+                $crate::APP_DESC_VERSION.len() < 32,
+                "app descriptor version is too long"
+            );
+            assert!($name.len() < 32, "app descriptor project name is too long");
+            assert!(!$name.is_empty(), "app descriptor project name is empty");
+        };
+        $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!(
+            $crate::APP_DESC_VERSION,
+            $name,
+            env!("EM_BUILD_ISO_TIME"),
+            env!("EM_BUILD_ISO_DATE"),
+            $crate::reexport::esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
+            $crate::reexport::esp_bootloader_esp_idf::MMU_PAGE_SIZE,
+            0,
+            u16::MAX,
+            $crate::reexport::esp_bootloader_esp_idf::SECURE_VERSION
+        );
+    };
+}
+
+/// The app descriptor's `version`: the firmware version, `1.19.0.1`.
+#[doc(hidden)]
+pub const APP_DESC_VERSION: &str = embermesh::version::VERSION;
+
 /// Re-exports the generated `main` of [`firmware!`] needs.
 #[doc(hidden)]
 pub mod reexport {
@@ -355,8 +499,12 @@ pub mod reexport {
     pub use esp_hal;
     pub use esp_rtos;
     pub use static_cell::{ConstStaticCell, StaticCell};
-    // coex-spike and companion-wifi: the role goes to the heap (the PSRAM).
-    #[cfg(any(feature = "coex-spike", feature = "companion-wifi"))]
+    // coex-spike, companion-wifi and tdeck-ui: the role goes to the heap (the PSRAM).
+    #[cfg(any(
+        feature = "coex-spike",
+        feature = "companion-wifi",
+        feature = "tdeck-ui"
+    ))]
     pub extern crate alloc;
 }
 
@@ -398,16 +546,41 @@ impl core::fmt::Debug for Early {
 /// `internal_heap` runs after it (esp-alloc has three region slots: the PSRAM, the reclaimed
 /// bootloader RAM and the role's extra heap).
 pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> Early {
+    // The T-Deck's System info measures the main stack's depth: paint it before anything runs.
+    #[cfg(feature = "tdeck-ui")]
+    #[allow(unsafe_code)] // The one call; the reason is in the SAFETY comment.
+    // SAFETY: this is the first thing `early_init` does, which `main` calls first on the main
+    // stack, before the scheduler or any other context runs.
+    unsafe {
+        chip::sysmem::paint_stack();
+    }
     let p =
         esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
     let reset = boot::take_reset_info();
     let ota_mode = retained::take_ota_request();
     let ota_key_seed = retained::take_ota_key();
+    // Before any board pin: an image for a board without octal PSRAM must not drive the PSRAM
+    // bus of a chip that has one (and the other way round). Halts here on such a chip. Only the
+    // boards with the guard carry the code (the spec is a constant here).
+    let psram_check = if B::SPEC.efuse_guard {
+        Some(chip::efuse::check(B::SPEC.psram, B::SPEC.manufacturer))
+    } else {
+        None
+    };
     #[cfg_attr(not(feature = "psram"), allow(unused_mut))]
     let (board, mut chip) = B::take(p);
     #[cfg(feature = "psram")]
     if let Some(psram) = chip.psram.take() {
-        chip::psram::add_heap(psram);
+        match B::SPEC.psram {
+            // Never probed: the probe would drive pins that are other lines on this board.
+            board::PsramKind::None => {}
+            board::PsramKind::Quad2M => {
+                chip::psram::add_heap(psram, esp_hal::psram::PsramMode::QuadSpi);
+            }
+            board::PsramKind::Octal8M => {
+                chip::psram::add_heap(psram, esp_hal::psram::PsramMode::OctalSpi);
+            }
+        }
     }
     internal_heap();
     let level = if cfg!(feature = "verbose-logs") {
@@ -440,8 +613,25 @@ pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> 
     if ota_mode {
         info!("boot: OTA mode requested");
     }
+    if let Some((embedded, verdict)) = psram_check {
+        info!(
+            "efuse: embedded PSRAM {}, board {:?}",
+            embedded.label(),
+            B::SPEC.psram
+        );
+        if verdict == pure::board_hw::PsramVerdict::Mismatch {
+            warn!(
+                "efuse: the chip reports {} embedded PSRAM, not this board's; check the image",
+                embedded.label()
+            );
+        }
+    }
+    B::log_boot();
     if cfg!(feature = "psram") {
         match chip::psram::psram_bytes() {
+            0 if B::SPEC.psram == board::PsramKind::None => {
+                info!("psram: none on this board, internal heap only")
+            }
             0 => warn!("psram: none detected, internal heap only"),
             n => info!("psram: {} KiB in the heap", n / 1024),
         }
@@ -457,11 +647,36 @@ pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> 
 }
 
 /// Starts the esp-rtos scheduler (and with it the embassy time driver) on TIMG0's timer 0 and
-/// software interrupt 0, which it takes out of `chip`. Call once, after [`early_init`].
+/// software interrupt 0, which it takes out of `chip`, with no light sleep. Call once, after
+/// [`early_init`].
 pub fn start_scheduler(chip: &mut ChipParts) {
+    start_scheduler_inner(chip, false);
+}
+
+/// [`start_scheduler`] for the role `kind`: with the light-sleep idle hook in a build with feature
+/// `light-sleep` and a role that sleeps ([`light_sleep_role`]); any other role (a companion under
+/// Bluetooth, the KISS modem) gets the plain scheduler, so a build that has the feature by
+/// mistake never sleeps.
+pub fn start_scheduler_for(chip: &mut ChipParts, kind: RoleKind) {
+    start_scheduler_inner(chip, light_sleep_role(kind));
+}
+
+fn start_scheduler_inner(chip: &mut ChipParts, sleeps: bool) {
+    #[cfg(not(feature = "light-sleep"))]
+    let _ = sleeps;
     match (chip.timg0.take(), chip.sw_int0.take()) {
         (Some(timg0), Some(sw0)) => {
             let timg0 = esp_hal::timer::timg::TimerGroup::new(timg0);
+            // The servers with light sleep: esp-rtos sleeps from its idle hook while no wake
+            // lock is held. `power` takes the lock first and keeps it until the policy allows
+            // the sleep (see `power`), so the chip never sleeps before the first step.
+            #[cfg(feature = "light-sleep")]
+            if sleeps && let Some(lpwr) = chip.lpwr.take() {
+                let sleep = esp_rtos::sleep::configure(lpwr);
+                esp_rtos::start_with_idle_hook(timg0.timer0, sw0, sleep.light_sleep_hook);
+                power::init();
+                return;
+            }
             esp_rtos::start(timg0.timer0, sw0);
         }
         // Only a second call gets here; the scheduler already runs.
@@ -512,9 +727,13 @@ pub fn usb_mode(kind: RoleKind) -> UsbMode {
 
 /// The mode the wired link runs in: [`usb_mode`], except that a `dev-stats` (or `coex-spike`)
 /// companion runs its USB as a console so its log (the heap lines) can be read; it is then
-/// reachable over BLE only.
+/// reachable over BLE only. So does a T-Deck companion built with `verbose-logs` (the bench build,
+/// `VERBOSE=1 cargo xtask build`), so its display and input lines can be read.
 fn link_mode(kind: RoleKind) -> UsbMode {
-    if (cfg!(feature = "dev-stats") || cfg!(feature = "coex-spike")) && kind == RoleKind::Companion
+    if (cfg!(feature = "dev-stats")
+        || cfg!(feature = "coex-spike")
+        || cfg!(all(feature = "tdeck-ui", feature = "verbose-logs")))
+        && kind == RoleKind::Companion
     {
         UsbMode::Console
     } else {
@@ -625,7 +844,7 @@ const SILENT_WARN: Duration =
     Duration::from_millis(em_app::mesh_task::MAX_SLEEP_MS as u64 + FEED_PERIOD.as_millis() + 5_000);
 /// The mesh heartbeat must move without a gap longer than [`SILENT_WARN`] for this long before the
 /// run counts as healthy and the unclean-boot marker is cleared.
-const HEALTHY_AFTER: Duration = Duration::from_secs(60);
+pub(crate) const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 
 /// How often a `dev-stats` build logs the heap.
 #[cfg(feature = "dev-stats")]
@@ -646,8 +865,13 @@ pub async fn board_task(mut dog: Option<Dog>) -> ! {
     );
     loop {
         Timer::after(FEED_PERIOD).await;
+        // The USB bus and the time asleep, and the end of the awake window (light sleep).
+        #[cfg(feature = "light-sleep")]
+        power::tick();
         if health.observe(Instant::now().as_millis(), wdt::heartbeat()) {
             boot::mark_healthy();
+            #[cfg(feature = "handheld-ota")]
+            handheld::ble_ota::running_confirmed();
             info!("boot: healthy, unclean-boot count cleared");
         }
         if let Some(d) = dog.as_mut() {
@@ -692,19 +916,158 @@ struct Hooks {
     ble: Option<&'static BleShared>,
     /// The rails parked for the whole run; held at the pad before deep sleep.
     parked: Parked,
+    /// The board's pin for deep sleep known only at boot ([`BoardParts::off_pin`]).
+    off_pin: Option<(u8, Level)>,
+    /// The platform file in the mesh loop's hands.
+    #[cfg(feature = "handheld-ota")]
+    platform_file: Option<PlatformFile>,
+}
+
+/// The handheld's platform files.
+#[cfg(feature = "handheld-ota")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlatformFile {
+    /// The card rollback counters (`/sd_ctr`).
+    Counters,
+    /// The update settings (`/handheld_ota`).
+    Settings,
+    /// The bonds trusted for Bluetooth updates (`/ble_ota_trust`).
+    Trust,
 }
 
 impl MeshHooks for Hooks {
-    fn after_step(&mut self, prefs: &NodePrefs, now_secs: u32) {
+    fn after_step(&mut self, prefs: &NodePrefs, now_secs: u32, slew_lead_secs: u32) {
         wdt::beat();
+        // Light sleep follows the stored `powersaving` and the radio's state, every step.
+        #[cfg(feature = "light-sleep")]
+        power::on_step(prefs.powersaving_enabled != 0, self.radio.is_busy());
         // Only a plausible time: an unset clock must not overwrite a valid retained one.
-        if now_secs > MIN_VALID_TIME {
-            retained::store(now_secs);
+        if now_secs > MIN_VALID_TIME && retained::store(now_secs) {
+            retained::store_lead(now_secs, slew_lead_secs);
         }
         if let Some(ble) = self.ble {
             ble.set_name(ble_params(prefs).name);
+            // The T-Deck's screen switches Bluetooth live: the pref decides whether the host
+            // advertises and keeps a link (no change, no signal).
+            #[cfg(feature = "tdeck-ui")]
+            ble.set_enabled(prefs.ble_disabled == 0);
         }
         board::note_ota_prefs(prefs);
+        // Bluetooth updates are refused while the PIN is the default one anyone may know.
+        #[cfg(feature = "handheld-ota")]
+        handheld::ota::note_ble_pin_default(
+            ble_params(prefs).passkey == em_app::ble::DEFAULT_PASSKEY,
+        );
+    }
+
+    /// The T-Deck's on-device UI: hands the companion's UI side to the bridge with what the
+    /// platform knows (version, Bluetooth state, the last battery reading, the GPS).
+    #[cfg(feature = "tdeck-ui")]
+    fn ui_exchange(
+        &mut self,
+        role: &mut dyn embermesh::ui_tap::UiRole,
+        sys: &mut embermesh::role::Sys<'_>,
+    ) {
+        use embermesh::link::CompanionLink as _;
+        let ble = em_ui::model::BleInfo {
+            enabled: self.ble.is_some_and(|b| b.is_enabled()),
+            connected: self.ble.is_some_and(|b| BleLink(b).is_connected()),
+            bonded: None,
+            // Filled from the node's stored PIN by the bridge.
+            pin: None,
+        };
+        let facts = em_app::ui_bridge::PlatformFacts {
+            firmware: FIRMWARE_VERSION,
+            build: BUILD_DATE,
+            battery: tdeck::battery::reading(),
+            gps: tdeck::gps::ui_status(),
+            ble,
+            radio_state: None,
+            system: Some(em_app::ui_bridge::SystemRead(tdeck::sysinfo::read)),
+        };
+        em_app::ui_bridge::UI_BRIDGE.exchange(role, sys, &facts);
+        // Keys the storage task asked for, handed over from the role here (never logged).
+        tdeck::sd_task::serve_keys(role);
+        // WiFi settings saved on the screen, into the prefs (`wifi.ssid`, `wifi.pwd`); the
+        // station already uses them. Only the UI's update settings make these: never the CLI,
+        // the app or the web page. Wiped when dropped; never logged.
+        #[cfg(feature = "handheld-ota")]
+        if let Some(w) = handheld::ota::take_wifi_for_prefs() {
+            let pwd = w.pwd.as_ref().map(|p| p.as_bytes());
+            if !role.ui_set_wifi(w.ssid.as_bytes(), pwd) {
+                warn!("ota: the WiFi settings were not stored in the prefs");
+            }
+        }
+    }
+
+    /// The T-Deck's card rollback counters (`/sd_ctr`), when the storage task has new ones.
+    #[cfg(all(feature = "tdeck-ui", not(feature = "handheld-ota")))]
+    fn take_platform_file(
+        &mut self,
+        buf: &mut [u8; em_app::mesh_task::PLATFORM_FILE_MAX],
+    ) -> Option<(&'static str, usize)> {
+        tdeck::sd_task::take_counters(buf)
+    }
+
+    #[cfg(all(feature = "tdeck-ui", not(feature = "handheld-ota")))]
+    fn platform_file_written(&mut self, ok: bool) {
+        tdeck::sd_task::counters_written(ok);
+    }
+
+    /// The card rollback counters (`/sd_ctr`) first, then the handheld's update settings
+    /// (`/handheld_ota`), then the bonds trusted for Bluetooth updates (`/ble_ota_trust`), when
+    /// one waits; the result goes back to the one written.
+    #[cfg(feature = "handheld-ota")]
+    fn take_platform_file(
+        &mut self,
+        buf: &mut [u8; em_app::mesh_task::PLATFORM_FILE_MAX],
+    ) -> Option<(&'static str, usize)> {
+        if let Some(f) = tdeck::sd_task::take_counters(buf) {
+            self.platform_file = Some(PlatformFile::Counters);
+            return Some(f);
+        }
+        if let Some(n) = handheld::ota::take_settings_file(buf) {
+            self.platform_file = Some(PlatformFile::Settings);
+            return Some((pure::handheld_ota::config_file::PATH, n));
+        }
+        let n = handheld::ble_ota::take_trust_file(buf)?;
+        self.platform_file = Some(PlatformFile::Trust);
+        Some((pure::handheld_ota::ble::TRUST_PATH, n))
+    }
+
+    #[cfg(feature = "handheld-ota")]
+    fn platform_file_written(&mut self, ok: bool) {
+        match self.platform_file.take() {
+            Some(PlatformFile::Settings) => handheld::ota::settings_file_written(ok),
+            Some(PlatformFile::Counters) => tdeck::sd_task::counters_written(ok),
+            Some(PlatformFile::Trust) => handheld::ble_ota::trust_file_written(ok),
+            None => {}
+        }
+    }
+
+    /// The T-Deck: one last exchange that produces a snapshot of the contacts and channels, so
+    /// the storage task can write it during the hold.
+    #[cfg(feature = "tdeck-ui")]
+    fn ui_halt_exchange(
+        &mut self,
+        role: &mut dyn embermesh::ui_tap::UiRole,
+        sys: &mut embermesh::role::Sys<'_>,
+    ) {
+        em_app::ui_bridge::SD.request_snapshot();
+        self.ui_exchange(role, sys);
+    }
+
+    /// The T-Deck: the storage task stops a backup, writes its waiting journal records, commits,
+    /// and writes the last snapshot before the halt (at most `HALT_HOLD_MS`).
+    #[cfg(feature = "tdeck-ui")]
+    fn announce_halt(&mut self, _h: Halt) -> u32 {
+        tdeck::sd_task::prepare_halt()
+    }
+
+    /// The T-Deck: the hold ends as soon as the storage task is done.
+    #[cfg(feature = "tdeck-ui")]
+    fn halt_hold_done(&mut self) -> bool {
+        tdeck::sd_task::halt_done()
     }
 
     /// The upload server's reboot: after a good upload (into the new image), or when the OTA
@@ -744,6 +1107,8 @@ impl MeshHooks for Hooks {
     }
 
     fn halt(&mut self, h: Halt) -> ! {
+        #[cfg(feature = "light-sleep")]
+        power::set_maintenance(true);
         // The thread executor stops here; the radio executor (interrupt driven) can still put
         // the chip to sleep: wait for its acknowledgement.
         self.radio.sleep();
@@ -784,6 +1149,11 @@ impl Hooks {
             for out in self.parked.iter_mut() {
                 out.set_pad_hold(true);
             }
+            // The pin the board only knew at boot first (a FEM's control line), then the spec's
+            // (the FEM's enable and supply after it).
+            if let Some((gpio, level)) = self.off_pin {
+                chip::hold_pin(gpio, level);
+            }
             for &(gpio, level) in self.spec.off_pins {
                 chip::hold_pin(gpio, level);
             }
@@ -794,13 +1164,43 @@ impl Hooks {
 
 // --- the run ----------------------------------------------------------------------------------
 
-/// The build-time values of `spec`'s board.
-fn build_defaults(spec: &BoardSpec) -> BuildDefaults {
+/// Whether this build sleeps between events: a light-sleep image of a role that has the setting.
+pub const fn light_sleep_role(kind: RoleKind) -> bool {
+    cfg!(feature = "light-sleep")
+        && matches!(
+            kind,
+            RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor
+        )
+}
+
+/// The build-time values of `spec`'s board for the role `kind`. `powersaving` is on for a new node
+/// of a light-sleep repeater or room server only when [`pure::power::DEFAULT_ON`] says so (ZephCore
+/// defaults it on there); a node that already stored the setting keeps it.
+fn build_defaults(spec: &BoardSpec, kind: RoleKind) -> BuildDefaults {
     BuildDefaults {
+        tx_power_dbm: default_tx_dbm(spec),
         max_tx_power_dbm: Some(spec.lora.max_power_dbm),
+        powersaving_default: u8::from(
+            pure::power::DEFAULT_ON
+                && light_sleep_role(kind)
+                && matches!(kind, RoleKind::Repeater | RoleKind::RoomServer),
+        ),
         ..BuildDefaults::default()
     }
 }
+
+/// The SX126x setting a fresh node of `spec`'s board starts with, dBm: the board's own default
+/// (a FEM board starts lower) or ZephCore's 22, never above the board's cap.
+const fn default_tx_dbm(spec: &BoardSpec) -> i8 {
+    pure::board_hw::default_tx_power_dbm(
+        spec.default_tx_dbm,
+        DEFAULT_TX_DBM,
+        spec.lora.max_power_dbm,
+    )
+}
+
+/// ZephCore's default TX power (`CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` unset), dBm.
+const DEFAULT_TX_DBM: i8 = 22;
 
 /// The CLI facts of this build.
 fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
@@ -818,13 +1218,18 @@ fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
         dfu: DfuSupport::Esp32S3,
         // `ota.ap` only where the hotspot exists (not on the uplink images).
         ota_hotspot: board::ota_ap_role(kind),
-        power_saving: PowerSaving::Stored,
+        // The light-sleep images apply the setting (and answer `get pm`); the others store it.
+        power_saving: if light_sleep_role(kind) {
+            PowerSaving::LightSleep
+        } else {
+            PowerSaving::Stored
+        },
         pwrmgt: false,
         auto_shutdown: false,
         radio_led: spec.radio_led,
         hb_led: spec.hb_led,
         battery_full_mv: spec.battery_full_mv,
-        build: build_defaults(spec),
+        build: build_defaults(spec, kind),
         // `wifi.*` on the companion of an image with its WiFi.
         companion_wifi: cfg!(feature = "companion-wifi") && kind == RoleKind::Companion,
         ..CliCaps::repeater()
@@ -856,8 +1261,11 @@ where
         spec,
         lora,
         leds,
-        wake: _wake,
+        wake,
         parked,
+        uart0_pins,
+        off_pin,
+        battery,
         #[cfg(feature = "rs232-bridge")]
         bridge_uart,
     } = board;
@@ -871,13 +1279,17 @@ where
         sha,
         rsa,
         usb,
+        uart0,
         timg0: _,
         timg1,
         sw_int0: _,
         sw_int1,
+        sw_int2,
         lpwr: _lpwr,
         // Taken by `early_init` in the `psram` builds.
         psram: _,
+        #[cfg(feature = "tdeck-ui")]
+        dma_ch0,
     } = chip;
 
     // (2) The flash windows (checked against the partition table; a mismatch leaves every
@@ -902,15 +1314,21 @@ where
     } else {
         ota_mode
     };
+    // The wired link's peripheral, as the board's spec says.
+    let wired_hw = wired_hw::<B>(usb, uart0, uart0_pins, sw_int2);
     // Repeated unclean boots: the fault console instead of the mesh.
     if em_app::fault::should_enter_fault_console(reset.consecutive_panics()) {
-        wired::start(spawner, usb, UsbMode::Console);
+        if let Some(hw) = wired_hw {
+            wired::start(spawner, hw, UsbMode::Console);
+        }
         fault_console(wdt::start(timg1), layout_ok, false).await;
     }
 
     // (3) The wired link in the role's mode. The watchdog runs from here on: the boot steps feed
     // it until the board task takes it over, gated on the mesh loop.
-    wired::start(spawner, usb, link_mode(kind));
+    if let Some(hw) = wired_hw {
+        wired::start(spawner, hw, link_mode(kind));
+    }
     let mut dog = wdt::start(timg1);
     // `fault-test` (bench only): panic until the fault console runs, to test it on hardware.
     #[cfg(feature = "fault-test")]
@@ -947,6 +1365,19 @@ where
     // (5) The store (on the flash windows installed in step 2).
     let (mut store, report) = Store::open(LfsRegion::new(), None::<NoExt>);
     info!("storage: {report}");
+    // The T-Deck's card rollback counters, for the storage task.
+    #[cfg(feature = "tdeck-ui")]
+    tdeck::sd_task::load_counters(&mut store).await;
+    // The Bluetooth update gate from its retained word (first: nothing may run on the update
+    // controller before it), the handheld's update URL and expected hash (`/handheld_ota`), and
+    // the Bluetooth upload's port with the bonds trusted for updates (`/ble_ota_trust`), before
+    // BLE starts.
+    #[cfg(feature = "handheld-ota")]
+    {
+        handheld::ota::restore_ble_gate();
+        handheld::ota::load_settings(&mut store).await;
+        handheld::ble_ota::install(&mut store, spawner).await;
+    }
     feed(&mut dog);
 
     // A factory reset whose bond erase did not finish: retry now, before BLE starts.
@@ -981,7 +1412,15 @@ where
     feed(&mut dog);
 
     // (6) The radio: pins to chip, service and port; the role talks to the port.
-    let (service, port) = radio::build(lora, spec.lora);
+    #[cfg(not(feature = "tdeck-ui"))]
+    let (service, port) = radio::build(lora, spec.lora, const { default_tx_dbm(&B::SPEC) });
+    #[cfg(feature = "tdeck-ui")]
+    let (service, port) =
+        radio::build(lora, spec.lora, const { default_tx_dbm(&B::SPEC) }, dma_ch0);
+    // The T-Deck's display task: the bus exists now, so the boot splash can come up while the
+    // role boots.
+    #[cfg(feature = "tdeck-ui")]
+    tdeck::start_display(spawner);
     let ctl = port.control();
     let hooks_ctl = port.control();
     // Companions keep frames that failed only their payload CRC (compiled out elsewhere).
@@ -990,6 +1429,11 @@ where
     let mut radio_ctl = RadioCtlAdapter::new(ctl, spec.lora);
 
     let mut esp_board = EspBoard::new(spec, reset_text(&reset), kind, ota_mode);
+    // The T-Deck's System info shows the same reset text as `get pwrmgt.bootreason`.
+    #[cfg(feature = "tdeck-ui")]
+    tdeck::sysinfo::set_reset_reason(<EspBoard as embermesh::board::Board>::reset_reason(
+        &esp_board,
+    ));
     let shutdown = match embermesh::datastore::take_shutdown_reason(&mut store).await {
         Ok(code) => embermesh::datastore::shutdown_reason_str(code),
         Err(e) => {
@@ -999,25 +1443,56 @@ where
     };
     info!("last shutdown: {shutdown}");
     esp_board.set_shutdown_reason(shutdown);
+    // The T-Deck's GPS receiver: the roles reach it through the board (its task starts below).
+    #[cfg(feature = "tdeck-ui")]
+    if tdeck::gps::wired() && Ro::KIND != RoleKind::KissModem {
+        esp_board.set_gps();
+    }
 
     // (7) The wall clock, restored from the retained block if it is intact.
     let ms = EmbassyMillis;
     let mut wall = WallClock::with_sink(
         EmbassyMillis,
         RetainedSink {
-            store: retained::store,
+            store: |t| {
+                retained::store(t);
+            },
         },
         0,
     );
-    let mut clock_restored = false;
-    if let Some(t) = em_app::clock::restore(&mut wall, retained::load_words()) {
-        info!("clock restored from retained RAM: {t}");
-        clock_restored = true;
+    // A reset in the middle of a backward slew resumes it (the lead was kept with the clock).
+    let clock_restored = em_app::clock::restore_slew(
+        &mut wall,
+        retained::load_words(),
+        retained::load_lead_word(),
+        BUILD_EPOCH,
+    );
+    if let Some(r) = clock_restored {
+        info!("clock restored from retained RAM: {}", r.shown);
+    }
+
+    // The T-Deck's splash comes up before the role boots (bounded wait, see `tdeck::first_frame`).
+    #[cfg(feature = "tdeck-ui")]
+    {
+        tdeck::first_frame().await;
+        feed(&mut dog);
     }
 
     // (8) The role boots in place.
-    #[cfg(not(feature = "coex-spike"))]
+    #[cfg(not(any(
+        feature = "coex-spike",
+        all(
+            feature = "tdeck-ui",
+            any(feature = "verbose-logs", feature = "sd-bench")
+        )
+    )))]
     let mut console = UsbConsole(&USB);
+    // The T-Deck's dev and bench builds: `sd ...` storage commands in front of the CLI.
+    #[cfg(all(
+        feature = "tdeck-ui",
+        any(feature = "verbose-logs", feature = "sd-bench")
+    ))]
+    let mut console = tdeck::sd_console::SdConsole::new(UsbConsole(&USB));
     // coex-spike: the observer's uplink commands in front of the companion's CLI.
     #[cfg(feature = "coex-spike")]
     let mut console = spike::SpikeConsole::new(UsbConsole(&USB), kind == RoleKind::Companion);
@@ -1025,8 +1500,8 @@ where
         firmware_version: FIRMWARE_VERSION,
         build_date: BUILD_DATE,
         manufacturer: spec.manufacturer,
-        build: build_defaults(spec),
-        cli_caps: cli_caps(kind, spec),
+        build: build_defaults(&B::SPEC, kind),
+        cli_caps: cli_caps(kind, &B::SPEC),
         build_epoch: BUILD_EPOCH,
         adv_blob_slots: store.adv_blob_slots(),
     };
@@ -1056,9 +1531,37 @@ where
     feed(&mut dog);
     // A node whose identity key is the OTA key must never take updates (see `chip::ota`).
     chip::ota::check_identity(&driver.role().identity().pub_key);
-    if clock_restored {
+    // The T-Deck's GPS: its settings come from the prefs the role just loaded, as on the nRF
+    // boards (the task itself starts with the radio executor below).
+    #[cfg(feature = "tdeck-ui")]
+    let gps_hw = if tdeck::gps::wired() && Ro::KIND != RoleKind::KissModem {
+        use embermesh::gps::GpsLink;
+        let p = driver.role().prefs();
+        em_app::gps::GpsHandle.configure(
+            p.gps_interval,
+            p.gps_standby_max,
+            Ro::KIND != RoleKind::Companion,
+            p.gps_enabled != 0,
+        );
+        // `gps firstfix`: -1 keeps the built-in cold-start window.
+        if let Ok(first_fix) = u32::try_from(p.gps_first_fix) {
+            em_app::gps::GpsHandle.set_first_fix_timeout_s(first_fix);
+        }
+        tdeck::gps::take()
+    } else {
+        None
+    };
+    if let Some(r) = clock_restored {
         use meshcore::time::{MillisClock, RtcClock};
-        driver.role_mut().trust_clock(io.wall.now(), ms.millis());
+        match r.target {
+            // Slewing: the time shown is ahead of the true time by the lead left.
+            Some(target) => {
+                driver
+                    .role_mut()
+                    .trust_clock_slewing(io.wall.now(), target, ms.millis());
+            }
+            None => driver.role_mut().trust_clock(io.wall.now(), ms.millis()),
+        }
     }
     // coex-spike: the uplink settings for the companion's network side.
     #[cfg(feature = "coex-spike")]
@@ -1088,20 +1591,40 @@ where
         }
     };
 
-    // (9) The radio service on the radio executor.
+    // (9) The radio service on the radio executor. On the T-Deck, only once the peripheral rail
+    // has settled, and after the SD card was put into SPI mode so it ignores the radio's
+    // traffic (the display task may have done it already); the input and the storage task start
+    // right after it.
+    #[cfg(feature = "tdeck-ui")]
+    {
+        tdeck::power_settled().await;
+        tdeck::wake_card_once();
+        feed(&mut dog);
+    }
     let radio_spawner = radio::start_radio_executor(sw_int1);
     spawn!(radio_spawner, "the radio task", radio_task(service));
+    #[cfg(feature = "tdeck-ui")]
+    tdeck::start(spawner);
+    // The T-Deck's GPS UART on the radio executor, as the RS-232 bridge's below (the UART's
+    // 128-byte receive FIFO lasts about 33 ms at 38400 baud).
+    #[cfg(feature = "tdeck-ui")]
+    if let Some(hw) = gps_hw {
+        spawn!(radio_spawner, "gps", tdeck::gps::gps_task(hw));
+    }
     // The RS-232 bridge's UART on the radio executor: the main executor can stall for tens of
     // milliseconds (flash writes, the mesh step), longer than the UART's 128-byte receive FIFO
     // lasts at 115200 baud. Reading and deframing a chunk takes microseconds, so the radio
     // service does not feel it.
     #[cfg(feature = "rs232-bridge")]
     if Ro::KIND == RoleKind::Repeater && !ota_mode {
-        spawn!(
-            radio_spawner,
-            "bridge uart",
-            bridge::uart::bridge_uart_task(bridge_uart)
-        );
+        match bridge_uart {
+            Some(hw) => spawn!(
+                radio_spawner,
+                "bridge uart",
+                bridge::uart::bridge_uart_task(hw)
+            ),
+            None => warn!("bridge: this board has no RS-232 UART"),
+        }
     } else if Ro::KIND == RoleKind::Repeater {
         info!("bridge: rs232 not started (OTA mode)");
     }
@@ -1149,6 +1672,20 @@ where
         }
         other => other,
     };
+    // (10) The handheld's WiFi (feature `handheld-ota`): handed to its manager, which starts
+    // nothing until something asks for the WiFi (never in the OTA mode, which took it above).
+    // The station uses the `wifi.ssid` and `wifi.pwd` read now (as upstream, they apply at the
+    // next boot).
+    #[cfg(feature = "handheld-ota")]
+    let wifi = match wifi {
+        Some(w) if Ro::KIND == RoleKind::Companion => {
+            let p = driver.role().prefs();
+            handheld::wifi::install(w, &p.wifi_ssid, &p.wifi_pwd);
+            handheld::ota::note_wifi_prefs(&p.wifi_ssid, &p.wifi_pwd);
+            None
+        }
+        other => other,
+    };
     // coex-spike: `coex-spike-sta-ota` has no hotspot, so no OTA mode (`ota_mode` is false).
     // (10) The broker uplink, on its own thread: on the observer always, on the repeater and
     // room server when `uplink.enable` is on (read at boot, applied at the next reboot), and on
@@ -1179,6 +1716,25 @@ where
     );
     feed(&mut dog);
     spawn!(spawner, "board", board_task(dog));
+    // Light sleep: the OTA mode keeps the chip awake, and the user button (the board's wake
+    // button, if it has one) opens the awake window again.
+    #[cfg(feature = "light-sleep")]
+    if light_sleep_role(Ro::KIND) {
+        power::set_maintenance(ota_mode);
+        if let Some(pin) = wake {
+            spawn!(spawner, "button", power::button_task(pin));
+        }
+    }
+    #[cfg(not(feature = "light-sleep"))]
+    let _ = wake;
+    // The battery divider's reading, on a board whose spec has one (`B::SPEC` is a constant, so
+    // the other boards' images do not carry the task); the KISS modem has no use for it.
+    if let Some(bs) = const { B::SPEC.battery }
+        && let Some(hw) = battery
+        && Ro::KIND != RoleKind::KissModem
+    {
+        spawn!(spawner, "battery", chip::battery::battery_task(bs, hw));
+    }
     // The KISS modem keeps every LED dark (they were parked off by `BoardDef::take`).
     if Ro::KIND != RoleKind::KissModem {
         spawn!(spawner, "led", board::led_task(leds));
@@ -1190,8 +1746,39 @@ where
         radio: hooks_ctl,
         ble,
         parked,
+        off_pin,
+        #[cfg(feature = "handheld-ota")]
+        platform_file: None,
     };
     run_mesh(driver, &mut store, &mut io, &mut hooks).await
+}
+
+/// The wired link's peripheral for `B`'s board: UART0 on the board's pins for a board behind a
+/// USB-to-UART bridge, otherwise the USB-Serial-JTAG. `B::SPEC` is a constant here, so an image
+/// carries only its own board's link code. A board that names UART0 without handing over its
+/// pins (a board-module bug) gets no wired link, logged; the USB-Serial-JTAG is not a fallback
+/// there, as nothing says the chip's USB pins reach a connector on such a board.
+fn wired_hw<B: BoardDef>(
+    usb: esp_hal::peripherals::USB_DEVICE<'static>,
+    uart0: esp_hal::peripherals::UART0<'static>,
+    pins: Option<board::Uart0Pins>,
+    sw: Option<esp_hal::peripherals::FROM_CPU_INTR2<'static>>,
+) -> Option<wired::WiredHw> {
+    match B::SPEC.wired {
+        board::WiredKind::UsbJtag => Some(wired::WiredHw::UsbJtag(usb)),
+        board::WiredKind::Uart0 { baud } => match (pins, sw) {
+            (Some(pins), Some(sw)) => Some(wired::WiredHw::Uart0 {
+                uart: uart0,
+                pins,
+                baud,
+                sw,
+            }),
+            _ => {
+                error!("wired: UART0 named but not handed over; no wired link");
+                None
+            }
+        },
+    }
 }
 
 /// Starts BLE; the shared BLE state on success.
@@ -1250,7 +1837,7 @@ fn start_companion_wifi(
 }
 
 /// The names the upload page shows for this image (the board and role a package must carry).
-#[cfg(feature = "ota")]
+#[cfg(any(feature = "ota-ap", feature = "wifi-station"))]
 fn page_names(spec: &BoardSpec, kind: RoleKind) -> net::ota_http::PageNames {
     net::ota_http::PageNames {
         board: spec.board_name,
@@ -1383,16 +1970,29 @@ macro_rules! firmware {
             // (49 KB free with BLE up, 33 KB with the hotspot up, measured; the hotspot never
             // runs next to BLE). With `companion-wifi` the role moves to the PSRAM, which frees
             // the internal RAM for BLE and the WiFi station together: 80 KiB more, as the
-            // coexistence trial ran.
+            // coexistence trial ran. The T-Deck (`tdeck-ui`) adds none: its role is on the PSRAM,
+            // so BLE (32 KiB in use, 34 KiB at the boot peak, measured) is the only user of the
+            // 64 KiB of reclaimed RAM, and the 72 KiB it would take stay in the main stack's
+            // free space for the WiFi station to take later.
             {
-                #[cfg(not(feature = "ota"))]
+                #[cfg(not(any(feature = "ota", feature = "tdeck-ui")))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 72 * 1024);
                 #[cfg(all(
                     feature = "ota",
-                    not(any(feature = "coex-spike", feature = "companion-wifi"))
+                    not(any(
+                        feature = "coex-spike",
+                        feature = "companion-wifi",
+                        feature = "handheld-ota"
+                    ))
                 ))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 16 * 1024);
                 #[cfg(feature = "companion-wifi")]
+                $crate::reexport::esp_alloc::heap_allocator!(size: 80 * 1024);
+                // The T-Deck with its on-demand WiFi (`handheld-ota`): the companion WiFi's
+                // 80 KiB, for the WiFi driver and the network thread next to BLE. It comes out
+                // of the main stack's free space (measured before: 28 KB high water, about
+                // 203 KB never touched).
+                #[cfg(feature = "handheld-ota")]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 80 * 1024);
                 // coex-spike: the role on the PSRAM leaves room for BLE and WiFi together.
                 #[cfg(feature = "coex-spike")]
@@ -1483,11 +2083,29 @@ macro_rules! firmware {
 #[macro_export]
 macro_rules! __firmware {
     ($board:ty, $role:ty, $blank:expr, $kind:expr, $link:expr, $extra_heap:block) => {
-        $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!();
+        // The T-Deck and Heltec images name the board in the app descriptor's project name
+        // ([`project_name`], from the spec's marker): most share a partition table with another
+        // board, so `cargo xtask flash` tells them apart by it (`em-flashrules`); the V3's marker
+        // also refuses an image for another board on a V3 node. Feature
+        // `tdeck-ui` builds the T-Deck companion alone: another board's binary, or another role,
+        // built with it fails here.
+        #[cfg(feature = "tdeck-ui")]
+        const _: () = assert!(
+            $crate::same_str(
+                <$board as $crate::board::BoardDef>::SPEC.board_name,
+                $crate::TDECK_BOARD_NAME
+            ) && matches!($kind, $crate::RoleKind::Companion),
+            "feature `tdeck-ui` builds only the LilyGo T-Deck companion: its app descriptor names \
+             that board"
+        );
+        $crate::app_desc!($crate::project_name(
+            &<$board as $crate::board::BoardDef>::SPEC,
+            $kind
+        ));
 
-        // coex-spike and companion-wifi: the role is built on the heap (the PSRAM) instead, see
-        // below.
-        #[cfg(not(any(feature = "coex-spike", feature = "companion-wifi")))]
+        // coex-spike, companion-wifi and tdeck-ui: the role is built on the heap (the PSRAM)
+        // instead, see below.
+        #[cfg(not(any(feature = "coex-spike", feature = "companion-wifi", feature = "tdeck-ui")))]
         static ROLE: $crate::reexport::ConstStaticCell<$crate::Driver<$role>> =
             $crate::reexport::ConstStaticCell::new($crate::Driver::new($blank));
 
@@ -1511,22 +2129,28 @@ macro_rules! __firmware {
                 $crate::reexport::esp_alloc::heap_allocator!(
                     #[$crate::reexport::esp_hal::ram(reclaimed)] size: 64 * 1024
                 );
+                // The T-Deck's System info leaves the role's heap array (a static in `.bss`) out
+                // of its static RAM figure, as the heap rows report it.
+                #[cfg(feature = "tdeck-ui")]
+                let bss_heap = $crate::chip::sysmem::begin_bss_heap();
                 $extra_heap;
+                #[cfg(feature = "tdeck-ui")]
+                $crate::chip::sysmem::end_bss_heap(bss_heap);
             });
-            #[cfg(not(any(feature = "coex-spike", feature = "companion-wifi")))]
+            #[cfg(not(any(feature = "coex-spike", feature = "companion-wifi", feature = "tdeck-ui")))]
             let role = ROLE.take();
             // coex-spike and companion-wifi: internal RAM cannot hold the role next to BLE and
-            // WiFi, so it is built in place on the heap, whose first region is the PSRAM
+            // WiFi (tdeck-ui: next to BLE and the display strips), so it is built in place on the heap, whose first region is the PSRAM
             // (`early_init`). Without PSRAM the allocation fails and the boot panics (the fault
             // console after repeated panics). The feature is only built into the companion
             // image; any other binary built with it does the same.
-            #[cfg(any(feature = "coex-spike", feature = "companion-wifi"))]
+            #[cfg(any(feature = "coex-spike", feature = "companion-wifi", feature = "tdeck-ui"))]
             let role = {
                 use $crate::reexport::alloc::boxed::Box;
                 const BLANK: $crate::Driver<$role> = $crate::Driver::new($blank);
                 Box::leak(Box::write(Box::new_uninit(), BLANK))
             };
-            $crate::start_scheduler(&mut early.chip);
+            $crate::start_scheduler_for(&mut early.chip, $kind);
             EXECUTOR
                 .init($crate::reexport::esp_rtos::embassy::Executor::new())
                 .run(|spawner| match main_task(spawner, early, role) {

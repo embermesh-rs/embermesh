@@ -1,0 +1,12 @@
+# Heltec WiFi LoRa 32 V3 (8 MB). ZephCore's V3 map (boards/esp32/heltec_wifi_lora32_v3/
+# partitions.overlay): slot0 0x10000, storage (bonds) 0x79C000, lfs 0x7A0000, so an in-place
+# upgrade from ZephCore keeps /lfs and the bond store. ota_1 starts at the first 64 KiB page after
+# ota_0 (app partitions must be page aligned) and ends at the bond window.
+# Name,   Type, SubType,   Offset,    Size
+nvs,      data, nvs,       0x9000,    0x4000
+otadata,  data, ota,       0xD000,    0x2000
+phy_init, data, phy,       0xF000,    0x1000
+ota_0,    app,  ota_0,     0x10000,   0x3C6000
+ota_1,    app,  ota_1,     0x3E0000,  0x3BC000
+bonds,    data, undefined, 0x79C000,  0x4000
+lfs,      data, littlefs,  0x7A0000,  0x60000

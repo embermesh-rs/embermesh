@@ -199,3 +199,44 @@ fn refused_update_never_opens_a_page() {
         }
     }
 }
+
+/// The `handheld-ota` feature's list in `fw-esp/Cargo.toml`.
+fn handheld_features() -> std::vec::Vec<&'static str> {
+    const MANIFEST: &str = include_str!("../../Cargo.toml");
+    let start = MANIFEST
+        .find("\nhandheld-ota = [")
+        .expect("the handheld-ota feature");
+    let list = &MANIFEST[start..];
+    let list = &list[list.find('[').expect("[") + 1..list.find(']').expect("]")];
+    list.split(',')
+        .map(|f| f.trim().trim_matches('"'))
+        .filter(|f| !f.is_empty())
+        .collect()
+}
+
+/// The T-Deck's `start ota` is refused ("no OTA in this build"): its build has neither the
+/// hotspot (a reboot into it would install without the device's decision) nor a station path,
+/// and the firmware asserts the same at compile time (`board.rs`).
+#[test]
+fn the_handheld_build_offers_no_start_ota() {
+    let features = handheld_features();
+    for f in [
+        "ota-ap",
+        "wifi",
+        "wifi-station",
+        "companion-wifi",
+        "coex-spike",
+        "coex-spike-sta-ota",
+    ] {
+        assert!(!features.contains(&f), "handheld-ota enables {f}");
+    }
+    assert!(features.contains(&"tdeck-ui") && features.contains(&"ota"));
+    // What `OtaBuild::current()` is with those features.
+    let handheld = OtaBuild {
+        hotspot: false,
+        station: false,
+        coex_sta: false,
+    };
+    assert!(!hotspot_role(OtaRole::Companion, handheld));
+    assert!(!station_role(OtaRole::Companion, handheld));
+}

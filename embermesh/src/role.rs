@@ -115,9 +115,24 @@ pub trait Role {
     /// ignore it. Call it once after boot, never for a clock set by the mesh time sync.
     fn trust_clock(&mut self, _rtc_now: u32, _now_ms: u32) {}
 
+    /// [`trust_clock`](Self::trust_clock) for a clock restored in the middle of a backward slew:
+    /// it shows `shown`, which is ahead of the true time `target` by the lead left. The admin
+    /// replay floor follows `target`, or an admin whose clock is right would be refused while the
+    /// node's clock runs ahead; what is signed follows `shown`, which is never lowered. The
+    /// default ignores `target`.
+    fn trust_clock_slewing(&mut self, shown: u32, _target: u32, now_ms: u32) {
+        self.trust_clock(shown, now_ms);
+    }
+
     /// Fills `out` for the on-screen UI (`rtc_now` is the wall clock, UNIX seconds). Read only:
     /// it must not change what the role does. The default fills nothing.
     fn ui_snapshot(&mut self, _out: &mut crate::ui::UiSnap, _rtc_now: u32) {}
+
+    /// The role's on-device chat UI side, if it has one (the companion). The default has none.
+    #[cfg(any(test, feature = "ui-tap"))]
+    fn ui_role(&mut self) -> Option<&mut dyn crate::ui_tap::UiRole> {
+        None
+    }
 
     /// When the find-me alert ends on the role's ms clock (bit 0 forced set); 0 = none.
     fn find_until_ms(&self) -> u32 {

@@ -34,6 +34,13 @@ use crate::prefs::legacy::{self, LegacyError};
 use crate::prefs::{BuildDefaults, NodePrefs};
 use crate::storage::{RecordSource, SliceSource, Storage, StoreError};
 
+mod contacts;
+
+pub use contacts::{
+    CONTACT_CHUNKS_MAX, ContactsLoad, LEGACY_SPLIT, LFS_SPARE_BLOCKS, MIG_MARK_OURS,
+    contacts_chunk_path, is_contacts_path, max_saveable_contacts,
+};
+
 /// File paths, rooted at the volume (ZephCore's paths without the `/lfs` mount point).
 pub mod paths {
     /// Companion identity (`pub ‖ prv`).
@@ -48,8 +55,13 @@ pub mod paths {
     pub const COMPANION_FIND_ACL: &str = "/find_acl";
     /// The companion crypto policy table (experimental `crypto-v2` feature; an EmberMesh file).
     pub const COMPANION_CRYPTO_POL: &str = "/crypto_pol";
-    /// Contacts, 152-byte records.
+    /// Contacts, 152-byte records. ZephCore 1.19.1 keeps them in the chunk files
+    /// [`super::contacts_chunk_path`] (`/contacts3.000`, ...); this single file is what older
+    /// firmware writes, and what a migration reads (see `datastore/contacts.rs`).
     pub const CONTACTS: &str = "/contacts3";
+    /// Marker of a contacts migration in progress: empty for ZephCore's, [`super::MIG_MARK_OURS`]
+    /// for the migration of EmberMesh's earlier split layout.
+    pub const CONTACTS_MIG: &str = "/contacts3.mig";
     /// Channels, 68-byte records.
     pub const CHANNELS: &str = "/channels2";
     /// Server identity.
@@ -76,6 +88,8 @@ pub mod paths {
     pub const ACL_SHARED: &str = "/repeater/acl_sh";
     /// Region map.
     pub const REGIONS: &str = "/repeater/regions2";
+    /// The repeater's dead-pair table (ZephCore 1.19.1 `/lfs/repeater/filter`, version 2).
+    pub const FILTER: &str = "/repeater/filter";
     /// Marker: this volume booted without any prefs and no radio preset was set since. Next to
     /// the prefs, empty, absent on a ZephCore volume ([`crate::tx_guard`]).
     pub const COMPANION_RADIO_UNSET: &str = "/radio_unset";
@@ -186,24 +200,6 @@ pub const fn shutdown_reason_str(code: u8) -> &'static str {
 /// Size of one `contacts3` record.
 pub const CONTACT_RECORD_SIZE: usize = 152;
 
-/// Bytes of each CTZ skip-list file block littlefs spends on pointers instead of data: a block
-/// of index `i` holds `ctz(i) + 1` four-byte pointers, six at most for the sizes used here
-/// (littlefs `DESIGN.md`, "CTZ skip-lists"; `lfs_file_size`/`lfs_ctz_index` in `lfs.c`).
-pub const LFS_CTZ_POINTER_ALLOWANCE: usize = 24;
-/// Blocks that must stay free beside the new file while the old one is held: littlefs
-/// copy-on-write commits the directory entry (metadata pair compaction) after the data, and
-/// the allocator needs one spare block for it.
-pub const LFS_SPARE_BLOCKS: u32 = 1;
-
-/// The most contacts `contacts3` can hold and still be rewritten on a volume with `free`
-/// blocks of `block_size` bytes: the new file's blocks plus [`LFS_SPARE_BLOCKS`] must be free
-/// while the old file is held (littlefs copy-on-write), so `blocks(n * 152) + 1 <= free`. A
-/// block holds `block_size - LFS_CTZ_POINTER_ALLOWANCE` bytes of file data.
-#[must_use]
-pub fn max_saveable_contacts(free: u32, block_size: u32) -> usize {
-    let payload = (block_size as usize).saturating_sub(LFS_CTZ_POINTER_ALLOWANCE);
-    (free.saturating_sub(LFS_SPARE_BLOCKS) as usize).saturating_mul(payload) / CONTACT_RECORD_SIZE
-}
 /// Size of one `channels2` record.
 pub const CHANNEL_RECORD_SIZE: usize = 68;
 /// Size of the largest `acl` file.
@@ -877,85 +873,6 @@ impl<S: Storage> CompanionStore<S> {
             prefs,
         )
         .await
-    }
-
-    /// Streams `contacts3` to `on_contact` until it returns false or the file ends.
-    ///
-    /// A missing file is an empty list. A partial trailing record is ignored and reported.
-    ///
-    /// # Errors
-    ///
-    /// A device error while reading.
-    pub async fn load_contacts(
-        &mut self,
-        mut on_contact: impl FnMut(ContactRecord) -> bool,
-    ) -> Result<ListLoad, StoreError> {
-        let mut out = ListLoad::default();
-        let mut rec = [0u8; CONTACT_RECORD_SIZE];
-        let mut off = 0u32;
-        loop {
-            let n = match read_at(&mut self.storage, paths::CONTACTS, off, &mut rec).await {
-                Ok(n) => n,
-                Err(StoreError::NotFound) => return Ok(out),
-                Err(e) => return Err(e),
-            };
-            if n == 0 {
-                return Ok(out);
-            }
-            if n != CONTACT_RECORD_SIZE {
-                out.truncated = true;
-                return Ok(out);
-            }
-            if !on_contact(ContactRecord::from_bytes(&rec)) {
-                return Ok(out);
-            }
-            out.count += 1;
-            off = off
-                .checked_add(CONTACT_RECORD_SIZE as u32)
-                .ok_or(StoreError::Corrupt)?;
-        }
-    }
-
-    /// Rewrites `contacts3` from `next(0)`, `next(1)`, ... until it returns `None`
-    /// (`saveContacts`). Records of type `ADV_TYPE_NONE` are skipped. Returns the number of
-    /// records written.
-    ///
-    /// Where the volume can hold two copies ([`Storage::atomic_replace_preferred`], ZephCore's
-    /// `/ext`) the file is replaced atomically (temporary file and rename). Elsewhere it is
-    /// written in place, as ZephCore does on the internal volume: overwritten from the start,
-    /// then truncated and synced, and never unlinked first. A power cut or error part-way then
-    /// leaves the new records followed by the old tail, so the file can mix old and new
-    /// contacts (or show a half-written record); it is not lost.
-    ///
-    /// # Errors
-    ///
-    /// The storage error; the file may then be partly overwritten.
-    pub async fn save_contacts(
-        &mut self,
-        mut next: impl FnMut(u32) -> Option<ContactRecord>,
-    ) -> Result<u32, StoreError> {
-        let mut idx = 0u32;
-        let mut written = 0u32;
-        {
-            let mut src = RecordSource::new(|| {
-                loop {
-                    let c = next(idx)?;
-                    idx += 1;
-                    if c.kind != ADV_TYPE_NONE {
-                        written += 1;
-                        return Some(c.to_bytes());
-                    }
-                }
-            });
-            if self.storage.atomic_replace_preferred(paths::CONTACTS) {
-                self.storage.write_atomic(paths::CONTACTS, &mut src).await?;
-            } else {
-                self.storage
-                    .write_in_place(paths::CONTACTS, &mut src)
-                    .await?;
-            }
-        }
-        Ok(written)
     }
 
     /// Streams `channels2` to `on_channel(index, record)` until it returns false or the file
@@ -1984,152 +1901,6 @@ mod tests {
     }
 
     // ---- contacts and channels --------------------------------------------------------------
-
-    #[test]
-    fn contacts_roundtrip_and_skip_transient_ones() {
-        let mut s = companion();
-        let mut list: Vec<ContactRecord> = (1..=5).map(contact).collect();
-        list[1].kind = ADV_TYPE_NONE; // a non-contact request: never persisted
-        let n = block_on(s.save_contacts(|i| list.get(i as usize).cloned())).unwrap();
-        assert_eq!(n, 4);
-        assert_eq!(s.storage().get(paths::CONTACTS).unwrap().len(), 4 * 152);
-
-        let mut got = Vec::new();
-        let r = block_on(s.load_contacts(|c| {
-            got.push(c);
-            true
-        }))
-        .unwrap();
-        assert_eq!(
-            r,
-            ListLoad {
-                count: 4,
-                truncated: false
-            }
-        );
-        let want: Vec<_> = [0, 2, 3, 4].iter().map(|&i| list[i].clone()).collect();
-        assert_eq!(got, want);
-    }
-
-    #[test]
-    fn contacts_edge_cases() {
-        let mut s = companion();
-        // Missing file: empty list.
-        assert_eq!(
-            block_on(s.load_contacts(|_| true)).unwrap(),
-            ListLoad::default()
-        );
-        // Saving nothing writes an empty file.
-        assert_eq!(block_on(s.save_contacts(|_| None)), Ok(0));
-        assert_eq!(s.storage().get(paths::CONTACTS), Some(&[][..]));
-        // Truncated tail is ignored and reported.
-        let mut file: Vec<u8> = Vec::new();
-        file.extend_from_slice(&contact(1).to_bytes());
-        file.extend_from_slice(&contact(2).to_bytes()[..100]);
-        s.storage().put(paths::CONTACTS, &file).unwrap();
-        let mut count = 0;
-        let r = block_on(s.load_contacts(|_| {
-            count += 1;
-            true
-        }))
-        .unwrap();
-        assert_eq!(
-            (count, r),
-            (
-                1,
-                ListLoad {
-                    count: 1,
-                    truncated: true
-                }
-            )
-        );
-        // The callback can stop the load (table full).
-        file.clear();
-        for n in 1..=3 {
-            file.extend_from_slice(&contact(n).to_bytes());
-        }
-        s.storage().put(paths::CONTACTS, &file).unwrap();
-        let mut seen = 0;
-        let r = block_on(s.load_contacts(|_| {
-            seen += 1;
-            seen < 2
-        }))
-        .unwrap();
-        assert_eq!((seen, r.count), (2, 1));
-        // A failed write keeps the old file.
-        s.storage().fail_writes = 1;
-        assert_eq!(
-            block_on(s.save_contacts(|i| (i < 1).then(|| contact(9)))),
-            Err(StoreError::Io)
-        );
-        assert_eq!(s.storage().get(paths::CONTACTS), Some(&file[..]));
-        // In place: a volume that cannot hold the file reports NoSpace, and the file is left
-        // partly overwritten (new prefix, old tail), never unlinked.
-        assert_eq!(
-            block_on(s.save_contacts(|i| (i < 100).then(|| contact(4)))),
-            Err(StoreError::NoSpace)
-        );
-        assert_eq!(s.storage().get(paths::CONTACTS).unwrap().len(), 6144);
-    }
-
-    #[test]
-    fn contacts_are_written_in_place_and_truncated() {
-        let mut s = companion();
-        block_on(s.save_contacts(|i| (i < 5).then(|| contact(1)))).unwrap();
-        assert_eq!(s.storage().get(paths::CONTACTS).unwrap().len(), 5 * 152);
-        // A shorter list truncates the file.
-        block_on(s.save_contacts(|i| (i < 2).then(|| contact(2)))).unwrap();
-        let file = s.storage().get(paths::CONTACTS).unwrap();
-        assert_eq!(file.len(), 2 * 152);
-        assert_eq!(&file[..152], &contact(2).to_bytes()[..]);
-        // A fault after 200 bytes: new prefix over the old tail, file length unchanged.
-        s.storage().fail_in_place_after = Some(200);
-        assert_eq!(
-            block_on(s.save_contacts(|i| (i < 5).then(|| contact(3)))),
-            Err(StoreError::Io)
-        );
-        let file = s.storage().get(paths::CONTACTS).unwrap();
-        assert_eq!(file.len(), 2 * 152);
-        assert_eq!(&file[..152], &contact(3).to_bytes()[..]);
-        assert_eq!(&file[152..200], &contact(3).to_bytes()[..48]);
-        assert_eq!(&file[200..304], &contact(2).to_bytes()[48..]);
-    }
-
-    #[test]
-    fn contacts_are_replaced_atomically_where_the_volume_prefers_it() {
-        let mut s = companion();
-        s.storage().put(paths::CONTACTS, &[9; 5 * 152]).unwrap();
-        s.storage().atomic_preferred = Some(paths::CONTACTS);
-        // A fault in the middle of an atomic replace leaves the old file whole.
-        s.storage().fail_writes = 1;
-        assert_eq!(
-            block_on(s.save_contacts(|i| (i < 2).then(|| contact(1)))),
-            Err(StoreError::Io)
-        );
-        assert_eq!(s.storage().get(paths::CONTACTS), Some(&[9; 5 * 152][..]));
-        // A good one replaces it (and not through the in-place path).
-        let before = s.storage().writes;
-        block_on(s.save_contacts(|i| (i < 2).then(|| contact(2)))).unwrap();
-        assert_eq!(
-            s.storage().get(paths::CONTACTS).map(<[u8]>::len),
-            Some(2 * 152)
-        );
-        assert_eq!(s.storage().writes, before + 1);
-        // The in-place fault injection does not apply to it.
-        s.storage().fail_in_place_after = Some(10);
-        block_on(s.save_contacts(|i| (i < 2).then(|| contact(3)))).unwrap();
-        assert_eq!(
-            &s.storage().get(paths::CONTACTS).unwrap()[..152],
-            &contact(3).to_bytes()[..]
-        );
-        // Elsewhere the default stays in place.
-        s.storage().atomic_preferred = None;
-        s.storage().fail_in_place_after = Some(10);
-        assert_eq!(
-            block_on(s.save_contacts(|i| (i < 2).then(|| contact(4)))),
-            Err(StoreError::Io)
-        );
-    }
 
     #[test]
     fn acl_and_regions_are_unlinked_then_written() {

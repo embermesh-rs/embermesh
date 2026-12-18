@@ -5,7 +5,7 @@ protocol, files and CLI replies. This page is the short list of what you can obs
 different. The full table, with a row for every difference and every hardening change, is
 kept by the maintainers.
 
-This page is for EmberMesh 1.19.0.1: based on MeshCore 1.19.0, and compared with ZephCore 1.19.0 (its conformance oracle) and, where a row says so, 1.18.3.
+This page is for EmberMesh 1.19.0.1: based on MeshCore 1.19.0, and compared with ZephCore 1.19.1 (its conformance oracle) and, where a row says so, 1.18.3.
 Where the two disagree, the rows below say which one EmberMesh follows.
 
 Many differences only reject malformed or hostile input that honest nodes never send. They are not
@@ -55,6 +55,7 @@ illegal where you are, so it listens but does not transmit.
 | Remote CLI with timestamp 0 | Never reaches the command handler on a repeater, room server or sensor (replay check; see [Misconceptions](#misconceptions)) | Runs as remote: the local-only commands answer as to any remote admin |
 | Remote CLI replay (same or older timestamp, per contact) | Not checked | Refused |
 | Admin traffic when the client's clock is over 1 h behind the node | Accepted | Refused until the clock syncs (repeater, room server, sensor) |
+| A time set earlier than the clock shows (`time`, `clock sync`, the app's time sync, GPS, network time, the mesh time sync) | Slewed since 1.18.3: the clock runs at 11/12 speed until it matches, so it never goes back or repeats a second; `OK - clock slewing back <n> s`. Only a time before the firmware's build day is refused (`(ERR: clock cannot go before the build day)`, `ERR: clock cannot go before the build day`, `ERR_CODE_ILLEGAL_ARG` to the app). `clkreboot` steps back at once. A reset in the middle of a slew drops the lead that was left | The same rate, replies and refusal, with these differences. (1) A reset in the middle of a slew resumes it: the retained clock keeps the lead (one extra word that older images ignore), the clock comes back showing the time it showed, and the admin replay floor is anchored to the true time (the shown time less the lead), so an admin whose clock is right is not refused while the node's clock runs ahead. (2) `clock sync` with a sender time of 4294967295, which would wrap to 0 and slew the whole clock, replies `ERR: clock cannot go before the build day`. (3) A GPS fix dated before the build day does not set the clock. (4) While a slew is running, an earlier time from the mesh time sync is refused (the clock keeps its slew; a trusted source can still retarget it). (5) What the uplink and the observer sign with never goes back while the clock slews; its slack over the clock shrinks as the clock catches up. (6) Known limit: a slew drags the clock at 11/12 speed, so a node held in a slew drifts that far from real time for as long as it lasts (ZephCore does the same), and the retained lead after a panic or halt is an estimate (unchanged while the slew would still have been running, else none). (7) A slewing set is not written to the retained clock, and the repeater, room server and sensor move their clock-anchored bookkeeping only for a forward step |
 | Replay after a reboot | Marks restart at the boot clock less 10 s | Last-seen times persist: the login and CLI mark in `repeater/acl_ts` (unchanged, so an older EmberMesh still reads it), and the request mark, the blank re-login mark, each client's recent replies and the reply guard in `repeater/acl_mk` (format `EMM2`; the earlier `EMM1` is still read, and an image that knows only `EMM1` ignores the file). Without `acl_mk` the request mark starts at the login mark. The marks of read-only shared logins (RAM-only entries) and of evicted non-guest entries are in `repeater/acl_sh` (format `EMS1`, at most 40 keys, present only while there is one, written at the same 10-minute flush), so a recorded read-only login and the requests after it are refused after a reboot too; guest marks are not kept. A reply that would change state if sent back (`password now: ...`, see below) is written at once, not at the 10-minute flush |
 | Requests (REQ) and the replay mark | A request has its own mark; a login resets it (1.18.3) | The same, on the sensor too. Only a request the role answers moves the mark (as ZephCore). A request must be strictly newer than the last one (ZephCore 1.19.0: a repeated request is answered once), so a replayed keep-alive that sets `forceSince` cannot rewind the client's sync point |
 | Blank (password-less) re-login | Answered above the login mark; resets the request mark (1.18.3) | Answered above the login mark and the client's last blank re-login (its own mark), so a recorded one cannot be replayed; never lowers the request mark (only a password login clears a forged one) |
@@ -128,6 +129,63 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
 - **Failed saves are retried** (60 s, or 10 min on a full volume). ZephCore loses them at reboot.
 - **A full volume refuses new contacts** with `ERR_CODE_TABLE_FULL` and sends `PUSH_CODE_CONTACTS_FULL`
   to the app, instead of losing them silently.
+- **Contacts are chunk files, as in ZephCore 1.19.1.** Both write `/contacts3.000`,
+  `/contacts3.001`, ...: one filesystem block of whole 152-byte records each (26 on every volume
+  here, 4 KiB blocks), in table order, transient contacts left out. A save replaces only the
+  chunks whose bytes changed, each atomically (`.tmp`, then rename), so it needs one free block
+  where a single file needs a second copy of the list; a single `/contacts3` cannot be saved past
+  about 323 contacts on the 128 KB internal volume of the Heltec T1, T096 and RAK3401. This
+  applies to every companion (nRF52840, nRF54L15, ESP32-S3), on `/lfs` and `/ext`, and the files
+  are byte for byte the ones ZephCore writes (checked against ZephCore's own chunk code, see
+  `em-app/tests/zephcore_chunks.rs`). A node moves between ZephCore 1.19.1 and EmberMesh with
+  its whole contact list in both directions.
+  - **Upgrade.** A single `/contacts3` (ZephCore 1.18 and 1.19.0, upstream MeshCore, an older
+    EmberMesh) is converted at the first boot exactly as ZephCore does it: from its tail, one
+    chunk at a time, truncating the file after each, with the empty marker `/contacts3.mig`
+    while it lasts. A power cut at any step resumes at the next boot. Chunks found beside a
+    `/contacts3` without the marker are older (written before a downgrade) and are discarded.
+  - **EmberMesh's earlier split layout** (development builds only: `/contacts3` with 107
+    contacts and `/contacts3.1` to `/contacts3.48` with 26 each, a different marker) is read as
+    one list and converted the same way. Its marker is 11 bytes and ZephCore's is empty, so
+    they cannot be confused; the conversion marks itself with the 4 bytes `EMC1` (a third length,
+    so no marker is mistaken for another). Overflow files left without `/contacts3` are older
+    than the chunks and are removed at boot. Only the nRF images (which ever wrote that
+    layout) carry this conversion; the ESP32-S3 and T-Deck images leave it out.
+  - **The conversion writes its chunks in place.** ZephCore replaces each chunk atomically
+    (`.tmp`, rename). While `/contacts3` still holds the records, this firmware writes the
+    chunk straight into its final name in steps of four records, because nothing reads that
+    chunk until the file has been cut back past it (a cut leaves a short chunk that the next
+    boot writes again). Each step is a littlefs commit, so a chunk costs up to about seven
+    block rewrites instead of one, once per node, at the first boot (about 100 block erases
+    for 350 contacts). Later saves are atomic replaces, as in ZephCore. Loading and migrating
+    every state a power cut can leave gives the same list and the same files as ZephCore's own
+    code (`em-app/tests/zephcore_chunks.rs`, `cut_states.txt`).
+  - **A split-layout conversion continued by ZephCore.** If a power cut stops the conversion of
+    the earlier split layout (nRF development builds with more than 107 contacts) and the node
+    then runs ZephCore 1.19.1, ZephCore ignores the overflow files: the records between the end
+    of the head and the first chunk copied so far are not in what it loads, and it removes the
+    marker when it finishes. A single `/contacts3` conversion has no such window.
+  - **Stale overflow files** `/contacts3.1` to `/contacts3.48` beside a single `/contacts3`
+    written afterwards (an older development build, or a restored backup) are read as the
+    split layout, so their contacts are appended to the list. Only builds that convert the
+    split layout (the nRF images) do this.
+  - **Internal and external volume.** Where `/ext` is usable, a finished chunk list on `/lfs`
+    moves to `/ext` (highest chunk first, so chunk 0 appears last). A conversion that is under
+    way on `/lfs`, or a move that failed, keeps the contacts on `/lfs` for that run, and
+    the move is tried again at the next boot; `/lfs` files are never deleted while they may be
+    the only copy.
+  - **A key found in two chunks** (a save cut by a power loss) is loaded once, from the earlier
+    chunk, and a save soon after boot writes it once, as ZephCore's load does without the save.
+  - **More contacts than the table holds.** The load stops at the first contact the table
+    cannot take, and the next save drops the rest, as ZephCore does. (The earlier split layout
+    kept them on flash; the boot prints a notice.)
+  - **A full volume** refuses a new contact (`ERR_CODE_TABLE_FULL`) while a save would not fit:
+    one free block to replace a chunk and one spare, besides any chunk it adds. ZephCore has no
+    such check.
+  - **Going back.** ZephCore 1.19.1 reads the chunks. ZephCore 1.19.0 and older, and EmberMesh
+    releases before this layout, read only `/contacts3`: they start with an empty contact
+    list, the chunks stay on flash, and when you upgrade again the contacts they saved
+    meanwhile replace the chunks (chunks beside a `/contacts3` are older).
 - **Saved adverts are written to flash in batches** (companion, `adv_blobs`). ZephCore writes
   each advert at once. EmberMesh keeps newly heard adverts in RAM and writes them together within
   15 minutes of the first new advert (sooner when 16 changed records are held), and at once before
@@ -137,6 +195,9 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
   minutes of newly heard adverts (the next advert of each contact stores it again). The reason
   is flash wear: with more contacts than slots, every advert was a block erase on the internal
   flash of a board without external flash.
+- **The repeater's dead-pair table** is `/lfs/repeater/filter`, ZephCore 1.19.1's file and format
+  (see [Repeater request filter](#repeater-request-filter-zephcore-1191)). A file in any other format
+  is replaced by an empty table at boot, once, as ZephCore does.
 - **KISS has its own identity** (`/kiss/_main.id`) instead of sharing the server one.
 - **Old prefs files** (`new_prefs`, `repeater/prefs`) are read only if `prefs.json` is unusable.
 - **`ro_pass` (the read-only password, MeshCore 1.19) is written to `prefs.json` only when it is
@@ -250,6 +311,12 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   - On a board without a GPS, `gps period` answers its stored value (`> 300`), where `gps`,
     `gps fix` and `gps period <s>` say `Error, gps provider not found`. Stock 1.19 reports the
     missing provider for all of them.
+- The companion sends its own position to the app only in the `SELF_INFO` reply to `APP_START`,
+  when the app connects, as MeshCore and ZephCore do; there is no frame that pushes a changed
+  position. A GPS fix updates the position in RAM, so an app that connected before the first fix
+  (which can take minutes after boot) keeps showing the old saved position until it reconnects or
+  is restarted. The node's screen and the telemetry are live and show the fix at once. Not a
+  difference from upstream; noted here because it looks like a fault.
 - An unknown `get <key>` or `set <key> ...` on the companion's local console answers `??: <key>`
   or `unknown config: <key> ...`, as ZephCore does. Stock MeshCore 1.19 answers `Unknown command`.
   A remote contact still gets `Unknown command` for anything outside upstream's companion set.
@@ -283,6 +350,10 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
 
 Steps and limits: [ota.md](ota.md). What differs from ZephCore:
 
+- **The bootloader version token stops at any non-printable byte.** `get bootloader.ver` and the
+  `gdfu-` check on nRF52 read the version from the bootloader's flash text. ZephCore ends the token
+  only at NUL, space, CR or LF; EmberMesh also ends it at a byte outside `0x21`-`0x7E`. A real
+  version string is plain ASCII, so the replies are the same.
 - **ESP32-S3 companion: WiFi, not BLE.** ZephCore updates its ESP32-S3 companion over BLE (SMP,
   MCUmgr). EmberMesh reboots into an OTA mode, with BLE off, and opens a hotspot
   (`EmberMesh-OTA`, `192.168.100.1`, upload page at `/update`). The repeater and room server use the
@@ -323,6 +394,125 @@ Steps and limits: [ota.md](ota.md). What differs from ZephCore:
 | Observer | Listen only; never transmits. See [Observer](#observer) |
 | Room server | The login reply sends `FIRMWARE_VER_LEVEL` 2, as ZephCore (stock MeshCore 1.19 sends 1). Request dropped before the replay window advances when the job queue is busy, so a client retry works. A request at the same timestamp as the last one is not answered again, as ZephCore 1.19.0. Can have the MQTT uplink (ZephCore's room server has none). See [Repeater and room server uplink](#repeater-and-room-server-uplink) |
 
+## Repeater request filter (ZephCore 1.19.1)
+
+Automated pollers and login loops whose target never answers flood the mesh with requests. The
+repeater (the bridge and uplink repeater images too) learns when a requester's requests to a target
+go unanswered, and then relays one of them per hour. This is ZephCore 1.19.1's dead-pair filter,
+ported rule for rule: the commands and their reply texts are in the [CLI reference](cli.md#request-filter).
+Stock MeshCore has nothing like it. Room servers and sensors do not forward, so they have no filter
+(`filter` there is an unknown command, as in ZephCore).
+
+- **The rules.** A flood `REQ` is tracked by (source byte, destination byte) and a flood `ANON_REQ`
+  by (first 4 bytes of the sender key, destination byte). After 8 requests with no reply, spread
+  over at least 2 hours, the pair is dead: one request per hour is relayed (the probe) and the rest
+  are refused. Any `RESPONSE`, `PATH` or `TXT_MSG` from the target to the requester, flood or
+  direct, makes the pair live again. Only flood requests can be refused; requests addressed to this
+  repeater are not tracked at all. 128 pairs; a full table drops one-off pairs before busy or dead
+  ones; a pair not heard for 7 days is forgotten. `filter off` only stops refusing; the table keeps
+  growing. The check runs last, after the hop limit, the region map, `loop.detect`, `flood.advert.gap`
+  and `flood.rate`, and after the [request rate limit](#repeater-request-rate-limit-embermesh), so
+  a packet an earlier rule refused is not counted. (A request the filter then refuses has already
+  been counted by `flood.rate`, which is EmberMesh's own rule and off by default, and has had its
+  rate-limit token given back.)
+- **The clock is minutes of uptime**, as ZephCore's (a 16-bit count, 45 days to a wrap, which the
+  rules allow for); a change of the wall clock does not touch it. The table is saved as ages, so
+  time the node was off does not count.
+- **Saved to `/lfs/repeater/filter`** (version 2, at most 1,924 bytes, written whole and atomically)
+  within a minute after a pair dies or revives, at the first hourly tick 6 hours after the last
+  save for other changes, and at once for `filter clear`: about 4 routine writes a day, as ZephCore.
+- **`filter on|off` is the `zc.fwd_filter` pref** in `prefs.json`, default on. Written after `twin`
+  on or off, as ZephCore 1.19.1 does, and always read. A file without the key reads as on, which is
+  also what ZephCore does.
+- **Replies are heard from the receive log, not the dispatcher.** ZephCore resets a pair in
+  `onRecvPacket`, after the receive delay a flood waits; EmberMesh does it when the frame is
+  received, which is up to that delay earlier (a fraction of a second to a few seconds). A reply
+  that comes in over a bridge resets its pair as one off the air.
+- **Saves can repeat.** A save after a pair dies or revives is retried every 60 seconds for as
+  long as the flash write fails, and a forged reply (anyone can send a `RESPONSE` that names the
+  two hash bytes) can revive a dead pair, so an attacker in range can cause up to one save a
+  minute. ZephCore does the same; the write is at most 1,924 bytes.
+- **Bridge replies are noted when queued.** A reply that comes in over a bridge resets its pair
+  when the frame is queued for the mesh, before the bridge delay, not when it is later sent.
+- **No `DEAD` and `FLT` console lines.** ZephCore's packet-logging builds print a line for every
+  refusal, every tracked request and every change of a pair, and the table hourly. EmberMesh has no
+  such build; `filter dead` and `filter top` show the same state.
+- The 1.19.1 filter replaces ZephCore 1.19.0's unannounced one (an `idkfa`-locked blacklist with a
+  per-pair hourly limit); EmberMesh never had that one.
+
+## Repeater twin guard (ZephCore 1.19.1)
+
+The LoRa payload CRC protects the last two payload bytes weakly, so a frame damaged there can pass
+as good. A damaged copy has a new packet hash, so a repeater would flood it mesh-wide as a new
+packet, and recipients would drop it on the MAC check. This is ZephCore 1.19.1's twin guard, ported
+rule for rule (stock MeshCore has nothing like it): a repeater (the bridge and uplink repeater
+images too) does not forward a flood of an encrypted payload type (`REQ`, `RESPONSE`, `TXT_MSG`,
+`GRP_TXT`, `GRP_DATA`, `ANON_REQ`, `PATH`) when a payload it forwarded in the last 60 s has the same
+type and length, differs in 1 to 24 bits, all of them within the last 20 bytes (the bytes before
+them match, by CRC-32), and was received at least twice on paths without this node's hash. A node
+whose own first copy was damaged has heard the original once, so it never refuses the genuine
+packet. The commands are in the [CLI reference](cli.md#twin-guard-repeater).
+
+- **On by default**, as in ZephCore. `twin.guard` is the `zc.twin` pref, so a ZephCore file keeps
+  its setting both ways. Only the repeater has the commands; the other roles reply as to an unknown key.
+- **Order.** After the hop limits, the region map and `loop.detect`, and before `flood.advert.gap`,
+  `flood.rate`, the request rate limit and the dead-pair filter (ZephCore's order: the guard, the
+  role's own rules, then the dead-pair filter). A refused twin leaves no record in any of them. A
+  packet is remembered only once every rule has let it through.
+- **Table.** 16 forwards of 32 bytes each (a CRC-32 of the payload before its last 20 bytes, those
+  20 bytes, the type, length, time and a count), 512 bytes of RAM, the oldest overwritten. Nothing
+  is saved. Every flood copy is counted, duplicates included, before the seen table.
+- **The CRC-32** is the IEEE one (as ZephCore's `crc32_ieee`), computed bit by bit to keep the table
+  out of flash.
+- **No `TWIN` console line.** ZephCore prints one per refusal in packet-logging builds; EmberMesh
+  has the count only (`get twin.guard`, zeroed by `clear stats`).
+- Damaged-packet recovery (the companion's `dmg` feature) is a companion-only receive path and does not
+  meet this: the guard acts only in the repeater's forward decision.
+
+## Repeater request rate limit (EmberMesh)
+
+A client that polls a repeater through the mesh every few seconds, or retries a login in a loop,
+puts every repeater on the way on the air again and again, whether or not the target answers (the
+dead-pair filter above only acts on requests that go unanswered). The repeater limits how fast it
+forwards the same kind of request. This is EmberMesh's own rule: it is not in ZephCore or MeshCore.
+The commands are in the [CLI reference](cli.md#request-rate-limit). It is **on by default**, so it
+changes what a repeater forwards compared with ZephCore.
+
+- **The rule.** Each kind of request has a bucket of 20 requests that fills by one every 30
+  seconds (a full refill takes 10 minutes). A request with an empty bucket is not forwarded. A
+  client that sends every 3 seconds gets 20 requests through at once and then 1 per 30 seconds: 140
+  in the first hour, against 1,200 offered. At about 0.65 s of airtime per frame, that is 2.2% of
+  the airtime of each forwarding repeater, instead of 21.7%.
+- **The kinds** are read from raw bytes of a flood packet: a `REQ` by source byte, destination byte
+  and payload length; an `ANON_REQ` that has been forwarded by the first hop of its path (up to 3
+  bytes of it, and the hash size), the destination byte and the payload length; an `ANON_REQ` heard
+  directly from its sender by the destination byte, a zero-hop mark and the payload length. A login's
+  sender key is not part of it, so a client that rotates its key does not escape.
+- **Scope.** Only flood `REQ` and `ANON_REQ` this repeater would forward. Requests addressed to this
+  repeater, text messages, channel messages, path returns, responses, ACKs, adverts, control and trace
+  packets, direct-routed packets, a `REQ` shorter than 2 bytes and an `ANON_REQ` no longer than a
+  public key are never limited or tracked.
+- **Order.** After the hop limits, the region map, `loop.detect`, the twin guard, `flood.advert.gap` and
+  `flood.rate` and before the dead-pair filter. A request an earlier rule refuses costs no token. A
+  request the limiter drops never reaches the dead-pair filter, so it does not count as one of the
+  pair's requests and does not use up the pair's hourly probe. A request the dead-pair filter then
+  refuses gets its token back.
+- **32 kinds are tracked**, 10 bytes each. A new kind takes a free slot, else the one with the most
+  tokens (the first among equals); a kind that is being limited is evicted last. A kind idle
+  for 10 minutes is forgotten. The clock is seconds of uptime on a 16-bit counter.
+- **Nothing is saved.** The table is empty after a restart: the 10-minute horizon is shorter than
+  most restarts, and a saved table could only hold a client back after its reboot.
+- **`filter rate on|off` is the `zc.req_lim` pref** in `prefs.json`, default on. EmberMesh writes
+  `req_lim:0` only while it is off, so a node with it on keeps a ZephCore-identical file, and always
+  reads it. Off empties the table. `clear stats` zeroes the counters. Every other `filter` reply is
+  ZephCore's, including its error text.
+- **Not a defence against an attacker.** None of the bytes a kind is read from is authenticated.
+  A sender in range can copy a victim's source, destination and length and so use up the victim's
+  bucket at this repeater (and only here), which slows the victim's requests. A hostile client can
+  evade the limit by varying its first hop or its payload length. Zero-hop logins from different
+  neighbours with the same target and length share one bucket. It is meant for clients that
+  misbehave by mistake.
+
 ## Companion v-contact
 
 The companion's v-contact (`v` plus the node name: chat to it runs the CLI, and it brings the
@@ -336,6 +526,14 @@ battery alert, the low-battery power-off notice and the restart notice) works as
   about 3 s later (ZephCore: 1 s): the 1 s grace, then the 2 s delay every power-off has. The
   low-battery screen appears at the power-off, about 3 s after the notice; ZephCore draws it when
   the grace starts.
+- **A full backup restores.** The MeshCore app exports the v-contact as an ordinary contact, so
+  a full node's backup holds one entry more than the table. Restored onto another node, or after
+  a key change, that entry is a foreign key, and the app stops the restore at the first
+  `ERR_CODE_TABLE_FULL`. With the table (or the contacts file) full, a new chat contact whose
+  name is `v` plus text is answered OK and not stored, and it never overwrites the oldest
+  contact. ZephCore refuses it. While there is room it is stored like any contact, as in
+  ZephCore. A real contact named `v...` added to a full table is therefore dropped without an
+  error.
 - **Long replies** are cut into 150-byte messages as in ZephCore, but a cut never splits a UTF-8
   character: it moves back to the character's first byte. A notice held while the clock is not
   set is cut to 127 bytes the same way (ZephCore cuts at a byte); today's notices are all ASCII.
@@ -350,6 +548,271 @@ Worth knowing, the same as in ZephCore:
 - A low-battery notice can be lost: with the clock not set it waits for a time source that may
   never come before the power-off, with the v-contact hidden by the app it is queued without a
   prompt, and if the app disconnects during the grace it is not fetched.
+
+## T-Deck on-device UI
+
+The LilyGo T-Deck companion has its own chat screens (an untested image: released, marked Untested). ZephCore
+and upstream MeshCore have no such UI for this board in their companion firmware, so these follow
+from it:
+
+- A direct message sent from the T-Deck's screen waits for its ACK like one from the app. When the
+  ACK comes back, a connected phone app may get `SEND_CONFIRMED` for a tag it never saw (apps
+  ignore an unknown tag). Messages sent from the screen are not shown in the app.
+- A text message (plain text) or channel message the phone app sends through the node is shown on
+  the screen as your own message, marked "You via phone", with the delivery state of its ACK (a
+  direct message) or "Sent" (a channel message), and it is stored on the card like one typed on the
+  device (the backup's `message` line has `"direction":"out"` and `"app":true`). The app's own
+  retry of a direct message (same timestamp) is not shown twice. This is one way only: the
+  app's companion protocol is unchanged and a message typed on the screen is not pushed into the app.
+  CLI exchanges (`TXT_TYPE_CLI_DATA`) the app sends are not shown.
+- Without a microSD card, the device's message history is kept in RAM only and is lost on reboot.
+  With a card in use, the history is kept in an encrypted journal on the card instead, and its
+  newest 1000 messages come back on the screen after a reboot (see below). Either way its unread
+  counts are the device's own: reading on the screen does not mark anything read in the app, and
+  the app draining its offline queue does not clear them.
+- The Radio section of the screen (the COARSE UI) has a packet log: the last 64 packets the node
+  received, newest first, with their type, sender (the hex key prefix or hash the packet shows
+  in the clear; a matching contact only as a guess beside it, such as `b0 (Bob?)`, because the
+  packet is logged before it is verified and a one-byte hash is shared by many keys), hops, SNR,
+  RSSI and time. It is kept in RAM
+  only, holds no packet contents, and is separate from the repeater's `log` command and the app's
+  `LOG_RX_DATA` pushes, which are unchanged.
+- Settings on the device: the Settings pages edit the node's live settings. Each one with a CLI
+  command is changed by running exactly that command (`set name`, `set radio`, `set tx`,
+  `set af`, `set path.hash.mode`, `set multi.acks`, `set radio.rxgain`, `set rxduty`,
+  `set cad.auto`, `set cad.offset`, `set probe.interval`, `set cad.busycap`, `set repeat`,
+  `set ble.name`, `set v.contact`, `set v.batteryalert`, `set flood.retry`,
+  `set flood.retry.wait`, `dmg on|off` and `set dmg.all`, `set meshtimesync`, `set tz.offset`,
+  `set advert.loc`, `set lat`, `set lon`, `gps on|off`, `set gps duty`, `gps firstfix`,
+  `set gps standby`, `gps setloc`, `set contacts.overflow`, `set find.allow`, `set find.deny`,
+  `reboot`, `poweroff` and `erase`), with the CLI's checks, saving and restart rule; a refusal
+  shows the CLI's reply. The settings that only the phone app sets (manual add, the auto-add
+  types, overwrite oldest and hop limit, the three telemetry modes, the Bluetooth PIN) are checked
+  against the app command's and the prefs loader's ranges and written to the same prefs fields,
+  so the app reads back what the screen set; the PIN applies after a restart. Bluetooth on/off
+  (the `ble_off` pref, no CLI) applies at once: the node stops advertising and drops a connected
+  phone, or starts advertising again, with no restart (the Bluetooth controller itself stays
+  initialised, so this saves no power; bonds are kept). The default flood scope is shown, not edited. A part the board
+  lacks (a GPS, a switchable FEM) is refused before its CLI line, because some of those lines
+  store the value even when they answer "unsupported". The factory reset is the CLI's `erase`.
+  The radio presets are the MeshCore community's suggested regional ones (without the deprecated
+  ones); a preset's path hash size is not set from the screen. The TX power stays within -9 dBm
+  and the board's cap. `set tz.offset` takes hours; the screen steps in minutes and sends hours
+  with two decimals.
+- The quick settings shade: Q (where no text is being typed) or a swipe down from the status bar
+  opens a panel over the current screen with tiles for Bluetooth, GPS and a flood advert (each
+  only when the node offers it), a brightness slider and a line with the battery, the time and
+  the Bluetooth link. The tiles run the same settings as the Settings pages (`ble_off`, `gps
+  on|off`); turning Bluetooth off while a phone is connected, and the advert (it transmits), ask
+  first. The slider lights the backlight while it moves and saves with Enter or when the finger
+  lifts (the `bright` pref, same steps as Settings); closing the shade without saving puts the
+  saved brightness back. There is no mute tile (the node has no such setting) and no WiFi tile.
+- The display prefs `scr_off` (screen timeout, 5-300 s, 60 s when unset), `bright` (10-100 %,
+  full when unset) and `wake` (wake the screen on a message while no app is connected) are
+  ZephCore's keys; the T-Deck edits and uses them. The backlight has 16 steps, so the brightness
+  goes in steps of about 6 %, and the lowest setting is still lit. `msg_lt` (the message light)
+  is not offered: the T-Deck has no LED.
+- The chat view puts a day divider ("Today", "Yesterday", a weekday within the last week, else
+  the date) above the first message of each day, while the node's clock is set. Days, like every
+  time on the screen, follow the time zone (next item): the divider changes at the zone's
+  midnight, not at midnight UTC.
+- **Time zone.** Every time the screen draws (the clock, the chat times and day dividers, the
+  times in the lists and on Home, the message details, the card's last backup, the packet log)
+  is shown in a time zone. Settings, Mesh, "Time zone" picks one of 49 named zones (the common
+  ones, west to east from UTC-11 to UTC+14, each with its daylight saving rule: the US and
+  Canada, the EU and the UK, Chile, Egypt, south-east Australia and New Zealand, and the zones
+  with none, such as Arizona, Hawaii, India, Nepal and Japan), or "Manual offset", the default.
+  The node does the sums itself: no network, no database file; the rules are the current ones,
+  and a date before a rule last changed may show an hour off. The Manual offset row
+  below it is `tz.offset`, and is the one in effect only while the zone is "Manual offset" (the
+  row is greyed otherwise). The zone is saved as `zc.tzn` in `prefs.json`: a zone id of the
+  screen's list (append-only: ids never change), written only while a named zone is chosen, so a
+  file with "Manual offset" is byte-identical to ZephCore's. Builds without the on-device UI
+  ignore the key and never write it. `set tz.offset` (the phone app's, the USB console's, the
+  screen's offset row) sets the zone back to "Manual offset", so the offset that was set takes
+  effect; its replies and `get tz.offset` are unchanged and show the manual offset, even while a
+  named zone is in use. Times on the air, in the message store and on the card stay UTC.
+- When the screen times out, the panel is turned fully off (its sleep mode), not only its
+  backlight.
+- **Firmware updates.** The T-Deck takes updates only through its own "Firmware update" app:
+  the user turns on Web upload, which joins the saved WiFi and shows the upload page's address
+  with a one-window code (`http://<address>/u#K7QM-2XPA`: eight letters and digits, easy to
+  type, and a QR code of the address on request) on the screen. Five wrong codes from one
+  address shut that address out for the rest of the window; twenty from all addresses together
+  close the window as if turned off on the device (an upload already running with the right
+  code finishes first), and the device and the page then say that someone on the network may
+  be trying codes. The next window has a new code. A browser on the same network uploads the
+  `.ota` file, and the image is installed only after the user decides on the device (a signed,
+  newer image: Restart now or Later; anything else: typing the first four characters of its
+  SHA-256 within two minutes). The decision lights the screen if it was dark, and a decision
+  with the two-minute limit keeps it lit until it is answered. The code is valid only while
+  that window is open, but it is part of the address the user opens: the page removes it from
+  the address bar and the history at once, though a browser may still keep it (in its history,
+  a synced tab, or the address typed), so treat it like the screen itself and close the window
+  on the device when done. A page left open stops checking after a few unanswered requests or
+  any refusal, and asks for the code again rather than sending an old one into a later window. Bluetooth updates are refused while the Bluetooth PIN is the default
+  one. In a build without the live hotspot (below), `start ota` answers `Err: no OTA in this
+  build - flash over USB`, as before the T-Deck had WiFi; no build reboots into the OTA hotspot
+  mode of the other ESP32-S3 boards. The WiFi name and password typed in the
+  app's settings are saved as ZephCore's `wifi.ssid` and `wifi.pwd` in `prefs.json` (a
+  password of at most 63 bytes, the size the file keeps); the update URL and its expected
+  SHA-256 go to `/handheld_ota`, a file of this image only. Check for update fetches the
+  package the saved URL points at (`http` or `https`, up to five redirects), reads its header
+  and shows its version; Install downloads it into the same install path as an upload, with
+  the same decision on the device. A download that stalls resumes up to three times, only when
+  the server gave a strong `ETag` and answers the resume with exactly the missing bytes.
+  Responses with chunked or compressed bodies are refused. Over `https` the server's
+  certificate is not checked: a signed image is protected by its signature, an unsigned one is
+  installed only when the saved expected SHA-256 matches, and the decision sheet says the
+  server was not verified. The URL is never logged.
+- **Live hotspot (feature `handheld-hotspot`, on in the T-Deck image `cargo xtask build` makes).**
+  A T-Deck built with it can run the web upload window on a WiFi network of its own instead of the
+  saved one: SSID `EmberMesh-OTA`, address `192.168.100.1`, always WPA2 with a fresh 16-character
+  key from the hardware random source (it never runs open, and without a key it does not
+  start), without a reboot and next to Bluetooth. The update app's Hotspot row turns it on and
+  off and shows the key and the window's address with its code. In such a build the CLI
+  changes, on the T-Deck only: `start ota` opens the hotspot window and answers
+  `Started: http://192.168.100.1/update (WPA2 key <key>)` (the code is on the device's screen
+  only), `OTA already active` while that hotspot is open, and `Error starting OTA: -5` whenever
+  anything else is open or running (a window the user opened, an upload, a staged image, a
+  download): the CLI never takes over or switches a window the user opened. `stop ota` answers
+  `OTA stopped` for the hotspot `start ota` opened, and `OTA not active` otherwise, also while
+  an upload runs (it never cuts one short). Turning the Hotspot row on while the hotspot
+  `start ota` opened is up hands it to the device (same key, same code): `stop ota` then answers
+  `OTA not active`. Without the feature the replies above stay.
+  `start ota` and `stop ota` are local only on the T-Deck (the USB console and the app's CLI
+  command): a contact with remote-CLI permission gets `Unknown command`, as for the other
+  commands outside upstream's remote companion set, and the reply that carries the key is sent
+  to the asking link only when that link is trusted, as `get prv.key` is. Every
+  close of a hotspot window (on the device, by `stop ota`, after 10 minutes without upload
+  progress, 20 minutes in all, or too many wrong codes) stops the hotspot and wipes its key.
+  Check for update is refused while the hotspot is on: the download needs the saved network.
+- **Bluetooth updates.** The T-Deck also takes an `.ota` package over Bluetooth, from a paired
+  device, into the same install path and the same decision on the device. This changes, on the
+  T-Deck only:
+  - *Companion protocol, the PIN.* `CMD_SET_DEVICE_PIN` answers `RESP_CODE_DISABLED` on every
+    link (Bluetooth, USB and TCP), and `CMD_DEVICE_QUERY` reports `ble_pin` as 0 on every link.
+    The PIN is set and shown on the device only (Settings, Bluetooth, PIN): an update is taken
+    only from a bond made while the PIN was one of the user's own, which an app must not be able
+    to set.
+  - *GATT.* A new service (`e1f40001-6d2b-4c51-8f0e-3a9b7c5d2e10`) at handles 27 to 36, after
+    NUS; handles 1 to 26 are unchanged, so the phone app keeps its cached handles. Every
+    attribute of it needs an authenticated (paired) link. A phone bonded before gets one Service
+    Changed indication, as for any change of the table; on Android the MeshCore app then gets no
+    replies on that first connection (it shows "Syncing" and times out) until it is disconnected
+    and connected again, once. The service is not advertised.
+  - *Advertising.* While a device is connected, the T-Deck goes on advertising, non-connectable
+    and scannable, once a second, with the same data, so a browser on the same phone can find it
+    for an update. No second device can connect. The T-Deck stays visible to scanners while
+    connected (ZephCore stops advertising then).
+  - *A new file.* `/ble_ota_trust` lists the bonds made while the PIN was not the default
+    (address type and address, and an 8-byte one-way tag of the bond's keys, never the keys);
+    only those may update, and only while the stored bond still has those keys, so a bond
+    replaced under the same address is never trusted. Bond records are unchanged. It follows
+    the bonds: a new pairing replaces its entry, an evicted bond loses it, a factory reset
+    empties it, and a damaged file, or one of the earlier format without the tags, trusts no
+    bond. A device paired while the PIN was
+    123456 must be forgotten and paired again after the PIN was changed and the T-Deck
+    restarted.
+  - *An update lock in RTC memory.* Three failed Bluetooth uploads, or any discarded update,
+    lock Bluetooth uploads until the user allows them again on the update screen. The lock and
+    the count are kept in a retained RTC word, so a software reset or a crash does not clear
+    them; a power-off does.
+  - *Logs.* The Bluetooth stack logs only its warnings and errors: its other lines name the
+    connected device by its full address.
+
+### The microSD card
+
+The T-Deck companion keeps an encrypted store on a FAT32 microSD card (`EMBER/` at the card
+root, one folder per node identity), after you allow it once on the device. ZephCore and
+MeshCore do not use the card. What this changes:
+
+- **The message history, contacts and channels go to the card**, encrypted with a key derived
+  from the node's private key (only this node can read them). The internal flash keeps what it
+  always kept (the contacts chunk files `/contacts3.NNN`, `channels2`, `prefs.json`), in the
+  same format as on any other companion.
+- **Up to 2 seconds of journal can be lost** on a power cut (records are written in batches of up
+  to 8, after 2 s at most, sooner when the screen is idle). The manifest is committed every 5
+  minutes while messages come in and before every reboot or power-off; records written after the
+  last commit are recovered at the next start.
+- **A rollback counter file, `/sd_ctr`**, is kept on the internal flash (an EmberMesh-only file,
+  like `/find_acl`): for up to 8 cards, the highest store counter this node saw committed on
+  each. A card whose store is older (an old copy put back) is held read-only until you accept it
+  on the device; so is a card whose store index had to be rebuilt (both index files damaged),
+  because its age cannot be checked then. Limits, by design (the file is small and the internal
+  flash is written rarely):
+  - **8 cards.** A ninth card pushes out the one used least recently; a copy of that card put
+    back later is not recognised as older.
+  - **A 10 to 15 minute window.** The file is written at most every 10 minutes, and the store
+    commits every 5 minutes while messages come in, so a copy of the card taken within the last
+    10 to 15 minutes before it is swapped back may not be noticed. A reboot or power-off from
+    the device commits first, but the file itself may still be up to 10 minutes old.
+  - A factory reset removes it with the rest of the volume.
+- **Damaged data is skipped, not fatal.** Data on the card that fails to authenticate (damage,
+  or a change made on a computer) is left out of the history and of backups; the Storage screen
+  says some stored data is damaged, and a backup records each skipped range as a `damaged` line
+  (see [flashing.md](flashing.md#the-t-decks-microsd-card)).
+- **A reboot or power-off from the device writes the latest contacts and channels to the card**
+  (it waits up to 4 seconds for that, less when the list is short), after the waiting messages
+  and a commit. A backup that is running then is stopped and deleted.
+- **Backups** are `BACKUPS/BACKUPnn.AGE` at the card root: age files (passphrase recipient) that
+  hold one JSON Lines export of the node's contacts, channels and messages (and, only when you
+  ask for it, its private key). The device shows the 8-word passphrase once. The time of the
+  newest backup is kept in the card's encrypted manifest, so the Storage screen still shows it
+  after a restart (the manifest format went to version 2 for it and for the message counts;
+  version 1 folders are still read and are rewritten as version 2 at the next commit). **No way
+  back:** firmware built before version 2 cannot read a version 2 manifest. It treats both
+  manifests as damaged and rebuilds the index from the files (the history and snapshots stay,
+  the backup time and the message counts are lost, and the card is held as possibly older until
+  you accept it). See [flashing.md](flashing.md#the-t-decks-microsd-card).
+- The message count on the Storage screen counts messages only, not the delivery and mark-read
+  records the journal also holds.
+- The card's FAT timestamps are fixed at 2000-01-01 (the node has no reliable calendar).
+
+### Keeping extra contacts on the card (opt-in, off by default)
+
+With a microSD card, the T-Deck companion can keep the contacts that do not fit its internal
+table on the card. This is off until you turn it on, from the Storage screen ("Keep extra
+contacts on the card"), or with `set contacts.overflow on` (`get contacts.overflow`; see
+[cli.md](cli.md)). It takes effect at once, with no restart, and is saved as `zc.ovf:1` in
+`prefs.json` (written only while on, so a file with it off is byte-identical to ZephCore's;
+ZephCore ignores the key, and a file without it reads as off).
+
+- **Off:** the node behaves as MeshCore does. The "overwrite oldest" auto-add option is
+  honoured, a full table drops what it overwrites, and nothing is brought back from the card.
+  The card still gets a copy of the contacts for backups. Contacts that only the card holds
+  (from an earlier time with the setting on) are not deleted: they are loaded at boot and
+  written back untouched with every snapshot, so turning the setting on again restores them.
+  If such a contact is heard while the setting is off and the table has room, it is added to
+  the table as any new contact would be.
+- **On:** a full table always makes room for a new contact, whatever "overwrite oldest" says: the
+  least recently heard non-favourite contact moves to the card instead of being lost. A contact
+  that only the card holds returns to the table when its next advert is heard (it is not
+  recalled in any other way), with its stored path and flags.
+
+The internal table, the contacts chunk files on flash and the phone app's view are unchanged
+either way.
+
+## Companion routes and ACKs
+
+The companion keeps routes and answers repeated direct messages as ZephCore 1.19.0 does. Stock
+MeshCore (1.19.0 too) does neither: every path return replaces the stored route, and every ACK of a
+direct message goes back over the stored route. Nothing changes on the air or in the app, and it
+works with any MeshCore node on the other side.
+
+- **A route that delivered is kept.** Once a direct message to a contact is acknowledged over the
+  route stored for it, a later path return that brings another route does not replace it (what
+  the path return carries, such as an ACK, is still taken). The route is let go after two direct
+  messages in a row over it get no acknowledgement in the time the app was told to wait, when the
+  app resets the path, or when the contact sends a message again because it missed our
+  acknowledgement. This covers the eight contacts whose route was proven most recently, is kept in
+  RAM only and starts over after a restart.
+- **A lost acknowledgement is sent again by flood.** When a contact sends the same direct message
+  again (same timestamp) because its app never saw our acknowledgement, the companion floods the
+  acknowledgement of that first repeat instead of sending it over the route that lost it. Later
+  repeats of the same message are acknowledged over the route again. The last eight messages
+  received are remembered. A MeshCore node that receives the flooded acknowledgement answers with
+  its route, so the companion learns a fresh route back.
 
 ## Companion links
 
@@ -398,7 +861,7 @@ What differs from ZephCore:
 
 ## Companion WiFi
 
-The XIAO ESP32-S3 companion serves the app over WiFi TCP on port 5000, with upstream's framing, at
+The XIAO ESP32-S3 companion (and the RAK3112's, which is the same image on the other board) serves the app over WiFi TCP on port 5000, with upstream's framing, at
 the same time as Bluetooth and USB. Setup and security: [companion-wifi.md](companion-wifi.md).
 What differs from ZephCore:
 
@@ -444,7 +907,7 @@ What differs from ZephCore:
 
 The observer (ESP32-S3 only; setup in [observer.md](observer.md)) is compatible with ZephCore's
 observer: the same topics, JSON and credentials file (`/repeater/obs_creds`). A node moves between
-the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one is dev and test only). Deliberate differences:
+the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one too, marked Untested). Deliberate differences:
 
 1. **The node name is JSON-escaped** in `origin`: `"`, `\`, control bytes, and bytes that are not
    UTF-8 (as `\u00XX`). ZephCore copies it raw and can publish invalid JSON. Other text is copied
@@ -457,6 +920,12 @@ the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one is dev a
    build that keeps these images about 245 KiB smaller. A broker that needs another suite or only
    TLS 1.3 cannot connect, and a certificate chain using P-521 no longer works. Chains signed with
    SHA-1 or RSA-PSS still connect and verify.
+   The library also keeps smaller TLS record buffers than its default (8 KiB for what the broker
+   sends, 2 KiB for what the node sends, against 16 KiB each), which cuts about 22 KiB of heap from
+   each broker session (calculated from the library's buffer formula; the effect on the free heap
+   is not yet measured on a node). A broker whose certificate message is over 8 KiB in one TLS
+   record cannot connect (`tls: handshake failed` in the log): ordinary public chains are well under
+   that, and MQTT traffic is small records. The certificate check and the cipher suites are unchanged.
 4. **Typed secrets echo as `*`** (`set wifi.psk`, `set wifi.pwd`, `set mqtt.password`, `set mqttN.password`,
    `password`, `set guest.password`, `set ro.password`, `set prv.key`, also behind a leading `xx|` tag).
    ZephCore echoes them.
@@ -663,7 +1132,7 @@ differences:
   are not wired. System OFF draws about 249 uA, where ZephCore leaves the PA rails on (about
   9.7 mA).
 - **Seeed T1000-E** (nRF52840, Semtech LR1110 radio, Airoha AG3335 GPS, no screen): untested on
-  hardware, built but not released (development and test only). Board name `seeed-t1000e` (alias
+  hardware, released and marked Untested. Board name `seeed-t1000e` (alias
   `t1000e`). Differences from MeshCore and ZephCore:
   - **7.8 kHz bandwidth.** The LR1110 driver refuses it. `set radio` is accepted by the CLI, but
     the radio keeps its previous settings.
@@ -677,8 +1146,7 @@ differences:
     ZephCore ships an updater for it; EmberMesh does not.
   - **Bootloader.** The bootloader may not read the button (it expects the opposite polarity). Use
     the 1200-baud touch or `start dfu` ([flashing.md](flashing.md#seeed-t1000-e-untested)).
-- **RAK4631 WisBlock core** (nRF52840 and SX1262): untested on hardware, built but not released
-  (development and test only). ZephCore releases it as companion and repeater only; EmberMesh
+- **RAK4631 WisBlock core** (nRF52840 and SX1262): untested on hardware, released and marked Untested. ZephCore releases it as companion and repeater only; EmberMesh
   builds all five roles. The RAK1910 GPS and an OLED display are not supported yet. The TCXO runs
   at 3.3 V, as ZephCore does (MeshCore uses a lower voltage). The stock RAK bootloader reports the
   same identity as a RAK3401, so only the board name and `--serial` tell them apart. The firmware
@@ -726,7 +1194,7 @@ differences:
   a button press, a page change, a GPS fix, a BLE pairing PIN, or a battery change of 10
   percentage points or more since the last redraw. The clock and uptime show the time of the last
   redraw and catch up at the next one. The full refresh that clears ghosts runs with a redraw once
-  16 partial refreshes have piled up and the buttons have been quiet for 5 s. The front light is
+  16 partial refreshes have piled up and the buttons have been quiet for 5 s. While the front light is off, the e-paper controller is in deep sleep (as in ZephCore; the picture stays). The first redraw after it is a full refresh (a flash of about 1.5 s) instead of a partial one, because the controller is reset and its base image is not trusted; redraws while the light is on stay partial. The front light is
   manual: touching the pad lights it for 10 s; boot and incoming messages do not. A long press
   (1 s) on the pad toggles "light on incoming message" (off by default, shown as "Msg light:
   on/off", kept across reboots; while on, `prefs.json` has `zc.msg_lt:1`, which stock ZephCore ignores (it keeps your other settings, and the toggle is off after a downgrade). Messages still redraw the screen either way. Wake from power-off by touching the pad,
@@ -742,27 +1210,93 @@ differences:
     ZephCore companion does. The host sees Espressif's name, "USB JTAG/serial debug unit", with the
     board's MAC as the serial, not an "EmberMesh ..." string. `espflash` can reset the board into
     its bootloader by itself. With no program reading the port, output is dropped.
-  - *Power saving.* No light sleep yet: the CPU idles between events. `powersaving on` is stored
-    and replies `on - Immediate effect`, but nothing changes, and `get pm` replies `Error: no light
-    sleep on this build`. ZephCore's reply may differ, since it sleeps. `poweroff` is deep sleep.
-    The XIAO wakes on its user button. The RAK3112 has no button: wake it with EN/RESET or a power
-    cycle.
+  - *Power saving.* The RAK3112 repeater, room server and sensor images have automatic light sleep
+    (see [Light sleep](#esp32-s3-light-sleep)); on every other ESP32-S3 image, the XIAO's included, the CPU idles between
+    events, `powersaving on` is stored and replies `on - Immediate effect`, and `get pm` replies
+    `Error: no light sleep on this build`. `poweroff` is deep sleep. The XIAO wakes on its user
+    button. The RAK3112 has no button: wake it with EN/RESET or a power cycle.
   - *Download mode.* `start dfu` reboots into the ROM download mode and stays there until EN/RESET,
     a power cycle, or an xtask flash or reset.
   - *Battery.* The XIAO has no battery divider, so the battery reads 0, as in ZephCore and upstream.
-    The RAK3112 reads no battery either.
+    The RAK3112 reads no battery either. The LilyGo T-Deck reads its battery (the divider on GPIO4)
+    at boot and every 30 s: the ADC that the random number generator uses as its entropy source is
+    borrowed for about 0.2 ms per reading and checked when it is handed back. Random numbers are
+    drawn again only after the generator has run undisturbed for at least 1 ms. If the ADC ever
+    does not come back exactly as it was, the node resets (an entropy fault, as for any failed
+    check of the random number generator) and leaves the battery reading off until the next
+    power-on reset: the power switch, a battery or USB connected to a board without power, or the
+    reset button. The firmware's own power-off (`poweroff`, the low-battery power-off) is a deep
+    sleep, and waking from it keeps the battery reading off. Upstream MeshCore
+    reads the same pin with a fixed 3.3 V scale; EmberMesh uses the chip's eFuse ADC calibration,
+    so the two can differ by a few percent. The T-Deck has no charge-status line, so the screen
+    never shows charging.
   - *BLE address.* The identity address is derived from the chip's MAC and differs from the one
     ZephCore uses, so re-pair the phone (this adds to the bond change above).
-  - *RAK3112 images* are for development and test. They are built but not released, and have no
-    companion role. Both boards have an observer image (about 1.0 MB) and the `_uplink` repeater
-    and room-server images; only the XIAO ESP32-S3 ones are released.
+  - *RAK3112 images* are released, marked Untested (little hardware testing). Both boards have an
+    observer image (about 1.0 MB) and the `_uplink` repeater and room-server images.
+- **Heltec WiFi LoRa 32 V3, V4 and V4-R8** (ESP32-S3, SX1262): released, marked Untested.
+  Six images each (companion, repeater, room server, sensor, KISS modem, observer). They are
+  headless, with no light sleep, uplink or bridge images. The V3 and V4 companions have BLE only; the
+  V4-R8 companion has the companion's WiFi. The V3 has no PSRAM, so its observer runs on the
+  internal heap. Differences from ZephCore's boards and MeshCore's variants:
+  - **Transmit power on the V4 and V4-R8.** A new node starts at 10 dBm (MeshCore's
+    `LORA_TX_POWER`); ZephCore starts at 12. `set tx` stops at 22 dBm, about 28 dBm out of the
+    front end, as MeshCore's `MAX_LORA_TX_POWER`. The V3 has no front end: a new node starts at
+    ZephCore's 22 dBm default, and 22 is the cap.
+  - **Battery voltage.** The reading uses MeshCore's formula: multiplier 5.42 on the V3 and V4,
+    5.0715 on the V4-R8, from the 10-bit value of eight samples. ZephCore scales the calibrated
+    ADC reading by 5720 (V3, V4) and 5390 (V4-R8), so the two report different millivolts for the
+    same battery. The reading is taken at boot and every 30 s, and a value under 1000 mV is no
+    battery. The V4-R8 has no divider switch (GPIO37 is a PSRAM pad there and is never touched).
+  - **Battery switch polarity (V3).** The V3 reads GPIO37 once at boot to learn which level
+    switches the divider on, as MeshCore's V3 does. ZephCore fixes it active high. The V4 is active
+    high as in ZephCore.
+  - **Settle delay.** The divider is switched on 50 ms before the first conversion. MeshCore's V3
+    reads at once. The 50 ms is not measured on a board.
+  - **Random numbers.** The battery reading borrows ADC1, which is the entropy source, for under a
+    millisecond per reading and checks it on return, as on the T-Deck (see above). A failed return
+    resets the node and leaves the battery reading off until the next power-on reset.
+  - **Vext and display.** Vext (GPIO36; GPIO40 on the V4-R8) is never switched on, and the OLED
+    and TFT are not driven. ZephCore's V3 keeps Vext on for the OLED. There is no GPS: ZephCore's V3
+    reads an external GPS on UART1, which EmberMesh does not.
+  - **One V4 image.** The V4 image reads the front-end module at boot (GPIO2 after the module's
+    supply has been on for 1 ms) and drives a GC1109 (V4.2) or a KCT8103L (V4.3). ZephCore has a
+    separate board for each and does not probe. MeshCore probes as EmberMesh does. The manufacturer
+    name is `Heltec V4` on both; ZephCore reports `Heltec V4.3` for a V4.3. The V4-R8 always drives the
+    KCT8103L and only logs the probe. `radio.fem.rxgain` works on the KCT8103L and answers unsupported
+    on the GC1109.
+  - **Radio reset.** NRESET (GPIO12) is a push-pull output; ZephCore configures it open-drain on
+    all three boards. MeshCore's V3 leaves reset unconnected, as its variant sets `RADIOLIB_NC`; EmberMesh
+    drives GPIO12 on the V3 as ZephCore does.
+  - **Wrong-board halt (EmberMesh only).** At boot the image reads the chip's PSRAM from eFuse
+    before it takes a pin, and halts if this image would drive the chip's PSRAM bus (a V3 or V4
+    image on a V4-R8) or set up an octal PSRAM that is not there (a V4-R8 image on another chip).
+    A V3 image on a V4, or the reverse, boots with a warning. The halt message goes only to the
+    USB-Serial-JTAG port, so a V3 shows none. `cargo xtask` runs the same eFuse check before it
+    flashes or backs up.
+  - **V3 wired link.** The V3's USB port is a CP2102 on UART0 at 115200 baud, as in ZephCore, not
+    the chip's USB-Serial-JTAG port. `cargo xtask` needs `--port` for it (see
+    [flashing.md](flashing.md#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port)).
+  - **V3 flash layout.** The V3 has its own 8 MB partition table (`fw-esp/partitions/heltec_v3.csv`),
+    with the bond store at `0x79C000` and `/lfs` at `0x7A0000`, where ZephCore's V3 keeps its
+    settings partition and `/lfs` (its `partitions.overlay`), and `ota_0` at ZephCore's slot0
+    (`0x10000`). A node moved in place from ZephCore keeps `/lfs` (identity, prefs, contacts), as on
+    the XIAO ESP32-S3. The offsets are checked against ZephCore's V3 overlay by the host tests; the
+    round trip has not been run on a V3. The XIAO's table is not the V3's: `cargo xtask` refuses a
+    V3 image on a XIAO node (the XIAO's table and image) and a XIAO image on a V3 node (by the V3
+    image's board marker), besides the eFuse PSRAM check. The V4 and V4-R8 use ZephCore's 16 MB
+    offsets (bond store `0xF9C000`, `/lfs` `0xFA0000`), as the RAK3112 does.
+  - **No companion WiFi on the V3 and V4.** ZephCore's V3 companion has WiFi (with 110 contacts).
+  - **No light sleep.** The CPU idles between events; `get pm` replies
+    `Error: no light sleep on this build`. ZephCore holds the radio's lines across light sleep on
+    these boards.
 
 ## Tools
 
 ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
 and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
-`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, RAK3401, RAK4631, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3
-and RAK3112. How they differ from a plain flash:
+`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, RAK3401, RAK4631, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3,
+RAK3112 and the Heltec WiFi LoRa 32 V3, V4 and V4-R8. How they differ from a plain flash:
 
 - **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
   (XIAO nRF52840, T-Echo) the contacts, read twice and checked with SHA-256.
@@ -813,6 +1347,45 @@ Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
   (about 524 ms, so an airtime of up to about 379 ms). A longer frame uses the host CAD path: the
   host runs one CAD, then starts the transmission. Either way the node does not transmit on a busy
   channel.
+
+## ESP32-S3 light sleep
+
+The RAK3112 repeater, room server and sensor images sleep between events, as ZephCore's
+light-sleep repeater builds do. **The XIAO ESP32-S3 images do not yet**: they are released, and
+the sleep has to pass the RAK3112 hardware tests and soak first (then it is one line in
+`xtask/src/table.rs`). Until then a node moved from ZephCore, or whose owner stored
+`powersaving on` earlier, does not sleep on a XIAO. It is gated by the stored `powersaving`
+setting (`prefs.json` is unchanged: the same `pwr_sav_en` and `pwr_sav_set`, which ZephCore also
+writes). The chip stays awake while `powersaving` is off, and otherwise sleeps until the next timer
+of the mesh or the next radio interrupt.
+
+- **Default: on for a new repeater or room server, off for a sensor**, as in ZephCore (where only
+  the light-sleep repeater and room-server builds default to on). A node that already stored the
+  setting keeps it: one moved in place from ZephCore keeps ZephCore's value, and one that ran an
+  earlier EmberMesh keeps its stored `off`. The default is `DEFAULT_ON` in
+  `fw-esp/src/pure/power.rs`. Because the feature is built only into the RAK3112 images for now,
+  the XIAO images, which are released, keep today's behaviour until the RAK3112 hardware soak
+  passes and they get the feature in a follow-up.
+- **Awake window.** The node never sleeps in the 10 minutes after boot, and 10 minutes after each
+  user action: a press of the XIAO's user button (the RAK3112 has none) or a byte typed on the USB
+  console. `powersaving on` reports the time left (`on - After 540 s (console window)`).
+- **USB.** The USB-Serial-JTAG stops while the chip sleeps, so the host loses the device. The node
+  stays awake while a USB host is on the bus (the port's start-of-frame counter, sampled every
+  5 s, and again 3 ms later when it has not moved, since it also stands still while the chip sleeps), so a console that is open keeps working past the window. ZephCore keeps the same rule from
+  the USB stack's own bus state. A cable plugged into a node that is asleep is noticed at the next
+  wake (within 5 s); if the host gave up enumerating by then, unplug and replug it, press the
+  button, or reset the board.
+- **Radio.** The radio's interrupt (DIO1) wakes the chip, so a frame is not missed; the node does
+  not sleep while it sends, while a frame is arriving, or before the radio is up. The chip's
+  receive state is not touched.
+- **Never asleep:** the companion, KISS modem, observer, the `*-uplink` and bridge images (the WiFi
+  and Bluetooth radio hold the chip awake for as long as they run, and the RS-232 bridge and KISS
+  are cable links), the OTA mode, and a halt or power-off.
+- **Clock.** Sleep time is counted by the chip's slow RC clock, so the wall clock runs fast while
+  the node sleeps: ZephCore measured +170 to +490 ppm on a XIAO. EmberMesh does not correct it yet.
+  Mesh time sync and a GPS or app clock set correct it, as they do for any other drift.
+- **`get pm`** differs from ZephCore's reply (see [CLI](cli.md)): the sleep and wake-cause counts
+  are not available, the time awake is.
 
 ## Experimental crypto v2 (bench image only)
 
@@ -904,36 +1477,22 @@ you move a node.
 
 | Feature | Status |
 |---|---|
-| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release) and RAK3112 (development and test) have images |
-| ESP32-S3: companion on RAK3112, light sleep, battery reading | Not yet |
+| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release), the RAK3112, T-Deck and Heltec WiFi LoRa 32 V3, V4 and V4-R8 (untested) have images |
+| ESP32-S3: battery reading | Only on the Heltec V3, V4 and V4-R8 and the T-Deck. Not on the XIAO ESP32-S3 (no divider) or the RAK3112 |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
-| Companion WiFi | XIAO ESP32-S3 only (in the normal companion image); not on the RAK3112, which has no companion. See [Companion WiFi](#companion-wifi) |
+| Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3, and the RAK3112 companion (marked Untested). See [Companion WiFi](#companion-wifi) |
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
-| LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests, a 24 h soak and the PRAM licence review pass. Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E (see [Boards](#boards)) |
+| LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E (untested; see [Boards](#boards)) |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 and Seeed T1000-E (development and test only), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 (untested), Seeed T1000-E (untested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck and Heltec WiFi LoRa 32 V3, V4 and V4-R8 | Not supported |
+| Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
-
-## Not yet ported from ZephCore 1.19.0
-
-EmberMesh 1.19.0.1 takes these ZephCore 1.19.0 changes: flooded ACK and PATH packets sent at priority 0
-on a re-flood, the TRACE visit cap above 4, the companion flood timeout of 500 ms plus 24 times the
-airtime, a room server that refuses a request at the same timestamp as the last one, the SX1262
-register 0x08B5 fix, and companion replies routed to the app that asked. These ZephCore 1.19.0 changes
-are planned and not ported. The conformance transcripts do not exercise them, so no allow-list entry
-covers them yet; one is added with the port if a transcript starts to differ.
-
-| ZephCore 1.19.0 | EmberMesh |
-|---|---|
-| Route hold (`RouteHold.h`): a companion keeps an ACKed route for the 8 most recently messaged contacts when a later reply brings another route; let go after two unacknowledged direct messages, a path reset, or a contact that missed our ACK | Every new route replaces the last one |
-| Flood the ACK for a repeated direct message (`TextRepeats`): when the sender repeats a DM because our ACK was lost, the companion floods the ACK once per message instead of using the route that lost it | The ACK goes back the way the message came, as in 1.18.3 |
-| GDFU `start ota` (nRF52 with the GDFU bootloader replies `OK: 0x<target id>` and reboots into its radio update mode) | `start ota` is the Adafruit BLE OTA DFU reply only |
 
 ## Not yet ported from ZephCore 1.18.3
 
 EmberMesh follows ZephCore 1.18.3 (its conformance oracle) except for these, which are planned.
-Settings a ZephCore 1.18.3 file holds for them (`zc.cad_ceil`, `zc.twin`) are kept and saved, so a node moved from ZephCore and back loses none; EmberMesh does
+Settings a ZephCore 1.18.3 file holds for them (`zc.cad_ceil`) are kept and saved, so a node moved from ZephCore and back loses none; EmberMesh does
 not act on them.
 
 | ZephCore 1.18.3 | EmberMesh |
@@ -941,12 +1500,9 @@ not act on them.
 | Listen-before-talk rework: forwards and post-busy retries draw from a contention-sized slot window counted from the reception end; a refused packet keeps its place in the queue; `backoff.multiplier` retired; `get txdelay` replies `> slots (est=.. win=..)`; `get lbt.stats` | The 1.18.2 model: adaptive flood and direct delays, the reactive backoff and `get/set backoff.multiplier`, `get txdelay` replies `> adaptive (est=.. flood=..)` |
 | `get/set cad.ceiling` (send without CAD after a long LBT hold) | Not available; EmberMesh has its own LBT starvation relief |
 | `get/set lbt.cad` (4, 8 or 16 CAD symbols); `get cad.stats` prints the count (`b<base>/<n>s`), two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | CAD is always 4 symbols; `get cad.stats` has the 1.18.2 fields only |
-| Twin guard (`get/set twin.guard`): a repeater does not re-flood a damaged copy of a flood it forwarded | Not available |
-| Clock slew: `time`, `clock sync`, the app and GPS may set an earlier time, which is slewed back (`OK - clock slewing back <n> s`) | An earlier time is refused (`(ERR: clock cannot go backwards)`, `ERR: clock cannot go backwards`; the app's set-time gets `ERR_CODE_ILLEGAL_ARG`) |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
 | The GPS guard (`gps guard`, `gps fence`, `gps ref`) | Not available (`Unknown command`) |
-| Forwarder role (two radios), repeater flood blacklists (`filter`) | Not available |
-| T-Echo e-paper controller sleeps while the screen is off | The controller stays awake |
+| Forwarder role (two radios) | Not available |
 | RAK3401 image on a RAK4631 core puts the unused SX1262 to sleep | Not applied |
 | LR2021 SDK v2.1.0 (PRAM 0x16, new PA tables) | The older PRAM and tables |
 | Observer: RX watchdog and temperature recalibration, raw console line; WiFi reconnect pauses grow | Not checked against EmberMesh's own loops |

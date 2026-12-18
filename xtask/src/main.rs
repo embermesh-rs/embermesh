@@ -3,14 +3,17 @@
 //! This program runs on the stable host toolchain. It starts cargo inside `fw-nrf`, where
 //! `rust-toolchain.toml` selects the pinned nightly, or inside `fw-esp` (the Espressif toolchain). The board and role table is in [`table`].
 
+mod appdesc;
 mod backup;
 mod cli;
 mod dfu_pkg;
 mod elf;
 mod flash;
 mod image;
+mod menu;
 mod ota;
 mod otafix;
+mod pick;
 mod sign_manifest;
 mod table;
 
@@ -144,6 +147,8 @@ fn build(args: &BuildArgs) -> Result<()> {
         fail_kib: args.fail_kib,
         dmg_test: args.dmg_test,
         crypto_v2: args.crypto_v2,
+        settings_probe: args.settings_probe,
+        ota_bench: args.ota_bench,
     };
     let steps = match &args.selection {
         Selection::All => {
@@ -263,21 +268,129 @@ fn list_text() -> String {
     s
 }
 
+/// `s` as a JSON string literal. The table holds only ASCII, but the escaping is complete anyway.
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' '..='~' => out.push(c),
+            // Control characters and anything outside ASCII, as UTF-16 `\u` escapes.
+            _ => {
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{u:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The board and image tables as one JSON document, in table order (`list --json`).
+fn list_json() -> String {
+    let boards: Vec<String> = table::Board::ALL
+        .iter()
+        .map(|b| {
+            format!(
+                "{{\"name\":{},\"alias\":{},\"title\":{},\"chip\":{},\"status\":{}}}",
+                json_str(b.name()),
+                json_str(b.alias()),
+                json_str(b.title()),
+                json_str(b.chip().feature()),
+                json_str(b.status().name()),
+            )
+        })
+        .collect();
+    let images: Vec<String> = IMAGES
+        .iter()
+        .map(|i| {
+            format!(
+                "{{\"board\":{},\"role\":{},\"bin\":{},\"shipped\":{},\"release\":{}}}",
+                json_str(i.board.name()),
+                json_str(i.role.name()),
+                json_str(i.bin),
+                i.shipped,
+                i.release,
+            )
+        })
+        .collect();
+    format!(
+        "{{\"format\":1,\"boards\":[{}],\"images\":[{}]}}\n",
+        boards.join(","),
+        images.join(",")
+    )
+}
+
+/// Asks which board when `--serial` is missing and this is a terminal; otherwise changes nothing.
+fn pick_serial(board: table::Board, what: &str, serial: &mut Option<String>) -> Result<()> {
+    if serial.is_none() {
+        pick::resolve(board, what)?.apply(serial);
+    }
+    Ok(())
+}
+
+/// [`pick_serial`] for `backup`, `restore` and `recover`; the summary names the directory.
+fn pick_backup(cmd: &mut backup::args::BackupCommand) -> Result<()> {
+    if cmd.serial().is_none() {
+        let what = pick::backup_what(cmd.verb(), cmd.board(), cmd.dir());
+        let mut serial = None;
+        pick::resolve(cmd.board(), &what)?.apply(&mut serial);
+        if let Some(s) = serial {
+            cmd.set_serial(s);
+        }
+    }
+    Ok(())
+}
+
 fn dispatch() -> Result<()> {
-    match cli::parse(std::env::args().skip(1))? {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // No command in a terminal: the menu. Anywhere else it prints the usage, as before.
+    if args.is_empty() && pick::interactive() {
+        return menu::run(&root());
+    }
+    match cli::parse(args)? {
+        cli::Command::Menu => menu::run(&root())?,
         cli::Command::Help => write_text(std::io::stdout().lock(), &format!("{}\n", cli::USAGE))?,
-        cli::Command::List => write_text(std::io::stdout().lock(), &list_text())?,
+        cli::Command::List { json } => {
+            let text = if json { list_json() } else { list_text() };
+            write_text(std::io::stdout().lock(), &text)?;
+        }
         cli::Command::Build(args) => build(&args)?,
-        cli::Command::Flash(args) => flash::flash(&root(), &args)?,
-        cli::Command::FlashImage(a) => {
+        cli::Command::Flash(mut args) => {
+            // `xtask flash` refuses the wipe image itself; do not ask about a board first.
+            if args.image.role != table::Role::Wipe {
+                let what = format!(
+                    "flash {} ({}{})",
+                    args.image.role,
+                    args.image.stem(args.dev),
+                    if args.dev { ", DEV build" } else { "" }
+                );
+                pick_serial(args.image.board, &what, &mut args.serial)?;
+            }
+            flash::flash(&root(), &args)?
+        }
+        cli::Command::FlashImage(mut a) => {
+            let what = format!("flash {}", a.elf.display());
+            pick_serial(a.board, &what, &mut a.serial)?;
             let esp = backup::esp32s3::FlashOpts {
                 erase_data: a.erase_data,
                 backup: a.backup.as_deref(),
+                port: a.port.as_deref(),
             };
             backup::flash_elf(&root(), a.board, &a.elf, a.serial.as_deref(), &esp)?;
         }
         cli::Command::FlashForeign(a) => flash::flash_foreign(&root(), &a)?,
-        cli::Command::Backup(cmd) => backup::run(&root(), &cmd)?,
+        cli::Command::Backup(mut cmd) => {
+            pick_backup(&mut cmd)?;
+            backup::run(&root(), &cmd)?
+        }
         cli::Command::BackupSeal(a) => backup::sealed::run_seal(&a.dir, &a.file, a.pass)?,
         cli::Command::BackupOpen(a) => backup::sealed::run_open(&a.file, &a.dir, a.pass)?,
         cli::Command::Sign(a) => ota::sign_files(&a.files, &a.key)?,
@@ -329,9 +442,101 @@ mod tests {
     use table::{Board, Role};
 
     #[test]
+    fn json_strings_are_escaped() {
+        assert_eq!(json_str("a\"b\\c\n"), r#""a\"b\\c\n""#);
+        assert_eq!(json_str("\u{1}\u{e9}"), r#""\u0001\u00e9""#);
+    }
+
+    #[test]
+    fn list_json_has_the_documented_shape() {
+        let j = list_json();
+        assert!(j.is_ascii() && j.ends_with("}\n"));
+        assert!(j.starts_with(r#"{"format":1,"boards":[{"name":"xiao-nrf52840","alias":"xiao","#));
+        assert!(j.contains(
+            r#"{"name":"rak3112","alias":"rak3112","title":"RAK3112","chip":"esp32s3","status":"untested"}"#
+        ));
+        assert!(j.contains(
+            r#"{"name":"ablabs-xiao-nrf54l15-lr2021","alias":"xiao54lr","title":"AB Labs XIAO LR2021 carrier","chip":"nrf54l15","status":"unreleased"}"#
+        ));
+        assert!(j.contains(
+            r#"{"board":"rak3112","role":"repeater","bin":"rak3112_repeater","shipped":true,"release":true}"#
+        ));
+        assert!(j.contains(r#""role":"room-server""#));
+        assert_eq!(j.matches(r#"{"board":"#).count(), IMAGES.len());
+        assert_eq!(j.matches(r#"{"name":"#).count(), table::Board::ALL.len());
+        // Balanced brackets, so the hand-written document is well formed.
+        assert_eq!(j.matches('{').count(), j.matches('}').count());
+        assert_eq!(j.matches('[').count(), j.matches(']').count());
+    }
+
+    #[test]
+    fn list_json_shows_the_heltec_boards_untested_with_six_released_images() {
+        let j = list_json();
+        for (name, alias, title) in [
+            ("heltec-v3", "hv3", "Heltec WiFi LoRa 32 V3"),
+            ("heltec-v4", "hv4", "Heltec WiFi LoRa 32 V4"),
+            ("heltec-v4r8", "hv4r8", "Heltec WiFi LoRa 32 V4-R8"),
+        ] {
+            assert!(j.contains(&format!(
+                r#"{{"name":"{name}","alias":"{alias}","title":"{title}","chip":"esp32s3","status":"untested"}}"#
+            )));
+            assert_eq!(
+                j.matches(&format!(r#"{{"board":"{name}","#)).count(),
+                6,
+                "{name}"
+            );
+            // Every one of the six rows is shipped and released.
+            assert_eq!(
+                j.matches(&format!(r#"{{"board":"{name}","#)).count(),
+                j.lines()
+                    .flat_map(|l| l.split("},"))
+                    .filter(|r| r.contains(&format!(r#""board":"{name}""#))
+                        && r.contains(r#""shipped":true,"release":true"#))
+                    .count(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_json_shows_the_t1000e_untested_with_its_node_images_released() {
+        let j = list_json();
+        assert!(j.contains(
+            r#"{"name":"seeed-t1000e","alias":"t1000e","title":"Seeed T1000-E","chip":"nrf52840","status":"untested"}"#
+        ));
+        for role in ["companion", "repeater"] {
+            assert!(j.contains(&format!(
+                r#"{{"board":"seeed-t1000e","role":"{role}","bin":"seeed_t1000e_{role}","shipped":true,"release":true}}"#
+            )));
+        }
+        // The tool images and the bring-up image are never released.
+        for (role, bin) in [
+            ("maint", "seeed_t1000e_maint"),
+            ("wipe", "seeed_t1000e_wipe"),
+            ("bringup", "bringup_t1000e"),
+        ] {
+            assert!(j.contains(&format!(
+                r#"{{"board":"seeed-t1000e","role":"{role}","bin":"{bin}","shipped":false,"release":false}}"#
+            )));
+        }
+    }
+
+    #[test]
+    fn board_status_matches_the_web_flasher() {
+        for b in table::Board::ALL {
+            assert_eq!(
+                em_web::board_status(b.name()),
+                Some(b.status().name()),
+                "{b:?}"
+            );
+        }
+        assert_eq!(em_web::BOARD_STATUS.len(), table::Board::ALL.len());
+    }
+
+    #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
-        assert_eq!(steps.len(), 31 + 14 + 7 + 7 + 19);
+        assert_eq!(steps.len(), 31 + 14 + 7 + 7 + 21 + 18);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
             steps[..31]
@@ -340,18 +545,18 @@ mod tests {
         );
         assert_eq!(steps[17].0.bin, "xiao_nrf52840_repeater_bridge_rs232");
         assert_eq!(steps[18].0.bin, "rak3401_1w_repeater_bridge_rs232");
-        // The RAK4631 images (built, never released) and the Heltec T096 images (released)
+        // The RAK4631 images (released, marked untested) and the Heltec T096 images (released)
         // follow, then the tool images.
         assert_eq!(steps[19].0.bin, "rak4631_companion");
         assert_eq!(steps[23].0.bin, "rak4631_kiss");
-        assert!(steps[19..24].iter().all(|(i, _)| i.shipped && !i.release));
+        assert!(steps[19..24].iter().all(|(i, _)| i.shipped && i.release));
         assert_eq!(steps[24].0.bin, "heltec_t096_companion");
         assert_eq!(steps[28].0.bin, "heltec_t096_kiss");
         assert!(steps[24..29].iter().all(|(i, _)| i.shipped && i.release));
-        // The Seeed T1000-E images (built, never released) come after them.
+        // The Seeed T1000-E images (released, marked untested) come after them.
         assert_eq!(steps[29].0.bin, "seeed_t1000e_companion");
         assert_eq!(steps[30].0.bin, "seeed_t1000e_repeater");
-        assert!(steps[29..31].iter().all(|(i, _)| i.shipped && !i.release));
+        assert!(steps[29..31].iter().all(|(i, _)| i.shipped && i.release));
         // The seven maint and the seven wipe tool images follow the shipped nRF52840 images.
         assert!(
             steps[31..38]
@@ -381,9 +586,16 @@ mod tests {
         assert_eq!(steps[66].0.bin, "xiao_esp32s3_room_server_uplink");
         assert_eq!(steps[67].0.bin, "xiao_esp32s3_repeater_bridge_rs232");
         assert_eq!(steps[68].0.bin, "xiao_esp32s3_repeater_bridge_espnow");
-        assert_eq!(steps[72].0.bin, "rak3112_kiss");
-        assert_eq!(steps[73].0.bin, "rak3112_observer");
-        assert_eq!(steps[77].0.bin, "rak3112_repeater_bridge_espnow");
+        assert_eq!(steps[73].0.bin, "rak3112_kiss");
+        assert_eq!(steps[74].0.bin, "rak3112_observer");
+        assert_eq!(steps[78].0.bin, "rak3112_repeater_bridge_espnow");
+        // The three Heltec WiFi LoRa 32 boards follow with six images each, then the T-Deck.
+        assert_eq!(steps[79].0.bin, "heltec_v3_companion");
+        assert_eq!(steps[84].0.bin, "heltec_v3_observer");
+        assert_eq!(steps[85].0.bin, "heltec_v4_companion");
+        assert_eq!(steps[91].0.bin, "heltec_v4r8_companion");
+        assert_eq!(steps[96].0.bin, "heltec_v4r8_observer");
+        assert_eq!(steps[97].0.bin, "lilygo_tdeck_companion");
     }
 
     #[test]
@@ -394,7 +606,7 @@ mod tests {
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
         let steps = plan(&extras, &[]).unwrap();
-        assert_eq!(steps.len(), 31 + 14 + 1 + 7 + 7 + 2 + 19);
+        assert_eq!(steps.len(), 31 + 14 + 1 + 7 + 7 + 2 + 21 + 18);
         assert_eq!(steps[45].0.bin, "p256_selftest");
         assert_eq!(steps[45].0.chip, Chip::Nrf52840);
         let tail: Vec<_> = steps[60..62].iter().map(|(i, d)| (i.bin, *d)).collect();
@@ -464,6 +676,28 @@ mod tests {
         write_text(&mut buf, "abc").unwrap();
         assert_eq!(buf, b"abc");
         assert_eq!(list_text().lines().count(), IMAGES.len() + 1);
+    }
+
+    #[test]
+    fn without_a_terminal_the_serial_stays_as_given() {
+        // `cargo test` has no terminal on stdin, so the picker is skipped.
+        assert!(!pick::interactive());
+        let mut s = None;
+        pick_serial(Board::Xiao, "flash", &mut s).unwrap();
+        assert_eq!(s, None);
+        let mut s = Some("X".to_owned());
+        pick_serial(Board::Xiao, "flash", &mut s).unwrap();
+        assert_eq!(s.as_deref(), Some("X"));
+        for sub in ["backup", "restore", "recover"] {
+            let mut c = backup::args::parse(sub, ["xiao", "/d"].map(String::from)).unwrap();
+            pick_backup(&mut c).unwrap();
+            assert_eq!(c.serial(), None, "{sub}");
+            let mut c =
+                backup::args::parse(sub, ["xiao", "/d", "--serial", "ABCD"].map(String::from))
+                    .unwrap();
+            pick_backup(&mut c).unwrap();
+            assert_eq!(c.serial(), Some("ABCD"), "{sub}");
+        }
     }
 
     #[test]

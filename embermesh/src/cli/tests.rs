@@ -29,6 +29,7 @@ struct Mock {
     id: LocalIdentity,
     staged: Option<LocalIdentity>,
     now: Cell<u32>,
+    build_epoch: u32,
     clock_sets: Vec<(u32, TimeSource)>,
     console: Vec<Str>,
     neighbors: Option<Vec<Neighbor>>,
@@ -50,6 +51,10 @@ struct Mock {
     adc: f32,
     adc_ok: bool,
     ota: Option<OtaStart>,
+    /// `ota_start` and `ota_stop` calls.
+    ota_calls: u32,
+    /// The reply was marked secret (`note_secret_reply`).
+    secret: bool,
     calls: Vec<Str>,
     side_ok: bool,
     offgrid: bool,
@@ -66,6 +71,10 @@ struct Mock {
     key_import: bool,
     retry_stats: Option<crate::ext::flood_retry::FloodRetryStats>,
     drop_stats: Option<crate::roles::repeater::flood_filter::FloodDropStats>,
+    /// The repeater's dead-pair filter and its clock.
+    dead: Option<std::boxed::Box<crate::ext::dead_pair::DeadPairFilter>>,
+    /// The repeater's request rate limiter.
+    limit: Option<std::boxed::Box<crate::ext::req_limit::ReqLimit>>,
 }
 
 fn seed_id() -> LocalIdentity {
@@ -92,6 +101,7 @@ impl Mock {
             id,
             staged: None,
             now: Cell::new(1_715_770_351),
+            build_epoch: 0,
             clock_sets: Vec::new(),
             console: Vec::new(),
             neighbors: None,
@@ -113,6 +123,8 @@ impl Mock {
             adc: 0.0,
             adc_ok: false,
             ota: None,
+            ota_calls: 0,
+            secret: false,
             calls: Vec::new(),
             side_ok: false,
             offgrid: false,
@@ -129,10 +141,14 @@ impl Mock {
             key_import: true,
             retry_stats: None,
             drop_stats: None,
+            dead: None,
+            limit: None,
         }
     }
     fn repeater() -> Self {
         let mut m = Self::new(Role::Repeater);
+        m.dead = Some(std::boxed::Box::default());
+        m.limit = Some(std::boxed::Box::default());
         m.regions = Some(RegionState::new());
         m.neighbors = Some(Vec::new());
         m
@@ -183,11 +199,12 @@ impl CliHost for Mock {
     }
     fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError> {
         self.clock_sets.push((secs, src));
-        if secs < self.now.get() && !matches!(src, TimeSource::ClockReboot) {
-            return Err(ClockError::BackwardStep);
-        }
+        // The real clock slews to an earlier time; the mock shows it at once.
         self.now.set(secs);
         Ok(())
+    }
+    fn build_epoch(&self) -> u32 {
+        self.build_epoch
     }
     fn battery_mv(&mut self) -> u16 {
         self.battery
@@ -227,6 +244,17 @@ impl CliHost for Mock {
     }
     fn clear_stats(&mut self) {
         self.calls.push("clear_stats".to_string());
+    }
+    fn filter_command(
+        &mut self,
+        line: &[u8],
+        base: usize,
+    ) -> Option<(crate::effects::SaveMask, &str)> {
+        let cap = REMOTE_REPLY_MAX + 1 - base.min(REMOTE_REPLY_MAX);
+        let limit = self.limit.as_deref_mut()?;
+        self.dead
+            .as_deref_mut()?
+            .run_cli(line, cap, 0, &mut self.prefs, limit)
     }
     fn core_stats(&mut self) -> Option<CoreStats> {
         Some(CoreStats {
@@ -358,7 +386,11 @@ impl CliHost for Mock {
         self.gpio_writes.push(v);
     }
     fn ota_start(&mut self) -> OtaStart {
-        self.ota.unwrap_or(OtaStart::Unavailable)
+        self.ota_calls += 1;
+        self.ota.clone().unwrap_or(OtaStart::Unavailable)
+    }
+    fn note_secret_reply(&mut self) {
+        self.secret = true;
     }
     fn buzzer_has_vibrate(&self) -> bool {
         self.vibrate
@@ -404,6 +436,7 @@ impl CliHost for Mock {
         self.freq_text.is_some_and(|t| out.write_str(t).is_ok())
     }
     fn ota_stop(&mut self) -> OtaStop {
+        self.ota_calls += 1;
         self.ota_stop
     }
     fn pm_console_window_remaining_s(&self) -> u32 {
@@ -530,6 +563,23 @@ fn dfu_and_ota() {
         (
             Some(OtaStart::RebootToDfu),
             "OK - rebooting to BLE OTA DFU",
+            Some(RebootKind::BleOta),
+        ),
+        (
+            Some(OtaStart::RebootToGdfu { target_id: 0xAB }),
+            "OK: 0x000000ab",
+            Some(RebootKind::BleOta),
+        ),
+        (
+            Some(OtaStart::RebootToGdfu {
+                target_id: 0xFFFF_FFFF,
+            }),
+            "OK: 0xffffffff",
+            Some(RebootKind::BleOta),
+        ),
+        (
+            Some(OtaStart::RebootToGdfu { target_id: 0 }),
+            "OK: 0x00000000",
             Some(RebootKind::BleOta),
         ),
         (
@@ -772,7 +822,9 @@ fn powersaving() {
 fn clock_commands() {
     let mut m = Mock::repeater();
     eq(&mut m, "clock", "10:52 - 15/5/2024 UTC"); // CC:443
-    eq(&mut m, "clock sync", "ERR: clock cannot go backwards"); // local: sender_timestamp 0
+    // Local: sender_timestamp 0 gives the target 1, which the oracle (build epoch 0) slews to.
+    eq(&mut m, "clock sync", "OK - clock slewing back 1715770350 s");
+    m.now.set(1_715_770_351);
     // Remote: a newer sender time sets sender + 1 (CC:427).
     let (r, _) = run(&mut m, "clock sync", 1_800_000_000);
     assert_eq!(r, "OK - clock set: 08:00 - 15/1/2027 UTC");
@@ -780,13 +832,26 @@ fn clock_commands() {
         m.clock_sets.last(),
         Some(&(1_800_000_001, TimeSource::Manual))
     );
+    // An earlier sender time is set too; the clock slews to it.
     let (r, _) = run(&mut m, "clock sync", 1_700_000_000);
-    assert_eq!(r, "ERR: clock cannot go backwards");
+    assert_eq!(r, "OK - clock slewing back 100000000 s");
+    assert_eq!(
+        m.clock_sets.last(),
+        Some(&(1_700_000_001, TimeSource::Manual))
+    );
+    m.now.set(1_800_000_001);
     eq(
         &mut m,
         "time 1700000000",
-        "(ERR: clock cannot go backwards)",
+        "OK - clock slewing back 100000001 s",
     ); // CC:458
+    eq(
+        &mut m,
+        "time 2000000000",
+        "OK - clock set: 03:33 - 18/5/2033 UTC",
+    );
+    // The current second is a step, not a slew.
+    m.now.set(2_000_000_000);
     eq(
         &mut m,
         "time 2000000000",
@@ -796,10 +861,62 @@ fn clock_commands() {
     eq(
         &mut m,
         "time 4294967297",
-        "(ERR: clock cannot go backwards)",
+        "OK - clock slewing back 1999999999 s",
     );
-    eq(&mut m, "time abc", "(ERR: clock cannot go backwards)");
+    m.now.set(2_000_000_000);
+    eq(&mut m, "time abc", "OK - clock slewing back 2000000000 s");
+    m.now.set(2_000_000_000);
     eq(&mut m, "clockwork", "03:33 - 18/5/2033 UTC"); // prefix match, as ZephCore
+}
+
+#[test]
+fn an_earlier_time_than_the_build_day_is_refused() {
+    let mut m = Mock::repeater();
+    m.build_epoch = 1_790_000_000;
+    m.now.set(1_800_000_000);
+    let sets = m.clock_sets.len();
+    // Before the build day, and not after the clock: refused as before, the clock untouched.
+    eq(
+        &mut m,
+        "time 1700000000",
+        "(ERR: clock cannot go before the build day)",
+    );
+    eq(
+        &mut m,
+        "time abc",
+        "(ERR: clock cannot go before the build day)",
+    );
+    eq(
+        &mut m,
+        "clock sync",
+        "ERR: clock cannot go before the build day",
+    ); // local: target 1
+    let (r, _) = run(&mut m, "clock sync", 1_700_000_000);
+    assert_eq!(r, "ERR: clock cannot go before the build day");
+    // A sender time of u32::MAX would wrap to 0: refused, not slewed to the epoch.
+    m.build_epoch = 0;
+    let (r, _) = run(&mut m, "clock sync", u32::MAX);
+    assert_eq!(r, "ERR: clock cannot go before the build day");
+    assert_eq!((m.clock_sets.len(), m.now.get()), (sets, 1_800_000_000));
+    m.build_epoch = 1_790_000_000;
+    assert_eq!((m.clock_sets.len(), m.now.get()), (sets, 1_800_000_000));
+    // From the build day on, an earlier time is slewed to (the day itself and the second after).
+    eq(
+        &mut m,
+        "time 1790000000",
+        "OK - clock slewing back 10000000 s",
+    );
+    m.now.set(1_800_000_000);
+    let (r, _) = run(&mut m, "clock sync", 1_795_000_000);
+    assert_eq!(r, "OK - clock slewing back 4999999 s");
+    m.now.set(1_800_000_000);
+    // A time after the clock is never refused, even before the build day.
+    m.build_epoch = 1_900_000_000;
+    eq(
+        &mut m,
+        "time 1800000100",
+        "OK - clock set: 08:01 - 15/1/2027 UTC",
+    );
 }
 
 // ---- Advertisement, neighbours ------------------------------------------------------------
@@ -883,6 +1000,153 @@ fn discover_neighbors() {
     // Not implemented on room servers.
     let mut room = Mock::room();
     eq(&mut room, "discover.neighbors", "Unknown command");
+}
+
+// ---- Dead-pair filter ---------------------------------------------------------------------
+
+#[test]
+fn filter_command_of_the_repeater() {
+    let mut m = Mock::repeater();
+    assert!(m.prefs.fwd_filter == 0 || m.prefs.fwd_filter == 1);
+    m.prefs.fwd_filter = 1;
+    let status = "> on, pairs 0/128, dead 0, refused req:0 anon:0, probes 0, timed out 0";
+    eq(&mut m, "filter", status);
+    eq(&mut m, "filter status", status);
+    eq_remote(&mut m, "filter", status);
+    eq(&mut m, "  filter   dead  ", "> (none)");
+    eq(&mut m, "filter top", "> (none)");
+    eq(
+        &mut m,
+        "filter bogus",
+        "Err - filter [on|off|status|dead|top|clear]",
+    );
+    // The request tag leads the reply, and the reply has the room of a remote one less the tag.
+    eq_remote(&mut m, "ab|filter dead", "ab|> (none)");
+    // `filter` followed by something else is some other command.
+    eq(&mut m, "filters", "Unknown command");
+    eq(&mut m, "get filter", "??: filter");
+
+    let (r, fx) = run(&mut m, "filter off", 0);
+    assert_eq!(r, "OK - filter off");
+    assert!(saved(&fx) && m.prefs.fwd_filter == 0);
+    assert!(say(&mut m, "filter").starts_with("> off, "));
+    // Already off: the reply is the same, and nothing is saved.
+    let (r, fx) = run(&mut m, "filter off", 0);
+    assert_eq!(r, "OK - filter off");
+    assert!(!saved(&fx));
+    let (r, fx) = run(&mut m, "filter on", 0);
+    assert_eq!(r, "OK - filter on");
+    assert!(saved(&fx) && m.prefs.fwd_filter == 1);
+
+    let (r, fx) = run(&mut m, "filter clear", 0);
+    assert_eq!(r, "OK");
+    assert!(fx.save.contains(SaveMask::FILTER) && !saved(&fx));
+}
+
+#[test]
+fn filter_rate_of_the_repeater() {
+    let mut m = Mock::repeater();
+    assert_eq!(m.prefs.req_limit, 1);
+    let status = "> on, keys 0/32, refused req:0 anon:0";
+    eq(&mut m, "filter rate", status);
+    eq(&mut m, "filter rate status", status);
+    eq(&mut m, "  filter   rate   ", status);
+    eq_remote(&mut m, "filter rate", status);
+    eq_remote(
+        &mut m,
+        "ab|filter rate",
+        "ab|> on, keys 0/32, refused req:0 anon:0",
+    );
+    eq(
+        &mut m,
+        "filter rate top",
+        "Err - filter rate [on|off|status]",
+    );
+    eq(
+        &mut m,
+        "filter rate bogus",
+        "Err - filter rate [on|off|status]",
+    );
+    // Already on: the same reply and nothing saved.
+    let (r, fx) = run(&mut m, "filter rate on", 0);
+    assert_eq!(r, "OK - rate limit on");
+    assert!(!saved(&fx) && m.prefs.req_limit == 1);
+    let (r, fx) = run(&mut m, "filter rate off", 0);
+    assert_eq!(r, "OK - rate limit off");
+    assert!(saved(&fx) && m.prefs.req_limit == 0);
+    eq(
+        &mut m,
+        "filter rate",
+        "> off, keys 0/32, refused req:0 anon:0",
+    );
+    let (r, fx) = run(&mut m, "filter rate off", 0);
+    assert_eq!(r, "OK - rate limit off");
+    assert!(!saved(&fx));
+    let (r, fx) = run(&mut m, "filter rate on", 0);
+    assert_eq!(r, "OK - rate limit on");
+    assert!(saved(&fx) && m.prefs.req_limit == 1);
+    // The switch is its own: the dead-pair filter and its replies are untouched.
+    assert_eq!(m.prefs.fwd_filter, 1);
+    eq(
+        &mut m,
+        "filter",
+        "> on, pairs 0/128, dead 0, refused req:0 anon:0, probes 0, timed out 0",
+    );
+    eq(&mut m, "filter dead", "> (none)");
+    eq(
+        &mut m,
+        "filter ratex",
+        "Err - filter [on|off|status|dead|top|clear]",
+    );
+    eq(
+        &mut m,
+        "filter rat",
+        "Err - filter [on|off|status|dead|top|clear]",
+    );
+    eq(&mut m, "filters", "Unknown command");
+    eq(&mut m, "filters rate", "Unknown command");
+    eq(&mut m, "get filter rate", "??: filter rate");
+}
+
+#[test]
+fn filter_is_a_repeater_command_only() {
+    for mut m in [Mock::room(), Mock::companion(), Mock::new(Role::Sensor)] {
+        eq(&mut m, "filter", "Unknown command");
+        eq(&mut m, "filter dead", "Unknown command");
+        eq(&mut m, "filter rate", "Unknown command");
+        eq(&mut m, "filter rate off", "Unknown command");
+    }
+    // A repeater host without a filter (none is built here) answers as any unknown command.
+    let mut m = Mock::repeater();
+    m.dead = None;
+    m.limit = None;
+    eq(&mut m, "filter", "Unknown command");
+    eq(&mut m, "filter rate", "Unknown command");
+}
+
+#[test]
+fn filter_lists_fit_a_local_reply_buffer_of_160_characters() {
+    use crate::ext::dead_pair::DeadPairFilter;
+    use meshcore::consts::*;
+    let mut m = Mock::repeater();
+    let f: &mut DeadPairFilter = m.dead.as_deref_mut().unwrap();
+    for dst in 0..40u8 {
+        for k in 0..10u16 {
+            let mut p = meshcore::packet::Packet::new();
+            p.header = ROUTE_TYPE_FLOOD | (PAYLOAD_TYPE_REQ << PH_TYPE_SHIFT);
+            p.payload[0] = dst;
+            p.payload[1] = 0x55;
+            p.payload_len = 20;
+            f.on_request(&p, k * 15, true, 0xEE);
+        }
+    }
+    let r = say(&mut m, "filter dead");
+    assert!(r.len() <= 160 && r.ends_with('+'), "{r}");
+    let r = remote(&mut m, "ab|filter top");
+    assert!(
+        r.len() <= 160 && r.starts_with("ab|> ") && r.ends_with('+'),
+        "{r}"
+    );
 }
 
 // ---- Security --------------------------------------------------------------------------
@@ -2086,6 +2350,41 @@ fn unit_prefs_012_tz_text() {
     }
 }
 
+/// The companion's `set tz.offset` (the phone app's, the USB console's, the screen's) switches
+/// the screen's named zone back to the manual offset, so the offset that was set takes effect.
+/// A refused value changes nothing.
+#[test]
+fn set_tz_offset_on_a_companion_switches_the_zone_to_manual() {
+    let mut m = Mock::companion();
+    m.prefs.tz_zone = 6;
+    m.prefs.tz_offset = -7.0;
+    eq(&mut m, "get tz.offset", "> -7.0");
+    eq(&mut m, "set tz.offset x9", "OK");
+    assert_eq!(m.prefs.tz_zone, 0, "text that is no number is 0, as before");
+    m.prefs.tz_zone = 6;
+    eq(&mut m, "set tz.offset 15", "Error, must be from -12 to +14");
+    assert_eq!(m.prefs.tz_zone, 6, "a refusal keeps the zone");
+    m.prefs.tz_zone = 6;
+    m.prefs.tz_offset = -7.0;
+    eq(
+        &mut m,
+        "set tz.offset -13",
+        "Error, must be from -12 to +14",
+    );
+    assert_eq!((m.prefs.tz_zone, m.prefs.tz_offset), (6, -7.0));
+    let (r, fx) = run(&mut m, "set tz.offset 2", 0);
+    assert_eq!(r, "OK");
+    assert!(saved(&fx));
+    assert_eq!((m.prefs.tz_zone, m.prefs.tz_offset), (0, 2.0));
+    eq(&mut m, "get tz.offset", "> 2.0");
+    // The same value again, from a named zone, still switches.
+    m.prefs.tz_zone = 49;
+    eq(&mut m, "set tz.offset 2", "OK");
+    assert_eq!(m.prefs.tz_zone, 0);
+    eq(&mut m, "set tz.offset 5.75", "OK");
+    eq(&mut m, "get tz.offset", "> 5.75");
+}
+
 #[test]
 fn tz_offset_commands() {
     let mut m = Mock::repeater();
@@ -2468,6 +2767,25 @@ fn companion_local() {
     assert_eq!(m.calls.len(), 1, "no change, no notification");
     eq(&mut m, "set v.contact 1", "OK - v.contact on");
     eq(&mut m, "set v.contact maybe", "ERROR: use on|off|1|0");
+    // contacts.overflow (off by default)
+    eq(&mut m, "get contacts.overflow", "contacts.overflow: off");
+    let (r, fx) = run(&mut m, "set contacts.overflow on", 0);
+    assert_eq!(r, "OK - contacts.overflow on");
+    assert!(saved(&fx));
+    assert_eq!(m.prefs.contact_overflow, 1);
+    eq(&mut m, "get contacts.overflow", "contacts.overflow: on");
+    eq(
+        &mut m,
+        "set contacts.overflow maybe",
+        "ERROR: use on|off|1|0",
+    );
+    assert_eq!(m.prefs.contact_overflow, 1, "a bad value changes nothing");
+    eq(
+        &mut m,
+        "set contacts.overflow 0",
+        "OK - contacts.overflow off",
+    );
+    assert_eq!(m.prefs.contact_overflow, 0);
     // v.batteryalert
     eq(
         &mut m,
@@ -3162,6 +3480,17 @@ fn flood_spam_filter_get_set_and_errors() {
 }
 
 #[test]
+fn twin_guard_is_a_repeater_key() {
+    // Only the repeater forwards, so only it has the key (the repeater's own tests cover it).
+    let mut m = Mock::companion();
+    eq(&mut m, "get twin.guard", "??: twin.guard");
+    let (r, fx) = run(&mut m, "set twin.guard off", 0);
+    assert!(!r.starts_with("OK"), "{r}");
+    assert!(!saved(&fx));
+    assert_eq!(m.prefs.twin_guard, 1);
+}
+
+#[test]
 fn flood_keys_on_a_companion() {
     let mut m = Mock::companion();
     eq(&mut m, "get flood.retry", "> 1");
@@ -3232,7 +3561,7 @@ fn worst_case_ota_replies() -> Vec<OtaReply> {
                 v.push(OtaReply::Start(OtaStart::WifiStarted {
                     addr,
                     reboot,
-                    wpa2_key: key,
+                    wpa2_key: key.clone(),
                     unsigned,
                 }));
             }
@@ -3264,6 +3593,9 @@ fn ota_replies_are_under_160_bytes_untruncated() {
     }
 }
 
+// The handheld rule (`handheld-cli`, a companion-only image) refuses remote `start ota` in every
+// role; `the_handheld_refuses_remote_update_commands_in_every_role` covers that build.
+#[cfg(not(feature = "handheld-cli"))]
 #[test]
 fn ota_replies_survive_the_remote_path_with_a_request_tag() {
     use core::fmt::Write as _;
@@ -3276,15 +3608,16 @@ fn ota_replies_survive_the_remote_path_with_a_request_tag() {
                 ("start ota", 1_715_770_400),
                 ("ab|start ota", 1_715_770_400),
             ] {
-                let (start, stop) = match r {
-                    OtaReply::Start(s) => (Some(s), OtaStop::NotSupported),
-                    OtaReply::Stop(s) => (None, s),
+                let (start, stop) = match &r {
+                    OtaReply::Start(s) => (Some(s.clone()), OtaStop::NotSupported),
+                    OtaReply::Stop(s) => (None, s.clone()),
                 };
+                let is_start = start.is_some();
                 let mut m = mk();
                 m.caps.dfu = DfuSupport::Esp32S3;
                 m.ota = start;
                 m.ota_stop = stop;
-                let cmd = if start.is_none() {
+                let cmd = if !is_start {
                     cmd.replace("start", "stop")
                 } else {
                     cmd.to_string()
@@ -3329,9 +3662,13 @@ fn uplink_station_outcomes_never_reboot() {
             (OtaStart::WifiAlready, "OTA already active"),
         ] {
             for ts in [0, 1_715_770_400] {
+                // The handheld rule refuses the remote form (its own test covers that).
+                if cfg!(feature = "handheld-cli") && ts != 0 {
+                    continue;
+                }
                 let mut m = mk();
                 m.caps.dfu = DfuSupport::Esp32S3;
-                m.ota = Some(ota);
+                m.ota = Some(ota.clone());
                 let (r, fx) = run(&mut m, "start ota", ts);
                 assert_eq!(r, want);
                 assert_eq!(fx.reboot, None);
@@ -3808,4 +4145,97 @@ fn remote_companion_reaches_only_the_upstream_buzzer_and_adc_forms() {
         eq_remote(&mut m, c, "Unknown command");
         assert_eq!(m.prefs.adc_multiplier, 2.5, "{c}");
     }
+}
+
+/// The handheld's hotspot `start ota` reply, with its one-session key.
+fn hotspot_started() -> OtaStart {
+    OtaStart::WifiStarted {
+        addr: [192, 168, 100, 1],
+        reboot: false,
+        wpa2_key: Some(OtaApKey(*b"ABCDEFGHJKMNPQRS")),
+        unsigned: false,
+    }
+}
+
+/// A mesh contact (even one with remote-CLI permission) never reaches the board's `start ota` or
+/// `stop ota` on a companion: it is outside upstream's remote companion set, so no hotspot opens
+/// and no key goes out on the air.
+#[test]
+fn a_remote_contact_never_starts_or_stops_ota_on_a_companion() {
+    for cmd in ["start ota", "ab|start ota", "stop ota", "ab|stop ota"] {
+        let mut m = Mock::companion();
+        m.caps.dfu = DfuSupport::Esp32S3;
+        m.ota = Some(hotspot_started());
+        m.ota_stop = OtaStop::WifiStopped { reboot: false };
+        let r = remote(&mut m, cmd);
+        assert!(r.ends_with("Unknown command"), "`{cmd}`: {r}");
+        assert!(
+            !r.contains("Started") && !r.contains("ABCDEF"),
+            "`{cmd}`: {r}"
+        );
+        assert_eq!(m.ota_calls, 0, "`{cmd}`");
+    }
+}
+
+/// The handheld build refuses remote `start ota` and `stop ota` itself too (not only through the
+/// companion's remote set), in every role, and the board is never asked.
+#[cfg(feature = "handheld-cli")]
+#[test]
+fn the_handheld_refuses_remote_update_commands_in_every_role() {
+    for mk in [Mock::companion as fn() -> Mock, Mock::repeater, Mock::room] {
+        for cmd in ["start ota", "stop ota"] {
+            let mut m = mk();
+            m.caps.dfu = DfuSupport::Esp32S3;
+            m.ota = Some(hotspot_started());
+            m.ota_stop = OtaStop::WifiStopped { reboot: false };
+            let r = remote(&mut m, cmd);
+            assert!(
+                !r.contains("Started") && !r.contains("ABCDEF"),
+                "`{cmd}`: {r}"
+            );
+            assert!(!r.contains("OTA stopped"), "`{cmd}`: {r}");
+            assert_eq!(m.ota_calls, 0, "`{cmd}`");
+        }
+    }
+}
+
+/// The handheld: a local `start ota` still works, and its reply with the key is marked secret;
+/// replies without a key are not.
+#[cfg(feature = "handheld-cli")]
+#[test]
+fn the_handheld_marks_the_key_reply_secret() {
+    let mut m = Mock::companion();
+    m.caps.dfu = DfuSupport::Esp32S3;
+    m.ota = Some(hotspot_started());
+    let (r, fx) = run(&mut m, "start ota", 0);
+    assert_eq!(
+        r,
+        "Started: http://192.168.100.1/update (WPA2 key ABCDEFGHJKMNPQRS)"
+    );
+    assert_eq!(fx.reboot, None);
+    assert!(m.secret);
+    assert_eq!(m.ota_calls, 1);
+    for ota in [OtaStart::WifiAlready, OtaStart::WifiError(-5)] {
+        let mut m = Mock::companion();
+        m.caps.dfu = DfuSupport::Esp32S3;
+        m.ota = Some(ota.clone());
+        let _ = run(&mut m, "start ota", 0);
+        assert!(!m.secret, "{ota:?}");
+    }
+    let mut m = Mock::companion();
+    m.ota_stop = OtaStop::WifiStopped { reboot: false };
+    eq(&mut m, "stop ota", "OTA stopped");
+    assert!(!m.secret);
+}
+
+/// Without the handheld's rule the reply routing is unchanged (no image that never returns a key
+/// is affected, and the hotspot nodes keep theirs).
+#[cfg(not(feature = "handheld-cli"))]
+#[test]
+fn without_the_handheld_rule_the_key_reply_is_not_marked() {
+    let mut m = Mock::companion();
+    m.caps.dfu = DfuSupport::Esp32S3;
+    m.ota = Some(hotspot_started());
+    let _ = run(&mut m, "start ota", 0);
+    assert!(!m.secret);
 }

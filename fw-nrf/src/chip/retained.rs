@@ -19,10 +19,14 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use em_app::clock::{decode, encode, is_storable};
 use embassy_time::Instant;
 
-/// Words of the block: three of clock (`em_app::clock::encode`), one of boot marker.
-const WORDS: usize = 4;
+/// Words of the block: three of clock (`em_app::clock::encode`), one of boot marker, one of
+/// slew lead (`em_app::clock::encode_lead`; older images do not know it). The nRF54L's own
+/// retained words follow in the same 32-byte region, which leaves no room for a sixth.
+const WORDS: usize = 5;
 /// Index of the boot-marker word.
 const MARK_WORD: usize = 3;
+/// Index of the slew-lead word.
+const LEAD_WORD: usize = 4;
 
 /// The block. `static mut` because the volatile accesses below are its only users; it is never
 /// referenced, only addressed through raw pointers.
@@ -32,6 +36,8 @@ static mut RETAINED: MaybeUninit<[u32; WORDS]> = MaybeUninit::uninit();
 /// The last time passed to [`store`] and the uptime in milliseconds when it was.
 static LAST_SECS: AtomicU32 = AtomicU32::new(0);
 static LAST_AT_MS: AtomicU32 = AtomicU32::new(0);
+/// The slew lead stored with [`LAST_SECS`] (0 for none).
+static LAST_LEAD: AtomicU32 = AtomicU32::new(0);
 
 fn now_ms() -> u32 {
     // The wrapping millisecond clock the mesh uses.
@@ -43,7 +49,7 @@ fn now_ms() -> u32 {
 fn word(i: usize, new: Option<u32>) -> u32 {
     assert!(i < WORDS, "retained word index out of range");
     let base = (&raw mut RETAINED).cast::<MaybeUninit<u32>>();
-    // SAFETY: `base` points at the 16-byte, 4-byte aligned static `RETAINED`, which is only
+    // SAFETY: `base` points at the 20-byte, 4-byte aligned static `RETAINED`, which is only
     // ever accessed through this function's volatile reads and writes (no references to it
     // exist), and `i < WORDS` (asserted above). The chip has one core; the only context that can
     // interrupt a caller is an interrupt handler, none of which touches the block, and the panic
@@ -94,15 +100,34 @@ pub fn load() -> Option<u32> {
     decode(access(None))
 }
 
-/// Saves `t` (Unix seconds) in the retained block. A time outside `em_app::clock::is_storable`
+/// Saves `t` (Unix seconds) in the retained block, and returns whether it did. A time outside `em_app::clock::is_storable`
 /// (not after 2026-03-01, or more than 20 years past the build) is refused.
-pub fn store(t: u32) {
+pub fn store(t: u32) -> bool {
     if !is_storable(t, crate::BUILD_EPOCH) {
-        return;
+        return false;
     }
+    LAST_LEAD.store(0, Ordering::Relaxed);
     LAST_AT_MS.store(now_ms(), Ordering::Relaxed);
     LAST_SECS.store(t, Ordering::Relaxed);
     access(Some(encode(t)));
+    // A time stored on its own (a step) ends any slew the lead word described.
+    word(LEAD_WORD, Some(0));
+    true
+}
+
+/// Saves the part of a slew still to run (`lead_secs`, 0 for none) with the time `shown` that
+/// was stored with it, so a reset in the middle of a slew can resume it.
+pub fn store_lead(shown: u32, lead_secs: u32) {
+    LAST_LEAD.store(lead_secs, Ordering::Relaxed);
+    word(
+        LEAD_WORD,
+        Some(em_app::clock::encode_lead(shown, lead_secs)),
+    );
+}
+
+/// The slew-lead word, for `em_app::clock::restore_slew` at boot.
+pub fn load_lead_word() -> u32 {
+    word(LEAD_WORD, None)
 }
 
 /// Saves the best estimate of the current time: the last stored time plus the uptime since. Does
@@ -118,6 +143,9 @@ pub fn store_estimate() {
     // Never encode an implausible time, whatever the statics held.
     if is_storable(est, crate::BUILD_EPOCH) {
         access(Some(encode(est)));
+        // The lead word is bound to the time it was stored with: re-bind it to the estimate.
+        let lead = em_app::clock::lead_after(t, LAST_LEAD.load(Ordering::Relaxed), est);
+        word(LEAD_WORD, Some(em_app::clock::encode_lead(est, lead)));
     }
 }
 

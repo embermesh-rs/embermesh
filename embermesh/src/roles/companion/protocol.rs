@@ -24,9 +24,10 @@ use meshcore::txt::{
 
 use super::blobs::BlobOp;
 use super::handler::{
-    CompanionHandler, REQ_TYPE_GET_TELEMETRY_DATA, TELEM_PERM_BASE, TELEM_PERM_ENVIRONMENT,
-    TELEM_PERM_LOCATION, contact_frame,
+    AckRoute, CompanionHandler, REQ_TYPE_GET_TELEMETRY_DATA, TELEM_PERM_BASE,
+    TELEM_PERM_ENVIRONMENT, TELEM_PERM_LOCATION, contact_frame,
 };
+use super::route_hold::route_fingerprint;
 use super::vcontact::{VC_SENT_TIMEOUT_MS, VContact};
 use super::{
     CliSource, CompanionRole, DEFAULT_BLE_PIN, FIRMWARE_VER_CODE, MAX_LORA_TX_POWER,
@@ -165,8 +166,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                         self.h().ok();
                         // GPS time counts as a valid clock too.
                         self.vc_clock_synced(sys);
-                    // Forward only (prevents time attacks).
-                    } else if secs >= sys.env.rtc.now() {
+                    // A later time steps the clock; an earlier one is slewed to (the clock never
+                    // goes back), unless it is before the firmware's build day.
+                    } else if secs >= sys.env.rtc.now() || secs >= self.h().timesync.build_epoch() {
                         if sys.env.rtc.set(secs, TimeSource::Manual).is_ok() {
                             let at = sys.env.rtc.now();
                             self.h().note_time_source(crate::ui::TimeTag::App, at);
@@ -377,11 +379,19 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 }
             }
             CMD_SEND_TRACE_PATH => self.cmd_send_trace(d, sys),
+            // On the handheld the PIN is set on its own screen only: a peer that could change it
+            // could also make its own pairing look like one made under a PIN of the user's.
+            #[cfg(feature = "handheld-pin")]
+            CMD_SET_DEVICE_PIN => {
+                self.h().reply(&[RESP_CODE_DISABLED]);
+            }
             // The Bluetooth PIN is not changed over an untrusted link (TCP): it would let someone
             // on the LAN pair a trusted link.
+            #[cfg(not(feature = "handheld-pin"))]
             CMD_SET_DEVICE_PIN if self.rx_untrusted => {
                 self.h().reply(&[RESP_CODE_DISABLED]);
             }
+            #[cfg(not(feature = "handheld-pin"))]
             CMD_SET_DEVICE_PIN => {
                 if d.len() >= 5 {
                     let pin = le32(d, 1);
@@ -585,6 +595,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             repeat_enabled: u8::from(offgrid_active(&h.prefs)),
             path_hash_mode: h.prefs.path_hash_mode,
         };
+        // The handheld reports the PIN on no link: it shows it on its own screen.
+        #[cfg(feature = "handheld-pin")]
+        let f = DeviceInfo { ble_pin: 0, ..f };
         let mut b = [0u8; DeviceInfo::LEN];
         let n = f.encode(&mut b).unwrap_or(0);
         if untrusted {
@@ -705,6 +718,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 h.err(ERR_CODE_NOT_FOUND);
                 return;
             };
+            #[cfg(any(test, feature = "ui-tap"))]
+            h.ui_sent.take_last();
             let r = match txt_type {
                 TXT_TYPE_PLAIN => c.send_message(h, &key, msg_ts, attempt, text),
                 TXT_TYPE_CLI_DATA | TXT_TYPE_CLI_COMMAND => {
@@ -720,7 +735,38 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             match r {
                 Ok(s) => {
                     if s.token != 0 {
-                        h.add_pending_ack(s.token, key, now);
+                        // A direct text records the route it went over (the contact's stored
+                        // one, as it is now), so its ACK or its miss counts for that route.
+                        let route = match s.route {
+                            SendRoute::Direct => c
+                                .tables()
+                                .lookup_contact_by_pub_key(&key, PUB_KEY_SIZE)
+                                .map_or(AckRoute::Flood, |ct| AckRoute::Direct {
+                                    route_fp: route_fingerprint(&ct.out_path, ct.out_path_len),
+                                    wait_ms: s.est_timeout_ms,
+                                }),
+                            SendRoute::Flood => AckRoute::Flood,
+                        };
+                        h.add_pending_ack(s.token, key, route, now);
+                    }
+                    #[cfg(any(test, feature = "ui-tap"))]
+                    let hash = h.ui_sent.take_last();
+                    // Plain text only: a CLI exchange is not a chat message.
+                    #[cfg(any(test, feature = "ui-tap"))]
+                    if txt_type == TXT_TYPE_PLAIN {
+                        let mut to = [0u8; 6];
+                        to.copy_from_slice(&key[..6]);
+                        h.ui_tap.push_sent(&crate::ui_tap::TapSent {
+                            to: crate::ui_tap::TapFrom::Contact(to),
+                            origin: crate::ui_tap::TapOrigin::App,
+                            ts: msg_ts,
+                            attempt,
+                            ack: s.token,
+                            timeout_ms: s.est_timeout_ms,
+                            flood: s.route == SendRoute::Flood,
+                            hash,
+                            text,
+                        });
                     }
                     sent(h, &s, s.token);
                 }
@@ -747,7 +793,26 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 return;
             };
             let name = h.prefs.node_name;
+            #[cfg(any(test, feature = "ui-tap"))]
+            let used = c.tables().channel(idx).is_some_and(|x| !x.is_empty_slot());
+            #[cfg(any(test, feature = "ui-tap"))]
+            h.ui_sent.take_last();
             if c.send_group_message(h, ts, &ch, &name, text).is_ok() {
+                // A send to an unused slot (the radio takes it, as upstream) is no chat message.
+                #[cfg(any(test, feature = "ui-tap"))]
+                if used {
+                    h.ui_tap.push_sent(&crate::ui_tap::TapSent {
+                        to: crate::ui_tap::TapFrom::Channel(d[2]),
+                        origin: crate::ui_tap::TapOrigin::App,
+                        ts,
+                        attempt: 0,
+                        ack: 0,
+                        timeout_ms: 0,
+                        flood: false,
+                        hash: h.ui_sent.take_last(),
+                        text,
+                    });
+                }
                 h.ok();
             } else {
                 // As upstream: a bad channel and a failed send answer alike.
@@ -849,6 +914,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         let now = sys.env.ms.millis();
         let t = &mut self.zc.inner_mut().tables();
         if t.reset_path(&k) {
+            // The app gave up on the route: it is no longer held (ZephCore 1.19.0).
+            self.h().route_hold.release(&k);
             self.h().mark_contacts_dirty(now, true);
             self.h().ok();
         } else {
@@ -889,7 +956,14 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             }
         }
         let now = sys.env.ms.millis();
+        let mut skipped = false;
         let ok = self.chat(sys, |h, x| {
+            let n = x.tables().num_contacts();
+            let full = !h.contacts_room(n)
+                || n >= x
+                    .tables()
+                    .capacity()
+                    .saturating_sub(meshcore::chat::MAX_ANON_CONTACTS);
             if let Some(e) = x
                 .tables()
                 .lookup_contact_by_pub_key(&c.id.pub_key, PUB_KEY_SIZE)
@@ -903,7 +977,15 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 }
                 *e = c;
                 true
-            } else if !h.contacts_room(x.tables().num_contacts()) {
+            } else if full && VContact::looks_like(&c) {
+                // Another node's v-contact from a restored backup: the MeshCore app exports
+                // it as a contact, and a full node's backup has one entry more than the
+                // table holds. The app stops a restore at the first refusal, so a contact
+                // that is never useful here is accepted without being stored (and without
+                // overwriting the oldest contact).
+                skipped = true;
+                true
+            } else if !h.contacts_room(n) {
                 false // the file could no longer be saved
             } else {
                 if keep_remote_cli {
@@ -915,7 +997,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             }
         });
         if ok {
-            self.h().mark_contacts_dirty(now, true);
+            if !skipped {
+                self.h().mark_contacts_dirty(now, true);
+            }
             self.h().ok();
         } else {
             self.h().err(ERR_CODE_TABLE_FULL);

@@ -1,4 +1,4 @@
-//! Host mount test for a real ZephCore `/lfs` dump.
+//! Host mount test for a real ZephCore (or EmberMesh) `/lfs` dump.
 //!
 //! The dump holds the node's private key (`_main.id`) and BLE keys, so it is never committed and
 //! this test never prints file contents. Without `EM_LFS_DUMP` it does nothing and passes.
@@ -110,10 +110,12 @@ fn zephcore_lfs_dump_mounts_read_only_with_identity_and_files() {
         );
     }
 
-    for name in ["/prefs.json", "/contacts3", "/channels2"] {
+    for name in ["/prefs.json", "/channels2"] {
         let len = block_on(store.len(name)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert!(len > 0, "{name} is empty");
     }
+    // Contacts: a single `contacts3` (older firmware) or chunk files (ZephCore 1.19.1, EmberMesh).
+    assert!(contacts_files(&mut store) > 0, "no contacts");
 
     let (dev, _) = store.into_devices();
     // `assert!`, not `assert_eq!`: a failure must not print the image (private key, LTKs).
@@ -122,4 +124,35 @@ fn zephcore_lfs_dump_mounts_read_only_with_identity_and_files() {
         "the mount changed the image"
     );
     assert_eq!(dev.0.writes + dev.0.erases, 0);
+}
+
+/// Prints each contacts file that exists (the single `/contacts3` of older firmware, the
+/// chunks `/contacts3.000` and up, the migration marker) with its length (never its contents),
+/// and returns the whole records in all of them together.
+fn contacts_files<S: Storage>(store: &mut S) -> usize {
+    use embermesh::datastore::{
+        CONTACT_CHUNKS_MAX, CONTACT_RECORD_SIZE, contacts_chunk_path, paths,
+    };
+    let mut records = 0;
+    let mut names: Vec<String> = vec![paths::CONTACTS.to_string()];
+    names.extend((0..CONTACT_CHUNKS_MAX).map(|i| contacts_chunk_path(i).as_str().to_string()));
+    for (i, path) in names.iter().enumerate() {
+        match block_on(store.len(path)) {
+            Ok(n) => {
+                eprintln!("{path} present, {n} bytes");
+                records += n as usize / CONTACT_RECORD_SIZE;
+            }
+            // The chunks are contiguous from 000; the single file may be absent.
+            Err(_) if i == 0 => {}
+            Err(_) => break,
+        }
+    }
+    if let Ok(n) = block_on(store.len(paths::CONTACTS_MIG)) {
+        eprintln!(
+            "{} present, {n} bytes (a contacts migration did not finish)",
+            paths::CONTACTS_MIG
+        );
+    }
+    eprintln!("contacts in all contacts files: {records}");
+    records
 }

@@ -149,6 +149,9 @@ pub struct FreeBlocks {
     pub block_size: u32,
 }
 
+/// Block size of a volume that does not say ([`Storage::block_size`]).
+pub const DEFAULT_BLOCK_SIZE: u32 = 4096;
+
 /// A file store with ZephCore's `/lfs` semantics.
 ///
 /// The futures are not required to be `Send`: embedded executors run them on one core.
@@ -205,6 +208,22 @@ pub trait Storage {
     /// would not fit, [`StoreError::Io`] on device errors.
     async fn write_at(&mut self, path: &str, offset: u32, data: &[u8]) -> Result<(), StoreError>;
 
+    /// Shrinks an existing file to `len` bytes and syncs it. A power cut leaves the old length
+    /// or the new one, never anything else. On a copy-on-write file system this releases the
+    /// blocks past the new end without copying the ones it keeps, so it needs no free space.
+    ///
+    /// Growing a file is not supported: a `len` above the current length is refused and the
+    /// file is left as it is. To append, use [`Storage::write_at`] at the current length.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] if the file does not exist; [`StoreError::Io`] on device errors,
+    /// for a `len` above the current length, and by default (not supported).
+    async fn truncate(&mut self, path: &str, len: u32) -> Result<(), StoreError> {
+        let _ = (path, len);
+        Err(StoreError::Io)
+    }
+
     /// Overwrites several pieces of an existing file in one pass. The file keeps its length: a
     /// piece must lie inside it (a backend may refuse one that does not, or extend the file).
     /// `patches` are in ascending offset order and do not overlap.
@@ -226,8 +245,16 @@ pub trait Storage {
         Ok(())
     }
 
+    /// Bytes per block of the volume holding `path` (what ZephCore reads as the file system's
+    /// `f_frsize`). The contacts chunk files hold one block of records each, so a volume with
+    /// another block size chunks differently; the default is the 4 KiB of every volume this
+    /// firmware ships.
+    fn block_size(&self, _path: &str) -> u32 {
+        DEFAULT_BLOCK_SIZE
+    }
+
     /// Whether the volume holding `path` can hold two copies of it, so an atomic replace is
-    /// preferred over [`Storage::write_in_place`] (ZephCore: atomic contacts3 only on `/ext`).
+    /// preferred over [`Storage::write_in_place`] (ZephCore keeps contacts in chunk files on both volumes and no longer asks).
     fn atomic_replace_preferred(&self, _path: &str) -> bool {
         false
     }
@@ -304,8 +331,16 @@ impl<T: Storage> Storage for &mut T {
         (**self).patch_file(path, patches).await
     }
 
+    async fn truncate(&mut self, path: &str, len: u32) -> Result<(), StoreError> {
+        (**self).truncate(path, len).await
+    }
+
     fn atomic_replace_preferred(&self, path: &str) -> bool {
         (**self).atomic_replace_preferred(path)
+    }
+
+    fn block_size(&self, path: &str) -> u32 {
+        (**self).block_size(path)
     }
 
     async fn usage(&mut self) -> Result<StorageUsage, StoreError> {

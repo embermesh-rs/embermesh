@@ -1,0 +1,535 @@
+{
+  "comment": "Golden vectors of the T-Deck Bluetooth update service (GATT). Generated independently of the Rust codec; the flasher page copies this file to test/bleupdate/vectors.json. Integers are decimal, bytes lowercase hex, text fields ASCII (16 bytes on the wire, NUL-padded). A refused STATE goes to the asking link only and has both mine and refused set, with the real reason; any other session or image it shows stays redacted (session, acked, total and source 0). INFO's window is the link's credit: min(8192, 48 x max_chunk), so 8192 from an ATT MTU of 178 up; constants.window is the largest. Every DATA chunk is exactly max_chunk long but the image's last, which ends exactly at the image's end; any other length fails the session (protocol). Versions are bare (1.19.0.2), in INFO and CHECK alike.",
+  "uuids": {
+    "service": "e1f40001-6d2b-4c51-8f0e-3a9b7c5d2e10",
+    "info": "e1f40002-6d2b-4c51-8f0e-3a9b7c5d2e10",
+    "ctrl": "e1f40003-6d2b-4c51-8f0e-3a9b7c5d2e10",
+    "data": "e1f40004-6d2b-4c51-8f0e-3a9b7c5d2e10",
+    "status": "e1f40005-6d2b-4c51-8f0e-3a9b7c5d2e10"
+  },
+  "constants": {
+    "proto": 1,
+    "info_len": 100,
+    "status_len": 20,
+    "header_len": 160,
+    "window": 8192,
+    "left_none": 65535
+  },
+  "att_errors": {
+    "unknown_op": 128,
+    "bad_length": 129,
+    "header_incomplete": 130,
+    "not_this_session": 131,
+    "not_now": 132
+  },
+  "reasons": {
+    "header": 1,
+    "board": 2,
+    "role": 3,
+    "too_large": 4,
+    "signature": 5,
+    "hash": 6,
+    "flash": 7,
+    "busy": 8,
+    "cancelled": 9,
+    "timeout": 10,
+    "declined": 11,
+    "unconfirmed": 12,
+    "pin_default": 13,
+    "locked": 14,
+    "not_bonded": 15,
+    "protocol": 16,
+    "link_lost": 17,
+    "other": 18,
+    "not_trusted": 19,
+    "pin_restart": 20
+  },
+  "info_flags": {
+    "pin_default": 1,
+    "bonded": 2,
+    "accepting": 4,
+    "has_key": 8,
+    "unconfirmed": 16,
+    "ble_locked": 32,
+    "busy": 64,
+    "pin_restart": 128
+  },
+  "info_flags2": {
+    "bond_stored": 1
+  },
+  "states": {
+    "idle": 0,
+    "checking": 1,
+    "receiving": 2,
+    "verifying": 3,
+    "await_decision": 4,
+    "activated": 5,
+    "failed": 6
+  },
+  "state_flags": {
+    "mine": 1,
+    "refused": 2,
+    "custom": 4,
+    "restarting": 8,
+    "busy": 16
+  },
+  "sources": {
+    "none": 0,
+    "web": 1,
+    "url": 2,
+    "ble": 3
+  },
+  "trust": {
+    "signed": 0,
+    "foreign": 1,
+    "unsigned": 2
+  },
+  "newer": {
+    "newer": 1,
+    "same": 0,
+    "older": 255,
+    "unknown": 128
+  },
+  "max_chunk": [
+    {
+      "att_mtu": 23,
+      "max_chunk": 16
+    },
+    {
+      "att_mtu": 27,
+      "max_chunk": 20
+    },
+    {
+      "att_mtu": 100,
+      "max_chunk": 93
+    },
+    {
+      "att_mtu": 185,
+      "max_chunk": 178
+    },
+    {
+      "att_mtu": 247,
+      "max_chunk": 240
+    },
+    {
+      "att_mtu": 251,
+      "max_chunk": 240
+    },
+    {
+      "att_mtu": 517,
+      "max_chunk": 240
+    }
+  ],
+  "info": [
+    {
+      "name": "ready, bonded and trusted",
+      "fields": {
+        "flags": 14,
+        "refuse": 0,
+        "flags2": 1,
+        "att_mtu": 247,
+        "max_chunk": 240,
+        "window": 8192,
+        "slot_max": 3080192,
+        "unconfirmed_s": 0,
+        "board": "lilygo-tdeck",
+        "role": "companion",
+        "version": "1.19.0.9",
+        "ota_pubkey": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "hex": "010e0001f700f0000020000000002f00000000006c696c79676f2d746465636b00000000636f6d70616e696f6e00000000000000312e31392e302e390000000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    {
+      "name": "default pin, small mtu, no key",
+      "fields": {
+        "flags": 1,
+        "refuse": 13,
+        "flags2": 0,
+        "att_mtu": 23,
+        "max_chunk": 16,
+        "window": 768,
+        "slot_max": 3080192,
+        "unconfirmed_s": 0,
+        "board": "lilygo-tdeck",
+        "role": "companion",
+        "version": "1.19.0.9",
+        "ota_pubkey": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "hex": "01010d00170010000003000000002f00000000006c696c79676f2d746465636b00000000636f6d70616e696f6e00000000000000312e31392e302e3900000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "name": "pin restart pending",
+      "fields": {
+        "flags": 129,
+        "refuse": 20,
+        "flags2": 1,
+        "att_mtu": 185,
+        "max_chunk": 178,
+        "window": 8192,
+        "slot_max": 3080192,
+        "unconfirmed_s": 0,
+        "board": "lilygo-tdeck",
+        "role": "companion",
+        "version": "1.19.0.9",
+        "ota_pubkey": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "hex": "01811401b900b2000020000000002f00000000006c696c79676f2d746465636b00000000636f6d70616e696f6e00000000000000312e31392e302e390000000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    {
+      "name": "stored but not trusted",
+      "fields": {
+        "flags": 8,
+        "refuse": 19,
+        "flags2": 1,
+        "att_mtu": 247,
+        "max_chunk": 240,
+        "window": 8192,
+        "slot_max": 3080192,
+        "unconfirmed_s": 0,
+        "board": "lilygo-tdeck",
+        "role": "companion",
+        "version": "1.19.0.9",
+        "ota_pubkey": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "hex": "01081301f700f0000020000000002f00000000006c696c79676f2d746465636b00000000636f6d70616e696f6e00000000000000312e31392e302e390000000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    {
+      "name": "locked, busy, unconfirmed, long version cut",
+      "fields": {
+        "flags": 122,
+        "refuse": 14,
+        "flags2": 1,
+        "att_mtu": 517,
+        "max_chunk": 240,
+        "window": 8192,
+        "slot_max": 3080192,
+        "unconfirmed_s": 287,
+        "board": "lilygo-tdeck",
+        "role": "companion",
+        "version": "1.19.0.9-dev+abc",
+        "ota_pubkey": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "hex": "017a0e010502f0000020000000002f001f0100006c696c79676f2d746465636b00000000636f6d70616e696f6e00000000000000312e31392e302e392d6465762b616263000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    }
+  ],
+  "state": [
+    {
+      "name": "idle",
+      "fields": {
+        "state": 0,
+        "reason": 0,
+        "flags": 0,
+        "session": 0,
+        "acked": 0,
+        "total": 0,
+        "left_s": 65535,
+        "source": 0
+      },
+      "hex": "01000000000000000000000000000000ffff0000"
+    },
+    {
+      "name": "receiving, mine",
+      "fields": {
+        "state": 2,
+        "reason": 0,
+        "flags": 17,
+        "session": 7,
+        "acked": 16384,
+        "total": 1234567,
+        "left_s": 65535,
+        "source": 3
+      },
+      "hex": "01020011070000000040000087d61200ffff0300"
+    },
+    {
+      "name": "await decision, custom, countdown",
+      "fields": {
+        "state": 4,
+        "reason": 0,
+        "flags": 21,
+        "session": 7,
+        "acked": 1234567,
+        "total": 1234567,
+        "left_s": 58,
+        "source": 3
+      },
+      "hex": "010400150700000087d6120087d612003a000300"
+    },
+    {
+      "name": "activated, restarting",
+      "fields": {
+        "state": 5,
+        "reason": 0,
+        "flags": 25,
+        "session": 7,
+        "acked": 1234567,
+        "total": 1234567,
+        "left_s": 65535,
+        "source": 3
+      },
+      "hex": "010500190700000087d6120087d61200ffff0300"
+    },
+    {
+      "name": "failed, link lost",
+      "fields": {
+        "state": 6,
+        "reason": 17,
+        "flags": 1,
+        "session": 7,
+        "acked": 8192,
+        "total": 1234567,
+        "left_s": 65535,
+        "source": 3
+      },
+      "hex": "01061101070000000020000087d61200ffff0300"
+    },
+    {
+      "name": "refused, not trusted",
+      "fields": {
+        "state": 0,
+        "reason": 19,
+        "flags": 3,
+        "session": 0,
+        "acked": 0,
+        "total": 0,
+        "left_s": 65535,
+        "source": 0
+      },
+      "hex": "01001303000000000000000000000000ffff0000"
+    },
+    {
+      "name": "refused, pin restart",
+      "fields": {
+        "state": 0,
+        "reason": 20,
+        "flags": 3,
+        "session": 0,
+        "acked": 0,
+        "total": 0,
+        "left_s": 65535,
+        "source": 0
+      },
+      "hex": "01001403000000000000000000000000ffff0000"
+    },
+    {
+      "name": "refused, locked",
+      "fields": {
+        "state": 0,
+        "reason": 14,
+        "flags": 3,
+        "session": 0,
+        "acked": 0,
+        "total": 0,
+        "left_s": 65535,
+        "source": 0
+      },
+      "hex": "01000e03000000000000000000000000ffff0000"
+    },
+    {
+      "name": "refused busy while another link receives",
+      "fields": {
+        "state": 2,
+        "reason": 8,
+        "flags": 19,
+        "session": 0,
+        "acked": 0,
+        "total": 0,
+        "left_s": 65535,
+        "source": 0
+      },
+      "hex": "01020813000000000000000000000000ffff0000"
+    },
+    {
+      "name": "another link: redacted await decision",
+      "fields": {
+        "state": 4,
+        "reason": 0,
+        "flags": 16,
+        "session": 0,
+        "acked": 0,
+        "total": 0,
+        "left_s": 65535,
+        "source": 0
+      },
+      "hex": "01040010000000000000000000000000ffff0000"
+    },
+    {
+      "name": "another link: redacted web receiving",
+      "fields": {
+        "state": 2,
+        "reason": 0,
+        "flags": 16,
+        "session": 0,
+        "acked": 0,
+        "total": 0,
+        "left_s": 65535,
+        "source": 0
+      },
+      "hex": "01020010000000000000000000000000ffff0000"
+    }
+  ],
+  "check": [
+    {
+      "name": "signed and newer",
+      "fields": {
+        "reason": 0,
+        "trust": 0,
+        "newer": 1,
+        "version": "1.19.0.10"
+      },
+      "hex": "02000001312e31392e302e313000000000000000"
+    },
+    {
+      "name": "unsigned, same",
+      "fields": {
+        "reason": 0,
+        "trust": 2,
+        "newer": 0,
+        "version": "1.19.0.9"
+      },
+      "hex": "02000200312e31392e302e390000000000000000"
+    },
+    {
+      "name": "foreign key, older",
+      "fields": {
+        "reason": 0,
+        "trust": 1,
+        "newer": 255,
+        "version": "1.18.0.1"
+      },
+      "hex": "020001ff312e31382e302e310000000000000000"
+    },
+    {
+      "name": "bad signature",
+      "fields": {
+        "reason": 5,
+        "trust": 0,
+        "newer": 128,
+        "version": ""
+      },
+      "hex": "0205008000000000000000000000000000000000"
+    },
+    {
+      "name": "wrong board",
+      "fields": {
+        "reason": 2,
+        "trust": 0,
+        "newer": 128,
+        "version": "1.19.0.10"
+      },
+      "hex": "02020080312e31392e302e313000000000000000"
+    },
+    {
+      "name": "full version field",
+      "fields": {
+        "reason": 0,
+        "trust": 0,
+        "newer": 1,
+        "version": "0123456789abcdef"
+      },
+      "hex": "0200000130313233343536373839616263646566"
+    }
+  ],
+  "ctrl": [
+    {
+      "name": "first header part",
+      "op": "header_put",
+      "off": 0,
+      "data": "454d4f5401",
+      "hex": "0100454d4f5401"
+    },
+    {
+      "name": "last header byte",
+      "op": "header_put",
+      "off": 159,
+      "data": "ff",
+      "hex": "019fff"
+    },
+    {
+      "name": "check",
+      "op": "check",
+      "file_len": 1234727,
+      "hex": "0227d71200"
+    },
+    {
+      "name": "begin",
+      "op": "begin",
+      "file_len": 1234727,
+      "hex": "0327d71200"
+    },
+    {
+      "name": "cancel",
+      "op": "cancel",
+      "session": 7,
+      "hex": "0407000000"
+    },
+    {
+      "name": "cancel max id",
+      "op": "cancel",
+      "session": 4294967295,
+      "hex": "04ffffffff"
+    }
+  ],
+  "ctrl_invalid": [
+    {
+      "name": "empty",
+      "hex": "",
+      "error": "unknown_op"
+    },
+    {
+      "name": "op 0",
+      "hex": "00",
+      "error": "unknown_op"
+    },
+    {
+      "name": "op 5",
+      "hex": "0500000000",
+      "error": "unknown_op"
+    },
+    {
+      "name": "header put without data",
+      "hex": "0100",
+      "error": "bad_length"
+    },
+    {
+      "name": "header put without offset",
+      "hex": "01",
+      "error": "bad_length"
+    },
+    {
+      "name": "check too short",
+      "hex": "02010000",
+      "error": "bad_length"
+    },
+    {
+      "name": "begin too long",
+      "hex": "030100000000",
+      "error": "bad_length"
+    },
+    {
+      "name": "cancel without id",
+      "hex": "04",
+      "error": "bad_length"
+    }
+  ],
+  "data": [
+    {
+      "name": "first chunk",
+      "offset": 0,
+      "payload": "0102030405",
+      "hex": "000000000102030405"
+    },
+    {
+      "name": "offset 8192",
+      "offset": 8192,
+      "payload": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "hex": "00200000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "largest offset",
+      "offset": 4294967295,
+      "payload": "00",
+      "hex": "ffffffff00"
+    }
+  ]
+}

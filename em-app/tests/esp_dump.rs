@@ -8,7 +8,8 @@
 //! over a RAM block device that refuses every write and erase; the window must be byte-identical
 //! afterwards. The test asserts that the volume mounts and that `_main.id` and `prefs.json` exist
 //! (in the root or under `/repeater`), and prints only the names and lengths of `contacts3`,
-//! `channels2` and `adv_blobs` (or that they are absent).
+//! `channels2` and `adv_blobs` (or that they are absent), and of the contacts overflow files and
+//! migration marker of EmberMesh's split contacts layout.
 
 use core::future::Future;
 use core::pin::pin;
@@ -104,6 +105,8 @@ fn mount_and_check(path: std::ffi::OsString) {
             }
         }
     }
+    // EmberMesh's split contacts layout keeps the overflow files beside `/contacts3`.
+    contacts_files(&mut store);
     assert!(
         roots_with_identity > 0,
         "no role root has both _main.id and prefs.json"
@@ -129,4 +132,35 @@ fn zephcore_esp32s3_dump_mounts_with_identity_and_prefs() {
         .expect("spawn")
         .join()
         .unwrap_or_else(|_| panic!("the dump check failed"));
+}
+
+/// Prints each contacts file that exists (the single `/contacts3` of older firmware, the
+/// chunks `/contacts3.000` and up, the migration marker) with its length (never its contents),
+/// and returns the whole records in all of them together.
+fn contacts_files<S: Storage>(store: &mut S) -> usize {
+    use embermesh::datastore::{
+        CONTACT_CHUNKS_MAX, CONTACT_RECORD_SIZE, contacts_chunk_path, paths,
+    };
+    let mut records = 0;
+    let mut names: Vec<String> = vec![paths::CONTACTS.to_string()];
+    names.extend((0..CONTACT_CHUNKS_MAX).map(|i| contacts_chunk_path(i).as_str().to_string()));
+    for (i, path) in names.iter().enumerate() {
+        match block_on(store.len(path)) {
+            Ok(n) => {
+                eprintln!("{path} present, {n} bytes");
+                records += n as usize / CONTACT_RECORD_SIZE;
+            }
+            // The chunks are contiguous from 000; the single file may be absent.
+            Err(_) if i == 0 => {}
+            Err(_) => break,
+        }
+    }
+    if let Ok(n) = block_on(store.len(paths::CONTACTS_MIG)) {
+        eprintln!(
+            "{} present, {n} bytes (a contacts migration did not finish)",
+            paths::CONTACTS_MIG
+        );
+    }
+    eprintln!("contacts in all contacts files: {records}");
+    records
 }

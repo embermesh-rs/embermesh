@@ -1,0 +1,120 @@
+/* EmberMesh tokens (same values as embermesh.dev, src/styles.css) mapped onto Starlight's. */
+:root {
+  --em-bg: #ffffff;
+  --em-panel: #f6f4fb;
+  --em-line: #e2ddef;
+  --em-ink: #17131f;
+  --em-mute: #5d566d;
+  --em-vio: #6d28d9;
+  --em-onvio: #ffffff;
+  --em-link: #6d28d9;
+  --em-vio-tint: #ede7fb;
+  --em-vio-line: #c4b5fd;
+  --em-amber: #c2410c;
+
+  --sl-font: Inter, system-ui, sans-serif;
+  --sl-font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --em-display: "Inter Tight", Inter, sans-serif;
+
+  --sl-color-bg: var(--em-bg);
+  --sl-color-bg-nav: var(--em-bg);
+  --sl-color-bg-sidebar: var(--em-bg);
+  --sl-color-bg-inline-code: var(--em-panel);
+  --sl-color-hairline: var(--em-line);
+  --sl-color-hairline-light: var(--em-line);
+  --sl-color-hairline-shade: var(--em-line);
+  --sl-color-white: var(--em-ink);
+  --sl-color-text: var(--em-ink);
+  --sl-color-text-accent: var(--em-vio);
+  --sl-color-gray-1: var(--em-ink);
+  --sl-color-gray-2: var(--em-ink);
+  --sl-color-gray-3: var(--em-mute);
+  --sl-color-gray-4: var(--em-mute);
+  --sl-color-gray-5: var(--em-line);
+  --sl-color-gray-6: var(--em-panel);
+  --sl-color-gray-7: var(--em-panel);
+  --sl-color-black: var(--em-bg);
+  --sl-color-accent-low: var(--em-vio-tint);
+  --sl-color-accent: var(--em-vio);
+  --sl-color-accent-high: var(--em-vio);
+  --sl-text-code: 0.8125rem;
+}
+:root[data-theme="dark"] {
+  --em-bg: #0f0d16;
+  --em-panel: #191623;
+  --em-line: #2c2740;
+  --em-ink: #efecf6;
+  --em-mute: #a49cb8;
+  --em-vio: #a78bfa;
+  --em-onvio: #120c22;
+  --em-link: #c4b5fd;
+  --em-vio-tint: #251d3b;
+  --em-vio-line: #4c1d95;
+  --em-amber: #fb923c;
+}
+
+/* Starlight sets only color-scheme-dependent text on a few elements; keep the page on tokens. */
+body {
+  background: var(--em-bg);
+  color: var(--em-ink);
+}
+.sl-markdown-content a:not(:where(.not-content *)) {
+  color: var(--em-link);
+}
+.sl-markdown-content a:not(:where(.not-content *)):hover {
+  color: var(--em-ink);
+}
+:focus-visible {
+  outline: 3px solid var(--em-vio);
+  outline-offset: 3px;
+}
+
+/* Headings in Inter Tight, like the website. */
+h1,
+h2,
+h3,
+h4,
+.site-title {
+  font-family: var(--em-display);
+}
+h1 {
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  line-height: 1.1;
+}
+h2,
+h3 {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.site-title {
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+/* Sidebar group labels: amber, monospace, upper case. */
+.sidebar-content details > summary .large,
+.sidebar-content > ul > li > .large {
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--em-amber);
+}
+.sidebar-content a[aria-current="page"] {
+  background: var(--em-vio-tint);
+  color: var(--em-ink);
+  font-weight: 600;
+}
+.sidebar-content a {
+  border-radius: 8px;
+}
+
+/* Code */
+:not(pre) > code {
+  background: var(--em-panel);
+  border: 1px solid var(--em-line);
+  border-radius: 5px;
+  padding: 1px 5px;
+}

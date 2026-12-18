@@ -6,13 +6,22 @@
 //! The chip-neutral modules are shared with the nRF firmware, included from `fw-nrf/src/pure` by
 //! path, so both firmwares keep one copy of them.
 
+pub mod battery_adc;
 #[path = "../../../fw-nrf/src/pure/blink.rs"]
 pub mod blink;
+pub mod board_hw;
 #[path = "../../../fw-nrf/src/pure/bond_erase.rs"]
 pub mod bond_erase;
 pub mod build_num;
 pub mod dhcp;
 pub mod esp_reset;
+// The T-Deck GPS probe, only in the T-Deck build and the host tests (as `sd_policy` below).
+#[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
+pub mod gps_probe;
+// The handheld's OTA logic, only in the T-Deck's `handheld-ota` build and the host tests (as
+// `sd_policy` below).
+#[cfg(any(feature = "handheld-ota", not(target_os = "none")))]
+pub mod handheld_ota;
 #[path = "../../../fw-nrf/src/pure/health.rs"]
 pub mod health;
 pub mod http;
@@ -22,6 +31,16 @@ pub mod ota_path;
 #[path = "../../../fw-nrf/src/pure/panic_mark.rs"]
 pub mod panic_mark;
 pub mod partition;
+pub mod power;
 #[path = "../../../fw-nrf/src/pure/reset.rs"]
 pub mod reset;
+// The T-Deck card store's policy, only in the T-Deck build and the host tests: compiled into the
+// other images, even unused, it changed their code (they stay byte-identical without it).
+#[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
+pub mod sd_policy;
 pub mod sntp_retry;
+// The T-Deck's System info (image length, stack high-water mark), only in the T-Deck build and
+// the host tests, like `sd_policy`.
+#[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
+pub mod sysinfo;
+pub mod touch;

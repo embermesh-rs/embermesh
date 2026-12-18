@@ -120,6 +120,22 @@ pub const GPS_INTERVAL_MIN_SEC: u32 = 10;
 pub const GPS_INTERVAL_MAX_SEC: u32 = 604_800;
 /// `GPS_STANDBY_MAX_DEFAULT_SEC`.
 pub const GPS_STANDBY_MAX_DEFAULT_SEC: u32 = 3600;
+
+/// ZephCore `RC_DUTY_MIN_S` (`radiacode_proto.h`): the shortest Radiacode read period, in seconds.
+pub const RC_DUTY_MIN_SEC: u32 = 30;
+/// ZephCore `RC_DUTY_MAX_S`: the longest Radiacode read period (one week).
+pub const RC_DUTY_MAX_SEC: u32 = 604_800;
+/// ZephCore `RC_DUTY_DEFAULT_S`: the default Radiacode read period.
+pub const RC_DUTY_DEFAULT_SEC: u32 = 3600;
+
+/// ZephCore `rc_clamp_duty`: 0 stays 0, anything else is clamped to the range.
+pub fn clamp_rad_duty(s: u32) -> u32 {
+    if s == 0 {
+        0
+    } else {
+        s.clamp(RC_DUTY_MIN_SEC, RC_DUTY_MAX_SEC)
+    }
+}
 /// The auto-shutdown default before 2026-09-25 (`AUTO_SHUTDOWN_OLD_DEFAULT_MV`).
 pub const AUTO_SHUTDOWN_OLD_DEFAULT_MV: u16 = 3300;
 /// `v_battery_alert_mv` sentinel: derive from the board's auto-shutdown threshold.
@@ -205,9 +221,21 @@ pub struct NodePrefs {
     /// `zc.cad_ceil` (ZephCore 1.18.3 `cad.ceiling`), 5-59 s, default 15. Kept and saved for the
     /// round trip; not used (EmberMesh has its own LBT starvation relief).
     pub cad_ceiling: u8,
-    /// `zc.twin` (ZephCore 1.18.3 `twin.guard`), default 1. Kept and saved for the round trip;
-    /// the twin guard is not ported.
+    /// `zc.twin` (ZephCore `twin.guard`), default 1: the repeater does not forward a damaged copy
+    /// of a flood it forwarded (see [`crate::ext::twin_guard`]).
     pub twin_guard: u8,
+    /// `zc.fwd_filter` (ZephCore 1.19.1 `filter on|off`), default 1: the repeater refuses flood
+    /// requests of dead pairs (see [`crate::ext::dead_pair`]). Off keeps learning. Any non-zero
+    /// value is on (ZephCore's `saneBool` maps junk to 1), so it is not sanitised on load.
+    pub fwd_filter: u8,
+    /// `zc.rad` and `zc.rad_int` (ZephCore 1.19.1 `set rad` and `set rad duty`, the Radiacode
+    /// reads): kept and saved for the round trip, like `cad_ceiling`; not used, EmberMesh has no
+    /// Radiacode support. Defaults off and [`RC_DUTY_DEFAULT_SEC`].
+    pub rad_on: u8,
+    pub rad_duty: u32,
+    /// `zc.req_lim` (this port's `filter rate on|off`), default 1: the repeater refuses flood
+    /// requests of a class that sends too many (see [`crate::ext::req_limit`]).
+    pub req_limit: u8,
     /// `comp.ble_name` (ZephCore 1.18.3 `set ble.name`), "" for the default. Kept and saved for
     /// the round trip; the Bluetooth name follows the node name here.
     pub ble_name: [u8; 32],
@@ -317,6 +345,18 @@ pub struct NodePrefs {
     /// failed, bit [`DMG_ALL`] also tries every known key. Other bits are cleared on load.
     /// This port's own key `zc.dmg`, written only while it is not 0.
     pub dmg: u8,
+    /// Contact overflow (companion with a card, on-device UI builds): a full contact table
+    /// moves its oldest contact to the card instead of dropping it, and an advert brings a card
+    /// contact back. 0 off (the default), 1 on. This port's own key `zc.ovf`, written only
+    /// while it is 1.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub contact_overflow: u8,
+    /// The named time zone the on-device screen shows times in (on-device UI builds): an id of
+    /// the screen's zone list, 0 for none, which is the manual offset `tz_offset`. A node
+    /// without a screen never reads it. This port's own key `zc.tzn`, written only while it is
+    /// not 0; `set tz.offset` sets it back to 0, so the offset the phone app sets applies.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub tz_zone: u8,
 }
 
 /// Bit 0 of [`NodePrefs::dmg`]: damaged-packet recovery is on.
@@ -451,6 +491,10 @@ impl NodePrefs {
         gps_first_fix: 0,
         cad_ceiling: 0,
         twin_guard: 0,
+        fwd_filter: 0,
+        rad_on: 0,
+        rad_duty: 0,
+        req_limit: 0,
         ble_name: [0; 32],
         sf: 0,
         cr: 0,
@@ -529,6 +573,10 @@ impl NodePrefs {
         bridge_channel: 0,
         bridge_secret: [0; 16],
         dmg: 0,
+        #[cfg(any(test, feature = "ui-tap"))]
+        contact_overflow: 0,
+        #[cfg(any(test, feature = "ui-tap"))]
+        tz_zone: 0,
     };
 
     /// `initNodePrefs()`: every field at ZephCore's default for `build`.
@@ -553,6 +601,10 @@ impl NodePrefs {
             gps_first_fix: -1,
             cad_ceiling: CAD_CEILING_DEFAULT_S,
             twin_guard: 1,
+            fwd_filter: 1,
+            rad_on: 0,
+            rad_duty: RC_DUTY_DEFAULT_SEC,
+            req_limit: 1,
             ble_name: [0; 32],
             sf: DEFAULT_SPREADING_FACTOR,
             cr: DEFAULT_CODING_RATE,
@@ -631,6 +683,10 @@ impl NodePrefs {
             bridge_channel: BRIDGE_DEFAULT_CHANNEL,
             bridge_secret: [0; 16],
             dmg: 0,
+            #[cfg(any(test, feature = "ui-tap"))]
+            contact_overflow: 0,
+            #[cfg(any(test, feature = "ui-tap"))]
+            tz_zone: 0,
         };
         set_cstr(&mut p.password, build.admin_password);
         set_cstr(&mut p.guest_password, build.guest_password);
@@ -816,6 +872,8 @@ impl NodePrefs {
             self.gps_first_fix = -1;
         }
         self.twin_guard = sane_bool(self.twin_guard, 1);
+        self.rad_on = sane_bool(self.rad_on, 0);
+        self.rad_duty = clamp_rad_duty(self.rad_duty);
         if !(CAD_CEILING_MIN_S..=CAD_CEILING_MAX_S).contains(&self.cad_ceiling) {
             self.cad_ceiling = CAD_CEILING_DEFAULT_S;
         }
@@ -838,6 +896,10 @@ impl NodePrefs {
         self.msg_light = sane_bool(self.msg_light, 0);
         self.ota_ap = sane_bool(self.ota_ap, 0);
         self.dmg &= DMG_ON | DMG_ALL;
+        #[cfg(any(test, feature = "ui-tap"))]
+        {
+            self.contact_overflow = sane_bool(self.contact_overflow, 0);
+        }
         self.flood_retry = self.flood_retry.min(FLOOD_RETRY_MAX);
         if self.flood_retry_wait != 0
             && !(FLOOD_RETRY_WAIT_MIN_MS..=FLOOD_RETRY_WAIT_MAX_MS).contains(&self.flood_retry_wait)
