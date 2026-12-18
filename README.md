@@ -19,7 +19,7 @@ Roles: **companion** (phone app over BLE or USB), **repeater**, **room server**,
 packet as JSON to an MQTT broker over WiFi; ZephCore-compatible; released for the XIAO ESP32-S3; see
 [docs/observer.md](docs/observer.md)). Separate **bridge repeater** images join two repeaters over
 a serial cable (RS232) or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
-ESP32-S3; the RAK3112 ones are for development and test only (see
+ESP32-S3; the RAK3112 ones too, marked Untested (see
 [docs/bridges.md](docs/bridges.md)).
 
 > [!NOTE]
@@ -34,11 +34,11 @@ ESP32-S3; the RAK3112 ones are for development and test only (see
 | Heltec Mesh Node T1 | nRF52840 | SX1262 | all five | UF2 |
 | LilyGo T-Echo | nRF52840 | SX1262 | all five | UF2 |
 | RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
-| RAK4631 WisBlock core | nRF52840 | SX1262 | all five, with RAK1901 and RAK1906 sensor support | UF2. Untested on hardware: development and test only, built but not released |
+| RAK4631 WisBlock core | nRF52840 | SX1262 | all five, with RAK1901 and RAK1906 sensor support | UF2. Untested on hardware: released, marked Untested |
 | Heltec Mesh Node T096 | nRF52840 | SX1262 + KCT8103L PA/LNA | all five | UF2 |
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five, the observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB (`espflash`) |
-| RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Development and test only: built, not released |
+| RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
 
 The RAK4631 images read WisBlock environment sensors: a RAK1901 (SHTC3: temperature, humidity) and
 a RAK1906 (BME680: temperature, humidity, pressure, altitude, gas resistance), as telemetry for

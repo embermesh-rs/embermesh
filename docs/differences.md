@@ -551,7 +551,7 @@ Worth knowing, the same as in ZephCore:
 
 ## T-Deck on-device UI
 
-The LilyGo T-Deck companion has its own chat screens (a development and test image). ZephCore
+The LilyGo T-Deck companion has its own chat screens (an untested image: released, marked Untested). ZephCore
 and upstream MeshCore have no such UI for this board in their companion firmware, so these follow
 from it:
 
@@ -907,7 +907,7 @@ What differs from ZephCore:
 
 The observer (ESP32-S3 only; setup in [observer.md](observer.md)) is compatible with ZephCore's
 observer: the same topics, JSON and credentials file (`/repeater/obs_creds`). A node moves between
-the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one is dev and test only). Deliberate differences:
+the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one too, marked Untested). Deliberate differences:
 
 1. **The node name is JSON-escaped** in `origin`: `"`, `\`, control bytes, and bytes that are not
    UTF-8 (as `\u00XX`). ZephCore copies it raw and can publish invalid JSON. Other text is copied
@@ -1131,8 +1131,7 @@ differences:
 - **RAK3401 + RAK13302 1 W**: GPS, WisBlock sensors and a display
   are not wired. System OFF draws about 249 uA, where ZephCore leaves the PA rails on (about
   9.7 mA).
-- **RAK4631 WisBlock core** (nRF52840 and SX1262): untested on hardware, built but not released
-  (development and test only). ZephCore releases it as companion and repeater only; EmberMesh
+- **RAK4631 WisBlock core** (nRF52840 and SX1262): untested on hardware, released and marked Untested. ZephCore releases it as companion and repeater only; EmberMesh
   builds all five roles. The RAK1910 GPS and an OLED display are not supported yet. The TCXO runs
   at 3.3 V, as ZephCore does (MeshCore uses a lower voltage). The stock RAK bootloader reports the
   same identity as a RAK3401, so only the board name and `--serial` tell them apart. The firmware
@@ -1218,9 +1217,8 @@ differences:
     never shows charging.
   - *BLE address.* The identity address is derived from the chip's MAC and differs from the one
     ZephCore uses, so re-pair the phone (this adds to the bond change above).
-  - *RAK3112 images* are for development and test. They are built but not released, and have no
-    companion role. Both boards have an observer image (about 1.0 MB) and the `_uplink` repeater
-    and room-server images; only the XIAO ESP32-S3 ones are released.
+  - *RAK3112 images* are released, marked Untested (little hardware testing). Both boards have an
+    observer image (about 1.0 MB) and the `_uplink` repeater and room-server images.
 
 ## Tools
 
@@ -1408,15 +1406,15 @@ you move a node.
 
 | Feature | Status |
 |---|---|
-| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release) and RAK3112 (development and test) have images |
+| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release) and RAK3112 (untested) have images |
 | ESP32-S3: battery reading | Not yet |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
-| Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3, and the RAK3112 companion (development and test only, untested on hardware). See [Companion WiFi](#companion-wifi) |
+| Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3, and the RAK3112 companion (marked Untested). See [Companion WiFi](#companion-wifi) |
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (LR1110, SX127x, STM32WL): not supported |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 (development and test only), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 (untested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3 and RAK3112 | Not supported |
 | Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
 

@@ -38,24 +38,28 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   (`t096`; nRF52840 with a KCT8103L PA, all five roles, the T1's features; released), `lilygo-tdeck`
   (`tdeck`; companion only, with the on-device UI, features `tdeck-ui` and `handheld-hotspot` (the
   on-demand WiFi and the update controller with its web upload, and the live WPA2 hotspot that a
-  local `start ota` or the device opens; a mesh contact never reaches `start ota`); development and test only,
-  `release.yml` refuses `lilygo_tdeck_*` files). The RAK3112 (the
+  local `start ota` or the device opens; a mesh contact never reaches `start ota`)).
+  Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
+  `cargo xtask list --json`): `released`, `untested` or `unreleased`. The RAK3112 (the
   module on the RAK3312 core), the RAK4631 (WisBlock core, nRF52840; all five roles with feature
-  `env-sensors`, untested on hardware) and the AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
+  `env-sensors`) and the T-Deck are `untested`: they are released and the web flasher offers them,
+  but the release notes and the flasher mark them "Untested" (not tested on hardware, or not soaked
+  yet; expect bugs), to attract testers. The AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
-  `bringup_nrf54_lr2021` dev image) are for development and test: their images are built, never
-  released (`release.yml` refuses `rak4631_*` files), until soaked. The LR2021 carrier's Semtech PRAM patch (`em-radio/src/lr2021/pram.rs`) is under the Clear BSD licence, which grants no patent licence; that is accepted as a known limitation. Roles: `companion`, `repeater`, `room-server`, `sensor`,
+  `bringup_nrf54_lr2021` dev image) is `unreleased`: its images are built, never released, until soaked.
+  A new board gets a status in `Board::status` and in `em_web::BOARD_STATUS` (a test keeps the two
+  equal). The LR2021 carrier's Semtech PRAM patch (`em-radio/src/lr2021/pram.rs`) is under the Clear BSD licence, which grants no patent licence; that is accepted as a known limitation. Roles: `companion`, `repeater`, `room-server`, `sensor`,
   `kiss`, the uplink images `repeater-uplink` and `room-server-uplink` (ESP32-S3 boards only,
   feature `wifi`, about 1.1 MB; the same node role as `repeater` and `room-server`, so an OTA moves
   a node between them; released on the XIAO ESP32-S3 (`UPLINK_RELEASED` in
-  `xtask/src/table.rs`), the RAK3112 ones are dev and test only), and `observer` (ESP32-S3 boards only, feature `wifi`; released on the XIAO ESP32-S3 (`OBSERVER_RELEASED`
-  in `xtask/src/table.rs`), the RAK3112 one is dev and test only; about 1.0 MB), and the bridge repeaters
+  `xtask/src/table.rs`), the RAK3112 ones too, marked untested), and `observer` (ESP32-S3 boards only, feature `wifi`; released on the XIAO ESP32-S3 (`OBSERVER_RELEASED`
+  in `xtask/src/table.rs`), the RAK3112 one too, marked untested; about 1.0 MB), and the bridge repeaters
   `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, XIAO ESP32-S3, RAK3112; feature `rs232-bridge`)
   and `repeater-bridge-espnow` (ESP32-S3 boards; feature `espnow-bridge`), the same node role as
-  `repeater`, released on the XIAO nRF52840, RAK3401 and XIAO ESP32-S3 (`BRIDGE_RELEASED` in
-  `xtask/src/table.rs`); the RAK3112 ones are dev and test only; `bringup` and
+  `repeater`. They are enabled in the image table (`BRIDGE_RELEASED` in `xtask/src/table.rs`) but
+  not yet collected into releases; build them yourself. `bringup` and
   `p256-selftest` are debug-only and never shipped. The RAK3112 has a `companion` too (BLE and the
-  companion's WiFi, the XIAO's image on the other board; dev and test only). The RAK3112 `repeater`,
+  companion's WiFi, the XIAO's image on the other board; released, marked untested). The RAK3112 `repeater`,
   `room-server` and `sensor` images have automatic light sleep (feature `light-sleep`, gated by
   `powersaving`, on by default for a new repeater or room server; the XIAO's get it after the RAK3112 soak; `docs/differences.md`). `maint` and `wipe` are nRF52840 tool images (never
   nodes, published only in the tools bundle); `wipe` erases identity, contacts and bonds on boot, so
@@ -270,8 +274,8 @@ A mistake here can brick a board or flash someone else's.
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112, RAK4631 and LilyGo T-Deck images are for development and test. Do not publish them.
-  The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
+- RAK3112, RAK4631 and LilyGo T-Deck images are released, marked Untested (`Board::status`). Only
+  the AB Labs LR2021 carrier is unreleased: do not publish its images. The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
   feature `ui-stress`) never goes on a node the user uses.
 - `start dfu` and the fault console's `dfu` leave an ESP32-S3 in its ROM loader. Press EN/RESET or
   power-cycle the board, or run an xtask flash or reset, which clears it. `poweroff` on the RAK3112

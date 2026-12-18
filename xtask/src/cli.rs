@@ -9,7 +9,7 @@ usage: cargo xtask <command>
   build <board> <role> [--dev] [--target-kib N] [--fail-kib N]
   build all [--bringup] [--p256-selftest] [--bringup-nrf54] [--p256-selftest-nrf54]
             [--no-esp] [--target-kib N] [--fail-kib N]
-  list
+  list [--json]
   menu
   flash <board> <role> [--dev] [--serial <SERIAL>] [--erase-data --backup <dir> | --backup <dir>]
   flash <board> --image <elf> [--serial <SERIAL>] [--erase-data] [--backup <dir>]
@@ -116,8 +116,9 @@ this tool does not know.";
 pub enum Command {
     /// Build images.
     Build(BuildArgs),
-    /// Print the table.
-    List,
+    /// Print the table; `json` prints it as one JSON document (for the release scripts and the
+    /// web flasher).
+    List { json: bool },
     /// The interactive build-and-flash menu.
     Menu,
     /// Flash one image.
@@ -339,9 +340,13 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
     };
     match cmd.as_str() {
         "help" | "--help" | "-h" => Ok(Command::Help),
-        "list" => match it.next() {
-            None => Ok(Command::List),
-            Some(a) => Err(format!("list takes no arguments, got `{a}`")),
+        "list" => match it.next().as_deref() {
+            None => Ok(Command::List { json: false }),
+            Some("--json") => match it.next() {
+                None => Ok(Command::List { json: true }),
+                Some(a) => Err(format!("list takes only `--json`, got `{a}`")),
+            },
+            Some(a) => Err(format!("list takes only `--json`, got `{a}`")),
         },
         "menu" => match it.next() {
             None => Ok(Command::Menu),
@@ -1110,8 +1115,11 @@ mod tests {
 
     #[test]
     fn list_takes_nothing() {
-        assert_eq!(p("list"), Ok(Command::List));
+        assert_eq!(p("list"), Ok(Command::List { json: false }));
+        assert_eq!(p("list --json"), Ok(Command::List { json: true }));
         assert!(p("list x").is_err());
+        assert!(p("list --json x").is_err());
+        assert!(p("list --json --json").is_err());
     }
 
     #[test]

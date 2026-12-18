@@ -11,7 +11,7 @@ This page is for people who set up an observer and for contributors. The command
 ## What you need
 
 - An ESP32-S3 board with a LoRa radio: the Seeed XIAO ESP32-S3 + Wio-SX1262, or the RAK3112
-  (development and test only).
+  (released, marked untested).
 - A WiFi network (WPA2-PSK or open) that can reach your MQTT broker. The node also asks
   `pool.ntp.org` for the time over UDP port 123.
 - An MQTT broker. Plain MQTT or TLS 1.2 both work. For a broker with a password, use TLS.
@@ -22,8 +22,7 @@ The observer image is about 1.0 MB, much larger than the other ESP32-S3 roles, b
 the WiFi driver, the TCP/IP stack and the TLS library. It has no BLE: there is no phone app and no
 pairing.
 
-The XIAO ESP32-S3 observer image is part of the release assets (the RAK3112 observer is dev and test
-only). To build one yourself instead (to update it later without
+The XIAO ESP32-S3 observer image is part of the release assets (so is the RAK3112 observer, marked Untested). To build one yourself instead (to update it later without
 a cable, see [Update the firmware over the air](#update-the-firmware-over-the-air)):
 
 ```sh
@@ -389,7 +388,7 @@ The role is `embermesh/src/roles/observer/` (`mod.rs`, `cli.rs`, `json.rs`, `adv
 credential file is `embermesh/src/uplink.rs`. The MQTT session, backoff and SNTP codec are in
 `em-app/src/uplink/`, and the WiFi, TLS and SNTP tasks in `fw-esp/src/net/`. The image table rows
 are `xiao_esp32s3_observer` and `rak3112_observer` (feature `wifi`) in `xtask/src/table.rs`. The
-XIAO one is released (`OBSERVER_RELEASED` is true); the RAK3112 one is dev and test only.
+XIAO one is released (`OBSERVER_RELEASED` is true); the RAK3112 one is released too, marked Untested.
 
 The hardware-in-the-loop scripts are in `fw-esp/tools/hil/observer/`:
 

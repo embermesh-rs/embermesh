@@ -72,6 +72,9 @@ test("boards: the eleven boards with their windows and backup files", () => {
     ],
   );
   assert.equal(list.find((b) => b.name === "heltec-t1").ext, null);
+  assert.equal(xiao.status, "released");
+  assert.equal(list.find((b) => b.name === "rak3112").status, "untested");
+  assert.equal(list.find((b) => b.name === "ablabs-xiao-nrf54l15-lr2021").status, "unreleased");
   // The RAK4631 shares the RAK3401's windows and backup files (same bootloader and layout).
   const rak4631 = list.find((b) => b.name === "rak4631");
   const rak3401 = list.find((b) => b.name === "rak3401-1w");
