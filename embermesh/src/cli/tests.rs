@@ -3608,15 +3608,16 @@ fn ota_replies_survive_the_remote_path_with_a_request_tag() {
                 ("start ota", 1_715_770_400),
                 ("ab|start ota", 1_715_770_400),
             ] {
-                let (start, stop) = match r {
-                    OtaReply::Start(s) => (Some(s), OtaStop::NotSupported),
-                    OtaReply::Stop(s) => (None, s),
+                let (start, stop) = match &r {
+                    OtaReply::Start(s) => (Some(s.clone()), OtaStop::NotSupported),
+                    OtaReply::Stop(s) => (None, s.clone()),
                 };
+                let is_start = start.is_some();
                 let mut m = mk();
                 m.caps.dfu = DfuSupport::Esp32S3;
                 m.ota = start;
                 m.ota_stop = stop;
-                let cmd = if start.is_none() {
+                let cmd = if !is_start {
                     cmd.replace("start", "stop")
                 } else {
                     cmd.to_string()
