@@ -39,7 +39,7 @@ ESP32-S3; the RAK3112 ones too, marked Untested (see
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five, the observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB (`espflash`) |
 | RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
-| Heltec WiFi LoRa 32 V3 | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested; its USB port is a CP2102 bridge that `cargo xtask` cannot flash yet |
+| Heltec WiFi LoRa 32 V3 | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested; its USB port is a CP2102 bridge: `cargo xtask` needs `--port` besides `--serial` |
 | Heltec WiFi LoRa 32 V4 | ESP32-S3 | SX1262 + PA/LNA | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
 | Heltec WiFi LoRa 32 V4-R8 | ESP32-S3 | SX1262 + KCT8103L PA/LNA | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
 

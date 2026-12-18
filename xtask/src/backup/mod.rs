@@ -37,6 +37,8 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
             "{verb} for {board} is not implemented yet"
         )));
     }
+    // `--port` is for the Heltec V3 alone, which needs it.
+    esp32s3::check_port_arg(board, cmd.serial(), cmd.port())?;
     // Only a chip with a backend gets past here, whatever `implemented` says.
     match layout(board).chip {
         layout::NRF54L15 => run_nrf54(root, board, cmd),
@@ -136,6 +138,8 @@ pub struct Foreign<'a> {
     pub board: Board,
     /// Board serial (nRF52840), probe selector (nRF54L15) or MAC (ESP32-S3).
     pub serial: &'a str,
+    /// `--port`: the by-id port of a board behind a USB-UART bridge (the Heltec V3).
+    pub port: Option<&'a Path>,
     /// The board's rules.
     pub spec: &'static em_flashrules::BoardSpec,
     /// The image, already judged once without node facts.
@@ -160,6 +164,7 @@ pub fn flash_foreign(
     first: &em_flashrules::Verdict,
     announce: &mut dyn FnMut(&em_flashrules::Verdict) -> Result<()>,
 ) -> Result<()> {
+    esp32s3::check_port_arg(f.board, Some(f.serial), f.port)?;
     match layout(f.board).chip {
         layout::NRF54L15 => {
             nrf54::require_serial(f.board, Some(f.serial))?;
@@ -183,7 +188,7 @@ pub fn flash_foreign(
                 given: f.given,
                 backup: f.backup,
             };
-            esp32s3::flash_foreign(f.board, f.serial, &run, announce)
+            esp32s3::flash_foreign(f.board, f.serial, f.port, &run, announce)
         }
         chip => Err(Error::from(format!(
             "flash --foreign for {} ({chip}) has no backend",
@@ -270,6 +275,7 @@ mod tests {
         let opts = esp32s3::FlashOpts {
             erase_data: true,
             backup: None,
+            port: None,
         };
         for board in [Board::Xiao, Board::Rak3401, Board::Xiao54] {
             let e = flash_elf(Path::new("/"), board, Path::new("a.elf"), None, &opts)

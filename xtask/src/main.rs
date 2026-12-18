@@ -382,6 +382,7 @@ fn dispatch() -> Result<()> {
             let esp = backup::esp32s3::FlashOpts {
                 erase_data: a.erase_data,
                 backup: a.backup.as_deref(),
+                port: a.port.as_deref(),
             };
             backup::flash_elf(&root(), a.board, &a.elf, a.serial.as_deref(), &esp)?;
         }

@@ -251,6 +251,7 @@ pub fn args_for(plan: &Plan) -> (BuildArgs, FlashArgs) {
             image: plan.image,
             dev: plan.dev,
             serial: Some(plan.cand.value.clone()),
+            port: None,
             erase_data: false,
             backup: None,
             dmg_test: false,

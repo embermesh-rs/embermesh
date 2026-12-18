@@ -119,7 +119,7 @@ pub const LILYGO_TDECK: Layout = Layout {
 };
 
 /// The Heltec WiFi LoRa 32 V3 (8 MB flash): the XIAO ESP32-S3's partition table. Its USB port is
-/// a CP2102 UART bridge, which xtask does not drive yet (see `esp32s3::check_supported_port`).
+/// a CP2102 UART bridge, reached with `--port` (see `esp32s3::needs_port`).
 pub const HELTEC_V3: Layout = Layout {
     board: Board::HeltecV3,
     chip: ESP32S3,

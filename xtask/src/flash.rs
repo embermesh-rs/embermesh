@@ -234,6 +234,7 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
     let esp = FlashOpts {
         erase_data: args.erase_data,
         backup: args.backup.as_deref(),
+        port: args.port.as_deref(),
     };
     esp.check_board(img.board)?;
     if img.role == Role::Wipe {
@@ -490,7 +491,7 @@ struct ForeignReport<'a> {
     spec: &'static em_flashrules::BoardSpec,
     /// The node as the user named it, normalised (MAC, board serial or probe).
     node: String,
-    /// The `--serial` value for the restore command.
+    /// The `--serial` value for the restore command (with `--port` where the board needs one).
     serial: &'a str,
     backup: &'a Path,
 }
@@ -600,17 +601,23 @@ pub fn flash_foreign(root: &Path, args: &crate::cli::FlashForeignArgs) -> Result
         em_flashrules::Chip::Nrf52840 => format!("node {}", args.serial.to_ascii_uppercase()),
         em_flashrules::Chip::Nrf54l15 => format!("probe {}", args.serial),
     };
+    // The restore command names the bridge port too (the Heltec V3).
+    let restore_target = match &args.port {
+        Some(p) => format!("{} --port {}", args.serial, p.display()),
+        None => args.serial.clone(),
+    };
     let report = ForeignReport {
         file: &args.file,
         image: &image,
         spec,
         node,
-        serial: &args.serial,
+        serial: &restore_target,
         backup: &args.backup,
     };
     let f = crate::backup::Foreign {
         board: args.board,
         serial: &args.serial,
+        port: args.port.as_deref(),
         spec,
         image: crate::backup::ForeignImage {
             bytes: &image,
@@ -645,6 +652,7 @@ mod tests {
                 image: crate::table::find(board, crate::table::Role::Wipe).unwrap(),
                 dev: false,
                 serial: Some("ABC".into()),
+                port: None,
                 erase_data: false,
                 backup: None,
                 dmg_test: false,
@@ -666,6 +674,7 @@ mod tests {
             image: crate::table::find(board, crate::table::Role::Repeater).unwrap(),
             dev: false,
             serial: serial.map(String::from),
+            port: None,
             erase_data: false,
             backup: None,
             dmg_test: false,
@@ -838,6 +847,7 @@ mod tests {
             board,
             file: file.to_path_buf(),
             serial: "AA:BB:CC:DD:EE:FF".into(),
+            port: None,
             backup: PathBuf::from("/nonexistent-backup"),
             replace_bootloader: rb,
             image_for,

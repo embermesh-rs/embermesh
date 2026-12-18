@@ -720,6 +720,29 @@ ZephCore XIAO companion uses the native USB port instead. **Hold the BOOT button
 board in** (or send `start dfu` on its console). The ROM loader then shows the port, and you run the
 command again.
 
+#### Heltec WiFi LoRa 32 V3 (`heltec-v3`, CP2102 port)
+
+The V3 has no USB-Serial-JTAG port: its USB connector goes through a CP2102 USB-UART bridge, whose
+`/dev/serial/by-id` name carries no MAC. Give both `--serial` (the MAC) and `--port` (the bridge's
+by-id path); `--port` is refused for every other board.
+
+```sh
+ls /dev/serial/by-id/
+# usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
+cargo xtask flash hv3 repeater --serial AA:BB:CC:DD:EE:FF \
+  --port /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
+```
+
+xtask opens only that port (opening a bridge's port resets the board behind it, so it never lists
+or tries others). It must be a CP210x name in `/dev/serial/by-id` that leads to a serial device. The
+MAC is checked once the chip answers: a different MAC, flash size (the V3 has 8 MB) or PSRAM stops
+the job before anything is read or written, and the board is reset. Many CP2102s report the same USB
+serial (`0001`), so with two V3s plugged in, unplug one. Transfers run at 921600 baud.
+
+The Heltec V3, V4 and V4-R8 are also checked against the chip's eFuse: a V3 has no embedded PSRAM, a
+V4 has 2 MB quad PSRAM and a V4-R8 has 8 MB octal PSRAM. Another reading stops the job and names the
+board the chip looks like; a reading that fails only warns.
+
 ### Flash
 
 ```sh

@@ -57,6 +57,8 @@ pub enum BackupCommand {
     Backup {
         board: Board,
         serial: Option<String>,
+        /// `--port`: the by-id port of a board behind a USB-UART bridge (the Heltec V3).
+        port: Option<PathBuf>,
         dir: PathBuf,
         /// `--allow-unknown-bootloader` (nRF52840).
         allow_unknown_bootloader: bool,
@@ -65,6 +67,8 @@ pub enum BackupCommand {
     Restore {
         board: Board,
         serial: Option<String>,
+        /// `--port` (the Heltec V3).
+        port: Option<PathBuf>,
         dir: PathBuf,
         opts: RestoreOpts,
     },
@@ -72,6 +76,8 @@ pub enum BackupCommand {
     Recover {
         board: Board,
         serial: Option<String>,
+        /// `--port` (the Heltec V3).
+        port: Option<PathBuf>,
         dir: PathBuf,
         image: RecoverImage,
         /// `--clone-identity` (nRF52840 and ESP32-S3).
@@ -118,6 +124,15 @@ impl BackupCommand {
         }
     }
 
+    /// The `--port` value, if one was given.
+    pub fn port(&self) -> Option<&std::path::Path> {
+        match self {
+            BackupCommand::Backup { port, .. }
+            | BackupCommand::Restore { port, .. }
+            | BackupCommand::Recover { port, .. } => port.as_deref(),
+        }
+    }
+
     /// Sets the `--serial` value.
     pub fn set_serial(&mut self, value: String) {
         match self {
@@ -131,12 +146,14 @@ impl BackupCommand {
 /// The words of a command line, split into options and positionals.
 struct Words {
     serial: Option<String>,
+    port: Option<String>,
     positional: Vec<String>,
     flags: Vec<String>,
     values: Vec<(String, String)>,
 }
 
-/// Splits `args`. `flags` and `valued` name the options the command accepts besides `--serial`.
+/// Splits `args`. `flags` and `valued` name the options the command accepts besides `--serial`
+/// and `--port`.
 fn split(
     mut it: impl Iterator<Item = String>,
     usage: &str,
@@ -145,6 +162,7 @@ fn split(
 ) -> Result<Words, String> {
     let mut w = Words {
         serial: None,
+        port: None,
         positional: Vec::new(),
         flags: Vec::new(),
         values: Vec::new(),
@@ -154,6 +172,14 @@ fn split(
             let v = it.next().ok_or("--serial needs a value")?;
             if w.serial.replace(v).is_some() {
                 return Err("--serial given twice".into());
+            }
+        } else if a == "--port" {
+            let v = it.next().ok_or("--port needs a value")?;
+            if v.is_empty() || v.starts_with('-') {
+                return Err("--port needs a path that does not start with '-'".into());
+            }
+            if w.port.replace(v).is_some() {
+                return Err("--port given twice".into());
             }
         } else if flags.contains(&a.as_str()) {
             if w.flags.contains(&a) {
@@ -187,13 +213,24 @@ impl Words {
             .map(|(_, v)| v.as_str())
     }
 
-    /// `<board> <dir>`.
+    /// `<board> <dir>`, with `--serial` and `--port` checked against the board (see
+    /// `esp32s3::check_port_arg`).
     fn board_and_dir(&self, usage: &str) -> Result<(Board, PathBuf), String> {
         let [board, dir] = self.positional.as_slice() else {
             return Err(usage.into());
         };
         let b = Board::parse(board).ok_or_else(|| format!("unknown board `{board}`"))?;
+        crate::backup::esp32s3::check_port_arg(
+            b,
+            self.serial.as_deref(),
+            self.port.as_deref().map(std::path::Path::new),
+        )
+        .map_err(|e| e.to_string())?;
         Ok((b, dir_arg(dir)?))
+    }
+
+    fn port(&self) -> Option<PathBuf> {
+        self.port.as_ref().map(PathBuf::from)
     }
 }
 
@@ -204,11 +241,11 @@ fn dir_arg(dir: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(dir))
 }
 
-const BACKUP_USAGE: &str =
-    "usage: cargo xtask backup <board> [--serial S] <dir> [--allow-unknown-bootloader]";
-const RESTORE_USAGE: &str = "usage: cargo xtask restore <board> [--serial S] <dir> \
+const BACKUP_USAGE: &str = "usage: cargo xtask backup <board> [--serial S] [--port P] <dir> \
+     [--allow-unknown-bootloader]";
+const RESTORE_USAGE: &str = "usage: cargo xtask restore <board> [--serial S] [--port P] <dir> \
      [--app backup|none|<role> | --image <file>] [--data-only] [--safety-backup <dir>] [--clone-identity] [--allow-unknown-bootloader]";
-const RECOVER_USAGE: &str = "usage: cargo xtask recover <board> [--serial S] <dir> [--restore-full | --stock-hex] \
+const RECOVER_USAGE: &str = "usage: cargo xtask recover <board> [--serial S] [--port P] <dir> [--restore-full | --stock-hex] \
      [--clone-identity] [--allow-unknown-bootloader]";
 
 /// Parses the arguments after `backup`, `restore` or `recover`; `sub` is that word.
@@ -221,6 +258,7 @@ pub fn parse<I: IntoIterator<Item = String>>(sub: &str, args: I) -> Result<Backu
             let allow_unknown_bootloader = w.has("--allow-unknown-bootloader");
             Ok(BackupCommand::Backup {
                 board,
+                port: w.port(),
                 serial: w.serial,
                 dir,
                 allow_unknown_bootloader,
@@ -254,6 +292,7 @@ pub fn parse<I: IntoIterator<Item = String>>(sub: &str, args: I) -> Result<Backu
             }
             Ok(BackupCommand::Restore {
                 board,
+                port: w.port(),
                 serial: w.serial,
                 dir,
                 opts,
@@ -287,6 +326,7 @@ pub fn parse<I: IntoIterator<Item = String>>(sub: &str, args: I) -> Result<Backu
             );
             Ok(BackupCommand::Recover {
                 board,
+                port: w.port(),
                 serial: w.serial,
                 dir,
                 image,
@@ -313,6 +353,7 @@ mod tests {
             Ok(BackupCommand::Backup {
                 board: Board::Xiao54,
                 serial: None,
+                port: None,
                 dir: "/b/x".into(),
                 allow_unknown_bootloader: false,
             })
@@ -322,6 +363,7 @@ mod tests {
             Ok(BackupCommand::Backup {
                 board: Board::Xiao54,
                 serial: Some("2886:0066:0123ABCD".into()),
+                port: None,
                 dir: "/b/x".into(),
                 allow_unknown_bootloader: false,
             })
@@ -332,6 +374,7 @@ mod tests {
             Ok(BackupCommand::Backup {
                 board: Board::Rak3401,
                 serial: Some(_),
+                port: None,
                 ..
             })
         ));
