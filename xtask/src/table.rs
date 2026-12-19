@@ -667,8 +667,9 @@ const ESP_COMPANION_TARGET: u32 = 1248;
 /// WiFi (the V3's ESP32-S3FN8 has no PSRAM for it). Measured 1,246,640 bytes (1217.4 KiB).
 const HELTEC_V3_COMPANION_TARGET: u32 = 1218;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
-/// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,240,432 bytes (1211.4 KiB).
-const HELTEC_V4_COMPANION_TARGET: u32 = 1212;
+/// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
+/// with the transmit-start signal and the fan prefs keys every board now carries.
+const HELTEC_V4_COMPANION_TARGET: u32 = 1213;
 /// Warn target (KiB) of the Heltec V4-R8 companion: the XIAO's companion (BLE, the OTA hotspot and
 /// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
 /// switching, the eFuse PSRAM guard, the battery reading). Measured 1,282,528 bytes (1252.5 KiB),
