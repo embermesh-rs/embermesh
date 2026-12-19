@@ -442,7 +442,7 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `esp32s3` | The chip. Default. | all |
 | `stack-logs`, `quiet-logs`, `info-logs`, `verbose-logs` | The same log sets as on nRF (companions `quiet-logs`; the sensor `stack-logs,info-logs`; `VERBOSE=1` gives `verbose-logs`). | by role |
 | `warn-logs` | Compile out INFO, DEBUG and TRACE records in release builds. The console shows warnings and errors, and on every boot the version line and the reset reason (logged at WARN for this), and an OTA activation. About 7.5 KiB smaller than `info-logs` on the repeater, 9 KiB on the uplink images and the observer. Build with `VERBOSE=1` for the full log. | repeater, room server, their `_uplink` and `_bridge_*` images, observer, KISS |
-| `light-sleep` | Automatic light sleep between events, gated by the stored `powersaving` setting (esp-rtos idle hook with a wake lock the firmware holds while a reason to stay awake stands; `get pm`). See [Light sleep](differences.md#esp32-s3-light-sleep). | none yet (RAK3112 repeater, room server and sensor: released, marked untested) |
+| `light-sleep` | Automatic light sleep between events, gated by the stored `powersaving` setting (esp-rtos idle hook with a wake lock the firmware holds while a reason to stay awake stands; `get pm`). See [Light sleep](differences.md#esp32-s3-light-sleep). | XIAO ESP32-S3 and RAK3112 repeater, room server and sensor images |
 | `dev-stats` | Logs heap use and dropped USB chunks every 60 s. A companion with it uses its USB port as a console and works over BLE only. | never |
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `dmg-test` | As on nRF (the radio's `dmg-test`). A bench image: `sign` refuses it. | never |
