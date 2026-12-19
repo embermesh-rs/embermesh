@@ -412,8 +412,8 @@ run's safety backup (`<dir>.before-*`) may hold the app too.
 On any nRF52840 board, the first EmberMesh image after Meshtastic, Arduino MeshCore or another
 firmware that is not ZephCore may find that firmware's data where its internal `/lfs` volume
 starts (`0xD4000`). EmberMesh never formats data it does not recognise: the volume stays
-unmountable, nothing is saved, and the boot console prints `WARNING: storage cannot be mounted
-(another firmware's data): ...`. Flash the board's wipe image
+unmountable, nothing is saved, and the boot console prints `WARNING: storage cannot be mounted:
+...`. If the board ran other firmware, flash its wipe image
 (`<board>_WIPE-identity-and-contacts.uf2`, published in the tools bundle) once, then the node
 image. It erases identity, contacts and bonds, so back up first if you need them. A node that ran
 ZephCore keeps its volume and needs no wipe.
@@ -489,13 +489,13 @@ battery output before you flash a node image.
   `start dfu` from the repeater CLI (see [Enter the bootloader](#1-enter-the-bootloader)).
   Holding the button while you plug the cable in rarely works: the bootloader expects the
   opposite button polarity to the one the board has. The UF2 drive is labelled `T1000-E`.
-- **From Meshtastic or any other firmware: flash the wipe image once, first.** Meshtastic's app
+- **From Meshtastic or another non-ZephCore firmware: flash the wipe image once, first.** Meshtastic's app
   code still sits where EmberMesh keeps its internal `/lfs` volume, so the volume cannot be
   mounted. EmberMesh never formats data it does not recognise, so nothing is saved: the node gets
   a new identity at every boot and loses its settings. Flash
   `seeed_t1000e_WIPE-identity-and-contacts.uf2` once (it erases `/lfs` and the bond store, checks
   that they are blank and reboots into the `T1000-E` drive), then the node image. The boot
-  console says `WARNING: storage cannot be mounted (another firmware's data)` while the problem
+  console says `WARNING: storage cannot be mounted: ...` while the problem
   is there. The wipe image never touches the bootloader or UICR; back up what you want to keep
   first.
 - **Radio firmware.** The LR1110 has its own firmware. Below version `0x0303` it cannot use the

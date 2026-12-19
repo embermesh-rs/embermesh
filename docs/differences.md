@@ -125,10 +125,10 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
   EmberMesh formats only a completely blank region, or on `erase`. If it cannot read the old
   volume, it runs with a temporary identity and discards saves until you `erase`.
 - **Unmountable storage is announced at boot.** When the internal volume holds data littlefs
-  cannot mount (another firmware's, for example Meshtastic's app code where `/lfs` starts), the
+  cannot mount (another firmware's, for example Meshtastic's app code where `/lfs` starts, or damaged data), the
   companion, repeater, room server and sensor print one console line at boot: `WARNING: storage
-  cannot be mounted (another firmware's data): settings, contacts and identity will not be saved;
-  flash this board's wipe image once, then EmberMesh`. ZephCore says nothing (it formats). It is
+  cannot be mounted: settings, contacts and identity will not be saved; if this board ran other
+  firmware, flash its wipe image once (this erases the storage)`. ZephCore says nothing (it formats). It is
   a console line only: no CLI reply and no file changes. The fix is the board's wipe image, once
   ([flashing.md](flashing.md#coming-from-another-firmware)).
 - **Bonds are erased by a factory reset**, and a retry marker (`/lfs/bonderase`) makes sure an

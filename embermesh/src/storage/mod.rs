@@ -154,7 +154,7 @@ pub const DEFAULT_BLOCK_SIZE: u32 = 4096;
 
 /// The boot console warning for an internal volume that cannot be mounted
 /// ([`Storage::unmountable`]).
-pub const UNMOUNTABLE_WARNING: &str = "WARNING: storage cannot be mounted (another firmware's data): settings, contacts and identity will not be saved; flash this board's wipe image once, then EmberMesh\r\n";
+pub const UNMOUNTABLE_WARNING: &str = "WARNING: storage cannot be mounted: settings, contacts and identity will not be saved; if this board ran other firmware, flash its wipe image once (this erases the storage)\r\n";
 
 /// Prints [`UNMOUNTABLE_WARNING`] on `console` when `storage` cannot be mounted.
 pub(crate) fn warn_unmountable<S: Storage>(storage: &S, console: &mut dyn crate::link::Console) {
