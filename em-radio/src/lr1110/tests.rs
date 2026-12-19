@@ -935,6 +935,7 @@ fn busy_stuck_in_configure_restores_once() {
     f.borrow_mut().busy_stuck = true;
     assert_eq!(block_on(d.configure(&modem())), Err(Error::BusyTimeout));
     assert_eq!(f.borrow().reset_log, [false, true, false, true]);
+    // The failed restore leaves the driver unconfigured.
     assert_eq!(block_on(d.start_rx_continuous()), Err(Error::NotConfigured));
 }
 
@@ -975,9 +976,84 @@ fn rx_entry_is_retried_once_when_the_chip_is_not_in_rx() {
     want.extend(rx_entry());
     want.push(c(&STANDBY));
     want.extend(rx_programme());
-    want.extend([c(&CLEAR_ALL), c(&ACP), c(&SET_RX_CONT)]);
+    want.extend([c(&CLEAR_ALL), c(&ACP), c(&SET_RX_CONT), Frame::Status]);
     assert_eq!(seq(&f), want);
     assert_eq!(f.borrow().mode, 4);
+}
+
+#[test]
+fn rx_entry_that_fails_twice_is_an_error() {
+    let f = Fake::lr1110();
+    let mut d = ready(&f);
+    f.borrow_mut().rx_entry_fails = 2;
+    assert_eq!(block_on(d.start_rx_continuous()), Err(Error::NotReceiving));
+    assert_ne!(d.mode, Mode::Rx);
+    assert_eq!(f.borrow().count(SET_RX), 2);
+}
+
+#[test]
+fn an_error_word_read_that_is_not_data_is_refused_and_not_cleared() {
+    let f = Fake::lr1110();
+    let mut d = ready(&f);
+    f.borrow_mut().errors = 0x0008;
+    f.borrow_mut().stale_op = Some(GET_ERRORS);
+    raise(&f, IRQ_ERROR);
+    f.borrow_mut().log.clear();
+    assert!(matches!(
+        block_on(d.take_irq()),
+        Err(Error::BadResponse { .. })
+    ));
+    assert_eq!(d.last_errors(), 0);
+    assert_eq!(f.borrow().count(CLEAR_ERRORS), 0);
+    assert_eq!(f.borrow().errors, 0x0008);
+
+    // The same in the init sequence: the latched word stays.
+    let f = Fake::lr1110();
+    let mut d = probed(&f);
+    f.borrow_mut().stale_op = Some(GET_ERRORS);
+    let hw = HW;
+    assert!(matches!(
+        block_on(d.init(&hw)),
+        Err(Error::BadResponse { .. })
+    ));
+    assert_eq!(f.borrow().count(CLEAR_ERRORS), 0);
+}
+
+#[test]
+fn an_rssi_read_that_is_not_data_is_refused() {
+    let f = Fake::lr1110();
+    let mut d = receiving(&f);
+    f.borrow_mut().rssi = 0x50;
+    assert!(block_on(d.rssi_inst()).is_ok());
+    f.borrow_mut().stale_op = Some(GET_RSSI_INST);
+    assert!(matches!(
+        block_on(d.rssi_inst()),
+        Err(Error::BadResponse { .. })
+    ));
+}
+
+#[test]
+fn a_failed_restore_is_retried_by_the_next_configure() {
+    let f = Fake::lr1110();
+    let mut d = initialised(&f);
+    {
+        let mut fk = f.borrow_mut();
+        fk.busy_stuck = true;
+        fk.busy_clears_on_reset = true;
+        // The init sequence after the reset cannot read its error word.
+        fk.stale_op = Some(GET_ERRORS);
+    }
+    assert!(matches!(
+        block_on(d.configure(&modem())),
+        Err(Error::BadResponse { .. })
+    ));
+    // Unconfigured, but still probed and initialised: the next configure
+    // (the service's recovery) tries the restore again.
+    assert!(d.version().is_some() && d.cfg.is_none());
+    assert_eq!(block_on(d.start_rx_continuous()), Err(Error::NotConfigured));
+    f.borrow_mut().stale_op = None;
+    block_on(d.configure(&modem())).unwrap();
+    block_on(d.start_rx_continuous()).unwrap();
 }
 
 #[test]

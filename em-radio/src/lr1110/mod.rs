@@ -191,6 +191,14 @@ pub enum Error<S> {
     /// A GetStatus read came back all ones (stat1 0xFF, IRQ word
     /// 0xFFFFFFFF): MISO floating high, not a chip. Never acted on.
     BusFault,
+    /// SetRx was issued twice and the chip still reports it is not in RX.
+    NotReceiving,
+    /// A read command's answer was not CMD_DATA (stat1 of the answer): the
+    /// window carried the status stream, not the data. Never decoded.
+    BadResponse {
+        /// Stat1 of the answer.
+        stat1: u8,
+    },
 }
 
 /// Which chip DIOs drive the board's RF switch, and when.
@@ -472,7 +480,10 @@ where
 
     async fn get_errors(&mut self) -> Res<u16, SPI::Error> {
         let mut b = [0u8; 2];
-        self.read(GET_ERRORS, &[], &mut b).await?;
+        let stat1 = self.read(GET_ERRORS, &[], &mut b).await?;
+        if tables::cmd_status(stat1) != CMD_STATUS_DATA {
+            return Err(Error::BadResponse { stat1 });
+        }
         Ok(u16::from_be_bytes(b))
     }
 
@@ -611,6 +622,13 @@ where
     /// Hardware restore of a chip whose BUSY stuck (ZephCore
     /// `lr11xx_hardware_reset`): reset, identify, the init sequence.
     async fn restore(&mut self, hw: &LoraHwCaps) -> Res<(), SPI::Error> {
+        // Forget the configuration first: a restore that fails part way leaves
+        // the driver unconfigured (no RX, TX or CAD), not half set up. The
+        // probe and init state stay, so the next `configure` (the service's
+        // recovery) tries the restore again instead of leaving the radio
+        // dead until a reboot (the service never probes again).
+        self.cfg = None;
+        self.mode = Mode::Unknown;
         let v = self.identify().await?;
         self.version = Some(v);
         self.init_chip(hw).await
@@ -650,6 +668,12 @@ where
             self.apply_modem(cfg, false).await?;
             self.clear_irq_raw(IRQ_ALL).await?;
             self.set_rx(RX_CONTINUOUS).await?;
+            let st = self.get_status().await?;
+            if tables::chip_mode(st.stat2) != CHIP_MODE_RX {
+                // Not receiving: do not leave the driver claiming RX.
+                self.mode = Mode::Unknown;
+                return Err(Error::NotReceiving);
+            }
         }
         Ok(())
     }
@@ -1034,7 +1058,10 @@ where
     async fn rssi_inst(&mut self) -> Result<i16, Self::Error> {
         self.ensure_probed()?;
         let mut b = [0u8; 1];
-        self.read(GET_RSSI_INST, &[], &mut b).await?;
+        let stat1 = self.read(GET_RSSI_INST, &[], &mut b).await?;
+        if tables::cmd_status(stat1) != CMD_STATUS_DATA {
+            return Err(Error::BadResponse { stat1 });
+        }
         Ok(tables::rssi_dbm(b[0]))
     }
 
