@@ -152,6 +152,17 @@ pub struct FreeBlocks {
 /// Block size of a volume that does not say ([`Storage::block_size`]).
 pub const DEFAULT_BLOCK_SIZE: u32 = 4096;
 
+/// The boot console warning for an internal volume that cannot be mounted
+/// ([`Storage::unmountable`]).
+pub const UNMOUNTABLE_WARNING: &str = "WARNING: storage cannot be mounted (another firmware's data): settings, contacts and identity will not be saved; flash this board's wipe image once, then EmberMesh\r\n";
+
+/// Prints [`UNMOUNTABLE_WARNING`] on `console` when `storage` cannot be mounted.
+pub(crate) fn warn_unmountable<S: Storage>(storage: &S, console: &mut dyn crate::link::Console) {
+    if storage.unmountable() {
+        console.write(UNMOUNTABLE_WARNING.as_bytes());
+    }
+}
+
 /// A file store with ZephCore's `/lfs` semantics.
 ///
 /// The futures are not required to be `Send`: embedded executors run them on one core.
@@ -259,6 +270,13 @@ pub trait Storage {
         false
     }
 
+    /// Whether the internal volume holds another firmware's data that cannot be mounted, so
+    /// every read misses and every write is discarded (and is never formatted on its own). The
+    /// roles print [`UNMOUNTABLE_WARNING`] at boot when this is true. The default is `false`.
+    fn unmountable(&self) -> bool {
+        false
+    }
+
     /// Used and total space of the volume.
     ///
     /// # Errors
@@ -341,6 +359,10 @@ impl<T: Storage> Storage for &mut T {
 
     fn block_size(&self, path: &str) -> u32 {
         (**self).block_size(path)
+    }
+
+    fn unmountable(&self) -> bool {
+        (**self).unmountable()
     }
 
     async fn usage(&mut self) -> Result<StorageUsage, StoreError> {

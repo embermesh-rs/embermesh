@@ -1475,6 +1475,7 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
         sys: &mut Sys<'_>,
         id_rng: &mut dyn CryptoRng,
     ) -> Result<BootReport, StoreError> {
+        crate::storage::warn_unmountable(&*storage, &mut *sys.console);
         let mut store = CompanionStore::new(&mut *storage, cfg.build);
 
         // The prefs are loaded straight into the handler.

@@ -59,6 +59,8 @@ pub struct RamStorage<const FILES: usize = 12, const CAP: usize = 6144> {
     /// Path for which [`Storage::atomic_replace_preferred`] answers true (empty: every path).
     /// `None` (the default) models a volume that cannot hold two copies.
     pub atomic_preferred: Option<&'static str>,
+    /// Answer of [`Storage::unmountable`]: models a volume holding another firmware's data.
+    pub unmountable: bool,
 }
 
 impl<const FILES: usize, const CAP: usize> Default for RamStorage<FILES, CAP> {
@@ -93,6 +95,7 @@ impl<const FILES: usize, const CAP: usize> RamStorage<FILES, CAP> {
             cut_at_op: None,
             formats: 0,
             atomic_preferred: None,
+            unmountable: false,
         }
     }
 
@@ -145,6 +148,10 @@ impl<const FILES: usize, const CAP: usize> RamStorage<FILES, CAP> {
 }
 
 impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
+    fn unmountable(&self) -> bool {
+        self.unmountable
+    }
+
     async fn read(&mut self, path: &str, offset: u32, buf: &mut [u8]) -> Result<usize, StoreError> {
         if self.fail_reads {
             return Err(StoreError::Io);

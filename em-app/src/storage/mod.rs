@@ -920,6 +920,13 @@ impl<I: BlockDevice, E: BlockDevice> LfsStore<I, E> {
 }
 
 impl<I: BlockDevice, E: BlockDevice> Storage for LfsStore<I, E> {
+    fn unmountable(&self) -> bool {
+        matches!(
+            self.internal.health,
+            VolumeHealth::Degraded(DegradedWhy::Unmountable(_))
+        )
+    }
+
     async fn read(&mut self, path: &str, offset: u32, buf: &mut [u8]) -> Result<usize, StoreError> {
         on_slot!(self, path, s => s.read(path, offset, buf))
     }

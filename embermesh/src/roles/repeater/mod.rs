@@ -720,6 +720,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> BootInPlace<S> for Repe
         sys: &mut Sys<'_>,
         id_rng: &mut dyn CryptoRng,
     ) -> Result<BootReport, StoreError> {
+        crate::storage::warn_unmountable(&*storage, &mut *sys.console);
         let mut store =
             ServerStore::new(&mut *storage, cfg.build).with_json::<bridge::BridgeJson<B>>();
         let (id, source) = boot_server_identity(&mut store, &mut *id_rng).await?;

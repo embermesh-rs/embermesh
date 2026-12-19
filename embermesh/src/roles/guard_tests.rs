@@ -803,3 +803,49 @@ mod cad_duty {
         Rd::new()
     ));
 }
+
+#[test]
+fn an_unmountable_volume_is_warned_about_in_every_role() {
+    use crate::storage::UNMOUNTABLE_WARNING;
+    let unmountable = || {
+        let mut s = Store::new();
+        s.unmountable = true;
+        s
+    };
+    let outputs = [
+        Rep::boot(RepeaterRole::blank(Rd::new()), unmountable())
+            .rig
+            .console
+            .output_str()
+            .to_string(),
+        Room::boot(RoomServerRole::blank(Rd::new()), unmountable())
+            .rig
+            .console
+            .output_str()
+            .to_string(),
+        Sens::boot(SensorRole::blank(Rd::new()), unmountable())
+            .rig
+            .console
+            .output_str()
+            .to_string(),
+        Comp::boot(CompanionRole::<Rd, 24, 4>::blank(Rd::new()), unmountable())
+            .rig
+            .console
+            .output_str()
+            .to_string(),
+    ];
+    for out in outputs {
+        assert!(out.contains(UNMOUNTABLE_WARNING), "{out:?}");
+        // One line, in the style of the other boot warnings.
+        assert_eq!(UNMOUNTABLE_WARNING.matches('\n').count(), 1);
+        assert!(UNMOUNTABLE_WARNING.ends_with("\r\n"));
+    }
+}
+
+#[test]
+fn a_mountable_volume_prints_no_storage_warning() {
+    let n: Rep = Booted::boot(RepeaterRole::blank(Rd::new()), Store::new());
+    assert!(!n.rig.console.output_str().contains("storage cannot"));
+    let n: Comp = Booted::boot(CompanionRole::<Rd, 24, 4>::blank(Rd::new()), Store::new());
+    assert!(!n.rig.console.output_str().contains("storage cannot"));
+}

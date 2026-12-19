@@ -447,6 +447,7 @@ impl<R: Radio, S: Storage> BootInPlace<S> for SensorRole<R> {
         sys: &mut Sys<'_>,
         id_rng: &mut dyn CryptoRng,
     ) -> Result<BootReport, StoreError> {
+        crate::storage::warn_unmountable(&*storage, &mut *sys.console);
         let mut store = ServerStore::new(&mut *storage, cfg.build);
         let (id, source) = boot_server_identity(&mut store, &mut *id_rng).await?;
 

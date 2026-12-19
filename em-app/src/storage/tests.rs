@@ -1515,3 +1515,31 @@ fn moving_chunks_to_ext_power_cut_sweep() {
         }
     });
 }
+
+#[test]
+fn only_an_unmountable_internal_volume_reports_unmountable() {
+    let mut junk = Int::new();
+    junk.as_mut_slice()[5000] = 0x42;
+    let (s, _) = LfsStore::<Int, NoExt>::open(junk, None);
+    assert!(s.unmountable());
+    // Blank (formatted), and already mounted: not.
+    let (s, _) = open_int();
+    assert!(!s.unmountable());
+    let (s, _) = LfsStore::<Int, NoExt>::open(volume_with(V20, &[]), None);
+    assert!(!s.unmountable());
+    // A bad external volume does not count: the internal one holds the identity.
+    let mut bad_ext = Ext::new();
+    bad_ext.as_mut_slice()[5000] = 0x42;
+    let (s, _) = LfsStore::<Int, Ext>::open(Int::new(), Some(bad_ext));
+    assert!(!s.unmountable());
+}
+
+#[test]
+fn a_format_clears_the_unmountable_state() {
+    let mut junk = Int::new();
+    junk.as_mut_slice()[5000] = 0x42;
+    let (mut s, _) = LfsStore::<Int, NoExt>::open(junk, None);
+    assert!(s.unmountable());
+    block_on(s.format()).unwrap();
+    assert!(!s.unmountable());
+}
