@@ -27,7 +27,7 @@
 
 use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
 use esp_hal::delay::Delay;
-use esp_hal::gpio::{Level, Output, OutputConfig};
+use esp_hal::gpio::{AnyPin, Level, Output, OutputConfig};
 use heapless::Vec;
 
 use crate::board::{
@@ -110,6 +110,18 @@ impl BoardDef for LilygoTbeam1w {
         // The SD card deselected for the whole run (held high in deep sleep too).
         let mut parked = Vec::new();
         park(&mut parked, p.GPIO10.into(), Level::High);
+        // RXEN (the LNA control) driven low before the radio's supply comes up, so the pad never
+        // floats. The radio driver later takes the pin over and raises it while receiving.
+        let rxen: AnyPin<'static> = p.GPIO21.into();
+        // SAFETY: the copy only drives the pad low here, and is gone (esp-hal's `Output` has no
+        // `Drop`: the pad stays driven) before the radio driver gets `rxen` in `LoraPins`; no
+        // other user of GPIO21 runs in between.
+        #[allow(unsafe_code)]
+        let _rxen_low = Output::new(
+            unsafe { rxen.clone_unchecked() },
+            Level::Low,
+            OutputConfig::default(),
+        );
         // The radio's supply on. Not parked: a parked pin is held at its run level in deep sleep,
         // and this one goes low there (`off_pins`). esp-hal's `Output` has no `Drop`, so the pin
         // stays driven after the driver goes.
@@ -127,7 +139,7 @@ impl BoardDef for LilygoTbeam1w {
             busy: p.GPIO38.into(),
             dio1: p.GPIO1.into(),
             // The radio driver creates it low and raises it while receiving.
-            rx_en: Some(p.GPIO21.into()),
+            rx_en: Some(rxen),
             tx_en: None,
             lna_bypass: None,
         };

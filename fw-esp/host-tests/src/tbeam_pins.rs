@@ -47,6 +47,19 @@ fn the_octal_psram_pins_are_never_driven() {
 }
 
 #[test]
+fn rxen_is_driven_low_before_the_radio_supply_comes_up() {
+    let code = code(BOARD);
+    let low = code
+        .find("unsafe { rxen.clone_unchecked() },\n            Level::Low")
+        .expect("RXEN driven low in take()");
+    let supply = code
+        .find("Output::new(p.GPIO40, Level::High")
+        .expect("the radio supply");
+    assert!(low < supply);
+    assert!(code.contains("rx_en: Some(rxen)"));
+}
+
+#[test]
 fn the_named_pins_are_where_the_board_takes_them() {
     let code = code(BOARD);
     for (pin, what) in [
@@ -57,7 +70,7 @@ fn the_named_pins_are_where_the_board_takes_them() {
             SD_CS_GPIO,
             "park(&mut parked, p.GPIO10.into(), Level::High)",
         ),
-        (RXEN_GPIO, "rx_en: Some(p.GPIO21.into())"),
+        (RXEN_GPIO, "let rxen: AnyPin<'static> = p.GPIO21.into()"),
         (LORA_NRESET_GPIO, "reset: p.GPIO3.into()"),
         (NTC_GPIO, "FanHw::new(fan_out, p.GPIO14)"),
         (BATTERY_GPIO, "BatteryHw::new_gpio4(p.GPIO4)"),
