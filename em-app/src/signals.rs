@@ -65,6 +65,14 @@ pub static TX_LED: AtomicBool = AtomicBool::new(false);
 /// Signalled whenever [`TX_LED`] changes, so an LED task can await instead of polling.
 pub static TX_LED_CHANGED: Signal<Cs, ()> = Signal::new();
 
+/// Transmissions started since boot (wrapping): a board task that must see every transmission,
+/// even one that started and ended before it ran (the T-Beam 1W's fan), compares it with the
+/// count it last saw.
+pub static TX_STARTS: AtomicU32 = AtomicU32::new(0);
+
+/// Signalled with [`TX_LED_CHANGED`], for a second waiter (a board's fan task; one waiter).
+pub static TX_BOARD_CHANGED: Signal<Cs, ()> = Signal::new();
+
 impl RadioWake for MeshSignals {
     /// `RX` raises `LORA_RX`; `TX_START` lights [`TX_LED`] (no mesh event); `TX_DONE` clears
     /// it and raises `TX_DONE`. When both arrive together the transmission is over, so the LED
@@ -76,14 +84,17 @@ impl RadioWake for MeshSignals {
         if ev.contains(RadioEvent::TX_START) {
             #[cfg(feature = "usb-trace")]
             crate::trace::line(format_args!("RADIO tx start"));
+            TX_STARTS.fetch_add(1, Ordering::Relaxed);
             TX_LED.store(true, Ordering::Relaxed);
             TX_LED_CHANGED.signal(());
+            TX_BOARD_CHANGED.signal(());
         }
         if ev.contains(RadioEvent::TX_DONE) {
             #[cfg(feature = "usb-trace")]
             crate::trace::line(format_args!("RADIO tx done"));
             TX_LED.store(false, Ordering::Relaxed);
             TX_LED_CHANGED.signal(());
+            TX_BOARD_CHANGED.signal(());
             self.raise(MeshEvent::TX_DONE);
         }
     }
@@ -253,13 +264,21 @@ mod tests {
         TX_LED.store(false, Ordering::Relaxed);
         s.wake(RadioEvent::RX);
         assert_eq!(s.take(), MeshEvent::LORA_RX);
-        // TX_START lights the LED and wakes nobody.
+        // TX_START lights the LED, counts the transmission, signals the board's waiter and
+        // wakes nobody.
         TX_LED_CHANGED.reset();
+        TX_BOARD_CHANGED.reset();
+        let starts = TX_STARTS.load(Ordering::Relaxed);
         s.wake(RadioEvent::TX_START);
         assert!(TX_LED_CHANGED.signaled());
+        assert!(TX_BOARD_CHANGED.signaled());
+        assert_eq!(TX_STARTS.load(Ordering::Relaxed), starts.wrapping_add(1));
         assert!(TX_LED.load(Ordering::Relaxed));
         assert!(s.take().is_empty());
+        TX_BOARD_CHANGED.reset();
         s.wake(RadioEvent::TX_DONE);
+        assert!(TX_BOARD_CHANGED.signaled());
+        assert_eq!(TX_STARTS.load(Ordering::Relaxed), starts.wrapping_add(1));
         assert!(!TX_LED.load(Ordering::Relaxed));
         assert_eq!(s.take(), MeshEvent::TX_DONE);
         // Both at once: the LED ends off.

@@ -60,8 +60,8 @@ pub use rng::{
     set_fault_hook,
 };
 pub use signals::{
-    EmbassyMillis, FIND_LED, FIND_UI, FIND_UNTIL, MESH, MeshSignals, TX_LED, TX_LED_CHANGED,
-    find_left_ms, publish_find,
+    EmbassyMillis, FIND_LED, FIND_UI, FIND_UNTIL, MESH, MeshSignals, TX_BOARD_CHANGED, TX_LED,
+    TX_LED_CHANGED, TX_STARTS, find_left_ms, publish_find,
 };
 pub use storage::{LfsStore, StoreReport};
 
