@@ -1155,14 +1155,14 @@ differences:
     the 1200-baud touch or `start dfu` ([flashing.md](flashing.md#seeed-t1000-e-untested)).
   - **Coming from Meshtastic.** Flash the board's wipe image once before the first node image
     (see [Storage and files](#storage-and-files)).
-- **RAK4631 WisBlock core** (nRF52840 and SX1262): untested on hardware, released and marked Untested. ZephCore releases it as companion and repeater only; EmberMesh
+- **RAK4631 WisBlock core** (nRF52840 and SX1262): released, tested on hardware (repeater). ZephCore releases it as companion and repeater only; EmberMesh
   builds all five roles. The RAK1910 GPS and an OLED display are not supported yet. The TCXO runs
   at 3.3 V, as ZephCore does (MeshCore uses a lower voltage). The stock RAK bootloader reports the
   same identity as a RAK3401, so only the board name and `--serial` tell them apart. The firmware
   never writes UICR `NFCPINS`; the user button on P0.09 works only when the NFC pins are already
   GPIOs. Environment
   sensors (feature `env-sensors`, RAK4631 images only), a RAK1901 (SHTC3) and a RAK1906 (BME680),
-  are untested on hardware too. Telemetry follows ZephCore: only for requesters with the
+  are only partly tested on hardware: the repeater's BME680 reports voltage, temperature, humidity, pressure and gas resistance; the RAK1901 has not been tried. Telemetry follows ZephCore: only for requesters with the
   environment permission; channels 2, 3... in probe order SHTC3, then BME680 (a sensor missing at
   boot takes no channel; one whose read fails keeps its channel and reports nothing). SHTC3:
   temperature and humidity. BME680: temperature, humidity, pressure and altitude (from pressure).
@@ -1548,7 +1548,7 @@ you move a node.
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E (untested; see [Boards](#boards)) |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 (untested), Seeed T1000-E (untested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8 and LilyGo T-Beam 1W | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E (not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8 and LilyGo T-Beam 1W | Not supported |
 | Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
 

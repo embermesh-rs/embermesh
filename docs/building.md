@@ -119,11 +119,11 @@ nRF52840 images (33):
 | Heltec Mesh Node T1 | `heltec_t1_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | LilyGo T-Echo | `lilygo_techo_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | RAK3401 + RAK13302 1 W | `rak3401_1w_{repeater,companion}`, `rak3401_1w_repeater_bridge_rs232` | `0x26000` |
-| RAK4631 WisBlock core (untested) | `rak4631_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
+| RAK4631 WisBlock core | `rak4631_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | Heltec Mesh Node T096 | `heltec_t096_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | Seeed T1000-E (untested) | `seeed_t1000e_{repeater,companion,maint,wipe}`, and the dev-only `bringup_t1000e` | `0x27000` |
 
-The RAK4631 images are built (also by `build all`) and released, marked Untested. They carry the
+The RAK4631 images are built (also by `build all`) and released. They carry the
 `env-sensors` feature. The T1000-E's companion and repeater are built the same way and released,
 marked Untested; they carry the `lr1110` and `gps` features. Its `maint` and `wipe` carry neither
 and go into the tools bundle, as the other nRF52840 boards' tools. The T1000-E has no screen, so
@@ -426,7 +426,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `uart-companion` | nRF54L15 only: the companion also answers on the UART. | `-dev` images only |
 | `debug-awake` | A power-off ends in an awake loop so a probe can attach. | `-dev` images only |
 | `rtt` | nRF54L15 only: mirrors the log and the panic cause to RTT. | `-dev` images only |
-| `env-sensors` | WisBlock environment sensors on I2C (TWIM0): RAK1901 SHTC3 and RAK1906 BME680, sampled every 60 s. nRF52840 only. | the five `rak4631_*` role images (released, marked Untested) |
+| `env-sensors` | WisBlock environment sensors on I2C (TWIM0): RAK1901 SHTC3 and RAK1906 BME680, sampled every 60 s. nRF52840 only. | the five `rak4631_*` role images (released) |
 | `rs232-bridge` | The repeater's RS232 bridge on the board's UART (uses UARTE0, so not with `gps`). | `repeater_bridge_rs232` images (XIAO nRF52840, RAK3401) |
 | `p256-selftest` | On-target P-256 known-answer test image. | never |
 | `dev-stats` | Log stack high-water and free RAM periodically. | never |

@@ -41,7 +41,7 @@ NRF52_BOARDS = {
     "heltec_t096": "heltec-t096",
     "lilygo_techo": "lilygo-techo",
     "rak3401_1w": "rak3401-1w",
-    "rak4631": "rak4631",  # untested (Board::status in xtask/src/table.rs)
+    "rak4631": "rak4631",
     "seeed_t1000e": "seeed-t1000e",  # untested; repeater and companion only, as the RAK3401
 }
 # file-name prefix -> manifest board name, the ESP32-S3 boards with every ESP_MERGED and ESP_OTA role

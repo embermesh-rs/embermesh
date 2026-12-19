@@ -23,8 +23,6 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$dist"
 
 roles=(repeater companion room_server sensor kiss)
-# rak4631 is an untested board (Board::status in xtask/src/table.rs): published, marked Untested in
-# the notes and the web flasher.
 for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak4631; do
   for role in "${roles[@]}"; do
     install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"

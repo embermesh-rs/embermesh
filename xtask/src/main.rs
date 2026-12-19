@@ -554,7 +554,7 @@ mod tests {
         );
         assert_eq!(steps[17].0.bin, "xiao_nrf52840_repeater_bridge_rs232");
         assert_eq!(steps[18].0.bin, "rak3401_1w_repeater_bridge_rs232");
-        // The RAK4631 images (released, marked untested) and the Heltec T096 images (released)
+        // The RAK4631 images (released) and the Heltec T096 images (released)
         // follow, then the tool images.
         assert_eq!(steps[19].0.bin, "rak4631_companion");
         assert_eq!(steps[23].0.bin, "rak4631_kiss");

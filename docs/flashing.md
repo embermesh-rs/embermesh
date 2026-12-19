@@ -10,7 +10,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Heltec Mesh Node T1 | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
 | RAK3401 + RAK13302 1 W | nRF52840 | UF2 drive (serial DFU if the factory app is still on) | [RAK3401](#rak3401-with-the-factory-app) |
 | LilyGo T-Echo | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
-| RAK4631 WisBlock core | nRF52840 | UF2 drive. Untested on hardware: released, marked Untested | [RAK4631](#rak4631-untested) |
+| RAK4631 WisBlock core | nRF52840 | UF2 drive | [RAK4631](#rak4631) |
 | Heltec Mesh Node T096 | nRF52840 | UF2 drive | [Heltec T096](#heltec-t096) |
 | Seeed T1000-E | nRF52840 | UF2 drive (label `T1000-E`). Untested on hardware: released, marked Untested | [Seeed T1000-E](#seeed-t1000-e-untested) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
@@ -154,7 +154,7 @@ as the release or the DEV variant (flagged). An ESP32-S3 build is signed or not 
 without it the summary says `DEV, UNSIGNED` and warns that it accepts unsigned updates; with it, it
 says the image is signed with that key, and a stand-in or throwaway key is not for a node in use. The
 summary also reminds you that an ESP32-S3 node running another image needs `cargo xtask backup`
-and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, RAK4631, T-Deck, the Heltec WiFi LoRa 32 boards, T1000-E) say so, and the LR2021 carrier's, which
+and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, T1000-E) say so, and the LR2021 carrier's, which
 are built but not released, say that.
 
 ```
@@ -448,10 +448,10 @@ data back if it needs it.
 The RAK3401 needs UICR `NFCPINS` set so that P0.09 and P0.10 work as GPIO. The firmware sets it
 once on first boot if needed, without an erase, which costs one extra reset.
 
-## RAK4631 (untested)
+## RAK4631
 
-No one has run the RAK4631 images on hardware. They are released, marked Untested, so expect bugs
-and please report what you find. `cargo xtask build` makes them too. Flash one as any nRF52840 board, with the full board
+Tested on hardware (repeater): an in-place upgrade from ZephCore 1.17.4 kept the identity and
+settings. `cargo xtask build` makes the images. Flash one as any nRF52840 board, with the full board
 name (the app base is `0x26000`):
 
 ```sh
@@ -460,8 +460,8 @@ cargo xtask flash rak4631 sensor --serial <SERIAL>
 ```
 
 - **Same bootloader identity as the RAK3401.** Check `--serial` against the board you mean to flash.
-- **The radio may not start.** The TCXO is driven at 3.3 V, as ZephCore does; MeshCore uses a lower
-  voltage. If the radio does not work on hardware, suspect this first.
+- **Radio.** The TCXO is driven at 3.3 V, as ZephCore does; MeshCore uses a lower voltage. LoRa TX
+  works at 22 dBm on hardware. If the radio does not start on your unit, suspect this first.
 - **UICR.** The user button is on P0.09, an NFC pin. Unlike the RAK3401 (whose radio sits on the
   NFC pins), the RAK4631 firmware never writes UICR `NFCPINS`. It only uses the button when the
   pins are already GPIOs (stock RAK and MeshCore images usually leave them that way). Otherwise the

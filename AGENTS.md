@@ -34,7 +34,8 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
 
 - Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `rak3401-1w` (`rak`), `lilygo-techo`
   (`techo`), `xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`),
-  `xiao-esp32s3` (`xiaos3`), `rak3112`, `rak4631` (no alias: `rak` is the RAK3401), `heltec-t096`
+  `xiao-esp32s3` (`xiaos3`), `rak3112`, `rak4631` (no alias: `rak` is the RAK3401; WisBlock core, nRF52840, all five roles with feature
+  `env-sensors`; released, tested on hardware as a repeater), `heltec-t096`
   (`t096`; nRF52840 with a KCT8103L PA, all five roles, the T1's features; released), `lilygo-tdeck`
   (`tdeck`; companion only, with the on-device UI, features `tdeck-ui` and `handheld-hotspot` (the
   on-demand WiFi and the update controller with its web upload, and the live WPA2 hotspot that a
@@ -53,8 +54,7 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   GPS, `untested`.
   Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
   `cargo xtask list --json`): `released`, `untested` or `unreleased`. The RAK3112 (the
-  module on the RAK3312 core), the RAK4631 (WisBlock core, nRF52840; all five roles with feature
-  `env-sensors`), the T-Deck, the three Heltec WiFi LoRa 32 boards, the Seeed T1000-E and the LilyGo T-Beam 1W are `untested`: they are released and the web flasher offers them,
+  module on the RAK3312 core), the T-Deck, the three Heltec WiFi LoRa 32 boards, the Seeed T1000-E and the LilyGo T-Beam 1W are `untested`: they are released and the web flasher offers them,
   but the release notes and the flasher mark them "Untested" (not tested on hardware, or not soaked
   yet; expect bugs), to attract testers. The AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
@@ -298,7 +298,7 @@ A mistake here can brick a board or flash someone else's.
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112, RAK4631, LilyGo T-Deck, Heltec V3, V4 and V4-R8, Seeed T1000-E and LilyGo T-Beam 1W images are released, marked Untested (`Board::status`). Only
+- RAK3112, LilyGo T-Deck, Heltec V3, V4 and V4-R8, Seeed T1000-E and LilyGo T-Beam 1W images are released, marked Untested (`Board::status`). Only
   the AB Labs LR2021 carrier is unreleased: do not publish its images. The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
   feature `ui-stress`) never goes on a node the user uses. The T1000-E's `bringup_t1000e` image is
   dev only and never shipped. The T1000-E bootloader may not read its button (it expects the

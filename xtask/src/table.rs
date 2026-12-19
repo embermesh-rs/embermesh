@@ -123,8 +123,8 @@ pub enum Board {
     XiaoEsp32s3,
     /// RAK3112 (ESP32-S3R8, 16 MB flash). Released, marked untested.
     Rak3112,
-    /// RAK4631 WisBlock core (nRF52840, SX1262; the RAK4631 module on a WisBlock base). Released,
-    /// marked untested. Its stock bootloader reports the same
+    /// RAK4631 WisBlock core (nRF52840, SX1262; the RAK4631 module on a WisBlock base). Released
+    /// (tested on hardware as a repeater). Its stock bootloader reports the same
     /// board identity as the RAK3401's, so a bootloader cannot tell the two apart.
     Rak4631,
     /// LilyGo T-Deck (ESP32-S3, SX1262, ST7789 display, keyboard and trackball; 16 MB flash).
@@ -216,9 +216,9 @@ impl Board {
             | Board::Techo
             | Board::Xiao54
             | Board::XiaoEsp32s3
-            | Board::HeltecT096 => BoardStatus::Released,
+            | Board::HeltecT096
+            | Board::Rak4631 => BoardStatus::Released,
             Board::Rak3112
-            | Board::Rak4631
             | Board::LilygoTdeck
             | Board::HeltecV3
             | Board::HeltecV4
@@ -1128,7 +1128,7 @@ pub const IMAGES: [Image; 108] = [
         S140V6_BASE,
         450,
     ),
-    // The RAK4631 WisBlock core: released, marked untested. Its
+    // The RAK4631 WisBlock core: released (tested on hardware as a repeater). Its
     // images carry the WisBlock environment sensors (`env-sensors`); size targets are the
     // role targets, as the RAK3401's and the T1's.
     img(
@@ -1890,7 +1890,7 @@ mod tests {
     }
 
     #[test]
-    fn rak4631_rows_are_released_as_untested() {
+    fn rak4631_rows_are_released() {
         let want = [
             (Role::Companion, "rak4631_companion", 560, true),
             (Role::Repeater, "rak4631_repeater", 450, true),
@@ -1916,6 +1916,7 @@ mod tests {
             assert_eq!(i.features, feats, "{bin}");
         }
         assert_eq!(Feature::EnvSensors.name(), "env-sensors");
+        assert_eq!(Board::Rak4631.status(), BoardStatus::Released);
         assert_eq!(Board::Rak4631.sd_fwid(), Board::Rak3401.sd_fwid());
         assert_eq!(Board::Rak4631.sd_fwid(), Some(0x00B6));
         assert!(!Board::Rak4631.requires_probe_serial());
