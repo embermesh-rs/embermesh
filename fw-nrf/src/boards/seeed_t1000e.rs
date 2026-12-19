@@ -117,7 +117,9 @@ pub static SPEC: BoardSpec = BoardSpec {
     lora_nreset: (1, 10),
     // System OFF, after `gps::shutdown`: every enable low, as MeshCore's `powerOff` (GNSS
     // VRTC, reset, sleep-int, RTC_INT, enable; buzzer enable; 3V3_EN; accelerometer power),
-    // plus GPS_RESETB (P1.14) and the buzzer pin. The GPIO latch keeps a level through System OFF.
+    // plus GPS_RESETB (P1.14), the buzzer pin and the green LED (P0.24, active-high: the LED task
+    // cannot run once the executor halts, so a lit heartbeat would stay lit). The GPIO latch keeps
+    // a level through System OFF.
     off_pins: &[
         (1, 15, Level::Low),
         (1, 11, Level::Low),
@@ -129,6 +131,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         (1, 7, Level::Low),
         (1, 5, Level::Low),
         (0, 25, Level::Low),
+        (0, 24, Level::Low),
     ],
     default_tx_dbm: None,
     lr2021: None,
