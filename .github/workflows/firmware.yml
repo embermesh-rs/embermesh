@@ -133,7 +133,7 @@ jobs:
         run: cargo clippy --locked --release --bins --features ota-ap,rs232-bridge -- -D warnings
       - name: clippy (bins with espnow-bridge, for the ESP-NOW bridge images)
         run: cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
-      # The RAK3112 repeater, room-server and sensor images build with light sleep (and the OTA hotspot).
+      # The XIAO ESP32-S3 and RAK3112 repeater, room-server and sensor images build with light sleep (and the OTA hotspot).
       - name: clippy (bins with light-sleep, for the repeater, room-server and sensor images)
         run: cargo clippy --locked --release --bins --features ota-ap,light-sleep -- -D warnings
       # The T-Deck companion bin needs `tdeck-ui` (required-features): the display, keyboard and

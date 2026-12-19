@@ -1115,7 +1115,7 @@ differences:
    115200) between an nRF52 and an ESP32-S3 node.
 10. **The power-save veto has no effect yet.** MeshCore keeps a node with a running bridge out of
     power-save sleep. EmberMesh has the same rule (the repeater's `bridge_keeps_awake`), but no
-    EmberMesh image sleeps between radio events yet, so nothing asks it.
+    EmberMesh bridge image sleeps between radio events (the light-sleep images have no bridge), so nothing asks it.
 11. **Turning the ESP-NOW bridge on at run time can cost a LoRa packet.** At boot the bridge
     starts before the LoRa radio, but `set bridge.enabled on` (or a settings change after the
     radio refused a channel) starts the WiFi while the radio runs; the first WiFi start masks
@@ -1195,8 +1195,8 @@ differences:
     ZephCore companion does. The host sees Espressif's name, "USB JTAG/serial debug unit", with the
     board's MAC as the serial, not an "EmberMesh ..." string. `espflash` can reset the board into
     its bootloader by itself. With no program reading the port, output is dropped.
-  - *Power saving.* The RAK3112 repeater, room server and sensor images have automatic light sleep
-    (see [Light sleep](#esp32-s3-light-sleep)); on every other ESP32-S3 image, the XIAO's included, the CPU idles between
+  - *Power saving.* The repeater, room server and sensor images of both boards have automatic light
+    sleep (see [Light sleep](#esp32-s3-light-sleep)); on every other ESP32-S3 image the CPU idles between
     events, `powersaving on` is stored and replies `on - Immediate effect`, and `get pm` replies
     `Error: no light sleep on this build`. `poweroff` is deep sleep. The XIAO wakes on its user
     button. The RAK3112 has no button: wake it with EN/RESET or a power cycle.
@@ -1335,11 +1335,12 @@ Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
 
 ## ESP32-S3 light sleep
 
-The RAK3112 repeater, room server and sensor images sleep between events, as ZephCore's
-light-sleep repeater builds do. **The XIAO ESP32-S3 images do not yet**: they are released, and
-the sleep has to pass the RAK3112 hardware tests and soak first (then it is one line in
-`xtask/src/table.rs`). Until then a node moved from ZephCore, or whose owner stored
-`powersaving on` earlier, does not sleep on a XIAO. It is gated by the stored `powersaving`
+The XIAO ESP32-S3 and RAK3112 repeater, room server and sensor images sleep between events, as
+ZephCore's light-sleep repeater builds do. The RAK3112 sleep passed a hardware soak of about 26 h
+on a power-only cable, answering the radio while asleep. The XIAO images share its code and differ
+only in the board's pins: they have the user button, which the RAK3112 lacks, and the radio's
+RXEN line. The button wake has not been soaked on a XIAO yet. The sleep is gated by the stored
+`powersaving`
 setting (`prefs.json` is unchanged: the same `pwr_sav_en` and `pwr_sav_set`, which ZephCore also
 writes). The chip stays awake while `powersaving` is off, and otherwise sleeps until the next timer
 of the mesh or the next radio interrupt.
@@ -1348,11 +1349,10 @@ of the mesh or the next radio interrupt.
   the light-sleep repeater and room-server builds default to on). A node that already stored the
   setting keeps it: one moved in place from ZephCore keeps ZephCore's value, and one that ran an
   earlier EmberMesh keeps its stored `off`. The default is `DEFAULT_ON` in
-  `fw-esp/src/pure/power.rs`. Because the feature is built only into the RAK3112 images for now,
-  the XIAO images, which are released, keep today's behaviour until the RAK3112 hardware soak
-  passes and they get the feature in a follow-up.
+  `fw-esp/src/pure/power.rs`. A XIAO node that stored `powersaving on` earlier, or came from
+  ZephCore with it on, now sleeps after its awake window; `powersaving off` keeps it awake.
 - **Awake window.** The node never sleeps in the 10 minutes after boot, and 10 minutes after each
-  user action: a press of the XIAO's user button (the RAK3112 has none) or a byte typed on the USB
+  user action: a press of the XIAO's user button (GPIO21; the RAK3112 has none) or a byte typed on the USB
   console. `powersaving on` reports the time left (`on - After 540 s (console window)`).
 - **USB.** The USB-Serial-JTAG stops while the chip sleeps, so the host loses the device. The node
   stays awake while a USB host is on the bus (the port's start-of-frame counter, sampled every
