@@ -725,6 +725,8 @@ pub fn partition_csv(fw: &Path, board: Board) -> Result<PathBuf> {
         // ZephCore's V3 map: the bond store and /lfs at the top of its 8 MB flash.
         Board::HeltecV3 => "heltec_v3.csv",
         Board::LilygoTdeck => "lilygo_tdeck.csv",
+        // The RAK3112's 16 MB map.
+        Board::LilygoTbeam1w => "rak3112.csv",
         b => return Err(Error::from(format!("{b} is not an ESP32-S3 board"))),
     };
     let p = fw.join("partitions").join(name);
@@ -1270,6 +1272,7 @@ mod tests {
                 (Board::HeltecV3, "heltec_v3.csv"),
                 (Board::HeltecV4, "rak3112.csv"),
                 (Board::HeltecV4R8, "rak3112.csv"),
+                (Board::LilygoTbeam1w, "rak3112.csv"),
             ] {
                 let p = partition_csv(&fw, b).unwrap();
                 assert_eq!(p.file_name().unwrap(), csv, "{b}");
@@ -1282,6 +1285,15 @@ mod tests {
         assert_eq!(
             feats(Board::HeltecV4R8, Role::Companion, false, false),
             "esp32s3,ota-ap,companion-wifi,quiet-logs"
+        );
+        // The T-Beam 1W's images carry the PA fan control.
+        assert_eq!(
+            feats(Board::LilygoTbeam1w, Role::Companion, false, false),
+            "esp32s3,pa-fan,ota-ap,companion-wifi,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::LilygoTbeam1w, Role::Sensor, false, false),
+            "esp32s3,pa-fan,light-sleep,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::HeltecV4, Role::Repeater, false, false),

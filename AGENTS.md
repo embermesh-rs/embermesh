@@ -47,11 +47,14 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   (8 MB octal PSRAM) has it. `seeed-t1000e` (`t1000e`): the Seeed T1000-E (nRF52840 with an LR1110
   radio and an AG3335 GPS, no screen; feature `lr1110`; roles `companion` (display-less),
   `repeater`, `maint` and `wipe`, plus the `bringup_t1000e` dev image, the first image to flash on
-  new hardware), `untested`.
+  new hardware), `untested`. `lilygo-tbeam-1w` (`tbeam1w`): ESP32-S3 (16 MB flash, 8 MB octal
+  PSRAM) with an SX1262 behind a 1 W PA and a PA fan; the RAK3112's image set (companion with BLE
+  and the companion's WiFi, light sleep on the repeater, room server and sensor), headless, no
+  GPS, `untested`.
   Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
   `cargo xtask list --json`): `released`, `untested` or `unreleased`. The RAK3112 (the
   module on the RAK3312 core), the RAK4631 (WisBlock core, nRF52840; all five roles with feature
-  `env-sensors`), the T-Deck, the three Heltec WiFi LoRa 32 boards and the Seeed T1000-E are `untested`: they are released and the web flasher offers them,
+  `env-sensors`), the T-Deck, the three Heltec WiFi LoRa 32 boards, the Seeed T1000-E and the LilyGo T-Beam 1W are `untested`: they are released and the web flasher offers them,
   but the release notes and the flasher mark them "Untested" (not tested on hardware, or not soaked
   yet; expect bugs), to attract testers. The AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
@@ -68,7 +71,7 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   `repeater`. They are enabled in the image table (`BRIDGE_RELEASED` in `xtask/src/table.rs`) but
   not yet collected into releases; build them yourself. `bringup` and
   `p256-selftest` are debug-only and never shipped. The RAK3112 has a `companion` too (BLE and the
-  companion's WiFi, the XIAO's image on the other board; released, marked untested). The XIAO ESP32-S3 and RAK3112 `repeater`,
+  companion's WiFi, the XIAO's image on the other board; released, marked untested). The XIAO ESP32-S3, RAK3112 and T-Beam 1W `repeater`,
   `room-server` and `sensor` images have automatic light sleep (feature `light-sleep`, gated by
   `powersaving`, on by default for a new repeater or room server; `docs/differences.md`). Any new ESP32-S3 image that can sleep gets the feature (not the companion, KISS, observer, uplink or bridge images, which a radio or a cable link holds awake). `maint` and `wipe` are nRF52840 tool images (never
   nodes, published only in the tools bundle); `wipe` erases identity, contacts and bonds on boot, so
@@ -152,6 +155,11 @@ cargo clippy --locked --release --bins --features wifi,ota-ap -- -D warnings
 cargo clippy --locked --release --bins --features ota-ap,rs232-bridge -- -D warnings
 cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
 cargo clippy --locked --release --bins --features ota-ap,light-sleep -- -D warnings
+cargo clippy --locked --release --bins --features pa-fan,ota-ap,light-sleep -- -D warnings
+cargo clippy --locked --release --bins --features pa-fan,ota-ap,companion-wifi -- -D warnings
+cargo clippy --locked --release --bins --features pa-fan,wifi -- -D warnings
+cargo clippy --locked --release --bins --features pa-fan,ota-ap,rs232-bridge -- -D warnings
+cargo clippy --locked --release --bins --features pa-fan,espnow-bridge -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features tdeck-ui -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-ota -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot -- -D warnings
@@ -290,7 +298,7 @@ A mistake here can brick a board or flash someone else's.
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112, RAK4631, LilyGo T-Deck, Heltec V3, V4 and V4-R8 and Seeed T1000-E images are released, marked Untested (`Board::status`). Only
+- RAK3112, RAK4631, LilyGo T-Deck, Heltec V3, V4 and V4-R8, Seeed T1000-E and LilyGo T-Beam 1W images are released, marked Untested (`Board::status`). Only
   the AB Labs LR2021 carrier is unreleased: do not publish its images. The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
   feature `ui-stress`) never goes on a node the user uses. The T1000-E's `bringup_t1000e` image is
   dev only and never shipped. The T1000-E bootloader may not read its button (it expects the
@@ -339,7 +347,8 @@ reflash every node in the field.
   (KCT8103L PA) is capped at 22 dBm too, about 28 dBm out, and starts at 9 dBm; test it at low
   power first. The Heltec V4 and V4-R8 (GC1109 or KCT8103L FEM) are capped at 22 dBm as well, about
   28 dBm out, and start at 10 dBm; test them at low power first. The V3 has no FEM: 22 dBm is the
-  chip's own output.
+  chip's own output. The LilyGo T-Beam 1W is capped at 22 dBm too, about 32 dBm out of its PA, and
+  starts at 10 dBm; test it at low power first, with an antenna on.
 - Never drive a node you were not told to use.
 
 ## Observer hardware tests

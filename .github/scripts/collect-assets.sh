@@ -6,7 +6,7 @@
 #   .github/scripts/collect-assets.sh <out dir> <tools dir> <tag> <dist dir> <esp dir> <maint dir> <em-web dir> \
 #       <otafix dir> <otafix.lock>
 #
-# <esp dir> holds the signed ESP32-S3 files (XIAO ESP32-S3, RAK3112, T-Deck companion) the release
+# <esp dir> holds the signed ESP32-S3 files (XIAO ESP32-S3, RAK3112, T-Beam 1W, T-Deck companion) the release
 # workflow's esp jobs built, signed and checked.
 # <maint dir> holds the nRF52840 tool images the build job packaged: per board the maint package
 # (*_maint-ota.zip), the wipe package (*_wipe-ota.zip) and the wipe UF2
@@ -44,12 +44,13 @@ for role in "${roles[@]}"; do
 done
 
 # ESP32-S3: the merged flash image of every role, and the signed OTA package of the roles that
-# have one, for the XIAO ESP32-S3 and the RAK3112 (an untested board, marked Untested), and the
+# have one, for the XIAO ESP32-S3, the RAK3112 and the LilyGo T-Beam 1W (untested boards, marked
+# Untested), and the
 # LilyGo T-Deck companion (untested too; its only role), and the three Heltec WiFi LoRa 32
 # boards (untested, no uplink images). Not the bridge repeaters
 # (*_repeater_bridge_*): BRIDGE_RELEASED in xtask/src/table.rs lets them be released, but this
 # list does not publish them yet.
-for board in xiao_esp32s3 rak3112; do
+for board in xiao_esp32s3 rak3112 lilygo_tbeam_1w; do
   for role in companion repeater room_server repeater_uplink room_server_uplink sensor kiss observer; do
     install -m 644 "$esp/${board}_${role}-merged.bin" "$dist/"
   done

@@ -162,9 +162,11 @@ pub const HELTEC_V3_FILES: &[FileSpec] = &[
 pub const HELTEC_V4_FILES: &[FileSpec] = RAK3112_FILES;
 /// Files of the Heltec WiFi LoRa 32 V4-R8 (16 MB flash): the RAK3112's.
 pub const HELTEC_V4R8_FILES: &[FileSpec] = RAK3112_FILES;
+/// Files of the LilyGo T-Beam 1W (16 MB flash): the RAK3112's.
+pub const LILYGO_TBEAM_1W_FILES: &[FileSpec] = RAK3112_FILES;
 
 /// Every board, in the order of `xtask`'s `Board::ALL`.
-pub static LAYOUTS: [Layout; 15] = [
+pub static LAYOUTS: [Layout; 16] = [
     Layout {
         board: "xiao-nrf52840",
         chip: NRF52840,
@@ -240,6 +242,11 @@ pub static LAYOUTS: [Layout; 15] = [
         chip: NRF52840,
         files: T1000E_FILES,
     },
+    Layout {
+        board: "lilygo-tbeam-1w",
+        chip: ESP32S3,
+        files: LILYGO_TBEAM_1W_FILES,
+    },
 ];
 
 /// The layout of the board called `name`, if there is one.
@@ -305,11 +312,12 @@ mod tests {
                 .unwrap()
                 .size
         );
-        for b in ["heltec-v4", "heltec-v4r8"] {
+        for b in ["heltec-v4", "heltec-v4r8", "lilygo-tbeam-1w"] {
             assert_eq!(layout(b).unwrap().files, RAK3112_FILES, "{b}");
             assert_eq!(layout(b).unwrap().chip, ESP32S3, "{b}");
         }
         assert!(layout("hv3").is_none() && layout("hv4r8").is_none());
+        assert!(layout("tbeam1w").is_none());
     }
 
     #[test]

@@ -48,6 +48,7 @@ NRF52_BOARDS = {
 ESP_BOARDS = {
     "xiao_esp32s3": "xiao-esp32s3",
     "rak3112": "rak3112",  # untested
+    "lilygo_tbeam_1w": "lilygo-tbeam-1w",  # untested
 }
 # The Heltec WiFi LoRa 32 boards (all untested): the six node roles, without the uplink images.
 HELTEC_BOARDS = {

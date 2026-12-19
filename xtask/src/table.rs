@@ -147,6 +147,9 @@ pub enum Board {
     /// `Seeed`, like the XIAO nRF52840's, at the same flash base: the flash rules tell them apart
     /// by the word `t1000` (`em-backup`'s family words).
     SeeedT1000e,
+    /// LilyGo T-Beam 1W (ESP32-S3-WROOM-1 N16R8: 16 MB flash, 8 MB octal PSRAM; an SX1262 behind
+    /// a 1 W PA, a PA fan and thermistor; native USB-Serial-JTAG). Released, marked untested.
+    LilygoTbeam1w,
 }
 
 impl Board {
@@ -163,7 +166,7 @@ impl Board {
     }
 
     /// Every board, in table order.
-    pub const ALL: [Board; 15] = [
+    pub const ALL: [Board; 16] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -179,6 +182,7 @@ impl Board {
         Board::HeltecV4,
         Board::HeltecV4R8,
         Board::SeeedT1000e,
+        Board::LilygoTbeam1w,
     ];
 
     /// Canonical command-line name.
@@ -199,6 +203,7 @@ impl Board {
             Board::HeltecV3 => "heltec-v3",
             Board::HeltecV4 => "heltec-v4",
             Board::HeltecV4R8 => "heltec-v4r8",
+            Board::LilygoTbeam1w => "lilygo-tbeam-1w",
         }
     }
 
@@ -218,7 +223,8 @@ impl Board {
             | Board::HeltecV3
             | Board::HeltecV4
             | Board::HeltecV4R8
-            | Board::SeeedT1000e => BoardStatus::Untested,
+            | Board::SeeedT1000e
+            | Board::LilygoTbeam1w => BoardStatus::Untested,
             Board::Xiao54Lr2021 => BoardStatus::Unreleased,
         }
     }
@@ -241,6 +247,7 @@ impl Board {
             Board::HeltecV4 => "Heltec WiFi LoRa 32 V4",
             Board::HeltecV4R8 => "Heltec WiFi LoRa 32 V4-R8",
             Board::SeeedT1000e => "Seeed T1000-E",
+            Board::LilygoTbeam1w => "LilyGo T-Beam 1W",
         }
     }
 
@@ -263,7 +270,8 @@ impl Board {
             | Board::LilygoTdeck
             | Board::HeltecV3
             | Board::HeltecV4
-            | Board::HeltecV4R8 => None,
+            | Board::HeltecV4R8
+            | Board::LilygoTbeam1w => None,
         }
     }
 
@@ -286,6 +294,7 @@ impl Board {
             Board::HeltecV4 => "hv4",
             Board::HeltecV4R8 => "hv4r8",
             Board::SeeedT1000e => "t1000e",
+            Board::LilygoTbeam1w => "tbeam1w",
         }
     }
 
@@ -308,7 +317,8 @@ impl Board {
             | Board::LilygoTdeck
             | Board::HeltecV3
             | Board::HeltecV4
-            | Board::HeltecV4R8 => Chip::Esp32s3,
+            | Board::HeltecV4R8
+            | Board::LilygoTbeam1w => Chip::Esp32s3,
             _ => Chip::Nrf52840,
         }
     }
@@ -512,6 +522,9 @@ pub enum Feature {
     /// Automatic light sleep between events (`fw-esp` `light-sleep`; the ESP32-S3 repeater, room
     /// server and sensor images), gated at run time by the stored `powersaving` setting.
     LightSleep,
+    /// The PA fan control and its commands (`fw-esp` `pa-fan`; every LilyGo T-Beam 1W image, and
+    /// no other).
+    PaFan,
 }
 
 impl Feature {
@@ -536,6 +549,7 @@ impl Feature {
             Feature::UiStress => "ui-stress",
             Feature::HandheldOta => "handheld-hotspot",
             Feature::LightSleep => "light-sleep",
+            Feature::PaFan => "pa-fan",
         }
     }
 }
@@ -732,7 +746,12 @@ const HELTEC_V4_OBSERVER_TARGET: u32 = 1002;
 /// serves both boards.
 /// Raised from 861 to 862 KiB with the plain OTA target for the OTA start hardening: measured with
 /// the CI stand-in key, the RAK3112 repeater 881,840 bytes against 881,600 before.
-const ESP_OTA_SLEEP_TARGET: u32 = 862;
+/// Raised from 862 to 863 KiB for the T-Beam 1W's shared part: the `zc.fan*` keys of `prefs.json`
+/// (read, checked and kept on every board, so the file means the same to every image) and the
+/// radio's transmit-start signal for the fan task (the fan code itself is behind `pa-fan`):
+/// measured with the CI stand-in key, the RAK3112 repeater 882,832 bytes against 882,512 before,
+/// the XIAO's 882,752 against 882,480.
+const ESP_OTA_SLEEP_TARGET: u32 = 863;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -760,7 +779,11 @@ const ESP_OTA_SLEEP_TARGET: u32 = 862;
 /// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the XIAO repeater uplink 1,145,344 bytes against 1,143,888 before.
 /// Raised from 1121 to 1122 KiB for the board layer for the Heltec boards (PSRAM, wired-link and battery fields, the RNG's ADC1 lend path now compiled on every board): measured with the CI stand-in key,
 /// the XIAO ESP32-S3 repeater-uplink 1,148,304 bytes against 1,147,696 before, the RAK3112's 1,148,464 against 1,147,744.
-const ESP_UPLINK_TARGET: u32 = 1122;
+/// Raised from 1122 to 1123 KiB for the T-Beam 1W's shared part (the `zc.fan*` prefs keys and the
+/// transmit-start signal, as [`ESP_OTA_SLEEP_TARGET`]): measured with the CI stand-in key, the
+/// RAK3112 repeater-uplink 1,149,232 bytes against 1,148,848 before, the XIAO's 1,149,056 against
+/// 1,148,704.
+const ESP_UPLINK_TARGET: u32 = 1123;
 /// Raised again from 1119 to 1121 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 repeater uplink 1,147,232 bytes (1120.3 KiB) keyed.
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
@@ -787,7 +810,10 @@ const ESP_TARGET: u32 = 431;
 /// (`EM_OTA_PUBKEY` set): 445,744 bytes (435.3 KiB).
 /// Raised from 435 to 436 KiB for the OTA start hardening (as the plain OTA target): measured with
 /// the CI stand-in key, the RAK3112 sensor 445,696 bytes against 445,440 before.
-const ESP_SENSOR_SLEEP_TARGET: u32 = 436;
+/// Raised from 436 to 437 KiB for the T-Beam 1W's shared part (the `zc.fan*` prefs keys and the
+/// transmit-start signal, as [`ESP_OTA_SLEEP_TARGET`]): measured with the CI stand-in key, the
+/// RAK3112 sensor 446,640 bytes against 446,304 before.
+const ESP_SENSOR_SLEEP_TARGET: u32 = 437;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
@@ -906,10 +932,36 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 882;
 /// Kept at 2096 KiB through Bluetooth upload and the live hotspot (`handheld-hotspot`): measured
 /// 2072.7 KiB (2,122,464 bytes), leaving about 23 KiB.
 const ESP_TDECK_TARGET: u32 = 2096;
+// The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
+// larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
+// to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration
+// (about 2.7 KB), the fan commands (`pa-fan`, about 2.6 KB), the battery reading on ADC1 (about
+// 1.6 KB), the ADC lends of the entropy source and the eFuse PSRAM guard: about 14 KB on the
+// repeater.
+/// Warn target (KiB) of the T-Beam 1W companion (BLE, the OTA hotspot and the companion's WiFi):
+/// measured 1,290,032 bytes (1259.8 KiB).
+const TBEAM_1W_COMPANION_TARGET: u32 = 1260;
+/// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
+/// measured the repeater 897,008 bytes (876.0 KiB), which sets it, the room server 877,520.
+const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 876;
+/// Warn target (KiB) of the T-Beam 1W sensor (light sleep): measured 461,952 bytes (451.1 KiB).
+const TBEAM_1W_SENSOR_SLEEP_TARGET: u32 = 452;
+/// Warn target (KiB) of the T-Beam 1W KISS modem: measured 308,320 bytes (301.1 KiB).
+const TBEAM_1W_TARGET: u32 = 302;
+/// Warn target (KiB) of the T-Beam 1W observer: measured 1,029,216 bytes (1005.1 KiB).
+const TBEAM_1W_OBSERVER_TARGET: u32 = 1006;
+/// Warn target (KiB) of the T-Beam 1W uplink repeater and room server: measured the repeater
+/// 1,162,592 bytes (1135.3 KiB), which sets it, the room server 1,143,376.
+const TBEAM_1W_UPLINK_TARGET: u32 = 1136;
+/// Warn target (KiB) of the T-Beam 1W RS-232 bridge repeater: measured 911,616 bytes (890.3 KiB).
+const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 891;
+/// Warn target (KiB) of the T-Beam 1W ESP-NOW bridge repeater: measured 916,752 bytes
+/// (895.3 KiB).
+const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 896;
 
 use Board::{
-    HeltecT1, HeltecT096, HeltecV3, HeltecV4, HeltecV4R8, LilygoTdeck, Rak3112, Rak3401, Rak4631,
-    SeeedT1000e, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3,
+    HeltecT1, HeltecT096, HeltecV3, HeltecV4, HeltecV4R8, LilygoTbeam1w, LilygoTdeck, Rak3112,
+    Rak3401, Rak4631, SeeedT1000e, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3,
 };
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
@@ -925,7 +977,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 98] = [
+pub const IMAGES: [Image; 108] = [
     img(
         Xiao,
         Repeater,
@@ -1580,6 +1632,90 @@ pub const IMAGES: [Image; 98] = [
         ESP_BASE,
         HELTEC_V4_OBSERVER_TARGET,
     ),
+    // The LilyGo T-Beam 1W: the RAK3112's image set (the companion with BLE and its WiFi, light
+    // sleep on the repeater, room server and sensor, the observer, uplink and bridge images);
+    // released, marked untested. Its own targets: the board adds the PA fan task, the thermistor's
+    // ADC2 reading and the battery reading to the RAK3112's images.
+    img(
+        LilygoTbeam1w,
+        Companion,
+        "lilygo_tbeam_1w_companion",
+        &[Feature::PaFan, Feature::Ota, Feature::CompanionWifi],
+        ESP_BASE,
+        TBEAM_1W_COMPANION_TARGET,
+    ),
+    img(
+        LilygoTbeam1w,
+        Repeater,
+        "lilygo_tbeam_1w_repeater",
+        &[Feature::PaFan, Feature::Ota, Feature::LightSleep],
+        ESP_BASE,
+        TBEAM_1W_OTA_SLEEP_TARGET,
+    ),
+    img(
+        LilygoTbeam1w,
+        RoomServer,
+        "lilygo_tbeam_1w_room_server",
+        &[Feature::PaFan, Feature::Ota, Feature::LightSleep],
+        ESP_BASE,
+        TBEAM_1W_OTA_SLEEP_TARGET,
+    ),
+    img(
+        LilygoTbeam1w,
+        Sensor,
+        "lilygo_tbeam_1w_sensor",
+        &[Feature::PaFan, Feature::LightSleep],
+        ESP_BASE,
+        TBEAM_1W_SENSOR_SLEEP_TARGET,
+    ),
+    img(
+        LilygoTbeam1w,
+        Kiss,
+        "lilygo_tbeam_1w_kiss",
+        &[Feature::PaFan],
+        ESP_BASE,
+        TBEAM_1W_TARGET,
+    ),
+    img(
+        LilygoTbeam1w,
+        Observer,
+        "lilygo_tbeam_1w_observer",
+        &[Feature::PaFan, Feature::Wifi],
+        ESP_BASE,
+        TBEAM_1W_OBSERVER_TARGET,
+    ),
+    img(
+        LilygoTbeam1w,
+        RepeaterUplink,
+        "lilygo_tbeam_1w_repeater_uplink",
+        &[Feature::PaFan, Feature::Wifi],
+        ESP_BASE,
+        TBEAM_1W_UPLINK_TARGET,
+    ),
+    img(
+        LilygoTbeam1w,
+        RoomServerUplink,
+        "lilygo_tbeam_1w_room_server_uplink",
+        &[Feature::PaFan, Feature::Wifi],
+        ESP_BASE,
+        TBEAM_1W_UPLINK_TARGET,
+    ),
+    img(
+        LilygoTbeam1w,
+        RepeaterBridgeRs232,
+        "lilygo_tbeam_1w_repeater_bridge_rs232",
+        &[Feature::PaFan, Feature::Ota, Feature::Rs232Bridge],
+        ESP_BASE,
+        TBEAM_1W_BRIDGE_RS232_TARGET,
+    ),
+    img(
+        LilygoTbeam1w,
+        RepeaterBridgeEspnow,
+        "lilygo_tbeam_1w_repeater_bridge_espnow",
+        &[Feature::PaFan, Feature::EspnowBridge],
+        ESP_BASE,
+        TBEAM_1W_BRIDGE_ESPNOW_TARGET,
+    ),
     // The T-Deck: the companion only, with the display; released, marked untested.
     img(
         LilygoTdeck,
@@ -1686,7 +1822,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (31, 7, 39)
+            (31, 7, 49)
         );
     }
 
@@ -1717,7 +1853,8 @@ mod tests {
                 | Board::LilygoTdeck
                 | Board::HeltecV3
                 | Board::HeltecV4
-                | Board::HeltecV4R8 => 0x10000,
+                | Board::HeltecV4R8
+                | Board::LilygoTbeam1w => 0x10000,
                 _ => 0x26000,
             };
             assert_eq!(i.base, want, "{}", i.bin);
@@ -1744,6 +1881,7 @@ mod tests {
                 Board::HeltecV4 => "heltec_v4",
                 Board::HeltecV4R8 => "heltec_v4r8",
                 Board::SeeedT1000e => "seeed_t1000e",
+                Board::LilygoTbeam1w => "lilygo_tbeam_1w",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
@@ -1919,6 +2057,7 @@ mod tests {
                                 | Feature::UiStress
                                 | Feature::HandheldOta
                                 | Feature::LightSleep
+                                | Feature::PaFan
                         ),
                         "{} has {f}",
                         i.bin
@@ -1977,13 +2116,14 @@ mod tests {
                 "{}",
                 i.bin
             );
-            // The companion's WiFi exactly on the XIAO ESP32-S3, RAK3112 and Heltec V4-R8 companions
-            // (they have the 8 MB PSRAM it needs; the Heltec V3 and V4 do not; the T-Deck's has no WiFi).
+            // The companion's WiFi exactly on the XIAO ESP32-S3, RAK3112, Heltec V4-R8 and T-Beam 1W
+            // companions (they have the 8 MB PSRAM it needs; the Heltec V3 and V4 do not; the
+            // T-Deck's has no WiFi).
             assert_eq!(
                 i.features.contains(&Feature::CompanionWifi),
                 matches!(
                     i.board,
-                    Board::XiaoEsp32s3 | Board::Rak3112 | Board::HeltecV4R8
+                    Board::XiaoEsp32s3 | Board::Rak3112 | Board::HeltecV4R8 | Board::LilygoTbeam1w
                 ) && i.role == Role::Companion,
                 "{}",
                 i.bin
@@ -1996,7 +2136,10 @@ mod tests {
             assert_eq!(
                 i.features.contains(&Feature::LightSleep),
                 i.chip == Chip::Esp32s3
-                    && matches!(i.board, Board::XiaoEsp32s3 | Board::Rak3112)
+                    && matches!(
+                        i.board,
+                        Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTbeam1w
+                    )
                     && matches!(i.role, Role::Repeater | Role::RoomServer | Role::Sensor),
                 "{}",
                 i.bin
@@ -2232,6 +2375,8 @@ mod tests {
             ("rak4631", Board::Rak4631),
             ("seeed-t1000e", Board::SeeedT1000e),
             ("t1000e", Board::SeeedT1000e),
+            ("lilygo-tbeam-1w", Board::LilygoTbeam1w),
+            ("tbeam1w", Board::LilygoTbeam1w),
         ] {
             assert_eq!(Board::parse(s), Some(b), "{s}");
         }
@@ -2245,7 +2390,7 @@ mod tests {
             .iter()
             .filter(|i| i.chip == Chip::Esp32s3 && i.shipped)
             .collect();
-        assert_eq!(esp.len(), 39);
+        assert_eq!(esp.len(), 49);
         // The one debug-only ESP32-S3 row: the T-Deck UI stress bench image.
         let bench: Vec<_> = IMAGES
             .iter()
@@ -2279,19 +2424,34 @@ mod tests {
                 // Light sleep on the XIAO and RAK3112 servers that run no radio stack beyond the
                 // OTA hotspot.
                 Role::Repeater | Role::RoomServer
-                    if matches!(i.board, Board::XiaoEsp32s3 | Board::Rak3112) =>
+                    if matches!(
+                        i.board,
+                        Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTbeam1w
+                    ) =>
                 {
                     &[Feature::Ota, Feature::LightSleep]
                 }
                 Role::Repeater | Role::RoomServer => &[Feature::Ota],
-                Role::Sensor if matches!(i.board, Board::XiaoEsp32s3 | Board::Rak3112) => {
+                Role::Sensor
+                    if matches!(
+                        i.board,
+                        Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTbeam1w
+                    ) =>
+                {
                     &[Feature::LightSleep]
                 }
                 Role::RepeaterBridgeRs232 => &[Feature::Ota, Feature::Rs232Bridge],
                 Role::RepeaterBridgeEspnow => &[Feature::EspnowBridge],
                 _ => &[],
             };
-            assert_eq!(i.features, want, "{}", i.bin);
+            // The T-Beam 1W's images carry the PA fan control first, then the RAK3112's features.
+            let (fan, rest) = match i.features.split_first() {
+                Some((Feature::PaFan, rest)) => (true, rest),
+                _ => (false, i.features),
+            };
+            assert_eq!(fan, i.board == Board::LilygoTbeam1w, "{}", i.bin);
+            assert_eq!(rest, want, "{}", i.bin);
+            assert!(!rest.contains(&Feature::PaFan), "{}", i.bin);
             assert_eq!(i.stem(false), i.bin);
             assert!(!i.dev_only());
         }
@@ -2306,6 +2466,8 @@ mod tests {
             + 2 * usize::from(BRIDGE_RELEASED);
         assert_eq!(released(Board::XiaoEsp32s3), per_board);
         assert_eq!(released(Board::Rak3112), per_board);
+        // The T-Beam 1W has the RAK3112's image set.
+        assert_eq!(released(Board::LilygoTbeam1w), per_board);
         assert_eq!(released(Board::LilygoTdeck), 1);
         // The three Heltec boards: the six node images each, all released.
         for b in [Board::HeltecV3, Board::HeltecV4, Board::HeltecV4R8] {
@@ -2313,7 +2475,7 @@ mod tests {
         }
         assert_eq!(
             esp.iter().filter(|i| i.release).count(),
-            2 * per_board + 1 + 18
+            3 * per_board + 1 + 18
         );
         // The RAK3112 companion is the XIAO's companion on the other board: same features, same
         // target, released as untested too.
@@ -2724,6 +2886,16 @@ mod tests {
                     Board::Rak3112,
                     Role::RepeaterBridgeEspnow,
                     "rak3112_repeater_bridge_espnow"
+                ),
+                (
+                    Board::LilygoTbeam1w,
+                    Role::RepeaterBridgeRs232,
+                    "lilygo_tbeam_1w_repeater_bridge_rs232"
+                ),
+                (
+                    Board::LilygoTbeam1w,
+                    Role::RepeaterBridgeEspnow,
+                    "lilygo_tbeam_1w_repeater_bridge_espnow"
                 ),
             ]
         );

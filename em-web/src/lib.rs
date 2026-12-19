@@ -224,6 +224,7 @@ pub const BOARD_STATUS: &[(&str, &str)] = &[
     ("heltec-v4", "untested"),
     ("heltec-v4r8", "untested"),
     ("seeed-t1000e", "untested"),
+    ("lilygo-tbeam-1w", "untested"),
 ];
 
 /// How a board's USB port reaches its chip, and what else the flasher may check about it.
@@ -254,6 +255,9 @@ pub fn board_usb(name: &str) -> BoardUsb {
         "heltec-v4r8" => (Some("usb-serial-jtag"), JTAG, Some(8 * MIB)),
         // ESP32-S3R8 and ESP32-S3FN16R8: 8 MB octal PSRAM.
         "xiao-esp32s3" | "lilygo-tdeck" => (Some("usb-serial-jtag"), JTAG, Some(8 * MIB)),
+        // ESP32-S3-WROOM-1 N16R8 (an ESP32-S3R8): 8 MB octal PSRAM. EmberMesh runs the chip's
+        // own USB-Serial-JTAG; stock MeshCore shows another product on the same port.
+        "lilygo-tbeam-1w" => (Some("usb-serial-jtag"), JTAG, Some(8 * MIB)),
         // The RAK3112's PSRAM is not confirmed: not declared, not checked.
         "rak3112" => (Some("usb-serial-jtag"), JTAG, None),
         _ => (None, &[][..], None),
@@ -1262,6 +1266,15 @@ mod tests {
             )
         );
         assert_eq!(board_usb("heltec-v4r8").embedded_psram, Some(8 << 20));
+        let tbeam = board_usb("lilygo-tbeam-1w");
+        assert_eq!(
+            (tbeam.kind, tbeam.ids, tbeam.embedded_psram),
+            (
+                Some("usb-serial-jtag"),
+                &[(0x303A, 0x1001)][..],
+                Some(8 << 20)
+            )
+        );
         assert_eq!(board_usb("rak3112").kind, Some("usb-serial-jtag"));
         assert_eq!(board_usb("xiao-nrf52840").kind, None);
         assert_eq!(board_usb("nope"), board_usb("heltec-t1"));

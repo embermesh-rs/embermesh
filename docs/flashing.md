@@ -20,6 +20,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Heltec WiFi LoRa 32 V3 | ESP32-S3 | `cargo xtask flash` over USB with `--serial` and `--port` (its USB port is a CP2102 bridge). Released, marked Untested | [Heltec V3](#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port) |
 | Heltec WiFi LoRa 32 V4 (V4.2 and V4.3) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
 | Heltec WiFi LoRa 32 V4-R8 | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
+| LilyGo T-Beam 1W | ESP32-S3 | `cargo xtask flash` over USB (the first time from another firmware: BOOT + RST into the ROM loader). Released, marked Untested | [T-Beam 1W](#lilygo-t-beam-1w) |
 
 ## Web flasher
 
@@ -744,6 +745,11 @@ Nothing needs a debug probe or a bootloader drive.
   the companion's WiFi on the V4-R8. The V3 has 8 MB flash and no PSRAM, the V4 16 MB and 2 MB PSRAM,
   the V4-R8 16 MB and 8 MB PSRAM. The V3 has its own partition table (ZephCore's V3 offsets), the
   V4 and V4-R8 the RAK3112's.
+- **LilyGo T-Beam 1W** (`lilygo-tbeam-1w`, alias `tbeam1w`; 16 MB flash, 8 MB octal PSRAM, the
+  RAK3112's partition table) has the RAK3112's images: `companion` (BLE and the companion's WiFi),
+  `repeater`, `room_server`, `sensor`, `kiss`, the two uplink images, the two bridge images and
+  `observer`. The repeater, room server and sensor have light sleep. Released, marked Untested. It
+  runs headless, without the GPS. See [its section](#lilygo-t-beam-1w).
 
 A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
@@ -837,6 +843,30 @@ cargo xtask flash hv4 repeater --serial AA:BB:CC:DD:EE:FF
 - **Transmit power.** A new V4 or V4-R8 starts at 10 dBm and `set tx` stops at 22 dBm, about 28 dBm
   out of the front end. Test at low power. See [differences.md](differences.md#boards).
 
+#### LilyGo T-Beam 1W
+
+EmberMesh runs the chip's USB-Serial-JTAG port, so a T-Beam 1W that runs EmberMesh is found by
+`--serial <MAC>` alone. Do not give `--port`.
+
+```sh
+cargo xtask build tbeam1w repeater
+cargo xtask flash tbeam1w repeater --serial AA:BB:CC:DD:EE:FF --backup ~/em-backup/tbeam1w
+```
+
+- **The first flash.** Stock MeshCore shows the port under another name, without
+  `USB_JTAG_serial_debug_unit`, and does not answer the 1200-baud touch. Hold BOOT, press and
+  release RST, then release BOOT: the ROM loader shows the `usb-Espressif_USB_JTAG_serial_debug_unit_<MAC>`
+  port. Back the node up from there (`cargo xtask backup tbeam1w <dir> --serial <MAC>`), then flash
+  with `--backup <dir>`. If a job leaves the board in the ROM loader, press RST.
+- **Only the T-Beam 1W's images.** Its images carry a board marker, and xtask refuses another
+  board's image on a T-Beam 1W node and a T-Beam 1W image on another board's node (the RAK3112, the
+  Heltec V4 and V4-R8 and the T-Deck share its partition table). It also checks the chip's PSRAM
+  eFuse: a chip without octal PSRAM is refused.
+- **Transmit power.** A new node starts at 10 dBm and `set tx` stops at 22 dBm, about 32 dBm out
+  of the PA. Test at low power, with an antenna on. See [differences.md](differences.md#boards).
+- **Fan.** The PA fan runs at boot until the first temperature reading, then follows `set fan`
+  (see [cli.md](cli.md#power-and-battery)).
+
 ### Flash
 
 ```sh
@@ -849,7 +879,7 @@ cargo xtask flash xiaos3 repeater --serial AA:BB:CC:DD:EE:FF
 `cargo xtask flash xiaos3 --image <elf> --serial <MAC>`. Before it writes, xtask checks that:
 
 - the file is an Xtensa ELF and its name starts with the board's prefix (`xiao_esp32s3_`,
-  `rak3112_`, `lilygo_tdeck_`, `heltec_v3_`, `heltec_v4_` or `heltec_v4r8_`), so an image for another board is refused;
+  `rak3112_`, `lilygo_tdeck_`, `heltec_v3_`, `heltec_v4_`, `heltec_v4r8_` or `lilygo_tbeam_1w_`), so an image for another board is refused;
 - the partition CSV puts the bond store and `/lfs` where the board's backup layout has them;
 - the board is the one `--serial` names (see above);
 - the node already runs an image of this layout, or you gave `--backup`;

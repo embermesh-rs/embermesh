@@ -97,8 +97,8 @@ enum Fit {
 /// and a refused chip is most likely one of them (they share the XIAO's and the RAK3112's
 /// tables).
 ///
-/// The XIAO ESP32-S3 has an ESP32-S3R8 and the T-Deck an ESP32-S3FN16R8, both with 8 MB of
-/// embedded octal PSRAM. The RAK3112 is left out: the PSRAM of its module is not confirmed, so
+/// The XIAO ESP32-S3 has an ESP32-S3R8, the T-Deck an ESP32-S3FN16R8 and the T-Beam 1W an
+/// ESP32-S3-WROOM-1 N16R8 (an ESP32-S3R8 inside), all with 8 MB of embedded octal PSRAM. The RAK3112 is left out: the PSRAM of its module is not confirmed, so
 /// a reading could refuse a good board.
 const EXPECTED: &[(&str, EmbeddedPsram, Fit)] = &[
     ("heltec-v3", EmbeddedPsram::Absent, Fit::Exact),
@@ -106,6 +106,7 @@ const EXPECTED: &[(&str, EmbeddedPsram, Fit)] = &[
     ("heltec-v4r8", EmbeddedPsram::Octal8M, Fit::Exact),
     ("xiao-esp32s3", EmbeddedPsram::Octal8M, Fit::Octal),
     ("lilygo-tdeck", EmbeddedPsram::Octal8M, Fit::Octal),
+    ("lilygo-tbeam-1w", EmbeddedPsram::Octal8M, Fit::Octal),
 ];
 
 /// The row of `board` in [`EXPECTED`].
@@ -117,7 +118,7 @@ fn expected_row(board: &BoardSpec) -> Option<(EmbeddedPsram, Fit)> {
 }
 
 /// The embedded PSRAM of `board`'s chip, for the boards that are checked (the Heltec WiFi LoRa
-/// 32 V3, V4 and V4-R8, the XIAO ESP32-S3 and the T-Deck). `None` for every other board: the
+/// 32 V3, V4 and V4-R8, the XIAO ESP32-S3, the T-Deck and the T-Beam 1W). `None` for every other board: the
 /// RAK3112's PSRAM is not confirmed, and the nRF boards have none to check.
 pub fn expected_psram(board: &BoardSpec) -> Option<EmbeddedPsram> {
     expected_row(board).map(|(p, _)| p)
@@ -158,8 +159,8 @@ pub enum PsramCheck {
 
 /// Judges the chip's PSRAM `found` (`None`: it could not be read) for `board`. On a Heltec
 /// board any difference from its PSRAM refuses, not only an octal one: the three differ in their
-/// pins, so a chip of another Heltec board is the wrong board. On the XIAO ESP32-S3 and the
-/// T-Deck any octal PSRAM matches, and every reading without one (none, quad, the 4 MB part, an
+/// pins, so a chip of another Heltec board is the wrong board. On the XIAO ESP32-S3, the T-Deck
+/// and the T-Beam 1W any octal PSRAM matches, and every reading without one (none, quad, the 4 MB part, an
 /// unknown value) refuses.
 pub fn esp_psram_check(board: &BoardSpec, found: Option<EmbeddedPsram>) -> PsramCheck {
     let Some((expected, fit)) = expected_row(board) else {
@@ -243,6 +244,7 @@ mod tests {
         assert_eq!(e("hv4r8"), Some(EmbeddedPsram::Octal8M));
         assert_eq!(e("xiaos3"), Some(EmbeddedPsram::Octal8M));
         assert_eq!(e("tdeck"), Some(EmbeddedPsram::Octal8M));
+        assert_eq!(e("tbeam1w"), Some(EmbeddedPsram::Octal8M));
         // The RAK3112's PSRAM is not confirmed: never checked.
         assert_eq!(e("rak3112"), None);
         let checked = [
@@ -251,6 +253,7 @@ mod tests {
             "heltec-v4r8",
             "xiao-esp32s3",
             "lilygo-tdeck",
+            "lilygo-tbeam-1w",
         ];
         for b in crate::BOARDS {
             if !checked.contains(&b.name) {
@@ -304,11 +307,11 @@ mod tests {
         }
     }
 
-    /// The XIAO ESP32-S3 and the T-Deck take any octal chip, refuse every definite reading
+    /// The XIAO ESP32-S3, the T-Deck and the T-Beam 1W take any octal chip, refuse every definite reading
     /// without octal PSRAM, and only warn when the eFuse was not read.
     #[test]
     fn the_octal_boards_refuse_a_chip_without_octal_psram() {
-        for name in ["xiao-esp32s3", "lilygo-tdeck"] {
+        for name in ["xiao-esp32s3", "lilygo-tdeck", "lilygo-tbeam-1w"] {
             let b = board(name).unwrap();
             for ok in [EmbeddedPsram::Octal8M, EmbeddedPsram::Octal16M] {
                 assert_eq!(esp_psram_check(b, Some(ok)), PsramCheck::Match, "{name}");

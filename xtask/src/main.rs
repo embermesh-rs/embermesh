@@ -470,6 +470,15 @@ mod tests {
     }
 
     #[test]
+    fn list_json_shows_the_tbeam_1w_untested_with_ten_released_images() {
+        let j = list_json();
+        assert!(j.contains(
+            r#"{"name":"lilygo-tbeam-1w","alias":"tbeam1w","title":"LilyGo T-Beam 1W","chip":"esp32s3","status":"untested"}"#
+        ));
+        assert_eq!(j.matches(r#"{"board":"lilygo-tbeam-1w","#).count(), 10);
+    }
+
+    #[test]
     fn list_json_shows_the_heltec_boards_untested_with_six_released_images() {
         let j = list_json();
         for (name, alias, title) in [
@@ -536,7 +545,7 @@ mod tests {
     #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
-        assert_eq!(steps.len(), 31 + 14 + 7 + 7 + 21 + 18);
+        assert_eq!(steps.len(), 31 + 14 + 7 + 7 + 21 + 18 + 10);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
             steps[..31]
@@ -595,7 +604,10 @@ mod tests {
         assert_eq!(steps[85].0.bin, "heltec_v4_companion");
         assert_eq!(steps[91].0.bin, "heltec_v4r8_companion");
         assert_eq!(steps[96].0.bin, "heltec_v4r8_observer");
-        assert_eq!(steps[97].0.bin, "lilygo_tdeck_companion");
+        // The T-Beam 1W follows with the RAK3112's ten images, then the T-Deck.
+        assert_eq!(steps[97].0.bin, "lilygo_tbeam_1w_companion");
+        assert_eq!(steps[106].0.bin, "lilygo_tbeam_1w_repeater_bridge_espnow");
+        assert_eq!(steps[107].0.bin, "lilygo_tdeck_companion");
     }
 
     #[test]
@@ -606,7 +618,7 @@ mod tests {
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
         let steps = plan(&extras, &[]).unwrap();
-        assert_eq!(steps.len(), 31 + 14 + 1 + 7 + 7 + 2 + 21 + 18);
+        assert_eq!(steps.len(), 31 + 14 + 1 + 7 + 7 + 2 + 21 + 18 + 10);
         assert_eq!(steps[45].0.bin, "p256_selftest");
         assert_eq!(steps[45].0.chip, Chip::Nrf52840);
         let tail: Vec<_> = steps[60..62].iter().map(|(i, d)| (i.bin, *d)).collect();

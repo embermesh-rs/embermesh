@@ -43,6 +43,7 @@ ESP32-S3; the RAK3112 ones too, marked Untested (see
 | Heltec WiFi LoRa 32 V3 | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested; its USB port is a CP2102 bridge: `cargo xtask` needs `--port` besides `--serial` |
 | Heltec WiFi LoRa 32 V4 | ESP32-S3 | SX1262 + PA/LNA | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
 | Heltec WiFi LoRa 32 V4-R8 | ESP32-S3 | SX1262 + KCT8103L PA/LNA | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
+| LilyGo T-Beam 1W | ESP32-S3 | SX1262 + 1 W PA, PA fan | companion, repeater, room server, sensor, KISS, observer, and repeater and room server with the MQTT uplink | Released, marked Untested (not tested on hardware yet; expect bugs) |
 
 The RAK4631 images read WisBlock environment sensors: a RAK1901 (SHTC3: temperature, humidity) and
 a RAK1906 (BME680: temperature, humidity, pressure, altitude, gas resistance), as telemetry for
@@ -64,6 +65,12 @@ light sleep. One V4 image serves the V4.2 and the V4.3. The V3 and V4 companions
 V4-R8 companion also has the companion's WiFi. A new V4 or V4-R8 starts at 10 dBm and `set tx` stops
 at 22 dBm (about 28 dBm out). Do not put a V4 image on a V4-R8 or the reverse. See
 [docs/flashing.md](docs/flashing.md#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port) and
+[docs/differences.md](docs/differences.md#boards).
+
+The LilyGo T-Beam 1W runs headless, without the GPS. Its PA fan follows the PA's thermistor and runs
+for a transmission only when the PA is already warm (`get fan`, `set fan`). A new node starts at
+10 dBm and `set tx` stops at 22 dBm (about 32 dBm out). See
+[docs/flashing.md](docs/flashing.md#lilygo-t-beam-1w) and
 [docs/differences.md](docs/differences.md#boards).
 
 The nRF54L15 and ESP32-S3 ports are the newest. Back up the node before you flash it, and read the

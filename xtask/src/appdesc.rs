@@ -52,7 +52,10 @@ pub fn project_name(board: Board, role: Role) -> String {
     if let Some(prefix) = em_flashrules::board(board.name()).and_then(|b| b.marker_prefix)
         && board != Board::LilygoTdeck
     {
-        return format!("{prefix}{name}");
+        // A marked board's image names its node role: the uplink and bridge images carry the
+        // plain role's name (as the firmware's `project_name`), so the longest name still fits
+        // the descriptor's 31 bytes.
+        return format!("{prefix}{}", role.base().name());
     }
     let name = if role.is_bridge() {
         name.strip_prefix("repeater-").unwrap_or(name)
@@ -162,23 +165,24 @@ mod tests {
                 "{}",
                 i.bin
             );
-            // A Heltec image carries its board's marker and its role.
-            let heltec = matches!(
+            // A Heltec or T-Beam 1W image carries its board's marker and its node role (an
+            // uplink or bridge image the plain role's).
+            let marked = matches!(
                 i.board,
-                Board::HeltecV3 | Board::HeltecV4 | Board::HeltecV4R8
+                Board::HeltecV3 | Board::HeltecV4 | Board::HeltecV4R8 | Board::LilygoTbeam1w
             );
             let alias = i.board.alias();
-            if heltec {
+            if marked {
                 assert_eq!(
                     n,
-                    format!("embermesh-{alias}-{}", i.role.name()),
+                    format!("embermesh-{alias}-{}", i.role.base().name()),
                     "{}",
                     i.bin
                 );
             }
             assert_eq!(
                 em_flashrules::esp_app_board(&image(embermesh::version::VERSION, &n)),
-                if heltec || i.board == Board::LilygoTdeck {
+                if marked || i.board == Board::LilygoTdeck {
                     em_flashrules::AppBoard::Marked(alias)
                 } else {
                     em_flashrules::AppBoard::Unmarked
@@ -205,6 +209,14 @@ mod tests {
         assert_eq!(
             project_name(Board::XiaoEsp32s3, Role::RepeaterBridgeEspnow),
             "embermesh-bridge-espnow"
+        );
+        assert_eq!(
+            project_name(Board::LilygoTbeam1w, Role::RoomServerUplink),
+            "embermesh-tbeam1w-room-server"
+        );
+        assert_eq!(
+            project_name(Board::LilygoTbeam1w, Role::RepeaterBridgeEspnow),
+            "embermesh-tbeam1w-repeater"
         );
     }
 

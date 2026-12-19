@@ -153,6 +153,14 @@ pub const HELTEC_V4R8: Layout = Layout {
     implemented: true,
 };
 
+/// The LilyGo T-Beam 1W (16 MB flash): the RAK3112's partition table.
+pub const LILYGO_TBEAM_1W: Layout = Layout {
+    board: Board::LilygoTbeam1w,
+    chip: ESP32S3,
+    files: em_backup::layout::LILYGO_TBEAM_1W_FILES,
+    implemented: true,
+};
+
 /// The layout of `board`.
 pub const fn layout(board: Board) -> &'static Layout {
     match board {
@@ -171,6 +179,7 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::HeltecV4 => &HELTEC_V4,
         Board::HeltecV4R8 => &HELTEC_V4R8,
         Board::SeeedT1000e => &T1000E,
+        Board::LilygoTbeam1w => &LILYGO_TBEAM_1W,
     }
 }
 
@@ -436,6 +445,7 @@ mod tests {
             (&HELTEC_V3, "heltec_v3.csv"),
             (&HELTEC_V4, "rak3112.csv"),
             (&HELTEC_V4R8, "rak3112.csv"),
+            (&LILYGO_TBEAM_1W, "rak3112.csv"),
         ] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();
             check(l, &text);

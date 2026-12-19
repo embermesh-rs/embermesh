@@ -100,6 +100,7 @@ const ESP_BOARDS: &[Board] = &[
     Board::LilygoTdeck,
     Board::HeltecV4,
     Board::HeltecV4R8,
+    Board::LilygoTbeam1w,
 ];
 
 /// The XIAO nRF54L15 boards behind the XIAO's on-board CMSIS-DAP probe.

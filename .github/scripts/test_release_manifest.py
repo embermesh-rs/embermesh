@@ -146,6 +146,8 @@ class Table(unittest.TestCase):
         self.assertEqual(by_board["seeed-t1000e"],
                          {(k, r) for k in ("nrf-uf2", "nrf-dfu") for r in ("repeater", "companion")})
         self.assertEqual(by_board["rak3112"], by_board["xiao-esp32s3"])
+        # The LilyGo T-Beam 1W has the RAK3112's files.
+        self.assertEqual(by_board["lilygo-tbeam-1w"], by_board["rak3112"])
         # The Heltec WiFi LoRa 32 boards have the six node roles and no uplink images.
         heltec = ({("esp-merged", r) for r in ("companion", "repeater", "room-server", "sensor", "kiss", "observer")}
                   | {("esp-ota", r) for r in ("companion", "repeater", "room-server", "observer")})

@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the fifteen boards with their windows and backup files", () => {
+test("boards: the sixteen boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 15);
+  assert.equal(list.length, 16);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -174,6 +174,38 @@ test("boards: the Heltec WiFi LoRa 32 V3, V4 and V4-R8", () => {
   assert.equal(xiao.embeddedPsram, 8 * 1024 * 1024);
   assert.equal(by("lilygo-tdeck").embeddedPsram, 8 * 1024 * 1024);
   assert.equal(rak.embeddedPsram, null);
+});
+
+test("boards: the LilyGo T-Beam 1W", () => {
+  const list = em.boards();
+  const by = (n) => list.find((b) => b.name === n);
+  const rak = by("rak3112");
+  const tbeam = by("lilygo-tbeam-1w");
+  assert.equal(tbeam.alias, "tbeam1w");
+  assert.equal(tbeam.chip, "ESP32-S3");
+  assert.equal(tbeam.status, "untested");
+  // The RAK3112's 16 MB table, with a marker of its own.
+  assert.equal(tbeam.flashSize, 16 * 1024 * 1024);
+  assert.deepEqual(tbeam.data, rak.data);
+  assert.deepEqual(tbeam.backupFiles, rak.backupFiles);
+  assert.equal(tbeam.appMarker, "embermesh-tbeam1w-");
+  assert.equal(tbeam.usb, "usb-serial-jtag");
+  assert.deepEqual(tbeam.usbIds, [{ vid: 0x303a, pid: 0x1001 }]);
+  assert.equal(tbeam.embeddedPsram, 8 * 1024 * 1024);
+  // Its marker refuses other boards' nodes, and theirs refuse it.
+  assert.deepEqual(em.espAppBoard(appHead("embermesh-tbeam1w-repeater")), {
+    kind: "marked",
+    alias: "tbeam1w",
+    board: "lilygo-tbeam-1w",
+  });
+  assert.equal(em.espBoardGate("lilygo-tbeam-1w", appHead("embermesh-tbeam1w-companion")), "pass");
+  assert.equal(em.espBoardGate("lilygo-tbeam-1w", appHead("embermesh-hv4r8-repeater")), "E_ESP_OTHER_BOARD");
+  assert.equal(em.espBoardGate("rak3112", appHead("embermesh-tbeam1w-repeater")), "E_ESP_OTHER_BOARD");
+  assert.equal(em.espBoardGate("lilygo-tbeam-1w", appHead("embermesh-repeater")), "needs-backup");
+  // Any octal chip; no PSRAM or quad PSRAM refuses.
+  assert.equal(em.espPsramCheck("lilygo-tbeam-1w", 0x108, 0).kind, "match");
+  assert.equal(em.espPsramCheck("lilygo-tbeam-1w", 0, 0).kind, "contradiction");
+  assert.equal(em.espPsramCheck("lilygo-tbeam-1w", 2 << 3, 0).kind, "contradiction");
 });
 
 // ---- ESP32-S3 board marker and PSRAM ----

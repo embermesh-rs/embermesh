@@ -308,6 +308,21 @@ pub const BOARDS: &[BoardSpec] = &[
     },
     // The Seeed T1000-E: the XIAO nRF52840's app base (S140 7.3.0, 0x27000), no external flash.
     nrf52("seeed-t1000e", "t1000e", 0x2_7000),
+    // The LilyGo T-Beam 1W: the RAK3112's 16 MB partition table, marked like the T-Deck's (its
+    // radio power, LNA and fan pins are other boards' radio or LED pins).
+    BoardSpec {
+        name: "lilygo-tbeam-1w",
+        alias: "tbeam1w",
+        chip: Chip::Esp32s3,
+        flash_size: 0x100_0000,
+        app: Region::new(0, 0x100_0000),
+        data: &[
+            Region::new(0xF9_C000, 0x4000),
+            Region::new(0xFA_0000, 0x6_0000),
+        ],
+        ext: None,
+        marker_prefix: Some("embermesh-tbeam1w-"),
+    },
 ];
 
 /// The board with canonical name or alias `name`.
@@ -908,7 +923,7 @@ mod tests {
                 assert!(d.end() <= u64::from(b.flash_size), "{}", b.name);
             }
         }
-        assert_eq!(BOARDS.len(), 15);
+        assert_eq!(BOARDS.len(), 16);
         for b in BOARDS {
             let want = matches!(b.name, "xiao-nrf52840" | "lilygo-techo");
             assert_eq!(b.ext, want.then(|| Region::new(0, 0x20_0000)), "{}", b.name);
@@ -927,6 +942,7 @@ mod tests {
         for (name, alias, same, prefix) in [
             ("heltec-v4", "hv4", rak, "embermesh-hv4-"),
             ("heltec-v4r8", "hv4r8", rak, "embermesh-hv4r8-"),
+            ("lilygo-tbeam-1w", "tbeam1w", rak, "embermesh-tbeam1w-"),
         ] {
             let b = board(name).unwrap();
             assert_eq!(board(alias), Some(b));

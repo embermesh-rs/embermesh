@@ -788,6 +788,7 @@ fn bin_prefix(board: Board) -> &'static str {
         Board::HeltecV3 => "heltec_v3",
         Board::HeltecV4 => "heltec_v4",
         Board::HeltecV4R8 => "heltec_v4r8",
+        Board::LilygoTbeam1w => "lilygo_tbeam_1w",
         _ => "",
     }
 }
@@ -3103,7 +3104,8 @@ mod tests {
             esp_app_board(&app_head(TDECK_PROJECT)[..PROJECT_AT]),
             AppBoard::None
         );
-        // The 16 MB boards (the RAK3112, the T-Deck, the V4 and the V4-R8) share one table; the
+        // The 16 MB boards (the RAK3112, the T-Deck, the V4, the V4-R8 and the T-Beam 1W) share one
+        // table; the
         // two 8 MB boards (the XIAO and the V3) each have their own, and neither is the other's.
         let names = |l: &Layout| other_boards_of_table(l, &our_table(l));
         assert_eq!(names(&XIAO_S3), []);
@@ -3118,9 +3120,14 @@ mod tests {
         );
         assert_eq!(
             names(&RAK3112),
-            [Board::LilygoTdeck, Board::HeltecV4, Board::HeltecV4R8]
+            [
+                Board::LilygoTdeck,
+                Board::HeltecV4,
+                Board::HeltecV4R8,
+                Board::LilygoTbeam1w
+            ]
         );
-        assert_eq!(names(&HELTEC_V4).len(), 3);
+        assert_eq!(names(&HELTEC_V4).len(), 4);
         // A 16 MB table on an 8 MB board's layout names no board, nor does a foreign table.
         assert_eq!(other_boards_of_table(&XIAO_S3, &our_table(&RAK3112)), []);
         assert_eq!(other_boards_of_table(&XIAO_S3, &[0xFF; 0x1000]), []);
