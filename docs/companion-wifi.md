@@ -7,16 +7,16 @@ when they have room, as with Bluetooth and USB together, except replies that car
 [Security](#security)).
 
 WiFi is part of the normal `xiao_esp32s3_companion` image. There is no separate image. It stays off
-until you set a network name (SSID). Only the ESP32-S3 companions have it: the XIAO ESP32-S3 and
-the RAK3112 (`rak3112_companion`, marked Untested). No other board
-has a companion WiFi.
+until you set a network name (SSID). Only these ESP32-S3 companions have it: the XIAO ESP32-S3, and,
+marked Untested, the RAK3112 (`rak3112_companion`), the Heltec V4-R8 (`heltec_v4r8_companion`) and
+the LilyGo T-Beam 1W (`lilygo_tbeam_1w_companion`). No other board has a companion WiFi.
 
 Read [Security](#security) before you turn it on.
 
 ## What you need
 
-- A XIAO ESP32-S3 with PSRAM, running the companion image. The image needs PSRAM: the XIAO
-  ESP32-S3 has it. On a board without PSRAM the companion cannot start.
+- One of the boards above, running its companion image. The image needs PSRAM, which each of
+  these boards has. On a board without PSRAM the companion cannot start.
 - A 2.4 GHz WiFi network you trust, with DHCP.
 - An app that connects to a companion by IP address and port (the same TCP mode as upstream
   MeshCore's WiFi companion).
