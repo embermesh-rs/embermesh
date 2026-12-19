@@ -28,7 +28,7 @@ def boards_doc():
     """A small `cargo xtask list --json` document with one board of each status and chip."""
     boards = [
         {"name": "xiao-nrf52840", "alias": "xiao", "title": "Seeed XIAO nRF52840", "chip": "nrf52840", "status": "released"},
-        {"name": "rak4631", "alias": "rak4631", "title": "RAK4631 WisBlock", "chip": "nrf52840", "status": "untested"},
+        {"name": "rak4631", "alias": "rak4631", "title": "RAK4631 WisBlock", "chip": "nrf52840", "status": "released"},
         {"name": "xiao-nrf54l15", "alias": "xiao54", "title": "Seeed XIAO nRF54L15", "chip": "nrf54l15", "status": "released"},
         {"name": "ablabs-xiao-nrf54l15-lr2021", "alias": "xiao54lr", "title": "AB Labs XIAO LR2021 carrier",
          "chip": "nrf54l15", "status": "unreleased"},

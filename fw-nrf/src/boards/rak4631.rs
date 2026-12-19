@@ -1,6 +1,8 @@
 //! RAK4631 WisBlock core: nRF52840 and SX1262 (the RAK4630 module), on a WisBlock base board.
 //!
-//! **Untested on hardware.** Every value is taken from ZephCore's `boards/nrf52840/rak4631`
+//! **Tested on hardware (repeater):** an in-place upgrade from ZephCore 1.17.4 kept identity and
+//! settings, LoRa TX works at 22 dBm and the RAK1906 environment sensors report. Other roles are
+//! not yet exercised. Every value is taken from ZephCore's `boards/nrf52840/rak4631`
 //! (`board.overlay`, `board.conf`) and Zephyr's `rak4630.dtsi` (the module the overlay builds on):
 //!
 //! | function | pin |

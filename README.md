@@ -34,7 +34,7 @@ ESP32-S3; the RAK3112 ones too, marked Untested (see
 | Heltec Mesh Node T1 | nRF52840 | SX1262 | all five | UF2 |
 | LilyGo T-Echo | nRF52840 | SX1262 | all five | UF2 |
 | RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
-| RAK4631 WisBlock core | nRF52840 | SX1262 | all five, with RAK1901 and RAK1906 sensor support | UF2. Untested on hardware: released, marked Untested |
+| RAK4631 WisBlock core | nRF52840 | SX1262 | all five, with RAK1901 and RAK1906 sensor support | UF2 |
 | Heltec Mesh Node T096 | nRF52840 | SX1262 + KCT8103L PA/LNA | all five | UF2 |
 | Seeed T1000-E | nRF52840 | LR1110 (GPS: Airoha AG3335) | companion (no screen), repeater | UF2. Untested on hardware: released, marked Untested |
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |

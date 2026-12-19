@@ -236,8 +236,8 @@ To make a board development and test only, add it to that exclusion. To release 
 5. Update [flashing.md](../flashing.md), the board table in the README and
    [differences.md](../differences.md#boards).
 
-Release builds refuse some files outright: `release.yml` refuses `rak4631_*` files. Read the
-workflow before you release a board.
+Read `release.yml` and `.github/scripts/` before you release a board: the release workflow
+checks the files it publishes against the board table.
 
 ## ESP32-S3 boards
 
