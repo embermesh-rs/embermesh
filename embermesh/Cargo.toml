@@ -49,6 +49,12 @@ handheld-pin = []
 # reply that carries the hotspot's WPA2 key is routed as a secret (trusted links only). Only the
 # T-Deck image enables it (through fw-esp's `handheld-ota`).
 handheld-cli = []
+# The PA fan commands (`get fan`, `set fan`, `set fan.lo`, `set fan.hi`) of a board with a PA fan
+# (the LilyGo T-Beam 1W, through fw-esp's `pa-fan`). Without it those lines answer as an unknown
+# setting, as before, and the code (about 3 KB on the xtensa images) stays out of every other
+# board's image. The `zc.fan*` keys of `prefs.json` are read and kept either way. The unit tests
+# always build it.
+pa-fan = []
 
 [dev-dependencies]
 # The unit tests always build `ui_tap`, which needs hkdf without the feature.

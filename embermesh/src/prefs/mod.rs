@@ -357,6 +357,40 @@ pub struct NodePrefs {
     /// not 0; `set tz.offset` sets it back to 0, so the offset the phone app sets applies.
     #[cfg(any(test, feature = "ui-tap"))]
     pub tz_zone: u8,
+    /// The PA fan's mode on a board with one (the LilyGo T-Beam 1W): [`FAN_MODE_AUTO`] (the
+    /// default), [`FAN_MODE_ON`] or [`FAN_MODE_OFF`]. Any other value loads as auto. A board
+    /// without a fan never reads it. This port's own key `zc.fan`, written only while it is not
+    /// auto (MeshCore keeps the same setting in its own settings store as `fan`).
+    pub fan_mode: u8,
+    /// The fan's thermal hysteresis: off below this PA temperature, °C, 0 to [`FAN_LO_MAX_C`],
+    /// below [`fan_hi`](Self::fan_hi); default [`FAN_LO_DEFAULT_C`]. This port's own key
+    /// `zc.fan_lo`, written only while it is not the default.
+    pub fan_lo: u8,
+    /// The fan's thermal hysteresis: on at or above this PA temperature, °C, above
+    /// [`fan_lo`](Self::fan_lo) and at most [`FAN_HI_MAX_C`]; default [`FAN_HI_DEFAULT_C`]. This
+    /// port's own key `zc.fan_hi`, written only while it is not the default.
+    pub fan_hi: u8,
+}
+
+/// [`NodePrefs::fan_mode`]: the fan follows the PA temperature (and warm transmissions).
+pub const FAN_MODE_AUTO: u8 = 0;
+/// [`NodePrefs::fan_mode`]: the fan always runs.
+pub const FAN_MODE_ON: u8 = 1;
+/// [`NodePrefs::fan_mode`]: the fan never runs.
+pub const FAN_MODE_OFF: u8 = 2;
+/// Default [`NodePrefs::fan_lo`], °C (MeshCore's T-Beam 1W `FAN_DEFAULT_LO_C`).
+pub const FAN_LO_DEFAULT_C: u8 = 30;
+/// Default [`NodePrefs::fan_hi`], °C (MeshCore's T-Beam 1W `FAN_DEFAULT_HI_C`).
+pub const FAN_HI_DEFAULT_C: u8 = 36;
+/// Highest [`NodePrefs::fan_lo`], °C (MeshCore's `set fan.lo` bound).
+pub const FAN_LO_MAX_C: u8 = 100;
+/// Highest [`NodePrefs::fan_hi`], °C (MeshCore's `set fan.hi` bound).
+pub const FAN_HI_MAX_C: u8 = 120;
+
+/// Whether `lo`..`hi` is a valid fan hysteresis: `lo` at most [`FAN_LO_MAX_C`], `hi` above `lo`
+/// and at most [`FAN_HI_MAX_C`].
+pub const fn fan_thresholds_valid(lo: u8, hi: u8) -> bool {
+    lo <= FAN_LO_MAX_C && hi > lo && hi <= FAN_HI_MAX_C
 }
 
 /// Bit 0 of [`NodePrefs::dmg`]: damaged-packet recovery is on.
@@ -577,6 +611,9 @@ impl NodePrefs {
         contact_overflow: 0,
         #[cfg(any(test, feature = "ui-tap"))]
         tz_zone: 0,
+        fan_mode: 0,
+        fan_lo: 0,
+        fan_hi: 0,
     };
 
     /// `initNodePrefs()`: every field at ZephCore's default for `build`.
@@ -687,6 +724,9 @@ impl NodePrefs {
             contact_overflow: 0,
             #[cfg(any(test, feature = "ui-tap"))]
             tz_zone: 0,
+            fan_mode: FAN_MODE_AUTO,
+            fan_lo: FAN_LO_DEFAULT_C,
+            fan_hi: FAN_HI_DEFAULT_C,
         };
         set_cstr(&mut p.password, build.admin_password);
         set_cstr(&mut p.guest_password, build.guest_password);
@@ -896,6 +936,13 @@ impl NodePrefs {
         self.msg_light = sane_bool(self.msg_light, 0);
         self.ota_ap = sane_bool(self.ota_ap, 0);
         self.dmg &= DMG_ON | DMG_ALL;
+        if self.fan_mode > FAN_MODE_OFF {
+            self.fan_mode = FAN_MODE_AUTO;
+        }
+        if !fan_thresholds_valid(self.fan_lo, self.fan_hi) {
+            self.fan_lo = FAN_LO_DEFAULT_C;
+            self.fan_hi = FAN_HI_DEFAULT_C;
+        }
         #[cfg(any(test, feature = "ui-tap"))]
         {
             self.contact_overflow = sane_bool(self.contact_overflow, 0);

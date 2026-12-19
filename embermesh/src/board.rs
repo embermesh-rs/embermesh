@@ -13,6 +13,19 @@ use crate::storage::StorageUsage;
 /// The telemetry buffer: a CayenneLPP payload that fits one packet with its response header.
 pub type TelemetryLpp = CayenneLpp<{ meshcore::consts::MAX_PACKET_PAYLOAD - 4 }>;
 
+/// The PA fan of a board with one (the LilyGo T-Beam 1W), for `get fan`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FanStatus {
+    /// The temperature next to the PA in tenths of a degree Celsius; `None` while there is no
+    /// plausible reading (the fan then runs, unless its mode is `off`).
+    pub temp_dc: Option<i16>,
+    /// The fan runs.
+    pub on: bool,
+    /// Seconds left of the cooldown after a transmission that ran the fan (the whole cooldown
+    /// while such a transmission is on the air); 0 when none.
+    pub cooldown_s: u16,
+}
+
 /// Sync, non-blocking board facts for the CLI and the stats replies.
 pub trait Board {
     /// The manufacturer string (`CONFIG_ZEPHCORE_BOARD_MANUFACTURER`).
@@ -85,6 +98,12 @@ pub trait Board {
     /// action (0 when none is open).
     fn pm_window_remaining_s(&self) -> u32 {
         0
+    }
+    /// The PA fan's state, on a board with one; `None` on every other board, where `get fan`
+    /// and `set fan ...` answer as for any unknown setting. Only with feature `pa-fan`.
+    #[cfg(any(test, feature = "pa-fan"))]
+    fn fan_status(&mut self) -> Option<FanStatus> {
+        None
     }
     /// Companion WiFi: the station has a DHCP lease (`get wifi.status`).
     fn wifi_connected(&self) -> bool {

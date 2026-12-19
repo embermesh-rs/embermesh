@@ -41,6 +41,8 @@ use meshcore::txt::is_blank;
 use crate::effects::{Effects, SaveMask};
 
 mod common;
+#[cfg(any(test, feature = "pa-fan"))]
+mod fan;
 pub mod host;
 pub mod offgrid;
 mod region;

@@ -569,6 +569,13 @@ pub trait CliHost {
     fn set_fem_rx_gain(&mut self, _on: bool) -> bool {
         false
     }
+    /// The PA fan's state (`get fan`), on a board with one; `None` makes `get fan` and
+    /// `set fan ...` fall through to the replies for an unknown setting. Only with feature
+    /// `pa-fan`.
+    #[cfg(any(test, feature = "pa-fan"))]
+    fn fan_status(&mut self) -> Option<crate::board::FanStatus> {
+        None
+    }
     /// LR2021 side detectors (`sfs` empty clears); false when the radio refuses the set.
     fn config_side_detectors(&mut self, _sfs: &[u8]) -> bool {
         false

@@ -176,6 +176,10 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     fn battery_mv(&mut self) -> u16 {
         self.sys.board.battery_mv().unwrap_or(0)
     }
+    #[cfg(any(test, feature = "pa-fan"))]
+    fn fan_status(&mut self) -> Option<crate::board::FanStatus> {
+        self.sys.board.fan_status()
+    }
     fn external_powered(&mut self) -> bool {
         self.sys.board.external_powered().unwrap_or(false)
     }

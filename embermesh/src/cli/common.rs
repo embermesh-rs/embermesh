@@ -1377,6 +1377,12 @@ fn mode_value(names: &[&str; 4], arg: &[u8], def: u8) -> Option<u8> {
 pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
     let ts = cx.sender_ts;
     let caps = *cx.host.caps();
+    // The PA fan of a board with one (MeshCore's T-Beam 1W variant answers before the common
+    // commands); every other board falls through.
+    #[cfg(any(test, feature = "pa-fan"))]
+    if config == b"fan" && super::fan::get(cx) {
+        return;
+    }
     if caps.role == Role::Companion && companion_get(cx, config) {
         return;
     }
@@ -1898,6 +1904,10 @@ fn strtoul_u32(s: &[u8]) -> (u32, usize) {
 pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
     let ts = cx.sender_ts;
     let caps = *cx.host.caps();
+    #[cfg(any(test, feature = "pa-fan"))]
+    if config.starts_with(b"fan") && super::fan::set(cx, config) {
+        return;
+    }
     let companion = caps.role == Role::Companion;
     if companion && companion_set(cx, config) {
         return;

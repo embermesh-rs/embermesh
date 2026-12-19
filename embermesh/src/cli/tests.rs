@@ -75,6 +75,8 @@ struct Mock {
     dead: Option<std::boxed::Box<crate::ext::dead_pair::DeadPairFilter>>,
     /// The repeater's request rate limiter.
     limit: Option<std::boxed::Box<crate::ext::req_limit::ReqLimit>>,
+    /// The PA fan the board reports (the LilyGo T-Beam 1W), `None` for a board without one.
+    fan: Option<crate::board::FanStatus>,
 }
 
 fn seed_id() -> LocalIdentity {
@@ -143,6 +145,7 @@ impl Mock {
             drop_stats: None,
             dead: None,
             limit: None,
+            fan: None,
         }
     }
     fn repeater() -> Self {
@@ -228,6 +231,9 @@ impl CliHost for Mock {
     fn set_fem_rx_gain(&mut self, on: bool) -> bool {
         self.calls.push(std::format!("fem {on}"));
         self.side_ok
+    }
+    fn fan_status(&mut self) -> Option<crate::board::FanStatus> {
+        self.fan
     }
     fn config_side_detectors(&mut self, sfs: &[u8]) -> bool {
         self.calls.push(std::format!("side {sfs:?}"));
@@ -4238,4 +4244,125 @@ fn without_the_handheld_rule_the_key_reply_is_not_marked() {
     m.ota = Some(hotspot_started());
     let _ = run(&mut m, "start ota", 0);
     assert!(!m.secret);
+}
+
+// ---- the PA fan (MeshCore's T-Beam 1W variant, `TBeam1WBoard::handleCommand`) ----
+
+/// A board without a fan answers the fan commands as any unknown setting.
+#[test]
+fn fan_commands_fall_through_without_a_fan() {
+    for role in [
+        Role::Repeater,
+        Role::RoomServer,
+        Role::Sensor,
+        Role::Companion,
+    ] {
+        let mut m = Mock::new(role);
+        let mut plain = Mock::new(role);
+        for cmd in [
+            "get fan",
+            "set fan on",
+            "set fan.lo 20",
+            "set fan.hi 50",
+            "set fan x",
+        ] {
+            // `plain` never had the hook called with a fan: the same reply as a board without it.
+            assert_eq!(say(&mut m, cmd), say(&mut plain, cmd), "{role:?} `{cmd}`");
+        }
+        assert_eq!(m.prefs.fan_mode, crate::prefs::FAN_MODE_AUTO);
+        assert_ne!(say(&mut m, "get fan"), "> auto n/a fan=on cd=0s");
+    }
+}
+
+fn fan_mock(role: Role) -> Mock {
+    let mut m = Mock::new(role);
+    m.fan = Some(crate::board::FanStatus {
+        temp_dc: Some(312),
+        on: false,
+        cooldown_s: 0,
+    });
+    m
+}
+
+#[test]
+fn get_fan_shows_mode_temperature_fan_and_cooldown() {
+    for role in [
+        Role::Repeater,
+        Role::RoomServer,
+        Role::Sensor,
+        Role::Companion,
+    ] {
+        let mut m = fan_mock(role);
+        eq(&mut m, "get fan", "> auto 31.2C fan=off cd=0s");
+        m.fan = Some(crate::board::FanStatus {
+            temp_dc: None,
+            on: true,
+            cooldown_s: 15,
+        });
+        eq(&mut m, "get fan", "> auto n/a fan=on cd=15s");
+        m.fan = Some(crate::board::FanStatus {
+            temp_dc: Some(-15),
+            on: false,
+            cooldown_s: 3,
+        });
+        m.prefs.fan_mode = crate::prefs::FAN_MODE_OFF;
+        eq(&mut m, "get fan", "> off -1.5C fan=off cd=3s");
+        m.prefs.fan_mode = crate::prefs::FAN_MODE_ON;
+        m.fan = Some(crate::board::FanStatus {
+            temp_dc: Some(5),
+            on: true,
+            cooldown_s: 0,
+        });
+        eq(&mut m, "get fan", "> on 0.5C fan=on cd=0s");
+    }
+}
+
+#[test]
+fn set_fan_mode_is_saved() {
+    let mut m = fan_mock(Role::Repeater);
+    for (arg, mode) in [
+        ("on", crate::prefs::FAN_MODE_ON),
+        ("off", crate::prefs::FAN_MODE_OFF),
+        ("auto", crate::prefs::FAN_MODE_AUTO),
+    ] {
+        let (r, fx) = run(&mut m, &std::format!("set fan {arg}"), 0);
+        assert_eq!(r, std::format!("OK - fan {arg}"));
+        assert!(saved(&fx));
+        assert_eq!(m.prefs.fan_mode, mode);
+    }
+    m.prefs.fan_mode = crate::prefs::FAN_MODE_ON;
+    for bad in ["set fan ", "set fan x", "set fan On", "set fan auto2"] {
+        let (r, fx) = run(&mut m, bad, 0);
+        assert_eq!(r, "Error: fan must be on, off, or auto", "`{bad}`");
+        assert!(!saved(&fx));
+    }
+    assert_eq!(m.prefs.fan_mode, crate::prefs::FAN_MODE_ON);
+}
+
+#[test]
+fn set_fan_thresholds_keep_lo_below_hi() {
+    let mut m = fan_mock(Role::Companion);
+    assert_eq!((m.prefs.fan_lo, m.prefs.fan_hi), (30, 36));
+    let (r, fx) = run(&mut m, "set fan.lo 25", 0);
+    assert_eq!(r, "OK - fan.lo 25");
+    assert!(saved(&fx));
+    eq(&mut m, "set fan.hi 40", "OK - fan.hi 40");
+    assert_eq!((m.prefs.fan_lo, m.prefs.fan_hi), (25, 40));
+    // The bounds and the order, as MeshCore checks them.
+    for bad in ["40", "41", "-1", "101", "x", "", "25x", " ", "99999999999"] {
+        let (r, fx) = run(&mut m, &std::format!("set fan.lo {bad}"), 0);
+        assert_eq!(r, "Error: fan.lo must be 0..100 and < fan.hi", "lo `{bad}`");
+        assert!(!saved(&fx));
+    }
+    for bad in ["25", "24", "121", "x", "", "50.5"] {
+        let (r, fx) = run(&mut m, &std::format!("set fan.hi {bad}"), 0);
+        assert_eq!(r, "Error: fan.hi must be > fan.lo and <= 120", "hi `{bad}`");
+        assert!(!saved(&fx));
+    }
+    assert_eq!((m.prefs.fan_lo, m.prefs.fan_hi), (25, 40));
+    eq(&mut m, "set fan.lo 0", "OK - fan.lo 0");
+    eq(&mut m, "set fan.hi 120", "OK - fan.hi 120");
+    eq(&mut m, "set fan.lo 100", "OK - fan.lo 100");
+    eq(&mut m, "set fan.hi 101", "OK - fan.hi 101");
+    assert_eq!((m.prefs.fan_lo, m.prefs.fan_hi), (100, 101));
 }

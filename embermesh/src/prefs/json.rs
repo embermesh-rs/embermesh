@@ -7,7 +7,10 @@
 
 use meshcore::config::{self, ConfigError, ConfigSchema, ConfigVisitor, ConfigWrite};
 
-use super::{BuildDefaults, FLOOD_RETRY_COMPANION, GPS_PERIOD_NOT_IN_FILE, NodePrefs};
+use super::{
+    BuildDefaults, FAN_HI_DEFAULT_C, FAN_LO_DEFAULT_C, FAN_MODE_AUTO, FLOOD_RETRY_COMPANION,
+    GPS_PERIOD_NOT_IN_FILE, NodePrefs,
+};
 
 /// Upper bound for a serialised `prefs.json` (the worst case with every string at full length
 /// and every character escaped is below this; a test pins it).
@@ -163,6 +166,18 @@ impl ConfigSchema for Zc<'_> {
                     v.def_u8("req_lim", &mut p.req_limit);
                 }
             }
+        }
+        // The PA fan of the LilyGo T-Beam 1W (this port's keys, every role): written only when
+        // not the default, so a file with the defaults is byte-identical to ZephCore's; always
+        // read. Invalid values are put back to the defaults by the sanitiser.
+        if !saving || p.fan_mode != FAN_MODE_AUTO {
+            v.def_u8("fan", &mut p.fan_mode);
+        }
+        if !saving || p.fan_lo != FAN_LO_DEFAULT_C {
+            v.def_u8("fan_lo", &mut p.fan_lo);
+        }
+        if !saving || p.fan_hi != FAN_HI_DEFAULT_C {
+            v.def_u8("fan_hi", &mut p.fan_hi);
         }
     }
 }
@@ -564,6 +579,45 @@ mod tests {
         assert_eq!(q.msg_light, 0, "absent keeps the value in the struct (off)");
         // Servers never carry it.
         assert!(!server_text(&p).contains("msg_lt"));
+    }
+
+    #[test]
+    fn fan_keys_are_written_only_when_not_default_and_always_read() {
+        use crate::prefs::{FAN_MODE_OFF, FAN_MODE_ON};
+        let mut p = sample();
+        assert_eq!((p.fan_mode, p.fan_lo, p.fan_hi), (FAN_MODE_AUTO, 30, 36));
+        for text in [companion_text(&p), server_text(&p)] {
+            assert!(!text.contains("fan"), "defaults: ZephCore's bytes: {text}");
+        }
+        p.fan_mode = FAN_MODE_OFF;
+        p.fan_lo = 25;
+        p.fan_hi = 45;
+        let text = companion_text(&p);
+        assert!(text.ends_with(",fan:2,fan_lo:25,fan_hi:45}}"), "{text}");
+        let mut q = companion_defaults();
+        load_companion(&mut q, &text).unwrap();
+        assert_eq!((q.fan_mode, q.fan_lo, q.fan_hi), (FAN_MODE_OFF, 25, 45));
+        assert_eq!(companion_text(&q), text);
+        let stext = server_text(&p);
+        assert!(stext.ends_with(",fan:2,fan_lo:25,fan_hi:45}}"), "{stext}");
+        // Only the one that differs is written.
+        p.fan_mode = FAN_MODE_ON;
+        p.fan_lo = 30;
+        p.fan_hi = 36;
+        assert!(server_text(&p).ends_with(",fan:1}}"));
+        // Out of range or out of order: the defaults, after the sanitiser.
+        for (bad, want) in [
+            ("fan:7,fan_lo:25,fan_hi:45", (FAN_MODE_AUTO, 25, 45)),
+            ("fan:1,fan_lo:50,fan_hi:40", (FAN_MODE_ON, 30, 36)),
+            ("fan:0,fan_lo:101,fan_hi:120", (FAN_MODE_AUTO, 30, 36)),
+            ("fan:0,fan_lo:20,fan_hi:121", (FAN_MODE_AUTO, 30, 36)),
+        ] {
+            let t = companion_text(&sample()).replace("}}", &std::format!(",{bad}}}}}"));
+            let mut q = companion_defaults();
+            load_companion(&mut q, &t).unwrap();
+            q.sanitize(&crate::prefs::BuildDefaults::default());
+            assert_eq!((q.fan_mode, q.fan_lo, q.fan_hi), want, "{bad}");
+        }
     }
 
     #[test]
