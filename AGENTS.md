@@ -294,7 +294,10 @@ A mistake here can brick a board or flash someone else's.
   the AB Labs LR2021 carrier is unreleased: do not publish its images. The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
   feature `ui-stress`) never goes on a node the user uses. The T1000-E's `bringup_t1000e` image is
   dev only and never shipped. The T1000-E bootloader may not read its button (it expects the
-  opposite polarity): enter it with a 1200-baud touch or `start dfu`.
+  opposite polarity): enter it with a 1200-baud touch (first choice) or `start dfu`; holding the
+  button while plugging in rarely works. A T1000-E (or any nRF52840 board) coming from Meshtastic
+  or another non-ZephCore firmware needs its wipe image once before the first node image, or its
+  `/lfs` stays unmountable (the boot console warns).
 - `start dfu` and the fault console's `dfu` leave an ESP32-S3 in its ROM loader. Press EN/RESET or
   power-cycle the board, or run an xtask flash or reset, which clears it. `poweroff` on the RAK3112
   (no button) also needs EN/RESET or a power cycle to wake.

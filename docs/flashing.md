@@ -407,6 +407,17 @@ run's safety backup (`<dir>.before-*`) may hold the app too.
 - **No whole-chip erase.** The firmware keeps identity, settings and bonds outside the app area,
   and none of these commands touches UICR.
 
+## Coming from another firmware
+
+On any nRF52840 board, the first EmberMesh image after Meshtastic, Arduino MeshCore or another
+firmware that is not ZephCore may find that firmware's data where its internal `/lfs` volume
+starts (`0xD4000`). EmberMesh never formats data it does not recognise: the volume stays
+unmountable, nothing is saved, and the boot console prints `WARNING: storage cannot be mounted
+(another firmware's data): ...`. Flash the board's wipe image
+(`<board>_WIPE-identity-and-contacts.uf2`, published in the tools bundle) once, then the node
+image. It erases identity, contacts and bonds, so back up first if you need them. A node that ran
+ZephCore keeps its volume and needs no wipe.
+
 ## RAK3401 with the factory app
 
 A RAK3401 may arrive running its factory Arduino app. After a 1200-baud touch its bootloader can
@@ -474,10 +485,19 @@ cargo xtask flash t1000e repeater --serial <SERIAL>
 On new hardware, flash `bringup_t1000e` first (it never transmits) and check its radio, GPS and
 battery output before you flash a node image.
 
-- **Enter the bootloader by serial, not by the button.** Use the 1200-baud touch or `start dfu`
-  (see [Enter the bootloader](#1-enter-the-bootloader)). Holding the button while you plug the
-  cable in may not work: the bootloader expects the opposite button polarity to the one the
-  board has. The UF2 drive is labelled `T1000-E`.
+- **Enter the bootloader by serial, not by the button.** Try the 1200-baud touch first, or send
+  `start dfu` from the repeater CLI (see [Enter the bootloader](#1-enter-the-bootloader)).
+  Holding the button while you plug the cable in rarely works: the bootloader expects the
+  opposite button polarity to the one the board has. The UF2 drive is labelled `T1000-E`.
+- **From Meshtastic or any other firmware: flash the wipe image once, first.** Meshtastic's app
+  code still sits where EmberMesh keeps its internal `/lfs` volume, so the volume cannot be
+  mounted. EmberMesh never formats data it does not recognise, so nothing is saved: the node gets
+  a new identity at every boot and loses its settings. Flash
+  `seeed_t1000e_WIPE-identity-and-contacts.uf2` once (it erases `/lfs` and the bond store, checks
+  that they are blank and reboots into the `T1000-E` drive), then the node image. The boot
+  console says `WARNING: storage cannot be mounted (another firmware's data)` while the problem
+  is there. The wipe image never touches the bootloader or UICR; back up what you want to keep
+  first.
 - **Radio firmware.** The LR1110 has its own firmware. Below version `0x0303` it cannot use the
   MeshCore sync word, so it will not hear the mesh. EmberMesh does not update it (ZephCore ships
   an updater). The bring-up image prints the version.

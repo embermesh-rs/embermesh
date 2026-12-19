@@ -124,6 +124,13 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
 - **Never formats a volume that has data**. ZephCore formats after any failed mount.
   EmberMesh formats only a completely blank region, or on `erase`. If it cannot read the old
   volume, it runs with a temporary identity and discards saves until you `erase`.
+- **Unmountable storage is announced at boot.** When the internal volume holds data littlefs
+  cannot mount (another firmware's, for example Meshtastic's app code where `/lfs` starts), the
+  companion, repeater, room server and sensor print one console line at boot: `WARNING: storage
+  cannot be mounted (another firmware's data): settings, contacts and identity will not be saved;
+  flash this board's wipe image once, then EmberMesh`. ZephCore says nothing (it formats). It is
+  a console line only: no CLI reply and no file changes. The fix is the board's wipe image, once
+  ([flashing.md](flashing.md#coming-from-another-firmware)).
 - **Bonds are erased by a factory reset**, and a retry marker (`/lfs/bonderase`) makes sure an
   interrupted erase finishes at the next boot.
 - **Failed saves are retried** (60 s, or 10 min on a full volume). ZephCore loses them at reboot.
@@ -1146,6 +1153,8 @@ differences:
     ZephCore ships an updater for it; EmberMesh does not.
   - **Bootloader.** The bootloader may not read the button (it expects the opposite polarity). Use
     the 1200-baud touch or `start dfu` ([flashing.md](flashing.md#seeed-t1000-e-untested)).
+  - **Coming from Meshtastic.** Flash the board's wipe image once before the first node image
+    (see [Storage and files](#storage-and-files)).
 - **RAK4631 WisBlock core** (nRF52840 and SX1262): untested on hardware, released and marked Untested. ZephCore releases it as companion and repeater only; EmberMesh
   builds all five roles. The RAK1910 GPS and an OLED display are not supported yet. The TCXO runs
   at 3.3 V, as ZephCore does (MeshCore uses a lower voltage). The stock RAK bootloader reports the
