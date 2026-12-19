@@ -67,7 +67,8 @@ pub static TX_LED_CHANGED: Signal<Cs, ()> = Signal::new();
 
 /// Transmissions started since boot (wrapping): a board task that must see every transmission,
 /// even one that started and ended before it ran (the T-Beam 1W's fan), compares it with the
-/// count it last saw.
+/// count it last saw. Read it (acquire) before [`TX_LED`]: the radio stores the level before it
+/// counts.
 pub static TX_STARTS: AtomicU32 = AtomicU32::new(0);
 
 /// Signalled with [`TX_LED_CHANGED`], for a second waiter (a board's fan task; one waiter).
@@ -84,15 +85,17 @@ impl RadioWake for MeshSignals {
         if ev.contains(RadioEvent::TX_START) {
             #[cfg(feature = "usb-trace")]
             crate::trace::line(format_args!("RADIO tx start"));
-            TX_STARTS.fetch_add(1, Ordering::Relaxed);
-            TX_LED.store(true, Ordering::Relaxed);
+            // The level before the count, both released: a reader that sees the new count
+            // (acquire) sees the level too, or a later one.
+            TX_LED.store(true, Ordering::Release);
+            TX_STARTS.fetch_add(1, Ordering::Release);
             TX_LED_CHANGED.signal(());
             TX_BOARD_CHANGED.signal(());
         }
         if ev.contains(RadioEvent::TX_DONE) {
             #[cfg(feature = "usb-trace")]
             crate::trace::line(format_args!("RADIO tx done"));
-            TX_LED.store(false, Ordering::Relaxed);
+            TX_LED.store(false, Ordering::Release);
             TX_LED_CHANGED.signal(());
             TX_BOARD_CHANGED.signal(());
             self.raise(MeshEvent::TX_DONE);

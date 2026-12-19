@@ -10,6 +10,10 @@
 //! difference: a transmission runs the fan only on a warm board.
 //!
 //! - `on` and `off` force the level (`off` even with a bad reading: the user asked for it).
+//! - A safety floor no setting changes: from [`CRITICAL_ON_DC`] (65 °C) on, the fan runs in every
+//!   mode, `off` included, and whatever `lo` and `hi` are, until the reading falls below
+//!   [`CRITICAL_OFF_DC`] (60 °C). It acts only on a plausible reading, so `off` with no reading
+//!   keeps the fan off (MeshCore's behaviour). It never stops a transmission.
 //! - `auto`: a thermal hysteresis, on at or above `hi`, off below `lo` (defaults 36 and 30 °C).
 //!   A transmission that starts while the board reads at or above `lo` (or warms past `lo` while
 //!   it is on the air) runs the fan for as long as it lasts and [`TX_COOLDOWN_MS`] after it ends;
@@ -47,6 +51,15 @@ pub const MAX_PLAUSIBLE_DC: i16 = 1200;
 /// How long the fan keeps running after a transmission that ran it, ms (MeshCore's
 /// `FAN_TX_COOLDOWN_MS`).
 pub const TX_COOLDOWN_MS: u64 = 15_000;
+/// The PCB temperature from which the fan runs in every mode, tenths of °C. Fixed in the
+/// firmware: no setting changes it.
+pub const CRITICAL_ON_DC: i16 = 650;
+/// The reading below which the safety floor lets go, tenths of °C (the hysteresis).
+pub const CRITICAL_OFF_DC: i16 = 600;
+const _: () = assert!(CRITICAL_OFF_DC < CRITICAL_ON_DC && CRITICAL_ON_DC < MAX_PLAUSIBLE_DC);
+/// Consecutive readings of eight identical raw samples after which the reading is taken as
+/// stuck ([`StuckGuard`]).
+pub const STUCK_READINGS: u8 = 3;
 /// How often the thermistor is read, ms (MeshCore polls every second).
 pub const POLL_MS: u64 = 1_000;
 
@@ -94,6 +107,42 @@ pub fn ntc_temp_dc(spec: &NtcSpec, mv: u16) -> Option<i16> {
         return None;
     }
     Some(dc as i16)
+}
+
+/// Detects an input that does not move: a pad on a test bus or a stuck converter reads one code
+/// every time. A real 12-bit conversion of a 5 kΩ source has noise of a few codes, so eight
+/// identical samples in one reading are rare; one such reading is not taken as stuck (a quiet
+/// board could give it now and then), [`STUCK_READINGS`] in a row with the same code are. The
+/// error is on the safe side: a falsely "stuck" reading only runs the fan until the next
+/// reading that varies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StuckGuard {
+    /// The code of the flat readings so far, and how many in a row.
+    flat: Option<(u16, u8)>,
+}
+
+impl StuckGuard {
+    /// A guard that has seen no reading.
+    pub const fn new() -> Self {
+        Self { flat: None }
+    }
+
+    /// Takes the raw samples of one reading; returns false when the input is stuck.
+    pub fn accept(&mut self, raw: &[u16]) -> bool {
+        let code = match raw {
+            [first, rest @ ..] if raw.len() > 1 && rest.iter().all(|r| r == first) => *first,
+            _ => {
+                self.flat = None;
+                return true;
+            }
+        };
+        let n = match self.flat {
+            Some((c, n)) if c == code => n.saturating_add(1),
+            _ => 1,
+        };
+        self.flat = Some((code, n));
+        n < STUCK_READINGS
+    }
 }
 
 /// The fan's mode.
@@ -188,6 +237,8 @@ pub struct Fan {
     temp_dc: Option<i16>,
     /// The hysteresis state of `auto`.
     thermal_on: bool,
+    /// The safety floor holds the fan on (any mode).
+    critical: bool,
     /// A transmission is on the air.
     tx_active: bool,
     /// The transmission on the air runs the fan (it started, or got, warm).
@@ -210,6 +261,7 @@ impl Fan {
         Self {
             temp_dc: None,
             thermal_on: false,
+            critical: false,
             tx_active: false,
             tx_boost: false,
             cooldown_until_ms: None,
@@ -251,7 +303,16 @@ impl Fan {
     /// Recomputes the level at `now_ms` and returns it.
     fn decide(&mut self, cfg: &FanConfig, now_ms: u64) -> bool {
         let cooling = self.tx_cooling(now_ms);
+        // The safety floor: a plausible reading only; no reading leaves `off` off.
+        if let Some(t) = self.temp_dc {
+            if t >= CRITICAL_ON_DC {
+                self.critical = true;
+            } else if t < CRITICAL_OFF_DC {
+                self.critical = false;
+            }
+        }
         self.on = match cfg.mode {
+            _ if self.critical => true,
             FanMode::On => true,
             FanMode::Off => false,
             FanMode::Auto => match self.temp_dc {
@@ -282,6 +343,21 @@ impl Fan {
 
     /// The settings changed (or time passed) at `now_ms`: the level for them. Returns it.
     pub fn update(&mut self, cfg: &FanConfig, now_ms: u64) -> bool {
+        self.decide(cfg, now_ms)
+    }
+
+    /// One pass of the fan task at `now_ms`: `started` is whether the transmission count moved
+    /// since the last pass, `on_air` the TX level read after the count. The level decides
+    /// whether a transmission is on the air, so a start whose level is not yet visible is
+    /// picked up on the pass that sees it, and one that is over already still gets its end (and
+    /// cooldown). Returns the level.
+    pub fn tx_pass(&mut self, cfg: &FanConfig, started: bool, on_air: bool, now_ms: u64) -> bool {
+        if started || (on_air && !self.tx_active) {
+            self.tx_start(cfg, now_ms);
+        }
+        if !on_air {
+            self.tx_end(cfg, now_ms);
+        }
         self.decide(cfg, now_ms)
     }
 
@@ -558,5 +634,118 @@ mod tests {
         assert!(f.update(&AUTO, u64::MAX - 1));
         assert_eq!(f.cooldown_s(u64::MAX), 0);
         assert!(!f.update(&AUTO, u64::MAX));
+    }
+
+    const OFF: FanConfig = FanConfig {
+        mode: FanMode::Off,
+        ..FanConfig::DEFAULT
+    };
+
+    #[test]
+    fn the_safety_floor_runs_the_fan_in_every_mode() {
+        let high_auto = FanConfig::from_prefs(0, 100, 120);
+        for cfg in [
+            high_auto,
+            OFF,
+            FanConfig::from_prefs(2, 100, 120),
+            FanConfig::from_prefs(1, 0, 120),
+        ] {
+            let mut f = Fan::new();
+            assert_eq!(f.reading(&cfg, Some(649), 0), cfg.mode == FanMode::On);
+            assert!(f.reading(&cfg, Some(650), 1_000), "{cfg:?}: on at 65 C");
+            assert!(
+                f.reading(&cfg, Some(620), 2_000),
+                "held through the hysteresis"
+            );
+            assert!(f.reading(&cfg, Some(600), 3_000), "still held at 60 C");
+            assert!(
+                f.update(&cfg, 4_000),
+                "a settings change does not release it"
+            );
+            let released = f.reading(&cfg, Some(599), 5_000);
+            assert_eq!(
+                released,
+                cfg.mode == FanMode::On,
+                "{cfg:?}: released below 60 C"
+            );
+        }
+    }
+
+    #[test]
+    fn the_safety_floor_ignores_no_reading_in_off() {
+        let mut f = Fan::new();
+        assert!(!f.reading(&OFF, None, 0), "off stays off without a reading");
+        assert!(f.reading(&OFF, Some(700), 1_000));
+        // The reading is lost while the floor holds: it keeps holding.
+        assert!(f.reading(&OFF, None, 2_000));
+        assert!(!f.reading(&OFF, Some(550), 3_000));
+    }
+
+    #[test]
+    fn the_safety_floor_keeps_the_auto_hysteresis_apart() {
+        let mut f = Fan::new();
+        assert!(f.reading(&AUTO, Some(700), 0));
+        // Below 60 C but above hi: auto's own state keeps the fan on.
+        assert!(f.reading(&AUTO, Some(400), 1_000));
+        assert!(!f.reading(&AUTO, Some(290), 2_000));
+    }
+
+    #[test]
+    fn stuck_guard_needs_identical_samples_in_a_row() {
+        let mut g = StuckGuard::new();
+        let flat = [1800u16; 8];
+        let mut noisy = flat;
+        noisy[3] = 1801;
+        assert!(g.accept(&noisy));
+        assert!(g.accept(&flat));
+        assert!(g.accept(&flat));
+        assert!(!g.accept(&flat), "the third flat reading in a row");
+        assert!(!g.accept(&flat));
+        assert!(g.accept(&noisy), "a varying reading clears it");
+        assert!(g.accept(&flat), "and the count starts again");
+        // A different flat code restarts the count.
+        assert!(g.accept(&[1700u16; 8]));
+        assert!(g.accept(&[1700u16; 8]));
+        assert!(g.accept(&[1800u16; 8]));
+        // Too few samples to judge, and none.
+        assert!(g.accept(&[5]));
+        assert!(g.accept(&[]));
+    }
+
+    #[test]
+    fn a_start_seen_before_its_level_is_not_lost() {
+        let mut f = Fan::new();
+        f.reading(&AUTO, Some(400), 0);
+        // The count moved, the level reads over: a short warm TX ran the fan's cooldown.
+        assert!(f.tx_pass(&AUTO, true, false, 100));
+        assert_eq!(f.cooldown_s(100), 15);
+        // Cool board: the same pattern leaves the fan alone.
+        let mut c = Fan::new();
+        c.reading(&AUTO, Some(250), 0);
+        assert!(!c.tx_pass(&AUTO, true, false, 100));
+        assert_eq!(c.cooldown_s(100), 0);
+    }
+
+    #[test]
+    fn the_level_alone_starts_a_transmission() {
+        let mut f = Fan::new();
+        f.reading(&AUTO, Some(320), 0);
+        // The level is seen on a pass whose count did not move: still a transmission.
+        assert!(f.tx_pass(&AUTO, false, true, 100));
+        assert_eq!(f.cooldown_s(100), 15, "warm: boosted while on the air");
+        assert!(
+            f.tx_pass(&AUTO, false, true, 200),
+            "stays on while on the air"
+        );
+        assert!(
+            f.tx_pass(&AUTO, false, false, 300),
+            "cooldown after the end"
+        );
+        assert!(!f.tx_pass(&AUTO, false, false, 15_400));
+        // Idle passes change nothing.
+        let mut c = Fan::new();
+        c.reading(&AUTO, Some(250), 0);
+        assert!(!c.tx_pass(&AUTO, false, false, 100));
+        assert!(!c.tx_pass(&AUTO, false, true, 200), "cool TX: no fan");
     }
 }

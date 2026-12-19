@@ -1318,6 +1318,15 @@ differences:
     transmission never latches the thermal state. The commands and replies are MeshCore's
     (`get fan`, `set fan on|off|auto`, `set fan.lo`, `set fan.hi`; see [CLI](cli.md)). The fan runs
     at boot until the first reading, about a second.
+  - **Fan safety floor.** MeshCore has none: `set fan off` or a high `fan.hi` keeps the fan off at
+    any temperature. EmberMesh runs the fan in every mode (`off` too) and whatever `fan.lo` and
+    `fan.hi` say once the PCB next to the PA reads 65 °C, and lets go below 60 °C. The two limits
+    are fixed in the firmware. `get fan` is unchanged: it shows the reading and `fan=on`. It never
+    stops a transmission. A missing reading does not trigger it, so `off` with no reading keeps the
+    fan off, as MeshCore does; `auto` runs the fan then.
+  - **Stuck thermistor reading.** A reading whose eight raw conversions are identical, three
+    readings in a row with the same code, counts as no reading (the fan runs in `auto`): a real
+    converter has noise, a pad on a test bus or a stuck converter has none.
   - **Fan settings.** EmberMesh keeps them in `prefs.json`, in the `zc` object (`fan`, `fan_lo`,
     `fan_hi`), and writes the keys only when they differ from the defaults (`auto`, 30, 36), so a
     default node's file is unchanged. MeshCore keeps them in its own settings store, so a node moved

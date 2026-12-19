@@ -8,7 +8,10 @@
 //! ended between two wakes is still counted), and when the settings change ([`note_prefs`], from
 //! the mesh loop after every step). The reading borrows ADC2 from the entropy source
 //! (`chip::adc2_oneshot`); until the first reading, without the eFuse calibration, or after a
-//! lend fault, there is no reading and the fan runs (unless its mode is `off`).
+//! lend fault, there is no reading and the fan runs (unless its mode is `off`). A reading whose
+//! eight raw samples are identical, three readings in a row, counts as no reading too (a pad on
+//! a test bus or a stuck converter). From 65 C the fan runs in every mode (the safety floor,
+//! [`crate::pure::fan`]).
 //!
 //! The fan output keeps its level through light sleep (the digital pads stay powered, as the
 //! other boards' RF switch and LED lines do), and the task's one-second timer wakes the chip to
@@ -32,7 +35,7 @@ use log::{info, warn};
 
 use crate::chip::adc1_oneshot::lend_faulted;
 use crate::chip::adc2_oneshot::{self, Calibration};
-use crate::pure::fan::{Fan, FanConfig, NtcSpec, POLL_MS, ntc_temp_dc};
+use crate::pure::fan::{Fan, FanConfig, NtcSpec, POLL_MS, StuckGuard, ntc_temp_dc};
 
 /// ADC2 channel of GPIO14.
 const NTC_CHANNEL: u8 = 3;
@@ -92,11 +95,13 @@ pub fn status() -> FanStatus {
     })
 }
 
-/// One thermistor reading in tenths of °C, `None` for no plausible one.
-fn read(spec: &NtcSpec, cal: Option<&Calibration>) -> Option<i16> {
+/// One thermistor reading in tenths of °C, `None` for no plausible one, or for an input that
+/// reads one code every time ([`StuckGuard`]).
+fn read(spec: &NtcSpec, cal: Option<&Calibration>, stuck: &mut StuckGuard) -> Option<i16> {
     let cal = cal?;
     let mut raw = [0u16; SAMPLES];
     match adc2_oneshot::read_channel(NTC_CHANNEL, cal.init_code, &mut raw) {
+        Ok(_) if !stuck.accept(&raw) => None,
         Ok(_) => adc2_oneshot::reading_mv(cal, &raw).and_then(|mv| ntc_temp_dc(spec, mv)),
         Err(_) => None,
     }
@@ -119,7 +124,8 @@ pub async fn fan_task(spec: NtcSpec, hw: FanHw) {
         c
     };
     let mut state = Fan::new();
-    let mut seen_tx = TX_STARTS.load(Ordering::Relaxed);
+    let mut stuck = StuckGuard::new();
+    let mut seen_tx = TX_STARTS.load(Ordering::Acquire);
     let mut next_poll = Instant::now();
     let mut shown: Option<(bool, bool)> = None;
     loop {
@@ -127,20 +133,17 @@ pub async fn fan_task(spec: NtcSpec, hw: FanHw) {
         let ms = now.as_millis();
         let cfg = FanConfig::unpack(CONFIG.load(Ordering::Relaxed));
         // A transmission that started since the last pass, and its end if it is over already.
-        let starts = TX_STARTS.load(Ordering::Relaxed);
-        if starts != seen_tx {
-            seen_tx = starts;
-            state.tx_start(&cfg, ms);
-        }
-        if !TX_LED.load(Ordering::Relaxed) {
-            state.tx_end(&cfg, ms);
-        }
-        let on = if now >= next_poll {
+        // The count first, then the level (the radio stores the level before it counts): a new
+        // count comes with a level that is already visible, or with one that is over again.
+        let starts = TX_STARTS.load(Ordering::Acquire);
+        let started = starts != seen_tx;
+        seen_tx = starts;
+        let on_air = TX_LED.load(Ordering::Acquire);
+        let mut on = state.tx_pass(&cfg, started, on_air, ms);
+        if now >= next_poll {
             next_poll = now + Duration::from_millis(POLL_MS);
-            state.reading(&cfg, read(&spec, cal.as_ref()), ms)
-        } else {
-            state.update(&cfg, ms)
-        };
+            on = state.reading(&cfg, read(&spec, cal.as_ref(), &mut stuck), ms);
+        }
         fan.set_level(if on { Level::High } else { Level::Low });
         let temp_dc = state.temp_dc();
         STATUS.lock(|c| {
