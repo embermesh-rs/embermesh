@@ -391,7 +391,7 @@ Repeater, room server and sensor roles with a region table.
 | `set adc.multiplier full` | Calibrate against the 100% point on a full charge |
 | `get fan` | LilyGo T-Beam 1W only: `> <mode> <temp>C fan=<on\|off> cd=<s>s`, for example `> auto 31.4C fan=off cd=0s`. `<temp>` is the PA thermistor's reading, `n/a` while there is no plausible one; `cd` is the seconds of fan run left after a transmission. Other boards answer as for an unknown setting |
 | `set fan <on\|off\|auto>` | T-Beam 1W only: the PA fan always on, always off, or by temperature (`auto`, the default). Saved. `OK - fan <mode>`, or `Error: fan must be on, off, or auto`. From 65 °C (until 60 °C) the fan runs in every mode, `off` included |
-| `set fan.lo <C>`, `set fan.hi <C>` | T-Beam 1W only: in `auto`, the fan starts at `fan.hi` (default 36) and stops below `fan.lo` (default 30); a transmission runs it only when the PA is at `fan.lo` or above, then for 15 s more. Saved. `OK - fan.lo <C>`, `Error: fan.lo must be 0..100 and < fan.hi`; `OK - fan.hi <C>`, `Error: fan.hi must be > fan.lo and <= 120` |
+| `set fan.lo <C>`, `set fan.hi <C>` | T-Beam 1W only: in `auto`, the fan starts at `fan.hi` (default 36) and stops below `fan.lo` (default 30); a transmission runs it only when the PA is at `fan.lo` or above, then for 15 s more. Saved. `OK - fan.lo <C>`, `Error: fan.lo must be 0..100 and < fan.hi`; `OK - fan.hi <C>`, `Error: fan.hi must be > fan.lo and <= 120`. There are no getters for `fan.lo` and `fan.hi` (as in MeshCore): `get fan` shows the mode, the temperature, the fan state and the cooldown |
 
 ## Statistics and logging
 

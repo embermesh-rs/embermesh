@@ -858,6 +858,10 @@ cargo xtask flash tbeam1w repeater --serial AA:BB:CC:DD:EE:FF --backup ~/em-back
   release RST, then release BOOT: the ROM loader shows the `usb-Espressif_USB_JTAG_serial_debug_unit_<MAC>`
   port. Back the node up from there (`cargo xtask backup tbeam1w <dir> --serial <MAC>`), then flash
   with `--backup <dir>`. If a job leaves the board in the ROM loader, press RST.
+- **The final reset.** On this board xtask ends a flash, restore or recover with a watchdog reset
+  (`esptool --after watchdog-reset`), after it clears the force-download bit as on every
+  USB-Serial-JTAG board. The usual `hard-reset` left the chip in the ROM loader here. The other
+  boards keep `hard-reset`.
 - **Only the T-Beam 1W's images.** Its images carry a board marker, and xtask refuses another
   board's image on a T-Beam 1W node and a T-Beam 1W image on another board's node (the RAK3112, the
   Heltec V4 and V4-R8 and the T-Deck share its partition table). It also checks the chip's PSRAM

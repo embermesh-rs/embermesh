@@ -23,6 +23,7 @@ use super::super::layout::{ESP32S3, Layout};
 use super::super::probe::capture_max;
 use super::super::safety::{PrivateDir, current_uid};
 use crate::flash::run_bounded;
+use crate::table::Board;
 use crate::{Error, Result};
 
 /// Time limits, in seconds, for the `espflash` commands.
@@ -1021,6 +1022,27 @@ impl Espflash {
         a
     }
 
+    /// The arguments of `esptool` that reset the chip into its firmware with the watchdog: a
+    /// `read-mac` through the ROM loader the chip is in (no reset before), then a watchdog
+    /// reset after it. Only the LilyGo T-Beam 1W uses it, see [`Espflash::resets_by_watchdog`].
+    pub fn esptool_watchdog_reset_args(&self) -> Vec<OsString> {
+        let mut a = self.esptool_base("read-mac");
+        let after = a
+            .iter()
+            .rposition(|x| x == "no-reset")
+            .expect("esptool_base ends with `--after no-reset`");
+        a[after] = "watchdog-reset".into();
+        a
+    }
+
+    /// Whether the final reset of this board is a watchdog reset. The T-Beam 1W stays in its ROM
+    /// loader after the `hard-reset` of `espflash` over its USB-Serial-JTAG port (with the
+    /// force-download bit cleared), and boots after a watchdog reset. Per board, not for every
+    /// USB-Serial-JTAG board: the others boot after `hard-reset` and are left as they are.
+    fn resets_by_watchdog(&self) -> bool {
+        self.link == Link::UsbJtag && self.layout.board == Board::LilygoTbeam1w
+    }
+
     /// The arguments of `esptool` that read the 32-bit word at `addr`.
     pub fn read_mem_args(&self, addr: u32) -> Vec<OsString> {
         let mut a = self.esptool_base("read-mem");
@@ -1292,7 +1314,17 @@ impl EspTool for Espflash {
         // loader), but is reported: the board then needs a power cycle. Over a USB-UART bridge
         // nothing is cleared (see `clear_force_download`).
         let cleared = self.clear_force_download();
-        let reset = self.run("reset", &[], limit::INFO);
+        let reset = if self.resets_by_watchdog() {
+            let mut c = Command::new(&self.esptool);
+            c.args(self.esptool_watchdog_reset_args())
+                .current_dir(self.cwd.path())
+                .stdin(Stdio::null());
+            self.scrub(&mut c);
+            run_bounded(&mut c, limit::INFO)
+                .map_err(|e| Error::from(format!("esptool watchdog reset: {e}")))
+        } else {
+            self.run("reset", &[], limit::INFO)
+        };
         match (cleared, reset) {
             (Ok(()), r) => r,
             (Err(e), Ok(())) => Err(Error::from(format!(
@@ -1667,6 +1699,44 @@ mod tests {
         // An existing output file is never overwritten.
         let e = t.read_flash(0, 0x1000, &port).unwrap_err().to_string();
         assert!(e.contains("exists"), "{e}");
+    }
+
+    #[test]
+    fn only_the_tbeam_1w_resets_by_watchdog_and_still_clears_force_download() {
+        use crate::backup::layout::LILYGO_TBEAM_1W;
+        let port = PathBuf::from(format!(
+            "{BY_ID}/{PORT_PREFIX}02:00:00:AB:CD:EF{PORT_SUFFIX}"
+        ));
+        let p = port.to_str().unwrap().to_owned();
+        let t = Espflash::new(port.clone(), &LILYGO_TBEAM_1W).unwrap();
+        assert!(t.resets_by_watchdog());
+        let s: Vec<String> = t
+            .esptool_watchdog_reset_args()
+            .iter()
+            .map(|x| x.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            s,
+            [
+                "--chip",
+                "esp32s3",
+                "--port",
+                p.as_str(),
+                "--no-stub",
+                "--before",
+                "no-reset",
+                "--after",
+                "watchdog-reset",
+                "read-mac"
+            ]
+        );
+        // The force-download clear is unchanged and still runs first.
+        assert_eq!(t.esptool_args()[8], "no-reset");
+        // The other USB-Serial-JTAG boards keep `hard-reset`.
+        for l in [&XIAO_S3, &RAK3112] {
+            let o = Espflash::new(port.clone(), l).unwrap();
+            assert!(!o.resets_by_watchdog());
+        }
     }
 
     #[test]

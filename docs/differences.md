@@ -1316,7 +1316,7 @@ differences:
     Outside a transmission both follow the thermistor: on at `fan.hi`, off below `fan.lo`, on when
     the reading is implausible (below -20 °C, above 120 °C, or a failed conversion), and a
     transmission never latches the thermal state. The commands and replies are MeshCore's
-    (`get fan`, `set fan on|off|auto`, `set fan.lo`, `set fan.hi`; see [CLI](cli.md)). The fan runs
+    (`get fan`, `set fan on|off|auto`, `set fan.lo`, `set fan.hi`, with no getters for the last two; see [CLI](cli.md)). The fan runs
     at boot until the first reading, about a second.
   - **Fan safety floor.** MeshCore has none: `set fan off` or a high `fan.hi` keeps the fan off at
     any temperature. EmberMesh runs the fan in every mode (`off` too) and whatever `fan.lo` and
