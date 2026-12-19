@@ -1193,7 +1193,7 @@ mod tests {
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Repeater, false, false),
-            "esp32s3,ota-ap,stack-logs,warn-logs"
+            "esp32s3,ota-ap,light-sleep,stack-logs,warn-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::RoomServer, false, false),
@@ -1211,7 +1211,7 @@ mod tests {
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Sensor, false, false),
-            "esp32s3,stack-logs,info-logs"
+            "esp32s3,light-sleep,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::Sensor, false, false),

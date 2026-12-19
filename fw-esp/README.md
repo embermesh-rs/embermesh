@@ -22,8 +22,8 @@ companion protocol (crates `embermesh`, `em-app`, `em-radio`). What is specific 
   with the radio (`src/chip/shared_spi.rs`; the radio has priority, the display sends DMA strips),
   the keyboard (I2C) and trackball drive it (`src/tdeck/`), and em-app's UI bridge feeds it from
   the companion role. It has no WiFi and no OTA hotspot.
-- No battery reading on any board. The RAK3112 repeater, room server and sensor images (feature
-  `light-sleep`; not the XIAO's yet) sleep between events when `powersaving` is on (see below); every other image idles
+- No battery reading on any board. The XIAO ESP32-S3 and RAK3112 repeater, room server and sensor images (feature
+  `light-sleep`) sleep between events when `powersaving` is on (see below); every other image idles
   the CPU between events. Power-off (`poweroff`) is deep sleep; the XIAO wakes on its button, the
   RAK3112 (no button) on a reset.
 - `start dfu` reboots into the ROM download mode, which stays until a reset by EN/RESET, a power
@@ -38,7 +38,7 @@ temperature and deep-sleep code; `radio_test_esp` brings the RAK3112 radio up.
 
 ## Light sleep (feature `light-sleep`)
 
-The RAK3112 repeater, room server and sensor images (the XIAO's not yet: they are released) sleep between events (esp-rtos's automatic light sleep
+The XIAO ESP32-S3 and RAK3112 repeater, room server and sensor images sleep between events (esp-rtos's automatic light sleep
 from its idle hook, until the next timer expiry) while the stored `powersaving` setting is on. The
 policy is `src/pure/power.rs` (host-tested); `src/power.rs` is the glue: it holds one esp-hal wake
 lock while any of these stands, and drops it when none does.

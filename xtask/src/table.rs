@@ -661,11 +661,11 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1212;
 /// over [`ESP_COMPANION_TARGET`], hence its own target.
 const HELTEC_V4R8_COMPANION_TARGET: u32 = 1253;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
-/// [`ESP_OTA_TARGET`]). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
+/// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
 /// server 870,592 bytes (850.2 KiB).
 const HELTEC_V3_OTA_TARGET: u32 = 870;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 repeater and room server (WiFi OTA, as
-/// [`ESP_OTA_TARGET`], plus the FEM code). Measured: the repeaters 883,904 bytes (V4, 863.2 KiB,
+/// the plain OTA target, plus the FEM code). Measured: the repeaters 883,904 bytes (V4, 863.2 KiB,
 /// which sets it) and 883,520 bytes (V4-R8), the room servers 864,464 and 864,064 bytes.
 const HELTEC_V4_OTA_TARGET: u32 = 864;
 /// Warn target (KiB) of the Heltec V3 sensor and KISS modem (no WiFi, as [`ESP_TARGET`]).
@@ -684,7 +684,10 @@ const HELTEC_V3_OBSERVER_TARGET: u32 = 1004;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 observers (as [`ESP_OBSERVER_TARGET`]). Measured
 /// 1,025,248 bytes (V4, 1001.2 KiB, which sets it) and 1,024,752 bytes (V4-R8).
 const HELTEC_V4_OBSERVER_TARGET: u32 = 1002;
-/// Warn target (KiB) of the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
+/// History of the plain OTA target (`ESP_OTA_TARGET`, 857 KiB at the end; no image has it now that
+/// every ESP32-S3 repeater and room server that has the OTA hotspot also sleeps, so
+/// [`ESP_OTA_SLEEP_TARGET`] below is that target plus 5 KiB):
+/// the ESP32-S3 repeater and room server (no uplink): 825 to 827 KiB with
 /// WiFi OTA (the target dates from 866 to 868 KiB). The WiFi driver blobs and the TCP/IP stack add
 /// about 380 KiB, the OTA slot writer, the package and image-key checks and the hotspot's session
 /// key about 18 KiB. ZephCore's XIAO ESP32-S3 repeater with WiFi OTA is about 778 KiB. Lowered
@@ -719,13 +722,15 @@ const HELTEC_V4_OBSERVER_TARGET: u32 = 1002;
 /// Raised again from 856 to 857 KiB for the OTA start hardening (the hotspot key wiped on drop, so
 /// the OTA replies carry drop code, and the start origin passed to the board): measured with the
 /// CI stand-in key, the XIAO ESP32-S3 repeater 876,704 bytes against 876,448 before.
-const ESP_OTA_TARGET: u32 = 857;
-/// Warn target (KiB) of the RAK3112 repeater and room server, which have automatic light sleep
+/// Warn target (KiB) of the XIAO ESP32-S3 and RAK3112 repeater and room server, which have automatic light sleep
 /// (feature `light-sleep`: the esp-rtos idle hook with esp-hal's sleep code, the wake policy, the
-/// USB probe, the sleep meter and `get pm`, the button task): [`ESP_OTA_TARGET`] plus 5 KiB. The
+/// USB probe, the sleep meter and `get pm`, the button task): the plain OTA target plus 5 KiB. The
 /// first builds measured +5.4 KB: the repeater 846.9 KiB (867,248 bytes) with the CI stand-in
-/// key, when [`ESP_OTA_TARGET`] was 843 KiB. The XIAO ESP32-S3 images have none of it yet and keep [`ESP_OTA_TARGET`].
-/// Raised from 861 to 862 KiB with [`ESP_OTA_TARGET`] for the OTA start hardening: measured with
+/// key, when the plain OTA target was 843 KiB. The XIAO ESP32-S3 images measure the same: with the
+/// feature they grew by 5,120 (repeater) and 5,152 bytes (room server), measured keyed
+/// (`EM_OTA_PUBKEY` set), to 882,272 and 862,736 bytes (861.6 and 842.5 KiB), so the one target
+/// serves both boards.
+/// Raised from 861 to 862 KiB with the plain OTA target for the OTA start hardening: measured with
 /// the CI stand-in key, the RAK3112 repeater 881,840 bytes against 881,600 before.
 const ESP_OTA_SLEEP_TARGET: u32 = 862;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
@@ -775,11 +780,12 @@ const ESP_UPLINK_TARGET: u32 = 1122;
 /// Raised from 430 to 431 KiB for the board layer for the Heltec boards (PSRAM, wired-link and battery fields, the RNG's ADC1 lend path now compiled on every board): measured with the CI stand-in key,
 /// the XIAO ESP32-S3 sensor 440,576 bytes against 440,304 before.
 const ESP_TARGET: u32 = 431;
-/// Warn target (KiB) of the RAK3112 sensor, which has automatic light sleep (see
+/// Warn target (KiB) of the XIAO ESP32-S3 and RAK3112 sensor, which have automatic light sleep (see
 /// [`ESP_OTA_SLEEP_TARGET`]): [`ESP_TARGET`] plus 5 KiB. The first build measured +4.9 KB, 432.9 KiB
 /// (443,312 bytes) with the CI stand-in key, when [`ESP_TARGET`] was 429 KiB. Separate from [`ESP_TARGET`], so the KISS modem's
-/// gate is not loosened.
-/// Raised from 435 to 436 KiB for the OTA start hardening (as [`ESP_OTA_TARGET`]): measured with
+/// gate is not loosened. The XIAO sensor measured +5,136 bytes with the feature, keyed
+/// (`EM_OTA_PUBKEY` set): 445,744 bytes (435.3 KiB).
+/// Raised from 435 to 436 KiB for the OTA start hardening (as the plain OTA target): measured with
 /// the CI stand-in key, the RAK3112 sensor 445,696 bytes against 445,440 before.
 const ESP_SENSOR_SLEEP_TARGET: u32 = 436;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
@@ -1283,25 +1289,25 @@ pub const IMAGES: [Image; 98] = [
         XiaoEsp32s3,
         Repeater,
         "xiao_esp32s3_repeater",
-        &[Feature::Ota],
+        &[Feature::Ota, Feature::LightSleep],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        ESP_OTA_SLEEP_TARGET,
     ),
     img(
         XiaoEsp32s3,
         RoomServer,
         "xiao_esp32s3_room_server",
-        &[Feature::Ota],
+        &[Feature::Ota, Feature::LightSleep],
         ESP_BASE,
-        ESP_OTA_TARGET,
+        ESP_OTA_SLEEP_TARGET,
     ),
     img(
         XiaoEsp32s3,
         Sensor,
         "xiao_esp32s3_sensor",
-        &[],
+        &[Feature::LightSleep],
         ESP_BASE,
-        ESP_TARGET,
+        ESP_SENSOR_SLEEP_TARGET,
     ),
     img(
         XiaoEsp32s3,
@@ -1982,14 +1988,15 @@ mod tests {
                 "{}",
                 i.bin
             );
-            // Light sleep exactly on the RAK3112 repeater, room-server and sensor images (dev and
-            // test until it has soaked; the XIAO's get it with a one-line change here). The
-            // uplink, observer, bridge, companion and KISS images never sleep: esp-radio holds a
-            // wake lock while it runs, and KISS is a USB link.
+            // Light sleep exactly on the XIAO ESP32-S3 and RAK3112 repeater, room-server and
+            // sensor images. The Heltec boards (they hold the radio's lines across a sleep in
+            // ZephCore, which EmberMesh does not do yet), the uplink, observer, bridge,
+            // companion and KISS images never sleep: esp-radio holds a wake lock while it runs,
+            // and KISS is a USB link.
             assert_eq!(
                 i.features.contains(&Feature::LightSleep),
                 i.chip == Chip::Esp32s3
-                    && i.board == Board::Rak3112
+                    && matches!(i.board, Board::XiaoEsp32s3 | Board::Rak3112)
                     && matches!(i.role, Role::Repeater | Role::RoomServer | Role::Sensor),
                 "{}",
                 i.bin
@@ -2269,12 +2276,17 @@ mod tests {
                     &[Feature::Ota]
                 }
                 Role::Companion => &[Feature::Ota, Feature::CompanionWifi],
-                // Light sleep on the RAK3112 servers that run no radio stack beyond the OTA hotspot.
-                Role::Repeater | Role::RoomServer if i.board == Board::Rak3112 => {
+                // Light sleep on the XIAO and RAK3112 servers that run no radio stack beyond the
+                // OTA hotspot.
+                Role::Repeater | Role::RoomServer
+                    if matches!(i.board, Board::XiaoEsp32s3 | Board::Rak3112) =>
+                {
                     &[Feature::Ota, Feature::LightSleep]
                 }
                 Role::Repeater | Role::RoomServer => &[Feature::Ota],
-                Role::Sensor if i.board == Board::Rak3112 => &[Feature::LightSleep],
+                Role::Sensor if matches!(i.board, Board::XiaoEsp32s3 | Board::Rak3112) => {
+                    &[Feature::LightSleep]
+                }
                 Role::RepeaterBridgeRs232 => &[Feature::Ota, Feature::Rs232Bridge],
                 Role::RepeaterBridgeEspnow => &[Feature::EspnowBridge],
                 _ => &[],
@@ -2340,12 +2352,7 @@ mod tests {
             assert_eq!(plain.base(), plain);
             for b in [Board::XiaoEsp32s3, Board::Rak3112] {
                 let (p, u) = (find(b, plain).unwrap(), find(b, up).unwrap());
-                let want = if b == Board::Rak3112 {
-                    ESP_OTA_SLEEP_TARGET
-                } else {
-                    ESP_OTA_TARGET
-                };
-                assert_eq!(p.target_kib, want, "{b} {plain}");
+                assert_eq!(p.target_kib, ESP_OTA_SLEEP_TARGET, "{b} {plain}");
                 assert_eq!(u.target_kib, ESP_UPLINK_TARGET, "{b} {up}");
                 assert_eq!(u.bin, format!("{}_uplink", p.bin));
                 assert_eq!(u.release, p.release && UPLINK_RELEASED, "{b} {up}");

@@ -424,7 +424,7 @@ ota = ["net"]
 # companion, repeater and room-server images. The observer and the uplink images have none (their
 # upload page runs on their station), which saves about 19 KiB in each.
 ota-ap = ["ota"]
-# Automatic light sleep between events (the RAK3112 repeater, room server and sensor images; the
+# Automatic light sleep between events (the XIAO ESP32-S3 and RAK3112 repeater, room server and sensor images; the
 # images that run the WiFi or Bluetooth radio never sleep, as esp-radio holds a wake lock for as
 # long as it runs). esp-rtos sleeps from its idle hook when no wake lock is held; `power` holds
 # one while `powersaving` is off, in the awake window after boot and each user action, while a

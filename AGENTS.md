@@ -68,9 +68,9 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   `repeater`. They are enabled in the image table (`BRIDGE_RELEASED` in `xtask/src/table.rs`) but
   not yet collected into releases; build them yourself. `bringup` and
   `p256-selftest` are debug-only and never shipped. The RAK3112 has a `companion` too (BLE and the
-  companion's WiFi, the XIAO's image on the other board; released, marked untested). The RAK3112 `repeater`,
+  companion's WiFi, the XIAO's image on the other board; released, marked untested). The XIAO ESP32-S3 and RAK3112 `repeater`,
   `room-server` and `sensor` images have automatic light sleep (feature `light-sleep`, gated by
-  `powersaving`, on by default for a new repeater or room server; the XIAO's get it after the RAK3112 soak; `docs/differences.md`). `maint` and `wipe` are nRF52840 tool images (never
+  `powersaving`, on by default for a new repeater or room server; `docs/differences.md`). Any new ESP32-S3 image that can sleep gets the feature (not the companion, KISS, observer, uplink or bridge images, which a radio or a cable link holds awake). `maint` and `wipe` are nRF52840 tool images (never
   nodes, published only in the tools bundle); `wipe` erases identity, contacts and bonds on boot, so
   never flash it to a node that was not backed up (`xtask flash` refuses it).
 - Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
