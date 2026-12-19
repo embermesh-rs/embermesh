@@ -3,7 +3,9 @@
 //! the Heltec FEM probe and the default TX power. The board modules (`boards/*`) build their
 //! `BoardSpec` from these; the hardware code acts on them.
 
-use crate::pure::battery_adc::{AdcCtrl, BatterySpec, MULTIPLIER_E4_V3_V4, MULTIPLIER_E4_V4R8};
+use crate::pure::battery_adc::{
+    AdcCtrl, AdcScale, BatterySpec, CHANNEL_GPIO1, MULTIPLIER_E4_V3_V4, MULTIPLIER_E4_V4R8,
+};
 
 /// The PSRAM a board carries, as its spec declares it. It decides how (and whether) the PSRAM is
 /// set up at boot: the octal mode drives GPIO33 to GPIO37 as the PSRAM bus, so it must never run
@@ -165,6 +167,76 @@ pub const HELTEC_V3_NAMES: ProjectNames = project_names!("hv3");
 pub const HELTEC_V4_NAMES: ProjectNames = project_names!("hv4");
 /// The Heltec WiFi LoRa 32 V4-R8.
 pub const HELTEC_V4R8_NAMES: ProjectNames = project_names!("hv4r8");
+/// The LilyGo T-Beam 1W. Its uplink and bridge images carry the plain role's name (the longest,
+/// `embermesh-tbeam1w-room-server-uplink`, would not fit the descriptor's 31 bytes); the marker
+/// still names the board, and the OTA package names the node role, which is the same.
+pub const TBEAM_1W_NAMES: ProjectNames = project_names!("tbeam1w");
+
+/// The LilyGo T-Beam 1W's pins, shared with the host tests (`tbeam_pins`), which check the board
+/// module against them.
+pub mod tbeam_1w {
+    use crate::pure::battery_adc::{
+        AdcCtrl, AdcScale, BatterySpec, CHANNEL_GPIO4, MULTIPLIER_E4_TBEAM_1W,
+    };
+
+    /// The SX1262's 5 V buck and LDO enable (`LDO_EN`): high while the node runs, low in deep
+    /// sleep. Raised [`RADIO_POWER_SETTLE_MS`] before the radio is touched.
+    pub const RADIO_POWER_GPIO: u8 = 40;
+    /// The radio module's LNA control (`CTL`, the driver's RXEN): high while receiving, low
+    /// while transmitting and asleep.
+    pub const RXEN_GPIO: u8 = 21;
+    /// The PA fan, high = on.
+    pub const FAN_GPIO: u8 = 41;
+    /// The PA thermistor's pad (ADC2 channel 3).
+    pub const NTC_GPIO: u8 = 14;
+    /// The LED, active high: the TX LED.
+    pub const LED_GPIO: u8 = 18;
+    /// The SD card's chip select on the radio's SPI bus, parked high (deselected).
+    pub const SD_CS_GPIO: u8 = 10;
+    /// The SX1262's NRESET.
+    pub const LORA_NRESET_GPIO: u8 = 3;
+    /// The battery divider's pad (ADC1 channel 3).
+    pub const BATTERY_GPIO: u8 = 4;
+    /// How long the radio's supply gets before the radio is touched, ms (MeshCore's 10 ms).
+    pub const RADIO_POWER_SETTLE_MS: u32 = 10;
+    /// Every GPIO the firmware may drive: the SX1262 (NRESET 3, MOSI 11, SCK 13, NSS 15), the
+    /// SD card's chip select, the LED, RXEN, the radio's supply, the fan, and the RS-232 bridge's
+    /// TX (43, feature `rs232-bridge`).
+    pub const DRIVEN: &[u8] = &[
+        LORA_NRESET_GPIO,
+        SD_CS_GPIO,
+        11,
+        13,
+        15,
+        LED_GPIO,
+        RXEN_GPIO,
+        RADIO_POWER_GPIO,
+        FAN_GPIO,
+        43,
+    ];
+    /// GPIOs taken as inputs or analog pads: the BOOT button 0 (the deep-sleep wake), DIO1 1,
+    /// the battery pad, MISO 12, the thermistor, BUSY 38 and the RS-232 bridge's RX 44.
+    pub const INPUTS: &[u8] = &[0, 1, BATTERY_GPIO, 12, NTC_GPIO, 38, 44];
+    /// GPIOs never touched: the GPS (MCU RX 5, MCU TX 6, PPS 7, WAKE 16), the OLED's I2C (8, 9),
+    /// the user button 17 and the octal PSRAM 33 to 37.
+    pub const NEVER_DRIVEN: &[u8] = &[5, 6, 7, 8, 9, 16, 17, 33, 34, 35, 36, 37];
+    /// The SX126x setting cap, dBm: MeshCore's `MAX_LORA_TX_POWER` (about 32 dBm out of the PA).
+    pub const MAX_TX_DBM: i8 = 22;
+    /// The SX126x setting a fresh node starts with, dBm (about 20 dBm out of the PA).
+    pub const DEFAULT_TX_DBM: i8 = 10;
+    /// A full 2S pack, mV (two cells at 4.2 V): the `adc.multiplier` reply's reference. The
+    /// firmware reports millivolts; the phone app turns them into a percentage, as it does for
+    /// MeshCore's T-Beam 1W (6.0 V empty, 8.4 V full).
+    pub const BATTERY_FULL_MV: u16 = 8400;
+    /// The battery reading: GPIO4 (ADC1 channel 3), a ×3 divider that is always connected, read
+    /// with MeshCore's 12-bit conversion.
+    pub const BATTERY: BatterySpec = BatterySpec {
+        multiplier_e4: MULTIPLIER_E4_TBEAM_1W,
+        ctrl: AdcCtrl::None,
+        channel: CHANNEL_GPIO4,
+        scale: AdcScale::Meshcore12Bit,
+    };
+}
 
 /// The front-end module on a Heltec V4 board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,14 +395,20 @@ impl HeltecVariant {
             Self::V3 => BatterySpec {
                 multiplier_e4: MULTIPLIER_E4_V3_V4,
                 ctrl: AdcCtrl::Probe,
+                channel: CHANNEL_GPIO1,
+                scale: AdcScale::Meshcore10Bit,
             },
             Self::V4 => BatterySpec {
                 multiplier_e4: MULTIPLIER_E4_V3_V4,
                 ctrl: AdcCtrl::ActiveHigh,
+                channel: CHANNEL_GPIO1,
+                scale: AdcScale::Meshcore10Bit,
             },
             Self::V4R8 => BatterySpec {
                 multiplier_e4: MULTIPLIER_E4_V4R8,
                 ctrl: AdcCtrl::None,
+                channel: CHANNEL_GPIO1,
+                scale: AdcScale::Meshcore10Bit,
             },
         }
     }

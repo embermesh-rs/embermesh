@@ -1,15 +1,25 @@
-//! The battery reading of the Heltec WiFi LoRa 32 boards: GPIO1 (ADC1 channel 0) behind a
-//! 100k/390k divider, optionally gated by the ADC control line on GPIO37.
+//! The battery reading of the boards with a divider on an ADC1 pad: the Heltec WiFi LoRa 32 boards
+//! (GPIO1, ADC1 channel 0, behind a 100k/390k divider, optionally gated by the ADC control line
+//! on GPIO37) and the LilyGo T-Beam 1W (GPIO4, ADC1 channel 3, behind a 300k/150k divider on its
+//! 2S pack).
 //!
 //! The conversion is MeshCore's, reproduced step by step so both firmwares report the same
-//! millivolts for the same pad voltage. MeshCore (`HeltecV3Board::getBattMilliVolts`) sets
-//! `analogReadResolution(10)`, averages eight `analogRead` calls (integer division) and returns
-//! `ADC_MULTIPLIER * (3.3 / 1024.0) * raw * 1000`, truncated to `uint16_t`. Arduino's `analogRead`
-//! is the uncalibrated 12-bit conversion at the default 11 dB, shifted right by two for 10 bits;
-//! the ADC applies the eFuse initial code, as `chip::adc1_oneshot` does. So the same sums on
-//! `raw >> 2` of each sample give the same number, and the multiplier (5.42 on the V3 and V4,
-//! 5.0715 on the V4-R8) keeps absorbing the divider's loaded ratio and the ADC's real full scale,
-//! as it does in MeshCore. The eFuse-calibrated pad voltage is only logged, for comparison.
+//! millivolts for the same pad voltage. Arduino's `analogRead` is the uncalibrated 12-bit
+//! conversion at the default 11 dB; the ADC applies the eFuse initial code, as
+//! `chip::adc1_oneshot` does.
+//!
+//! - Heltec ([`AdcScale::Meshcore10Bit`]): MeshCore (`HeltecV3Board::getBattMilliVolts`) sets
+//!   `analogReadResolution(10)`, averages eight `analogRead` calls (integer division) and returns
+//!   `ADC_MULTIPLIER * (3.3 / 1024.0) * raw * 1000`, truncated to `uint16_t`. The same sums on
+//!   `raw >> 2` of each sample give the same number, and the multiplier (5.42 on the V3 and V4,
+//!   5.0715 on the V4-R8) keeps absorbing the divider's loaded ratio and the ADC's real full
+//!   scale, as it does in MeshCore.
+//! - T-Beam 1W ([`AdcScale::Meshcore12Bit`]): MeshCore (`TBeam1WBoard::getBattMilliVolts`)
+//!   averages eight 12-bit `analogRead` calls (integer division) and returns
+//!   `raw * 3300 * ADC_MULTIPLIER / 4095` (multiplier 3.0), truncated. The reading is the pack's
+//!   voltage (two cells, 6.0 to 8.4 V), as MeshCore reports it.
+//!
+//! The eFuse-calibrated pad voltage is only logged, for comparison.
 
 /// How the divider is switched on for a reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,17 +33,32 @@ pub enum AdcCtrl {
     Probe,
 }
 
-/// A board's battery divider on GPIO1 (ADC1 channel 0).
+/// How the raw samples become millivolts: MeshCore's arithmetic for the board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdcScale {
+    /// The Heltec boards: 10-bit samples, `multiplier * 3.3 / 1024 * raw * 1000`.
+    Meshcore10Bit,
+    /// The T-Beam 1W: 12-bit samples, `raw * 3300 * multiplier / 4095`.
+    Meshcore12Bit,
+}
+
+/// A board's battery divider on an ADC1 pad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatterySpec {
     /// MeshCore's `ADC_MULTIPLIER` in ten-thousandths (5.42 is 54 200).
     pub multiplier_e4: u32,
     /// How the divider is switched on.
     pub ctrl: AdcCtrl,
+    /// The ADC1 channel of the pad ([`CHANNEL_GPIO1`] or [`CHANNEL_GPIO4`]).
+    pub channel: u8,
+    /// MeshCore's conversion for the board.
+    pub scale: AdcScale,
 }
 
-/// ADC1 channel of GPIO1.
-pub const CHANNEL: u8 = 0;
+/// ADC1 channel of GPIO1 (the Heltec boards).
+pub const CHANNEL_GPIO1: u8 = 0;
+/// ADC1 channel of GPIO4 (the T-Beam 1W).
+pub const CHANNEL_GPIO4: u8 = 3;
 /// Conversions averaged per reading (MeshCore's loop).
 pub const SAMPLES: usize = 8;
 /// Seconds between readings.
@@ -50,6 +75,8 @@ pub const MIN_CELL_MV: u16 = 1000;
 pub const MULTIPLIER_E4_V3_V4: u32 = 54_200;
 /// MeshCore's multiplier on the V4-R8 (`-D ADC_MULTIPLIER=5.0715f`).
 pub const MULTIPLIER_E4_V4R8: u32 = 50_715;
+/// MeshCore's multiplier on the T-Beam 1W (`ADC_MULTIPLIER 3.0`, the 300k/150k divider).
+pub const MULTIPLIER_E4_TBEAM_1W: u32 = 30_000;
 
 /// Whether GPIO37 is active high, from the level read at boot with the pin an input: a high
 /// reading means active low (V3.0 and V3.1), a low one active high (V3.2), as MeshCore's
@@ -78,10 +105,28 @@ pub fn meshcore_mv(multiplier_e4: u32, raw10: u16) -> u16 {
     u16::try_from(mv).unwrap_or(u16::MAX)
 }
 
-/// The cell voltage for the raw 12-bit samples of one reading, `None` for no samples or below
+/// The mean of the raw 12-bit samples as MeshCore's 12-bit `analogRead` calls would give it:
+/// summed, divided by the count (floor). `None` when empty.
+pub fn mean_raw12(raw12: &[u16]) -> Option<u16> {
+    let n = u32::try_from(raw12.len()).ok().filter(|&n| n > 0)?;
+    let sum: u32 = raw12.iter().map(|&r| u32::from(r.min(0xFFF))).sum();
+    u16::try_from(sum / n).ok()
+}
+
+/// The pack voltage in mV for a 12-bit mean `raw12`: `raw * 3300 * multiplier / 4095`,
+/// truncated, in integers.
+pub fn meshcore12_mv(multiplier_e4: u32, raw12: u16) -> u16 {
+    let mv = u64::from(raw12) * 3300 * u64::from(multiplier_e4) / (4095 * 10_000);
+    u16::try_from(mv).unwrap_or(u16::MAX)
+}
+
+/// The battery voltage for the raw 12-bit samples of one reading, `None` for no samples or below
 /// [`MIN_CELL_MV`].
 pub fn cell_mv(spec: &BatterySpec, raw12: &[u16]) -> Option<u16> {
-    let mv = meshcore_mv(spec.multiplier_e4, mean_raw10(raw12)?);
+    let mv = match spec.scale {
+        AdcScale::Meshcore10Bit => meshcore_mv(spec.multiplier_e4, mean_raw10(raw12)?),
+        AdcScale::Meshcore12Bit => meshcore12_mv(spec.multiplier_e4, mean_raw12(raw12)?),
+    };
     (mv >= MIN_CELL_MV).then_some(mv)
 }
 
@@ -144,6 +189,8 @@ mod tests {
         let v3 = BatterySpec {
             multiplier_e4: MULTIPLIER_E4_V3_V4,
             ctrl: AdcCtrl::Probe,
+            channel: CHANNEL_GPIO1,
+            scale: AdcScale::Meshcore10Bit,
         };
         assert_eq!(cell_mv(&v3, &[]), None);
         // Nothing connected: the pad sits near 0 V.
@@ -168,5 +215,34 @@ mod tests {
         // The V4's fixed polarity: high while reading, low otherwise.
         assert!(ctrl_level_high(true, true));
         assert!(!ctrl_level_high(true, false));
+    }
+
+    /// MeshCore's T-Beam 1W expression in floating point.
+    fn reference12(mult: f64, raw: u32) -> u16 {
+        (f64::from(raw) * 3300.0 * mult / 4095.0) as u16
+    }
+
+    #[test]
+    fn the_tbeam_1w_reads_its_2s_pack_as_meshcore() {
+        for raw in 0..4096u16 {
+            let want = reference12(3.0, u32::from(raw));
+            let got = meshcore12_mv(MULTIPLIER_E4_TBEAM_1W, raw);
+            assert!(got.abs_diff(want) <= 1, "raw {raw}: {got} vs {want}");
+        }
+        let tb = BatterySpec {
+            multiplier_e4: MULTIPLIER_E4_TBEAM_1W,
+            ctrl: AdcCtrl::None,
+            channel: CHANNEL_GPIO4,
+            scale: AdcScale::Meshcore12Bit,
+        };
+        assert_eq!(cell_mv(&tb, &[]), None);
+        assert_eq!(cell_mv(&tb, &[0; SAMPLES]), None);
+        // A full 2S pack (8.4 V) is 2.8 V at the pad, about raw 3475; an empty one (6.0 V) 2.0 V.
+        assert_eq!(cell_mv(&tb, &[3475; SAMPLES]), Some(8401));
+        assert_eq!(cell_mv(&tb, &[2482; SAMPLES]), Some(6000));
+        // 12-bit samples are averaged unshifted (floor), unlike the Heltec's 10-bit ones.
+        assert_eq!(mean_raw12(&[3, 4]), Some(3));
+        assert_eq!(mean_raw12(&[u16::MAX; 64]), Some(4095));
+        assert_eq!(cell_mv(&tb, &[0xFFF; SAMPLES]), Some(9900));
     }
 }

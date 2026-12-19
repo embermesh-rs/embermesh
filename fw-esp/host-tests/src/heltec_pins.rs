@@ -25,7 +25,7 @@ fn declared_inputs(v: HeltecVariant) -> &'static [u8] {
 }
 
 /// The code of `src` without comment text (line comments only; the sources use no block comments).
-fn code(src: &str) -> String {
+pub(crate) fn code(src: &str) -> String {
     src.lines()
         .map(|l| l.split("//").next().unwrap_or(""))
         .collect::<Vec<_>>()
@@ -33,7 +33,7 @@ fn code(src: &str) -> String {
 }
 
 /// Every `GPIO<n>` token in the code of `src` whose preceding text is `prefix` (empty: any).
-fn gpios(src: &str, prefix: &str) -> BTreeSet<u8> {
+pub(crate) fn gpios(src: &str, prefix: &str) -> BTreeSet<u8> {
     let code = code(src);
     let needle = std::format!("{prefix}GPIO");
     let mut out = BTreeSet::new();
@@ -72,9 +72,13 @@ fn each_board_takes_only_pins_it_lists() {
 
 #[test]
 fn the_shared_modules_name_no_other_pin() {
-    // The FEM module gets its pins as arguments; the battery module's only own pin is GPIO1.
+    // The FEM module gets its pins as arguments; the battery module's own pins are GPIO1 (the
+    // Heltec boards' pad) and GPIO4 (the T-Beam 1W's, taken only by `BatteryHw::new_gpio4`).
     assert!(gpios(FEM, "").is_empty());
-    assert_eq!(gpios(BATTERY, ""), BTreeSet::from([1]));
+    assert_eq!(gpios(BATTERY, ""), BTreeSet::from([1, 4]));
+    for src in [V3, V4, V4R8] {
+        assert!(!code(src).contains("new_gpio4"));
+    }
 }
 
 #[test]

@@ -94,6 +94,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     marker: Some(VARIANT.names()),
     efuse_guard: true,
     battery: Some(VARIANT.battery()),
+    fan: None,
 };
 
 // No FEM: the chip's own 22 dBm, ZephCore's default.
@@ -136,6 +137,8 @@ impl BoardDef for HeltecV3 {
             }),
             off_pin: None,
             battery: Some(BatteryHw::new(p.GPIO1, Some(p.GPIO37.into()))),
+            #[cfg(feature = "pa-fan")]
+            fan: None,
             // GPIO43 and GPIO44 are the wired link: no RS-232 bridge on this board.
             #[cfg(feature = "rs232-bridge")]
             bridge_uart: None,

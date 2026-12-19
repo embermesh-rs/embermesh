@@ -226,6 +226,8 @@ const _: () = assert!(CONVERT_MAX_US >= 30 && CONVERT_MAX_US * 9 < 1000);
 
 #[cfg(target_os = "none")]
 pub(crate) use hw::efuse_calibration;
+#[cfg(all(target_os = "none", feature = "pa-fan"))]
+pub(crate) use hw::record_lend_fault;
 #[cfg(target_os = "none")]
 pub use hw::{ReadError, lend_faulted, read_channel};
 
@@ -295,6 +297,14 @@ mod hw {
             return false;
         }
         lend_fault_word(None) == LEND_FAULT_MAGIC
+    }
+
+    /// Records the marker of a lend that could not be put back, for a lend of the SAR ADC made
+    /// elsewhere (`chip::adc2_oneshot`), before it calls `em_app::entropy_fault`: after the
+    /// reset, [`lend_faulted`] keeps every reading that borrows from the entropy source off.
+    #[cfg(feature = "pa-fan")]
+    pub(crate) fn record_lend_fault() {
+        lend_fault_word(Some(LEND_FAULT_MAGIC));
     }
 
     /// The SAR ADC's analog I2C block and its host id.

@@ -5,17 +5,21 @@
 //! (the OTA slot writer, activation, boot check and confirmation), `radio` and `spi` (the SX126x on
 //! SPI2 and its interrupt executor; with feature `tdeck-ui`, `shared_spi`: SPI2 shared with the
 //! T-Deck's display), `retained` (RTC RAM clock, marker and OTA request), `rng` (the TRNG
-//! entropy source), `battery` (the Heltec boards' battery divider on ADC1), `temp` (MCU temperature), `wdt` (TIMG1 watchdog), `wired` (the wired link on
+//! entropy source), `battery` (the Heltec and T-Beam 1W battery dividers on ADC1), `adc2_oneshot`
+//! (the T-Beam 1W's PA thermistor on ADC2), `temp` (MCU temperature), `wdt` (TIMG1 watchdog), `wired` (the wired link on
 //! the USB-Serial-JTAG or UART0) and `efuse` (the embedded PSRAM guard).
 //!
 //! `unsafe` stays confined to the places that need it, each with a `SAFETY` comment: the BLE
 //! statics (`ble`), the RTC RAM block (`retained`), the halts that take the low-power controller
 //! back (`boot`), the ROM calls of the temperature sensor (`temp`) and of the entropy checks
-//! (`rng`, and `entropy_probe` in `dev-stats` builds), the PSRAM heap region (`psram`), the
+//! (`rng`, `adc1_oneshot`, `adc2_oneshot`, and `entropy_probe` in `dev-stats` builds), the PSRAM heap region (`psram`), the
 //! stack painting and scan of the T-Deck's System info (`sysmem`), and
 //! [`hold_pin`], which takes a pin back for the power-off.
 
 pub mod adc1_oneshot;
+// The PA thermistor's reading on ADC2 (the T-Beam 1W's fan, feature `pa-fan`).
+#[cfg(feature = "pa-fan")]
+pub mod adc2_oneshot;
 pub mod battery;
 pub mod ble;
 pub mod boot;

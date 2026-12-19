@@ -36,6 +36,7 @@ use crate::pure::blink::{
     HEARTBEAT_ON_MS, HEARTBEAT_PERIOD_MS, find_lit, find_next_change_ms, flash_end, flash_left_ms,
     heartbeat_lit,
 };
+use crate::pure::fan::NtcSpec;
 use crate::pure::ota_path::{OtaBuild, OtaRole, hotspot_role, station_role};
 use crate::pure::reset::REASON_LEN;
 
@@ -93,10 +94,13 @@ pub struct BoardSpec {
     /// ([`crate::pure::board_hw::psram_verdict`]). For boards whose images could reach another
     /// board's pin map on the same chip and flash size (the Heltec V3, V4 and V4-R8).
     pub efuse_guard: bool,
-    /// The battery divider on GPIO1 (ADC1 channel 0) the battery task reads
-    /// ([`crate::chip::battery`]); `None` for a board without one, or with its own reading (the
-    /// T-Deck's `tdeck::battery`).
+    /// The battery divider on an ADC1 pad the battery task reads ([`crate::chip::battery`]);
+    /// `None` for a board without one, or with its own reading (the T-Deck's `tdeck::battery`).
     pub battery: Option<BatterySpec>,
+    /// The PA fan and its thermistor (the LilyGo T-Beam 1W, driven by `crate::fan` in builds with
+    /// feature `pa-fan`); `None` for a board without one, which answers the fan commands as an
+    /// unknown setting.
+    pub fan: Option<NtcSpec>,
 }
 
 /// The LoRa radio's SPI bus and pins, type-erased so the radio task is one concrete type for
@@ -178,6 +182,9 @@ pub struct BoardParts {
     pub off_pin: Option<(u8, Level)>,
     /// The battery divider's pins, on a board whose spec has a [`BoardSpec::battery`].
     pub battery: Option<BatteryHw>,
+    /// The PA fan's output and thermistor pad, on a board whose spec has a [`BoardSpec::fan`].
+    #[cfg(feature = "pa-fan")]
+    pub fan: Option<crate::fan::FanHw>,
     /// The RS-232 bridge's UART (feature `rs232-bridge`), on a board that has one.
     #[cfg(feature = "rs232-bridge")]
     pub bridge_uart: Option<crate::bridge::uart::BridgeUartHw>,
@@ -422,8 +429,9 @@ impl Board for EspBoard {
     }
 
     /// The XIAO has no divider, and the RAK3112's is on ADC1, which the entropy source holds for
-    /// the whole run: not read. The T-Deck (feature `tdeck-ui`) and the Heltec boards
-    /// ([`BoardSpec::battery`]) borrow ADC1 for their reading: the last one, at most 30 s old.
+    /// the whole run: not read. The T-Deck (feature `tdeck-ui`), the Heltec boards and the
+    /// T-Beam 1W ([`BoardSpec::battery`]) borrow ADC1 for their reading: the last one, at most
+    /// 30 s old.
     fn battery_mv(&mut self) -> Option<u16> {
         #[cfg(feature = "tdeck-ui")]
         if let Some(mv) = crate::tdeck::battery::mv() {
@@ -434,6 +442,12 @@ impl Board for EspBoard {
 
     fn mcu_temperature_c(&mut self) -> Option<f32> {
         temp::mcu_temperature_c()
+    }
+
+    /// The T-Beam 1W's PA fan ([`BoardSpec::fan`]), as its task last decided.
+    #[cfg(feature = "pa-fan")]
+    fn fan_status(&mut self) -> Option<embermesh::board::FanStatus> {
+        self.spec.fan.map(|_| crate::fan::status())
     }
 
     fn external_powered(&mut self) -> Option<bool> {

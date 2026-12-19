@@ -65,6 +65,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     marker: None,
     efuse_guard: false,
     battery: None,
+    fan: None,
 };
 
 impl BoardDef for Rak3112 {
@@ -101,6 +102,8 @@ impl BoardDef for Rak3112 {
             uart0_pins: None,
             off_pin: None,
             battery: None,
+            #[cfg(feature = "pa-fan")]
+            fan: None,
             // The RS-232 bridge: UART1 on the WisBlock UART: GPIO43 (TX), GPIO44 (RX).
             #[cfg(feature = "rs232-bridge")]
             bridge_uart: Some(crate::bridge::uart::BridgeUartHw {

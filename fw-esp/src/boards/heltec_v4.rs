@@ -96,6 +96,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     marker: Some(VARIANT.names()),
     efuse_guard: true,
     battery: Some(VARIANT.battery()),
+    fan: None,
 };
 
 // A cap above MeshCore's would overdrive the FEM, and a default above 10 dBm would start a fresh
@@ -146,6 +147,8 @@ impl BoardDef for HeltecV4 {
             uart0_pins: None,
             off_pin: fem.off_pin,
             battery: Some(BatteryHw::new(p.GPIO1, Some(p.GPIO37.into()))),
+            #[cfg(feature = "pa-fan")]
+            fan: None,
             #[cfg(feature = "rs232-bridge")]
             bridge_uart: None,
         };

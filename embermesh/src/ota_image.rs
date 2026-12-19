@@ -81,14 +81,17 @@ pub const BOARD_HELTEC_V4: &str = "heltec-v4";
 pub const BOARD_HELTEC_V4R8: &str = "heltec-v4r8";
 /// The board field of a package for the LilyGo T-Deck.
 pub const BOARD_LILYGO_TDECK: &str = "lilygo-tdeck";
+/// The board field of a package for the LilyGo T-Beam 1W.
+pub const BOARD_LILYGO_TBEAM_1W: &str = "lilygo-tbeam-1w";
 /// Every board an OTA package may name.
-pub const ESP_BOARDS: [&str; 6] = [
+pub const ESP_BOARDS: [&str; 7] = [
     BOARD_XIAO_ESP32S3,
     BOARD_RAK3112,
     BOARD_LILYGO_TDECK,
     BOARD_HELTEC_V3,
     BOARD_HELTEC_V4,
     BOARD_HELTEC_V4R8,
+    BOARD_LILYGO_TBEAM_1W,
 ];
 
 /// The role field of a package for an image of role `kind` (its `cargo xtask` role name). The

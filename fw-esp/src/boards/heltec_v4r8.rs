@@ -90,6 +90,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     marker: Some(VARIANT.names()),
     efuse_guard: true,
     battery: Some(VARIANT.battery()),
+    fan: None,
 };
 
 // As the V4: fail the build, not the FEM.
@@ -139,6 +140,8 @@ impl BoardDef for HeltecV4R8 {
             uart0_pins: None,
             off_pin: fem.off_pin,
             battery: Some(BatteryHw::new(p.GPIO1, None)),
+            #[cfg(feature = "pa-fan")]
+            fan: None,
             #[cfg(feature = "rs232-bridge")]
             bridge_uart: None,
         };

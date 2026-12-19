@@ -1,6 +1,7 @@
-//! The battery voltage of the boards with a divider on GPIO1 (ADC1 channel 0): the Heltec WiFi
-//! LoRa 32 V3, V4 and V4-R8 ([`BoardSpec::battery`](crate::board::BoardSpec::battery)). The
-//! T-Deck has its own (`tdeck::battery`).
+//! The battery voltage of the boards with a divider on an ADC1 pad: the Heltec WiFi LoRa 32 V3, V4
+//! and V4-R8 (GPIO1, ADC1 channel 0) and the LilyGo T-Beam 1W (GPIO4, channel 3)
+//! ([`BoardSpec::battery`](crate::board::BoardSpec::battery)). The T-Deck has its own
+//! (`tdeck::battery`).
 //!
 //! ADC1 belongs to the entropy source for the whole run; each reading borrows it for well under
 //! a millisecond through `chip::adc1_oneshot`, which saves, restores and checks the entropy
@@ -19,20 +20,22 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use embassy_time::{Duration, Timer};
 use esp_hal::analog::adc::{AdcConfig, AdcPin, Attenuation};
 use esp_hal::gpio::{AnyPin, Flex, InputConfig, Level, OutputConfig, Pull};
-use esp_hal::peripherals::{ADC1, GPIO1};
+use esp_hal::peripherals::{ADC1, GPIO1, GPIO4};
 use log::{info, warn};
 
 use super::adc1_oneshot::{efuse_calibration, lend_faulted, read_channel};
 use crate::pure::battery_adc::{
-    AdcCtrl, BatterySpec, CHANNEL, PERIOD_SECS, SAMPLES, SETTLE_MS, cell_mv, ctrl_level_high,
-    mean_raw10, probe_active_high,
+    AdcCtrl, BatterySpec, PERIOD_SECS, SAMPLES, SETTLE_MS, cell_mv, ctrl_level_high, mean_raw10,
+    probe_active_high,
 };
 
 /// The pins of a board's battery divider.
 pub struct BatteryHw {
-    /// GPIO1, configured analog (no pull resistors, input buffer off); kept here so nothing else
-    /// drives it.
-    pin: AdcPin<GPIO1<'static>, ADC1<'static>>,
+    /// GPIO1 (the Heltec boards) or GPIO4 (the T-Beam 1W), configured analog (no pull
+    /// resistors, input buffer off); held so nothing else drives it.
+    _gpio1: Option<AdcPin<GPIO1<'static>, ADC1<'static>>>,
+    /// See `_gpio1`.
+    _gpio4: Option<AdcPin<GPIO4<'static>, ADC1<'static>>>,
     /// The ADC control line (GPIO37), on a board whose [`BatterySpec`] has one.
     ctrl: Option<AnyPin<'static>>,
 }
@@ -42,8 +45,19 @@ impl BatteryHw {
     /// and drives nothing yet.
     pub fn new(pin: GPIO1<'static>, ctrl: Option<AnyPin<'static>>) -> Self {
         Self {
-            pin: AdcConfig::<ADC1<'static>>::new().enable_pin(pin, Attenuation::_11dB),
+            _gpio1: Some(AdcConfig::<ADC1<'static>>::new().enable_pin(pin, Attenuation::_11dB)),
+            _gpio4: None,
             ctrl,
+        }
+    }
+
+    /// Takes GPIO4, a divider without a control line. Touches no ADC register and drives
+    /// nothing.
+    pub fn new_gpio4(pin: GPIO4<'static>) -> Self {
+        Self {
+            _gpio1: None,
+            _gpio4: Some(AdcConfig::<ADC1<'static>>::new().enable_pin(pin, Attenuation::_11dB)),
+            ctrl: None,
         }
     }
 }
@@ -119,7 +133,11 @@ impl Switch {
 /// ADC calibration, or after a lend fault since the last power-on (no reading then).
 #[embassy_executor::task]
 pub async fn battery_task(spec: BatterySpec, hw: BatteryHw) {
-    let BatteryHw { pin: _pin, ctrl } = hw;
+    let BatteryHw {
+        _gpio1,
+        _gpio4,
+        ctrl,
+    } = hw;
     if lend_faulted() {
         warn!("battery: off until the next power-on (ADC1 was not given back cleanly)");
         return;
@@ -141,7 +159,7 @@ pub async fn battery_task(spec: BatterySpec, hw: BatteryHw) {
     loop {
         switch.set(true);
         Timer::after(Duration::from_millis(SETTLE_MS)).await;
-        let result = read_channel(CHANNEL, cal.init_code, &mut raw);
+        let result = read_channel(spec.channel, cal.init_code, &mut raw);
         switch.set(false);
         match result {
             Ok(us) => {

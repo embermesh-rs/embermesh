@@ -1299,13 +1299,51 @@ differences:
   - **No light sleep.** The CPU idles between events; `get pm` replies
     `Error: no light sleep on this build`. ZephCore holds the radio's lines across light sleep on
     these boards.
+- **LilyGo T-Beam 1W** (ESP32-S3-WROOM-1 N16R8, SX1262 behind a 1 W PA, a PA fan and thermistor):
+  released, marked Untested. It has the RAK3112's image set: the companion (BLE and the companion's
+  WiFi), repeater, room server, sensor, KISS modem, observer, the two `_uplink` images and the two
+  bridge images, on the RAK3112's 16 MB partition table. Headless: the OLED and the GPS are not
+  driven. Compared with upstream MeshCore's T-Beam 1W variant:
+  - **Transmit power.** As MeshCore: `set tx` stops at 22 dBm, about 32 dBm out of the PA. A new
+    node starts at 10 dBm, as on the Heltec V4.
+  - **Radio power and LNA.** As MeshCore: the radio's supply (GPIO40) comes up 10 ms before the
+    radio is touched and goes off at power-off; the LNA line (GPIO21) is high only while receiving.
+    The TCXO is driven at MeshCore's 3.0 V; Meshtastic uses 1.8 V on this board, and the module's
+    datasheet does not say. Not checked on a board yet.
+  - **Fan while transmitting.** MeshCore's `auto` mode runs the fan during every transmission and
+    for 15 s after it. EmberMesh runs it for a transmission only when the PA thermistor reads
+    `fan.lo` or more (or has no plausible reading), then for the same 15 s; a cool PA stays quiet.
+    Outside a transmission both follow the thermistor: on at `fan.hi`, off below `fan.lo`, on when
+    the reading is implausible (below -20 °C, above 120 °C, or a failed conversion), and a
+    transmission never latches the thermal state. The commands and replies are MeshCore's
+    (`get fan`, `set fan on|off|auto`, `set fan.lo`, `set fan.hi`; see [CLI](cli.md)). The fan runs
+    at boot until the first reading, about a second.
+  - **Fan settings.** EmberMesh keeps them in `prefs.json`, in the `zc` object (`fan`, `fan_lo`,
+    `fan_hi`), and writes the keys only when they differ from the defaults (`auto`, 30, 36), so a
+    default node's file is unchanged. MeshCore keeps them in its own settings store, so a node moved
+    from MeshCore starts at the defaults.
+  - **Thermistor reading.** GPIO14 is on ADC2. EmberMesh borrows ADC2 from the entropy source for
+    each reading (eight conversions with the eFuse calibration, under a millisecond, once a second)
+    and checks it on return, as the battery reading does with ADC1; a failed return resets the
+    node. The reading claims ADC2 from the WiFi radio for that time; MeshCore reads through
+    Arduino's arbiter and treats a refused conversion as no reading.
+  - **Battery.** As MeshCore: GPIO4 with a ×3 divider, MeshCore's 12-bit formula, a 2S pack. The
+    node reports millivolts (about 6000 to 8400); the phone app turns them into a percentage, as it
+    does for MeshCore. `set adc.multiplier target` takes 3000 to 4400 mV and so cannot calibrate a
+    2S pack; use `set adc.multiplier <value>` or `full` on a full charge.
+  - **Light sleep.** The repeater, room server and sensor have it (see
+    [ESP32-S3 light sleep](#esp32-s3-light-sleep)). The fan task wakes the chip about once a second
+    to read the thermistor. MeshCore's variant has no light sleep.
+  - **Wrong-board refusal (EmberMesh only).** The images carry the `embermesh-tbeam1w-` marker (the
+    uplink and bridge images carry the plain role's name after it), and the image halts at boot on
+    a chip without octal PSRAM, as on the Heltec V4-R8.
 
 ## Tools
 
 ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
 and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
 `recover` for the XIAO nRF52840, Heltec T1, Heltec T096, RAK3401, RAK4631, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3,
-RAK3112 and the Heltec WiFi LoRa 32 V3, V4 and V4-R8. How they differ from a plain flash:
+RAK3112, the Heltec WiFi LoRa 32 V3, V4 and V4-R8 and the LilyGo T-Beam 1W. How they differ from a plain flash:
 
 - **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
   (XIAO nRF52840, T-Echo) the contacts, read twice and checked with SHA-256.
@@ -1359,7 +1397,7 @@ Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
 
 ## ESP32-S3 light sleep
 
-The XIAO ESP32-S3 and RAK3112 repeater, room server and sensor images sleep between events, as
+The XIAO ESP32-S3, RAK3112 and LilyGo T-Beam 1W repeater, room server and sensor images sleep between events, as
 ZephCore's light-sleep repeater builds do. The RAK3112 sleep passed a hardware soak of about 26 h
 on a power-only cable, answering the radio while asleep. The XIAO images share its code and differ
 only in the board's pins: they have the user button, which the RAK3112 lacks, and the radio's
@@ -1486,15 +1524,15 @@ you move a node.
 
 | Feature | Status |
 |---|---|
-| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release), the RAK3112, T-Deck and Heltec WiFi LoRa 32 V3, V4 and V4-R8 (untested) have images |
-| ESP32-S3: battery reading | Only on the Heltec V3, V4 and V4-R8 and the T-Deck. Not on the XIAO ESP32-S3 (no divider) or the RAK3112 |
+| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release), the RAK3112, T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8 and LilyGo T-Beam 1W (untested) have images |
+| ESP32-S3: battery reading | Only on the Heltec V3, V4 and V4-R8, the T-Deck and the T-Beam 1W. Not on the XIAO ESP32-S3 (no divider) or the RAK3112 |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
-| Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3, and the RAK3112 companion (marked Untested). See [Companion WiFi](#companion-wifi) |
+| Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3, and the RAK3112, Heltec V4-R8 and T-Beam 1W companions (marked Untested). See [Companion WiFi](#companion-wifi) |
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E (untested; see [Boards](#boards)) |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 (untested), Seeed T1000-E (untested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck and Heltec WiFi LoRa 32 V3, V4 and V4-R8 | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631 (untested), Seeed T1000-E (untested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8 and LilyGo T-Beam 1W | Not supported |
 | Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
 

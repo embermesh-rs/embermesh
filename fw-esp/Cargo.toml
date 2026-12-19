@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8)"
+description = "EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112, LilyGo T-Deck, LilyGo T-Beam 1W, Heltec WiFi LoRa 32 V3, V4 and V4-R8)"
 autobins = false
 
 # Separate firmware workspace: not a member of the embermesh workspace.
@@ -309,6 +309,79 @@ test = false
 bench = false
 required-features = ["esp32s3", "wifi"]
 
+# The LilyGo T-Beam 1W: the RAK3112's image set (companion with BLE and WiFi, the five node roles,
+# observer, uplink and bridge images), each with the PA fan control (`pa-fan`). The role type
+# follows the feature, as above.
+[[bin]]
+name = "lilygo_tbeam_1w_companion"
+path = "src/bin/lilygo_tbeam_1w_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "pa-fan"]
+
+[[bin]]
+name = "lilygo_tbeam_1w_repeater"
+path = "src/bin/lilygo_tbeam_1w_repeater.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "pa-fan"]
+
+[[bin]]
+name = "lilygo_tbeam_1w_room_server"
+path = "src/bin/lilygo_tbeam_1w_room_server.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "pa-fan"]
+
+[[bin]]
+name = "lilygo_tbeam_1w_sensor"
+path = "src/bin/lilygo_tbeam_1w_sensor.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "pa-fan"]
+
+[[bin]]
+name = "lilygo_tbeam_1w_kiss"
+path = "src/bin/lilygo_tbeam_1w_kiss.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "pa-fan"]
+
+[[bin]]
+name = "lilygo_tbeam_1w_observer"
+path = "src/bin/lilygo_tbeam_1w_observer.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "pa-fan", "wifi"]
+
+[[bin]]
+name = "lilygo_tbeam_1w_repeater_uplink"
+path = "src/bin/lilygo_tbeam_1w_repeater_uplink.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "pa-fan", "wifi"]
+
+[[bin]]
+name = "lilygo_tbeam_1w_room_server_uplink"
+path = "src/bin/lilygo_tbeam_1w_room_server_uplink.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "pa-fan", "wifi"]
+
+[[bin]]
+name = "lilygo_tbeam_1w_repeater_bridge_rs232"
+path = "src/bin/lilygo_tbeam_1w_repeater_bridge_rs232.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "pa-fan", "rs232-bridge"]
+
+[[bin]]
+name = "lilygo_tbeam_1w_repeater_bridge_espnow"
+path = "src/bin/lilygo_tbeam_1w_repeater_bridge_espnow.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "pa-fan", "espnow-bridge"]
+
 # Dev only, not shipped: hardware bring-up (reset reason, heap, USB-Serial-JTAG log; with feature
 # `bringup-rak3112` it also blinks the RAK3112 TX LED).
 [[bin]]
@@ -424,7 +497,7 @@ ota = ["net"]
 # companion, repeater and room-server images. The observer and the uplink images have none (their
 # upload page runs on their station), which saves about 19 KiB in each.
 ota-ap = ["ota"]
-# Automatic light sleep between events (the XIAO ESP32-S3 and RAK3112 repeater, room server and sensor images; the
+# Automatic light sleep between events (the XIAO ESP32-S3, RAK3112 and T-Beam 1W repeater, room server and sensor images; the
 # images that run the WiFi or Bluetooth radio never sleep, as esp-radio holds a wake lock for as
 # long as it runs). esp-rtos sleeps from its idle hook when no wake lock is held; `power` holds
 # one while `powersaving` is off, in the awake window after boot and each user action, while a
@@ -557,6 +630,10 @@ tdeck-ui = [
     "dep:rand_core",
     "dep:embedded-graphics-core",
 ]
+# The PA fan control of the LilyGo T-Beam 1W (`fan`: the thermistor on ADC2, the fan task, the fan
+# commands of `embermesh/pa-fan`). Every T-Beam 1W image needs it (its board module is built only
+# with it); no other board has it, so their images carry none of the fan code.
+pa-fan = ["embermesh/pa-fan"]
 # The handheld's on-demand WiFi and OTA groundwork, on the T-Deck companion (`tdeck-ui`): a WiFi
 # manager (`handheld::wifi`) that brings the station up next to BLE through esp-radio's
 # coexistence when something asks for it and turns it off again, on a network thread of its own,

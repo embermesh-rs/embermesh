@@ -84,6 +84,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     marker: Some(&TDECK_NAMES),
     efuse_guard: false,
     battery: None,
+    fan: None,
 };
 
 impl BoardDef for LilygoTdeck {
@@ -152,6 +153,8 @@ impl BoardDef for LilygoTdeck {
             uart0_pins: None,
             off_pin: None,
             battery: None,
+            #[cfg(feature = "pa-fan")]
+            fan: None,
         };
         (board, chip_parts!(p))
     }

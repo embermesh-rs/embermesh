@@ -19,6 +19,9 @@ pub mod pure;
 mod heltec_pins;
 
 #[cfg(test)]
+mod tbeam_pins;
+
+#[cfg(test)]
 mod partitions;
 
 #[cfg(test)]
@@ -30,6 +33,7 @@ mod ota_path_matrix;
 #[path = "../../src/chip"]
 mod chip {
     pub mod adc1_oneshot;
+    pub mod adc2_oneshot;
     pub mod ota;
     pub mod retained;
     pub mod rng;

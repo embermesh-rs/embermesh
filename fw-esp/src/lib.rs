@@ -63,6 +63,9 @@ pub mod boards;
 #[cfg(any(feature = "rs232-bridge", feature = "espnow-bridge"))]
 pub mod bridge;
 pub mod chip;
+// The LilyGo T-Beam 1W's PA fan (feature `pa-fan`).
+#[cfg(feature = "pa-fan")]
+pub mod fan;
 // The handheld's on-demand WiFi (the T-Deck).
 #[cfg(feature = "handheld-ota")]
 pub mod handheld;
@@ -953,6 +956,11 @@ impl MeshHooks for Hooks {
             ble.set_enabled(prefs.ble_disabled == 0);
         }
         board::note_ota_prefs(prefs);
+        // The PA fan's settings (`set fan`, `set fan.lo`, `set fan.hi`), every step.
+        #[cfg(feature = "pa-fan")]
+        if self.spec.fan.is_some() {
+            fan::note_prefs(prefs.fan_mode, prefs.fan_lo, prefs.fan_hi);
+        }
         // Bluetooth updates are refused while the PIN is the default one anyone may know.
         #[cfg(feature = "handheld-ota")]
         handheld::ota::note_ble_pin_default(
@@ -1266,6 +1274,8 @@ where
         uart0_pins,
         off_pin,
         battery,
+        #[cfg(feature = "pa-fan")]
+        fan,
         #[cfg(feature = "rs232-bridge")]
         bridge_uart,
     } = board;
@@ -1734,6 +1744,15 @@ where
         && Ro::KIND != RoleKind::KissModem
     {
         spawn!(spawner, "battery", chip::battery::battery_task(bs, hw));
+    }
+    // The PA fan, on a board whose spec has one, in every role: the KISS modem transmits too.
+    // The stored settings reach it from the mesh loop (`Hooks::after_step`); until then it runs
+    // in auto with the default thresholds.
+    #[cfg(feature = "pa-fan")]
+    if let Some(ntc) = const { B::SPEC.fan }
+        && let Some(hw) = fan
+    {
+        spawn!(spawner, "fan", fan::fan_task(ntc, hw));
     }
     // The KISS modem keeps every LED dark (they were parked off by `BoardDef::take`).
     if Ro::KIND != RoleKind::KissModem {
