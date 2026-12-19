@@ -25,7 +25,7 @@ images (observer, uplink and bridge repeaters). See [observer.md](../observer.md
 
 Pick a board from the table in the [README](../../README.md#supported-boards). Not every board has
 every role: the RAK3401 has only `companion` and `repeater`. Boards marked development and test
-only (the RAK3112, the RAK4631 and the AB Labs LR2021 carrier) are built but not released. Do not
+only (the AB Labs LR2021 carrier) are built but not released. Do not
 use them for a node you rely on.
 
 To see every image that exists:

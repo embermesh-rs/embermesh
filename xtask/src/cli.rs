@@ -50,7 +50,7 @@ roles:  companion repeater room-server repeater-uplink room-server-uplink repeat
 
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15), and
 fw-esp/out/<bin>.{elf,bin} and <bin>-merged.bin (ESP32-S3; needs the Espressif toolchain, see
-docs/building.md). The xiao54lr images are for development and test, not released; the rak3112, rak4631,
+docs/building.md). The xiao54lr images are for development and test, not released; the rak3112,
 lilygo-tdeck, heltec-v3, heltec-v4, heltec-v4r8 and seeed-t1000e images are released, marked untested.
 ESP32-S3 companion, repeater, room-server, their -uplink images and observer builds also write fw-esp/out/<bin>.ota,
 an unsigned OTA package. EM_OTA_PUBKEY (64 hex digits) builds the OTA public key into the

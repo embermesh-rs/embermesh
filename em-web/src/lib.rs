@@ -217,7 +217,7 @@ pub const BOARD_STATUS: &[(&str, &str)] = &[
     ("ablabs-xiao-nrf54l15-lr2021", "unreleased"),
     ("xiao-esp32s3", "released"),
     ("rak3112", "untested"),
-    ("rak4631", "untested"),
+    ("rak4631", "released"),
     ("lilygo-tdeck", "untested"),
     ("heltec-t096", "released"),
     ("heltec-v3", "untested"),
