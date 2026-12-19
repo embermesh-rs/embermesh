@@ -675,7 +675,9 @@ const HELTEC_V3_TARGET: u32 = 445;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 sensor and KISS modem (no WiFi, as
 /// [`ESP_TARGET`]). Measured: the sensors 449,296 bytes (V4, 438.8 KiB, which sets it) and
 /// 448,960 bytes (V4-R8), the KISS modems 303,760 and 303,504 bytes.
-const HELTEC_V4_TARGET: u32 = 439;
+/// Raised by 1 KiB for the unmountable-storage boot warning (about 0.2 KiB): the V4 sensor
+/// 449,552 bytes keyed.
+const HELTEC_V4_TARGET: u32 = 440;
 /// Warn target (KiB) of the Heltec V3 observer (as [`ESP_OBSERVER_TARGET`]). Measured 1,027,424
 /// bytes (1003.3 KiB).
 const HELTEC_V3_OBSERVER_TARGET: u32 = 1004;
@@ -839,7 +841,9 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 877;
 /// 897,072 bytes (876.0 KiB). Measured keyed (`EM_OTA_PUBKEY` set); the cost is the plain
 /// repeater's, compared with ZephCore there.
 /// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the RAK3112 ESP-NOW bridge 899,408 bytes.
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 881;
+/// Raised by 1 KiB for the unmountable-storage boot warning (about 0.2 KiB): the RAK3112 ESP-NOW
+/// bridge 902,272 bytes keyed.
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 882;
 /// Raised again from 879 to 881 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 ESP-NOW bridge 901,200 bytes (880.1 KiB) keyed.
 /// Warn target (KiB) of the T-Deck companion (feature `tdeck-ui`, no OTA hotspot, no WiFi): the
 /// first build measured 863.6 KiB (884,352 bytes): the companion without the WiFi driver blobs
