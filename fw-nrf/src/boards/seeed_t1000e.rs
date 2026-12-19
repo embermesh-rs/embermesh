@@ -47,7 +47,7 @@
 #[cfg(feature = "gps")]
 use em_app::gps::GpsCaps;
 use em_radio::lr1110::{Lr1110Config, RfSwitchConfig};
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::saadc::Input as SaadcInput;
 use embermesh::ext::battery_curve::OCV_GENERIC;
@@ -86,6 +86,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         max_power_dbm: MAX_TX_DBM,
         // ZephCore's `lr11xx_hw_init` selects the DC-DC regulator.
         regulator_dcdc: true,
+        pa_mode: PaMode::Table,
     },
     // AIN0 = P0.02, vbat-mv-multiplier = 7236 (2:1 divider, +0.5 % SAADC gain correction);
     // 3V3_EN (P1.06) high for each read (ZephCore: regulator on, 10 ms, read, off).

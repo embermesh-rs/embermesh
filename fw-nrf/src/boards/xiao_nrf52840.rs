@@ -15,7 +15,7 @@
 //! | QSPI P25Q16H | SCK P0.21, CSN P0.25, IO0..3 = P0.20, P0.24, P0.22, P0.23 |
 //! | UART (`uart0`: D6 TX, D7 RX) | P1.11 TX, P1.12 RX: the RS-232 bridge (feature `rs232-bridge`) |
 
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 use embassy_nrf::gpio::{Level, Output, OutputDrive};
 use embassy_nrf::saadc::Input;
 use embermesh::ext::battery_curve::OCV_GENERIC;
@@ -50,6 +50,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         max_power_dbm: 22,
         // No `regulator-ldo` property: Zephyr's sx126x driver uses the DC-DC.
         regulator_dcdc: true,
+        pa_mode: PaMode::Table,
     },
     battery: Some(BatterySpec {
         mult: 10911,

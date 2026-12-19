@@ -19,7 +19,7 @@
 
 #[cfg(feature = "gps")]
 use em_app::gps::GpsCaps;
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 #[cfg(feature = "display")]
 use embassy_nrf::gpio::{Input as GpioInput, Pull};
 use embassy_nrf::gpio::{Level, Output, OutputDrive};
@@ -61,6 +61,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         // 22 dBm is ZephCore's default (the datasheet rates 21 +/- 1 dBm).
         max_power_dbm: 22,
         regulator_dcdc: true,
+        pa_mode: PaMode::Table,
     },
     battery: Some(BatterySpec {
         mult: 17728,

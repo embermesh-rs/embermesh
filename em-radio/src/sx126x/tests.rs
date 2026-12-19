@@ -414,6 +414,7 @@ const HW: LoraHwCaps = LoraHwCaps {
     rx_tx_enable_pins: true,
     max_power_dbm: 22,
     regulator_dcdc: true,
+    pa_mode: PaMode::Table,
 };
 
 fn modem() -> ModemConfig {
@@ -742,6 +743,7 @@ fn init_without_tcxo_or_dio2() {
         tcxo: None,
         dio2_rf_switch: false,
         regulator_dcdc: false,
+        pa_mode: PaMode::Table,
         ..HW
     };
     block_on(d.init(&hw)).unwrap();

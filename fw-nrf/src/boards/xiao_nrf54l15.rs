@@ -17,7 +17,7 @@
 //! Without RF_SW_PWR high and RF_SW_CTL low the BLE side comes up deaf, so `take` parks them
 //! before anything else runs. No external flash and no radio LED (`lora-tx-led` is not set).
 
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 use embassy_nrf::gpio::{Level, Output, OutputDrive};
 use embassy_nrf::saadc::Input;
 use embermesh::ext::battery_curve::OCV_GENERIC;
@@ -52,6 +52,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         max_power_dbm: 22,
         // No `regulator-ldo` property: Zephyr's sx126x driver uses the DC-DC.
         regulator_dcdc: true,
+        pa_mode: PaMode::Table,
     },
     // The 2:1 divider on AIN7 (P1.14), enabled by VBAT_EN (P1.15, a boot-on regulator upstream).
     // Gain 1/4 on the 0.9 V reference gives a 3.6 V full scale: the multiplier is 3.6 V * 2.

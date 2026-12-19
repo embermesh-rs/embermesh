@@ -34,7 +34,7 @@
 //! does not expose those two pins without its `nfc-pins-as-gpio` feature (which would rewrite
 //! the UICR of every board), so they are made from their pin numbers.
 
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 use embassy_nrf::gpio::{AnyPin, Level, Output, OutputDrive};
 use embassy_nrf::saadc::Input;
 use embermesh::ext::battery_curve::OCV_GENERIC;
@@ -72,6 +72,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         max_power_dbm: MAX_TX_DBM,
         // No `regulator-ldo` property: Zephyr's sx126x driver uses the DC-DC.
         regulator_dcdc: true,
+        pa_mode: PaMode::Table,
     },
     // AIN3 = P0.05, 150K + 150K divider, vbat-mv-multiplier = 6259; no enable switch.
     battery: Some(BatterySpec {

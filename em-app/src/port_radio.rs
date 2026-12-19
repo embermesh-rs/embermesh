@@ -99,7 +99,7 @@ pub(crate) mod testchip {
 
     use em_radio::{
         CadParams, ChipCaps, ChipInfo, Irq, LoRaChip, LoraChipKind, LoraHwCaps, ModemConfig,
-        RadioPort, RadioService, RadioShared, RxMeta, radio_split,
+        PaMode, RadioPort, RadioService, RadioShared, RxMeta, radio_split,
     };
     use embassy_futures::select::{Either, select};
     use embassy_futures::{block_on, yield_now};
@@ -225,6 +225,7 @@ pub(crate) mod testchip {
             rx_tx_enable_pins: false,
             max_power_dbm: 22,
             regulator_dcdc: true,
+            pa_mode: PaMode::Table,
         }
     }
 

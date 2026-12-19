@@ -14,7 +14,7 @@
 //!
 //! The SX1262 runs a 1.8 V TCXO on DIO3 (10 ms start-up) and its DC-DC regulator.
 
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 use embermesh::ext::battery_curve::OCV_GENERIC;
 use heapless::Vec;
 
@@ -46,6 +46,7 @@ pub const SPEC: BoardSpec = BoardSpec {
         rx_tx_enable_pins: true,
         max_power_dbm: 22,
         regulator_dcdc: true,
+        pa_mode: PaMode::Table,
     },
     radio_led: false,
     hb_led: false,

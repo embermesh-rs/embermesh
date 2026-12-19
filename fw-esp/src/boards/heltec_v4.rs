@@ -29,7 +29,7 @@
 //! The image halts at boot on a chip with octal PSRAM (`chip::efuse`): that is a V4-R8, whose
 //! GPIO35 to GPIO37 are its PSRAM bus.
 
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 use embermesh::ext::battery_curve::OCV_GENERIC;
 use esp_hal::gpio::{Level, Output, OutputConfig};
 use heapless::Vec;
@@ -75,6 +75,7 @@ pub const SPEC: BoardSpec = BoardSpec {
         rx_tx_enable_pins: true,
         max_power_dbm: MAX_TX_DBM,
         regulator_dcdc: true,
+        pa_mode: PaMode::Table,
     },
     radio_led: true,
     hb_led: false,

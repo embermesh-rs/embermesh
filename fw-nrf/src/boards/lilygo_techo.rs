@@ -23,7 +23,7 @@
 
 #[cfg(feature = "gps")]
 use em_app::gps::GpsCaps;
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 #[cfg(feature = "display")]
 use embassy_nrf::gpio::{Input as GpioInput, Pull};
 use embassy_nrf::gpio::{Level, Output, OutputDrive};
@@ -64,6 +64,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         max_power_dbm: 22,
         // No `regulator-ldo` property: Zephyr's sx126x driver uses the DC-DC.
         regulator_dcdc: true,
+        pa_mode: PaMode::Table,
     },
     // AIN2 = P0.04, 150K + 150K divider, vbat-mv-multiplier = 7236; no enable switch.
     battery: Some(BatterySpec {

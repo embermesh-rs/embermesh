@@ -1,7 +1,7 @@
 //! SX126x parameter tables and encodings. Pure, host-tested.
 
 use super::regs::*;
-use crate::types::{Irq, LoraChipKind};
+use crate::types::{Irq, LoraChipKind, PaMode};
 
 /// Bandwidths the SX126x supports, in Hz, with their SetModulationParams code
 /// (Table 13-47).
@@ -190,6 +190,36 @@ pub fn pa_setting(kind: LoraChipKind, dbm: i8) -> PaSetting {
                 ocp: OCP_SX1262,
             }
         }
+    }
+}
+
+/// PA setting for a requested power on a board with the given [`PaMode`].
+///
+/// [`PaMode::Table`] is [`pa_setting`]. [`PaMode::External`] (SX1262/SX1268 only; an
+/// SX1261 keeps its own configuration) is RadioLib's classic setting: paDutyCycle 0x04,
+/// hpMax 0x07, deviceSel SX1262, OCP 140 mA, and the power byte equal to the requested
+/// dBm, clamped to the chip range and to `max_dbm`. An external PA wants a drive level that
+/// steps evenly with the setting; the table changes duty cycle and hpMax with every step,
+/// which was tuned for a bare chip into 50 ohm.
+///
+/// Without the `external-pa` feature every mode gets the table.
+pub fn pa_setting_for(kind: LoraChipKind, dbm: i8, mode: PaMode, max_dbm: i8) -> PaSetting {
+    #[cfg(not(feature = "external-pa"))]
+    let _ = (mode, max_dbm);
+    match (mode, kind) {
+        // Compiled only with `external-pa`, so the other boards' images carry none of it.
+        #[cfg(feature = "external-pa")]
+        (PaMode::External, LoraChipKind::Sx1262 | LoraChipKind::Sx1268) => {
+            let (lo, hi) = power_range(kind);
+            PaSetting {
+                duty_cycle: 0x04,
+                hp_max: 0x07,
+                device_sel: DEVICE_SEL_SX1262,
+                power: dbm.clamp(lo, hi.min(max_dbm)),
+                ocp: OCP_SX1262,
+            }
+        }
+        _ => pa_setting(kind, dbm),
     }
 }
 
@@ -382,6 +412,46 @@ mod tests {
         assert_eq!(s61.device_sel, DEVICE_SEL_SX1261);
         assert_eq!(s61.ocp, OCP_SX1261);
         assert_eq!(power_range(LoraChipKind::Sx1261), (-17, 14));
+    }
+
+    #[cfg(feature = "external-pa")]
+    #[test]
+    fn pa_external_mode() {
+        for dbm in -9..=22 {
+            let pa = pa_setting_for(LoraChipKind::Sx1262, dbm, PaMode::External, 22);
+            assert_eq!((pa.duty_cycle, pa.hp_max), (4, 7));
+            assert_eq!(pa.device_sel, DEVICE_SEL_SX1262);
+            assert_eq!(pa.ocp, OCP_SX1262);
+            assert_eq!(pa.power, dbm);
+        }
+        let pa = |d| pa_setting_for(LoraChipKind::Sx1262, d, PaMode::External, 22);
+        assert_eq!(pa(30).power, 22);
+        assert_eq!(pa(-40).power, -9);
+        // The board's cap applies.
+        let capped = pa_setting_for(LoraChipKind::Sx1262, 22, PaMode::External, 20);
+        assert_eq!(capped.power, 20);
+        // An SX1261 keeps its own setting.
+        assert_eq!(
+            pa_setting_for(LoraChipKind::Sx1261, 20, PaMode::External, 22),
+            pa_setting(LoraChipKind::Sx1261, 20)
+        );
+    }
+
+    #[test]
+    fn pa_table_mode_is_unchanged() {
+        for kind in [
+            LoraChipKind::Sx1261,
+            LoraChipKind::Sx1262,
+            LoraChipKind::Sx1268,
+        ] {
+            for dbm in -20..=30 {
+                assert_eq!(
+                    pa_setting_for(kind, dbm, PaMode::Table, 22),
+                    pa_setting(kind, dbm)
+                );
+            }
+        }
+        assert_eq!(PaMode::default(), PaMode::Table);
     }
 
     #[test]

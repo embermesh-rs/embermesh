@@ -27,7 +27,7 @@ use crate::chip::LoRaChip;
 use crate::timing::{cad_timeout_ms, ldro_enabled, ms_to_steps24, tx_timeout_ms};
 use crate::types::{
     CadParams, CadProbe, ChipCaps, ChipInfo, DcWindow, Irq, LoraChipKind, LoraHwCaps, ModemConfig,
-    RxMeta, RxRead,
+    PaMode, RxMeta, RxRead,
 };
 use regs::*;
 pub use tables::{
@@ -852,7 +852,10 @@ where
     }
 
     async fn apply_pa(&mut self, kind: LoraChipKind, dbm: i8) -> Res<(), SPI::Error> {
-        let pa = tables::pa_setting(kind, dbm);
+        let (mode, max_dbm) = self
+            .hw
+            .map_or((PaMode::Table, i8::MAX), |h| (h.pa_mode, h.max_power_dbm));
+        let pa = tables::pa_setting_for(kind, dbm, mode, max_dbm);
         self.command(
             SET_PA_CONFIG,
             &[pa.duty_cycle, pa.hp_max, pa.device_sel, PA_LUT],

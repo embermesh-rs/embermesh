@@ -1346,6 +1346,13 @@ differences:
   - **Wrong-board refusal (EmberMesh only).** The images carry the `embermesh-tbeam1w-` marker (the
     uplink and bridge images carry the plain role's name after it), and the image halts at boot on
     a chip without octal PSRAM, as on the Heltec V4-R8.
+  - **PA drive.** ZephCore's measured-optimal PA table (paDutyCycle, hpMax and the power byte
+    changing together at each dBm) was tuned for a bare SX1262 into 50 ohm. Behind the 1 W PA it
+    gave an uneven output (on the bench, 2, 6, 10 and 14 dBm were heard at -24, -31, -24 and
+    -11 dBm). The T-Beam 1W uses RadioLib's classic setting instead (`LoraHwCaps::pa_mode` =
+    `PaMode::External`): paDutyCycle 0x04, hpMax 0x07, OCP 140 mA, and the SetTxParams power byte
+    equal to the requested dBm, clamped to the chip range and the board's 22 dBm cap. Every other
+    board keeps the table.
 
 ## Tools
 

@@ -162,6 +162,17 @@ pub struct Tcxo {
     pub startup_us: u32,
 }
 
+/// How the SX126x power amplifier is configured for a requested TX power.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PaMode {
+    /// The measured-optimal table for a bare chip into 50 ohm (every board but one).
+    #[default]
+    Table,
+    /// The board has an external PA behind the chip: fixed paDutyCycle and hpMax, and
+    /// the power byte steps with the requested dBm.
+    External,
+}
+
 /// Board wiring of the LoRa radio.
 ///
 /// Lives in `em-radio` because [`LoRaChip::init`](crate::LoRaChip::init)
@@ -180,6 +191,8 @@ pub struct LoraHwCaps {
     pub max_power_dbm: i8,
     /// The radio's DC-DC regulator is populated (otherwise LDO).
     pub regulator_dcdc: bool,
+    /// How the PA is configured; [`PaMode::Table`] unless an external PA follows the chip.
+    pub pa_mode: PaMode,
 }
 
 /// A frame read from the chip by [`LoRaChip::read_rx_any`](crate::LoRaChip::read_rx_any).

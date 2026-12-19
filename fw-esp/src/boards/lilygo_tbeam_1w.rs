@@ -25,7 +25,7 @@
 //!
 //! The image halts at boot on a chip without octal PSRAM (`chip::efuse`), as the V4-R8's does.
 
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{AnyPin, Level, Output, OutputConfig};
 use heapless::Vec;
@@ -67,6 +67,8 @@ pub const SPEC: BoardSpec = BoardSpec {
         rx_tx_enable_pins: true,
         max_power_dbm: MAX_TX_DBM,
         regulator_dcdc: true,
+        // The PA behind the SX1262 needs an evenly stepped drive level, not the bare-chip table.
+        pa_mode: PaMode::External,
     },
     radio_led: true,
     hb_led: false,

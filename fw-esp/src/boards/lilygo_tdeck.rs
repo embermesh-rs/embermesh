@@ -25,7 +25,7 @@
 //! No deep-sleep wake source (the trackball click is GPIO0, a strapping pin): a power-off sleeps
 //! until reset, with the peripheral rail and the backlight off.
 
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 use embermesh::ext::battery_curve::OCV_GENERIC;
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig};
 use heapless::Vec;
@@ -63,6 +63,7 @@ pub const SPEC: BoardSpec = BoardSpec {
         rx_tx_enable_pins: false,
         max_power_dbm: 22,
         regulator_dcdc: true,
+        pa_mode: PaMode::Table,
     },
     radio_led: false,
     hb_led: false,

@@ -218,6 +218,7 @@ const HW: LoraHwCaps = LoraHwCaps {
     rx_tx_enable_pins: false,
     max_power_dbm: 22,
     regulator_dcdc: true,
+    pa_mode: em_radio::PaMode::Table,
 };
 fn modem() -> ModemConfig {
     ModemConfig {

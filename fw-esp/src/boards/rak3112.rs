@@ -13,7 +13,7 @@
 //!
 //! No user button, so no deep-sleep wake source: a power-off sleeps until reset.
 
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 use embermesh::ext::battery_curve::OCV_GENERIC;
 use esp_hal::gpio::{Level, Output, OutputConfig};
 use heapless::Vec;
@@ -45,6 +45,7 @@ pub const SPEC: BoardSpec = BoardSpec {
         rx_tx_enable_pins: false,
         max_power_dbm: 22,
         regulator_dcdc: true,
+        pa_mode: PaMode::Table,
     },
     radio_led: true,
     hb_led: false,

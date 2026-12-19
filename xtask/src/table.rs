@@ -939,11 +939,11 @@ const ESP_TDECK_TARGET: u32 = 2096;
 // 1.6 KB), the ADC lends of the entropy source and the eFuse PSRAM guard: about 14 KB on the
 // repeater.
 /// Warn target (KiB) of the T-Beam 1W companion (BLE, the OTA hotspot and the companion's WiFi):
-/// measured 1,290,032 bytes (1259.8 KiB).
-const TBEAM_1W_COMPANION_TARGET: u32 = 1260;
+/// measured 1,290,464 bytes (1260.2 KiB), with the external-PA drive setting.
+const TBEAM_1W_COMPANION_TARGET: u32 = 1261;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
-/// measured the repeater 897,008 bytes (876.0 KiB), which sets it, the room server 877,520.
-const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 876;
+/// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.
+const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 877;
 /// Warn target (KiB) of the T-Beam 1W sensor (light sleep): measured 461,952 bytes (451.1 KiB).
 const TBEAM_1W_SENSOR_SLEEP_TARGET: u32 = 452;
 /// Warn target (KiB) of the T-Beam 1W KISS modem: measured 308,320 bytes (301.1 KiB).

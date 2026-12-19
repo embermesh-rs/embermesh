@@ -20,6 +20,9 @@ meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore",
 # Bench only, never in a shipped image: a share of clean received frames is corrupted and sent to
 # the damaged-frame slot while capture is on. `cargo xtask build <board> companion --dmg-test`.
 dmg-test = []
+# The external-PA setting (`PaMode::External`) for a board with a PA behind the SX126x. Off, a
+# board that asks for it gets the table, so images of other boards stay the same size.
+external-pa = []
 
 [dev-dependencies]
 # Host tests: a std critical section for embassy-sync, and a manually

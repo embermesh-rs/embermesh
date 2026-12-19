@@ -414,6 +414,7 @@ const HW: LoraHwCaps = LoraHwCaps {
     rx_tx_enable_pins: false,
     max_power_dbm: 22,
     regulator_dcdc: true,
+    pa_mode: crate::types::PaMode::Table,
 };
 
 fn dut(f: &Shared) -> Dut {
@@ -738,6 +739,7 @@ fn init_without_tcxo_on_ldo() {
     let hw = LoraHwCaps {
         tcxo: None,
         regulator_dcdc: false,
+        pa_mode: crate::types::PaMode::Table,
         ..HW
     };
     block_on(d.init(&hw)).unwrap();

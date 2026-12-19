@@ -42,7 +42,7 @@
 //! cycle wakes it. The boot log line `UICR NFCPINS=...` shows which case a board is in (bit 0
 //! clear: GPIOs). `SPEC.wake_button` stays the board's wiring.
 
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 use embassy_nrf::gpio::{Level, Output, OutputDrive};
 use embassy_nrf::saadc::Input;
 use embermesh::ext::battery_curve::OCV_GENERIC;
@@ -80,6 +80,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         max_power_dbm: MAX_TX_DBM,
         // No `regulator-ldo` property: Zephyr's sx126x driver uses the DC-DC.
         regulator_dcdc: true,
+        pa_mode: PaMode::Table,
     },
     // AIN3 = P0.05, vbat-mv-multiplier = 6161; no enable switch.
     battery: Some(BatterySpec {

@@ -31,7 +31,7 @@
 //! 17 dBm: the carrier raises PA_OVP/OCP at 18 and 20..22 dBm.
 
 use em_radio::lr2021::{Lr2021Config, RfSwitchConfig};
-use em_radio::{LoraChipKind, LoraHwCaps, Tcxo};
+use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 use embassy_nrf::gpio::{Level, Output, OutputDrive};
 use embassy_nrf::saadc::Input;
 use embermesh::ext::battery_curve::OCV_GENERIC;
@@ -68,6 +68,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         max_power_dbm: MAX_TX_DBM,
         // Ignored by the LR2021 driver (it runs the chip on its LDO, as ZephCore).
         regulator_dcdc: true,
+        pa_mode: PaMode::Table,
     },
     // As the XIAO nRF54L15: the 2:1 divider on AIN7 (P1.14), enabled by VBAT_EN (P1.15).
     battery: Some(BatterySpec {

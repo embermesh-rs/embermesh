@@ -41,5 +41,5 @@ pub use service::{RadioService, radio_split};
 pub use timing::time_on_air_ms;
 pub use types::{
     CadParams, CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, Irq, LoraChipKind, LoraHwCaps,
-    ModemConfig, RxMeta, RxRead, Tcxo,
+    ModemConfig, PaMode, RxMeta, RxRead, Tcxo,
 };
