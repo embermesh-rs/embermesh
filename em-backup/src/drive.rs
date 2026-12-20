@@ -104,11 +104,16 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 /// `nRF52840-T1000-E-v1`. So the T1000-E's own word is `t1000`, and each of the two refuses an id
 /// that names the other ([`sibling_words`]).
 ///
-/// `seeed-sensecap-solar` (the SenseCAP Solar Node P1) has the XIAO nRF52840's app base and, as
-/// far as its board files tell (PlatformIO names its volume `XIAO-BOOT`), a XIAO bootloader: like
-/// the two RAK boards, it shares the XIAO's family words, so a XIAO id is accepted for both and
-/// the explicit board name and `--serial` are the guard. An id that says `solar` is the Solar
-/// Node's and is refused for the XIAO and the T1000-E.
+/// `seeed-sensecap-solar` (the SenseCAP Solar Node P1) has the XIAO nRF52840's app base. The
+/// OTAFIX bootloader's Solar build reports Model `Seeed Solar Node P1` and Board-ID
+/// `nRF52840-SeeedSenseCAPSolarP1-v1` (`src/boards/sensecap_solar_p1/board.h` in
+/// oltaco/Adafruit_nRF52_Bootloader_OTAFIX and meshtastic/nRF52_Bootloader; drive `SENSECAP`).
+/// That Board-ID is matched as a whole word ([`whole_ids`]): it is the Solar's own and a hard
+/// refusal for the XIAO, the T1000-E and every other board. Some units ship with the plain XIAO
+/// bootloader (`nRF52840-SeeedXiao-v1`, drive `XIAO-BOOT`), so a XIAO id is accepted for both the
+/// XIAO and the Solar Node, with a warning ([`shared_bootloader_warning`]): the explicit board
+/// name and `--serial` are the guard then. An id that says `solar` is the Solar Node's and is
+/// refused for the XIAO and the T1000-E.
 ///
 /// `heltec-t114`: Heltec's T114 bootloader (0.9.0) reads Model and Board-ID `HT-n5262`, with no
 /// `Heltec`. That id is matched as a whole word ([`whole_ids`]): Heltec's other nRF52840 boards
@@ -147,6 +152,7 @@ fn whole_ids(board: &str) -> &'static [&'static str] {
     match board {
         "heltec-t114" => &["ht-n5262"],
         "heltec-t096" => &["ht-n5262g"],
+        "seeed-sensecap-solar" => &["nrf52840-seeedsensecapsolarp1-v1"],
         _ => &[],
     }
 }
@@ -211,23 +217,32 @@ fn has_whole_word(text: &str, w: &str) -> bool {
     })
 }
 
-/// A warning for a board whose bootloader identity is shared with another board, so the drive
-/// cannot tell them apart: the XIAO nRF52840 and the SenseCAP Solar Node P1 (the RAK3401 and the
-/// RAK4631 are the other pair, and are covered in the docs). A Solar image drives P0.02 (GNSS
-/// wakeup) high, which is the XIAO's user button to GND; a XIAO image on a Solar Node drives the
-/// wrong pins. `None` for any other board.
+/// A warning for a board whose bootloader may share its identity with another board: the XIAO
+/// nRF52840 and the SenseCAP Solar Node P1 when the drive shows the XIAO's identity (the RAK3401
+/// and the RAK4631 are the other pair, and are covered in the docs). A Solar image drives P0.02
+/// (GNSS wakeup) high, which is the XIAO's user button to GND; a XIAO image on a Solar Node drives
+/// the wrong pins. `None` for any other board, and when the drive shows the Solar's own identity
+/// (the OTAFIX Solar build), which no XIAO reports.
 #[must_use]
-pub fn shared_bootloader_warning(board: &str) -> Option<String> {
+pub fn shared_bootloader_warning(board: &str, info: &BootInfo) -> Option<String> {
     let (this, other) = match board {
         "seeed-sensecap-solar" => ("seeed-sensecap-solar (solar-p1)", "xiao-nrf52840"),
         "xiao-nrf52840" => ("xiao-nrf52840", "seeed-sensecap-solar (solar-p1)"),
         _ => return None,
     };
+    let text = format!("{} {}", info.model, info.board_id).to_ascii_lowercase();
+    let own = whole_ids("seeed-sensecap-solar")
+        .iter()
+        .any(|w| has_whole_word(&text, w))
+        || has_word(&text, "solar");
+    if own {
+        return None;
+    }
     Some(format!(
-        "{this} and {other} report the same bootloader identity, so this tool cannot tell which \
-         board is attached. A Solar Node image drives P0.02 (GNSS wakeup) high, which is the XIAO \
-         nRF52840's user button to GND. Make sure the attached board really is a {this}, and that \
-         --serial is its serial"
+        "the drive shows the XIAO nRF52840's bootloader identity, which {this} and {other} share, \
+         so this tool cannot tell which board is attached. A Solar Node image drives P0.02 (GNSS \
+         wakeup) high, which is the XIAO nRF52840's user button to GND. Make sure the attached \
+         board really is a {this}, and that --serial is its serial"
     ))
 }
 
@@ -431,19 +446,62 @@ mod tests {
         "UF2 Bootloader 0.6.1 lib/nrfx (v2.0.0) lib/tinyusb\nModel: Seeed XIAO nRF52840 Sense\nBoard-ID: Seeed_XIAO_nRF52840_Sense\nSoftDevice: S140 version 6.1.1\nDate: Sep  2 2020\n"
     }
 
+    fn solar_info(model: &str, id: &str) -> BootInfo {
+        BootInfo {
+            version: "UF2 Bootloader 0.9.2-OTAFIX2.3".into(),
+            model: model.into(),
+            board_id: id.into(),
+            softdevice: Some("S140 7.3.0".into()),
+        }
+    }
+
     #[test]
-    fn xiao_and_solar_warn_about_their_shared_bootloader_and_nothing_else_does() {
+    fn xiao_and_solar_warn_about_a_shared_xiao_identity_and_nothing_else_does() {
+        let xiao = solar_info("Seeed XIAO nRF52840", "nRF52840-SeeedXiao-v1");
         for (b, other) in [
             ("seeed-sensecap-solar", "xiao-nrf52840"),
             ("xiao-nrf52840", "solar-p1"),
         ] {
-            let w = shared_bootloader_warning(b).unwrap();
+            let w = shared_bootloader_warning(b, &xiao).unwrap();
             assert!(w.contains(b) && w.contains(other), "{w}");
             assert!(w.contains("P0.02"), "{w}");
         }
         for b in ["rak4631", "heltec-t114", "seeed-t1000e", "nope"] {
-            assert!(shared_bootloader_warning(b).is_none(), "{b}");
+            assert!(shared_bootloader_warning(b, &xiao).is_none(), "{b}");
         }
+        // An identity with nothing board-specific still warns.
+        let blank = solar_info("", "");
+        assert!(shared_bootloader_warning("seeed-sensecap-solar", &blank).is_some());
+    }
+
+    #[test]
+    fn the_solars_own_otafix_identity_is_accepted_only_for_it_and_needs_no_warning() {
+        let own = solar_info("Seeed Solar Node P1", "nRF52840-SeeedSenseCAPSolarP1-v1");
+        assert!(check_boot_info(&own, "seeed-sensecap-solar").unwrap());
+        assert!(shared_bootloader_warning("seeed-sensecap-solar", &own).is_none());
+        // The board id alone is enough, whatever the model says.
+        let id_only = solar_info("Seeed XIAO nRF52840", "nRF52840-SeeedSenseCAPSolarP1-v1");
+        assert!(check_boot_info(&id_only, "seeed-sensecap-solar").unwrap());
+        assert!(shared_bootloader_warning("seeed-sensecap-solar", &id_only).is_none());
+        for b in NRF52_BOARDS
+            .into_iter()
+            .filter(|b| *b != "seeed-sensecap-solar")
+        {
+            for i in [&own, &id_only] {
+                let e = check_boot_info(i, b).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::OtherBoard, "{b}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_xiao_ids_stay_accepted_for_the_xiao() {
+        let plain = solar_info("Seeed XIAO nRF52840", "nRF52840-SeeedXiao-v1");
+        let sense = solar_info("Seeed XIAO nRF52840 Sense", "nRF52840-SeeedXiaoSense-v1");
+        for i in [&plain, &sense] {
+            assert!(check_boot_info(i, "xiao-nrf52840").unwrap());
+        }
+        assert!(check_boot_info(&plain, "seeed-sensecap-solar").unwrap());
     }
 
     #[test]

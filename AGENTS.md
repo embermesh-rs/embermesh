@@ -53,7 +53,7 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   and the companion's WiFi, light sleep on the repeater, room server and sensor), headless, no
   GPS, `untested`. `seeed-sensecap-solar` (`solar-p1`): the Seeed SenseCAP Solar Node P1 (a XIAO
   nRF52840 core with an SX1262, an L76KB GPS and the XIAO's 2 MB QSPI flash; features `qspi` and
-  `gps`; the RAK4631's role set; the bootloader reports the XIAO's identity), `untested`.
+  `gps`; the RAK4631's role set; the OTAFIX Solar bootloader reports `nRF52840-SeeedSenseCAPSolarP1-v1`; some units ship with the XIAO bootloader, which the tools accept with a warning), `untested`.
   `heltec-t114` (`t114`): the Heltec Mesh Node T114 (nRF52840 with an SX1262 and a GPS header;
   feature `gps`; the RAK4631's role set; headless: its TFT stays off), `untested`.
   Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
@@ -94,9 +94,11 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   so an image for the wrong board passes every check. Ask which board and serial. The stock RAK
   bootloader reports the same identity on a RAK3401 and a RAK4631, so the explicit board name
   (`rak` or `rak4631`) and `--serial` are the only guard between them. The same holds for the
-  XIAO nRF52840 and the SenseCAP Solar Node P1 (`solar-p1`): they share the XIAO bootloader
-  identity, and a Solar image drives P0.02 (GNSS wakeup) high, which is the XIAO's user button to
-  GND; `flash` and `backup` warn for both boards. The tools refuse a T1
+  XIAO nRF52840 and the SenseCAP Solar Node P1 (`solar-p1`) when a Solar unit ships with the XIAO
+  bootloader (the OTAFIX Solar build reports its own id, `nRF52840-SeeedSenseCAPSolarP1-v1`, and
+  is refused for every other board): a Solar image drives P0.02 (GNSS wakeup) high, which is the
+  XIAO's user button to GND; `flash` and `backup` warn for both boards when the drive shows the
+  XIAO identity. The tools refuse a T1
   bootloader id for `t096` and a T096 id for `t1`, but accept a plain "Heltec" id for both, so
   give `t1` or `t096` explicitly too.
 - On nRF54L15, `--serial` is an optional probe selector (`VID:PID:SERIAL`), except on `xiao54lr`:
