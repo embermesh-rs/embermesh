@@ -6,11 +6,15 @@ pub mod heltec_t096;
 #[cfg(feature = "nrf52840")]
 pub mod heltec_t1;
 #[cfg(feature = "nrf52840")]
+pub mod heltec_t114;
+#[cfg(feature = "nrf52840")]
 pub mod lilygo_techo;
 #[cfg(feature = "nrf52840")]
 pub mod rak3401_1w;
 #[cfg(feature = "nrf52840")]
 pub mod rak4631;
+#[cfg(feature = "nrf52840")]
+pub mod seeed_sensecap_solar;
 #[cfg(feature = "nrf52840")]
 pub mod seeed_t1000e;
 #[cfg(feature = "nrf52840")]
