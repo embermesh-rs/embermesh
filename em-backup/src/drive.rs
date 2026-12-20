@@ -269,7 +269,13 @@ pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
     let sibling = sibling_words(board)
         .iter()
         .find(|(words, _)| words.iter().any(|w| has_word(&text, w)))
-        .map(|(_, b)| *b);
+        .map(|(_, b)| *b)
+        // The T114's own words start the T1's (`heltec t1` in `heltec t114`), so the T1's words
+        // count for the T114 only as whole words, even when another field names the T114.
+        .or_else(|| {
+            (board == "heltec-t114" && T1_WORDS.iter().any(|w| has_whole_word(&text, w)))
+                .then_some("heltec-t1")
+        });
     // A whole id of another board (the T096's `HT-n5262G`, the T114's `HT-n5262`) is a hard
     // refusal even when another field names this board: a drive that reports both is not this
     // board's.
@@ -795,6 +801,19 @@ mod tests {
             let e = check_boot_info(&info("", id), "heltec-t114").unwrap_err();
             assert!(e.to_string().contains(named), "{id}: {e}");
         }
+        // A T1 id is refused for the T114 even when the other field names the T114.
+        for (model, id) in [
+            ("Heltec T114", "Heltec-T1"),
+            ("Heltec-T1", "Heltec T114"),
+            ("T114", "mesh-node-t1"),
+            ("Heltec T114", "mesh node t1"),
+        ] {
+            let e = check_boot_info(&info(model, id), "heltec-t114").unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{model} {id}");
+            assert!(e.to_string().contains("heltec-t1"), "{model} {id}: {e}");
+        }
+        // A valid `Heltec T114` model with the plain T114 id is still the T114's.
+        assert!(check_boot_info(&info("Heltec T114", "HT-n5262"), "heltec-t114").unwrap());
         // The T1's layout: S140 6.1.1, app at 0x26000.
         assert_eq!(
             app_area("heltec-t114").unwrap(),
