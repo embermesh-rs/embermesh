@@ -287,7 +287,7 @@ says so and gives the `restore ... --app backup` command that finishes the job.
 
 | File | What |
 |---|---|
-| `app.bin` | The app from its base (`0x27000` on the XIAO, `0x26000` on the others) up to `0xD0000` |
+| `app.bin` | The app from its base (`0x27000` on the XIAO, the T1000-E and the SenseCAP Solar Node P1, `0x26000` on the others) up to `0xD0000` |
 | `bond.bin` | The bond store at `0xD0000` (16 KiB) |
 | `lfs.bin` | The `/lfs` volume at `0xD4000` (128 KiB): identity, prefs, repeater files |
 | `ext.bin` | The external QSPI flash (2 MiB): contacts and channels. XIAO, SenseCAP Solar Node P1 and T-Echo only |
@@ -535,9 +535,16 @@ cargo xtask flash t114 repeater --serial <SERIAL>
   T1 and the T096. `HT-n5262G` (Heltec's T096 id) is the T096's and is refused for the T114 and
   the T1 even with `--allow-unknown-bootloader`. The T114 runs headless: the TFT stays
   off.
-- **From Meshtastic or another non-ZephCore firmware: flash the wipe image once, first**, as on the
-  [T1000-E](#seeed-t1000-e-untested): `seeed_sensecap_solar_WIPE-identity-and-contacts.uf2` or
-  `heltec_t114_WIPE-identity-and-contacts.uf2`.
+- **From Meshtastic or another incompatible firmware: flash the wipe image once, first**, as on
+  the [T1000-E](#seeed-t1000-e-untested). This is only for a node migrating from foreign firmware
+  whose data EmberMesh cannot mount (the boot console says `WARNING: storage cannot be mounted:
+  ...`). Never for an EmberMesh update, and not when coming from ZephCore, whose files EmberMesh
+  reads in place: the wipe erases the node's identity, contacts, channels and settings
+  (the `/lfs` volume), the BLE bonds and, on the Solar Node, the external flash too. Flash
+  `seeed_sensecap_solar_WIPE-identity-and-contacts.uf2` or
+  `heltec_t114_WIPE-identity-and-contacts.uf2` once (it checks that everything is blank and
+  reboots into the UF2 drive; if the Solar Node's external flash does not answer, it stops and no
+  drive appears), then the node image. Back up what you want to keep first.
 - **Never write UICR.** The firmware does not, and you must not. On the Solar Node this is why the
   Grove I2C port (on the NFC pins) is not used.
 
