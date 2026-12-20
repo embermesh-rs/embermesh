@@ -43,6 +43,8 @@ NRF52_BOARDS = {
     "rak3401_1w": "rak3401-1w",
     "rak4631": "rak4631",
     "seeed_t1000e": "seeed-t1000e",  # untested; repeater and companion only, as the RAK3401
+    "seeed_sensecap_solar": "seeed-sensecap-solar",  # untested
+    "heltec_t114": "heltec-t114",  # untested
 }
 # file-name prefix -> manifest board name, the ESP32-S3 boards with every ESP_MERGED and ESP_OTA role
 ESP_BOARDS = {

@@ -23,7 +23,8 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$dist"
 
 roles=(repeater companion room_server sensor kiss)
-for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak4631; do
+# The SenseCAP Solar Node P1 and the Heltec T114 are untested boards, marked Untested.
+for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak4631 seeed_sensecap_solar heltec_t114; do
   for role in "${roles[@]}"; do
     install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"
   done
@@ -80,8 +81,10 @@ stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/tools"
 maint_files=()
-# The RAK4631's and the T1000-E's too: the web flasher's nRF52 backup runs the maint image.
-for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak3401_1w rak4631 seeed_t1000e; do
+# The RAK4631's, the T1000-E's, the SenseCAP Solar Node's and the T114's too: the web flasher's
+# nRF52 backup runs the maint image.
+for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak3401_1w rak4631 seeed_t1000e \
+  seeed_sensecap_solar heltec_t114; do
   for f in "${board}_maint-ota.zip" "${board}_wipe-ota.zip" "${board}_WIPE-identity-and-contacts.uf2"; do
     install -m 644 "$maint/$f" "$stage/tools/"
     maint_files+=("tools/$f")
