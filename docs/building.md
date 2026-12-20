@@ -302,8 +302,9 @@ a node after a backup. Both tool images, and the OTAFIX bootloader updaters pinn
 
 `flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
 1200-baud touch, waits for its UF2 drive (`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`), checks
-the drive reports the same serial, mounts it with `udisksctl` if needed and copies the UF2. It writes
-nothing else. `--serial` is required (without it the command lists the attached serials and ports and stops), because the board type cannot be read from USB and several boards share one flash base. A port that does not reappear after the flash is only a warning. On the nRF54L15
+the drive reports the same serial, mounts it with `udisksctl` if needed, checks the bootloader's
+`INFO_UF2.TXT` as `backup` does (a Model or Board-ID of another board is refused; one the tool does
+not know needs `--allow-unknown-bootloader`) and copies the UF2. It writes nothing else. `--serial` is required (without it the command lists the attached serials and ports and stops), because the board type cannot be read from USB and several boards share one flash base. A port that does not reappear after the flash is only a warning. On the nRF54L15
 it runs `elf-guard.py` on a private copy of the ELF and flashes that copy over SWD with `probe-rs` (`--serial` is then the probe, `VID:PID:SERIAL`; it is required for `xiao54lr`, which has no default probe, and the xiao54 default probe is refused there; the board and probe are printed before anything is written); `cargo xtask flash xiao54 --image <elf>` does the same for any ELF. On the ESP32-S3 boards
 `--serial` is the board's MAC address and is required; see
 [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112).

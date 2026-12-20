@@ -393,6 +393,10 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
             mount_point(&dev)?.ok_or("the drive is not mounted after udisksctl mount")?
         }
     };
+    // The same bootloader check backup and restore run: a drive that says it belongs to another
+    // board is refused, and an unknown one needs --allow-unknown-bootloader.
+    let info = read_info(&Path::new(&mount).join(INFO_FILE))?;
+    vet_boot_info(&info, args.image.board, args.allow_unknown_bootloader)?;
     let name = uf2.file_name().ok_or("the UF2 path has no file name")?;
     let dest = Path::new(&mount).join(name);
     println!("copying {} to {}", uf2.display(), dest.display());
@@ -413,6 +417,58 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// The bootloader's description of itself on the UF2 drive.
+const INFO_FILE: &str = "INFO_UF2.TXT";
+
+/// Reads `INFO_UF2.TXT` from the mounted drive, at most one byte over what
+/// [`em_backup::drive::parse_boot_info`] accepts (so an oversized file is refused there).
+fn read_info(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let max = em_backup::drive::MAX_INFO as u64 + 1;
+    let mut raw = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(max).read_to_end(&mut raw))
+        .map_err(|e| {
+            Error::from(format!(
+                "cannot read {}: {e}; nothing was written",
+                path.display()
+            ))
+        })?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// Checks the drive's `INFO_UF2.TXT` against `board`, as backup and restore do: a Model or
+/// Board-ID of another board is refused, and one this tool does not know is refused unless
+/// `allow_unknown` (then it is a warning). Prints what the bootloader says.
+fn vet_boot_info(
+    text: &str,
+    board: crate::table::Board,
+    allow_unknown: bool,
+) -> Result<em_backup::drive::BootInfo> {
+    let info = em_backup::drive::parse_boot_info(text)
+        .map_err(|e| Error::from(format!("{e}; nothing was written")))?;
+    let known = em_backup::drive::check_boot_info(&info, board.name())
+        .map_err(|e| Error::from(e.to_string()))?;
+    println!(
+        "bootloader: {}, Model `{}`, Board-ID `{}`",
+        info.version, info.model, info.board_id
+    );
+    if !known {
+        if !allow_unknown {
+            return Err(Error::from(format!(
+                "Board-ID `{}` is not one this tool knows for a {board}; nothing was written. If \
+                 this really is a {board}, run again with --allow-unknown-bootloader",
+                info.board_id
+            )));
+        }
+        eprintln!(
+            "warning: Board-ID `{}` is not one this tool knows for a {board}",
+            info.board_id
+        );
+    }
+    Ok(info)
 }
 
 /// The rules of `board` in `em-flashrules`.
@@ -662,6 +718,7 @@ mod tests {
                 crypto_v2: false,
                 settings_probe: false,
                 ota_bench: false,
+                allow_unknown_bootloader: false,
             };
             // Refused before the (missing) image or the serial is looked at.
             let e = flash(Path::new("/nonexistent-root"), &args)
@@ -684,6 +741,7 @@ mod tests {
             crypto_v2: false,
             settings_probe: false,
             ota_bench: false,
+            allow_unknown_bootloader: false,
         };
         // Refused before the (missing) image is even looked for.
         let e = flash(
@@ -706,6 +764,71 @@ mod tests {
                 "{board}: {e}"
             );
         }
+    }
+
+    fn info_text(model: &str, id: &str) -> String {
+        format!("UF2 Bootloader 0.9.0 lib/nrfx (v2.0.0)\r\nModel: {model}\r\nBoard-ID: {id}\r\n")
+    }
+
+    #[test]
+    fn the_drive_must_belong_to_the_board_before_a_copy() {
+        // Each board's own bootloader id is accepted.
+        for (board, model, id) in [
+            (Board::HeltecT114, "HT-n5262", "HT-n5262"),
+            (Board::HeltecT096, "", "HT-n5262G"),
+            (
+                Board::Xiao,
+                "Seeed XIAO nRF52840",
+                "Seeed_XIAO_nRF52840_Sense",
+            ),
+            (Board::Rak4631, "WisBlock RAK4631", "WisBlock-RAK4631-Board"),
+            (
+                Board::SeeedT1000e,
+                "Seeed T1000-E for Meshtastic",
+                "nRF52840-T1000-E-v1",
+            ),
+        ] {
+            let info = vet_boot_info(&info_text(model, id), board, false)
+                .unwrap_or_else(|e| panic!("{board}: {e}"));
+            assert_eq!(info.board_id, id);
+        }
+        // The XIAO's id is accepted for the Solar Node: they share it (flash warns).
+        vet_boot_info(
+            &info_text("Seeed XIAO nRF52840", "Seeed_XIAO_nRF52840_Sense"),
+            Board::SeeedSensecapSolar,
+            false,
+        )
+        .unwrap();
+        // Another board's id is refused, even with --allow-unknown-bootloader, and even when the
+        // other field names the board flashed.
+        for (board, model, id) in [
+            (Board::HeltecT114, "HT-n5262", "HT-n5262G"),
+            (Board::HeltecT096, "HT-n5262", "HT-n5262"),
+            (
+                Board::Xiao,
+                "Seeed T1000-E for Meshtastic",
+                "nRF52840-T1000-E-v1",
+            ),
+            (Board::Rak4631, "", "HT-n5262"),
+        ] {
+            for allow in [false, true] {
+                let e = vet_boot_info(&info_text(model, id), board, allow)
+                    .unwrap_err()
+                    .to_string();
+                assert!(e.contains("nothing was written"), "{board}: {e}");
+            }
+        }
+        // An unknown id needs --allow-unknown-bootloader.
+        let unknown = info_text("Tracker", "Some-Board");
+        let e = vet_boot_info(&unknown, Board::HeltecT114, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--allow-unknown-bootloader"), "{e}");
+        vet_boot_info(&unknown, Board::HeltecT114, true).unwrap();
+        // Not a bootloader's description at all, or too long.
+        assert!(vet_boot_info("hello", Board::Xiao, true).is_err());
+        let long = "x".repeat(em_backup::drive::MAX_INFO + 1);
+        assert!(vet_boot_info(&long, Board::Xiao, true).is_err());
     }
 
     #[test]
