@@ -1195,6 +1195,30 @@ differences:
   - **I2C header not wired.** ZephCore enables the header's I2C bus (P0.07 SDA, P0.08 SCL) and
     probes its usual environment sensors there; EmberMesh does not drive it yet, so sensors on it
     report nothing. The unidentified SPI flash footprint is unused, as in ZephCore.
+- **Seeed SenseCAP Solar Node P1** (nRF52840 and SX1262 on a XIAO core, L76KB GPS, 2 MB QSPI
+  flash, no screen): untested on hardware, released and marked Untested. Board name
+  `seeed-sensecap-solar` (alias `solar-p1`); all five roles. Contacts and channels on the QSPI
+  `/ext` volume, as in ZephCore. Differences from ZephCore and MeshCore:
+  - **Battery multiplier.** MeshCore's (3.0, so `raw * 10800 / 4096`), not ZephCore's 10854. ZephCore's
+    board battery curve is not used, only its top point (4200 mV) as the full voltage.
+  - **Heartbeat LED.** The white LED blinks at full brightness; ZephCore dims it to 10 % with PWM.
+  - **Grove I2C not used.** The port is on the NFC pins, which ZephCore frees by writing the UICR.
+    EmberMesh never writes the UICR, so no environment sensor is read.
+  - **Bootloader.** It reports the XIAO nRF52840's identity, so the tools cannot tell the two
+    apart: check the board name and `--serial`
+    ([flashing.md](flashing.md#seeed-sensecap-solar-node-p1-and-heltec-t114-untested)).
+  - **Second button.** P1.07 (aux / touch) is not used.
+- **Heltec Mesh Node T114** (nRF52840 and SX1262, GPS, ST7789 TFT): untested on hardware,
+  released and marked Untested. Board name `heltec-t114` (alias `t114`); all five roles.
+  Differences from ZephCore and MeshCore:
+  - **Headless.** No image drives the TFT; its supply and backlight are held off, as in ZephCore's
+    `no_display` build. ZephCore's default T114 build has a screen UI; EmberMesh has none yet.
+  - **Battery multiplier.** MeshCore's (4.9, so `raw * 17640 / 4096`), not ZephCore's 17728.
+  - **I2C header not wired.** Its supply (VEXT) is the GPS rail, which the GPS duty cycle switches
+    off, so no environment sensor is read. ZephCore probes sensors there.
+  - **P1.05.** MeshCore drives it high as a radio power enable; it is the GPS's serial line into
+    the MCU, so EmberMesh (as ZephCore) does not.
+  - **Unused hardware.** The QSPI flash (as in ZephCore) and the WS2812 LEDs are not used.
 - **Heltec T1**: wake from power-off with the bottom button (ZephCore's top button is read by the
   bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen
   only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode. A first long press on the Advert page sends zero-hop, and a second
@@ -1358,11 +1382,11 @@ differences:
 
 ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
 and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
-`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, RAK3401, RAK4631, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3,
+`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, Heltec T114, RAK3401, RAK4631, SenseCAP Solar Node P1, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3,
 RAK3112, the Heltec WiFi LoRa 32 V3, V4 and V4-R8 and the LilyGo T-Beam 1W. How they differ from a plain flash:
 
 - **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
-  (XIAO nRF52840, T-Echo) the contacts, read twice and checked with SHA-256.
+  (XIAO nRF52840, SenseCAP Solar Node P1, T-Echo) the contacts, read twice and checked with SHA-256.
 - **They can put the data back.** On the nRF52840 boards the UF2 bootloader only accepts writes
   below `0xEA000`, so a UF2 cannot restore data. The tools flash a small `maint` image that writes
   it over USB, then put an app back.
@@ -1548,7 +1572,7 @@ you move a node.
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E (untested; see [Boards](#boards)) |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E (not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8 and LilyGo T-Beam 1W | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E, SenseCAP Solar Node P1 and Heltec T114 (not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8 and LilyGo T-Beam 1W | Not supported |
 | Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
 

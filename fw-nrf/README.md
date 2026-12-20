@@ -1,6 +1,6 @@
 # fw-nrf
 
-EmberMesh firmware for the nRF52840 boards (Seeed XIAO nRF52840 + Wio-SX1262, Heltec Mesh Node T1, RAK3401 + RAK13302 1 W booster, LilyGo T-Echo, Heltec Mesh Node T096, RAK4631 WisBlock core, and, not yet tested on hardware, Seeed T1000-E) and the Seeed XIAO nRF54L15.
+EmberMesh firmware for the nRF52840 boards (Seeed XIAO nRF52840 + Wio-SX1262, Heltec Mesh Node T1, RAK3401 + RAK13302 1 W booster, LilyGo T-Echo, Heltec Mesh Node T096, RAK4631 WisBlock core, and, not yet tested on hardware, Seeed T1000-E, Seeed SenseCAP Solar Node P1 and Heltec Mesh Node T114) and the Seeed XIAO nRF54L15.
 A separate firmware workspace (targets `thumbv7em-none-eabihf` for the nRF52840, `thumbv8m.main-none-eabihf` for the nRF54L15), excluded from the embermesh
 workspace.
 
@@ -9,9 +9,9 @@ workspace.
 | `src/lib.rs` | `early_init`, `run` (the boot order), the `firmware!` macro, board and fault-console tasks |
 | `src/chip/` | The chip facade (`mod.rs`) and the code shared by every chip: flash bridge and regions, retained RAM, panic and halts, WDT, radio and BLE bring-up. `src/chip/nrf52/` is the nRF52840 half (interrupts, `soc` registers, MPSL/SDC parts, RNG, SAADC, MPU guard, USB `wired`, QSPI `ext`, GPS, displays, `layout`); `src/chip/nrf54l/` is the nRF54L15 half; exactly one chip feature (`nrf52840` or `nrf54l15`) must be on |
 | `src/pure/` | hardware-free logic (panic marker, reset text, battery math, flash windows, blink phase) |
-| `src/board.rs`, `src/boards/` | `BoardSpec`, `BoardDef`, `NrfBoard`, LED task; one module per board (`xiao_nrf52840`, `heltec_t1`, `heltec_t096`, `rak3401_1w`, `lilygo_techo`, `rak4631`, `seeed_t1000e`, `xiao_nrf54l15`; pins checked against the ZephCore devicetrees) |
+| `src/board.rs`, `src/boards/` | `BoardSpec`, `BoardDef`, `NrfBoard`, LED task; one module per board (`xiao_nrf52840`, `heltec_t1`, `heltec_t096`, `rak3401_1w`, `lilygo_techo`, `rak4631`, `seeed_t1000e`, `seeed_sensecap_solar`, `heltec_t114`, `xiao_nrf54l15`; pins checked against the ZephCore devicetrees) |
 | `src/bin/` | one binary per board and role, plus `bringup` (dev only) |
-| `build.rs` | per-binary `memory.x` (app start 0x27000 XIAO and T1000-E, 0x26000 T1, T096, RAK3401 1 W, T-Echo and RAK4631, end 0xD0000; 24 KB stack at the top of RAM), version, build date and epoch |
+| `build.rs` | per-binary `memory.x` (app start 0x27000 XIAO, T1000-E and SenseCAP Solar Node P1, 0x26000 T1, T096, T114, RAK3401 1 W, T-Echo and RAK4631, end 0xD0000; 24 KB stack at the top of RAM), version, build date and epoch |
 | `../xtask/` | `cargo xtask` (run from the repo root): the board and role table, builds `out/<bin>.{elf,bin,uf2}` for the nRF52840 images and `out/<bin>.{elf,hex}` for the nRF54L15 images, checks the load range, prints the size report, flashes |
 | `tools/` | nRF54L15 SWD tools (`nrf54-{backup,flash,recover}.sh`, `elf-guard.py`, `words2bin.py`) and their tests; see `docs/flashing.md`. Also `check_uf2.py` (UF2 family, base and limit; run by `cargo xtask`), `size_report.py <elf>` (largest flash and RAM contributors) and `profile_variants.sh` |
 | `host-tests/` | host-side unit tests of `src/pure` |
