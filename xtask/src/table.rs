@@ -975,7 +975,10 @@ const TBEAM_1W_TARGET: u32 = 302;
 const TBEAM_1W_OBSERVER_TARGET: u32 = 1006;
 /// Warn target (KiB) of the T-Beam 1W uplink repeater and room server: measured the repeater
 /// 1,162,592 bytes (1135.3 KiB), which sets it, the room server 1,143,376.
-const TBEAM_1W_UPLINK_TARGET: u32 = 1136;
+/// Raised from 1136 to 1137 KiB for the WiFi station's rejoin pauses (lost-link backoff and the
+/// rejoin-now request, shared by every WiFi image): the repeater measured 1,163,280 bytes
+/// (1136.02 KiB) with the CI stand-in key, against 1,163,200 before the request (+80 bytes).
+const TBEAM_1W_UPLINK_TARGET: u32 = 1137;
 /// Warn target (KiB) of the T-Beam 1W RS-232 bridge repeater: measured 911,616 bytes (890.3 KiB).
 const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 891;
 /// Warn target (KiB) of the T-Beam 1W ESP-NOW bridge repeater: measured 916,752 bytes
