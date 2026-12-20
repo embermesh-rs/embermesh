@@ -218,6 +218,16 @@ impl Backoff {
         };
     }
 
+    /// Someone needs the link now (an update fetch with a deadline): the pause in progress is cut
+    /// short and the growth starts over, so a failed join waits the plain 10 s, not the 60 s the
+    /// outage had grown to. The generation is kept: this is not new settings.
+    pub fn rejoin_now(&mut self) {
+        *self = Self {
+            wgen: self.wgen,
+            ..Self::new()
+        };
+    }
+
     /// The wait before the next join, ms, for why the station waits (`p`) under generation
     /// `wgen`. New settings (a generation other than the one the growth began under, however
     /// the loop learned of it: during a pause, after the wait for settings, after a refused
@@ -247,7 +257,9 @@ pub(crate) use hw::wifi_task;
 #[cfg(all(target_os = "none", feature = "companion-wifi"))]
 pub(crate) use hw::{companion_wifi_task, set_companion_creds};
 #[cfg(all(target_os = "none", feature = "handheld-ota"))]
-pub(crate) use hw::{handheld_creds_set, handheld_station, set_handheld_creds, set_handheld_ssid};
+pub(crate) use hw::{
+    handheld_creds_set, handheld_station, request_rejoin, set_handheld_creds, set_handheld_ssid,
+};
 
 /// Bench feature `wifi-link-stats`: raised to log the link quality at once (the OTA timing
 /// probe does it on a socket read stall).
@@ -289,13 +301,31 @@ mod hw {
         }
     }
 
-    /// Waits `p`'s pause (as `backoff` sets it), cut short by a configuration change.
+    /// Raised by a waiter that needs the link before a deadline (the update fetch): the station
+    /// cuts its pause short and rejoins at once.
+    static REJOIN_NOW: embassy_sync::signal::Signal<
+        embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+        (),
+    > = embassy_sync::signal::Signal::new();
+
+    /// Asks the station to rejoin now instead of waiting out its pause (see [`Backoff::rejoin_now`]).
+    #[cfg(feature = "handheld-ota")]
+    pub(crate) fn request_rejoin() {
+        REJOIN_NOW.signal(());
+    }
+
+    /// Waits `p`'s pause (as `backoff` sets it), cut short by a configuration change or a
+    /// request to rejoin now.
     async fn pause(creds: &impl StaCreds, backoff: &mut Backoff, p: Pause, wgen: u32) {
-        let _ = select(
-            Timer::after(Duration::from_millis(backoff.pause_ms(p, wgen))),
-            gen_changed(creds, wgen),
+        let ms = backoff.pause_ms(p, wgen);
+        let r = select(
+            Timer::after(Duration::from_millis(ms)),
+            select(gen_changed(creds, wgen), REJOIN_NOW.wait()),
         )
         .await;
+        if let Either::Second(Either::Second(())) = r {
+            backoff.rejoin_now();
+        }
     }
 
     /// Builds the station configuration from the credentials; `None` while no SSID is set or a
@@ -603,6 +633,8 @@ mod hw {
                     }
                     creds.on_link(true);
                     backoff.link_up();
+                    // A request made while the link was coming up is answered.
+                    REJOIN_NOW.reset();
                     #[cfg(not(any(
                         feature = "ota-ps-none",
                         feature = "wifi-link-stats",
@@ -1014,6 +1046,45 @@ mod tests {
         b.link_lost(W);
         let got: std::vec::Vec<u64> = (0..5).map(|_| b.pause_ms(Pause::Dropped, W)).collect();
         assert_eq!(got, [1_000, 1_000, 1_000, 2_000, 4_000]);
+    }
+
+    #[test]
+    fn a_request_to_rejoin_ends_the_growth_but_not_the_generation() {
+        let mut b = Backoff::new();
+        b.link_lost(W);
+        for _ in 0..8 {
+            b.pause_ms(Pause::Failed, W);
+        }
+        b.rejoin_now();
+        // The join that follows fails: the fixed 10 s, not 60 s; a lease-less join 5 s.
+        assert_eq!(b.pause_ms(Pause::Failed, W), 10_000);
+        assert_eq!(b.pause_ms(Pause::Dropped, W), 5_000);
+        assert!(!b.lost && b.taken == 0 && b.wgen == W);
+    }
+
+    #[test]
+    fn a_loss_after_a_request_to_rejoin_grows_from_the_short_pause() {
+        let mut b = Backoff::new();
+        b.link_lost(W);
+        for _ in 0..6 {
+            b.pause_ms(Pause::Failed, W);
+        }
+        b.rejoin_now();
+        b.link_up();
+        b.link_lost(W);
+        assert_eq!(b.pause_ms(Pause::Dropped, W), 1_000);
+    }
+
+    #[test]
+    fn a_request_on_an_idle_backoff_changes_nothing() {
+        let mut b = Backoff::new();
+        b.link_lost(W);
+        b.rejoin_now();
+        b.rejoin_now();
+        assert_eq!(b.pause_ms(Pause::Failed, W), 10_000);
+        let mut fresh = Backoff::new();
+        fresh.rejoin_now();
+        assert_eq!(fresh.pause_ms(Pause::Failed, W), 10_000);
     }
 
     #[test]

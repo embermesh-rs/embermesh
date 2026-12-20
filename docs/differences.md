@@ -1008,6 +1008,8 @@ the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one too, mar
     32 seconds, then 60 seconds, from the loss until an address comes back. A station that never
     had a link keeps ZephCore's 10 seconds after a failed join and 5 seconds without an address.
     The same loop serves the repeater and room server uplink, the WiFi companion and the T-Deck.
+    A T-Deck update check that finds the station still joining asks it to rejoin at once, which
+    cuts a long pause short and starts the growth over.
 26. **No raw packet console line.** ZephCore 1.18.3's observer prints
     `HH:MM:SS - D/M/YYYY U RAW: <hex>` for every reception, but only in a build with
     `CONFIG_ZEPHCORE_PACKET_LOGGING` (`packet_logging.conf`; off in ZephCore's normal builds and
