@@ -414,7 +414,11 @@ test("espReleaseLayout: a merged EmberMesh image, and refusals", () => {
   assert.deepEqual(l.appInMerged, { addr: 0x10000, len: appLen });
   assert.deepEqual(l.otadata, { addr: 0xd000, len: 0x2000 });
   throwsCode(() => em.espReleaseLayout("xiao-esp32s3", new Uint8Array(0)), "E_EMPTY");
-  throwsCode(() => em.espReleaseLayout("xiao-esp32s3", randomBytes(0x20000)), "E_ESP_APP_HEADER");
+  // Random bytes, but never the ESP image magic 0xE9 at offset 0: with it (1 run in 256) the
+  // chip-id check refuses first, with E_ESP_CHIP_ID.
+  const junk = randomBytes(0x20000);
+  junk[0] = 0;
+  throwsCode(() => em.espReleaseLayout("xiao-esp32s3", junk), "E_ESP_APP_HEADER");
   throwsCode(() => em.espReleaseLayout("xiao-esp32s3", merged(false).m), "E_ESP_TABLE");
   throwsCode(() => em.espReleaseLayout("xiao-esp32s3", m.subarray(0, 0x8800)), "E_ESP_TABLE");
   const cut = Buffer.from(m);
