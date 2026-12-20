@@ -13,7 +13,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | RAK4631 WisBlock core | nRF52840 | UF2 drive | [RAK4631](#rak4631) |
 | Heltec Mesh Node T096 | nRF52840 | UF2 drive | [Heltec T096](#heltec-t096) |
 | Seeed T1000-E | nRF52840 | UF2 drive (label `T1000-E`). Untested on hardware: released, marked Untested | [Seeed T1000-E](#seeed-t1000-e-untested) |
-| Seeed SenseCAP Solar Node P1 | nRF52840 | UF2 drive (the XIAO's bootloader). Untested on hardware: released, marked Untested | [Solar Node P1 and T114](#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) |
+| Seeed SenseCAP Solar Node P1 | nRF52840 | UF2 drive (the OTAFIX Solar bootloader, or the XIAO's). Untested on hardware: released, marked Untested | [Solar Node P1 and T114](#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) |
 | Heltec Mesh Node T114 | nRF52840 | UF2 drive (label `HT-n5262`). Untested on hardware: released, marked Untested | [Solar Node P1 and T114](#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
@@ -521,14 +521,17 @@ cargo xtask flash t114 repeater --serial <SERIAL>
 ```
 
 - **SenseCAP Solar Node P1** (`seeed-sensecap-solar`). A XIAO nRF52840 core with an SX1262 and an
-  L76KB GPS on a solar carrier. Its bootloader is the XIAO's (S140 7.3.0, app base `0x27000`) and
-  reports the XIAO's identity (`Seeed XIAO nRF52840`, board id `nRF52840-SeeedXiao-v1`, drive
-  `XIAO-BOOT`), so the tools cannot tell it from a XIAO nRF52840: check the board name and
-  `--serial`. A XIAO image on the Solar Node (or the other way round) drives the wrong pins (a Solar image drives P0.02, the GNSS wakeup, high, which is the XIAO's
-  user button to GND), so `flash` and `backup` print a warning naming both boards. Its
+  L76KB GPS on a solar carrier. Its bootloader has the XIAO's layout
+  (S140 7.3.0, app base `0x27000`). The OTAFIX Solar build reports `Seeed Solar Node P1`, board id
+  `nRF52840-SeeedSenseCAPSolarP1-v1`, drive `SENSECAP`: the tools accept that id only for the Solar
+  Node and refuse it for every other board. Some units ship with the plain XIAO bootloader
+  (`Seeed XIAO nRF52840`, `nRF52840-SeeedXiao-v1`, drive `XIAO-BOOT`), which the tools accept with a
+  warning: they cannot tell it from a XIAO nRF52840, so check the board name and `--serial`. A XIAO
+  image on the Solar Node (or the other way round) drives the wrong pins (a Solar image drives
+  P0.02, the GNSS wakeup, high, which is the XIAO's user button to GND), so `flash` and `backup`
+  print a warning naming both boards when the drive shows the XIAO identity. Its
   contacts and channels live on the XIAO's 2 MB QSPI flash, as in ZephCore, so an in-place upgrade
-  from ZephCore keeps them, and `backup` saves `ext.bin`. No Solar-specific bootloader id was found
-  in Seeed's or Adafruit's sources; if your unit reports one, please report it.
+  from ZephCore keeps them, and `backup` saves `ext.bin`.
 - **Heltec Mesh Node T114** (`heltec-t114`). SoftDevice S140 6.1.1, app base `0x26000`, as on the
   T1. Heltec's bootloader reports `HT-n5262` as its model and board id, and the drive is labelled
   `HT-n5262`. The tools accept that id (and one that names the T114) and refuse the ids of the

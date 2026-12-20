@@ -315,9 +315,6 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
                 name.push_str(crate::image::CRYPTO_V2_SUFFIX);
             }
             name.push_str(".uf2");
-            if let Some(w) = em_backup::drive::shared_bootloader_warning(img.board.name()) {
-                eprintln!("warning: {w}");
-            }
             flash_uf2(root, &out_dir.join(name), img.base, args)
         }
     }
@@ -396,7 +393,10 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
     // The same bootloader check backup and restore run: a drive that says it belongs to another
     // board is refused, and an unknown one needs --allow-unknown-bootloader.
     let info = read_info(&Path::new(&mount).join(INFO_FILE))?;
-    vet_boot_info(&info, args.image.board, args.allow_unknown_bootloader)?;
+    let boot = vet_boot_info(&info, args.image.board, args.allow_unknown_bootloader)?;
+    if let Some(w) = em_backup::drive::shared_bootloader_warning(args.image.board.name(), &boot) {
+        eprintln!("warning: {w}");
+    }
     let name = uf2.file_name().ok_or("the UF2 path has no file name")?;
     let dest = Path::new(&mount).join(name);
     println!("copying {} to {}", uf2.display(), dest.display());
