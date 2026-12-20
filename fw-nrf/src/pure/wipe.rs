@@ -2,7 +2,8 @@
 //! order, and how it proves they are blank.
 //!
 //! The windows are the same ones the `maint` image offers (the bond store, `/lfs` and, when the
-//! board has a matching part, the external flash), and the flash is reached through the same
+//! board has one, the external flash; a board whose external flash cannot be opened gets no
+//! plan), and the flash is reached through the same
 //! [`Flash`] trait, so nothing outside those windows can be formed. The order is: `/lfs` first
 //! (it holds the node identity and the contacts), then the bond store, then the external flash
 //! (the slowest). A wipe cut short by a power loss therefore never leaves the identity behind
@@ -37,6 +38,33 @@ pub struct Window {
 pub enum PlanError {
     /// A window length is zero or not a multiple of the sector size.
     BadLength(Region),
+    /// The board has external flash, but it could not be opened (the QSPI bring-up failed or
+    /// the part did not answer with the board's JEDEC id): a wipe without it would leave the
+    /// data on it behind and still look finished.
+    ExtUnreachable,
+}
+
+/// The board's external flash, as the wipe image found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtFlash {
+    /// The board has none.
+    Absent,
+    /// The board has one, but it could not be opened.
+    Unreachable,
+    /// The board has one and it is open: its length in bytes.
+    Open(u32),
+}
+
+impl ExtFlash {
+    /// From whether the board declares external flash and, if it was opened, its length.
+    #[must_use]
+    pub fn new(declared: bool, opened_len: Option<u32>) -> Self {
+        match (declared, opened_len) {
+            (_, Some(len)) => Self::Open(len),
+            (true, None) => Self::Unreachable,
+            (false, None) => Self::Absent,
+        }
+    }
 }
 
 /// The windows to clear, in the order they are cleared.
@@ -70,6 +98,21 @@ impl Plan {
             n += 1;
         }
         Ok(Self { windows })
+    }
+
+    /// The plan for a board, refusing one whose external flash could not be opened.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanError::ExtUnreachable`] for [`ExtFlash::Unreachable`], or any error of
+    /// [`Plan::new`].
+    pub fn for_board(lfs_len: u32, bond_len: u32, ext: ExtFlash) -> Result<Self, PlanError> {
+        let ext_len = match ext {
+            ExtFlash::Absent => None,
+            ExtFlash::Unreachable => return Err(PlanError::ExtUnreachable),
+            ExtFlash::Open(len) => Some(len),
+        };
+        Self::new(lfs_len, bond_len, ext_len)
     }
 
     /// The windows, in order.
@@ -254,6 +297,36 @@ mod tests {
         assert_eq!(regions, [Region::Lfs, Region::Bond, Region::Ext]);
         let regions: Vec<_> = plan(false).windows().map(|w| w.region).collect();
         assert_eq!(regions, [Region::Lfs, Region::Bond]);
+    }
+
+    #[test]
+    fn a_board_with_unreachable_external_flash_gets_no_plan() {
+        assert_eq!(
+            ExtFlash::new(true, None),
+            ExtFlash::Unreachable,
+            "declared but not opened"
+        );
+        assert_eq!(
+            Plan::for_board(LFS, BOND, ExtFlash::new(true, None)),
+            Err(PlanError::ExtUnreachable)
+        );
+        // A board with external flash that opened clears it last.
+        assert_eq!(ExtFlash::new(true, Some(EXT)), ExtFlash::Open(EXT));
+        assert_eq!(
+            Plan::for_board(LFS, BOND, ExtFlash::new(true, Some(EXT))),
+            Ok(plan(true))
+        );
+        // A board without external flash keeps the internal plan.
+        assert_eq!(ExtFlash::new(false, None), ExtFlash::Absent);
+        assert_eq!(
+            Plan::for_board(LFS, BOND, ExtFlash::new(false, None)),
+            Ok(plan(false))
+        );
+        // A bad length is still refused.
+        assert_eq!(
+            Plan::for_board(LFS, BOND, ExtFlash::Open(0)),
+            Err(PlanError::BadLength(Region::Ext))
+        );
     }
 
     #[test]

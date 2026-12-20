@@ -291,9 +291,10 @@ both, so there too the board name and `--serial` are the guard.
 
 Two tool images exist per nRF52840 board and are never nodes: `maint` (the backup and restore
 server) and `wipe`. The `wipe` image erases `/lfs` (identity and contacts), then the bond store and,
-on the XIAO and the T-Echo, the external flash (only if it answers with the board's JEDEC id), reads
-every byte back, and resets into the UF2 bootloader; it does this on every boot, so it only ever
-leaves a blank node. `build <board> wipe` writes `<image>.uf2`, `-ota.zip` and
+on the XIAO, the T-Echo and the SenseCAP Solar Node, the external flash, reads every byte back, and
+resets into the UF2 bootloader; it does this on every boot, so it only ever leaves a blank node. If
+a board's external flash cannot be opened (it does not answer with the board's JEDEC id), the wipe
+stops before the bootloader and no drive appears: it did not finish. `build <board> wipe` writes `<image>.uf2`, `-ota.zip` and
 `<board>_WIPE-identity-and-contacts.uf2`. `cargo xtask flash` refuses it: the web flasher puts it on
 a node after a backup. Both tool images, and the OTAFIX bootloader updaters pinned in
 `.github/otafix.lock` (fetched, sha256-checked and repackaged by `.github/scripts/otafix.sh` with

@@ -5,15 +5,16 @@
 //! MPSL, no SoftDevice Controller, no radio, no BLE, no USB, no logging. On every boot it:
 //!
 //! 1. clears the same windows `maint` offers, through the same [`Hw`] (which refuses an offset
-//!    outside its window): `/lfs` at 0xD4000, the bond store at 0xD0000 and, only on a board
-//!    whose external flash answers with the board's JEDEC id, the external flash. The erase
-//!    order and the blank check are in [`crate::pure::wipe`];
+//!    outside its window): `/lfs` at 0xD4000, the bond store at 0xD0000 and, on a board that
+//!    has external flash, the external flash. The erase order and the blank check are in
+//!    [`crate::pure::wipe`];
 //! 2. reads every byte of every window back and requires 0xFF;
 //! 3. arms the UF2 bootloader (GPREGRET 0x57) and resets.
 //!
-//! If the flash cannot be cleared (three rounds of erase and read-back failed) it does not reset
-//! into the bootloader: it stops, so a drive that never appears says the wipe did not finish
-//! instead of a drive that looks like success. A running watchdog is then no longer fed and
+//! If the flash cannot be cleared (three rounds of erase and read-back failed), or the board has
+//! external flash that cannot be opened (the QSPI bring-up failed or the part did not answer
+//! with the board's JEDEC id), it does not reset into the bootloader: it stops, so a drive that
+//! never appears says the wipe did not finish instead of a drive that looks like success. A running watchdog is then no longer fed and
 //! resets the chip, which tries again. A double tap on reset still reaches the bootloader.
 //!
 //! It never writes UICR and never touches the app area, the SoftDevice, the MBR or the
@@ -24,7 +25,7 @@ use crate::board::BoardDef;
 use crate::chip::wdt::kick;
 use crate::maint::{Hw, MIN_WDT_MS, open_ext, to_bootloader, wdt_running, wdt_timeout_ms};
 use crate::pure::maint::Flash;
-use crate::pure::wipe::{Plan, wipe};
+use crate::pure::wipe::{ExtFlash, Plan, wipe};
 
 /// Stops for good: the watchdog (if one runs) is not fed.
 fn halt() -> ! {
@@ -53,12 +54,15 @@ pub fn run<B: BoardDef>() -> ! {
     }
     kick();
 
+    // A board that declares external flash must have it open: a wipe that skipped it would
+    // leave its contacts and channels behind and still reset into the bootloader as if done.
+    let ext_declared = parts.ext.is_some();
     let ext = open_ext(parts.ext);
-    let ext_len = ext.is_some().then_some(crate::maint::EXT_LEN);
-    let Ok(plan) = Plan::new(
+    let ext_flash = ExtFlash::new(ext_declared, ext.is_some().then_some(crate::maint::EXT_LEN));
+    let Ok(plan) = Plan::for_board(
         crate::chip::layout::LFS_LEN,
         crate::chip::layout::BOND_LEN,
-        ext_len,
+        ext_flash,
     ) else {
         halt()
     };
