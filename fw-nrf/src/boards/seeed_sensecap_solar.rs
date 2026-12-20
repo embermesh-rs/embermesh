@@ -19,7 +19,7 @@
 //! | user button (wakes from System OFF) | P1.01, pulled up, low when pressed |
 //! | second button (aux / touch) | P1.07, not used |
 //! | GNSS L76KB (feature `gps`) | UART0 RX P1.12 (TX P1.11 undriven), 9600, enable P1.05 active high |
-//! | GNSS reset / WAKEUP (standby) | P1.03 (ZephCore: active high, held released) / P0.02 (high = run) |
+//! | GNSS reset / WAKEUP (standby) | P1.03 (left undriven) / P0.02 (high = run) |
 //! | Grove I2C (`i2c0`) | SDA P0.09, SCL P0.10: the NFC pins, not used (below) |
 //! | QSPI P25Q16H, 2 MB | SCK P0.21, CSN P0.25, IO0..3 = P0.20, P0.24, P0.22, P0.23 |
 //!
@@ -40,7 +40,8 @@
 //!   blue radio activity. ZephCore dims the white heartbeat to 10 % with PWM0; here it is a plain
 //!   GPIO, at full brightness.
 //! * GNSS reset P1.03: only ZephCore drives it, as an active-high line (`gps-reset`,
-//!   `GPIO_ACTIVE_HIGH`); MeshCore and Meshtastic leave it alone. It is held low (released) here.
+//!   `GPIO_ACTIVE_HIGH`); MeshCore and Meshtastic leave it alone, and the polarity is
+//!   unconfirmed. It is left undriven here (not configured, so it floats at its reset state).
 //! * The manufacturer string is ZephCore's board name, `SenseCAP Solar`; MeshCore's is
 //!   `Seeed SenseCap Solar`.
 //! * Full battery: ZephCore's board curve (`ocv_sensecap_solar`) starts at 4200 mV; only that
@@ -53,8 +54,8 @@
 //! and low in standby. The GPS task's reset line is that WAKEUP pin, active low: on power-up it is
 //! low ("asserted") for 10 ms after the enable and then high, and on power-down it goes low
 //! before the enable is cut, so it never drives a high level into an unpowered module. The
-//! module's own reset (P1.03) stays released. Without `gps` (the KISS and tool images) the
-//! enable, WAKEUP and reset are all parked low: the module is off.
+//! module's own reset (P1.03) is left undriven. Without `gps` (the KISS and tool images) the
+//! enable and WAKEUP are parked low: the module is off.
 //!
 //! # NFC pins and the UICR
 //!
@@ -71,8 +72,10 @@ use heapless::Vec;
 
 use crate::board::{
     BatteryHw, BatterySpec, BoardDef, BoardParts, BoardSpec, EnableMode, ExtFlashSpec, Leds,
-    LoraPins, WakePin, park, park_raw, set_leds_active_high,
+    LoraPins, WakePin, park_raw, set_leds_active_high,
 };
+#[cfg(not(feature = "gps"))]
+use crate::board::park;
 #[cfg(feature = "gps")]
 use crate::chip::gps::GpsHw;
 use crate::chip::{ChipParts, QspiParts, WiredParts, chip_parts};
@@ -175,9 +178,13 @@ impl BoardDef for SeeedSensecapSolar {
         // The battery divider enable low for the whole run (MeshCore `begin()`).
         let vbat_enable = Output::new(p.P0_14, Level::Low, OutputDrive::Standard);
 
+        // Only the images without `gps` park pins (the module is off); with it the GPS task owns them.
+        #[cfg(not(feature = "gps"))]
         let mut parked = Vec::new();
-        // The GNSS reset (P1.03) released: ZephCore's `gps-reset` is active high.
-        park(&mut parked, p.P1_03.into(), Level::Low);
+        #[cfg(feature = "gps")]
+        let parked = Vec::new();
+        // The GNSS reset (P1.03) is left undriven, as MeshCore and Meshtastic do: only ZephCore
+        // drives it, and the polarity is unconfirmed.
         // The GNSS enable (P1.05) and WAKEUP (P0.02) belong to the GPS task when it is built;
         // otherwise the module stays off.
         #[cfg(not(feature = "gps"))]

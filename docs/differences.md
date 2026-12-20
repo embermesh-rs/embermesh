@@ -1207,6 +1207,8 @@ differences:
   - **Bootloader.** It reports the XIAO nRF52840's identity, so the tools cannot tell the two
     apart: check the board name and `--serial`
     ([flashing.md](flashing.md#seeed-sensecap-solar-node-p1-and-heltec-t114-untested)).
+  - **GNSS reset.** P1.03 is left undriven, as in MeshCore and Meshtastic. Only ZephCore drives it
+    (active high, held released), and the polarity is unconfirmed.
   - **Second button.** P1.07 (aux / touch) is not used.
 - **Heltec Mesh Node T114** (nRF52840 and SX1262, GPS, ST7789 TFT): untested on hardware,
   released and marked Untested. Board name `heltec-t114` (alias `t114`); all five roles.
