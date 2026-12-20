@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 WisBlock, Heltec Mesh Node T096); nRF54L15 in progress"
+description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 WisBlock, Heltec Mesh Node T096, Seeed SenseCAP Solar Node P1, Heltec Mesh Node T114); nRF54L15 in progress"
 autobins = false
 
 # Separate firmware workspace: not a member of the embermesh workspace.
@@ -359,6 +359,112 @@ required-features = ["nrf52840"]
 [[bin]]
 name = "heltec_t096_wipe"
 path = "src/bin/heltec_t096_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# The Seeed SenseCAP Solar Node P1 (untested on hardware). cargo xtask builds every image with
+# `qspi` (the external flash), and the node roles but KISS with `gps`.
+[[bin]]
+name = "seeed_sensecap_solar_companion"
+path = "src/bin/seeed_sensecap_solar_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "seeed_sensecap_solar_repeater"
+path = "src/bin/seeed_sensecap_solar_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "seeed_sensecap_solar_room_server"
+path = "src/bin/seeed_sensecap_solar_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "seeed_sensecap_solar_sensor"
+path = "src/bin/seeed_sensecap_solar_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "seeed_sensecap_solar_kiss"
+path = "src/bin/seeed_sensecap_solar_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool images, not nodes: the backup and restore server and the wipe image for the SenseCAP Solar
+# Node P1 (with the external flash).
+[[bin]]
+name = "seeed_sensecap_solar_maint"
+path = "src/bin/seeed_sensecap_solar_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "seeed_sensecap_solar_wipe"
+path = "src/bin/seeed_sensecap_solar_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# The Heltec Mesh Node T114 (untested on hardware), headless. cargo xtask builds the node roles
+# but KISS with `gps`.
+[[bin]]
+name = "heltec_t114_companion"
+path = "src/bin/heltec_t114_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t114_repeater"
+path = "src/bin/heltec_t114_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t114_room_server"
+path = "src/bin/heltec_t114_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t114_sensor"
+path = "src/bin/heltec_t114_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t114_kiss"
+path = "src/bin/heltec_t114_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool images, not nodes: the backup and restore server and the wipe image for the Heltec Mesh
+# Node T114 (no external flash used).
+[[bin]]
+name = "heltec_t114_maint"
+path = "src/bin/heltec_t114_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "heltec_t114_wipe"
+path = "src/bin/heltec_t114_wipe.rs"
 test = false
 bench = false
 required-features = ["nrf52840"]
