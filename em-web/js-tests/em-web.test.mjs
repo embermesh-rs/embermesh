@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the sixteen boards with their windows and backup files", () => {
+test("boards: the eighteen boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 16);
+  assert.equal(list.length, 18);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -99,6 +99,24 @@ test("boards: the sixteen boards with their windows and backup files", () => {
   assert.equal(t1000e.ext, null);
   assert.equal(t1000e.backupFiles.some((f) => f.name === "ext.bin"), false);
   assert.equal(t1000e.status, "untested");
+  // The SenseCAP Solar Node P1 has the XIAO nRF52840's windows, external flash and backup files.
+  const solar = list.find((b) => b.name === "seeed-sensecap-solar");
+  assert.equal(solar.alias, "solar-p1");
+  assert.equal(solar.chip, "nRF52840");
+  assert.deepEqual(solar.app, xiao.app);
+  assert.deepEqual(solar.data, xiao.data);
+  assert.deepEqual(solar.ext, xiao.ext);
+  assert.deepEqual(solar.backupFiles, xiao.backupFiles);
+  assert.equal(solar.status, "untested");
+  // The Heltec T114 shares the T1's windows and backup files (S140 6.1.1, no external flash).
+  const t114 = list.find((b) => b.name === "heltec-t114");
+  assert.equal(t114.alias, "t114");
+  assert.equal(t114.chip, "nRF52840");
+  assert.deepEqual(t114.app, t1.app);
+  assert.deepEqual(t114.data, t1.data);
+  assert.equal(t114.ext, null);
+  assert.deepEqual(t114.backupFiles, t1.backupFiles);
+  assert.equal(t114.status, "untested");
   const s3 = list.find((b) => b.name === "xiao-esp32s3");
   assert.equal(s3.chip, "ESP32-S3");
   assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");

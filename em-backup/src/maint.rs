@@ -181,9 +181,14 @@ mod tests {
             "lilygo-techo",
             "heltec-t096",
             "seeed-t1000e",
+            "seeed-sensecap-solar",
+            "heltec-t114",
         ] {
             let c = check(&good(b), b, Some(SERIAL)).unwrap();
-            assert_eq!(c.has_ext, b == "xiao-nrf52840" || b == "lilygo-techo");
+            assert_eq!(
+                c.has_ext,
+                matches!(b, "xiao-nrf52840" | "lilygo-techo" | "seeed-sensecap-solar")
+            );
             assert_eq!(c.files.len(), 2 + usize::from(c.has_ext));
             assert_eq!(c.device_id, SERIAL);
             assert!(!c.write_disabled);

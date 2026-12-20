@@ -90,6 +90,8 @@ const NRF52_BOARDS: &[Board] = &[
     Board::Rak4631,
     Board::HeltecT096,
     Board::SeeedT1000e,
+    Board::SeeedSensecapSolar,
+    Board::HeltecT114,
 ];
 
 /// The ESP32-S3 boards: they all show the chip's USB-Serial-JTAG identity.

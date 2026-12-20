@@ -140,6 +140,11 @@ impl Sim {
             Board::Rak4631 => ("RAK4631 WisBlock", "RAK4631_nRF52840"),
             Board::SeeedT1000e => ("Seeed T1000-E for Meshtastic", "nRF52840-T1000-E-v1"),
             Board::Techo => ("LilyGo T-Echo", "LilyGo_T-Echo_nRF52840"),
+            // Not seen on hardware: the XIAO nRF52840's bootloader, which the Solar Node's board
+            // files point to.
+            Board::SeeedSensecapSolar => ("Seeed XIAO nRF52840", "nRF52840-SeeedXiao-v1"),
+            // Heltec's T114 bootloader (0.9.0).
+            Board::HeltecT114 => ("HT-n5262", "HT-n5262"),
             Board::Xiao54
             | Board::Xiao54Lr2021
             | Board::XiaoEsp32s3

@@ -126,6 +126,12 @@ pub const T1000E_FILES: &[FileSpec] = &[
     spec("app.bin", Space::Flash, 0x27000, BOND52 - 0x27000),
     stock("stock.uf2"),
 ];
+/// Files of the Seeed SenseCAP Solar Node P1: the XIAO nRF52840's, external flash and all (S140
+/// 7.3.0, app base 0x27000, the same P25Q16H on the same pins).
+pub const SENSECAP_SOLAR_FILES: &[FileSpec] = XIAO52_FILES;
+/// Files of the Heltec Mesh Node T114: the T1's (S140 v6 base 0x26000; its QSPI flash is not
+/// used).
+pub const T114_FILES: &[FileSpec] = T1_FILES;
 /// Files of the LilyGo T-Echo.
 pub const TECHO_FILES: &[FileSpec] = &[
     spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
@@ -166,7 +172,7 @@ pub const HELTEC_V4R8_FILES: &[FileSpec] = RAK3112_FILES;
 pub const LILYGO_TBEAM_1W_FILES: &[FileSpec] = RAK3112_FILES;
 
 /// Every board, in the order of `xtask`'s `Board::ALL`.
-pub static LAYOUTS: [Layout; 16] = [
+pub static LAYOUTS: [Layout; 18] = [
     Layout {
         board: "xiao-nrf52840",
         chip: NRF52840,
@@ -247,6 +253,16 @@ pub static LAYOUTS: [Layout; 16] = [
         chip: ESP32S3,
         files: LILYGO_TBEAM_1W_FILES,
     },
+    Layout {
+        board: "seeed-sensecap-solar",
+        chip: NRF52840,
+        files: SENSECAP_SOLAR_FILES,
+    },
+    Layout {
+        board: "heltec-t114",
+        chip: NRF52840,
+        files: T114_FILES,
+    },
 ];
 
 /// The layout of the board called `name`, if there is one.
@@ -297,6 +313,25 @@ mod tests {
             layout("xiao-nrf52840").unwrap().file("bond.bin")
         );
         assert!(layout("t1000e").is_none());
+        // The SenseCAP Solar Node has the XIAO nRF52840's layout, external flash included.
+        assert_eq!(
+            layout("seeed-sensecap-solar").unwrap().files,
+            layout("xiao-nrf52840").unwrap().files
+        );
+        assert!(
+            layout("seeed-sensecap-solar")
+                .unwrap()
+                .file("ext.bin")
+                .is_some()
+        );
+        assert!(layout("solar-p1").is_none());
+        // The T114 has the T1's layout, without external flash.
+        assert_eq!(app_window("heltec-t114"), app_window("heltec-t1"));
+        assert_eq!(
+            layout("heltec-t114").unwrap().files,
+            layout("heltec-t1").unwrap().files
+        );
+        assert!(layout("t114").is_none());
         // The Heltec V3 has its own windows (ZephCore's V3 map), the V4 and V4-R8 the RAK3112's
         // partition table.
         let v3 = layout("heltec-v3").unwrap();
