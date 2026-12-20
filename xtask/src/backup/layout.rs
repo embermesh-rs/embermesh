@@ -101,6 +101,23 @@ const T1000E: Layout = Layout {
     implemented: true,
 };
 
+/// The Seeed SenseCAP Solar Node P1: the XIAO nRF52840's layout (S140 7.3.0, app base 0x27000)
+/// with its external flash.
+const SENSECAP_SOLAR: Layout = Layout {
+    board: Board::SeeedSensecapSolar,
+    chip: NRF52840,
+    files: em_backup::layout::SENSECAP_SOLAR_FILES,
+    implemented: true,
+};
+
+/// The Heltec Mesh Node T114: the T1's layout (S140 v6 base 0x26000, no external flash used).
+const T114: Layout = Layout {
+    board: Board::HeltecT114,
+    chip: NRF52840,
+    files: em_backup::layout::T114_FILES,
+    implemented: true,
+};
+
 /// The XIAO ESP32-S3 (8 MB flash). The bond store and `/lfs` sit where ZephCore keeps its
 /// settings partition and `/lfs`, so an in-place upgrade keeps `/lfs`.
 pub const XIAO_S3: Layout = Layout {
@@ -178,6 +195,8 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::HeltecV3 => &HELTEC_V3,
         Board::HeltecV4 => &HELTEC_V4,
         Board::HeltecV4R8 => &HELTEC_V4R8,
+        Board::SeeedSensecapSolar => &SENSECAP_SOLAR,
+        Board::HeltecT114 => &T114,
         Board::SeeedT1000e => &T1000E,
         Board::LilygoTbeam1w => &LILYGO_TBEAM_1W,
     }

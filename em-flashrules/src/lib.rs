@@ -145,7 +145,8 @@ pub struct BoardSpec {
     pub app: Region,
     /// EmberMesh's data windows on this board: the bond store, then `/lfs`.
     pub data: &'static [Region],
-    /// The external QSPI flash (2 MiB, on the XIAO nRF52840 and the T-Echo), which holds `/ext`;
+    /// The external QSPI flash (2 MiB, on the XIAO nRF52840, the T-Echo and the SenseCAP Solar
+    /// Node), which holds `/ext`;
     /// `None` on boards without one. The addresses are in the part's own space, from 0.
     pub ext: Option<Region>,
     /// ESP32-S3 boards that share a partition table with another board, and the Heltec V3: the
@@ -171,7 +172,7 @@ const NRF54_DATA: &[Region] = &[
 /// nRF54L15 RRAM: 1524 KiB.
 const NRF54_FLASH: u32 = 0x17_D000;
 const NRF54_APP: Region = Region::new(0, 0x14_A000);
-/// The QSPI flash of the XIAO nRF52840 and the T-Echo: 2 MiB (`CAPACITY` in
+/// The QSPI flash of the XIAO nRF52840, the T-Echo and the SenseCAP Solar Node: 2 MiB (`CAPACITY` in
 /// `fw-nrf/src/chip/nrf52/qspi.rs`, `EXT_LEN` in `xtask/src/backup/layout.rs`).
 const EXT_QSPI: Region = Region::new(0, 0x20_0000);
 
@@ -323,6 +324,15 @@ pub const BOARDS: &[BoardSpec] = &[
         ext: None,
         marker_prefix: Some("embermesh-tbeam1w-"),
     },
+    // The Seeed SenseCAP Solar Node P1: the XIAO nRF52840's layout (S140 7.3.0, app at 0x27000)
+    // and its external flash (the same P25Q16H, where ZephCore keeps `/ext`).
+    BoardSpec {
+        ext: Some(EXT_QSPI),
+        ..nrf52("seeed-sensecap-solar", "solar-p1", 0x2_7000)
+    },
+    // The Heltec Mesh Node T114: the T1's layout (S140 6.1.1, app at 0x26000; its QSPI flash is
+    // not used).
+    nrf52("heltec-t114", "t114", 0x2_6000),
 ];
 
 /// The board with canonical name or alias `name`.
@@ -923,9 +933,12 @@ mod tests {
                 assert!(d.end() <= u64::from(b.flash_size), "{}", b.name);
             }
         }
-        assert_eq!(BOARDS.len(), 16);
+        assert_eq!(BOARDS.len(), 18);
         for b in BOARDS {
-            let want = matches!(b.name, "xiao-nrf52840" | "lilygo-techo");
+            let want = matches!(
+                b.name,
+                "xiao-nrf52840" | "lilygo-techo" | "seeed-sensecap-solar"
+            );
             assert_eq!(b.ext, want.then(|| Region::new(0, 0x20_0000)), "{}", b.name);
         }
         assert_eq!(board("nope"), None);
@@ -1028,6 +1041,35 @@ mod tests {
         assert_eq!(t.ext, None);
         assert_eq!(board("t1000"), None);
         assert_eq!(board("seeed"), None);
+    }
+
+    #[test]
+    fn the_solar_node_has_the_xiao_layout_with_its_external_flash() {
+        let s = board("seeed-sensecap-solar").unwrap();
+        let x = board("xiao-nrf52840").unwrap();
+        assert_eq!(board("solar-p1"), Some(s));
+        assert_ne!(s, x);
+        assert_eq!(
+            (s.chip, s.flash_size, s.app, s.data, s.ext),
+            (x.chip, x.flash_size, x.app, x.data, x.ext)
+        );
+        assert_eq!(s.app.addr, 0x2_7000);
+        assert_eq!(s.ext, Some(EXT_QSPI));
+        assert_eq!(board("solar"), None);
+    }
+
+    #[test]
+    fn the_t114_has_the_t1_layout_under_its_own_names() {
+        let t114 = board("heltec-t114").unwrap();
+        let t1 = board("heltec-t1").unwrap();
+        assert_eq!(board("t114"), Some(t114));
+        assert_ne!(t114, t1);
+        assert_eq!(
+            (t114.chip, t114.flash_size, t114.app, t114.data, t114.ext),
+            (t1.chip, t1.flash_size, t1.app, t1.data, t1.ext)
+        );
+        assert_eq!(t114.app.addr, 0x2_6000);
+        assert_eq!(board("t14"), None);
     }
 
     #[test]

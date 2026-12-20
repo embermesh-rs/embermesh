@@ -225,6 +225,8 @@ pub const BOARD_STATUS: &[(&str, &str)] = &[
     ("heltec-v4r8", "untested"),
     ("seeed-t1000e", "untested"),
     ("lilygo-tbeam-1w", "untested"),
+    ("seeed-sensecap-solar", "untested"),
+    ("heltec-t114", "untested"),
 ];
 
 /// How a board's USB port reaches its chip, and what else the flasher may check about it.

@@ -875,6 +875,8 @@ mod tests {
                 "rak4631_WIPE-identity-and-contacts.uf2",
                 "heltec_t096_WIPE-identity-and-contacts.uf2",
                 "seeed_t1000e_WIPE-identity-and-contacts.uf2",
+                "seeed_sensecap_solar_WIPE-identity-and-contacts.uf2",
+                "heltec_t114_WIPE-identity-and-contacts.uf2",
                 "lilygo_techo_WIPE-identity-and-contacts.uf2",
             ]
         );
@@ -971,6 +973,46 @@ mod tests {
             feats(Board::SeeedT1000e, Role::Wipe, false, false),
             "nrf52840,quiet-logs"
         );
+    }
+
+    #[test]
+    fn seeed_sensecap_solar_images_carry_the_external_flash_and_gps() {
+        assert_eq!(
+            feats(Board::SeeedSensecapSolar, Role::Companion, false, false),
+            "nrf52840,qspi,gps,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::SeeedSensecapSolar, Role::Repeater, false, false),
+            "nrf52840,qspi,gps,stack-logs,info-logs"
+        );
+        // KISS and the tool images: the external flash only, as on the XIAO.
+        for role in [Role::Kiss, Role::Maint, Role::Wipe] {
+            assert_eq!(
+                feats(Board::SeeedSensecapSolar, role, false, false),
+                feats(Board::Xiao, role, false, false),
+                "{role}"
+            );
+        }
+    }
+
+    #[test]
+    fn heltec_t114_images_carry_gps_and_no_display() {
+        assert_eq!(
+            feats(Board::HeltecT114, Role::Companion, false, false),
+            "nrf52840,gps,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::HeltecT114, Role::Sensor, false, false),
+            feats(Board::HeltecT1, Role::Sensor, false, false)
+        );
+        // KISS and the tool images take no extra feature, as on the T1.
+        for role in [Role::Kiss, Role::Maint, Role::Wipe] {
+            assert_eq!(
+                feats(Board::HeltecT114, role, false, false),
+                feats(Board::HeltecT1, role, false, false),
+                "{role}"
+            );
+        }
     }
 
     #[test]

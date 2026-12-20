@@ -150,6 +150,14 @@ pub enum Board {
     /// LilyGo T-Beam 1W (ESP32-S3-WROOM-1 N16R8: 16 MB flash, 8 MB octal PSRAM; an SX1262 behind
     /// a 1 W PA, a PA fan and thermistor; native USB-Serial-JTAG). Released, marked untested.
     LilygoTbeam1w,
+    /// Seeed SenseCAP Solar Node P1 (nRF52840, SX1262 with an RXEN line, L76KB GNSS, 2 MB QSPI
+    /// flash; S140 7.3.0 and a UF2 bootloader with the app at 0x27000, like the XIAO nRF52840's).
+    /// Released, marked untested.
+    SeeedSensecapSolar,
+    /// Heltec Mesh Node T114 (nRF52840, SX1262, GNSS; S140 6.1.1, app at 0x26000), headless (the
+    /// ST7789 stays unpowered). Released, marked untested. Its Heltec bootloader names the board
+    /// `HT-n5262`, not `Heltec`.
+    HeltecT114,
 }
 
 impl Board {
@@ -166,7 +174,7 @@ impl Board {
     }
 
     /// Every board, in table order.
-    pub const ALL: [Board; 16] = [
+    pub const ALL: [Board; 18] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -183,6 +191,8 @@ impl Board {
         Board::HeltecV4R8,
         Board::SeeedT1000e,
         Board::LilygoTbeam1w,
+        Board::SeeedSensecapSolar,
+        Board::HeltecT114,
     ];
 
     /// Canonical command-line name.
@@ -204,6 +214,8 @@ impl Board {
             Board::HeltecV4 => "heltec-v4",
             Board::HeltecV4R8 => "heltec-v4r8",
             Board::LilygoTbeam1w => "lilygo-tbeam-1w",
+            Board::SeeedSensecapSolar => "seeed-sensecap-solar",
+            Board::HeltecT114 => "heltec-t114",
         }
     }
 
@@ -224,7 +236,9 @@ impl Board {
             | Board::HeltecV4
             | Board::HeltecV4R8
             | Board::SeeedT1000e
-            | Board::LilygoTbeam1w => BoardStatus::Untested,
+            | Board::LilygoTbeam1w
+            | Board::SeeedSensecapSolar
+            | Board::HeltecT114 => BoardStatus::Untested,
             Board::Xiao54Lr2021 => BoardStatus::Unreleased,
         }
     }
@@ -248,6 +262,8 @@ impl Board {
             Board::HeltecV4R8 => "Heltec WiFi LoRa 32 V4-R8",
             Board::SeeedT1000e => "Seeed T1000-E",
             Board::LilygoTbeam1w => "LilyGo T-Beam 1W",
+            Board::SeeedSensecapSolar => "Seeed SenseCAP Solar Node P1",
+            Board::HeltecT114 => "Heltec Mesh Node T114",
         }
     }
 
@@ -260,9 +276,10 @@ impl Board {
             | Board::Rak4631
             | Board::HeltecT1
             | Board::HeltecT096
+            | Board::HeltecT114
             | Board::Techo => Some(0x00B6),
             // s140 7.3.0
-            Board::Xiao | Board::SeeedT1000e => Some(0x0123),
+            Board::Xiao | Board::SeeedT1000e | Board::SeeedSensecapSolar => Some(0x0123),
             Board::Xiao54
             | Board::Xiao54Lr2021
             | Board::XiaoEsp32s3
@@ -295,6 +312,8 @@ impl Board {
             Board::HeltecV4R8 => "hv4r8",
             Board::SeeedT1000e => "t1000e",
             Board::LilygoTbeam1w => "tbeam1w",
+            Board::SeeedSensecapSolar => "solar-p1",
+            Board::HeltecT114 => "t114",
         }
     }
 
@@ -961,8 +980,9 @@ const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 891;
 const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 896;
 
 use Board::{
-    HeltecT1, HeltecT096, HeltecV3, HeltecV4, HeltecV4R8, LilygoTbeam1w, LilygoTdeck, Rak3112,
-    Rak3401, Rak4631, SeeedT1000e, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3,
+    HeltecT1, HeltecT096, HeltecT114, HeltecV3, HeltecV4, HeltecV4R8, LilygoTbeam1w, LilygoTdeck,
+    Rak3112, Rak3401, Rak4631, SeeedSensecapSolar, SeeedT1000e, Techo, Xiao, Xiao54, Xiao54Lr2021,
+    XiaoEsp32s3,
 };
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
@@ -978,7 +998,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 108] = [
+pub const IMAGES: [Image; 122] = [
     img(
         Xiao,
         Repeater,
@@ -1233,6 +1253,84 @@ pub const IMAGES: [Image; 108] = [
         XIAO_BASE,
         0,
     ),
+    // The Seeed SenseCAP Solar Node P1: released, marked untested (`Board::status`). The XIAO
+    // nRF52840's SoftDevice and app base (0x27000) and external flash (`qspi` on every image), GPS
+    // on every role but KISS; the role size targets.
+    img(
+        SeeedSensecapSolar,
+        Companion,
+        "seeed_sensecap_solar_companion",
+        &[Feature::Qspi, Feature::Gps],
+        XIAO_BASE,
+        560,
+    ),
+    img(
+        SeeedSensecapSolar,
+        Repeater,
+        "seeed_sensecap_solar_repeater",
+        &[Feature::Qspi, Feature::Gps],
+        XIAO_BASE,
+        450,
+    ),
+    img(
+        SeeedSensecapSolar,
+        RoomServer,
+        "seeed_sensecap_solar_room_server",
+        &[Feature::Qspi, Feature::Gps],
+        XIAO_BASE,
+        360,
+    ),
+    img(
+        SeeedSensecapSolar,
+        Sensor,
+        "seeed_sensecap_solar_sensor",
+        &[Feature::Qspi, Feature::Gps],
+        XIAO_BASE,
+        360,
+    ),
+    img(
+        SeeedSensecapSolar,
+        Kiss,
+        "seeed_sensecap_solar_kiss",
+        &[Feature::Qspi],
+        XIAO_BASE,
+        240,
+    ),
+    // The Heltec Mesh Node T114: released, marked untested. Headless (no `display`), GPS on every
+    // role but KISS; the role size targets of a board without a screen.
+    img(
+        HeltecT114,
+        Companion,
+        "heltec_t114_companion",
+        &[Feature::Gps],
+        S140V6_BASE,
+        560,
+    ),
+    img(
+        HeltecT114,
+        Repeater,
+        "heltec_t114_repeater",
+        &[Feature::Gps],
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        HeltecT114,
+        RoomServer,
+        "heltec_t114_room_server",
+        &[Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        HeltecT114,
+        Sensor,
+        "heltec_t114_sensor",
+        &[Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(HeltecT114, Kiss, "heltec_t114_kiss", &[], S140V6_BASE, 240),
     // Tool images: the backup and restore server, one per nRF52840 board. Warn-only size gate.
     img(
         Xiao,
@@ -1248,6 +1346,15 @@ pub const IMAGES: [Image; 108] = [
     img(HeltecT096, Maint, "heltec_t096_maint", &[], S140V6_BASE, 48),
     img(SeeedT1000e, Maint, "seeed_t1000e_maint", &[], XIAO_BASE, 48),
     img(
+        SeeedSensecapSolar,
+        Maint,
+        "seeed_sensecap_solar_maint",
+        &[Feature::Qspi],
+        XIAO_BASE,
+        48,
+    ),
+    img(HeltecT114, Maint, "heltec_t114_maint", &[], S140V6_BASE, 48),
+    img(
         Techo,
         Maint,
         "lilygo_techo_maint",
@@ -1255,8 +1362,8 @@ pub const IMAGES: [Image; 108] = [
         S140V6_BASE,
         48,
     ),
-    // Tool images: the wipe image, one per nRF52840 board. Warn-only size gate. The XIAO and the
-    // T-Echo carry the external flash driver (the wipe clears it when its JEDEC id matches).
+    // Tool images: the wipe image, one per nRF52840 board. Warn-only size gate. The XIAO, the
+    // T-Echo and the SenseCAP Solar Node carry the external flash driver (the wipe clears it when its JEDEC id matches).
     img(
         Xiao,
         Wipe,
@@ -1270,6 +1377,15 @@ pub const IMAGES: [Image; 108] = [
     img(Rak4631, Wipe, "rak4631_wipe", &[], S140V6_BASE, 48),
     img(HeltecT096, Wipe, "heltec_t096_wipe", &[], S140V6_BASE, 48),
     img(SeeedT1000e, Wipe, "seeed_t1000e_wipe", &[], XIAO_BASE, 48),
+    img(
+        SeeedSensecapSolar,
+        Wipe,
+        "seeed_sensecap_solar_wipe",
+        &[Feature::Qspi],
+        XIAO_BASE,
+        48,
+    ),
+    img(HeltecT114, Wipe, "heltec_t114_wipe", &[], S140V6_BASE, 48),
     img(
         Techo,
         Wipe,
@@ -1823,7 +1939,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (31, 7, 49)
+            (41, 7, 49)
         );
     }
 
@@ -1847,7 +1963,7 @@ mod tests {
     fn bases_follow_the_softdevice_layout() {
         for i in &IMAGES {
             let want = match i.board {
-                Board::Xiao | Board::SeeedT1000e => 0x27000,
+                Board::Xiao | Board::SeeedT1000e | Board::SeeedSensecapSolar => 0x27000,
                 Board::Xiao54 | Board::Xiao54Lr2021 => 0,
                 Board::XiaoEsp32s3
                 | Board::Rak3112
@@ -1883,6 +1999,8 @@ mod tests {
                 Board::HeltecV4R8 => "heltec_v4r8",
                 Board::SeeedT1000e => "seeed_t1000e",
                 Board::LilygoTbeam1w => "lilygo_tbeam_1w",
+                Board::SeeedSensecapSolar => "seeed_sensecap_solar",
+                Board::HeltecT114 => "heltec_t114",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
@@ -2023,10 +2141,120 @@ mod tests {
     }
 
     #[test]
-    fn qspi_only_on_xiao_and_techo_nrf52() {
+    fn seeed_sensecap_solar_rows_are_released_as_untested() {
+        let qspi_gps: &[Feature] = &[Feature::Qspi, Feature::Gps];
+        let qspi: &[Feature] = &[Feature::Qspi];
+        let want: [(Role, &str, u32, &[Feature]); 7] = [
+            (
+                Role::Companion,
+                "seeed_sensecap_solar_companion",
+                560,
+                qspi_gps,
+            ),
+            (
+                Role::Repeater,
+                "seeed_sensecap_solar_repeater",
+                450,
+                qspi_gps,
+            ),
+            (
+                Role::RoomServer,
+                "seeed_sensecap_solar_room_server",
+                360,
+                qspi_gps,
+            ),
+            (Role::Sensor, "seeed_sensecap_solar_sensor", 360, qspi_gps),
+            (Role::Kiss, "seeed_sensecap_solar_kiss", 240, qspi),
+            (Role::Maint, "seeed_sensecap_solar_maint", 48, qspi),
+            (Role::Wipe, "seeed_sensecap_solar_wipe", 48, qspi),
+        ];
+        let rows = IMAGES
+            .iter()
+            .filter(|i| i.board == Board::SeeedSensecapSolar)
+            .count();
+        assert_eq!(rows, want.len());
+        for (role, bin, kib, feats) in want {
+            let i = find(Board::SeeedSensecapSolar, role).unwrap();
+            assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, 0x27000));
+            assert_eq!(i.chip, Chip::Nrf52840);
+            // Node images released (marked untested), tool images in the tools bundle only.
+            assert_eq!(i.release, !role.is_tool(), "{bin}");
+            assert_eq!(i.shipped, !role.is_tool(), "{bin}");
+            assert_eq!(i.features, feats, "{bin}");
+        }
+        assert_eq!(Board::SeeedSensecapSolar.status(), BoardStatus::Untested);
+        assert_eq!(
+            Board::SeeedSensecapSolar.title(),
+            "Seeed SenseCAP Solar Node P1"
+        );
+        // The XIAO's SoftDevice (S140 7.3.0) and app base, so its legacy DFU packages.
+        assert_eq!(Board::SeeedSensecapSolar.sd_fwid(), Some(0x0123));
+        assert_eq!(Board::SeeedSensecapSolar.sd_fwid(), Board::Xiao.sd_fwid());
+        assert!(!Board::SeeedSensecapSolar.requires_probe_serial());
+        assert_eq!(
+            Board::parse("seeed-sensecap-solar"),
+            Some(Board::SeeedSensecapSolar)
+        );
+        assert_eq!(Board::parse("solar-p1"), Some(Board::SeeedSensecapSolar));
+        for near in [
+            "solar",
+            "p1",
+            "sensecap",
+            "seeed_sensecap_solar",
+            "Solar-P1",
+        ] {
+            assert_eq!(Board::parse(near), None, "{near}");
+        }
+    }
+
+    #[test]
+    fn heltec_t114_rows_are_released_as_untested_and_headless() {
+        let gps: &[Feature] = &[Feature::Gps];
+        let want: [(Role, &str, u32, &[Feature]); 7] = [
+            (Role::Companion, "heltec_t114_companion", 560, gps),
+            (Role::Repeater, "heltec_t114_repeater", 450, gps),
+            (Role::RoomServer, "heltec_t114_room_server", 360, gps),
+            (Role::Sensor, "heltec_t114_sensor", 360, gps),
+            (Role::Kiss, "heltec_t114_kiss", 240, &[]),
+            (Role::Maint, "heltec_t114_maint", 48, &[]),
+            (Role::Wipe, "heltec_t114_wipe", 48, &[]),
+        ];
+        let rows = IMAGES
+            .iter()
+            .filter(|i| i.board == Board::HeltecT114)
+            .count();
+        assert_eq!(rows, want.len());
+        for (role, bin, kib, feats) in want {
+            let i = find(Board::HeltecT114, role).unwrap();
+            assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, 0x26000));
+            assert_eq!(i.chip, Chip::Nrf52840);
+            assert_eq!(i.release, !role.is_tool(), "{bin}");
+            assert_eq!(i.shipped, !role.is_tool(), "{bin}");
+            // Headless: no display feature on any image.
+            assert_eq!(i.features, feats, "{bin}");
+        }
+        assert_eq!(Board::HeltecT114.status(), BoardStatus::Untested);
+        assert_eq!(Board::HeltecT114.title(), "Heltec Mesh Node T114");
+        // The T1's SoftDevice (S140 6.1.1), so the T1's legacy DFU packages and app base.
+        assert_eq!(Board::HeltecT114.sd_fwid(), Board::HeltecT1.sd_fwid());
+        assert_eq!(Board::HeltecT114.sd_fwid(), Some(0x00B6));
+        assert!(!Board::HeltecT114.requires_probe_serial());
+        assert_eq!(Board::parse("heltec-t114"), Some(Board::HeltecT114));
+        assert_eq!(Board::parse("t114"), Some(Board::HeltecT114));
+        for near in ["t14", "t11", "heltec-t14", "heltec_t114", "T114"] {
+            assert_eq!(Board::parse(near), None, "{near}");
+        }
+    }
+
+    #[test]
+    fn qspi_only_on_the_boards_with_external_flash() {
         for i in &IMAGES {
             let has = i.features.contains(&Feature::Qspi);
-            let want = i.chip == Chip::Nrf52840 && matches!(i.board, Board::Xiao | Board::Techo);
+            let want = i.chip == Chip::Nrf52840
+                && matches!(
+                    i.board,
+                    Board::Xiao | Board::Techo | Board::SeeedSensecapSolar
+                );
             assert_eq!(has, want, "{}", i.bin);
         }
     }
@@ -2226,6 +2454,8 @@ mod tests {
             Board::Rak4631,
             Board::HeltecT096,
             Board::SeeedT1000e,
+            Board::SeeedSensecapSolar,
+            Board::HeltecT114,
         ] {
             let i = find(b, Role::Wipe).unwrap_or_else(|| panic!("{b} has no wipe image"));
             let m = find(b, Role::Maint).unwrap();
@@ -2249,6 +2479,8 @@ mod tests {
             Board::Rak4631,
             Board::HeltecT096,
             Board::SeeedT1000e,
+            Board::SeeedSensecapSolar,
+            Board::HeltecT114,
         ] {
             let i = find(b, Role::Maint).unwrap_or_else(|| panic!("{b} has no maint image"));
             assert!(!i.shipped && i.chip == Chip::Nrf52840, "{}", i.bin);
@@ -2379,6 +2611,10 @@ mod tests {
             ("t1000e", Board::SeeedT1000e),
             ("lilygo-tbeam-1w", Board::LilygoTbeam1w),
             ("tbeam1w", Board::LilygoTbeam1w),
+            ("seeed-sensecap-solar", Board::SeeedSensecapSolar),
+            ("solar-p1", Board::SeeedSensecapSolar),
+            ("heltec-t114", Board::HeltecT114),
+            ("t114", Board::HeltecT114),
         ] {
             assert_eq!(Board::parse(s), Some(b), "{s}");
         }
@@ -2537,6 +2773,8 @@ mod tests {
             Board::Rak4631,
             Board::HeltecT096,
             Board::SeeedT1000e,
+            Board::SeeedSensecapSolar,
+            Board::HeltecT114,
         ] {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }

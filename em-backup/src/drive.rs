@@ -100,7 +100,19 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 /// Seeed-shipped T1000-E bootloader reads Model `Seeed T1000-E for Meshtastic`, Board-ID
 /// `nRF52840-T1000-E-v1`. So the T1000-E's own word is `t1000`, and each of the two refuses an id
 /// that names the other ([`sibling_words`]).
-const NRF52_BOARDS: [&str; 7] = [
+///
+/// `seeed-sensecap-solar` (the SenseCAP Solar Node P1) has the XIAO nRF52840's app base and, as
+/// far as its board files tell (PlatformIO names its volume `XIAO-BOOT`), a XIAO bootloader: like
+/// the two RAK boards, it shares the XIAO's family words, so a XIAO id is accepted for both and
+/// the explicit board name and `--serial` are the guard. An id that says `solar` is the Solar
+/// Node's and is refused for the XIAO and the T1000-E.
+///
+/// `heltec-t114`: Heltec's T114 bootloader (0.9.0) reads Model and Board-ID `HT-n5262`, with no
+/// `Heltec`. That id is matched as a whole word ([`whole_ids`]): Heltec's other nRF52840 boards
+/// carry ids that start with it (`HT-n5262G`, the T096's Arduino variant; `HT-n5262-e213`, the
+/// Mesh Pocket). The T114 does not share the `heltec` family word, so a T1 or T096 id is refused
+/// for it, and an id naming the T114 is refused for the T1 and the T096.
+const NRF52_BOARDS: [&str; 9] = [
     "xiao-nrf52840",
     "heltec-t1",
     "rak3401-1w",
@@ -108,6 +120,8 @@ const NRF52_BOARDS: [&str; 7] = [
     "lilygo-techo",
     "heltec-t096",
     "seeed-t1000e",
+    "seeed-sensecap-solar",
+    "heltec-t114",
 ];
 
 /// The words that put a Model or Board-ID in a board's family.
@@ -115,6 +129,8 @@ fn family_words(board: &str) -> &'static [&'static str] {
     match board {
         "xiao-nrf52840" => &["xiao", "seeed"],
         "seeed-t1000e" => &["t1000"],
+        "seeed-sensecap-solar" => &["solar", "xiao", "seeed"],
+        "heltec-t114" => &["t114"],
         "heltec-t1" => &["heltec", "mesh-node-t1"],
         "heltec-t096" => &["heltec", "t096"],
         "rak3401-1w" | "rak4631" => &["rak"],
@@ -123,25 +139,45 @@ fn family_words(board: &str) -> &'static [&'static str] {
     }
 }
 
-/// The words that put a Model or Board-ID on a board's sibling, which shares its family words, and
-/// that sibling's name. Checked before the family words: a T1 id (`Heltec-T1`, the OTAFIX
-/// bootloader's, or `mesh-node-t1`) is refused for the T096, and a T096 id for the T1.
-fn sibling_words(board: &str) -> Option<(&'static [&'static str], &'static str)> {
+/// Ids that name a board only as a whole word: not followed by a letter, a digit, `-` or `_`.
+fn whole_ids(board: &str) -> &'static [&'static str] {
     match board {
-        "heltec-t096" => Some((
-            &[
-                "heltec-t1",
-                "heltec_t1",
-                "heltec t1",
-                "mesh-node-t1",
-                "mesh node t1",
-            ],
-            "heltec-t1",
-        )),
-        "heltec-t1" => Some((&["t096"], "heltec-t096")),
-        "seeed-t1000e" => Some((&["xiao"], "xiao-nrf52840")),
-        "xiao-nrf52840" => Some((&["t1000"], "seeed-t1000e")),
-        _ => None,
+        "heltec-t114" => &["ht-n5262"],
+        _ => &[],
+    }
+}
+
+/// The T1's ids, which also contain the `heltec` family word of the T096.
+const T1_WORDS: &[&str] = &[
+    "heltec-t1",
+    "heltec_t1",
+    "heltec t1",
+    "mesh-node-t1",
+    "mesh node t1",
+];
+
+/// The words that put a Model or Board-ID on a board's sibling, which shares its family words, and
+/// that sibling's name, for each sibling. Checked before the family words: a T1 id (`Heltec-T1`,
+/// the OTAFIX bootloader's, or `mesh-node-t1`) is refused for the T096, a T096 id for the T1, and a
+/// T114 id for both.
+fn sibling_words(board: &str) -> &'static [(&'static [&'static str], &'static str)] {
+    match board {
+        // The T114 first: `heltec t1` is the start of `heltec t114`.
+        "heltec-t096" => &[(&["t114"], "heltec-t114"), (T1_WORDS, "heltec-t1")],
+        "heltec-t1" => &[(&["t096"], "heltec-t096"), (&["t114"], "heltec-t114")],
+        // Not the T1's words, which start `Heltec T114` too: a T1 id has the `heltec` family word,
+        // which is the T1's and not the T114's, so it is refused all the same.
+        "heltec-t114" => &[(&["t096"], "heltec-t096")],
+        "seeed-t1000e" => &[
+            (&["xiao"], "xiao-nrf52840"),
+            (&["solar"], "seeed-sensecap-solar"),
+        ],
+        "xiao-nrf52840" => &[
+            (&["t1000"], "seeed-t1000e"),
+            (&["solar"], "seeed-sensecap-solar"),
+        ],
+        "seeed-sensecap-solar" => &[(&["t1000"], "seeed-t1000e")],
+        _ => &[],
     }
 }
 
@@ -152,6 +188,22 @@ fn has_word(text: &str, w: &str) -> bool {
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_ascii_alphanumeric())
+    })
+}
+
+/// Whether `w` occurs in `text` as a whole word: at the start of a word, and not followed by a
+/// letter, a digit, `-` or `_` (`ht-n5262` is in `model: ht-n5262`, not in `ht-n5262g`).
+fn has_whole_word(text: &str, w: &str) -> bool {
+    text.match_indices(w).any(|(i, _)| {
+        let starts = text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let ends = text[i + w.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        starts && ends
     })
 }
 
@@ -171,10 +223,14 @@ pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
         ));
     }
     let text = format!("{} {}", info.model, info.board_id).to_ascii_lowercase();
-    let hits = |b: &str| family_words(b).iter().any(|w| has_word(&text, w));
+    let hits = |b: &str| {
+        family_words(b).iter().any(|w| has_word(&text, w))
+            || whole_ids(b).iter().any(|w| has_whole_word(&text, w))
+    };
     let sibling = sibling_words(board)
-        .filter(|(words, _)| words.iter().any(|w| has_word(&text, w)))
-        .map(|(_, b)| b);
+        .iter()
+        .find(|(words, _)| words.iter().any(|w| has_word(&text, w)))
+        .map(|(_, b)| *b);
     let other = match sibling {
         Some(b) => Some(b),
         None if hits(board) => return Ok(true),
@@ -562,6 +618,102 @@ mod tests {
     }
 
     #[test]
+    fn the_t114_is_named_by_its_whole_heltec_id() {
+        let info = |model: &str, id: &str| BootInfo {
+            version: "UF2 Bootloader 0.9.0".into(),
+            model: model.into(),
+            board_id: id.into(),
+            softdevice: None,
+        };
+        // What Heltec's T114 bootloader (0.9.0) reports.
+        let t114 = info("HT-n5262", "HT-n5262");
+        assert!(check_boot_info(&t114, "heltec-t114").unwrap());
+        for one in [info("HT-n5262", ""), info("", "HT-n5262"), info("", "T114")] {
+            assert!(check_boot_info(&one, "heltec-t114").unwrap(), "{one:?}");
+        }
+        // Every other board refuses it, the two other Heltec boards included.
+        for other in NRF52_BOARDS.into_iter().filter(|b| *b != "heltec-t114") {
+            let e = check_boot_info(&t114, other).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{other}");
+            assert!(e.to_string().contains("heltec-t114"), "{other}: {e}");
+        }
+        // An id that names the T114 in words is refused for the T1 and the T096, though it says
+        // Heltec.
+        let named = info("Heltec T114", "");
+        for other in ["heltec-t1", "heltec-t096"] {
+            let e = check_boot_info(&named, other).unwrap_err();
+            assert!(e.to_string().contains("heltec-t114"), "{other}: {e}");
+        }
+        // Heltec ids that only start with the T114's are not the T114's.
+        for near in ["HT-n5262G", "HT-n5262-e213", "HT-n52620", "xHT-n5262"] {
+            assert!(
+                !check_boot_info(&info("", near), "heltec-t114").unwrap(),
+                "{near}"
+            );
+        }
+        // `Heltec T114` is the T114's, though `heltec t1` (a T1 id) starts it.
+        assert!(check_boot_info(&named, "heltec-t114").unwrap());
+        // The T1's and the T096's ids, and a plain Heltec id (the T1 family), are refused for the
+        // T114.
+        for (id, named) in [
+            ("Heltec_T096_nRF52840", "heltec-t096"),
+            ("Heltec-T1", "heltec-t1"),
+            ("mesh-node-t1", "heltec-t1"),
+            ("Heltec nRF52840", "heltec-t1"),
+        ] {
+            let e = check_boot_info(&info("", id), "heltec-t114").unwrap_err();
+            assert!(e.to_string().contains(named), "{id}: {e}");
+        }
+        // The T1's layout: S140 6.1.1, app at 0x26000.
+        assert_eq!(
+            app_area("heltec-t114").unwrap(),
+            app_area("heltec-t1").unwrap()
+        );
+    }
+
+    #[test]
+    fn the_solar_node_shares_the_xiao_identity_but_not_its_own() {
+        let info = |model: &str, id: &str| BootInfo {
+            version: "UF2 Bootloader 0.6.2".into(),
+            model: model.into(),
+            board_id: id.into(),
+            softdevice: None,
+        };
+        // A XIAO bootloader (the Adafruit `xiao_nrf52840_ble` board) is accepted for both.
+        let xiao = info("Seeed XIAO nRF52840", "nRF52840-SeeedXiao-v1");
+        assert!(check_boot_info(&xiao, "seeed-sensecap-solar").unwrap());
+        assert!(check_boot_info(&xiao, "xiao-nrf52840").unwrap());
+        // An id that says Solar is the Solar Node's only.
+        let solar = info("Seeed SenseCAP Solar", "");
+        assert!(check_boot_info(&solar, "seeed-sensecap-solar").unwrap());
+        for other in ["xiao-nrf52840", "seeed-t1000e"] {
+            let e = check_boot_info(&solar, other).unwrap_err();
+            assert!(
+                e.to_string().contains("seeed-sensecap-solar"),
+                "{other}: {e}"
+            );
+        }
+        // The T1000-E's id is refused for the Solar Node, and so are the other families.
+        let t1000e = info("Seeed T1000-E for Meshtastic", "nRF52840-T1000-E-v1");
+        let e = check_boot_info(&t1000e, "seeed-sensecap-solar").unwrap_err();
+        assert!(e.to_string().contains("seeed-t1000e"), "{e}");
+        for id in [
+            "WisBlock-RAK4631-Board",
+            "HT-n5262",
+            "Heltec-T1",
+            "LilyGo-T-Echo-v1",
+        ] {
+            let r = check_boot_info(&info("", id), "seeed-sensecap-solar");
+            assert_eq!(r.unwrap_err().kind(), ErrorKind::OtherBoard, "{id}");
+        }
+        // The XIAO's layout: S140 7.3.0, app at 0x27000.
+        assert_eq!(
+            app_area("seeed-sensecap-solar").unwrap(),
+            app_area("xiao-nrf52840").unwrap()
+        );
+    }
+
+    #[test]
     fn other_families_are_refused_for_every_board() {
         let ids = [
             ("xiao-nrf52840", "Seeed_XIAO_nRF52840_Sense"),
@@ -569,6 +721,7 @@ mod tests {
             ("rak3401-1w", "RAK4631-R"),
             ("lilygo-techo", "LilyGo-T-Echo-v1"),
             ("seeed-t1000e", "nRF52840-T1000-E-v1"),
+            ("heltec-t114", "HT-n5262"),
         ];
         for (own, id) in ids {
             let info = BootInfo {
@@ -673,6 +826,8 @@ mod tests {
             "lilygo-techo",
             "heltec-t096",
             "seeed-t1000e",
+            "seeed-sensecap-solar",
+            "heltec-t114",
         ] {
             assert_eq!(bond_from_current_uf2(b, &cur).unwrap(), bond);
         }
