@@ -12,7 +12,7 @@ usage: cargo xtask <command>
   list [--json]
   menu
   flash <board> <role> [--dev] [--serial <SERIAL>] [--port <PORT>]
-        [--erase-data --backup <dir> | --backup <dir>]
+        [--erase-data --backup <dir> | --backup <dir>] [--allow-unknown-bootloader]
   flash <board> --image <elf> [--serial <SERIAL>] [--port <PORT>] [--erase-data] [--backup <dir>]
   flash <board> --foreign <file> --image-for <board> --serial <SERIAL> [--port <PORT>]
         --backup <dir> [--replace-bootloader]
@@ -88,7 +88,9 @@ flash: nRF52840 boards need --serial; for the nRF54L15 --serial is an optional p
 VID:PID:SERIAL (required for xiao54lr: no default probe); for the ESP32-S3 boards --serial is required, the board's MAC. An ESP32-S3
 node that runs another image (no ESP-IDF partition table, or other bond and /lfs windows) is
 flashed only with --backup <dir>, a verified backup of that very node. --erase-data erases
-the bond store and /lfs first (also needs --backup).
+the bond store and /lfs first (also needs --backup). On nRF52840 the bootloader's INFO_UF2.TXT
+is checked before the copy, as backup does: a Model or Board-ID of another board is refused, and
+one this tool does not know only goes with --allow-unknown-bootloader (nRF52840 only).
 flash --foreign writes firmware not built here (for example a MeshCore release file), checked
 against the board first. ESP32-S3: an app `.bin`, written to the app slot of the node's own
 partition table, or a `-merged.bin` from 0x0, which also needs --replace-bootloader. nRF52840: a
@@ -284,6 +286,8 @@ pub struct FlashArgs {
     pub settings_probe: bool,
     /// Bench only: flash the `-ota-bench` image `build --ota-bench` wrote (T-Deck companion).
     pub ota_bench: bool,
+    /// Accept a bootloader Model and Board-ID this tool does not know (nRF52840).
+    pub allow_unknown_bootloader: bool,
 }
 
 /// Arguments of `flash <board> --foreign <file>`.
@@ -686,7 +690,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     let mut port: Option<String> = None;
     let (mut erase_data, mut backup) = (false, None);
     let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
-    let mut ota_bench = false;
+    let (mut ota_bench, mut allow_unknown_bootloader) = (false, false);
     let (mut foreign, mut replace_bootloader, mut built_for) = (None, false, None);
     // Flags the --foreign path refuses to see twice (the other paths keep the last value).
     const ONCE: [&str; 6] = [
@@ -715,6 +719,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             "--crypto-v2" => crypto_v2 = true,
             "--settings-probe" => settings_probe = true,
             "--ota-bench" => ota_bench = true,
+            "--allow-unknown-bootloader" => allow_unknown_bootloader = true,
             "--erase-data" => erase_data = true,
             "--backup" => backup = Some(it.next().ok_or("--backup needs a directory")?),
             "--image" => file = Some(it.next().ok_or("--image needs a file")?),
@@ -744,6 +749,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             (settings_probe, "--settings-probe"),
             (ota_bench, "--ota-bench"),
             (erase_data, "--erase-data"),
+            (allow_unknown_bootloader, "--allow-unknown-bootloader"),
         ];
         if let Some((_, flag)) = refused.iter().find(|(set, _)| *set) {
             return Err(format!("--foreign cannot be combined with {flag}"));
@@ -789,6 +795,12 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         if ota_bench {
             return Err("--ota-bench goes with <board> <role>, not with --image".into());
         }
+        if allow_unknown_bootloader {
+            return Err(
+                "--allow-unknown-bootloader goes with an nRF52840 <board> <role>, not with --image"
+                    .into(),
+            );
+        }
         if file.starts_with('-') {
             return Err("file name must not start with '-'".into());
         }
@@ -816,6 +828,13 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     }
     check_nrf52_companion("--dmg-test", dmg_test, image)?;
     check_nrf52_companion("--crypto-v2", crypto_v2, image)?;
+    if allow_unknown_bootloader && image.chip != crate::table::Chip::Nrf52840 {
+        return Err(format!(
+            "--allow-unknown-bootloader is an nRF52840 option (the UF2 bootloader's Board-ID), \
+             not for {}",
+            image.bin
+        ));
+    }
     check_tdeck_companion("--settings-probe", settings_probe, image)?;
     check_tdeck_companion("--ota-bench", ota_bench, image)?;
     check_one_bench(settings_probe, ota_bench)?;
@@ -832,6 +851,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         crypto_v2,
         settings_probe,
         ota_bench,
+        allow_unknown_bootloader,
     }))
 }
 
@@ -1756,6 +1776,30 @@ mod tests {
         ] {
             let e = p(s).unwrap_err();
             assert!(e.contains("only goes with --foreign"), "{s}: {e}");
+        }
+    }
+
+    #[test]
+    fn flash_allow_unknown_bootloader_is_an_nrf52_option() {
+        match p("flash t114 repeater --serial S1 --allow-unknown-bootloader").unwrap() {
+            Command::Flash(a) => assert!(a.allow_unknown_bootloader),
+            other => panic!("{other:?}"),
+        }
+        match p("flash t114 repeater --serial S1").unwrap() {
+            Command::Flash(a) => assert!(!a.allow_unknown_bootloader),
+            other => panic!("{other:?}"),
+        }
+        for bad in [
+            "flash xiao54 companion --allow-unknown-bootloader",
+            "flash xiaos3 companion --serial AA:BB:CC:DD:EE:FF --allow-unknown-bootloader",
+            "flash xiao54 --image a.elf --allow-unknown-bootloader",
+            "flash t114 --foreign a.uf2 --image-for t114 --serial S1 --backup d \
+             --allow-unknown-bootloader",
+        ] {
+            assert!(
+                p(bad).unwrap_err().contains("--allow-unknown-bootloader"),
+                "{bad}"
+            );
         }
     }
 

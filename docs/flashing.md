@@ -97,7 +97,8 @@ board's `/dev/serial/by-id/usb-EmberMesh_*_<SERIAL>-if00` name (or in its UF2 dr
 
 It checks the UF2 file, does the 1200-baud touch if needed, waits for the drive, confirms the drive
 reports the same serial, mounts it with `udisksctl` if needed (it needs `lsblk`, `stty` and
-`udisksctl`), copies the file and waits for the board to restart. If no EmberMesh USB port comes
+`udisksctl`), checks the bootloader's `INFO_UF2.TXT` as `backup` does (a Model or Board-ID of
+another board is refused; one it does not know needs `--allow-unknown-bootloader`), copies the file and waits for the board to restart. If no EmberMesh USB port comes
 back within 30 seconds it only warns, since bring-up images may not enumerate. It needs the `.uf2`
 in `fw-nrf/out/` first. For the nRF54L15 the same command runs `elf-guard.py` and
 `tools/nrf54-flash.sh` (see [XIAO nRF54L15](#xiao-nrf54l15-swd)); back up first.
