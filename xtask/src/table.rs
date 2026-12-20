@@ -693,7 +693,10 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1213;
 /// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
 /// switching, the eFuse PSRAM guard, the battery reading). Measured 1,282,528 bytes (1252.5 KiB),
 /// over [`ESP_COMPANION_TARGET`], hence its own target.
-const HELTEC_V4R8_COMPANION_TARGET: u32 = 1253;
+/// Raised from 1253 to 1254 KiB for the WiFi station's growing pauses after a lost link (the
+/// companion's WiFi shares the station loop with the observer): measured 1,283,184 bytes
+/// (1253.1 KiB) with the CI stand-in key, against 1,283,024 before (+160 bytes).
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1254;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
 /// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
 /// server 870,592 bytes (850.2 KiB).

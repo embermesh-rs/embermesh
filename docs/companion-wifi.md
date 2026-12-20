@@ -52,7 +52,8 @@ get wifi.ip
 
 `get wifi.status` replies `> disconnected` until the node has an address from your router, and
 `get wifi.ip` replies `> (not connected)`. Joining can take several seconds. If the join fails, the
-node retries (10 seconds after a failed join, 5 seconds after a drop).
+node retries (10 seconds after a failed join; after a lost link 1 second three times, then
+2, 4, 8, 16 and 32 seconds, then every 60 seconds).
 
 Then, in the app, add a connection by network address: the IP address from `get wifi.ip`, port
 `5000`. Give your router's DHCP a fixed address for the node, so the address does not change.
