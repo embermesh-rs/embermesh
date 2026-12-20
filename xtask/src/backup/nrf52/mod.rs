@@ -397,6 +397,9 @@ impl<'a> Job<'a> {
             "bootloader: {}, Model `{}`, Board-ID `{}`",
             info.version, info.model, info.board_id
         );
+        if let Some(w) = em_backup::drive::shared_bootloader_warning(self.board.name()) {
+            eprintln!("warning: {w}");
+        }
         if !known {
             if !self.allow_unknown {
                 return Err(Error::from(format!(

@@ -315,6 +315,9 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
                 name.push_str(crate::image::CRYPTO_V2_SUFFIX);
             }
             name.push_str(".uf2");
+            if let Some(w) = em_backup::drive::shared_bootloader_warning(img.board.name()) {
+                eprintln!("warning: {w}");
+            }
             flash_uf2(root, &out_dir.join(name), img.base, args)
         }
     }
