@@ -2,8 +2,10 @@
 //!
 //! It waits until its credentials source has an SSID, joins with WPA2-PSK when a PSK is set and
 //! open otherwise, waits for the DHCP lease, and then marks the network ready. After a failed
-//! join it tries again in 10 s, after a drop in 5 s, as ZephCore's observer does. A new WiFi
-//! generation (the settings changed) disconnects and joins again 200 ms later.
+//! join it tries again in 10 s, as ZephCore's observer does. A link that was up and is lost is
+//! rejoined after short, then growing pauses ([`Backoff`]), as ZephCore 1.18.3's driver does; a
+//! station that never had a link keeps the fixed 5 s (no lease) and 10 s (failed join). A new
+//! WiFi generation (the settings changed) disconnects and joins again 200 ms later.
 //!
 //! One loop serves three credential sources: the broker uplink's settings (`wifi_task`, the
 //! observer and the uplink images), the companion's `wifi.ssid` / `wifi.pwd`, fixed at boot
@@ -20,7 +22,8 @@ use zeroize::Zeroize;
 
 /// Wait after a failed join.
 pub const RETRY_AFTER_FAIL_MS: u64 = 10_000;
-/// Wait after the station dropped off the access point.
+/// Wait after the station got no lease (a link that never came up; a lost link uses
+/// [`Backoff`]).
 pub const RETRY_AFTER_DROP_MS: u64 = 5_000;
 /// Wait after a new WiFi configuration, before joining again.
 pub const RETRY_AFTER_CHANGE_MS: u64 = 200;
@@ -150,6 +153,95 @@ pub const fn pause_ms(p: Pause) -> u64 {
     }
 }
 
+/// How many rejoins after a lost link wait only [`SHORT_PAUSE_MS`].
+pub const SHORT_PAUSES: u32 = 3;
+/// The short pause after a lost link, ms.
+pub const SHORT_PAUSE_MS: u64 = 1_000;
+/// The first long pause, ms; each later one doubles.
+pub const LONG_PAUSE_FIRST_MS: u64 = 2_000;
+/// The longest pause between rejoins, ms. An access point that is gone for hours is tried once a
+/// minute, so a node left unattended is back soon after the access point is.
+pub const LONG_PAUSE_MAX_MS: u64 = 60_000;
+
+/// The pause before rejoin number `n` (0 for the first) after a lost link, ms: [`SHORT_PAUSES`]
+/// short ones, then [`LONG_PAUSE_FIRST_MS`] doubling up to [`LONG_PAUSE_MAX_MS`].
+pub fn lost_link_pause_ms(n: u32) -> u64 {
+    if n < SHORT_PAUSES {
+        return SHORT_PAUSE_MS;
+    }
+    // At most 5 doublings: 2 s << 5 is past the cap, so the shift cannot overflow.
+    let ms = LONG_PAUSE_FIRST_MS << (n - SHORT_PAUSES).min(5);
+    if ms > LONG_PAUSE_MAX_MS {
+        LONG_PAUSE_MAX_MS
+    } else {
+        ms
+    }
+}
+
+/// The station's pauses between joins. ZephCore 1.18.3 leaves a lost link to the WiFi driver, which
+/// rejoins after short, then growing pauses instead of every 5 s; this reproduces that, in the
+/// station loop. The growth runs from the moment an established link is lost until a join gets a
+/// lease again (or the settings change); a station that never had a link keeps the fixed
+/// [`pause_ms`] values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Backoff {
+    /// The WiFi generation the growth belongs to; another one (new settings) ends it.
+    wgen: u32,
+    /// A link that was up is lost and not yet back.
+    lost: bool,
+    /// Pauses taken since it was lost.
+    taken: u8,
+}
+
+impl Backoff {
+    /// No link lost.
+    pub const fn new() -> Self {
+        Self {
+            wgen: 0,
+            lost: false,
+            taken: 0,
+        }
+    }
+
+    /// A lease was obtained: the growth starts over.
+    pub fn link_up(&mut self) {
+        *self = Self::new();
+    }
+
+    /// The link was up under generation `wgen` and is lost: the next pauses are the short, then
+    /// growing ones.
+    pub fn link_lost(&mut self, wgen: u32) {
+        *self = Self {
+            wgen,
+            lost: true,
+            taken: 0,
+        };
+    }
+
+    /// The wait before the next join, ms, for why the station waits (`p`) under generation
+    /// `wgen`. New settings (a generation other than the one the growth began under, however
+    /// the loop learned of it: during a pause, after the wait for settings, after a refused
+    /// configuration) end the growth, and a changed configuration joins at once.
+    pub fn pause_ms(&mut self, p: Pause, wgen: u32) -> u64 {
+        if wgen != self.wgen {
+            *self = Self {
+                wgen,
+                ..Self::new()
+            };
+        }
+        if p == Pause::Changed {
+            *self = Self::new();
+            return pause_ms(p);
+        }
+        if !self.lost {
+            return pause_ms(p);
+        }
+        let ms = lost_link_pause_ms(u32::from(self.taken));
+        self.taken = self.taken.saturating_add(1);
+        ms
+    }
+}
+
 #[cfg(all(target_os = "none", feature = "wifi-station"))]
 pub(crate) use hw::wifi_task;
 #[cfg(all(target_os = "none", feature = "companion-wifi"))]
@@ -174,7 +266,7 @@ mod hw {
     use log::{info, warn};
     use zeroize::Zeroize;
 
-    use super::{Auth, DHCP_TIMEOUT_MS, Pause, StaSecret, auth_for, pause_ms};
+    use super::{Auth, Backoff, DHCP_TIMEOUT_MS, Pause, StaSecret, auth_for};
     use crate::net::NetStack;
 
     /// Where the station loop gets its SSID and PSK, and whom it tells about the link.
@@ -197,10 +289,10 @@ mod hw {
         }
     }
 
-    /// Waits `p`'s pause, cut short by a configuration change.
-    async fn pause(creds: &impl StaCreds, p: Pause, wgen: u32) {
+    /// Waits `p`'s pause (as `backoff` sets it), cut short by a configuration change.
+    async fn pause(creds: &impl StaCreds, backoff: &mut Backoff, p: Pause, wgen: u32) {
         let _ = select(
-            Timer::after(Duration::from_millis(pause_ms(p))),
+            Timer::after(Duration::from_millis(backoff.pause_ms(p, wgen))),
             gen_changed(creds, wgen),
         )
         .await;
@@ -441,6 +533,7 @@ mod hw {
         stack: NetStack,
         creds: &impl StaCreds,
     ) -> ! {
+        let mut backoff = Backoff::new();
         loop {
             let wgen = creds.wifi_gen();
             // The secret lives only in this block: wiped (on drop too) before any wait.
@@ -467,7 +560,7 @@ mod hw {
             };
             if let Err(e) = ctl.set_config(&station) {
                 warn!("wifi: configuration refused: {e:?}");
-                pause(creds, Pause::Failed, wgen).await;
+                pause(creds, &mut backoff, Pause::Failed, wgen).await;
                 continue;
             }
             // A refused configuration stops the driver and the next one restarts it, which may
@@ -478,7 +571,7 @@ mod hw {
                 Either::First(r) => r,
                 Either::Second(()) => {
                     let _ = ctl.disconnect_async().await;
-                    pause(creds, Pause::Changed, wgen).await;
+                    pause(creds, &mut backoff, Pause::Changed, wgen).await;
                     continue;
                 }
             };
@@ -491,7 +584,7 @@ mod hw {
                     }
                     e => warn!("wifi: join failed: {e:?}"),
                 }
-                pause(creds, Pause::Failed, wgen).await;
+                pause(creds, &mut backoff, Pause::Failed, wgen).await;
                 continue;
             }
             info!("wifi: joined, waiting for DHCP");
@@ -509,6 +602,7 @@ mod hw {
                         info!("wifi: address {}", v4.address);
                     }
                     creds.on_link(true);
+                    backoff.link_up();
                     #[cfg(not(any(
                         feature = "ota-ps-none",
                         feature = "wifi-link-stats",
@@ -529,6 +623,7 @@ mod hw {
                                 Ok(info) => warn!("wifi: dropped ({:?})", info.reason),
                                 Err(e) => warn!("wifi: dropped ({e:?})"),
                             }
+                            backoff.link_lost(wgen);
                             Pause::Dropped
                         }
                         Either::Second(()) => Pause::Changed,
@@ -538,16 +633,16 @@ mod hw {
                         info!("wifi: new configuration, rejoining");
                         let _ = ctl.disconnect_async().await;
                     }
-                    pause(creds, why, wgen).await;
+                    pause(creds, &mut backoff, why, wgen).await;
                 }
                 Either::First(Err(_)) => {
                     warn!("wifi: no DHCP lease in {} s", DHCP_TIMEOUT_MS / 1000);
                     let _ = ctl.disconnect_async().await;
-                    pause(creds, Pause::Dropped, wgen).await;
+                    pause(creds, &mut backoff, Pause::Dropped, wgen).await;
                 }
                 Either::Second(()) => {
                     let _ = ctl.disconnect_async().await;
-                    pause(creds, Pause::Changed, wgen).await;
+                    pause(creds, &mut backoff, Pause::Changed, wgen).await;
                 }
             }
         }
@@ -810,10 +905,122 @@ mod tests {
         assert!(!companion_station_wanted(1, &[], false));
     }
 
+    /// The generation the tests' stations run under.
+    const W: u32 = 7;
+
     #[test]
     fn pauses_match_zephcore() {
         assert_eq!(pause_ms(Pause::Failed), 10_000);
         assert_eq!(pause_ms(Pause::Dropped), 5_000);
         assert_eq!(pause_ms(Pause::Changed), 200);
+    }
+
+    #[test]
+    fn a_lost_link_is_rejoined_after_short_then_growing_pauses() {
+        let got: std::vec::Vec<u64> = (0..12).map(lost_link_pause_ms).collect();
+        assert_eq!(
+            got,
+            [
+                1_000, 1_000, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000,
+                60_000
+            ]
+        );
+        // Never shrinks, never passes the cap, whatever the count.
+        assert!(got.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(lost_link_pause_ms(u32::MAX), LONG_PAUSE_MAX_MS);
+        assert_eq!(lost_link_pause_ms(SHORT_PAUSES + 4), 32_000);
+        assert_eq!(lost_link_pause_ms(SHORT_PAUSES + 5), LONG_PAUSE_MAX_MS);
+    }
+
+    #[test]
+    fn a_station_without_a_lost_link_keeps_the_fixed_pauses() {
+        let mut b = Backoff::new();
+        for _ in 0..5 {
+            assert_eq!(b.pause_ms(Pause::Failed, W), 10_000);
+            assert_eq!(b.pause_ms(Pause::Dropped, W), 5_000);
+        }
+        assert!(!b.lost && b.taken == 0);
+    }
+
+    #[test]
+    fn the_pauses_grow_from_a_lost_link_until_a_lease_comes_back() {
+        let mut b = Backoff::new();
+        b.link_lost(W);
+        // The drop itself, then failed joins and a join without a lease all count alike.
+        assert_eq!(b.pause_ms(Pause::Dropped, W), 1_000);
+        assert_eq!(b.pause_ms(Pause::Failed, W), 1_000);
+        assert_eq!(b.pause_ms(Pause::Failed, W), 1_000);
+        assert_eq!(b.pause_ms(Pause::Dropped, W), 2_000);
+        assert_eq!(b.pause_ms(Pause::Failed, W), 4_000);
+        // A lease ends it: the next loss starts short again, and a first-time failure is fixed.
+        b.link_up();
+        assert_eq!(b.pause_ms(Pause::Failed, W), 10_000);
+        b.link_lost(W);
+        assert_eq!(b.pause_ms(Pause::Dropped, W), 1_000);
+    }
+
+    #[test]
+    fn a_new_configuration_ends_the_growth() {
+        let mut b = Backoff::new();
+        b.link_lost(W);
+        for _ in 0..6 {
+            b.pause_ms(Pause::Failed, W);
+        }
+        assert_eq!(b.pause_ms(Pause::Changed, W), 200);
+        assert!(!b.lost && b.taken == 0);
+        assert_eq!(b.pause_ms(Pause::Failed, W), 10_000);
+    }
+
+    #[test]
+    fn new_settings_during_a_lost_link_pause_end_the_growth() {
+        let mut b = Backoff::new();
+        b.link_lost(W);
+        for _ in 0..8 {
+            b.pause_ms(Pause::Failed, W);
+        }
+        // The 60 s pause was cut short by new settings; the join with them fails: the fixed
+        // 10 s, not another 60 s, and the growth is over.
+        assert_eq!(b.pause_ms(Pause::Failed, W + 1), 10_000);
+        assert_eq!(b.pause_ms(Pause::Dropped, W + 1), 5_000);
+        // The old generation coming back (a counter that wrapped) is a change as well.
+        assert_eq!(b.pause_ms(Pause::Failed, W), 10_000);
+    }
+
+    #[test]
+    fn new_settings_after_the_wait_for_settings_end_the_growth() {
+        let mut b = Backoff::new();
+        b.link_lost(W);
+        b.pause_ms(Pause::Dropped, W);
+        // The loop found nothing configured (no pause was taken), then settings arrived under
+        // another generation, and the refused or failed join pauses fresh.
+        assert_eq!(b.pause_ms(Pause::Failed, W + 2), 10_000);
+        // A refused configuration under the same new generation stays fixed too.
+        assert_eq!(b.pause_ms(Pause::Failed, W + 2), 10_000);
+    }
+
+    #[test]
+    fn a_loss_under_new_settings_grows_from_the_short_pause() {
+        let mut b = Backoff::new();
+        b.link_lost(W);
+        b.pause_ms(Pause::Failed, W);
+        b.link_lost(W + 1);
+        assert_eq!(b.pause_ms(Pause::Dropped, W + 1), 1_000);
+        assert_eq!(b.pause_ms(Pause::Failed, W + 1), 1_000);
+    }
+
+    #[test]
+    fn a_join_that_never_gets_a_lease_keeps_growing_the_pauses() {
+        let mut b = Backoff::new();
+        b.link_lost(W);
+        let got: std::vec::Vec<u64> = (0..5).map(|_| b.pause_ms(Pause::Dropped, W)).collect();
+        assert_eq!(got, [1_000, 1_000, 1_000, 2_000, 4_000]);
+    }
+
+    #[test]
+    fn a_long_outage_stays_at_the_cap() {
+        let mut b = Backoff::new();
+        b.link_lost(W);
+        let last = (0..1_000).map(|_| b.pause_ms(Pause::Failed, W)).last();
+        assert_eq!(last, Some(LONG_PAUSE_MAX_MS));
     }
 }
