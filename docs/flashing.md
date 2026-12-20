@@ -13,6 +13,8 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | RAK4631 WisBlock core | nRF52840 | UF2 drive | [RAK4631](#rak4631) |
 | Heltec Mesh Node T096 | nRF52840 | UF2 drive | [Heltec T096](#heltec-t096) |
 | Seeed T1000-E | nRF52840 | UF2 drive (label `T1000-E`). Untested on hardware: released, marked Untested | [Seeed T1000-E](#seeed-t1000-e-untested) |
+| Seeed SenseCAP Solar Node P1 | nRF52840 | UF2 drive (the XIAO's bootloader). Untested on hardware: released, marked Untested | [Solar Node P1 and T114](#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) |
+| Heltec Mesh Node T114 | nRF52840 | UF2 drive (label `HT-n5262`). Untested on hardware: released, marked Untested | [Solar Node P1 and T114](#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
@@ -41,7 +43,7 @@ it), `docs/security.md` and `docs/maintaining.md` (for maintainers).
   `observer` (hears the mesh and publishes to MQTT over WiFi; see [observer.md](observer.md)),
   `repeater-uplink` and `room-server-uplink` (the repeater and room server with the MQTT broker
   uplink; the plain `repeater` and `room_server` have none). The
-  RAK3401 has only `companion` and `repeater`; the RAK4631 and the Heltec T096 have the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
+  RAK3401 has only `companion` and `repeater`; the RAK4631, the Heltec T096, the SenseCAP Solar Node P1 and the Heltec T114 have the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
   nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow` (ESP32-S3 boards) join two
   repeaters over a wire or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
   ESP32-S3; the RAK3112 ones too, marked Untested ([bridges.md](bridges.md)). The three Heltec
@@ -68,8 +70,8 @@ it), `docs/security.md` and `docs/maintaining.md` (for maintainers).
 These boards have a UF2 bootloader. It shows a USB drive; copying a `.uf2` file to the drive
 writes the app and reboots.
 
-Each image is built for one bootloader layout: the XIAO uses base `0x27000`, the others
-`0x26000`. Only flash the image named for your board. Image names are in
+Each image is built for one bootloader layout: the XIAO, the T1000-E and the SenseCAP Solar Node P1
+use base `0x27000`, the others `0x26000`. Only flash the image named for your board. Image names are in
 [building.md](building.md#build-the-images).
 
 ### The quick way: `cargo xtask flash`
@@ -154,7 +156,7 @@ as the release or the DEV variant (flagged). An ESP32-S3 build is signed or not 
 without it the summary says `DEV, UNSIGNED` and warns that it accepts unsigned updates; with it, it
 says the image is signed with that key, and a stand-in or throwaway key is not for a node in use. The
 summary also reminds you that an ESP32-S3 node running another image needs `cargo xtask backup`
-and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, T1000-E) say so, and the LR2021 carrier's, which
+and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, T1000-E, SenseCAP Solar Node P1, T114) say so, and the LR2021 carrier's, which
 are built but not released, say that.
 
 ```
@@ -250,7 +252,7 @@ The commands need Linux with `lsblk`, `stty` and `udisksctl` (the same as `cargo
 `git`. Only one process may use the board's serial port at a time.
 
 **Why a `maint` image.** The UF2 bootloader only accepts writes below `0xEA000`, so you cannot put
-data back by copying a UF2 file. The identity and settings are data, and on the XIAO and T-Echo
+data back by copying a UF2 file. The identity and settings are data, and on the XIAO, SenseCAP Solar Node P1 and T-Echo
 the contacts live in the external flash, which a UF2 cannot reach at all. `maint` is a small app
 that reads and writes these areas over USB. The tool flashes it for you, then puts an app back.
 Build it once per board before you use the commands (`cargo xtask build all` builds it too):
@@ -287,7 +289,7 @@ says so and gives the `restore ... --app backup` command that finishes the job.
 | `app.bin` | The app from its base (`0x27000` on the XIAO, `0x26000` on the others) up to `0xD0000` |
 | `bond.bin` | The bond store at `0xD0000` (16 KiB) |
 | `lfs.bin` | The `/lfs` volume at `0xD4000` (128 KiB): identity, prefs, repeater files |
-| `ext.bin` | The external QSPI flash (2 MiB): contacts and channels. XIAO and T-Echo only |
+| `ext.bin` | The external QSPI flash (2 MiB): contacts and channels. XIAO, SenseCAP Solar Node P1 and T-Echo only |
 | `board.txt` | The board, the chip, `device=` (the node's 16-digit USB serial) and what the bootloader said it was |
 | `.crc` | SHA-256 and size of each file |
 
@@ -503,6 +505,38 @@ battery output before you flash a node image.
   MeshCore sync word, so it will not hear the mesh. EmberMesh does not update it (ZephCore ships
   an updater). The bring-up image prints the version.
 - **Never write UICR.** The firmware does not, and you must not.
+
+## Seeed SenseCAP Solar Node P1 and Heltec T114 (untested)
+
+No one has run these images on hardware. Both boards are released, marked Untested, so expect bugs
+and please report what you find. Each has the five node roles plus `maint` and `wipe`; GPS is on
+every role but KISS. Flash with the full board name or the alias:
+
+```sh
+cargo xtask build solar-p1 repeater
+cargo xtask flash solar-p1 repeater --serial <SERIAL>
+cargo xtask build t114 repeater
+cargo xtask flash t114 repeater --serial <SERIAL>
+```
+
+- **SenseCAP Solar Node P1** (`seeed-sensecap-solar`). A XIAO nRF52840 core with an SX1262 and an
+  L76KB GPS on a solar carrier. Its bootloader is the XIAO's (S140 7.3.0, app base `0x27000`) and
+  reports the XIAO's identity (`Seeed XIAO nRF52840`, board id `nRF52840-SeeedXiao-v1`, drive
+  `XIAO-BOOT`), so the tools cannot tell it from a XIAO nRF52840: check the board name and
+  `--serial`. A XIAO image on the Solar Node (or the other way round) drives the wrong pins. Its
+  contacts and channels live on the XIAO's 2 MB QSPI flash, as in ZephCore, so an in-place upgrade
+  from ZephCore keeps them, and `backup` saves `ext.bin`. No Solar-specific bootloader id was found
+  in Seeed's or Adafruit's sources; if your unit reports one, please report it.
+- **Heltec Mesh Node T114** (`heltec-t114`). SoftDevice S140 6.1.1, app base `0x26000`, as on the
+  T1. Heltec's bootloader reports `HT-n5262` as its model and board id, and the drive is labelled
+  `HT-n5262`. The tools accept that id (and one that names the T114) and refuse the ids of the
+  T1 and the T096 (Heltec's T096 bootloader is `HT-n5262G`). The T114 runs headless: the TFT stays
+  off.
+- **From Meshtastic or another non-ZephCore firmware: flash the wipe image once, first**, as on the
+  [T1000-E](#seeed-t1000-e-untested): `seeed_sensecap_solar_WIPE-identity-and-contacts.uf2` or
+  `heltec_t114_WIPE-identity-and-contacts.uf2`.
+- **Never write UICR.** The firmware does not, and you must not. On the Solar Node this is why the
+  Grove I2C port (on the NFC pins) is not used.
 
 ## Heltec T096
 

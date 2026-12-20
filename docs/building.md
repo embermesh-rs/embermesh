@@ -111,7 +111,7 @@ This builds every shipped image, one `cargo build --release` per image, and writ
 | nRF54L15 | `<name>.elf`, `<name>.hex` (no UF2) | `cargo xtask flash` (or `tools/nrf54-flash.sh`) over SWD |
 | ESP32-S3 | `<name>.elf`, `<name>.bin`, `<name>-merged.bin`, in `fw-esp/out/`; also `<name>.ota` for the companion, repeater, room server, their `_uplink` images, the bridge repeaters and the observer | `cargo xtask flash` over USB. The `.ota` is for [OTA updates](ota.md#esp32-s3-boards-wifi-hotspot) |
 
-nRF52840 images (33):
+nRF52840 images (43):
 
 | Board | Images | App base |
 |---|---|---|
@@ -122,6 +122,8 @@ nRF52840 images (33):
 | RAK4631 WisBlock core | `rak4631_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | Heltec Mesh Node T096 | `heltec_t096_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | Seeed T1000-E (untested) | `seeed_t1000e_{repeater,companion,maint,wipe}`, and the dev-only `bringup_t1000e` | `0x27000` |
+| Seeed SenseCAP Solar Node P1 (untested) | `seeed_sensecap_solar_{repeater,companion,room_server,sensor,kiss}` | `0x27000` |
+| Heltec Mesh Node T114 (untested) | `heltec_t114_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 
 The RAK4631 images are built (also by `build all`) and released. They carry the
 `env-sensors` feature. The T1000-E's companion and repeater are built the same way and released,
@@ -131,6 +133,12 @@ its companion is the display-less one. `bringup_t1000e` is the first image to fl
 hardware: it checks the radio, GPS and battery and never transmits; it is dev only and never
 shipped. The Heltec T096 images have the T1's features (`display` on the companion,
 `gps` on every role but KISS) and size targets.
+
+The SenseCAP Solar Node P1 and Heltec T114 images are released, marked Untested, with the RAK4631's
+role set (their `maint` and `wipe` go into the tools bundle). The Solar Node's carry `qspi` (the
+XIAO's 2 MB flash holds `/ext`, as in ZephCore) and, but for KISS, `gps`; it uses the XIAO's
+bootloader layout. The T114's carry `gps` but for KISS and never `display`: the T114 is headless
+and its TFT stays off.
 
 The `repeater_bridge_rs232` images are the repeater with an RS232 bridge: see
 [bridges.md](bridges.md). They are enabled in the image table (`BRIDGE_RELEASED`) but not yet collected into releases: build them yourself.
@@ -270,7 +278,7 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask sign <file.ota>... [--key-file <path> \| --key-stdin]` | Sign ESP32-S3 OTA packages in place. See [OTA packages](#ota-packages). |
 | `cargo xtask ota-keygen <dir>` | Make an OTA signing key in `<dir>` and print its public key. |
 
-Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `heltec-t096` (`t096`), `rak3401-1w` (`rak`), `rak4631` (no alias: `rak` is the RAK3401), `seeed-t1000e` (`t1000e`), `lilygo-techo` (`techo`),
+Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `heltec-t096` (`t096`), `rak3401-1w` (`rak`), `rak4631` (no alias: `rak` is the RAK3401), `seeed-t1000e` (`t1000e`), `seeed-sensecap-solar` (`solar-p1`), `heltec-t114` (`t114`), `lilygo-techo` (`techo`),
 `xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`, `lilygo-tdeck` (`tdeck`). Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), the bridge repeaters
 `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow`
 (ESP32-S3 boards only), and the debug-only `bringup` and `p256-selftest`.
@@ -336,8 +344,8 @@ Two kinds of update package come out of a build. How to use them is in [ota.md](
 
 - **nRF52840: `<name>-ota.zip`.** A BLE DFU package for the Adafruit bootloader, made for every
   shipped nRF52840 image. It holds the application at the board's app base and the SoftDevice ID
-  of the board's bootloader: `0x0123` (S140 7.3.0) on the XIAO, `0x00B6` (S140 6.1.1) on the Heltec T1,
-  Heltec T096, T-Echo and RAK3401. The same input gives the same file.
+  of the board's bootloader: `0x0123` (S140 7.3.0) on the XIAO and SenseCAP Solar Node P1, `0x00B6` (S140 6.1.1) on the Heltec T1,
+  Heltec T096, Heltec T114, T-Echo and RAK3401. The same input gives the same file.
 - **ESP32-S3: `<name>.ota`.** A 160-byte header plus the app image, for the companion, repeater,
   room server and observer images. `build` writes it **unsigned**. A node built with a key refuses
   an unsigned package; sign it with `cargo xtask sign`.
@@ -415,14 +423,14 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `lr2021` | Radio: the LR2021 driver in place of the SX126x one. nRF54L15 only; set by `cargo xtask` for the `xiao54lr` images. | `xiao54lr` images |
 | `lr1110` | Radio: the LR1110 driver in place of the SX126x one. nRF52840 only; set by `cargo xtask` for the `seeed-t1000e` companion and repeater. | `seeed_t1000e_{companion,repeater}`, `bringup_t1000e` |
 | `nrf54l15` | Chip: nRF54L15 (no bootloader, SWD only, UARTE20 link, GRTC time driver). Build with `--no-default-features --target thumbv8m.main-none-eabihf`. | all nRF54L15 images |
-| `qspi` | Driver for the external QSPI flash (`/ext`). The build refuses a board that has the flash but not this feature. | XIAO and T-Echo only |
+| `qspi` | Driver for the external QSPI flash (`/ext`). The build refuses a board that has the flash but not this feature. | XIAO, SenseCAP Solar Node P1 and T-Echo only |
 | `stack-logs` | Log records from the BLE stack crates. | repeater, room server, sensor, KISS |
 | `quiet-logs` | Compile out every log record in release builds. | companions |
 | `info-logs` | Compile out DEBUG and TRACE records in release builds. | repeater, room server, sensor, KISS |
 | `verbose-logs` | Keep all records and the DEBUG level. Do not combine with `quiet-logs`. | only with `VERBOSE=1` |
 | `display` | Display driver and UI (Heltec T1 and T096 TFT). | `heltec_t1_companion`, `heltec_t096_companion`, `lilygo_techo_*` (repeater, companion) |
 | `epd` | The T-Echo's e-paper in place of the TFT. Implies `display`. | `lilygo_techo_repeater`, `lilygo_techo_companion` |
-| `gps` | GPS receiver driver and duty cycle. | T1, T096 and T-Echo images except KISS; `seeed_t1000e_{companion,repeater}` |
+| `gps` | GPS receiver driver and duty cycle. | T1, T096, T114, SenseCAP Solar Node P1 and T-Echo images except KISS; `seeed_t1000e_{companion,repeater}` |
 | `uart-companion` | nRF54L15 only: the companion also answers on the UART. | `-dev` images only |
 | `debug-awake` | A power-off ends in an awake loop so a probe can attach. | `-dev` images only |
 | `rtt` | nRF54L15 only: mirrors the log and the panic cause to RTT. | `-dev` images only |
