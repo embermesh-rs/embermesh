@@ -523,14 +523,16 @@ cargo xtask flash t114 repeater --serial <SERIAL>
   L76KB GPS on a solar carrier. Its bootloader is the XIAO's (S140 7.3.0, app base `0x27000`) and
   reports the XIAO's identity (`Seeed XIAO nRF52840`, board id `nRF52840-SeeedXiao-v1`, drive
   `XIAO-BOOT`), so the tools cannot tell it from a XIAO nRF52840: check the board name and
-  `--serial`. A XIAO image on the Solar Node (or the other way round) drives the wrong pins. Its
+  `--serial`. A XIAO image on the Solar Node (or the other way round) drives the wrong pins (a Solar image drives P0.02, the GNSS wakeup, high, which is the XIAO's
+  user button to GND), so `flash` and `backup` print a warning naming both boards. Its
   contacts and channels live on the XIAO's 2 MB QSPI flash, as in ZephCore, so an in-place upgrade
   from ZephCore keeps them, and `backup` saves `ext.bin`. No Solar-specific bootloader id was found
   in Seeed's or Adafruit's sources; if your unit reports one, please report it.
 - **Heltec Mesh Node T114** (`heltec-t114`). SoftDevice S140 6.1.1, app base `0x26000`, as on the
   T1. Heltec's bootloader reports `HT-n5262` as its model and board id, and the drive is labelled
   `HT-n5262`. The tools accept that id (and one that names the T114) and refuse the ids of the
-  T1 and the T096 (Heltec's T096 bootloader is `HT-n5262G`). The T114 runs headless: the TFT stays
+  T1 and the T096. `HT-n5262G` (Heltec's T096 id) is the T096's and is refused for the T114 and
+  the T1 even with `--allow-unknown-bootloader`. The T114 runs headless: the TFT stays
   off.
 - **From Meshtastic or another non-ZephCore firmware: flash the wipe image once, first**, as on the
   [T1000-E](#seeed-t1000-e-untested): `seeed_sensecap_solar_WIPE-identity-and-contacts.uf2` or

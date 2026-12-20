@@ -92,9 +92,11 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 /// `rak3401-1w` and `rak4631` share one bootloader identity (the stock RAK bootloader reports
 /// WisBlock RAK4631 on both), so a drive can never tell them apart: they have the same family
 /// words, and the caller's explicit board name and `--serial` are the only guard between them.
-/// `heltec-t1` and `heltec-t096` share the family word `heltec` (no T096 bootloader has been seen,
-/// so a plain Heltec id is accepted for both), but an id that names one of them is refused for
-/// the other ([`sibling_words`]).
+/// `heltec-t1` and `heltec-t096` share the family word `heltec` (a plain Heltec id is accepted for
+/// both), but an id that names one of them is refused for the other ([`sibling_words`]). The
+/// T096's Arduino variant id is `HT-n5262G` (Heltec_nRF52 `boards.txt`: `Mesh Node T096`); it is
+/// matched as a whole word ([`whole_ids`]), so it is the T096's and a hard refusal for the T114
+/// and the T1, whatever `--allow-unknown-bootloader` says.
 ///
 /// `xiao-nrf52840` and `seeed-t1000e` share the app base 0x27000 and the family word `seeed`: the
 /// Seeed-shipped T1000-E bootloader reads Model `Seeed T1000-E for Meshtastic`, Board-ID
@@ -109,8 +111,8 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 ///
 /// `heltec-t114`: Heltec's T114 bootloader (0.9.0) reads Model and Board-ID `HT-n5262`, with no
 /// `Heltec`. That id is matched as a whole word ([`whole_ids`]): Heltec's other nRF52840 boards
-/// carry ids that start with it (`HT-n5262G`, the T096's Arduino variant; `HT-n5262-e213`, the
-/// Mesh Pocket). The T114 does not share the `heltec` family word, so a T1 or T096 id is refused
+/// carry ids that start with it (`HT-n5262G`, the T096's, which is whole-word matched for the
+/// T096; `HT-n5262-e213`, the Mesh Pocket). The T114 does not share the `heltec` family word, so a T1 or T096 id is refused
 /// for it, and an id naming the T114 is refused for the T1 and the T096.
 const NRF52_BOARDS: [&str; 9] = [
     "xiao-nrf52840",
@@ -143,6 +145,7 @@ fn family_words(board: &str) -> &'static [&'static str] {
 fn whole_ids(board: &str) -> &'static [&'static str] {
     match board {
         "heltec-t114" => &["ht-n5262"],
+        "heltec-t096" => &["ht-n5262g"],
         _ => &[],
     }
 }
@@ -205,6 +208,26 @@ fn has_whole_word(text: &str, w: &str) -> bool {
             .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         starts && ends
     })
+}
+
+/// A warning for a board whose bootloader identity is shared with another board, so the drive
+/// cannot tell them apart: the XIAO nRF52840 and the SenseCAP Solar Node P1 (the RAK3401 and the
+/// RAK4631 are the other pair, and are covered in the docs). A Solar image drives P0.02 (GNSS
+/// wakeup) high, which is the XIAO's user button to GND; a XIAO image on a Solar Node drives the
+/// wrong pins. `None` for any other board.
+#[must_use]
+pub fn shared_bootloader_warning(board: &str) -> Option<String> {
+    let (this, other) = match board {
+        "seeed-sensecap-solar" => ("seeed-sensecap-solar (solar-p1)", "xiao-nrf52840"),
+        "xiao-nrf52840" => ("xiao-nrf52840", "seeed-sensecap-solar (solar-p1)"),
+        _ => return None,
+    };
+    Some(format!(
+        "{this} and {other} report the same bootloader identity, so this tool cannot tell which \
+         board is attached. A Solar Node image drives P0.02 (GNSS wakeup) high, which is the XIAO \
+         nRF52840's user button to GND. Make sure the attached board really is a {this}, and that \
+         --serial is its serial"
+    ))
 }
 
 /// Checks the bootloader's Model and Board-ID against the board. Vendor builds differ, so an
@@ -397,6 +420,21 @@ mod tests {
 
     fn bootloader_text() -> &'static str {
         "UF2 Bootloader 0.6.1 lib/nrfx (v2.0.0) lib/tinyusb\nModel: Seeed XIAO nRF52840 Sense\nBoard-ID: Seeed_XIAO_nRF52840_Sense\nSoftDevice: S140 version 6.1.1\nDate: Sep  2 2020\n"
+    }
+
+    #[test]
+    fn xiao_and_solar_warn_about_their_shared_bootloader_and_nothing_else_does() {
+        for (b, other) in [
+            ("seeed-sensecap-solar", "xiao-nrf52840"),
+            ("xiao-nrf52840", "solar-p1"),
+        ] {
+            let w = shared_bootloader_warning(b).unwrap();
+            assert!(w.contains(b) && w.contains(other), "{w}");
+            assert!(w.contains("P0.02"), "{w}");
+        }
+        for b in ["rak4631", "heltec-t114", "seeed-t1000e", "nope"] {
+            assert!(shared_bootloader_warning(b).is_none(), "{b}");
+        }
     }
 
     #[test]
@@ -645,12 +683,21 @@ mod tests {
             assert!(e.to_string().contains("heltec-t114"), "{other}: {e}");
         }
         // Heltec ids that only start with the T114's are not the T114's.
-        for near in ["HT-n5262G", "HT-n5262-e213", "HT-n52620", "xHT-n5262"] {
+        for near in ["HT-n5262-e213", "HT-n52620", "xHT-n5262"] {
             assert!(
                 !check_boot_info(&info("", near), "heltec-t114").unwrap(),
                 "{near}"
             );
         }
+        // The T096's `HT-n5262G` is a hard refusal for the T114 and the T1, and the T096's own.
+        for other in ["heltec-t114", "heltec-t1"] {
+            let e = check_boot_info(&info("HT-n5262G", "HT-n5262G"), other).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{other}");
+            assert!(e.to_string().contains("heltec-t096"), "{other}: {e}");
+        }
+        assert!(check_boot_info(&info("", "HT-n5262G"), "heltec-t096").unwrap());
+        // Not whole-word: not the T096's.
+        assert!(!check_boot_info(&info("", "HT-n5262GX"), "heltec-t096").unwrap());
         // `Heltec T114` is the T114's, though `heltec t1` (a T1 id) starts it.
         assert!(check_boot_info(&named, "heltec-t114").unwrap());
         // The T1's and the T096's ids, and a plain Heltec id (the T1 family), are refused for the
