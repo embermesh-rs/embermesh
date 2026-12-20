@@ -96,7 +96,8 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 /// both), but an id that names one of them is refused for the other ([`sibling_words`]). The
 /// T096's Arduino variant id is `HT-n5262G` (Heltec_nRF52 `boards.txt`: `Mesh Node T096`); it is
 /// matched as a whole word ([`whole_ids`]), so it is the T096's and a hard refusal for the T114
-/// and the T1, whatever `--allow-unknown-bootloader` says.
+/// and the T1, whatever `--allow-unknown-bootloader` says, even when the other field names the
+/// requested board (a whole id of another board always wins).
 ///
 /// `xiao-nrf52840` and `seeed-t1000e` share the app base 0x27000 and the family word `seeed`: the
 /// Seeed-shipped T1000-E bootloader reads Model `Seeed T1000-E for Meshtastic`, Board-ID
@@ -254,7 +255,15 @@ pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
         .iter()
         .find(|(words, _)| words.iter().any(|w| has_word(&text, w)))
         .map(|(_, b)| *b);
-    let other = match sibling {
+    // A whole id of another board (the T096's `HT-n5262G`, the T114's `HT-n5262`) is a hard
+    // refusal even when another field names this board: a drive that reports both is not this
+    // board's.
+    let whole_other = || {
+        NRF52_BOARDS
+            .into_iter()
+            .find(|b| *b != board && whole_ids(b).iter().any(|w| has_whole_word(&text, w)))
+    };
+    let other = match sibling.or_else(whole_other) {
         Some(b) => Some(b),
         None if hits(board) => return Ok(true),
         None => NRF52_BOARDS.into_iter().find(|b| *b != board && hits(b)),
@@ -696,6 +705,23 @@ mod tests {
             assert!(e.to_string().contains("heltec-t096"), "{other}: {e}");
         }
         assert!(check_boot_info(&info("", "HT-n5262G"), "heltec-t096").unwrap());
+        // A drive that mixes the T114's id with the T096's is refused for both, whichever field
+        // holds which.
+        for (model, id) in [
+            ("HT-n5262", "HT-n5262G"),
+            ("HT-n5262G", "HT-n5262"),
+            ("Heltec T114", "HT-n5262G"),
+            ("T114", "HT-n5262G"),
+        ] {
+            let e = check_boot_info(&info(model, id), "heltec-t114").unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{model} {id}");
+            assert!(e.to_string().contains("heltec-t096"), "{model} {id}: {e}");
+        }
+        for (model, id) in [("HT-n5262G", "HT-n5262"), ("HT-n5262", "HT-n5262G")] {
+            let e = check_boot_info(&info(model, id), "heltec-t096").unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{model} {id}");
+            assert!(e.to_string().contains("heltec-t114"), "{model} {id}: {e}");
+        }
         // Not whole-word: not the T096's.
         assert!(!check_boot_info(&info("", "HT-n5262GX"), "heltec-t096").unwrap());
         // `Heltec T114` is the T114's, though `heltec t1` (a T1 id) starts it.
