@@ -2055,6 +2055,45 @@ fn gps_fix_sets_the_clock_and_reanchors_the_replay_floor() {
 }
 
 #[test]
+fn a_gps_time_on_an_unset_clock_leaves_the_replay_floor_until_vouched_for() {
+    use crate::gps::GpsFix;
+    use crate::gps::guard::GpsGuard;
+    let gps_time = 1_795_000_000u32;
+    let mut n = Node::new(23);
+    fake_gps(&mut n).available.set(true);
+    n.role.zc.inner_mut().timesync =
+        crate::ext::timesync::MeshTimeSync::new(false).with_build_epoch(1_790_000_000);
+    // A guard with a trusted fix at 4 s.
+    let mut g = GpsGuard::new(0, 1000);
+    for i in 0..5u32 {
+        g.check_fix(47.5, 19.05, 8, 12, gps_time - 4 + i, i * 1000);
+    }
+    *fake_gps(&mut n).guard.borrow_mut() = Some(g);
+    // The clock is unset: the GPS sets it, but the admin replay floor stays unanchored.
+    n.rig.rtc = ManualRtc(0);
+    let fix = |at_ms| GpsFix {
+        lat_ndeg: 47_500_000_000,
+        lon_ndeg: 19_050_000_000,
+        utc: Some(gps_time),
+        at_ms,
+        ..GpsFix::default()
+    };
+    fake_gps(&mut n).fix.set(Some(fix(4_000)));
+    n.step(4_000);
+    assert_eq!(n.rig.rtc.0, gps_time);
+    assert_eq!(n.role.zc.inner_mut().anchor.floor(gps_time, 4_000), 0);
+    // Set by hand (the operator agrees): the next GPS time anchors it.
+    crate::gps::note_clock_set(&n.rig.board, meshcore::time::TimeSource::Manual);
+    n.role.zc.inner_mut().anchor = Default::default();
+    fake_gps(&mut n).fix.set(Some(fix(4_500)));
+    n.step(4_500);
+    assert_eq!(
+        n.role.zc.inner_mut().anchor.floor(gps_time, 4_500),
+        gps_time - meshcore::acl::REPLAY_WINDOW_SECS
+    );
+}
+
+#[test]
 fn gps_commands_reach_the_receiver() {
     use crate::cli::{GpsInfo, GpsState};
     let mut n = Node::new(22);

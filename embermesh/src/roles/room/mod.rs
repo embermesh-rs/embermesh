@@ -325,17 +325,22 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
     /// trusted source: it re-anchors the admin replay floor and arms the mesh time sync's
     /// suppression, like a manual set) and becomes the live position; the switch goes to the prefs.
     fn gps_step(&mut self, sys: &mut Sys<'_>) {
-        let p = crate::gps::poll(sys, self.zc.inner().timesync.build_epoch());
+        let p = crate::gps::poll(sys, &self.zc.inner().timesync);
         let now_ms = sys.env.ms.millis();
         let h = self.zc.inner_mut();
         if let Some(f) = p.fix {
             h.live_lat = f.lat;
             h.live_lon = f.lon;
             if let Some(t) = f.clock {
-                h.anchor.set(t, now_ms);
-                // An earlier time is slewed to: what is signed never goes back with it.
-                h.sign_anchor.set_slewed(t, now_ms, f.step_secs < 0);
-                h.timesync.note_manual_sync(now_ms);
+                // A time set on an unset clock and not vouched for yet (`AppliedFix::vouched`)
+                // moves neither the admin replay floor nor what is signed, and leaves the mesh
+                // time sync free to correct it.
+                if f.vouched {
+                    h.anchor.set(t, now_ms);
+                    // An earlier time is slewed to: what is signed never goes back with it.
+                    h.sign_anchor.set_slewed(t, now_ms, f.step_secs < 0);
+                    h.timesync.note_manual_sync(now_ms);
+                }
                 // As the mesh time sync does: a real forward step moves the clock-anchored
                 // bookkeeping with it. A second of drift does not (it would reset the login
                 // limiters), and an earlier time is slewed to, so the clock does not jump.

@@ -709,13 +709,25 @@ impl GpsLink for GpsHandle {
             Some(s.guard.judge_queued_time(approved, gps_time, clock, now_ms))
         })
     }
-    fn note_gps_time(&self, j: Option<TimeJudgement>, taken: bool, now_ms: u32) {
+    fn note_gps_time(
+        &self,
+        j: Option<TimeJudgement>,
+        taken: bool,
+        corroborated: bool,
+        now_ms: u32,
+    ) -> bool {
         with(|s| {
             if let Some(j) = j {
                 s.guard.record_time(j, now_ms);
             }
-            note_time(s, taken, now_ms);
-        });
+            if corroborated {
+                s.guard.vouch_time();
+            }
+            let vouched = s.guard.is_time_vouched();
+            // A time not vouched for does not hold off the phone's, which may vouch for it.
+            note_time(s, taken && vouched, now_ms);
+            vouched
+        })
     }
     fn guard_accept_alert(&self, clock: u32, now_ms: u32, build_epoch: u32) -> AlertAccept {
         let r = with(|s| accept_alert(s, clock, now_ms, build_epoch));
@@ -1506,6 +1518,18 @@ mod tests {
         with(|s| s.synced_at = Some(1_000));
         assert!(h.time_synced(1_000 + SYNCED_MS - 1));
         assert!(!h.time_synced(1_000 + SYNCED_MS));
+        // A GPS time set on an unset clock is not vouched for: a phone may still set the
+        // clock, until the mesh agrees (or the clock is set by hand).
+        with(|s| {
+            s.guard.set_enabled(false);
+            s.guard.set_build_epoch(1_790_000_000);
+        });
+        let unset = with(|s| s.guard.judge_time(1_800_000_000, 0, 0));
+        assert!(!h.note_gps_time(Some(unset), true, false, 2_000));
+        assert!(!h.time_synced(2_000));
+        assert!(h.note_gps_time(None, true, true, 2_000));
+        assert!(h.time_synced(2_000));
+        with(|s| s.guard.set_enabled(true));
         // The UI's switch is reported once.
         ui_switch(false);
         assert!(!h.enabled());

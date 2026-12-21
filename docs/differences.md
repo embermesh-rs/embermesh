@@ -551,9 +551,10 @@ against ZephCore built with the guard. Stock MeshCore has nothing like it.
 - **The clock.** A GPS time is taken only between the build date minus one day and ten years
   after that. While the clock itself is outside that window (unset, after a power loss without a
   battery-backed clock), any time in the window is taken: the 10-minute limit does not apply
-  then, as in ZephCore, so do not count on it to hold off a bad GPS before the clock is set. Once
-  the clock is in the window, a GPS time is taken at most 10 minutes from it the first time, and
-  after that only within the drift since the last GPS set (5 s plus 100 ppm). EmberMesh also never sets the clock to a time
+  then, as in ZephCore, so do not count on it to hold off a bad GPS before the clock is set (see
+  the next point for what EmberMesh does instead). Once the clock is in the window, a GPS time is
+  taken at most 10 minutes from it the first time, and after that only within the drift since
+  the last GPS set (5 s plus 100 ppm). EmberMesh also never sets the clock to a time
   before the build day itself (as for `time` and the app), and checks that first: a GPS time in
   the day before the build day is not taken and the guard does not see it (ZephCore takes it and
   anchors its drift check on it). When the GPS keeps the same refused offset (within a minute) for
@@ -566,6 +567,24 @@ against ZephCore built with the guard. Stock MeshCore has nothing like it.
   the GPS blocks a phone's time sync only once the clock has really taken a GPS time, as
   ZephCore's `gps_time_synced`. The guard records a time it accepted (its drift anchor, `time ok`)
   only once the clock has taken it.
+- **A GPS time set on an unset clock is not trusted until confirmed.** It sets the clock (the
+  screen, `clock` and the timestamps the node sends show it), but a repeater, room server or
+  sensor does not anchor its admin replay floor to it, the uplink does not sign with it, the mesh
+  time sync is not held off (it may correct the clock), the phone may still set the clock, and a
+  companion's v-contact waits. It is confirmed by a manual set (`time`, `clock sync`, the app's
+  time), by `gps guard accept`, or by the mesh time sync: a consensus of at least six tenured
+  senders within 10 minutes of the GPS time, checked each time the GPS sets the clock. Later GPS
+  times that agree with the clock it set confirm nothing. ZephCore trusts the first GPS time on
+  an unset clock at once, so a spoofed GPS could push the replay floor years ahead. This holds
+  with `gps guard off` too; no CLI reply changes.
+- **The drift is also counted from a fixed point.** ZephCore restarts the 5 s plus 100 ppm budget
+  at every GPS time it takes, so GPS times a few seconds off each could walk the clock away by
+  minutes an hour. EmberMesh also checks each GPS time against the first one taken after a manual
+  set or `gps guard accept` (the time set, not what a clock slewing back to it shows), carried
+  forward by the uptime: it must lie within 5 s plus 100 ppm of the time since then. The point
+  moves on to the time then taken after a day, or when a GPS time is more than 10 minutes plus
+  the budget off it (the point is stale: the millisecond clock wrapped, which no walk can reach).
+  A refusal reads as ZephCore's, `rej step <s>s` with the step from the clock.
 - **A manual clock set resets the drift check.** `time`, `clock sync` and the app's time let the
   next GPS time move the clock by up to 10 minutes again. The mesh time sync does not, so whoever
   can nudge the mesh time cannot reopen that window. ZephCore 1.19.1 resets it through

@@ -25,7 +25,14 @@
 //! * a fix counts towards [`STABLE_FIXES`] only [`STABLE_MIN_MS`] after the last one that did,
 //!   so a burst of fixes with made-up timestamps cannot make a position trusted in one second;
 //! * a GPS time is judged ([`GpsGuard::judge_time`]) without changing anything, and the verdict
-//!   is recorded ([`GpsGuard::record_time`]) once the clock really took it.
+//!   is recorded ([`GpsGuard::record_time`]) once the clock really took it;
+//! * the drift budget is also checked against a fixed anchor (the first GPS time taken after a
+//!   manual set or an accepted alert, kept up to [`WALK_ANCHOR_MS`]), so GPS times that each
+//!   step within the drift allowed since the last one cannot walk the clock away a few seconds
+//!   at a time (ZephCore re-anchors on every accepted time);
+//! * a GPS time taken while the clock was unset (outside the plausible window) is not vouched
+//!   for ([`GpsGuard::is_time_vouched`]) until the clock is set by hand or the mesh agrees with
+//!   it: the roles then do not anchor their replay floor or what they sign to it.
 
 use core::fmt::{self, Write};
 
@@ -57,6 +64,9 @@ pub const TRUSTED_MS: u32 = 5000;
 pub const FENCE_MAX_M: u32 = 20_000_000;
 /// The fence when the prefs hold none (`CONFIG_ZEPHCORE_GPS_GUARD_FENCE_M`).
 pub const DEFAULT_FENCE_M: u32 = 1000;
+/// The drift anchor of the walk check moves to the time then taken once it is this old,
+/// milliseconds (a day: the 32-bit millisecond clock wraps after 49 days).
+pub const WALK_ANCHOR_MS: u32 = 86_400_000;
 /// The HDOP of a fix that reported none (`GPS_GUARD_HDOP_UNKNOWN`).
 pub const HDOP_UNKNOWN: u8 = 255;
 /// A fix counts towards [`STABLE_FIXES`] only this long, milliseconds, after the last one that
@@ -160,8 +170,12 @@ enum TimeStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeJudgement {
     kind: Judged,
+    /// The clock was outside the plausible window (unset): a time taken is not vouched for.
+    unset: bool,
     /// Taken: GPS minus clock, seconds. Refused: the step that was too large, or 0.
     secs: i32,
+    /// The GPS time judged.
+    time: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +233,13 @@ pub struct GpsGuard {
     time_status: TimeStatus,
     time_accepted: bool,
     last_time_accept_ms: u32,
+    /// The walk check's anchor: a GPS time taken (the clock's target, not what a slewing clock
+    /// shows) and when, milliseconds; `walk_anchored` false for none.
+    walk_anchored: bool,
+    walk_time: u32,
+    walk_ms: u32,
+    /// The clock holds a GPS time taken while it was unset, not yet vouched for.
+    unvouched: bool,
     time_disagree: bool,
     time_disagree_offset: i32,
     time_disagree_since_ms: u32,
@@ -261,6 +282,10 @@ impl GpsGuard {
             time_status: TimeStatus::None,
             time_accepted: false,
             last_time_accept_ms: 0,
+            walk_anchored: false,
+            walk_time: 0,
+            walk_ms: 0,
+            unvouched: false,
             time_disagree: false,
             time_disagree_offset: 0,
             time_disagree_since_ms: 0,
@@ -312,6 +337,7 @@ impl GpsGuard {
         self.have_trusted = false;
         self.stable_count = 0;
         self.time_accepted = false;
+        self.walk_anchored = false;
         self.time_disagree = false;
         self.time_alert = false;
         self.fix_status = FixStatus::None;
@@ -492,52 +518,72 @@ impl GpsGuard {
     /// take once the clock has taken it.
     pub fn judge_time(&self, gps_time: u32, clock_time: u32, now_ms: u32) -> TimeJudgement {
         let offset = gps_time.wrapping_sub(clock_time) as i32;
+        let unset = !self.plausible(clock_time);
+        let judged = |kind, secs| TimeJudgement {
+            kind,
+            unset,
+            secs,
+            time: gps_time,
+        };
         if !self.enabled {
-            return TimeJudgement {
-                kind: Judged::Off,
-                secs: offset,
-            };
+            return judged(Judged::Off, offset);
         }
         let mut step = 0i32;
         let why = if !self.trusted_fix_is_current(now_ms) {
             Some(TimeWhy::NoFix)
-        } else if gps_time < self.min_epoch() || gps_time > self.max_epoch() {
+        } else if !self.plausible(gps_time) {
             Some(TimeWhy::Range)
-        } else if clock_time >= self.min_epoch() && clock_time <= self.max_epoch() {
+        } else if !unset {
             // A clock outside the plausible window counts as unset: GPS sets it.
             step = offset;
             let limit = if self.time_accepted {
-                let elapsed_s = u64::from(now_ms.wrapping_sub(self.last_time_accept_ms) / 1000);
-                let drift = TIME_DRIFT_BASE + elapsed_s * TIME_DRIFT_PPM / 1_000_000;
-                if drift < TIME_MAX_STEP as u64 {
-                    drift as i32
-                } else {
-                    TIME_MAX_STEP
-                }
+                drift_limit(now_ms.wrapping_sub(self.last_time_accept_ms))
             } else {
                 TIME_MAX_STEP
             };
-            (step > limit || step < -limit).then_some(TimeWhy::Step)
+            let walked = self.walk_beyond(gps_time, now_ms);
+            (step > limit || step < -limit || walked).then_some(TimeWhy::Step)
         } else {
             None
         };
         match why {
-            None => TimeJudgement {
-                kind: Judged::Take,
-                secs: offset,
-            },
-            Some(why) => TimeJudgement {
-                kind: Judged::Refuse(why),
-                secs: step,
-            },
+            None => judged(Judged::Take, offset),
+            Some(why) => judged(Judged::Refuse(why), step),
         }
+    }
+
+    /// `t` lies in the plausible window, [`min_epoch`](Self::min_epoch) to
+    /// [`max_epoch`](Self::max_epoch).
+    fn plausible(&self, t: u32) -> bool {
+        t >= self.min_epoch() && t <= self.max_epoch()
+    }
+
+    /// How far `gps_time` is from the walk anchor carried forward to `now_ms`, seconds, and the
+    /// drift allowed over that time; `None` with no anchor.
+    fn walk(&self, gps_time: u32, now_ms: u32) -> Option<(i32, i32)> {
+        let since = now_ms.wrapping_sub(self.walk_ms);
+        self.walk_anchored.then(|| {
+            let expected = self.walk_time.wrapping_add(since / 1000);
+            (gps_time.wrapping_sub(expected) as i32, drift_limit(since))
+        })
+    }
+
+    /// `gps_time` has walked off the anchor by more than the drift allowed since it. Further off
+    /// than another [`TIME_MAX_STEP`] cannot be a walk (each step was checked): the anchor is
+    /// stale (the millisecond clock wrapped while no GPS time came), and it is not held against
+    /// the time; recording it re-anchors.
+    fn walk_beyond(&self, gps_time: u32, now_ms: u32) -> bool {
+        self.walk(gps_time, now_ms).is_some_and(|(off, limit)| {
+            let off = off.unsigned_abs();
+            off > limit.unsigned_abs() && off <= (limit + TIME_MAX_STEP).unsigned_abs()
+        })
     }
 
     /// Records a judgement: a refusal (its status and the disagreement that may raise the
     /// alert), or a time the clock took (the drift anchor; any alert is over).
     pub fn record_time(&mut self, j: TimeJudgement, now_ms: u32) {
         match j.kind {
-            Judged::Off => {}
+            Judged::Off => self.unvouched |= j.unset,
             Judged::Refuse(why) => {
                 self.time_status = TimeStatus::Rejected(why, j.secs);
                 if j.secs != 0 {
@@ -555,15 +601,44 @@ impl GpsGuard {
                 self.time_alert = false;
                 self.time_accepted = true;
                 self.last_time_accept_ms = now_ms;
+                // The walk anchor stays, unless there is none, it is a day old, the time was
+                // taken without the walk check (the clock was unset, or the anchor stale) or the
+                // operator accepted it.
+                let keep = j.kind == Judged::Take
+                    && now_ms.wrapping_sub(self.walk_ms) < WALK_ANCHOR_MS
+                    && self
+                        .walk(j.time, now_ms)
+                        .is_some_and(|(off, limit)| off.unsigned_abs() <= limit.unsigned_abs());
+                if !keep {
+                    self.walk_anchored = true;
+                    self.walk_time = j.time;
+                    self.walk_ms = now_ms;
+                }
+                // A time set on an unset clock waits to be vouched for; the operator's is.
+                self.unvouched = j.kind == Judged::Take && (j.unset || self.unvouched);
             }
         }
     }
 
-    /// Another source set the clock: the drift anchor and any alert go.
+    /// Another source set the clock: the drift anchors and any alert go, and the clock is
+    /// vouched for.
     pub fn clock_set_manually(&mut self) {
         self.time_accepted = false;
+        self.walk_anchored = false;
+        self.unvouched = false;
         self.time_disagree = false;
         self.time_alert = false;
+    }
+
+    /// The mesh agrees with the GPS time the clock took: it is vouched for.
+    pub fn vouch_time(&mut self) {
+        self.unvouched = false;
+    }
+
+    /// The clock's GPS time is vouched for: no GPS time was taken while it was unset since it
+    /// was last set by hand, an alert accepted or the mesh agreed ([`vouch_time`](Self::vouch_time)).
+    pub const fn is_time_vouched(&self) -> bool {
+        !self.unvouched
     }
 
     /// The operator confirms the alerted GPS time; `offset` is GPS minus clock. True: the caller
@@ -610,12 +685,14 @@ impl GpsGuard {
         if !(-ALERT_TOLERANCE..=ALERT_TOLERANCE).contains(&diff) {
             return None;
         }
-        if gps_time < self.min_epoch() || gps_time > self.max_epoch() {
+        if !self.plausible(gps_time) {
             return None;
         }
         Some(TimeJudgement {
             kind: Judged::TakeManual,
+            unset: false,
             secs: offset,
+            time: gps_time,
         })
     }
 
@@ -660,6 +737,17 @@ impl GpsGuard {
             )?;
         }
         Ok(())
+    }
+}
+
+/// The drift allowed `elapsed_ms` after a sync, seconds: [`TIME_DRIFT_BASE`] plus
+/// [`TIME_DRIFT_PPM`], at most [`TIME_MAX_STEP`].
+fn drift_limit(elapsed_ms: u32) -> i32 {
+    let drift = TIME_DRIFT_BASE + u64::from(elapsed_ms / 1000) * TIME_DRIFT_PPM / 1_000_000;
+    if drift < TIME_MAX_STEP as u64 {
+        drift as i32
+    } else {
+        TIME_MAX_STEP
     }
 }
 
@@ -1158,15 +1246,145 @@ mod tests {
         assert_eq!(status(&g, now), "ok 8sat time rej step 3600s");
         g.record_time(take, now);
         assert_eq!(status(&g, now), "ok 8sat time ok +30s");
-        // Off: a judgement to take, and nothing to record.
+        // Off: a judgement to take, and nothing to record but a time set on an unset clock,
+        // which is not vouched for even with the guard off.
         let mut off = GpsGuard::new(BUILD, 1000);
         off.set_enabled(false);
-        let j = off.judge_time(1, 2, 3);
+        let j = off.judge_time(T0, T0 - 1, 3);
         let before = off;
         off.record_time(j, 3);
         assert!(j.is_take() && off == before);
+        let j = off.judge_time(1, 2, 3);
+        off.record_time(j, 3);
+        assert!(j.is_take() && !off.is_time_vouched());
         // The alerted time: judged, then recorded as `ok manual`.
         assert_eq!(g.judge_alerted_time(3600, t, now), None);
+    }
+
+    /// One more fix a second after the last, at the same place: the trusted fix stays current.
+    fn tick(g: &mut GpsGuard, now: &mut u32, t: &mut u32, secs: u32) {
+        *now = now.wrapping_add(secs * 1000);
+        *t = t.wrapping_add(secs);
+        assert_eq!(g.check_fix(LAT, LON, 8, 12, *t, *now), Verdict::Trusted);
+    }
+
+    #[test]
+    fn a_walk_of_a_few_seconds_a_fix_is_refused() {
+        let mut g = GpsGuard::new(BUILD, 1000);
+        let (mut now, mut t) = (1000u32, T0);
+        settle(&mut g, &mut now, &mut t);
+        tick(&mut g, &mut now, &mut t, 1);
+        // The first time anchors both budgets; the clock then shows what it took.
+        assert!(g.accept_time(t, t, now));
+        let mut clock = t;
+        // A minute later each GPS time is 5 s ahead of the clock: within the 5 s plus 100 ppm
+        // since the last sync (ZephCore takes every one, 5 s a minute, 300 s an hour), but only
+        // the first is within the drift since the anchor.
+        tick(&mut g, &mut now, &mut t, 60);
+        clock += 60;
+        assert!(g.accept_time(t + 5, clock, now));
+        clock = t + 5;
+        assert_eq!(status(&g, now), "ok 8sat time ok +5s");
+        for _ in 0..10 {
+            tick(&mut g, &mut now, &mut t, 60);
+            clock += 60;
+            let walked = t + 5 + (clock - t);
+            assert!(!g.accept_time(walked, clock, now));
+            assert_eq!(status(&g, now), "ok 8sat time rej step 5s");
+        }
+        // The true time is taken again.
+        tick(&mut g, &mut now, &mut t, 60);
+        clock += 60;
+        assert!(g.accept_time(t, clock, now));
+        // A manual set starts a new anchor: the next 5 s step is taken.
+        g.clock_set_manually();
+        assert!(g.accept_time(t, t, now));
+        tick(&mut g, &mut now, &mut t, 60);
+        assert!(g.accept_time(t + 5, t, now));
+    }
+
+    #[test]
+    fn a_backward_slew_is_no_walk() {
+        // The clock runs 30 s ahead; GPS sets it back, and it slews there (1 s in 12) instead
+        // of stepping. The walk anchor is the time taken, not what the slewing clock shows.
+        let mut g = GpsGuard::new(BUILD, 1000);
+        let (mut now, mut t) = (1000u32, T0);
+        settle(&mut g, &mut now, &mut t);
+        tick(&mut g, &mut now, &mut t, 1);
+        let mut clock = crate::clock::ClockSlew::new();
+        let up = |now: u32| u64::from(now);
+        clock.step(u64::from(t + 30) * 1000, up(now));
+        let shown = |c: &crate::clock::ClockSlew, now: u32| (c.now_ms(up(now)) / 1000) as u32;
+        assert!(g.accept_time(t, shown(&clock, now), now));
+        assert!(clock.set(t, up(now), true));
+        // While the lead lasts, the step from the clock shown is ZephCore's check: refused
+        // until the clock is within 5 s, which the slew needs about 5 minutes for.
+        let mut taken = 0;
+        for _ in 0..60 {
+            tick(&mut g, &mut now, &mut t, 10);
+            if g.accept_time(t, shown(&clock, now), now) {
+                clock.set(t, up(now), true);
+                taken += 1;
+            }
+        }
+        // After the slew every honest time is taken: none is held against the time shown when
+        // the anchor was set.
+        assert!(taken >= 25, "{taken}");
+        for _ in 0..60 {
+            tick(&mut g, &mut now, &mut t, 60);
+            assert!(
+                g.accept_time(t, shown(&clock, now), now),
+                "{}",
+                status(&g, now)
+            );
+            clock.set(t, up(now), true);
+        }
+    }
+
+    #[test]
+    fn the_walk_anchor_moves_on_after_a_day_and_when_stale() {
+        let mut g = GpsGuard::new(BUILD, 1000);
+        let (mut now, mut t) = (1000u32, T0);
+        settle(&mut g, &mut now, &mut t);
+        tick(&mut g, &mut now, &mut t, 1);
+        assert!(g.accept_time(t, t, now));
+        // A day on, 9 s of real drift is within 5 s + 8.64 s: taken, and the anchor moves.
+        tick(&mut g, &mut now, &mut t, 86_400);
+        assert!(g.accept_time(t, t - 9, now));
+        tick(&mut g, &mut now, &mut t, 60);
+        assert!(g.accept_time(t + 5, t, now));
+        // The anchor far off (the millisecond clock wrapped without a GPS time): not a walk.
+        let mut g2 = g;
+        g2.walk_time = g2.walk_time.wrapping_sub(5000);
+        tick(&mut g2, &mut now, &mut t, 1);
+        assert!(g2.accept_time(t + 5, t + 5, now));
+        tick(&mut g2, &mut now, &mut t, 60);
+        assert!(!g2.accept_time(t + 15, t + 5, now));
+    }
+
+    #[test]
+    fn a_time_set_on_an_unset_clock_waits_to_be_vouched_for() {
+        let mut g = GpsGuard::new(BUILD, 1000);
+        let (mut now, mut t) = (1000u32, T0);
+        settle(&mut g, &mut now, &mut t);
+        tick(&mut g, &mut now, &mut t, 1);
+        assert!(g.is_time_vouched());
+        // Any time in the window sets an unset clock: no step limit, as in ZephCore.
+        assert!(g.accept_time(t + 86_400 * 365, 0, now));
+        assert!(!g.is_time_vouched());
+        let year_on = t + 86_400 * 365;
+        assert_eq!(status(&g, now), std::format!("ok 8sat time ok +{year_on}s"));
+        // A later GPS time judged against that clock does not vouch for it.
+        tick(&mut g, &mut now, &mut t, 1);
+        assert!(g.accept_time(t + 86_400 * 365, t + 86_400 * 365 - 1, now));
+        assert!(!g.is_time_vouched());
+        // The mesh agrees, or the clock is set by hand: vouched for.
+        g.vouch_time();
+        assert!(g.is_time_vouched());
+        assert!(g.accept_time(t, 1, now));
+        assert!(!g.is_time_vouched());
+        g.clock_set_manually();
+        assert!(g.is_time_vouched());
     }
 
     #[test]

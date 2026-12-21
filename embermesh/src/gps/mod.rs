@@ -132,10 +132,20 @@ pub trait GpsLink {
         approved
     }
     /// What became of a validated fix's GPS time ([`poll`]), called when the clock took it
-    /// (`taken`; a phone's time sync is then ignored for a while) or the GPS guard refused it
-    /// (a phone's time sync is taken again). The guard's judgement `j`, if any, is recorded in
-    /// the guard: a refusal, or the time the clock took (the drift anchor).
-    fn note_gps_time(&self, _j: Option<TimeJudgement>, _taken: bool, _now_ms: u32) {}
+    /// (`taken`) or the GPS guard refused it (a phone's time sync is taken again). The guard's
+    /// judgement `j`, if any, is recorded in the guard: a refusal, or the time the clock took
+    /// (the drift anchors). `corroborated`: the mesh agrees with the time taken, which vouches
+    /// for it. Returns whether the clock's GPS time is vouched for
+    /// ([`GpsGuard::is_time_vouched`]); only then is a phone's time sync ignored for a while.
+    fn note_gps_time(
+        &self,
+        _j: Option<TimeJudgement>,
+        _taken: bool,
+        _corroborated: bool,
+        _now_ms: u32,
+    ) -> bool {
+        true
+    }
     /// `gps guard accept`: judges the alerted GPS time of the current trusted fix. On
     /// [`AlertAccept::Accepted`] that fix is pending again, [`approved`](GpsFix::approved), for
     /// the role's next [`poll`] to set the clock and record it in the guard.
@@ -213,11 +223,22 @@ pub struct AppliedFix {
     /// stepped forward by that much. Negative: the clock slews back, and has not moved yet.
     /// 0 without `clock`.
     pub step_secs: i64,
+    /// The clock's GPS time is vouched for (false without `clock`): it was not set on an unset
+    /// clock, or since then
+    /// a manual set, an accepted alert or the mesh agreed with it. Until then a role keeps it
+    /// out of its replay floor and what it signs, and does not hold off the mesh time sync.
+    pub vouched: bool,
 }
 
+/// The mesh vouches for a GPS time set on an unset clock when its consensus lies within this
+/// many seconds of it (the GPS guard's own first step, 10 minutes).
+pub const VOUCH_TOL_SECS: u32 = 600;
+
 /// Takes the pending fix and the device's switch from the board's GPS, if there is one. A fix with
-/// a plausible UTC (not before [`MIN_GPS_UTC`] or `build_epoch`, the firmware's build day) sets the wall clock with [`TimeSource::Gps`].
-pub fn poll(sys: &mut Sys<'_>, build_epoch: u32) -> GpsPoll {
+/// a plausible UTC (not before [`MIN_GPS_UTC`] or the firmware's build day, `ts`'s) sets the
+/// wall clock with [`TimeSource::Gps`]; the mesh time sync `ts` may vouch for it.
+pub fn poll(sys: &mut Sys<'_>, ts: &crate::ext::timesync::MeshTimeSync) -> GpsPoll {
+    let build_epoch = ts.build_epoch();
     let Some(g) = sys.board.gps() else {
         return GpsPoll::default();
     };
@@ -255,15 +276,21 @@ pub fn poll(sys: &mut Sys<'_>, build_epoch: u32) -> GpsPoll {
             // shows it only once the slew is done.
             .map(|()| t)
     });
-    if clock.is_some() || refused {
-        g.note_gps_time(judgement, clock.is_some(), now_ms);
-    }
+    // A time set on an unset clock is vouched for once the mesh agrees with it.
+    #[cfg(any(test, feature = "gps-guard"))]
+    let corroborated = clock.is_some_and(|t| ts.corroborates(now_ms, t, VOUCH_TOL_SECS));
+    #[cfg(not(any(test, feature = "gps-guard")))]
+    let corroborated = false;
+    let noted = (clock.is_some() || refused)
+        && g.note_gps_time(judgement, clock.is_some(), corroborated, now_ms);
+    let vouched = noted && clock.is_some();
     GpsPoll {
         fix: Some(AppliedFix {
             lat: f.lat_ndeg as f64 / 1e9,
             lon: f.lon_ndeg as f64 / 1e9,
             clock,
             step_secs: clock.map_or(0, |c| i64::from(c) - i64::from(before)),
+            vouched,
         }),
         toggled,
     }
@@ -514,6 +541,9 @@ mod tests {
 
     const BUILD: u32 = 1_790_000_000;
     const T: u32 = BUILD + 86_400;
+    /// A mesh time sync for firmware built on `BUILD`, that has heard nobody.
+    const TS: crate::ext::timesync::MeshTimeSync =
+        crate::ext::timesync::MeshTimeSync::new(false).with_build_epoch(BUILD);
     const NOW: u32 = 10_000;
 
     fn gps(rig: &crate::testkit::Rig) -> &crate::testkit::FakeGps {
@@ -542,7 +572,7 @@ mod tests {
     }
 
     fn polled_clock(rig: &mut crate::testkit::Rig) -> Option<u32> {
-        poll(&mut rig.sys(), BUILD).fix.and_then(|f| f.clock)
+        poll(&mut rig.sys(), &TS).fix.and_then(|f| f.clock)
     }
 
     #[test]
@@ -552,7 +582,7 @@ mod tests {
         // An hour ahead of a plausible clock: refused, the clock stays, the position is taken,
         // and a phone may set the clock again.
         pending(&rig, T + 3600, None);
-        let p = poll(&mut rig.sys(), BUILD);
+        let p = poll(&mut rig.sys(), &TS);
         let fix = p.fix.expect("fix");
         assert_eq!((fix.lat, fix.clock), (47.5, None));
         assert_eq!(rig.rtc.0, T);
@@ -624,7 +654,7 @@ mod tests {
             board,
             radio,
         };
-        assert_eq!(poll(&mut sys, BUILD).fix.and_then(|f| f.clock), None);
+        assert_eq!(poll(&mut sys, &TS).fix.and_then(|f| f.clock), None);
         assert_eq!(guard(&rig), before);
         assert!(!gps(&rig).synced.get());
     }
@@ -687,6 +717,59 @@ mod tests {
         assert_eq!(status_later(&rig), "ok 8sat time ok +10s");
     }
 
+    /// A mesh time sync for `BUILD` that has heard six tenured senders agreeing with `t` at
+    /// `NOW` (two adverts each, an hour apart, the last 100 s ago).
+    fn mesh_agreeing_with(t: u32) -> crate::ext::timesync::MeshTimeSync {
+        let mut ts = TS;
+        for (back_s, back_ms) in [(3700, 3_700_000), (100, 100_000)] {
+            for i in 1..=6u8 {
+                ts.note_advert(&[i; 32], t - back_s, 0, NOW.wrapping_sub(back_ms));
+            }
+        }
+        ts
+    }
+
+    #[test]
+    fn a_time_set_on_an_unset_clock_is_vouched_for_by_the_mesh_or_an_operator() {
+        let mut rig = guarded_rig();
+        // The clock lost its time: any time in the window sets it, but is not vouched for,
+        // and a phone may still set the clock.
+        rig.rtc.0 = 0;
+        pending(&rig, T, None);
+        let f = poll(&mut rig.sys(), &TS).fix.expect("fix");
+        assert_eq!((f.clock, f.vouched), (Some(T), false));
+        assert!(!gps(&rig).synced.get());
+        // Later GPS times agree with the clock it set: still not vouched for.
+        pending(&rig, T, None);
+        let f = poll(&mut rig.sys(), &TS).fix.expect("fix");
+        assert_eq!((f.clock, f.vouched), (Some(T), false));
+        // A mesh that disagrees (an hour off) does not vouch; one within 10 minutes does.
+        pending(&rig, T, None);
+        let f = poll(&mut rig.sys(), &mesh_agreeing_with(T + 3600)).fix;
+        assert_eq!(f.map(|f| f.vouched), Some(false));
+        pending(&rig, T, None);
+        let f = poll(&mut rig.sys(), &mesh_agreeing_with(T + 590)).fix;
+        assert_eq!(f.map(|f| f.vouched), Some(true));
+        assert!(gps(&rig).synced.get());
+        // An operator's clock set vouches too.
+        let mut rig = guarded_rig();
+        rig.rtc.0 = 0;
+        pending(&rig, T, None);
+        assert_eq!(
+            poll(&mut rig.sys(), &TS).fix.map(|f| f.vouched),
+            Some(false)
+        );
+        note_clock_set(&rig.board, TimeSource::Manual);
+        pending(&rig, T, None);
+        assert_eq!(poll(&mut rig.sys(), &TS).fix.map(|f| f.vouched), Some(true));
+        // A refused time vouches for nothing.
+        pending(&rig, T + 3600, None);
+        assert_eq!(
+            poll(&mut rig.sys(), &TS).fix.map(|f| (f.clock, f.vouched)),
+            Some((None, false))
+        );
+    }
+
     #[test]
     fn only_a_manual_clock_set_drops_the_guard_anchor() {
         let mut rig = guarded_rig();
@@ -741,6 +824,9 @@ mod tests {
     fn poll_without_a_receiver_is_empty() {
         let mut rig = crate::testkit::Rig::new();
         let mut sys = rig.sys();
-        assert_eq!(poll(&mut sys, 0), GpsPoll::default());
+        assert_eq!(
+            poll(&mut sys, &crate::ext::timesync::MeshTimeSync::new(false)),
+            GpsPoll::default()
+        );
     }
 }

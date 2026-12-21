@@ -965,7 +965,11 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 882;
 /// `gps ref`; feature `embermesh/gps-guard`): the fix and time checks, the haversine (libm's
 /// `sinf`, `cosf`, `atan2f`, `sqrtf` and their argument reduction) and the commands, 12.5 KiB:
 /// measured 2,146,848 bytes against 2,134,032 before (built with the CI stand-in OTA key).
-const ESP_TDECK_TARGET: u32 = 2097;
+/// Raised from 2097 to 2098 KiB for the guard's review fixes and its two hardenings over
+/// ZephCore (a GPS time set on an unset clock waits for the mesh or the operator to confirm it
+/// before the node trusts it; the drift budget also counted from a fixed anchor): 2,148,048
+/// bytes against 2,146,848 after the port, 1,200 bytes, rounded up to the next KiB.
+const ESP_TDECK_TARGET: u32 = 2098;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration

@@ -379,11 +379,25 @@ impl crate::gps::GpsLink for FakeGps {
             None => approved,
         }
     }
-    fn note_gps_time(&self, j: Option<crate::gps::guard::TimeJudgement>, taken: bool, now_ms: u32) {
-        if let (Some(j), Some(g)) = (j, self.guard.borrow_mut().as_mut()) {
-            g.record_time(j, now_ms);
-        }
-        self.synced.set(taken);
+    fn note_gps_time(
+        &self,
+        j: Option<crate::gps::guard::TimeJudgement>,
+        taken: bool,
+        corroborated: bool,
+        now_ms: u32,
+    ) -> bool {
+        let mut guard = self.guard.borrow_mut();
+        let vouched = guard.as_mut().is_none_or(|g| {
+            if let Some(j) = j {
+                g.record_time(j, now_ms);
+            }
+            if corroborated {
+                g.vouch_time();
+            }
+            g.is_time_vouched()
+        });
+        self.synced.set(taken && vouched);
+        vouched
     }
 }
 
