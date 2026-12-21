@@ -172,8 +172,8 @@ mod tests {
     use super::*;
     use crate::backup::hash::sha256_hex;
     use crate::backup::layout::layout;
+    use crate::platform;
     use crate::table::Board;
-    use std::os::unix::fs::MetadataExt;
 
     const LFS_SIZE: u32 = 0x17000;
     const BOND_SIZE: u32 = 0x4000;
@@ -220,8 +220,7 @@ mod tests {
         verify_manifest(&d, xl()).unwrap();
         assert!(lists(&d, xl(), "lfs.bin").unwrap());
         assert!(!lists(&d, xl(), "full.bin").unwrap());
-        let mode = fs::metadata(d.join(MANIFEST)).unwrap().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        assert!(platform::is_private(&d.join(MANIFEST)));
         // One flipped byte: same size, different digest.
         let mut data = fs::read(d.join("lfs.bin")).unwrap();
         data[100] ^= 1;
@@ -283,18 +282,14 @@ mod tests {
         // A symlinked backup file is refused even when its content is right.
         let real = d.join("real");
         fs::write(&real, vec![0u8; LFS_SIZE as usize]).unwrap();
-        std::os::unix::fs::symlink(&real, d.join("lfs.bin")).unwrap();
+        let made = platform::try_symlink(&real, &d.join("lfs.bin"));
         let line = format!(
             "{} {LFS_SIZE} lfs.bin\n",
             sha256_hex(&vec![0u8; LFS_SIZE as usize])
         );
         fs::write(d.join(MANIFEST), line).unwrap();
-        assert!(
-            verify_manifest(&d, xl())
-                .unwrap_err()
-                .to_string()
-                .contains("symlink")
-        );
+        let e = verify_manifest(&d, xl()).unwrap_err().to_string();
+        assert!(e.contains("symlink") || !made, "{e}");
         fs::remove_dir_all(&d).unwrap();
     }
 

@@ -10,7 +10,6 @@
 
 use std::fs;
 use std::io::{BufRead, IsTerminal, Read};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::consts::U12;
@@ -26,7 +25,8 @@ use em_backup::tar;
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
-use super::safety::{read_regular_max, write_private};
+use super::safety::{read_regular_max, write_private, write_sealed};
+use crate::platform;
 use crate::{Error, Result};
 
 /// Cost of version 1 (the least it allows, and what the web flasher uses).
@@ -214,7 +214,7 @@ pub fn seal(dir: &Path, out: &Path, pass: &str) -> Result<()> {
     let tar = tar_of_dir(dir)?;
     // Always new: a salt and IV are never taken from a file that was opened.
     let file = encrypt(&tar, pass, &fresh_params()?)?;
-    if let Err(e) = write_private(out, &file) {
+    if let Err(e) = write_sealed(out, &file) {
         let _ = fs::remove_file(out);
         return Err(e);
     }
@@ -287,9 +287,7 @@ fn write_backup(tar_bytes: &[u8], dir: &Path) -> Result<()> {
         .ok_or_else(|| Error::from("the file holds no valid backup: no .crc"))?;
     let existed = dir.is_dir();
     if !existed {
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(dir)
+        platform::create_private_dir(dir)
             .map_err(|e| Error::from(format!("cannot create {}: {e}", dir.display())))?;
     }
     let mut written: Vec<PathBuf> = Vec::new();
@@ -396,7 +394,6 @@ mod tests {
     use crate::table::Board;
     use em_backup::archive::pack_archive;
     use em_backup::manifest::board_text;
-    use std::os::unix::fs::PermissionsExt;
 
     /// The shared vector's passphrase, as typed (decomposed: `e` + grave, `u` + circumflex, `e`
     /// + acute); its NFC form is what is hashed.
@@ -429,7 +426,7 @@ mod tests {
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("xtask-sealed-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
-        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        platform::create_private_dir(&d).unwrap();
         d
     }
 
@@ -454,7 +451,7 @@ mod tests {
     /// A backup directory made the way `backup` makes one.
     fn backup_dir(tag: &str) -> PathBuf {
         let d = scratch(tag).join("b");
-        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        platform::create_private_dir(&d).unwrap();
         for (n, data) in sample_files() {
             write_private(&d.join(n), &data).unwrap();
         }
@@ -534,8 +531,7 @@ mod tests {
         let top = src.parent().unwrap().to_path_buf();
         let sealed = top.join("b.embackup");
         seal(&src, &sealed, VECTOR_PASS).unwrap();
-        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&sealed), 0o600);
+        assert!(platform::is_private(&sealed));
         let raw = fs::read(&sealed).unwrap();
         assert_eq!(&raw[..4], b"EMBK");
         // The plaintext is not in the file.
@@ -546,7 +542,7 @@ mod tests {
         let out = top.join("out");
         open(&sealed, &out, VECTOR_PASS).unwrap();
         verify_manifest(&out, layout(Board::Xiao54)).unwrap();
-        assert_eq!(mode(&out), 0o700);
+        assert!(platform::is_private(&out));
         let mut names: Vec<String> = fs::read_dir(&out)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -554,7 +550,7 @@ mod tests {
         names.sort();
         assert_eq!(names, [".crc", "board.txt", "bond.bin", "lfs.bin"]);
         for n in &names {
-            assert_eq!(mode(&out.join(n)), 0o600, "{n}");
+            assert!(platform::is_private(&out.join(n)), "{n}");
             assert_eq!(
                 fs::read(out.join(n)).unwrap(),
                 fs::read(src.join(n)).unwrap()
@@ -573,7 +569,7 @@ mod tests {
     #[test]
     fn a_backup_in_the_writers_order_is_sealed_and_opens_byte_identical() {
         let d = scratch("order").join("b");
-        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        platform::create_private_dir(&d).unwrap();
         for (n, data) in sample_files() {
             write_private(&d.join(n), &data).unwrap();
         }
@@ -775,11 +771,15 @@ mod tests {
         assert!(e.contains("no .crc"), "{e}");
         let e = tweak(&|d| fs::remove_file(d.join("board.txt")).unwrap());
         assert!(e.contains("no board.txt"), "{e}");
+        let made = std::cell::Cell::new(false);
         let e = tweak(&|d| {
             fs::remove_file(d.join("bond.bin")).unwrap();
-            std::os::unix::fs::symlink(d.join("lfs.bin"), d.join("bond.bin")).unwrap();
+            made.set(platform::try_symlink(
+                &d.join("lfs.bin"),
+                &d.join("bond.bin"),
+            ));
         });
-        assert!(e.contains("symlink"), "{e}");
+        assert!(e.contains("symlink") || !made.get(), "{e}");
         // A missing directory.
         assert!(seal(&top.join("nope"), &out, VECTOR_PASS).is_err());
         assert!(!out.exists());

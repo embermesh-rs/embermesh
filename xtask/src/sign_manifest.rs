@@ -91,8 +91,8 @@ pub fn verify_file(pubkey_hex: &str, file: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    #[cfg(unix)]
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
 
     /// Test seed, made up here; never a release key.
     const SEED: [u8; 32] = [0x3C; 32];
@@ -102,10 +102,11 @@ mod tests {
         SigningKey::from_bytes(&SEED).verifying_key().to_bytes()
     }
 
+    #[cfg(unix)]
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("xtask-sm-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
-        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        crate::platform::create_private_dir(&d).unwrap();
         d
     }
 
@@ -192,6 +193,7 @@ mod tests {
         assert!(verify_bytes(&public(), MANIFEST, &sig).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn files_round_trip() {
         let d = scratch("files");

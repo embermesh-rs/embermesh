@@ -88,13 +88,14 @@ mod tests {
         for (name, bytes, want_ok) in [("ok.uf2", &ok, true), ("high.uf2", &high, false)] {
             let f = dir.join(name);
             std::fs::write(&f, bytes).unwrap();
-            let run = std::process::Command::new("python3")
-                .arg("-I")
-                .arg(&py)
-                .arg(&f)
-                .arg(format!("{BASE:#x}"))
-                .output();
-            if let Ok(o) = run {
+            let run = crate::platform::python().map(|mut c| {
+                c.arg("-I")
+                    .arg(&py)
+                    .arg(&f)
+                    .arg(format!("{BASE:#x}"))
+                    .output()
+            });
+            if let Ok(Ok(o)) = run {
                 assert_eq!(o.status.success(), want_ok, "{name}");
             }
         }

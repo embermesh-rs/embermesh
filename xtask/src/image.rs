@@ -7,8 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::elf;
+use crate::platform;
 use crate::table::{Board, Chip, Image, Role};
 use crate::{Error, Result, run};
+
+use crate::platform::ESP_HELP;
 
 const KIB: u32 = 1024;
 
@@ -24,6 +27,8 @@ pub struct Tools {
     uf2conv: PathBuf,
     check_uf2: PathBuf,
     guard: PathBuf,
+    /// Selects the C compiler, where `fw-nrf/.cargo/config.toml` cannot (Windows).
+    c_env: Vec<(String, std::ffi::OsString)>,
 }
 
 /// A command that runs in `fw-nrf` under the toolchain that directory pins, whatever toolchain
@@ -35,7 +40,7 @@ pub fn fw_command(program: &str, fw: &Path) -> Command {
     c.env_remove("LIBCLANG_PATH").env_remove("CLANG_PATH");
     // The OTA public key is for the fw-esp build only.
     c.env_remove(crate::ota::PUBKEY_ENV);
-    if let Some(path) = std::env::var_os("PATH") {
+    if let Some(path) = platform::build_path().or_else(|| std::env::var_os("PATH")) {
         c.env("PATH", without_esp_path(&path));
     }
     c
@@ -57,6 +62,9 @@ fn fw_command_with_env(program: &str, fw: &Path) -> Command {
     }
     // No build ever needs the OTA signing key; build scripts must not see it.
     c.env_remove(crate::ota::SIGNING_KEY_ENV);
+    if let Some(path) = platform::build_path() {
+        c.env("PATH", path);
+    }
     c
 }
 
@@ -65,7 +73,7 @@ fn fw_command_with_env(program: &str, fw: &Path) -> Command {
 pub fn without_esp_path(path: &std::ffi::OsStr) -> std::ffi::OsString {
     let keep: Vec<PathBuf> = std::env::split_paths(path)
         .filter(|d| {
-            let s = d.to_string_lossy();
+            let s = platform::with_slashes(d);
             !(s.contains("xtensa-esp") || s.contains("/toolchains/esp/"))
         })
         .collect();
@@ -100,7 +108,7 @@ impl Tools {
             .join(host)
             .join("bin");
         let tool = |name: &str| -> Result<PathBuf> {
-            let p = bin.join(name);
+            let p = bin.join(platform::exe_name(name));
             if p.is_file() {
                 Ok(p)
             } else {
@@ -123,6 +131,7 @@ impl Tools {
             uf2conv,
             check_uf2: fw.join("tools/check_uf2.py"),
             guard: fw.join("tools/elf-guard.py"),
+            c_env: platform::c_compiler_env(root, &bin)?,
             out: fw.join("out"),
             fw,
         })
@@ -327,6 +336,7 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
         Chip::Esp32s3 => unreachable!("ESP32-S3 images are built by build_esp"),
     }
     let mut cargo = fw_command("cargo", &tools.fw);
+    cargo.envs(tools.c_env.iter().map(|(k, v)| (k, v)));
     cargo.args(["build", "--release"]);
     if let Some(t) = chip.cargo_target() {
         cargo.args(["--target", t]);
@@ -417,7 +427,7 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
                 .arg(&elf_path)
                 .arg(out("bin")))?;
             // The vendored uf2conv.py runs in place, isolated (-I).
-            run(Command::new("python3")
+            run(platform::python()?
                 .arg("-I")
                 .arg(&tools.uf2conv)
                 .args([
@@ -430,7 +440,7 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
                 ])
                 .arg(out("uf2"))
                 .arg(out("bin")))?;
-            run(Command::new("python3")
+            run(platform::python()?
                 .arg("-I")
                 .arg(&tools.check_uf2)
                 .arg(out("uf2"))
@@ -448,14 +458,10 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
                 .args(["-O", "ihex"])
                 .arg(&elf_path)
                 .arg(out("hex")))?;
-            let guard = |extra: &[&str], file: PathBuf| {
-                Command::new("python3")
-                    .arg("-I")
-                    .arg(&tools.guard)
-                    .args(extra)
-                    .arg(file)
-                    .status()
-                    .map(|s| s.success())
+            let guard = |extra: &[&str], file: PathBuf| -> Result<bool> {
+                let mut c = platform::python()?;
+                c.arg("-I").arg(&tools.guard).args(extra).arg(file);
+                Ok(c.status()?.success())
             };
             if !guard(&[], out("elf"))? || !guard(&["--hex"], out("hex"))? {
                 return Err(Error::from(format!(
@@ -483,10 +489,6 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
 
 /// The Rust release the Espressif toolchain must report in `fw-esp`.
 const ESP_RUSTC_RELEASE: &str = "1.97.";
-/// What to do when the toolchain is missing.
-const ESP_HELP: &str = "install the Espressif toolchain with `espup install --toolchain-version 1.97.0.0`, \
-     then `source ~/export-esp.sh` (or leave it: xtask reads that file); `build all --no-esp` \
-     skips the ESP32-S3 images";
 /// The Xtensa C compiler the esp crates need on `PATH`.
 const ESP_GCC: &str = "xtensa-esp-elf-gcc";
 /// The most bytes of `export-esp.sh` that are read.
@@ -573,6 +575,64 @@ fn export_value(text: &str, name: &str, path: &str, home: &str) -> Option<String
     })
 }
 
+/// The value of a variable that an `export-esp.ps1` sets, where each line that `espup` writes is
+/// `$Env:NAME = "value"` or `$Env:PATH = "dirs;" + $Env:PATH`. The lines run in order, so several
+/// can put directories in front of `path`. A line that sets `name` in any other form, or whose
+/// string has a `$` or a backtick in it, makes the value unacceptable. Nothing is run.
+fn export_value_ps1(text: &str, name: &str, path: &str) -> Option<String> {
+    let after = |s: &'_ str, prefix: &str| -> Option<usize> {
+        s.get(..prefix.len())?
+            .eq_ignore_ascii_case(prefix)
+            .then_some(prefix.len())
+    };
+    let is_path = name.eq_ignore_ascii_case("PATH");
+    let mut value: Option<String> = None;
+    for line in text.lines().map(str::trim) {
+        let Some(rest) = after(line, "$Env:")
+            .and_then(|n| after(&line[n..], name).map(|m| line[n + m..].trim_start()))
+            .and_then(|r| r.strip_prefix('='))
+        else {
+            continue;
+        };
+        let (inner, tail) = rest.trim_start().strip_prefix('"')?.split_once('"')?;
+        if inner.contains(['$', '`']) || inner.contains(char::is_control) {
+            return None;
+        }
+        let tail = tail.trim();
+        if tail.is_empty() {
+            value = Some(inner.to_owned());
+        } else {
+            let added = tail.strip_prefix('+')?.trim();
+            if !is_path || !added.eq_ignore_ascii_case("$Env:PATH") || !inner.ends_with(';') {
+                return None;
+            }
+            let old = value.as_deref().unwrap_or(path);
+            value = Some(format!("{inner}{old}"));
+        }
+    }
+    value.filter(|v| !v.is_empty())
+}
+
+/// The language of the file `espup` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Each system uses one of them; both are tested everywhere.
+pub enum ExportFormat {
+    /// `export-esp.sh`.
+    Sh,
+    /// `export-esp.ps1`, on Windows.
+    Ps1,
+}
+
+impl ExportFormat {
+    /// The value `text` gives the variable `name`, read strictly and without running anything.
+    fn value(self, text: &str, name: &str, path: &str, home: &str) -> Option<String> {
+        match self {
+            ExportFormat::Sh => export_value(text, name, path, home),
+            ExportFormat::Ps1 => export_value_ps1(text, name, path),
+        }
+    }
+}
+
 /// A `PATH` without its empty and relative entries, which would make the current directory a
 /// place to look for tools.
 fn clean_path(path: &str) -> String {
@@ -601,20 +661,21 @@ pub fn esp_env(
     home: &str,
     export: Option<&str>,
 ) -> Result<Vec<(String, String)>> {
-    if on_path(path, ESP_GCC) && libclang.is_some_and(|l| !l.is_empty()) {
+    if on_path(path, &platform::exe_name(ESP_GCC)) && libclang.is_some_and(|l| !l.is_empty()) {
         return Ok(Vec::new());
     }
     let path = clean_path(path);
-    let from_file = |name| export.and_then(|t| export_value(t, name, &path, home));
+    let from_file = |name| export.and_then(|t| platform::EXPORT_FORMAT.value(t, name, &path, home));
     let (Some(new_path), Some(lib)) = (from_file("PATH"), from_file("LIBCLANG_PATH")) else {
         return Err(Error::from(format!(
             "the Espressif toolchain is not set up: {ESP_HELP}"
         )));
     };
     let new_path = clean_path(&new_path);
-    if !Path::new(&lib).is_absolute() || !on_path(&new_path, ESP_GCC) {
+    if !Path::new(&lib).is_absolute() || !on_path(&new_path, &platform::exe_name(ESP_GCC)) {
         return Err(Error::from(format!(
-            "{ESP_GCC} is not in the PATH that export-esp.sh sets: {ESP_HELP}"
+            "{ESP_GCC} is not in the PATH that {} sets: {ESP_HELP}",
+            platform::EXPORT_FILE
         )));
     }
     Ok(vec![
@@ -623,28 +684,18 @@ pub fn esp_env(
     ])
 }
 
-/// Reads `~/export-esp.sh`. `None` if there is none. The file must be a regular file (not a
-/// symlink) of the current user that group and others cannot write: a script that sets the
-/// `PATH` of the build is as good as running it.
+/// Reads `~/export-esp.sh` (on Windows `export-esp.ps1`). `None` if there is none. The file must
+/// be a regular file (not a symlink) of the current user that group and others cannot write: a
+/// script that sets the `PATH` of the build is as good as running it.
 fn read_export(home: &str) -> Result<Option<String>> {
     use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
-    let path = Path::new(home).join("export-esp.sh");
+    let path = Path::new(home).join(platform::EXPORT_FILE);
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::from(format!("{}: {e}", path.display()))),
     };
-    if !meta.file_type().is_file()
-        || Some(meta.uid()) != crate::backup::safety::current_uid()
-        || meta.mode() & 0o022 != 0
-    {
-        return Err(Error::from(format!(
-            "{} is not a regular file of yours that only you can write; not reading it. Fix its \
-             owner and mode, or `source` it before running xtask",
-            path.display()
-        )));
-    }
+    platform::check_export_file(&path, &meta)?;
     let mut text = String::new();
     std::fs::File::open(&path)
         .and_then(|f| f.take(EXPORT_MAX).read_to_string(&mut text))
@@ -663,10 +714,15 @@ impl EspTools {
         if !fw.is_dir() {
             return Err(Error::from(format!("{} not found", fw.display())));
         }
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = platform::home_dir()
+            .and_then(|h| h.into_string().ok())
+            .unwrap_or_default();
         let export = read_export(&home)?;
         let env = esp_env(
-            &std::env::var("PATH").unwrap_or_default(),
+            &platform::build_path()
+                .or_else(|| std::env::var_os("PATH"))
+                .and_then(|p| p.into_string().ok())
+                .unwrap_or_default(),
             std::env::var("LIBCLANG_PATH").ok().as_deref(),
             &home,
             export.as_deref(),
@@ -1069,7 +1125,7 @@ mod tests {
     fn gcc_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("xtask-esp-env-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join(ESP_GCC), b"").unwrap();
+        std::fs::write(d.join(platform::exe_name(ESP_GCC)), b"").unwrap();
         d
     }
 
@@ -1121,6 +1177,77 @@ mod tests {
     }
 
     #[test]
+    fn powershell_export_files_are_read_without_running_anything() {
+        // What `espup` writes: each PATH line puts its directory in front of the ones before.
+        let text = "$Env:LIBCLANG_PATH = \"C:\\esp\\bin\\libclang.dll\"\r\n\
+             $Env:PATH = \"C:\\esp\\bin;\" + $Env:PATH\r\n\
+             $Env:PATH = \"C:\\gcc\\bin;\" + $Env:PATH\r\n";
+        let v = |text: &str, n: &str| export_value_ps1(text, n, r"C:\Windows");
+        assert_eq!(
+            v(text, "LIBCLANG_PATH").as_deref(),
+            Some(r"C:\esp\bin\libclang.dll")
+        );
+        assert_eq!(
+            v(text, "PATH").as_deref(),
+            Some(r"C:\gcc\bin;C:\esp\bin;C:\Windows")
+        );
+        assert_eq!(v(text, "CLANG_PATH"), None);
+        // Names have no letter case here, and one that only starts like the one asked for is not
+        // it.
+        assert_eq!(v("$env:path = \"C:\\x\"", "PATH").as_deref(), Some(r"C:\x"));
+        assert_eq!(v("$Env:PATHS = \"C:\\x\"", "PATH"), None);
+        for bad in [
+            "",
+            "PATH = \"C:\\x\"",
+            "$Env:PATH = C:\\x",
+            "$Env:PATH = 'C:\\x'",
+            "$Env:PATH = \"\"",
+            "$Env:PATH = \"C:\\x",
+            "$Env:PATH = \"C:\\x\"; calc",
+            "$Env:PATH = \"C:\\x;\" + $Env:PATH; calc",
+            "$Env:PATH = \"C:\\x;\" + $Env:OTHER",
+            "$Env:PATH = \"C:\\x\" + $Env:PATH",
+            "$Env:PATH = \"$(calc);\" + $Env:PATH",
+            "$Env:PATH = \"$Env:TEMP;\" + $Env:PATH",
+            "$Env:PATH = \"C:\\x`n;\" + $Env:PATH",
+            "$Env:PATH += \";C:\\x\"",
+            // One bad line spoils the good one before it.
+            "$Env:PATH = \"C:\\x\"\n$Env:PATH = \"$x\"",
+        ] {
+            assert_eq!(v(bad, "PATH"), None, "{bad}");
+        }
+        // Only PATH is added to.
+        assert_eq!(v("$Env:A = \"x;\" + $Env:PATH", "A"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_powershell_export_file_stands_in_for_a_caller_that_did_not_run_it() {
+        let d = gcc_dir("ps1");
+        let text = format!(
+            "$Env:LIBCLANG_PATH = \"C:\\c\\libclang.dll\"\r\n\
+             $Env:PATH = \"rel;{};\" + $Env:PATH\r\n",
+            d.display()
+        );
+        let path = r".;C:\Windows;";
+        let env = esp_env(path, None, "", Some(&text)).unwrap();
+        // Relative and empty entries are dropped.
+        let want = format!(r"{};C:\Windows", d.display());
+        assert_eq!(env[0], ("PATH".to_owned(), want));
+        assert_eq!(env[1].1, r"C:\c\libclang.dll");
+        // No file, one without the compiler, and a relative libclang are clear failures.
+        for bad in [
+            None,
+            Some("$Env:PATH = \"C:\\none\"\n$Env:LIBCLANG_PATH = \"C:\\c\"".to_owned()),
+            Some(text.replace(r"C:\c\", "")),
+        ] {
+            let e = esp_env(path, None, "", bad.as_deref()).unwrap_err();
+            assert!(e.to_string().contains("espup install"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn the_caller_environment_is_used_when_it_has_the_toolchain() {
         let d = gcc_dir("have");
         let path = d.to_str().unwrap();
@@ -1128,7 +1255,7 @@ mod tests {
         // Without LIBCLANG_PATH the export file is needed.
         let e = esp_env(path, None, "/h", None).unwrap_err().to_string();
         assert!(
-            e.contains("espup install") && e.contains("export-esp.sh"),
+            e.contains("espup install") && e.contains(platform::EXPORT_FILE),
             "{e}"
         );
         let e = esp_env(path, Some(""), "/h", None).unwrap_err().to_string();
@@ -1136,6 +1263,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_export_file_stands_in_for_a_caller_that_did_not_source_it() {
         let d = gcc_dir("file");
@@ -1386,6 +1514,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn relative_and_empty_path_entries_are_dropped() {
         assert_eq!(clean_path("/a::b:/c:."), "/a:/c");
@@ -1402,6 +1531,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_export_file_must_be_the_users_and_not_writable_by_others() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1430,10 +1560,12 @@ mod tests {
     #[test]
     fn the_nrf_build_does_not_see_the_espressif_environment() {
         use std::ffi::OsStr;
-        let p = OsStr::new(
-            "/usr/bin:/h/.rustup/toolchains/esp/xtensa-esp-elf/esp-16/xtensa-esp-elf/bin:/bin",
+        let join = |dirs: &[&str]| std::env::join_paths(dirs).unwrap();
+        let esp = "/h/.rustup/toolchains/esp/xtensa-esp-elf/esp-16/xtensa-esp-elf/bin";
+        assert_eq!(
+            without_esp_path(&join(&["/usr/bin", esp, "/bin"])),
+            join(&["/usr/bin", "/bin"])
         );
-        assert_eq!(without_esp_path(p), OsStr::new("/usr/bin:/bin"));
         assert_eq!(
             without_esp_path(OsStr::new("/usr/bin")),
             OsStr::new("/usr/bin")

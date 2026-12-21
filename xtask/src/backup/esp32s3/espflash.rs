@@ -13,7 +13,6 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
@@ -21,8 +20,9 @@ use std::time::{Duration, Instant};
 
 use super::super::layout::{ESP32S3, Layout};
 use super::super::probe::capture_max;
-use super::super::safety::{PrivateDir, current_uid};
+use super::super::safety::PrivateDir;
 use crate::flash::run_bounded;
+use crate::platform;
 use crate::table::Board;
 use crate::{Error, Result};
 
@@ -41,8 +41,6 @@ pub mod limit {
     pub const PORT: u64 = 10;
 }
 
-/// Where udev names the serial ports by device.
-pub const BY_ID: &str = "/dev/serial/by-id";
 /// The by-id name of an ESP32-S3 USB-Serial-JTAG port is this, the MAC, then [`PORT_SUFFIX`].
 pub const PORT_PREFIX: &str = "usb-Espressif_USB_JTAG_serial_debug_unit_";
 /// See [`PORT_PREFIX`].
@@ -229,51 +227,38 @@ pub fn mac_colon(mac: &[u8; 6]) -> String {
 ///
 /// # Errors
 ///
-/// See [`port_in`].
+/// See [`choose_port`]; or the port is not a serial device.
 pub fn port_for(mac: &[u8; 6]) -> Result<PathBuf> {
-    port_in(Path::new(BY_ID), mac)
+    let name = choose_port(&platform::all_serial_names(), mac, platform::SERIAL_DIR)?;
+    platform::serial_device(&name)
 }
 
-/// The port of the board with this MAC among the entries of `dir`: there must be exactly one
-/// entry that names the MAC, it must be the USB-Serial-JTAG name, and it must lead to a character
-/// device. A board is never chosen any other way.
+/// The name of the port of the board with this MAC among `names`, the by-id names in `place`:
+/// there must be exactly one that names the MAC, and it must be the USB-Serial-JTAG name. A board
+/// is never chosen any other way.
 ///
 /// # Errors
 ///
 /// No such port (the board is not plugged in, or its firmware does not use the USB-Serial-JTAG
-/// port), more than one, or not a serial device.
-pub fn port_in(dir: &Path, mac: &[u8; 6]) -> Result<PathBuf> {
+/// port), or more than one.
+pub fn choose_port(names: &[String], mac: &[u8; 6], place: &str) -> Result<String> {
     let colon = mac_colon(mac);
     let want = format!("{PORT_PREFIX}{colon}{PORT_SUFFIX}");
     let hex = mac_hex(mac);
-    let mut found: Vec<String> = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().to_ascii_uppercase();
-            if name.contains(&colon) || name.contains(&hex) {
-                found.push(e.file_name().to_string_lossy().into_owned());
-            }
-        }
-    }
+    let found: Vec<&String> = names
+        .iter()
+        .filter(|n| {
+            let name = n.to_ascii_uppercase();
+            name.contains(&colon) || name.contains(&hex)
+        })
+        .collect();
     match found.as_slice() {
         [] => Err(Error::from(format!(
-            "no USB-Serial-JTAG port for {colon} in {}: is the board plugged in? If its firmware \
+            "no USB-Serial-JTAG port for {colon} in {place}: is the board plugged in? If its firmware \
              uses the native USB port (a stock ZephCore XIAO companion does), hold BOOT while \
-             plugging it in, or send `start dfu`, then run this again",
-            dir.display()
+             plugging it in, or send `start dfu`, then run this again"
         ))),
-        [one] if *one == want => {
-            let path = dir.join(one);
-            let meta =
-                fs::metadata(&path).map_err(|e| Error::from(format!("{}: {e}", path.display())))?;
-            if !meta.file_type().is_char_device() {
-                return Err(Error::from(format!(
-                    "{} is not a serial device; refusing",
-                    path.display()
-                )));
-            }
-            Ok(path)
-        }
+        [one] if **one == want => Ok(want),
         more => Err(Error::from(format!(
             "expected exactly the port {want} for {colon}, found {}; refusing",
             more.iter()
@@ -287,48 +272,23 @@ pub fn port_in(dir: &Path, mac: &[u8; 6]) -> Result<PathBuf> {
 /// A USB-UART bridge port given with `--port`, checked by [`uart_port`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UartPort {
-    /// The by-id path, as given: what the tools are told to open.
+    /// The by-id path (on Windows `COMn`), as given: what the tools are told to open.
     pub by_id: PathBuf,
-    /// The device it led to when it was checked (`/dev/ttyUSB0`). Before every command the link
+    /// The device it led to when it was checked (`/dev/ttyUSB0`; on Windows the port and the
+    /// device's instance id). Before every command the link
     /// must still lead there: a port that moved to another device is not used.
     pub device: PathBuf,
 }
 
-/// Checks a `--port` for a board behind a CP210x USB-UART bridge. See [`uart_port_in`].
-///
-/// # Errors
-///
-/// See [`uart_port_in`].
-pub fn uart_port(port: &Path) -> Result<UartPort> {
-    uart_port_in(Path::new(BY_ID), Path::new("/dev"), port)
-}
+pub use crate::platform::uart_port;
 
-/// Checks `port` against the by-id directory `by_id`, with devices under `dev`: it must be an
-/// entry of `by_id` itself (an absolute path, no `.` or `..`), with the by-id name of a CP210x
-/// bridge (not of an ESP32-S3's own USB-Serial-JTAG port), a symlink that exists and leads to a
-/// character device under `dev`. Only `port` is looked at: no other port is listed or opened.
+/// Checks that `name` is the by-id name of a CP210x bridge, not of an ESP32-S3's own
+/// USB-Serial-JTAG port or anything else. `shown` is the `--port` as the messages show it.
 ///
 /// # Errors
 ///
-/// Any of those is not so. Nothing has been opened then.
-pub fn uart_port_in(by_id: &Path, dev: &Path, port: &Path) -> Result<UartPort> {
-    let shown = clean(&port.to_string_lossy(), 200);
-    // Byte for byte `<by_id>/<name>`: no `.`, `..`, doubled or trailing `/`.
-    let under = port
-        .file_name()
-        .is_some_and(|n| by_id.join(n).as_os_str() == port.as_os_str());
-    if !under {
-        return Err(Error::from(format!(
-            "--port `{shown}` is not an entry of {}: give the bridge's by-id path, \
-             {}/{CP210X_PREFIX}x_...",
-            by_id.display(),
-            by_id.display()
-        )));
-    }
-    let name = port
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| Error::from(format!("--port `{shown}`: the name is not text")))?;
+/// It is not.
+pub fn check_bridge_name(shown: &str, name: &str) -> Result<()> {
     if name.starts_with(PORT_PREFIX) {
         return Err(Error::from(format!(
             "--port `{shown}` is an ESP32-S3's own USB-Serial-JTAG port, not a CP210x bridge: \
@@ -341,35 +301,7 @@ pub fn uart_port_in(by_id: &Path, dev: &Path, port: &Path) -> Result<UartPort> {
              ({CP210X_PREFIX}x_..._<serial>-if00-port0)"
         )));
     }
-    let meta = fs::symlink_metadata(port)
-        .map_err(|e| Error::from(format!("--port {shown}: {e}; is the board plugged in?")))?;
-    if !meta.file_type().is_symlink() {
-        return Err(Error::from(format!(
-            "--port {shown} is not a symlink, as udev makes them; refusing"
-        )));
-    }
-    let device = fs::canonicalize(port)
-        .map_err(|e| Error::from(format!("--port {shown}: {e}; is the board plugged in?")))?;
-    if !device.starts_with(dev) {
-        return Err(Error::from(format!(
-            "--port {shown} leads to {}, outside {}; refusing",
-            clean(&device.to_string_lossy(), 120),
-            dev.display()
-        )));
-    }
-    let is_char = fs::metadata(&device)
-        .map(|m| m.file_type().is_char_device())
-        .unwrap_or(false);
-    if !is_char {
-        return Err(Error::from(format!(
-            "--port {shown} leads to {}, which is not a serial device; refusing",
-            clean(&device.to_string_lossy(), 120)
-        )));
-    }
-    Ok(UartPort {
-        by_id: port.to_path_buf(),
-        device,
-    })
+    Ok(())
 }
 
 /// Whether `name` is the by-id name udev gives a CP210x bridge: [`CP210X_PREFIX`], the model and
@@ -545,7 +477,7 @@ pub fn flash_size_arg(l: &Layout) -> Result<&'static str> {
 // board-info
 
 /// Cuts `s` to `max` characters of printable ASCII, for error messages about untrusted text.
-fn clean(s: &str, max: usize) -> String {
+pub fn clean(s: &str, max: usize) -> String {
     s.chars()
         .take(max)
         .map(|c| {
@@ -731,79 +663,38 @@ pub fn parse_read_mem(raw: &[u8], addr: u32) -> Result<u32> {
 /// `espflash`, in its parent): a bootloader or port named there is run on the board.
 const CONFIG_FILES: [&str; 3] = ["espflash.toml", "espflash_ports.toml", "esptool.cfg"];
 
-/// Checks that every directory from `cwd` up is owned by `uid` or root and not writable by
-/// everyone, and holds none of the [`CONFIG_FILES`] that `uid` does not own. `espflash 4.7` reads
-/// `espflash.toml` and `espflash_ports.toml` from its working directory, then from that
-/// directory's parent, then from `~/.config/espflash`; `esptool` reads `esptool.cfg` from its
-/// working directory. The whole chain is checked, so a change in either tool's search does not
-/// open a way in.
+/// Checks that `cwd` is a safe working directory for the tools: no directory from it up may hold
+/// one of the [`CONFIG_FILES`] of someone else, or be open to others who could put one there.
+/// `espflash 4.7` reads `espflash.toml` and `espflash_ports.toml` from its working directory, then
+/// from that directory's parent, then from `~/.config/espflash`; `esptool` reads `esptool.cfg`
+/// from its working directory. The whole chain is checked, so a change in either tool's search
+/// does not open a way in.
 ///
 /// # Errors
 ///
-/// A directory of the chain is not safe, or a config file of someone else is in it.
-pub fn check_cwd_chain(cwd: &Path, uid: u32) -> Result<()> {
-    check_chain_as(cwd, uid, uid)
-}
-
-/// [`check_cwd_chain`] with the owner of the config files given apart from the owner of the
-/// directories.
-fn check_chain_as(cwd: &Path, uid: u32, file_uid: u32) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    for d in cwd.ancestors() {
-        let m =
-            fs::symlink_metadata(d).map_err(|e| Error::from(format!("{}: {e}", d.display())))?;
-        if (m.uid() != uid && m.uid() != 0) || m.mode() & 0o002 != 0 {
-            return Err(Error::from(format!(
-                "{} is not safe to run espflash below (not owned by you or root, or writable by \
-                 everyone); refusing",
-                d.display()
-            )));
-        }
-        for name in CONFIG_FILES {
-            match fs::symlink_metadata(d.join(name)) {
-                Ok(f) if f.uid() != file_uid => {
-                    return Err(Error::from(format!(
-                        "{} exists and is not yours; espflash would read it. Remove it, or run \
-                         from another account; refusing",
-                        d.join(name).display()
-                    )));
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
+/// See [`platform::check_tool_dir`].
+fn check_cwd_chain(cwd: &Path) -> Result<()> {
+    platform::check_tool_dir(cwd, &CONFIG_FILES)
 }
 
 /// A new empty private working directory for `espflash` and `esptool`, in a place whose parents
-/// are yours: `$XDG_RUNTIME_DIR`, else `target/` of this repository. Not the temporary
-/// directory, which anyone can write to and whose files `espflash` would find in the parent.
+/// are yours: `$XDG_RUNTIME_DIR`, else `target/` of this repository (on Windows
+/// `%LOCALAPPDATA%`). Not the temporary directory, which anyone can write to and whose files
+/// `espflash` would find in the parent.
 ///
 /// # Errors
 ///
 /// No safe place, or the directory cannot be made.
 pub fn tool_cwd() -> Result<PrivateDir> {
-    use std::os::unix::fs::DirBuilderExt;
-    let uid = current_uid().ok_or("cannot tell which user this is")?;
-    let mut bases: Vec<PathBuf> = Vec::new();
-    if let Some(x) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
-        && x.is_absolute()
-    {
-        bases.push(x);
-    }
-    bases.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"));
     let mut last = Error::from("no place for the espflash working directory");
-    for base in bases {
+    for base in platform::tool_dir_bases() {
         let dir = base.join("xtask-espflash");
-        let made = fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .and_then(|()| fs::canonicalize(&dir));
+        let made =
+            platform::create_private_dir_all(&dir).and_then(|()| platform::canonicalize(&dir));
         let Ok(dir) = made else { continue };
-        match check_cwd_chain(&dir, uid).and_then(|()| PrivateDir::create_in(&dir, "cwd.")) {
+        match check_cwd_chain(&dir).and_then(|()| PrivateDir::create_in(&dir, "cwd.")) {
             Ok(cwd) => {
-                check_cwd_chain(cwd.path(), uid)?;
+                check_cwd_chain(cwd.path())?;
                 return Ok(cwd);
             }
             Err(e) => last = e,
@@ -819,11 +710,11 @@ fn find_esptool() -> OsString {
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&path)
         .filter(|d| d.is_absolute())
         .collect();
-    if let Some(h) = std::env::var_os("HOME") {
+    if let Some(h) = platform::home_dir() {
         dirs.push(Path::new(&h).join(".local/bin"));
     }
     dirs.into_iter()
-        .map(|d| d.join("esptool"))
+        .map(|d| d.join(platform::exe_name("esptool")))
         .find(|p| p.is_file())
         .map_or_else(|| "esptool".into(), PathBuf::into_os_string)
 }
@@ -998,7 +889,7 @@ impl Espflash {
             .iter()
             .map(OsString::from)
             .collect();
-        a.push(self.port.clone().into_os_string());
+        a.push(platform::tool_port(&self.port));
         // No stub: the chip is in `espflash`'s flasher stub, which `esptool` would try to replace.
         a.extend(
             [
@@ -1126,7 +1017,7 @@ impl Espflash {
         .iter()
         .map(OsString::from)
         .collect();
-        a.push(self.port.clone().into_os_string());
+        a.push(platform::tool_port(&self.port));
         if self.link == Link::UartBridge && FAST.contains(&sub) {
             a.extend(["--baud".into(), UART_BAUD.to_string().into()]);
         }
@@ -1141,7 +1032,7 @@ impl Espflash {
         let Some(device) = &self.device else {
             return Ok(());
         };
-        match fs::canonicalize(&self.port) {
+        match platform::port_device(&self.port) {
             Ok(now) if now == *device => Ok(()),
             Ok(_) => Err(Error::from(format!(
                 "{} now leads to another device than when it was checked; refusing",
@@ -1162,7 +1053,7 @@ impl Espflash {
         }
         // The chip re-enumerates on USB when it resets: give the port a moment to come back.
         let end = Instant::now() + Duration::from_secs(limit::PORT);
-        while !self.port.exists() {
+        while !platform::present(&self.port) {
             if Instant::now() >= end {
                 return Err(Error::from(format!(
                     "{} is gone; is the board still plugged in?",
@@ -1339,6 +1230,11 @@ impl EspTool for Espflash {
 mod tests {
     use super::*;
     use crate::backup::layout::{RAK3112, XIAO_S3, layout};
+    use crate::platform::SERIAL_DIR as BY_ID;
+    #[cfg(unix)]
+    use crate::platform::unix::{
+        all_names_in, check_chain_as, current_uid, serial_device_in, uart_port_in,
+    };
     use crate::table::Board;
 
     const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0xAB, 0xCD, 0xEF];
@@ -1384,6 +1280,7 @@ mod tests {
         assert_eq!(mac_colon(&MAC), "02:00:00:AB:CD:EF");
     }
 
+    #[cfg(unix)]
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("xtask-espport-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -1391,6 +1288,14 @@ mod tests {
         d
     }
 
+    /// [`port_for`] with the by-id directory given.
+    #[cfg(unix)]
+    fn port_in(dir: &Path, mac: &[u8; 6]) -> Result<PathBuf> {
+        let name = choose_port(&all_names_in(dir), mac, &dir.display().to_string())?;
+        serial_device_in(dir, &name)
+    }
+
+    #[cfg(unix)]
     #[test]
     fn the_port_is_found_by_its_mac_only() {
         let d = tmpdir("one");
@@ -1544,6 +1449,7 @@ mod tests {
         assert!(e.contains("FORCE_DOWNLOAD_BOOT"), "{e}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_tool_directory_has_only_safe_parents() {
         use std::os::unix::fs::PermissionsExt;
@@ -1553,9 +1459,11 @@ mod tests {
             !cwd.path().starts_with(std::env::temp_dir())
                 || std::env::var_os("XDG_RUNTIME_DIR").is_some()
         );
-        check_cwd_chain(cwd.path(), me).unwrap();
+        check_cwd_chain(cwd.path()).unwrap();
         // Someone else's config file in the directory or above it is refused.
-        let e = check_cwd_chain(cwd.path(), me + 1).unwrap_err().to_string();
+        let e = check_chain_as(cwd.path(), &CONFIG_FILES, me + 1, me + 1)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("not safe"), "{e}");
         let root = std::env::temp_dir().join(format!("xtask-chain-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -1564,11 +1472,12 @@ mod tests {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         // /tmp itself is world-writable, so the chain from here fails at /tmp; check the part
         // below it by a root that is its own top: the check names the first bad directory.
-        let e = check_cwd_chain(&sub, me).unwrap_err().to_string();
+        let e = check_cwd_chain(&sub).unwrap_err().to_string();
         assert!(e.contains(std::env::temp_dir().to_str().unwrap()), "{e}");
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_config_file_that_is_not_ours_is_refused() {
         let dir = tool_cwd().unwrap();
@@ -1580,11 +1489,11 @@ mod tests {
             ("espflash.toml", dir.path().parent().unwrap().to_path_buf()),
         ] {
             let f = at.join(name);
-            check_chain_as(dir.path(), me, me).unwrap();
+            check_chain_as(dir.path(), &CONFIG_FILES, me, me).unwrap();
             fs::write(&f, b"").unwrap();
             // Our own file is accepted; the same file counts as someone else's for another uid.
-            let own = check_chain_as(dir.path(), me, me);
-            let theirs = check_chain_as(dir.path(), me, me + 7);
+            let own = check_chain_as(dir.path(), &CONFIG_FILES, me, me);
+            let theirs = check_chain_as(dir.path(), &CONFIG_FILES, me, me + 7);
             let _ = fs::remove_file(&f);
             own.unwrap();
             let e = theirs.unwrap_err().to_string();
@@ -1775,14 +1684,17 @@ mod tests {
 
     /// A by-id directory with entries for the UART port tests. `/dev/null` and `/dev/zero`
     /// stand in for the bridge's tty: character devices under `/dev` that every host has.
+    #[cfg(unix)]
     fn by_id_dir(tag: &str) -> PathBuf {
         let d = tmpdir(&format!("uart-{tag}"));
         fs::write(d.join("plain-file"), b"x").unwrap();
         d
     }
 
+    #[cfg(unix)]
     const CP2102: &str = "usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0";
 
+    #[cfg(unix)]
     fn link(dir: &Path, name: &str, to: &str) -> PathBuf {
         let p = dir.join(name);
         let _ = fs::remove_file(&p);
@@ -1790,6 +1702,7 @@ mod tests {
         p
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_cp210x_by_id_link_to_a_tty_is_accepted() {
         let d = by_id_dir("ok");
@@ -1807,6 +1720,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_port_outside_by_id_or_not_a_cp210x_name_is_refused_before_it_is_looked_at() {
         let d = by_id_dir("name");
@@ -1859,6 +1773,7 @@ mod tests {
         let _ = fs::remove_dir_all(&elsewhere);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_missing_port_or_a_link_out_of_dev_is_refused() {
         let d = by_id_dir("target");
@@ -1890,6 +1805,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_bridge_port_that_moved_to_another_device_is_not_used() {
         let d = by_id_dir("moved");
@@ -1921,6 +1837,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn over_a_bridge_only_the_transfers_are_fast_and_nothing_clears_the_register() {
         let d = by_id_dir("args");
@@ -1995,6 +1912,7 @@ mod tests {
 
     /// A stand-in `espflash` in `dir`: it appends its subcommand to `dir/log`, prints
     /// `dir/info` for `board-info`, and succeeds.
+    #[cfg(unix)]
     fn fake_espflash(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let p = dir.join("espflash");
@@ -2009,6 +1927,7 @@ mod tests {
     }
 
     /// What the stand-in ran, one subcommand a line, and forgets it.
+    #[cfg(unix)]
     fn ran(dir: &Path) -> Vec<String> {
         let log = fs::read_to_string(dir.join("log")).unwrap_or_default();
         let _ = fs::remove_file(dir.join("log"));
@@ -2018,6 +1937,7 @@ mod tests {
     /// Over a bridge, every step that writes or erases reads the chip's MAC first and is not run
     /// when another board answers; on the USB-Serial-JTAG port (whose name carries the MAC) the
     /// step runs without that read.
+    #[cfg(unix)]
     #[test]
     fn over_a_bridge_every_write_checks_the_chip_first() {
         let d = by_id_dir("recheck");

@@ -5,7 +5,8 @@
 //! over SWD, the nRF52840 over its UF2 bootloader, and the ESP32-S3 over espflash.
 
 pub mod args;
-#[cfg(test)]
+// The stand-in for `probe-rs` is a shell script.
+#[cfg(all(test, unix))]
 mod e2e;
 pub mod esp32s3;
 pub(crate) mod hash;

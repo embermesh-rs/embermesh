@@ -4,11 +4,8 @@
 //! deadline, and INFO is checked against the layout the host expects before anything is sized
 //! from it. Payload bytes are never printed.
 
-use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -18,7 +15,7 @@ use em_maint::{Cmd, DecodeError, MAX_DATA, MAX_FRAME, Receiver, Region, SECTOR_L
 
 use crate::backup::hash::sha256_hex;
 use crate::backup::layout::Layout;
-use crate::flash::run_bounded;
+use crate::platform;
 use crate::{Error, Result};
 
 /// Most stale bytes read before a request, and the longest time spent reading them.
@@ -401,7 +398,7 @@ pub fn region_of(file: &str) -> Option<Region> {
 
 /// A serial port opened for the protocol.
 pub struct SerialLink {
-    file: File,
+    file: platform::SerialPort,
 }
 
 impl SerialLink {
@@ -409,25 +406,11 @@ impl SerialLink {
     ///
     /// # Errors
     ///
-    /// `stty` fails or takes too long, or the port cannot be opened.
+    /// The port cannot be set up in time or opened.
     pub fn open(path: &Path) -> Result<SerialLink> {
-        run_bounded(
-            Command::new("stty")
-                .arg("-F")
-                .arg(path)
-                .args(["115200", "raw", "-echo", "-hupcl"]),
-            5,
-        )
-        .map_err(|e| Error::from(format!("cannot set up {}: {e}", path.display())))?;
-        // O_NONBLOCK | O_NOCTTY on Linux: reads and writes never block, and the port does not
-        // become the controlling terminal.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(0o4000 | 0o400)
-            .open(path)
-            .map_err(|e| Error::from(format!("cannot open {}: {e}", path.display())))?;
-        Ok(SerialLink { file })
+        Ok(SerialLink {
+            file: platform::open_serial(path)?,
+        })
     }
 }
 
