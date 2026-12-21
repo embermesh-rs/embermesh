@@ -585,7 +585,17 @@ against ZephCore built with the guard. Stock MeshCore has nothing like it.
   step needs only an hour and two), that are a strict majority of all such senders and whose
   consensus lies within 10 minutes of the GPS time, and never for a time more than two years
   after the build (the mesh bootstrap ceiling). The long tenure means fresh keys made after a
-  reboot emptied the table cannot vouch for a spoofed time within hours. On a small mesh, with
+  reboot emptied the table cannot vouch for a spoofed time within hours. Only senders whose
+  tenure began before the GPS time was set count (for a time restored at a warm reset, before
+  the boot), so keys made once a spoofed time appeared never vouch for it; after a reboot that
+  emptied the table, and on a node whose GPS fixes before it hears the mesh, the mesh cannot
+  vouch at all and the time waits for the operator. The mesh time sync's table of 32 senders
+  also admits at most 8 that are short of that 6-hour, three-advert tenure: past that a fresh
+  key takes no free slot, and may only displace another such entry that is farther away (a
+  newcomer never displaces an entry as close as it, as in ZephCore), so a flood of fresh keys
+  cannot fill the table. ZephCore admits any sender to a free slot. This slows how fast a node
+  that just rebooted fills its table (eight at a time, more as those earn the tenure) for the mesh
+  step as well; the uplink's corroboration counts the same table as before. On a small mesh, with
   fewer than six long-tenured senders, a node that rebooted without a battery-backed clock stays
   unconfirmed until an operator sets the time or runs `gps guard accept`. Later GPS times that
   agree with the clock it set confirm nothing. A confirmed GPS time past two years after the

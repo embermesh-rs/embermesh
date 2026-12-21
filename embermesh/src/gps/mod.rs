@@ -200,6 +200,24 @@ pub fn time_unvouched(board: &dyn crate::board::Board) -> bool {
     }
 }
 
+/// Tells the mesh time sync `ts` whether the clock holds a GPS time not vouched for
+/// ([`time_unvouched`]), so it counts only senders heard before that time towards vouching for
+/// it (`MeshTimeSync::note_gps_unvouched`). The roles call it every step, after [`poll`]: that
+/// covers a GPS time just set and one restored at boot. Returns the state.
+pub fn track_unvouched(
+    board: &dyn crate::board::Board,
+    ts: &mut crate::ext::timesync::MeshTimeSync,
+    now_ms: u32,
+) -> bool {
+    let unvouched = time_unvouched(board);
+    if unvouched {
+        ts.note_gps_unvouched(now_ms);
+    } else {
+        ts.note_gps_vouched();
+    }
+    unvouched
+}
+
 /// Someone set the clock by hand (the CLI's `time` or `clock sync`, the app): the GPS guard's
 /// drift anchor no longer describes it, and an alert about it is over
 /// (`gps_guard_clock_set_manually`). Other sources (the mesh time sync, the GPS itself) leave the
@@ -827,6 +845,26 @@ mod tests {
         assert_eq!(polled_clock(&mut rig), Some(T + 63));
         // A board without a GPS: nothing to tell.
         note_clock_set(&crate::testkit::FakeBoard::default(), TimeSource::Manual);
+    }
+
+    #[test]
+    fn the_sync_learns_when_the_clock_holds_an_unvouched_gps_time() {
+        use crate::ext::timesync::MeshTimeSync;
+        let mut ts = MeshTimeSync::new(false);
+        let mut board = crate::testkit::FakeBoard::default();
+        // No GPS: nothing is unvouched.
+        assert!(!track_unvouched(&board, &mut ts, 1_000));
+        assert_eq!(ts.gps_set_at(), None);
+        board.gps = Some(crate::testkit::FakeGps::unvouched());
+        assert!(track_unvouched(&board, &mut ts, 2_000));
+        assert!(ts.gps_set_at() == Some(2));
+        // The first time is kept.
+        assert!(track_unvouched(&board, &mut ts, 9_000));
+        assert!(ts.gps_set_at() == Some(2));
+        // Vouched for: over.
+        note_clock_set(&board, TimeSource::Manual);
+        assert!(!track_unvouched(&board, &mut ts, 10_000));
+        assert_eq!(ts.gps_set_at(), None);
     }
 
     #[test]

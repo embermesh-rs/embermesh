@@ -328,6 +328,7 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
         let p = crate::gps::poll(sys, &self.zc.inner().timesync);
         let now_ms = sys.env.ms.millis();
         let h = self.zc.inner_mut();
+        crate::gps::track_unvouched(&*sys.board, &mut h.timesync, now_ms);
         if let Some(f) = p.fix {
             h.live_lat = f.lat;
             h.live_lon = f.lon;

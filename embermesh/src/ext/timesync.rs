@@ -68,10 +68,19 @@ pub const BOOTSTRAP_QUORUM: u8 = 3;
 pub const VOUCH_TENURE_SECS: u32 = 6 * 3600;
 /// Adverts a sender needs in its tenure to count toward vouching for a GPS time.
 pub const VOUCH_MIN_ADVERTS: u16 = 3;
+/// Table slots that senders short of the vouch tenure ([`VOUCH_TENURE_SECS`] and
+/// [`VOUCH_MIN_ADVERTS`]) may hold between them (embermesh hardening): fresh keys cannot fill the
+/// table, so the rest stays for senders that earned the long tenure. A newcomer is admitted to a
+/// free slot only while fewer hold one; past that it may only displace one of them.
+pub const YOUNG_SLOTS_MAX: usize = 8;
 
 /// Bytes of a sender's public key that name it. 8 is a security floor, not a tuning knob: a
 /// shorter prefix lets an attacker grind key pairs that collide with a tenured honest voter.
 const PREFIX: usize = 8;
+
+/// Who votes: the tenure in seconds, the adverts in it, and, if set, the uptime before which the
+/// tenure must have begun.
+type Voters = (u32, u16, Option<u32>);
 
 /// One tracked sender.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -189,6 +198,10 @@ pub struct MeshTimeSync {
     bootstrap_steps: u32,
     backward_skips: u32,
     last_step_delta: i64,
+    /// The clock holds a GPS time that is not vouched for
+    /// ([`note_gps_unvouched`](Self::note_gps_unvouched)), set at uptime `gps_set_uptime`.
+    gps_unvouched: bool,
+    gps_set_uptime: u32,
     /// Uptime keeping, from the wrapping millisecond clock.
     last_ms: u32,
     rem_ms: u32,
@@ -229,6 +242,8 @@ impl MeshTimeSync {
             bootstrap_steps: 0,
             backward_skips: 0,
             last_step_delta: 0,
+            gps_unvouched: false,
+            gps_set_uptime: 0,
             last_ms: 0,
             rem_ms: 0,
             uptime_secs: 0,
@@ -258,27 +273,65 @@ impl MeshTimeSync {
     }
 
     fn corroborates_at(&self, up: u32, t: u32, tol_secs: u32) -> bool {
-        self.agrees(t, up, TENURE_SECS, TENURE_MIN_ADVERTS, tol_secs)
+        self.agrees(t, up, (TENURE_SECS, TENURE_MIN_ADVERTS, None), tol_secs)
     }
 
     /// Whether the mesh vouches for a GPS time `t` set on an unset clock: as
     /// [`corroborates`](Self::corroborates), but counting only senders tenured for
     /// [`VOUCH_TENURE_SECS`] with [`VOUCH_MIN_ADVERTS`] adverts, and never for a `t` past the
     /// bootstrap ceiling (the build time plus [`BOOTSTRAP_MAX_AHEAD_SECS`]). A node that rebooted
-    /// with an empty table therefore needs hours of adverts before the mesh can vouch.
+    /// with an empty table therefore needs hours of adverts before the mesh can vouch. Once the
+    /// GPS time is set ([`note_gps_unvouched`](Self::note_gps_unvouched)), only senders whose
+    /// tenure began before that count: keys made after a spoofed time appeared never vouch for
+    /// it, however long they keep advertising.
     pub fn vouches_for_gps(&self, now_ms: u32, t: u32, tol_secs: u32) -> bool {
         self.vouches_for_gps_at(self.peek(now_ms), t, tol_secs)
     }
 
     fn vouches_for_gps_at(&self, up: u32, t: u32, tol_secs: u32) -> bool {
+        let heard_before = self.gps_unvouched.then_some(self.gps_set_uptime);
         i64::from(t) <= i64::from(self.build_epoch) + BOOTSTRAP_MAX_AHEAD_SECS
-            && self.agrees(t, up, VOUCH_TENURE_SECS, VOUCH_MIN_ADVERTS, tol_secs)
+            && self.agrees(
+                t,
+                up,
+                (VOUCH_TENURE_SECS, VOUCH_MIN_ADVERTS, heard_before),
+                tol_secs,
+            )
+    }
+
+    /// The clock holds a GPS time that is not vouched for (set on an unset clock, or restored at
+    /// boot as such): from the first call until
+    /// [`note_gps_vouched`](Self::note_gps_vouched), [`vouches_for_gps`](Self::vouches_for_gps)
+    /// counts only senders whose tenure began before it. Later calls keep the first time.
+    pub fn note_gps_unvouched(&mut self, now_ms: u32) {
+        let up = self.touch(now_ms);
+        self.note_gps_unvouched_at(up);
+    }
+
+    fn note_gps_unvouched_at(&mut self, up: u32) {
+        if !self.gps_unvouched {
+            self.gps_unvouched = true;
+            self.gps_set_uptime = up;
+        }
+    }
+
+    /// The uptime (seconds) at which the clock took the GPS time not vouched for, if it holds one.
+    #[cfg(test)]
+    pub(crate) fn gps_set_at(&self) -> Option<u32> {
+        self.gps_unvouched.then_some(self.gps_set_uptime)
+    }
+
+    /// The clock's time is vouched for (or set by hand): ends
+    /// [`note_gps_unvouched`](Self::note_gps_unvouched).
+    pub fn note_gps_vouched(&mut self) {
+        self.gps_unvouched = false;
     }
 
     /// The shared check of [`corroborates`](Self::corroborates) and
-    /// [`vouches_for_gps`](Self::vouches_for_gps), counting senders with the given tenure.
-    fn agrees(&self, t: u32, up: u32, tenure_secs: u32, min_adverts: u16, tol_secs: u32) -> bool {
-        let c = self.consensus_with(t, up, tenure_secs, min_adverts);
+    /// [`vouches_for_gps`](Self::vouches_for_gps), counting senders with the given tenure
+    /// ([`Voters`]).
+    fn agrees(&self, t: u32, up: u32, voters: Voters, tol_secs: u32) -> bool {
+        let c = self.consensus_with(t, up, voters);
         c.valid
             && c.votes_for >= QUORUM
             && u16::from(c.votes_for) * 2 > u16::from(c.eligible)
@@ -286,8 +339,12 @@ impl MeshTimeSync {
     }
 
     /// `reset`: forgets everything and takes new settings.
+    /// An unvouched GPS time stays so ([`note_gps_unvouched`](Self::note_gps_unvouched)), and no
+    /// sender of the emptied table was heard before it.
     pub fn reset(&mut self, build_epoch: u32, forward_only: bool) {
+        let gps_unvouched = self.gps_unvouched;
         *self = Self::new(forward_only).with_build_epoch(build_epoch);
+        self.gps_unvouched = gps_unvouched;
     }
 
     /// Whether the clock may only step forward.
@@ -331,6 +388,11 @@ impl MeshTimeSync {
     pub fn would_accept(&self, key: &[u8; 32], advert_ts: u32) -> bool {
         self.find(key)
             .is_none_or(|i| advert_ts > self.slots[i].advert_ts)
+    }
+
+    /// Short of the vouch tenure: what [`YOUNG_SLOTS_MAX`] counts.
+    fn unproven(s: &Slot, uptime: u32) -> bool {
+        !Self::tenured_with(s, uptime, VOUCH_TENURE_SECS, VOUCH_MIN_ADVERTS)
     }
 
     fn tenured(s: &Slot, uptime: u32) -> bool {
@@ -397,17 +459,35 @@ impl MeshTimeSync {
             return;
         }
 
-        let idx = match self.slots.iter().position(|s| !s.used) {
+        // Senders short of the vouch tenure hold at most `YOUNG_SLOTS_MAX` slots (embermesh
+        // hardening): past that a newcomer takes no free slot and may only displace one of them.
+        let unproven = self
+            .slots
+            .iter()
+            .filter(|s| s.used && Self::unproven(s, up))
+            .count();
+        let capped = unproven >= YOUNG_SLOTS_MAX;
+        let free = if capped {
+            None
+        } else {
+            self.slots.iter().position(|s| !s.used)
+        };
+        let idx = match free {
             Some(i) => i,
             None => {
                 // Hop-priority admission: a new sender may only displace a young (not
-                // tenure-eligible) entry farther than it, or a mature one silent over 24 h.
-                // Among candidates the farthest goes, then the lowest count, then the stalest.
+                // tenure-eligible) entry farther than it, or a mature one silent over 24 h; an
+                // entry as close as the newcomer, or closer, is never displaced. Among candidates
+                // the farthest goes, then the lowest count, then the stalest.
                 let mut best: Option<usize> = None;
                 for (i, c) in self.slots.iter().enumerate() {
                     let young = !Self::tenured(c, up);
                     let silent = up.wrapping_sub(c.arrival_uptime) > MATURE_SILENT_EVICT_SECS;
-                    if (!young && !silent) || c.hops <= hops {
+                    if !c.used
+                        || (!young && !silent)
+                        || c.hops <= hops
+                        || (capped && !Self::unproven(c, up))
+                    {
                         continue;
                     }
                     let better = match best {
@@ -471,24 +551,21 @@ impl MeshTimeSync {
     /// votes. There are no absolute outlier thresholds against our own clock, so a local clock
     /// at epoch 0 still finds the true cluster.
     fn consensus(&self, local_time: u32, up: u32) -> Consensus {
-        self.consensus_with(local_time, up, TENURE_SECS, TENURE_MIN_ADVERTS)
+        self.consensus_with(local_time, up, (TENURE_SECS, TENURE_MIN_ADVERTS, None))
     }
 
-    /// [`consensus`](Self::consensus) over the senders with the given tenure.
-    fn consensus_with(
-        &self,
-        local_time: u32,
-        up: u32,
-        tenure_secs: u32,
-        min_adverts: u16,
-    ) -> Consensus {
+    /// [`consensus`](Self::consensus) over the senders with the given tenure ([`Voters`]).
+    fn consensus_with(&self, local_time: u32, up: u32, voters: Voters) -> Consensus {
+        let (tenure_secs, min_adverts, heard_before) = voters;
         let mut c = Consensus::default();
         let mut val = [0i64; 2 * TABLE_SIZE];
         let mut typ = [0i8; 2 * TABLE_SIZE];
         let mut n = 0u8;
         let mut m = 0usize;
         for s in &self.slots {
-            if !Self::eligible_with(s, up, tenure_secs, min_adverts) {
+            if !Self::eligible_with(s, up, tenure_secs, min_adverts)
+                || heard_before.is_some_and(|b| s.first_uptime >= b)
+            {
                 continue;
             }
             let skew = Self::skew(s, local_time, up);
@@ -1402,17 +1479,19 @@ mod tests {
     }
 
     /// Six senders that agree, plus seven tenured ones scattered in groups smaller than six,
-    /// all with three adverts over more than 6 h.
+    /// all with three adverts over more than 6 h. They come in two waves, as at most
+    /// [`YOUNG_SLOTS_MAX`] senders short of that tenure are admitted.
     fn minority_fixture() -> Fixture {
         let mut f = Fixture::new(EPOCH, false);
-        for (ids, skew) in [
-            (1..=6, 0),
-            (7..=9, 5_000),
-            (10..=11, -5_000),
-            (12..=13, 20_000),
+        for (ids, skew, ups) in [
+            (1..=6, 0, [100, 10_000, 21_700]),
+            (7..=8, 5_000, [100, 10_000, 21_700]),
+            (9..=9, 5_000, [21_701, 32_000, 43_400]),
+            (10..=11, -5_000, [21_701, 32_000, 43_400]),
+            (12..=13, 20_000, [21_701, 32_000, 43_400]),
         ] {
             for id in ids {
-                for up in [100, 10_000, 21_700] {
+                for up in ups {
                     f.advert(id, skew, up, 0);
                 }
             }
@@ -1423,7 +1502,7 @@ mod tests {
     #[test]
     fn a_minority_cluster_does_not_corroborate() {
         let f = minority_fixture();
-        let up = 21_800;
+        let up = 43_500;
         // The six agree with EPOCH + up and form the largest cluster, but 13 senders are
         // eligible: six are no majority.
         let c = f.sync.consensus(EPOCH + up, up);
@@ -1508,5 +1587,160 @@ mod tests {
         }
         assert!(f.sync.corroborates_at(up, ceiling + 1, 600));
         assert!(!f.sync.vouches_for_gps_at(up, ceiling + 1, 600));
+    }
+
+    fn in_table(f: &Fixture, id: u32) -> bool {
+        f.sync.find(&key(id)).is_some()
+    }
+
+    fn used(f: &Fixture) -> usize {
+        f.sync.slots.iter().filter(|s| s.used).count()
+    }
+
+    #[test]
+    fn senders_short_of_the_vouch_tenure_hold_at_most_eight_slots() {
+        let mut f = Fixture::new(EPOCH, false);
+        for id in 1..=32 {
+            f.advert(id, 0, 100, 0);
+        }
+        assert_eq!(used(&f), YOUNG_SLOTS_MAX);
+        // Free slots are left, but not for another fresh key, at any distance.
+        f.advert(40, 0, 101, 0);
+        f.advert(41, 0, 101, 3);
+        assert!(!in_table(&f, 40) && !in_table(&f, 41));
+        // Once the first ones earn the vouch tenure, newcomers fill the free slots again.
+        for id in 1..=8 {
+            f.advert(id, 0, 10_000, 0);
+            f.advert(id, 0, 21_700, 0);
+        }
+        f.advert(40, 0, 21_701, 0);
+        assert!(in_table(&f, 40));
+        assert_eq!(used(&f), YOUNG_SLOTS_MAX + 1);
+    }
+
+    #[test]
+    fn a_newcomer_never_displaces_an_entry_as_close_as_it() {
+        // 24 senders with the vouch tenure (three waves of eight) and eight fresh ones: full.
+        let mut f = Fixture::new(EPOCH, false);
+        for wave in 0..3u32 {
+            let base = 100 + wave * 21_601;
+            for id in wave * 8 + 1..=wave * 8 + 8 {
+                for up in [base, base + 10_000, base + 21_600] {
+                    f.advert(id, 0, up, 2);
+                }
+            }
+        }
+        let up = 100 + 3 * 21_601;
+        for id in 25..=32 {
+            f.advert(id, 0, up, 2);
+        }
+        assert_eq!(used(&f), TABLE_SIZE);
+        // As far as the fresh ones: no free slot, so it is not admitted.
+        f.advert(50, 0, up + 1, 2);
+        assert!(!in_table(&f, 50));
+        assert!((25..=32).all(|id| in_table(&f, id)));
+        // Closer than them: it displaces one of them, never a tenured sender.
+        f.advert(51, 0, up + 2, 1);
+        assert!(in_table(&f, 51));
+        assert!((1..=24).all(|id| in_table(&f, id)));
+        // With a free slot, an equally close newcomer takes it and displaces nobody.
+        let mut f = Fixture::new(EPOCH, false);
+        for id in 1..=3 {
+            f.advert(id, 0, 100, 1);
+        }
+        f.advert(4, 0, 101, 1);
+        assert!((1..=4).all(|id| in_table(&f, id)));
+    }
+
+    #[test]
+    fn sybils_at_boot_cannot_crowd_out_honest_senders_or_vouch_a_spoofed_time() {
+        let spoof = 5_000;
+        let mut f = Fixture::new(EPOCH, false);
+        // After a reboot: six honest neighbours, then 32 fresh keys, all heard direct (a closer
+        // newcomer may still displace a farther fresh entry, as in ZephCore).
+        for id in 1..=6 {
+            f.advert(id, 0, 100, 0);
+        }
+        for id in 100..132 {
+            f.advert(id, spoof, 110, 0);
+        }
+        assert!((1..=6).all(|id| in_table(&f, id)));
+        assert_eq!(used(&f), YOUNG_SLOTS_MAX, "two of the 32 got in");
+        // The spoofed GPS time is set; everyone keeps advertising, the Sybils with new keys too.
+        f.sync.note_gps_unvouched_at(120);
+        for up in [10_000, 21_700] {
+            for id in 1..=6 {
+                f.advert(id, 0, up, 0);
+            }
+            for id in 100..164 {
+                f.advert(id, spoof, up, 0);
+            }
+        }
+        let up = 21_800;
+        assert!((1..=6).all(|id| in_table(&f, id)), "honest senders kept");
+        assert!(
+            !f.sync
+                .vouches_for_gps_at(up, EPOCH + up + spoof as u32, 600)
+        );
+        // The honest time is still vouched for.
+        assert!(f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+    }
+
+    #[test]
+    fn senders_first_heard_after_the_gps_time_was_set_do_not_vouch() {
+        let mut f = Fixture::new(EPOCH, false);
+        f.sync.note_gps_unvouched_at(50);
+        for id in 1..=6 {
+            for up in [100, 10_000, 21_700] {
+                f.advert(id, 0, up, 0);
+            }
+        }
+        let up = 21_800;
+        assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+        // The uplink's corroboration is unchanged.
+        assert!(f.sync.corroborates_at(up, EPOCH + up, 600));
+        // A later call keeps the first time.
+        f.sync.note_gps_unvouched_at(21_750);
+        assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+        // A sender whose tenure restarts after the set no longer counts either.
+        let mut f = Fixture::new(EPOCH, false);
+        for id in 1..=6 {
+            for up in [100, 10_000, 21_700] {
+                f.advert(id, 0, up, 0);
+            }
+        }
+        f.sync.note_gps_unvouched_at(200);
+        assert!(f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+        f.advert(1, 9_000, 21_750, 0); // inconsistent: its tenure starts again
+        assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+        // A reset keeps the time unvouched, and none of the new table predates it.
+        let mut f = Fixture::new(EPOCH, false);
+        f.sync.note_gps_unvouched_at(200);
+        f.sync.reset(EPOCH, false);
+        for id in 1..=6 {
+            for up in [100, 10_000, 21_700] {
+                f.advert(id, 0, up, 0);
+            }
+        }
+        assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+        f.sync.note_gps_vouched();
+        assert!(f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+    }
+
+    #[test]
+    fn an_honest_mesh_heard_before_the_gps_time_vouches_for_it() {
+        let mut f = Fixture::new(EPOCH, false);
+        for id in 1..=6 {
+            f.advert(id, 0, 100, 1);
+        }
+        f.sync.note_gps_unvouched_at(200);
+        for id in 1..=6 {
+            f.advert(id, 0, 10_000, 1);
+            f.advert(id, 0, 21_700, 1);
+        }
+        let up = 21_800;
+        assert!(f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+        assert!(f.sync.vouches_for_gps_at(up, EPOCH + up + 590, 600));
+        assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up + 3_600, 600));
     }
 }
