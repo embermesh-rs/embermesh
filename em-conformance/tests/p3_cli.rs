@@ -93,6 +93,11 @@ struct Host {
     input_flipped: bool,
     /// `input.ext` (duty-cycle and shutdown sessions): duty-cycle restarts, shutdown-reason text, the cad.stats text.
     dc_restarts: u32,
+    /// `input.ext` (listen-before-talk sessions): the contention estimate and window of
+    /// `get txdelay`, and the lbt.stats text (null: not available).
+    contention_est: f32,
+    lbt_win: u32,
+    lbt_text: Option<String>,
     shutdown: &'static str,
     cad_text: Option<String>,
     /// `input.ext.bootloader`: the bootloader version the board reports (absent: the harness
@@ -139,6 +144,9 @@ impl Host {
                 0x55 => "User Request",
                 _ => "Unknown",
             },
+            contention_est: i["ext"]["contention_est"].as_f64().unwrap_or(0.0) as f32,
+            lbt_win: i["ext"]["lbt_win"].as_u64().unwrap_or(0) as u32,
+            lbt_text: i["ext"]["lbt_text"].as_str().map(str::to_string),
             cad_text: i["ext"]["cad_text"].as_str().map(str::to_string),
             bootloader: match i["ext"].get("bootloader") {
                 None => Some("UF2 Bootloader 0.9.2".to_string()),
@@ -307,7 +315,16 @@ impl CliHost for Host {
         true
     }
     fn contention_estimate(&self) -> f32 {
-        0.0
+        self.contention_est
+    }
+    fn lbt_window_slots(&self) -> u32 {
+        self.lbt_win
+    }
+    fn format_lbt_stats(&mut self, out: &mut dyn std::fmt::Write, _cap: usize) -> bool {
+        // The CLI's writer does the cutting.
+        self.lbt_text
+            .as_ref()
+            .is_some_and(|t| out.write_str(t).is_ok())
     }
     fn clear_stats(&mut self) {}
     fn core_stats(&mut self) -> Option<CoreStats> {

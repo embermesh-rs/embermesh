@@ -151,6 +151,11 @@ struct ScriptRadio {
     /// Upstream: one `recvRaw` per `loop()`.
     one_frame_per_poll: bool,
     popped_this_poll: bool,
+    /// `radio.lbt_slot_ms` (0 = unknown).
+    lbt_slot: u32,
+    /// Moved by the `rx_end` events only.
+    rx_end_seq: u32,
+    rx_end_at: u32,
 }
 
 impl ScriptRadio {
@@ -166,6 +171,19 @@ impl ScriptRadio {
                 self.tx_latched = true;
             }
         }
+    }
+}
+
+impl ScriptRadio {
+    /// Starts a transmit, logged as `ev`.
+    fn start(&mut self, ev: &str, frame: &[u8]) {
+        emit(&self.log, &self.now, ev, json!({"bytes": hex(frame)}));
+        self.tx_active = true;
+        self.tx_latched = false;
+        self.tx_failing = self.fail_next > 0;
+        self.fail_next = self.fail_next.saturating_sub(1);
+        self.tx_len = frame.len();
+        self.tx_end = self.now.0.get().wrapping_add(self.airtime(frame.len()));
     }
 }
 
@@ -206,14 +224,22 @@ impl Radio for ScriptRadio {
             self.refused_pending = true;
             return Ok(());
         }
-        emit(&self.log, &self.now, "tx", json!({"bytes": hex(frame)}));
-        self.tx_active = true;
-        self.tx_latched = false;
-        self.tx_failing = self.fail_next > 0;
-        self.fail_next = self.fail_next.saturating_sub(1);
-        self.tx_len = frame.len();
-        self.tx_end = self.now.0.get().wrapping_add(self.airtime(frame.len()));
+        self.start("tx", frame);
         Ok(())
+    }
+    fn start_send_raw_no_lbt(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
+        // Never refused, and `refuse_tx` keeps its count.
+        self.start("tx_nolbt", frame);
+        Ok(())
+    }
+    fn lbt_slot_ms(&self) -> u32 {
+        self.lbt_slot
+    }
+    fn rx_end_seq(&self) -> u32 {
+        self.rx_end_seq
+    }
+    fn last_rx_end_ms(&self) -> u32 {
+        self.rx_end_at
     }
     fn take_send_outcome(&mut self) -> Option<TxOutcome> {
         if self.refused_pending {
@@ -275,6 +301,16 @@ struct Policy {
     zc_duty_pct: u8,
     up_airtime_budget_factor: f32,
     duty_window_ms: u32,
+    zc_lbt_ceiling_ms: u32,
+}
+
+impl Policy {
+    /// The ceiling in the whole seconds `cad.ceiling` has.
+    fn ceiling_s(&self) -> u8 {
+        let ms = self.zc_lbt_ceiling_ms;
+        assert!(ms.is_multiple_of(1000), "ceiling {ms} ms");
+        u8::try_from(ms / 1000).expect("ceiling in seconds")
+    }
 }
 
 struct Node {
@@ -332,6 +368,9 @@ impl MeshHandler for Node {
     fn rx_stuck_duration_ms(&self, mtu_airtime_ms: u32) -> Option<u32> {
         // Dispatcher::getRxStuckDuration
         self.zc.then(|| (3 * mtu_airtime_ms).max(10_000))
+    }
+    fn lbt_ceiling_ms(&self) -> u32 {
+        self.pol.zc_lbt_ceiling_ms
     }
     fn duty_cycle(&self) -> DutyCycle {
         if self.zc {
@@ -822,8 +861,7 @@ impl ZcConfigSource for Node {
             // The oracle has no flood resend.
             flood_retry: 0,
             flood_retry_wait_ms: 0,
-            // The oracle's harness leaves `getLbtCeilingMs` at its default.
-            lbt_ceiling_s: 0,
+            lbt_ceiling_s: self.pol.ceiling_s(),
         }
     }
 }
@@ -953,6 +991,7 @@ fn replay_with(case: &Value, drain_all: Option<bool>, mode: Mode) -> Outcome {
         zc_duty_pct: p["zc_duty_pct"].as_u64().unwrap() as u8,
         up_airtime_budget_factor: p["up_airtime_budget_factor"].as_f64().unwrap() as f32,
         duty_window_ms: p["duty_window_ms"].as_u64().unwrap() as u32,
+        zc_lbt_ceiling_ms: p["zc_lbt_ceiling_ms"].as_u64().unwrap_or(0) as u32,
     };
     let t_start = i["t_start"].as_u64().unwrap() as u32;
     let now = Now(Rc::new(Cell::new(t_start)));
@@ -984,6 +1023,9 @@ fn replay_with(case: &Value, drain_all: Option<bool>, mode: Mode) -> Outcome {
         refused_pending: false,
         one_frame_per_poll: !drain_all.unwrap_or(zc),
         popped_this_poll: false,
+        lbt_slot: i["radio"]["lbt_slot_ms"].as_u64().unwrap_or(0) as u32,
+        rx_end_seq: 0,
+        rx_end_at: 0,
     };
     let mut node = Node {
         // In production mode the policy is ZcPolicy's; the inner Node keeps upstream hooks.
@@ -1061,6 +1103,11 @@ fn drive<'r, H: Driven>(
                 }),
                 "busy" => mesh.radio().busy = e["on"].as_bool().unwrap(),
                 "refuse_tx" => mesh.radio().refuse = e["count"].as_u64().unwrap() as u32,
+                "rx_end" => {
+                    let r = mesh.radio();
+                    r.rx_end_seq = r.rx_end_seq.wrapping_add(1);
+                    r.rx_end_at = e["at"].as_u64().unwrap() as u32;
+                }
                 "fail_tx" => mesh.radio().fail_next = e["count"].as_u64().unwrap() as u32,
                 "send" => {
                     let mut env = Env {
