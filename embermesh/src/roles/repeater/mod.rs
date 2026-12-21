@@ -406,8 +406,13 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
             return;
         };
         let delta = h.timesync.last_step_delta();
+        if sys.env.rtc.set(t, TimeSource::MeshConsensus).is_err() {
+            return;
+        }
+        // Only a step the clock took, and shows, may end the advert hold.
+        h.timesync.note_mesh_step_taken(now_ms, sys.env.rtc.now());
         // A backward verdict is slewed: the clock does not jump, so nothing moves with it.
-        if sys.env.rtc.set(t, TimeSource::MeshConsensus).is_ok() && delta > 0 {
+        if delta > 0 {
             h.shift_clock_bookkeeping(delta);
         }
     }

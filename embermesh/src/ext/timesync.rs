@@ -209,7 +209,8 @@ pub struct MeshTimeSync {
     gps_set_uptime: u32,
     /// The clock's time when it was (the GPS time).
     gps_time: u32,
-    /// A mesh step brought the clock within [`crate::gps::VOUCH_TOL_SECS`] of the GPS time.
+    /// A mesh step the clock took brought it within [`crate::gps::VOUCH_TOL_SECS`] of the GPS
+    /// time ([`note_mesh_step_taken`](MeshTimeSync::note_mesh_step_taken)).
     hold_released: bool,
     /// Uptime keeping, from the wrapping millisecond clock.
     last_ms: u32,
@@ -331,8 +332,9 @@ impl MeshTimeSync {
     }
 
     /// Whether the automatic adverts held for an unvouched GPS time may go again: 24 h of uptime
-    /// after the hold began ([`ADVERT_HOLD_MAX_SECS`]), or once a mesh step brought the clock
-    /// within [`crate::gps::VOUCH_TOL_SECS`] of the GPS time. This vouches for nothing: the time
+    /// after the hold began ([`ADVERT_HOLD_MAX_SECS`]), or once a mesh step the clock took brought
+    /// it within [`crate::gps::VOUCH_TOL_SECS`] of the GPS time
+    /// ([`note_mesh_step_taken`](Self::note_mesh_step_taken)). This vouches for nothing: the time
     /// still anchors no replay floor and nothing is signed with it.
     pub fn advert_hold_released(&self, now_ms: u32) -> bool {
         self.advert_hold_released_at(self.peek(now_ms))
@@ -341,6 +343,28 @@ impl MeshTimeSync {
     fn advert_hold_released_at(&self, up: u32) -> bool {
         self.gps_unvouched
             && (self.hold_released || up.wrapping_sub(self.gps_set_uptime) >= ADVERT_HOLD_MAX_SECS)
+    }
+
+    /// The clock took the mesh step [`run_tick`](Self::run_tick) returned: the role set it with
+    /// `TimeSource::MeshConsensus` and the clock accepted it. `shown` is the time the clock shows
+    /// now, after the set. When it lies within [`crate::gps::VOUCH_TOL_SECS`] of the GPS time not
+    /// vouched for (run on by the uptime since it was set), the advert hold ends
+    /// ([`advert_hold_released`](Self::advert_hold_released)). Call it only after an accepted
+    /// set: a refused step left the clock where it was. An accepted backward step that the clock
+    /// is still slewing to does not show the new time yet, so it ends nothing either. This
+    /// vouches for nothing: the replay floor and the signing anchor do not move.
+    pub fn note_mesh_step_taken(&mut self, now_ms: u32, shown: u32) {
+        let up = self.touch(now_ms);
+        self.note_mesh_step_taken_at(up, shown);
+    }
+
+    fn note_mesh_step_taken_at(&mut self, up: u32, shown: u32) {
+        if self.gps_unvouched && !self.hold_released {
+            let gps_now =
+                i64::from(self.gps_time) + i64::from(up.wrapping_sub(self.gps_set_uptime));
+            self.hold_released = (i64::from(shown) - gps_now).unsigned_abs()
+                <= u64::from(crate::gps::VOUCH_TOL_SECS);
+        }
     }
 
     /// The uptime (seconds) at which the clock took the GPS time not vouched for, if it holds one.
@@ -796,13 +820,6 @@ impl MeshTimeSync {
             self.bootstrap_steps += 1;
         }
         self.last_step_delta = v.delta;
-        if self.gps_unvouched && !self.hold_released {
-            // The GPS time now, run on by the uptime since it was set.
-            let gps_now =
-                i64::from(self.gps_time) + i64::from(up.wrapping_sub(self.gps_set_uptime));
-            self.hold_released |=
-                (nt - gps_now).unsigned_abs() <= u64::from(crate::gps::VOUCH_TOL_SECS);
-        }
         TimeSyncOutcome {
             new_time: Some(nt as u32), // checked above
         }
@@ -1850,6 +1867,25 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_step_the_clock_did_not_take_keeps_the_advert_hold() {
+        // A step that agrees with the GPS time (as below), but the clock refused it: the
+        // verdict alone ends nothing.
+        let mut f = Fixture::new(EPOCH, false);
+        f.sync.note_gps_unvouched_at(100, EPOCH + 100 + 1000);
+        f.g(6, 1000);
+        assert!(f.evaluate(3700));
+        assert!(!f.sync.advert_hold_released_at(3700), "not taken yet");
+        // Taken, but the clock does not show it yet (a backward step it slews to): the clock
+        // still shows a time 1000 s from the GPS time.
+        f.sync.note_mesh_step_taken_at(3700, EPOCH + 3700);
+        assert!(!f.sync.advert_hold_released_at(3700));
+        // Shown: the hold ends, and the time is still not vouched for.
+        f.sync.note_mesh_step_taken_at(3700, f.now);
+        assert!(f.sync.advert_hold_released_at(3700));
+        assert_eq!(f.sync.gps_set_at(), Some(100), "still not vouched for");
+    }
+
+    #[test]
     fn a_mesh_step_that_agrees_with_the_gps_time_ends_the_advert_hold() {
         // The clock is 1000 s behind the mesh, and the GPS time agrees with the mesh: the step
         // brings the clock to it.
@@ -1857,6 +1893,7 @@ mod tests {
         f.sync.note_gps_unvouched_at(100, EPOCH + 100 + 1000);
         f.g(6, 1000);
         assert!(f.evaluate(3700));
+        f.sync.note_mesh_step_taken_at(3700, f.now);
         assert!(f.sync.advert_hold_released_at(3700));
         // Within the tolerance only: here the GPS time is the clock's, which the mesh steps
         // 1000 s away from it.
@@ -1864,12 +1901,14 @@ mod tests {
         f.sync.note_gps_unvouched_at(100, EPOCH + 100);
         f.g(6, 1000);
         assert!(f.evaluate(3700));
+        f.sync.note_mesh_step_taken_at(3700, f.now);
         assert!(!f.sync.advert_hold_released_at(3700));
         // 600 s off is still within it.
         let mut f = Fixture::new(EPOCH, false);
         f.sync.note_gps_unvouched_at(100, EPOCH + 100 + 400);
         f.g(6, 1000);
         assert!(f.evaluate(3700));
+        f.sync.note_mesh_step_taken_at(3700, f.now);
         assert!(f.sync.advert_hold_released_at(3700));
         // A step that is not applied (forward-only, backward) releases nothing.
         let mut f = Fixture::new(EPOCH, true);
