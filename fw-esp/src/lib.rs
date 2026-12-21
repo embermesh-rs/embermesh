@@ -1558,15 +1558,9 @@ where
     };
     if let Some(r) = clock_restored {
         use meshcore::time::{MillisClock, RtcClock};
-        match r.target {
-            // Slewing: the time shown is ahead of the true time by the lead left.
-            Some(target) => {
-                driver
-                    .role_mut()
-                    .trust_clock_slewing(io.wall.now(), target, ms.millis());
-            }
-            None => driver.role_mut().trust_clock(io.wall.now(), ms.millis()),
-        }
+        // A GPS time that was not vouched for before the reset anchors nothing now either.
+        let gps = io.board.gps();
+        em_app::clock::trust_restored(driver.role_mut(), gps, r, io.wall.now(), ms.millis());
     }
     // coex-spike: the uplink settings for the companion's network side.
     #[cfg(feature = "coex-spike")]

@@ -1,7 +1,8 @@
 //! The retained wall clock in `.em_retained`.
 //!
-//! Three words, `em_app::clock::encode(t)`, and a fourth with the boot marker (a copy of
-//! `GPREGRET2`, which a watchdog reset clears), in a NOLOAD section that `build.rs`'s `memory.x`
+//! Three words, `em_app::clock::encode_now(t)` (whose magic word also says whether a GPS time
+//! is vouched for), and a fourth with the boot marker (a copy of `GPREGRET2`, which a watchdog
+//! reset clears), in a NOLOAD section that `build.rs`'s `memory.x`
 //! places in its own 32-byte `RETAINED` memory region at a fixed address just below the stack
 //! (0x20039FE0 on both boards). The startup code never writes it, so it survives a soft reset, a
 //! watchdog reset and a panic reset, and the address is the same in every build, so it also
@@ -16,10 +17,10 @@
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use em_app::clock::{decode, encode, is_storable};
+use em_app::clock::{decode, encode_now, is_storable};
 use embassy_time::Instant;
 
-/// Words of the block: three of clock (`em_app::clock::encode`), one of boot marker, one of
+/// Words of the block: three of clock (`em_app::clock::encode_now`), one of boot marker, one of
 /// slew lead (`em_app::clock::encode_lead`; older images do not know it). The nRF54L's own
 /// retained words follow in the same 32-byte region, which leaves no room for a sixth.
 const WORDS: usize = 5;
@@ -109,7 +110,7 @@ pub fn store(t: u32) -> bool {
     LAST_LEAD.store(0, Ordering::Relaxed);
     LAST_AT_MS.store(now_ms(), Ordering::Relaxed);
     LAST_SECS.store(t, Ordering::Relaxed);
-    access(Some(encode(t)));
+    access(Some(encode_now(t)));
     // A time stored on its own (a step) ends any slew the lead word described.
     word(LEAD_WORD, Some(0));
     true
@@ -142,7 +143,7 @@ pub fn store_estimate() {
     let est = t.saturating_add(elapsed_ms / 1000);
     // Never encode an implausible time, whatever the statics held.
     if is_storable(est, crate::BUILD_EPOCH) {
-        access(Some(encode(est)));
+        access(Some(encode_now(est)));
         // The lead word is bound to the time it was stored with: re-bind it to the estimate.
         let lead = em_app::clock::lead_after(t, LAST_LEAD.load(Ordering::Relaxed), est);
         word(LEAD_WORD, Some(em_app::clock::encode_lead(est, lead)));

@@ -16,7 +16,7 @@
 //! Every accessor is a plain function: callers (the mesh hooks, the panic handler, the halts)
 //! never touch the block. The one `unsafe` block of this module is the volatile access to it.
 
-/// Words of the block: three of clock (`em_app::clock::encode`), one of boot marker, one of OTA
+/// Words of the block: three of clock (`em_app::clock::encode_now`), one of boot marker, one of OTA
 /// request, four of OTA key seed, one of the handheld's Bluetooth update gate (unused on the
 /// other images), and one of slew lead.
 pub(crate) const WORDS: usize = 11;
@@ -102,7 +102,7 @@ pub use hw::*;
 mod hw {
     use core::sync::atomic::{AtomicU32, Ordering};
 
-    use em_app::clock::{decode, encode, is_storable};
+    use em_app::clock::{decode, encode_now, is_storable};
     use embassy_time::Instant;
     use esp_hal::ram;
 
@@ -216,7 +216,7 @@ mod hw {
         LAST_LEAD.store(0, Ordering::Relaxed);
         LAST_AT_MS.store(now_ms(), Ordering::Relaxed);
         LAST_SECS.store(t, Ordering::Relaxed);
-        access(Some(encode(t)));
+        access(Some(encode_now(t)));
         // A time stored on its own (a step) ends any slew the lead word described.
         word(super::LEAD_WORD, Some(0));
         true
@@ -250,7 +250,7 @@ mod hw {
         };
         // Never encode an implausible time, whatever the statics held.
         if is_storable(est, crate::BUILD_EPOCH) {
-            access(Some(encode(est)));
+            access(Some(encode_now(est)));
             // The lead word is bound to the time it was stored with: re-bind it to the estimate.
             let last = LAST_SECS.load(Ordering::Relaxed);
             let lead = em_app::clock::lead_after(last, LAST_LEAD.load(Ordering::Relaxed), est);

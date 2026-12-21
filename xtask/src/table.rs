@@ -721,10 +721,14 @@ const HELTEC_V3_TARGET: u32 = 446;
 /// 448,960 bytes (V4-R8), the KISS modems 303,760 and 303,504 bytes.
 /// Raised by 1 KiB for the unmountable-storage boot warning (about 0.2 KiB): the V4 sensor
 /// 449,552 bytes keyed.
-const HELTEC_V4_TARGET: u32 = 440;
+/// Raised from 440 to 441 KiB for the retained clock marking a GPS time not vouched for across a warm reset: the V4 sensor 450,608 bytes
+/// keyed against 450,368 before (+240).
+const HELTEC_V4_TARGET: u32 = 441;
 /// Warn target (KiB) of the Heltec V3 observer (as [`ESP_OBSERVER_TARGET`]). Measured 1,027,424
 /// bytes (1003.3 KiB).
-const HELTEC_V3_OBSERVER_TARGET: u32 = 1004;
+/// Raised from 1004 to 1005 KiB for the retained clock marking a GPS time not vouched for across a warm reset: 1,028,224 bytes keyed
+/// against 1,028,016 before (+208).
+const HELTEC_V3_OBSERVER_TARGET: u32 = 1005;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 observers (as [`ESP_OBSERVER_TARGET`]). Measured
 /// 1,025,248 bytes (V4, 1001.2 KiB, which sets it) and 1,024,752 bytes (V4-R8).
 const HELTEC_V4_OBSERVER_TARGET: u32 = 1002;
@@ -886,7 +890,9 @@ const BRIDGE_RELEASED: bool = true;
 /// Radiacode `rad`/`rad_int` settings kept and saved): the RAK3112 RS232 bridge 896,240 bytes keyed.
 /// Raised from 876 to 877 KiB for the board layer for the Heltec boards (PSRAM, wired-link and battery fields, the RNG's ADC1 lend path now compiled on every board): measured with the CI stand-in key,
 /// the RAK3112 repeater-bridge-rs232 897,136 bytes against 896,672 before.
-const ESP_BRIDGE_RS232_TARGET: u32 = 877;
+/// Raised from 877 to 878 KiB for the retained clock marking a GPS time not vouched for across a warm reset: the RAK3112
+/// repeater-bridge-rs232 898,128 bytes keyed against 897,920 before (+208).
+const ESP_BRIDGE_RS232_TARGET: u32 = 878;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
@@ -969,7 +975,9 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 882;
 /// ZephCore (a GPS time set on an unset clock waits for the mesh or the operator to confirm it
 /// before the node trusts it; the drift budget also counted from a fixed anchor): 2,148,048
 /// bytes against 2,146,848 after the port, 1,200 bytes, rounded up to the next KiB.
-const ESP_TDECK_TARGET: u32 = 2098;
+/// Raised from 2098 to 2099 KiB for the retained clock marking a GPS time not vouched for across a warm reset: 2,148,496 bytes keyed
+/// against 2,148,144 before (+352).
+const ESP_TDECK_TARGET: u32 = 2099;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration
@@ -994,7 +1002,9 @@ const TBEAM_1W_OBSERVER_TARGET: u32 = 1006;
 /// repeater 1,163,280 bytes, 1136.02 KiB).
 const TBEAM_1W_UPLINK_TARGET: u32 = 1137;
 /// Warn target (KiB) of the T-Beam 1W RS-232 bridge repeater: measured 911,616 bytes (890.3 KiB).
-const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 891;
+/// Raised from 891 to 892 KiB for the retained clock marking a GPS time not vouched for across a warm reset (with the advert hold before it):
+/// 912,992 bytes keyed against 912,352 before (+640).
+const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 892;
 /// Warn target (KiB) of the T-Beam 1W ESP-NOW bridge repeater: measured 916,752 bytes
 /// (895.3 KiB). Raised 1 KiB for the advert hold while a GPS time is not vouched for and the
 /// GPS window on an unset clock (+128 bytes, keyed 917,568 bytes, 896.06 KiB).

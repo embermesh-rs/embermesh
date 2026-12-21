@@ -591,7 +591,12 @@ against ZephCore built with the guard. Stock MeshCore has nothing like it.
   agree with the clock it set confirm nothing. A confirmed GPS time past two years after the
   build moves the admin replay floor but is not signed with (as for a retained clock). ZephCore
   trusts the first GPS time on an unset clock at once, so a spoofed GPS could push the replay
-  floor years ahead. This holds with `gps guard off` too; no CLI reply changes.
+  floor years ahead. This holds with `gps guard off` too; no CLI reply changes. The state
+  survives a warm reset: the retained clock block marks such a time (another magic word), and
+  after the reset the clock comes back to it but it still anchors nothing, automatic adverts stay
+  held, and it waits to be confirmed as before. A block from an older image has no mark and is
+  trusted as that image trusted it; an older image given a marked block does not restore the
+  clock at all (it boots unset).
 - **The drift is also counted from a fixed point.** ZephCore restarts the 5 s plus 100 ppm budget
   at every GPS time it takes, so GPS times a few seconds off each could walk the clock away by
   minutes an hour. EmberMesh also checks each GPS time against the first one taken after a manual

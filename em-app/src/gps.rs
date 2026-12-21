@@ -21,6 +21,7 @@
 
 use core::cell::RefCell;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_futures::select::{Either3, select3};
 use embassy_sync::blocking_mutex::Mutex;
@@ -519,8 +520,24 @@ pub(crate) static SHARED: Mutex<Cs, RefCell<Shared>> = Mutex::new(RefCell::new(S
 /// Wakes the task when a handle changed a request.
 static WAKE: Signal<Cs, ()> = Signal::new();
 
+/// The guard's clock time is not vouched for: a copy, renewed ([`sync_unvouched`]) wherever the
+/// guard's state can change, that the retained clock reads without the lock (the panic handler
+/// stores the clock too).
+static UNVOUCHED: AtomicBool = AtomicBool::new(false);
+
 fn with<T>(f: impl FnOnce(&mut Shared) -> T) -> T {
     SHARED.lock(|c| f(&mut c.borrow_mut()))
+}
+
+/// Renews [`UNVOUCHED`] from the guard.
+fn sync_unvouched(s: &Shared) {
+    UNVOUCHED.store(!s.guard.is_time_vouched(), Ordering::Relaxed);
+}
+
+/// The clock holds a GPS time set on an unset clock that is not vouched for yet (or is about to:
+/// see `guard_judge_time`). Lock-free, for the retained clock (`crate::clock::encode_now`).
+pub fn time_unvouched() -> bool {
+    UNVOUCHED.load(Ordering::Relaxed)
 }
 
 fn ms() -> u32 {
@@ -693,7 +710,10 @@ impl GpsLink for GpsHandle {
         with(|s| s.ui_toggle.take())
     }
     fn with_guard(&self, f: &mut dyn FnMut(&mut GpsGuard)) -> bool {
-        with(|s| f(&mut s.guard));
+        with(|s| {
+            f(&mut s.guard);
+            sync_unvouched(s);
+        });
         true
     }
     fn guard_judge_time(
@@ -704,10 +724,16 @@ impl GpsLink for GpsHandle {
         now_ms: u32,
         build_epoch: u32,
     ) -> Option<TimeJudgement> {
-        with(|s| {
+        let j = with(|s| {
             s.guard.set_build_epoch(build_epoch);
-            Some(s.guard.judge_queued_time(approved, gps_time, clock, now_ms))
-        })
+            s.guard.judge_queued_time(approved, gps_time, clock, now_ms)
+        });
+        // The clock takes the time before the guard records it, and the retained clock stores
+        // it then: mark it not vouched for already, so a reset in between keeps that.
+        if j.leaves_unvouched() {
+            UNVOUCHED.store(true, Ordering::Relaxed);
+        }
+        Some(j)
     }
     fn note_gps_time(
         &self,
@@ -724,13 +750,19 @@ impl GpsLink for GpsHandle {
                 s.guard.vouch_time();
             }
             let vouched = s.guard.is_time_vouched();
+            sync_unvouched(s);
             // A time not vouched for does not hold off the phone's, which may vouch for it.
             note_time(s, taken && vouched, now_ms);
             vouched
         })
     }
     fn time_vouched(&self) -> bool {
-        with(|s| s.guard.is_time_vouched())
+        // The roles ask every step: this also renews the copy after a time judged but not
+        // taken (`guard_judge_time` marked it early).
+        with(|s| {
+            sync_unvouched(s);
+            s.guard.is_time_vouched()
+        })
     }
     fn guard_accept_alert(&self, clock: u32, now_ms: u32, build_epoch: u32) -> AlertAccept {
         let r = with(|s| accept_alert(s, clock, now_ms, build_epoch));
@@ -1532,6 +1564,38 @@ mod tests {
         assert!(!h.time_synced(2_000));
         assert!(h.note_gps_time(None, true, true, 2_000));
         assert!(h.time_synced(2_000));
+        // The retained clock's copy of the state: vouched for now. A GPS time about to set an
+        // unset clock marks it at once, before the clock stores the time.
+        assert!(h.time_vouched() && !time_unvouched());
+        let j = h.guard_judge_time(None, 1_800_000_000, 0, 2_000, 1_790_000_000);
+        assert!(j.is_some_and(|j| j.is_take()));
+        assert!(time_unvouched());
+        let block = crate::clock::encode_now(1_800_000_000);
+        assert_eq!(
+            crate::clock::decode_vouched(block),
+            Some((1_800_000_000, false))
+        );
+        // Not taken after all: the copy follows the guard again at the next look.
+        assert!(h.time_vouched() && !time_unvouched());
+        // A warm reset restores an unvouched time: the role anchors nothing and the guard holds
+        // it as not vouched for, until it is (here by hand).
+        let r = crate::clock::Restored {
+            shown: 1_800_000_000,
+            target: None,
+            vouched: false,
+        };
+        let mut role = crate::clock::tests::TrustLog::default();
+        assert!(!crate::clock::trust_restored(
+            &mut role,
+            Some(&h),
+            r,
+            1_800_000_000,
+            2_000
+        ));
+        assert_eq!(role.trusted, None);
+        assert!(!h.time_vouched() && time_unvouched());
+        h.with_guard(&mut GpsGuard::clock_set_manually);
+        assert!(h.time_vouched() && !time_unvouched());
         with(|s| s.guard.set_enabled(true));
         // The UI's switch is reported once.
         ui_switch(false);

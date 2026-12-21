@@ -2,10 +2,17 @@
 //! lives in `fw-nrf`.
 
 use embermesh::clock::{RtcSink, WallClock};
+use embermesh::gps::GpsLink;
+use embermesh::gps::guard::GpsGuard;
+use embermesh::role::Role;
 use meshcore::time::{MillisClock, RtcClock, TimeSource};
 
 /// Magic word of the retained block.
 const MAGIC: u32 = 0xAA55_CC33;
+/// Magic word of a retained block whose time came from GPS on an unset clock and is not vouched
+/// for yet (`embermesh::gps::guard::GpsGuard::is_time_vouched`). Images that do not know it
+/// reject the block, so they boot with the clock unset rather than trust that time.
+const MAGIC_UNVOUCHED: u32 = 0x5AA5_33CC;
 
 /// Earliest time accepted from the retained block (Unix seconds, 2026-03-01).
 pub const MIN_VALID_TIME: u32 = 1_772_323_200;
@@ -28,15 +35,41 @@ pub const fn is_storable(t: u32, build_epoch: u32) -> bool {
 
 /// The retained block for time `t`: `[MAGIC, t, MAGIC.rotate_left(7) ^ !t]`.
 pub const fn encode(t: u32) -> [u32; 3] {
-    [MAGIC, t, MAGIC.rotate_left(7) ^ !t]
+    encode_vouched(t, true)
+}
+
+/// The retained block for time `t`, marked as not vouched for unless `vouched`: the magic is
+/// then [`MAGIC_UNVOUCHED`].
+pub const fn encode_vouched(t: u32, vouched: bool) -> [u32; 3] {
+    let magic = if vouched { MAGIC } else { MAGIC_UNVOUCHED };
+    [magic, t, magic.rotate_left(7) ^ !t]
+}
+
+/// The retained block for time `t` with the GPS guard's state now ([`crate::gps::time_unvouched`]):
+/// what the platform stores.
+pub fn encode_now(t: u32) -> [u32; 3] {
+    encode_vouched(t, !crate::gps::time_unvouched())
 }
 
 /// The time held by a retained block, if the block is intact and the time is plausible
 /// (`t > MIN_VALID_TIME`).
 pub const fn decode(words: [u32; 3]) -> Option<u32> {
+    match decode_vouched(words) {
+        Some((t, _)) => Some(t),
+        None => None,
+    }
+}
+
+/// [`decode`], and whether the time is vouched for. A block written by an image that did not
+/// mark it (every block has [`MAGIC`] there) counts as vouched for, as that image treated it.
+pub const fn decode_vouched(words: [u32; 3]) -> Option<(u32, bool)> {
     let t = words[1];
-    if words[0] == MAGIC && words[2] == MAGIC.rotate_left(7) ^ !t && t > MIN_VALID_TIME {
-        Some(t)
+    let vouched = words[0] == MAGIC;
+    if (vouched || words[0] == MAGIC_UNVOUCHED)
+        && words[2] == words[0].rotate_left(7) ^ !t
+        && t > MIN_VALID_TIME
+    {
+        Some((t, vouched))
     } else {
         None
     }
@@ -112,6 +145,9 @@ pub struct Restored {
     /// The time the clock is slewing back to, if the reset interrupted a slew: `shown` less the
     /// lead that was left. The true time as the last trusted set gave it.
     pub target: Option<u32>,
+    /// The time is vouched for (see [`decode_vouched`]). One that is not must not anchor the
+    /// role's replay floor or what it signs ([`trust_restored`]).
+    pub vouched: bool,
 }
 
 /// [`restore`], and resumes a slew the reset interrupted. The clock is stepped to the time shown
@@ -124,6 +160,7 @@ pub fn restore_slew<M: MillisClock, S: RtcSink>(
     lead_word: u32,
     build_epoch: u32,
 ) -> Option<Restored> {
+    let vouched = decode_vouched(words)?.1;
     let shown = restore(wall, words)?;
     let target = decode_lead(lead_word, shown)
         .and_then(|lead| shown.checked_sub(lead))
@@ -132,16 +169,47 @@ pub fn restore_slew<M: MillisClock, S: RtcSink>(
         // A set below the time shown slews; it cannot be refused.
         wall.set(t, TimeSource::Manual).ok()?;
     }
-    Some(Restored { shown, target })
+    Some(Restored {
+        shown,
+        target,
+        vouched,
+    })
+}
+
+/// Hands a clock restored from the retained block to the role (`shown`: the wall clock now, at
+/// `now_ms`): a vouched-for time anchors its replay floor and what it signs
+/// ([`Role::trust_clock`], [`Role::trust_clock_slewing`] while a slew resumes). One that is not
+/// anchors nothing: the board's GPS guard (`gps`) is told the clock holds an unvouched time
+/// again, so the roles keep holding their automatic adverts and the time waits to be vouched
+/// for, as before the reset. Returns whether the role trusted it.
+pub fn trust_restored<R: Role>(
+    role: &mut R,
+    gps: Option<&dyn GpsLink>,
+    r: Restored,
+    shown: u32,
+    now_ms: u32,
+) -> bool {
+    if !r.vouched {
+        if let Some(g) = gps {
+            g.with_guard(&mut GpsGuard::mark_unvouched);
+        }
+        return false;
+    }
+    match r.target {
+        // Slewing: the time shown is ahead of the true time by the lead left.
+        Some(target) => role.trust_clock_slewing(shown, target, now_ms),
+        None => role.trust_clock(shown, now_ms),
+    }
+    true
 }
 
 /// Raises a valid retained block's time to at least `floor` (the build epoch); a time past
 /// [`max_valid`]`(floor)` is rejected (all-zero words, which [`decode`] refuses); an invalid
 /// block is returned unchanged, so [`restore`] still rejects it.
 pub fn clamp_restored(words: [u32; 3], floor: u32) -> [u32; 3] {
-    match decode(words) {
-        Some(t) if t > max_valid(floor) => [0; 3],
-        Some(t) if t < floor => encode(floor),
+    match decode_vouched(words) {
+        Some((t, _)) if t > max_valid(floor) => [0; 3],
+        Some((t, vouched)) if t < floor => encode_vouched(floor, vouched),
         _ => words,
     }
 }
@@ -160,8 +228,79 @@ impl RtcSink for RetainedSink {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A role that records what it was told to trust.
+    #[derive(Default)]
+    pub(crate) struct TrustLog {
+        pub(crate) trusted: Option<(u32, Option<u32>)>,
+    }
+
+    impl Role for TrustLog {
+        fn on_event(
+            &mut self,
+            _ev: embermesh::role::MeshEvent,
+            _sys: &mut embermesh::role::Sys<'_>,
+        ) -> embermesh::effects::Effects {
+            embermesh::effects::Effects::NONE
+        }
+        fn next_deadline(&self, _now_ms: u32) -> Option<u32> {
+            None
+        }
+        fn trust_clock(&mut self, rtc_now: u32, _now_ms: u32) {
+            self.trusted = Some((rtc_now, None));
+        }
+        fn trust_clock_slewing(&mut self, shown: u32, target: u32, _now_ms: u32) {
+            self.trusted = Some((shown, Some(target)));
+        }
+    }
+
+    #[test]
+    fn a_block_says_whether_its_time_is_vouched_for() {
+        let t = 1_800_000_000;
+        assert_eq!(decode_vouched(encode_vouched(t, false)), Some((t, false)));
+        assert_eq!(decode(encode_vouched(t, false)), Some(t));
+        // A block from an image that did not mark it counts as vouched for.
+        assert_eq!(decode_vouched(encode(t)), Some((t, true)));
+        // Each magic has its own check word: a swapped magic is no block.
+        let mut w = encode_vouched(t, false);
+        w[0] = encode(t)[0];
+        assert_eq!(decode_vouched(w), None);
+        // Raised to the build: the mark is kept.
+        let build = 1_810_000_000;
+        assert_eq!(
+            decode_vouched(clamp_restored(encode_vouched(t, false), build)),
+            Some((build, false))
+        );
+    }
+
+    #[test]
+    fn only_a_vouched_for_restored_time_is_trusted() {
+        let t = 1_800_000_000;
+        let ms = core::cell::Cell::new(0);
+        let kept = core::cell::Cell::new(0);
+        // A vouched-for block: the role anchors to it, and to the target of a resumed slew.
+        let mut wall = WallClock::with_sink(Ms2(&ms), Keep(&kept), 0);
+        let r = restore_slew(&mut wall, encode(t), 0, 1_790_000_000).expect("restored");
+        assert!(r.vouched);
+        let mut role = TrustLog::default();
+        assert!(trust_restored(&mut role, None, r, t, 0));
+        assert_eq!(role.trusted, Some((t, None)));
+        let mut wall = WallClock::with_sink(Ms2(&ms), Keep(&kept), 0);
+        let lead = encode_lead(t, 600);
+        let r = restore_slew(&mut wall, encode(t), lead, 1_790_000_000).expect("restored");
+        let mut role = TrustLog::default();
+        assert!(trust_restored(&mut role, None, r, t, 0));
+        assert_eq!(role.trusted, Some((t, Some(t - 600))));
+        // One that is not still sets the clock, and says so (the GPS side of `trust_restored`
+        // is tested with the GPS statics, in `gps`).
+        let mut wall = WallClock::with_sink(Ms2(&ms), Keep(&kept), 0);
+        let r =
+            restore_slew(&mut wall, encode_vouched(t, false), 0, 1_790_000_000).expect("restored");
+        assert_eq!((r.shown, r.vouched), (t, false));
+        assert_eq!(wall.now(), t);
+    }
 
     #[test]
     fn clamp_raises_an_early_time_and_keeps_the_rest() {

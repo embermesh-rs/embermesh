@@ -199,6 +199,12 @@ impl TimeJudgement {
     pub const fn is_take(&self) -> bool {
         !matches!(self.kind, Judged::Refuse(..))
     }
+
+    /// Recorded once the clock took it, it leaves the clock's time not vouched for: a GPS time
+    /// on an unset clock, other than the operator's accepted one.
+    pub const fn leaves_unvouched(&self) -> bool {
+        self.unset && matches!(self.kind, Judged::Take | Judged::Off)
+    }
 }
 
 /// A latitude and longitude box, degrees.
@@ -647,6 +653,12 @@ impl GpsGuard {
     /// The mesh agrees with the GPS time the clock took: it is vouched for.
     pub fn vouch_time(&mut self) {
         self.unvouched = false;
+    }
+
+    /// The clock was restored at boot (a warm reset) to a GPS time that was not vouched for
+    /// before the reset: it still is not.
+    pub fn mark_unvouched(&mut self) {
+        self.unvouched = true;
     }
 
     /// The clock's GPS time is vouched for: no GPS time was taken while it was unset since it

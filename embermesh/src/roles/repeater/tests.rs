@@ -2169,6 +2169,46 @@ fn automatic_adverts_wait_for_a_vouched_gps_time() {
 }
 
 #[test]
+fn an_unvouched_gps_time_restored_at_a_warm_reset_stays_untrusted_until_vouched_for() {
+    // What the platform does after a warm reset whose retained block marked the GPS time as
+    // not vouched for (`em_app::clock::trust_restored`): no `trust_clock`, and the guard holds
+    // the time as not vouched for again.
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].rig.board.gps = Some(crate::testkit::FakeGps::unvouched());
+    w.run(12_000);
+    let now = w.t;
+    let h = w.nodes[0].role.zc.inner_mut();
+    assert_eq!(h.anchor.projected(now), None, "no admin replay floor");
+    assert_eq!(h.sign_anchor.projected(now), None, "nothing signed with it");
+    assert!(h.advert_held, "the first advert is held");
+    assert!(w.frames_from(0, 0).is_empty());
+    // Set on the local console: vouched for, both anchors follow, the held advert goes out.
+    let out = console(&mut w, 0, &std::format!("time {}", T0_RTC + 100));
+    assert!(out.contains("-> OK"), "{out:?}");
+    w.run(1_000);
+    let now = w.t;
+    let h = w.nodes[0].role.zc.inner_mut();
+    assert!(h.anchor.projected(now).is_some());
+    assert!(h.sign_anchor.projected(now).is_some());
+    assert!(!h.advert_held);
+    assert_eq!(w.frames_from(0, 0).len(), 1);
+}
+
+#[test]
+fn a_vouched_time_restored_at_a_warm_reset_is_trusted() {
+    // A vouched-for block: the platform calls `trust_clock`; the guard is fresh (vouched for).
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].rig.board.gps = Some(crate::testkit::FakeGps::default());
+    w.nodes[0].role.trust_clock(T0_RTC, 0);
+    w.run(12_000);
+    let now = w.t;
+    let h = w.nodes[0].role.zc.inner_mut();
+    assert!(h.anchor.projected(now).is_some());
+    assert!(!h.advert_held);
+    assert_eq!(w.frames_from(0, 0).len(), 1, "the first advert");
+}
+
+#[test]
 fn gps_commands_reach_the_receiver() {
     use crate::cli::{GpsInfo, GpsState};
     let mut n = Node::new(22);
