@@ -1597,6 +1597,10 @@ that comes in needs a free place in the same pool.
   another one first. So anyone can lift the limit by sending such packets for the node to repeat.
   EmberMesh exempts only packets the node itself made, and then sends that packet and no other, also
   when a busy channel keeps it waiting. A repeated admin packet waits for airtime like any forward.
+- **Answers to flooded logins and requests wait for airtime**, as in ZephCore. They go out inside a
+  PATH packet, which also tells the client the way to the node, and PATH packets are not exempt. So
+  on a node that has used up its duty cycle a flooded login gets its answer only when there is
+  airtime again; a login or request sent along a known path is answered at once.
 - **What you see.** A dropped forward is a failed transmission in the packet log, a repeated ACK
   too. With no place left this is noted before the forwarding rules (hop limit, regions, filters)
   are asked, so a packet they would have refused can be among them. There is no
