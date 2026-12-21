@@ -11,14 +11,12 @@ use std::time::Duration;
 
 use super::Station;
 use super::maint::{Link, SerialLink, Timeouts};
-use crate::flash::{drive_path, valid_serial, wait_for};
+use crate::flash::{APP_WAIT_S, LEAVE_WAIT_S, drive_path, valid_serial, wait_for};
 use crate::platform::{self, DriveTools, bounded};
 use crate::{Error, Result};
 
-/// Seconds for the UF2 drive to appear after a touch or a reset.
+/// Seconds for the UF2 drive to appear after a touch.
 const DRIVE_WAIT_S: u64 = 30;
-/// Seconds for a port to appear after a flash.
-const PORT_WAIT_S: u64 = 30;
 /// Seconds to read a file from the drive (`CURRENT.UF2` is generated on the fly).
 const READ_S: u64 = 180;
 /// Seconds to write a UF2 to the drive.
@@ -225,7 +223,7 @@ impl Station for UsbStation {
             );
             self.write_error = Some(e.to_string());
         }
-        wait_for("the UF2 drive to leave", DRIVE_WAIT_S, || drive.left())
+        wait_for("the UF2 drive to leave", LEAVE_WAIT_S, || drive.left())
     }
 
     fn last_write_error(&mut self) -> Option<String> {
@@ -233,9 +231,7 @@ impl Station for UsbStation {
     }
 
     fn open_maint(&mut self) -> Result<Box<dyn Link>> {
-        wait_for("the maint port", PORT_WAIT_S, || {
-            self.maint_port().is_some()
-        })?;
+        wait_for("the maint port", APP_WAIT_S, || self.maint_port().is_some())?;
         // The port can show up before udev has set its permissions: try for a few seconds.
         let mut last = Error::from("the maint port vanished");
         for _ in 0..20 {
@@ -252,7 +248,7 @@ impl Station for UsbStation {
     }
 
     fn wait_app(&mut self) -> bool {
-        wait_for("the board to reappear", PORT_WAIT_S, || {
+        wait_for("the board to reappear", APP_WAIT_S, || {
             // The bootloader's own port, where the system still lists it, is not the app's.
             let boot = |n: &str| self.flashed.as_ref().is_some_and(|d| d.has_port(n));
             self.port(|n| !n.contains("_Maint_") && !boot(n)).is_some()
