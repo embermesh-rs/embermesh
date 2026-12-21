@@ -1575,6 +1575,10 @@ that comes in needs a free place in the same pool.
   some places that forwards never take: 8 of 32 on a repeater, 16 on a room server and a companion,
   which send more of their own. A forward that finds no other place is dropped, as in a full pool,
   and sets the same bit (1) in the error flags that `stats-core` and the status request report.
+  When a copy of it is heard later and there is a place again, that one is forwarded, as after a
+  full pool in ZephCore. Not so for adverts, and for channel messages this node has read itself:
+  it must not take them twice. If there is no place for both a repeated ACK and its extra
+  multipart copies, the ACK itself goes.
 - **A forward is dropped after waiting 30 minutes** past the time it was due. ZephCore and MeshCore
   send it however old it is. By then its sender has given up or tried again. The time is longer than
   a node waits for airtime after using up its duty cycle: 24 minutes at worst, with a 1% limit on
@@ -1593,7 +1597,9 @@ that comes in needs a free place in the same pool.
   another one first. So anyone can lift the limit by sending such packets for the node to repeat.
   EmberMesh exempts only packets the node itself made, and then sends that packet and no other, also
   when a busy channel keeps it waiting. A repeated admin packet waits for airtime like any forward.
-- **What you see.** A dropped forward is a failed transmission in the packet log. There is no
+- **What you see.** A dropped forward is a failed transmission in the packet log, a repeated ACK
+  too. With no place left this is noted before the forwarding rules (hop limit, regions, filters)
+  are asked, so a packet they would have refused can be among them. There is no
   counter for it, because no ZephCore reply has a field that fits.
 
 ## Power and reliability
