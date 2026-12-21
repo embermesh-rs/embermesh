@@ -10,7 +10,7 @@
 //! - **TX:** RX-busy gate, then LBT (one CAD, unless the frame was handed over
 //!   without it), then SetTx and a wait for
 //!   TX_DONE bounded by [`tx_wait_budget_ms`]. Nothing on air for any reason
-//!   before SetTx (gate busy, CAD busy, CAD or SetTx error) is
+//!   before SetTx (radio not configured, gate busy, CAD busy, CAD or SetTx error) is
 //!   [`TxOutcome::LbtRefused`]: ZephCore's `startSendRaw` returns false on
 //!   all of these and the dispatcher re-queues. A lost transmit after SetTx
 //!   (chip TIMEOUT, no TX_DONE in time, bus error) is [`TxOutcome::Failed`].
@@ -784,8 +784,15 @@ impl<C: LoRaChip> RadioService<C> {
             data[..t.len].copy_from_slice(&t.data[..t.len]);
             (t.len, t.lbt)
         });
-        if self.stage != Stage::Configured || len == 0 {
+        if len == 0 {
+            // No retry can send it.
             return self.finish(TxOutcome::Failed, false).await;
+        }
+        if self.stage != Stage::Configured {
+            // Accepted while the radio was ready, then a recovery in the same batch of requests
+            // failed to configure the chip. The frame was never on air, so it goes back.
+            self.shared.count_lbt(|c| c.gate = c.gate.wrapping_add(1));
+            return self.finish(TxOutcome::LbtRefused, false).await;
         }
 
         // Final gate before leaving RX (startSendRaw's isReceiving()).

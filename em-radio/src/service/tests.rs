@@ -1481,6 +1481,46 @@ fn recover_clears_a_held_gate_for_the_forced_send() {
 }
 
 #[test]
+fn a_frame_accepted_before_a_failed_recovery_goes_back() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.st().configure_ok = false;
+        // Dispatcher stuck-radio path: recover, then send in the same poll. The port still reads
+        // as ready, so it takes the frame.
+        port.recover_rx_state();
+        assert_eq!(port.start_send_raw(&[1, 2]), Ok(()));
+        until("tx end", || !port.is_tx_active()).await;
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::LbtRefused));
+        assert!(!port.is_radio_ready());
+        assert_eq!(port.control().lbt_counters().gate, 1);
+
+        // The next recovery succeeds and the frame goes out.
+        fake.st().configure_ok = true;
+        port.recover_rx_state();
+        until("ready again", || port.is_radio_ready()).await;
+        let out = send_and_finish(&fake, &mut port, true).await;
+        assert!(matches!(out, Some(TxOutcome::Sent { .. })));
+
+        // An empty frame can never be sent: it fails, whatever the radio's state.
+        for ok in [true, false] {
+            fake.st().configure_ok = ok;
+            port.recover_rx_state();
+            assert_eq!(port.start_send_raw(&[]), Ok(()));
+            until("tx end", || !port.is_tx_active()).await;
+            assert_eq!(port.take_send_outcome(), Some(TxOutcome::Failed));
+        }
+    });
+    assert_eq!(fake.st().tx_log.len(), 1);
+}
+
+#[test]
 fn reconfigure_applies_and_rejection_keeps_old() {
     let _c = clock();
     let Rig {
