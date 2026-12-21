@@ -19,6 +19,12 @@ use crate::platform::{self, DriveTools};
 use crate::table::{Chip, Role};
 use crate::{Error, Result, run};
 
+/// Seconds for the UF2 drive to go after the copy. The system can still be writing the file when
+/// the copy returns, and the bootloader programs flash as the blocks arrive. A Heltec T1 flash
+/// has gone past 30 s before the board restarted.
+pub(crate) const LEAVE_WAIT_S: u64 = 120;
+/// Seconds for the board's USB port to appear after the new image starts.
+pub(crate) const APP_WAIT_S: u64 = 60;
 /// Prefix of the USB CDC port names of EmberMesh firmware.
 const CDC_PREFIX: &str = "usb-EmberMesh_";
 /// Prefix of the Adafruit UF2 bootloader drive names.
@@ -343,13 +349,17 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
         }
         eprintln!("note: the drive went away during the copy ({e}); checking the board restarts");
     }
-    wait_for("the UF2 drive to leave", 30, || dev.left())?;
+    wait_for("the UF2 drive to leave", LEAVE_WAIT_S, || dev.left())?;
     // The new image may enumerate under another name or not at all (bring-up and test images),
     // so a missing port is a warning: the bootloader already took the image.
-    match wait_for("the board to reappear", 30, || cdc_path(&serial).is_some()) {
+    match wait_for("the board to reappear", APP_WAIT_S, || {
+        cdc_path(&serial).is_some()
+    }) {
         Ok(()) => println!("flashed {serial}: the board restarted"),
         Err(_) => {
-            eprintln!("warning: flashed {serial}, but no EmberMesh USB port reappeared within 30 s")
+            eprintln!(
+                "warning: flashed {serial}, but no EmberMesh USB port reappeared within {APP_WAIT_S} s"
+            )
         }
     }
     Ok(())
