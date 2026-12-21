@@ -145,7 +145,7 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `get dc.restarts` | Count of RX duty-cycle re-arms. Read it as a rate |
 | `get cad` | Always `> on` |
 | `get cad.stats` | Adaptive CAD status, or `not available` |
-| `get lbt.stats` | Listen-before-talk outcomes: `> streak:<ms>ms max:<ms>ms ref:<n> ceil:<n>`, then the radio's counters. `streak` is how long the channel check has refused every transmit, `max` the longest such time, `ref` the refusals in the current streak, and `ceil` the packets sent without the check because of `cad.ceiling` |
+| `get lbt.stats` | Listen-before-talk outcomes: `> streak:<ms>ms max:<ms>ms ref:<n> ceil:<n>`, then the radio's counters ` clr:<n> busy:<n>(<n>%) rx:<n> err:<n> gate:<n> slot:<ms>ms cad:<n>s` (` lbt:none gate:<n> slot:<ms>ms` for a radio without a channel check). `streak` is how long the channel check has refused every transmit, `max` the longest such time, `ref` the refusals in the current streak, and `ceil` the packets sent without the check because of `cad.ceiling`. `clr` and `busy` are the check's verdicts, `rx` the busy ones that a reception confirmed, `err` failed checks or starts, `gate` sends refused before the check, `slot` the slot width and `cad` the symbols per check |
 | `get cad.ceiling`, `set cad.ceiling <5-59\|default>` | Seconds a packet may be held back by a busy channel, from its first refusal, before it is sent without the channel check. Default 15. Applied at once. Error: `Error: ceiling is 5-59 seconds, or default` |
 | `get cad.auto`, `set cad.auto <on\|off>` | Adaptive CAD staircase. Default on |
 | `get cad.offset`, `set cad.offset <-8..12>` | Operating detection-peak offset. Default 0 |

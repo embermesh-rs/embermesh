@@ -193,6 +193,24 @@ impl RadioCtl for RadioCtlAdapter {
         self.ctl.format_cad_status(out, cap)
     }
 
+    /// ZephCore `formatLbtCounters`; a radio without a base peak has no channel check (or is not
+    /// configured yet).
+    fn format_lbt_counters(&mut self, out: &mut dyn core::fmt::Write) {
+        let symbols = self.ctl.lbt_cad_symbols();
+        // The CLI's writer cuts the text and never fails.
+        let _ = em_radio::format_lbt_counters(
+            &self.ctl.lbt_counters(),
+            symbols != 0,
+            self.ctl.lbt_slot_ms(),
+            symbols,
+            out,
+        );
+    }
+
+    fn reset_lbt_counters(&mut self) {
+        self.ctl.reset_lbt_counters();
+    }
+
     fn apply_cad(&mut self, c: CadPrefs) -> (i8, u8) {
         self.ctl.set_cad_config(CadConfig {
             auto: c.auto,
@@ -541,6 +559,41 @@ mod tests {
         let mut s = std::string::String::new();
         assert!(a.format_cad_status(&mut s, 4));
         assert_eq!(s, "cad");
+    }
+
+    #[test]
+    fn lbt_counters_follow_the_radio_and_clear() {
+        use meshcore::radio::{Radio, TxStartError};
+        let Rig {
+            fake,
+            service,
+            mut port,
+        } = rig();
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        let text = |a: &mut RadioCtlAdapter| {
+            let mut s = std::string::String::new();
+            a.format_lbt_counters(&mut s);
+            s
+        };
+        assert!(text(&mut a).starts_with(" lbt:none gate:0 slot:"));
+        crate::port_radio::testchip::drive(service, async {
+            fake.until("configured", |s| !s.configs.is_empty()).await;
+            for _ in 0..50 {
+                embassy_futures::yield_now().await;
+            }
+            assert_eq!(port.start_send_raw(&[1]), Ok(()));
+            assert_eq!(port.start_send_raw(&[2]), Err(TxStartError::Busy));
+            fake.until("the transmit", |s| s.txs == 1).await;
+            assert_eq!(
+                text(&mut a),
+                " clr:1 busy:0(0%) rx:0 err:0 gate:1 slot:20ms cad:4s"
+            );
+            a.reset_lbt_counters();
+            assert_eq!(
+                text(&mut a),
+                " clr:0 busy:0(0%) rx:0 err:0 gate:0 slot:20ms cad:4s"
+            );
+        });
     }
 
     #[test]

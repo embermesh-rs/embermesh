@@ -1740,7 +1740,6 @@ EmberMesh follows ZephCore 1.18.3 (its conformance oracle) except for these, whi
 
 | ZephCore 1.18.3 | EmberMesh |
 |---|---|
-| `get lbt.stats`: after the streak counters, the radio's own (`clr:.. busy:..(..%) rx:.. err:.. gate:.. slot:..ms cad:..s`) | The streak counters only (`streak:..ms max:..ms ref:.. ceil:..`) |
 | `get cad.stats` prints two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | The 1.18.2 fields only. CAD is always 4 symbols, ZephCore's default (its `lbt.cadsym` exists only in LBT-logging trial builds) |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
 | Forwarder role (two radios) | Not available |
