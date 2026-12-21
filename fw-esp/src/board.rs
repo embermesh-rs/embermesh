@@ -451,6 +451,10 @@ impl Board for EspBoard {
     }
 
     fn external_powered(&mut self) -> Option<bool> {
+        // Only the T-Deck can tell: its battery reading tells USB from the cell.
+        #[cfg(feature = "tdeck-ui")]
+        return crate::tdeck::battery::external();
+        #[cfg(not(feature = "tdeck-ui"))]
         None
     }
 

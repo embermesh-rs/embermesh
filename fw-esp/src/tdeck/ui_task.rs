@@ -408,6 +408,8 @@ mod normal {
                     }
                 }
             }
+            // The input task follows the screen (touch sleep, slower polls, keyboard light).
+            super::super::set_screen_on(ui.screen_on());
             // The passphrase page just closed (and the screen behind it was drawn, if on): no
             // passphrase pixels may stay in the strip buffer.
             let open = ui.passphrase_open();

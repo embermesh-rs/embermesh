@@ -557,8 +557,8 @@ pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> 
     unsafe {
         chip::sysmem::paint_stack();
     }
-    let p =
-        esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
+    // The chip's maximum; the T-Deck's own choice there (`CPU_CLOCK`, at the end of the file).
+    let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CPU_CLOCK));
     let reset = boot::take_reset_info();
     let ota_mode = retained::take_ota_request();
     let ota_key_seed = retained::take_ota_key();
@@ -2168,3 +2168,13 @@ macro_rules! __firmware {
         }
     };
 }
+
+/// The CPU clock `early_init` sets: the chip's maximum (240 MHz), except on the T-Deck, whose
+/// build picks it ([`tdeck::CPU_CLOCK`]). esp-hal sets the clock only at init. A constant, not a
+/// function, so the other images compile exactly as before.
+#[cfg(not(feature = "tdeck-ui"))]
+const CPU_CLOCK: esp_hal::clock::CpuClock = esp_hal::clock::CpuClock::max();
+
+/// The CPU clock `early_init` sets: the T-Deck build's choice ([`tdeck::CPU_CLOCK`]).
+#[cfg(feature = "tdeck-ui")]
+const CPU_CLOCK: esp_hal::clock::CpuClock = tdeck::CPU_CLOCK;

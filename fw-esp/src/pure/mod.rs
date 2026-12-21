@@ -44,4 +44,7 @@ pub mod sntp_retry;
 // the host tests, like `sd_policy`.
 #[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
 pub mod sysinfo;
+// The T-Deck's power savings (input polling, GPS standby, CPU clock), like `sd_policy`.
+#[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
+pub mod tdeck_power;
 pub mod touch;

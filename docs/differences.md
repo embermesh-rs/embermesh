@@ -777,6 +777,28 @@ from it:
   named zone is in use. Times on the air, in the message store and on the card stay UTC.
 - When the screen times out, the panel is turned fully off (its sleep mode), not only its
   backlight.
+- **Power saving.** The T-Deck saves power while the screen is off and while the GPS is not in
+  use:
+  - *Touch.* The touch controller sleeps while the screen is off, so a touch no longer wakes the
+    screen; a key, the trackball or a new message (with `wake`) does, and touch works again as
+    soon as the screen is on.
+  - *Keyboard.* While the screen is off the keyboard is read every 100 ms instead of every 15 ms
+    (a key still wakes the screen), and its backlight is turned off. The keyboard's own firmware
+    does not report its backlight, so the light stays off when the screen comes back: Alt+B turns
+    it on again, as before.
+  - *GPS.* When the GPS is turned off, or between the fixes of its periodic mode (every 300 s
+    unless `gps period` says otherwise), the u-blox module is put into its software standby
+    instead of being left running. It wakes on the next use, and the firmware then sets it to one
+    fix a second with only the NMEA sentences the node reads. The setting is not saved in the
+    module, and nothing about the GPS commands or their replies changes.
+  - *USB power.* A battery reading above 4.30 V means the T-Deck runs on USB power: the status bar,
+    the quick settings shade and Settings show "USB" instead of a percentage, and the first two
+    readings after the cable comes out show "--" while the cell voltage settles. The node now
+    knows it is on USB power: `power` answers `ext:yes` (it said `ext:no` before), and the
+    low-battery alert (`v.contact on` with `v.batteryalert`) works on battery. Before, the T-Deck
+    could not tell and never sent the alert.
+  - *CPU clock.* The image runs at 240 MHz as before; a build with `EM_TDECK_CPU_MHZ=160` (or
+    `80`) runs the CPU slower, for less power at the cost of slower drawing.
 - **Firmware updates.** The T-Deck takes updates only through its own "Firmware update" app:
   the user turns on Web upload, which joins the saved WiFi and shows the upload page's address
   with a one-window code (`http://<address>/u#K7QM-2XPA`: eight letters and digits, easy to

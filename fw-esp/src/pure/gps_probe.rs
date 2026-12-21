@@ -13,13 +13,13 @@ use core::fmt;
 /// M10 as fitted to the bench T-Deck, a Quectel LC86/LC76), then 9600 (an L76K, older u-blox).
 pub const BAUDS: [u32; 3] = [38_400, 115_200, 9_600];
 
-/// Switch-ons per boot that probe [`BAUDS`] (each about 4.5 s with no module) before the module
-/// counts as not fitted until the next restart.
+/// Probes of [`BAUDS`] per boot (each about 4.5 s with no module) before the module counts as not
+/// fitted until the next restart.
 pub const PROBE_SWITCH_ONS: u8 = 2;
 
-/// What the speed probe found this boot: the speed once known, or how many switch-ons probed in
-/// vain. The duty cycle switches the receiver on at every wake; only the first
-/// [`PROBE_SWITCH_ONS`] of them probe.
+/// What the speed probe found this boot: the speed once known, or how many probes were in
+/// vain. The GPS task probes at boot, at most [`PROBE_SWITCH_ONS`] times, not at the wakes of the
+/// duty cycle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Detection {
     baud: Option<u32>,
@@ -35,7 +35,7 @@ impl Detection {
         }
     }
 
-    /// Whether this switch-on should probe: no speed known and fewer than
+    /// Whether to probe (again): no speed known and fewer than
     /// [`PROBE_SWITCH_ONS`] probes missed.
     pub fn should_probe(&self) -> bool {
         self.baud.is_none() && self.misses < PROBE_SWITCH_ONS
