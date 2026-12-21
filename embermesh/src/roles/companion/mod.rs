@@ -477,7 +477,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         let p = crate::gps::poll(sys, &self.h().timesync);
         let now_ms = sys.env.ms.millis();
         let h = self.h();
-        crate::gps::track_unvouched(&*sys.board, &mut h.timesync, now_ms);
+        let clock = sys.env.rtc.now();
+        crate::gps::track_unvouched(&*sys.board, &mut h.timesync, now_ms, clock);
         let mut clock_set = false;
         if let Some(f) = p.fix {
             h.prefs.node_lat = f.lat;

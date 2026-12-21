@@ -202,16 +202,18 @@ pub fn time_unvouched(board: &dyn crate::board::Board) -> bool {
 
 /// Tells the mesh time sync `ts` whether the clock holds a GPS time not vouched for
 /// ([`time_unvouched`]), so it counts only senders heard before that time towards vouching for
-/// it (`MeshTimeSync::note_gps_unvouched`). The roles call it every step, after [`poll`]: that
+/// it and how long the automatic adverts are held (`MeshTimeSync::note_gps_unvouched`;
+/// `clock` is the wall clock now). The roles call it every step, after [`poll`]: that
 /// covers a GPS time just set and one restored at boot. Returns the state.
 pub fn track_unvouched(
     board: &dyn crate::board::Board,
     ts: &mut crate::ext::timesync::MeshTimeSync,
     now_ms: u32,
+    clock: u32,
 ) -> bool {
     let unvouched = time_unvouched(board);
     if unvouched {
-        ts.note_gps_unvouched(now_ms);
+        ts.note_gps_unvouched(now_ms, clock);
     } else {
         ts.note_gps_vouched();
     }
@@ -853,17 +855,17 @@ mod tests {
         let mut ts = MeshTimeSync::new(false);
         let mut board = crate::testkit::FakeBoard::default();
         // No GPS: nothing is unvouched.
-        assert!(!track_unvouched(&board, &mut ts, 1_000));
+        assert!(!track_unvouched(&board, &mut ts, 1_000, 1));
         assert_eq!(ts.gps_set_at(), None);
         board.gps = Some(crate::testkit::FakeGps::unvouched());
-        assert!(track_unvouched(&board, &mut ts, 2_000));
+        assert!(track_unvouched(&board, &mut ts, 2_000, 2));
         assert!(ts.gps_set_at() == Some(2));
         // The first time is kept.
-        assert!(track_unvouched(&board, &mut ts, 9_000));
+        assert!(track_unvouched(&board, &mut ts, 9_000, 9));
         assert!(ts.gps_set_at() == Some(2));
         // Vouched for: over.
         note_clock_set(&board, TimeSource::Manual);
-        assert!(!track_unvouched(&board, &mut ts, 10_000));
+        assert!(!track_unvouched(&board, &mut ts, 10_000, 10));
         assert_eq!(ts.gps_set_at(), None);
     }
 

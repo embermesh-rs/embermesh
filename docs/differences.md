@@ -578,7 +578,12 @@ against ZephCore built with the guard. Stock MeshCore has nothing like it.
   meanwhile (neither the first one after boot nor the periodic zero-hop and flood ones), so its
   identity is not dated with a time nobody confirmed; ZephCore sends them. The `advert` command
   still sends, with the same reply. The advert timers run on, and one held advert (a flood one
-  if any fell due) goes out as soon as the time is confirmed. The companion sends no automatic
+  if any fell due) goes out as soon as the time is confirmed. The hold ends without
+  confirmation too, after 24 hours of uptime from when it began (counted on uptime, not on the
+  clock, which may be the spoofed one), or as soon as a mesh time sync step brings the clock
+  within 10 minutes of the GPS time; that only lets the adverts go again: the time still
+  anchors no replay floor and is not signed with until it is confirmed. `get meshtimesync` is
+  ZephCore's reply and does not show the hold. The companion sends no automatic
   adverts of its own. The GPS time is confirmed by a manual set (`time`, `clock sync`, the app's
   time), by `gps guard accept`, or by the mesh time sync, checked each time the GPS sets the
   clock: at least six senders, each heard for 6 hours or more with at least three adverts (a mesh

@@ -73,6 +73,11 @@ pub const VOUCH_MIN_ADVERTS: u16 = 3;
 /// table, so the rest stays for senders that earned the long tenure. A newcomer is admitted to a
 /// free slot only while fewer hold one; past that it may only displace one of them.
 pub const YOUNG_SLOTS_MAX: usize = 8;
+/// How long a repeater, room server or sensor holds its automatic adverts while its clock's GPS
+/// time is not vouched for, at most: 24 h of uptime from when the hold began
+/// ([`advert_hold_released`](MeshTimeSync::advert_hold_released)). The wall clock may be the
+/// spoofed one, so it does not count.
+pub const ADVERT_HOLD_MAX_SECS: u32 = 24 * 3600;
 
 /// Bytes of a sender's public key that name it. 8 is a security floor, not a tuning knob: a
 /// shorter prefix lets an attacker grind key pairs that collide with a tenured honest voter.
@@ -202,6 +207,10 @@ pub struct MeshTimeSync {
     /// ([`note_gps_unvouched`](Self::note_gps_unvouched)), set at uptime `gps_set_uptime`.
     gps_unvouched: bool,
     gps_set_uptime: u32,
+    /// The clock's time when it was (the GPS time).
+    gps_time: u32,
+    /// A mesh step brought the clock within [`crate::gps::VOUCH_TOL_SECS`] of the GPS time.
+    hold_released: bool,
     /// Uptime keeping, from the wrapping millisecond clock.
     last_ms: u32,
     rem_ms: u32,
@@ -244,6 +253,8 @@ impl MeshTimeSync {
             last_step_delta: 0,
             gps_unvouched: false,
             gps_set_uptime: 0,
+            gps_time: 0,
+            hold_released: false,
             last_ms: 0,
             rem_ms: 0,
             uptime_secs: 0,
@@ -302,23 +313,46 @@ impl MeshTimeSync {
     /// The clock holds a GPS time that is not vouched for (set on an unset clock, or restored at
     /// boot as such): from the first call until
     /// [`note_gps_vouched`](Self::note_gps_vouched), [`vouches_for_gps`](Self::vouches_for_gps)
-    /// counts only senders whose tenure began before it. Later calls keep the first time.
-    pub fn note_gps_unvouched(&mut self, now_ms: u32) {
+    /// counts only senders whose tenure began before it, and the automatic adverts are held for
+    /// at most [`ADVERT_HOLD_MAX_SECS`] from it. `clock` is the wall clock now (the GPS time).
+    /// Later calls keep the first time.
+    pub fn note_gps_unvouched(&mut self, now_ms: u32, clock: u32) {
         let up = self.touch(now_ms);
-        self.note_gps_unvouched_at(up);
+        self.note_gps_unvouched_at(up, clock);
     }
 
-    fn note_gps_unvouched_at(&mut self, up: u32) {
+    fn note_gps_unvouched_at(&mut self, up: u32, clock: u32) {
         if !self.gps_unvouched {
             self.gps_unvouched = true;
             self.gps_set_uptime = up;
+            self.gps_time = clock;
+            self.hold_released = false;
         }
+    }
+
+    /// Whether the automatic adverts held for an unvouched GPS time may go again: 24 h of uptime
+    /// after the hold began ([`ADVERT_HOLD_MAX_SECS`]), or once a mesh step brought the clock
+    /// within [`crate::gps::VOUCH_TOL_SECS`] of the GPS time. This vouches for nothing: the time
+    /// still anchors no replay floor and nothing is signed with it.
+    pub fn advert_hold_released(&self, now_ms: u32) -> bool {
+        self.advert_hold_released_at(self.peek(now_ms))
+    }
+
+    fn advert_hold_released_at(&self, up: u32) -> bool {
+        self.gps_unvouched
+            && (self.hold_released || up.wrapping_sub(self.gps_set_uptime) >= ADVERT_HOLD_MAX_SECS)
     }
 
     /// The uptime (seconds) at which the clock took the GPS time not vouched for, if it holds one.
     #[cfg(test)]
     pub(crate) fn gps_set_at(&self) -> Option<u32> {
         self.gps_unvouched.then_some(self.gps_set_uptime)
+    }
+
+    /// Moves the start of the unvouched GPS time `secs` back, as if that much uptime had passed.
+    #[cfg(test)]
+    pub(crate) fn age_gps_hold(&mut self, secs: u32) {
+        self.gps_set_uptime = self.gps_set_uptime.wrapping_sub(secs);
     }
 
     /// The clock's time is vouched for (or set by hand): ends
@@ -750,6 +784,13 @@ impl MeshTimeSync {
             self.bootstrap_steps += 1;
         }
         self.last_step_delta = v.delta;
+        if self.gps_unvouched && !self.hold_released {
+            // The GPS time now, run on by the uptime since it was set.
+            let gps_now =
+                i64::from(self.gps_time) + i64::from(up.wrapping_sub(self.gps_set_uptime));
+            self.hold_released |=
+                (nt - gps_now).unsigned_abs() <= u64::from(crate::gps::VOUCH_TOL_SECS);
+        }
         TimeSyncOutcome {
             new_time: Some(nt as u32), // checked above
         }
@@ -1667,7 +1708,7 @@ mod tests {
         assert!((1..=6).all(|id| in_table(&f, id)));
         assert_eq!(used(&f), YOUNG_SLOTS_MAX, "two of the 32 got in");
         // The spoofed GPS time is set; everyone keeps advertising, the Sybils with new keys too.
-        f.sync.note_gps_unvouched_at(120);
+        f.sync.note_gps_unvouched_at(120, EPOCH + 120);
         for up in [10_000, 21_700] {
             for id in 1..=6 {
                 f.advert(id, 0, up, 0);
@@ -1689,7 +1730,7 @@ mod tests {
     #[test]
     fn senders_first_heard_after_the_gps_time_was_set_do_not_vouch() {
         let mut f = Fixture::new(EPOCH, false);
-        f.sync.note_gps_unvouched_at(50);
+        f.sync.note_gps_unvouched_at(50, EPOCH + 50);
         for id in 1..=6 {
             for up in [100, 10_000, 21_700] {
                 f.advert(id, 0, up, 0);
@@ -1700,7 +1741,7 @@ mod tests {
         // The uplink's corroboration is unchanged.
         assert!(f.sync.corroborates_at(up, EPOCH + up, 600));
         // A later call keeps the first time.
-        f.sync.note_gps_unvouched_at(21_750);
+        f.sync.note_gps_unvouched_at(21_750, EPOCH + 21_750);
         assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
         // A sender whose tenure restarts after the set no longer counts either.
         let mut f = Fixture::new(EPOCH, false);
@@ -1709,13 +1750,13 @@ mod tests {
                 f.advert(id, 0, up, 0);
             }
         }
-        f.sync.note_gps_unvouched_at(200);
+        f.sync.note_gps_unvouched_at(200, EPOCH + 200);
         assert!(f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
         f.advert(1, 9_000, 21_750, 0); // inconsistent: its tenure starts again
         assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
         // A reset keeps the time unvouched, and none of the new table predates it.
         let mut f = Fixture::new(EPOCH, false);
-        f.sync.note_gps_unvouched_at(200);
+        f.sync.note_gps_unvouched_at(200, EPOCH + 200);
         f.sync.reset(EPOCH, false);
         for id in 1..=6 {
             for up in [100, 10_000, 21_700] {
@@ -1733,7 +1774,7 @@ mod tests {
         for id in 1..=6 {
             f.advert(id, 0, 100, 1);
         }
-        f.sync.note_gps_unvouched_at(200);
+        f.sync.note_gps_unvouched_at(200, EPOCH + 200);
         for id in 1..=6 {
             f.advert(id, 0, 10_000, 1);
             f.advert(id, 0, 21_700, 1);
@@ -1742,5 +1783,59 @@ mod tests {
         assert!(f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
         assert!(f.sync.vouches_for_gps_at(up, EPOCH + up + 590, 600));
         assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up + 3_600, 600));
+    }
+
+    #[test]
+    fn the_advert_hold_ends_after_a_day_of_uptime() {
+        let mut f = Fixture::new(EPOCH, false);
+        assert!(!f.sync.advert_hold_released_at(100), "nothing held");
+        f.sync.note_gps_unvouched_at(100, EPOCH + 100);
+        assert!(!f.sync.advert_hold_released_at(100));
+        assert!(
+            !f.sync
+                .advert_hold_released_at(100 + ADVERT_HOLD_MAX_SECS - 1)
+        );
+        assert!(f.sync.advert_hold_released_at(100 + ADVERT_HOLD_MAX_SECS));
+        // Counted from the first time, not a later call.
+        f.sync.note_gps_unvouched_at(50_000, EPOCH + 50_000);
+        assert!(f.sync.advert_hold_released_at(100 + ADVERT_HOLD_MAX_SECS));
+        // Vouched for: nothing is held, and a new unvouched time starts a new day.
+        f.sync.note_gps_vouched();
+        assert!(!f.sync.advert_hold_released_at(100 + ADVERT_HOLD_MAX_SECS));
+        f.sync.note_gps_unvouched_at(90_000, EPOCH + 90_000);
+        assert!(
+            !f.sync
+                .advert_hold_released_at(90_000 + ADVERT_HOLD_MAX_SECS - 1)
+        );
+    }
+
+    #[test]
+    fn a_mesh_step_that_agrees_with_the_gps_time_ends_the_advert_hold() {
+        // The clock is 1000 s behind the mesh, and the GPS time agrees with the mesh: the step
+        // brings the clock to it.
+        let mut f = Fixture::new(EPOCH, false);
+        f.sync.note_gps_unvouched_at(100, EPOCH + 100 + 1000);
+        f.g(6, 1000);
+        assert!(f.evaluate(3700));
+        assert!(f.sync.advert_hold_released_at(3700));
+        // Within the tolerance only: here the GPS time is the clock's, which the mesh steps
+        // 1000 s away from it.
+        let mut f = Fixture::new(EPOCH, false);
+        f.sync.note_gps_unvouched_at(100, EPOCH + 100);
+        f.g(6, 1000);
+        assert!(f.evaluate(3700));
+        assert!(!f.sync.advert_hold_released_at(3700));
+        // 600 s off is still within it.
+        let mut f = Fixture::new(EPOCH, false);
+        f.sync.note_gps_unvouched_at(100, EPOCH + 100 + 400);
+        f.g(6, 1000);
+        assert!(f.evaluate(3700));
+        assert!(f.sync.advert_hold_released_at(3700));
+        // A step that is not applied (forward-only, backward) releases nothing.
+        let mut f = Fixture::new(EPOCH, true);
+        f.sync.note_gps_unvouched_at(100, EPOCH + 100 - 1000);
+        f.g(6, -1000);
+        assert!(!f.evaluate(3700));
+        assert!(!f.sync.advert_hold_released_at(3700));
     }
 }

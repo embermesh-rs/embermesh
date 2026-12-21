@@ -2169,6 +2169,33 @@ fn automatic_adverts_wait_for_a_vouched_gps_time() {
 }
 
 #[test]
+fn the_advert_hold_ends_after_a_day_without_vouching_for_the_time() {
+    use crate::ext::timesync::ADVERT_HOLD_MAX_SECS;
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].rig.board.gps = Some(crate::testkit::FakeGps::unvouched());
+    w.run(12_000);
+    assert!(w.nodes[0].role.zc.inner_mut().advert_held);
+    assert!(w.frames_from(0, 0).is_empty());
+    // Short of a day of uptime: still held.
+    let ts = &mut w.nodes[0].role.zc.inner_mut().timesync;
+    ts.age_gps_hold(ADVERT_HOLD_MAX_SECS - 100);
+    w.run(1_000);
+    assert!(w.frames_from(0, 0).is_empty());
+    // A day: the held advert goes out...
+    let ts = &mut w.nodes[0].role.zc.inner_mut().timesync;
+    ts.age_gps_hold(100);
+    w.run(1_000);
+    assert_eq!(w.frames_from(0, 0).len(), 1, "the held advert");
+    let now = w.t;
+    assert!(!w.nodes[0].role.zc.inner_mut().advert_held);
+    // ...but the time is still not vouched for: no replay floor, nothing signed with it.
+    assert!(crate::gps::time_unvouched(&w.nodes[0].rig.board));
+    let h = w.nodes[0].role.zc.inner_mut();
+    assert_eq!(h.anchor.projected(now), None, "no admin replay floor");
+    assert_eq!(h.sign_anchor.projected(now), None, "nothing signed with it");
+}
+
+#[test]
 fn an_unvouched_gps_time_restored_at_a_warm_reset_stays_untrusted_until_vouched_for() {
     // What the platform does after a warm reset whose retained block marked the GPS time as
     // not vouched for (`em_app::clock::trust_restored`): no `trust_clock`, and the guard holds

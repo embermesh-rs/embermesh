@@ -328,7 +328,8 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
         let p = crate::gps::poll(sys, &self.zc.inner().timesync);
         let now_ms = sys.env.ms.millis();
         let h = self.zc.inner_mut();
-        crate::gps::track_unvouched(&*sys.board, &mut h.timesync, now_ms);
+        let clock = sys.env.rtc.now();
+        crate::gps::track_unvouched(&*sys.board, &mut h.timesync, now_ms, clock);
         if let Some(f) = p.fix {
             h.live_lat = f.lat;
             h.live_lon = f.lon;
@@ -515,8 +516,9 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
         let periodic = h.next_flood_advert.is_some_and(|t| is_due(now, t))
             || h.next_local_advert.is_some_and(|t| is_due(now, t));
         // No automatic advert while the clock's GPS time is not vouched for: it would date the
-        // node's identity with a time nobody confirmed.
-        let held = crate::gps::time_unvouched(&*sys.board);
+        // node's identity with a time nobody confirmed. Not for more than a day, though, nor
+        // once the mesh stepped the clock to agree with it (`advert_hold_released`).
+        let held = crate::gps::time_unvouched(&*sys.board) && !h.timesync.advert_hold_released(now);
         let release = !held && h.advert_held;
         if initial || periodic || release {
             let initial = initial.then_some(INITIAL_ADVERT_SEND_DELAY_MS);
