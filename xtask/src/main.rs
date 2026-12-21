@@ -4,6 +4,7 @@
 //! `rust-toolchain.toml` selects the pinned nightly, or inside `fw-esp` (the Espressif toolchain). The board and role table is in [`table`].
 
 mod appdesc;
+mod autobuild;
 mod backup;
 mod cli;
 mod dfu_pkg;
@@ -378,6 +379,9 @@ fn dispatch() -> Result<()> {
                 );
                 pick_serial(args.image.board, &what, &mut args.serial)?;
             }
+            // The key as the build reads it, so the two cannot disagree on whether there is one.
+            let key_set = || Ok(ota::pubkey_from_env()?.is_some());
+            autobuild::for_flash(&root(), &args, &key_set, &mut build)?;
             flash::flash(&root(), &args)?
         }
         cli::Command::FlashImage(mut a) => {
@@ -390,9 +394,15 @@ fn dispatch() -> Result<()> {
             };
             backup::flash_elf(&root(), a.board, &a.elf, a.serial.as_deref(), &esp)?;
         }
-        cli::Command::FlashForeign(a) => flash::flash_foreign(&root(), &a)?,
+        cli::Command::FlashForeign(a) => {
+            flash::precheck_foreign(&a)?;
+            // The current firmware is read through the maint image.
+            autobuild::for_maint(&root(), a.board, &mut build)?;
+            flash::flash_foreign(&root(), &a)?
+        }
         cli::Command::Backup(mut cmd) => {
             pick_backup(&mut cmd)?;
+            autobuild::for_backup(&root(), &cmd, &mut build)?;
             backup::run(&root(), &cmd)?
         }
         cli::Command::BackupSeal(a) => backup::sealed::run_seal(&a.dir, &a.file, a.pass)?,

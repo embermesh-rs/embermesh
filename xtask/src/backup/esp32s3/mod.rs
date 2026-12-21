@@ -1715,7 +1715,7 @@ fn check_opts(l: &Layout, cmd: &BackupCommand) -> Result<()> {
 }
 
 /// The MAC of `--serial`, which is required.
-fn serial_mac(serial: Option<&str>) -> Result<[u8; 6]> {
+pub(crate) fn serial_mac(serial: Option<&str>) -> Result<[u8; 6]> {
     let s = serial.ok_or_else(|| {
         Error::from(format!(
             "--serial is required for the ESP32-S3 boards: the board's MAC address \

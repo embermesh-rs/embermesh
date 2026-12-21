@@ -11,7 +11,7 @@ usage: cargo xtask <command>
             [--no-esp] [--target-kib N] [--fail-kib N]
   list [--json]
   menu
-  flash <board> <role> [--dev] [--serial <SERIAL>] [--port <PORT>]
+  flash <board> <role> [--build] [--dev] [--serial <SERIAL>] [--port <PORT>]
         [--erase-data --backup <dir> | --backup <dir>] [--allow-unknown-bootloader]
   flash <board> --image <elf> [--serial <SERIAL>] [--port <PORT>] [--erase-data] [--backup <dir>]
   flash <board> --foreign <file> --image-for <board> --serial <SERIAL> [--port <PORT>]
@@ -85,6 +85,10 @@ a node in use.
 `build all` also builds the ESP32-S3 images; --no-esp leaves them out (it says so).
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH,
 EMBERMESH_ALLOW_NO_GIT=1.
+flash <board> <role> builds the image first if there is none, and uses the one that is there
+otherwise (it prints its age); --build always builds it. An ESP32-S3 image is built without
+--build only when EM_OTA_PUBKEY is set. backup, restore and recover build a missing `maint` image
+(and the image of --app <role>) in the same way.
 flash: nRF52840 boards need --serial; for the nRF54L15 --serial is an optional probe selector
 VID:PID:SERIAL (required for xiao54lr: no default probe); for the ESP32-S3 boards --serial is required, the board's MAC. An ESP32-S3
 node that runs another image (no ESP-IDF partition table, or other bond and /lfs windows) is
@@ -114,8 +118,8 @@ Heltec V3 only. backup reads the whole
 flash twice; restore takes a safety backup, writes full.bin (--data-only: bond.bin, lfs.bin)
 and reads it back; `recover` erases the whole flash and writes full.bin back. --app, --image
 and --stock-hex are not for ESP32-S3.
-nRF52840: --serial is required. The tool flashes the `maint` image (build it with `cargo xtask
-build <board> maint`), reads or writes the bond store, /lfs and /ext over USB, and flashes the
+nRF52840: --serial is required. The tool flashes the `maint` image (built if it is
+missing), reads or writes the bond store, /lfs and /ext over USB, and flashes the
 app back. restore first takes a safety backup into <dir>.before-<UTC> (or --safety-backup),
 writes only the sectors that differ, compares SHA-256, then puts the app given by --app
 (default: the backup's app.bin; `none` leaves the board in the bootloader; --data-only keeps the
@@ -289,6 +293,8 @@ pub struct FlashArgs {
     pub ota_bench: bool,
     /// Accept a bootloader Model and Board-ID this tool does not know (nRF52840).
     pub allow_unknown_bootloader: bool,
+    /// Build the image even if there is one.
+    pub build: bool,
 }
 
 /// Arguments of `flash <board> --foreign <file>`.
@@ -692,6 +698,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     let (mut erase_data, mut backup) = (false, None);
     let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
     let (mut ota_bench, mut allow_unknown_bootloader) = (false, false);
+    let mut build = false;
     let (mut foreign, mut replace_bootloader, mut built_for) = (None, false, None);
     // Flags the --foreign path refuses to see twice (the other paths keep the last value).
     const ONCE: [&str; 6] = [
@@ -714,6 +721,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         match a.as_str() {
             "--foreign" => foreign = Some(it.next().ok_or("--foreign needs a file")?),
             "--replace-bootloader" => replace_bootloader = true,
+            "--build" => build = true,
             "--image-for" => built_for = Some(it.next().ok_or("--image-for needs a board")?),
             "--dev" => dev = true,
             "--dmg-test" => dmg_test = true,
@@ -744,6 +752,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         }
         let refused = [
             (file.is_some(), "--image"),
+            (build, "--build"),
             (dev, "--dev"),
             (dmg_test, "--dmg-test"),
             (crypto_v2, "--crypto-v2"),
@@ -783,6 +792,9 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         };
         if dev {
             return Err("--dev goes with <board> <role>, not with --image".into());
+        }
+        if build {
+            return Err("--build goes with <board> <role>, not with --image".into());
         }
         if dmg_test {
             return Err("--dmg-test goes with <board> <role>, not with --image".into());
@@ -853,6 +865,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         settings_probe,
         ota_bench,
         allow_unknown_bootloader,
+        build,
     }))
 }
 
@@ -1081,6 +1094,24 @@ mod tests {
         // Parsing does not supply a serial; the flash and backup commands refuse its absence.
         assert!(p("backup xiao54lr d").is_ok());
         assert!(p("backup xiao54lr --serial 2886:0066:0123ABCD d").is_ok());
+    }
+
+    #[test]
+    fn build_goes_with_a_board_and_a_role() {
+        for (line, want) in [
+            ("flash t1 companion", false),
+            ("flash t1 companion --build", true),
+        ] {
+            let Ok(Command::Flash(a)) = p(line) else {
+                panic!("{line}")
+            };
+            assert_eq!(a.build, want);
+        }
+        assert!(p("flash xiao54 --image a.elf --build").is_err());
+        assert!(
+            p("flash t1 --foreign a.uf2 --image-for t1 --serial ABC123 --backup d --build")
+                .is_err()
+        );
     }
 
     #[test]
