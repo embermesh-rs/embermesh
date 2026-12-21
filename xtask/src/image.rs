@@ -73,7 +73,7 @@ fn fw_command_with_env(program: &str, fw: &Path) -> Command {
 pub fn without_esp_path(path: &std::ffi::OsStr) -> std::ffi::OsString {
     let keep: Vec<PathBuf> = std::env::split_paths(path)
         .filter(|d| {
-            let s = platform::with_slashes(d);
+            let s = platform::path_key(d);
             !(s.contains("xtensa-esp") || s.contains("/toolchains/esp/"))
         })
         .collect();
@@ -575,6 +575,31 @@ fn export_value(text: &str, name: &str, path: &str, home: &str) -> Option<String
     })
 }
 
+/// Whether the PowerShell line `line` assigns to the environment variable `name` anywhere, in any
+/// way: `$Env:NAME = `, `$Env:NAME += `, `${Env:NAME} = `, after another command, or continued on the
+/// next line. A comment does not.
+fn assigns_env_ps1(line: &str, name: &str) -> bool {
+    if line.starts_with('#') {
+        return false;
+    }
+    // ASCII only, so every index is also one of `line`.
+    let lower = line.to_ascii_lowercase();
+    let var = format!("env:{}", name.to_ascii_lowercase());
+    lower.match_indices(&var).any(|(i, _)| {
+        let rest = &line[i + var.len()..];
+        // Another variable whose name only starts the same.
+        if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+            return false;
+        }
+        let rest = rest.strip_prefix('}').unwrap_or(rest).trim_start();
+        let op = ["+", "-", "*", "/", "%", "??"]
+            .iter()
+            .find_map(|o| rest.strip_prefix(o))
+            .unwrap_or(rest);
+        op.starts_with('=') || rest.starts_with('`')
+    })
+}
+
 /// The value of a variable that an `export-esp.ps1` sets, where each line that `espup` writes is
 /// `$Env:NAME = "value"` or `$Env:PATH = "dirs;" + $Env:PATH`. The lines run in order, so several
 /// can put directories in front of `path`. A line that sets `name` in any other form, or whose
@@ -592,6 +617,11 @@ fn export_value_ps1(text: &str, name: &str, path: &str) -> Option<String> {
             .and_then(|n| after(&line[n..], name).map(|m| line[n + m..].trim_start()))
             .and_then(|r| r.strip_prefix('='))
         else {
+            // Another line, unless it sets the variable in a form that is not understood: the value
+            // found so far would not be the one PowerShell ends with.
+            if assigns_env_ps1(line, name) {
+                return None;
+            }
             continue;
         };
         let (inner, tail) = rest.trim_start().strip_prefix('"')?.split_once('"')?;
@@ -1216,6 +1246,37 @@ mod tests {
         ] {
             assert_eq!(v(bad, "PATH"), None, "{bad}");
         }
+        // Nor does one keep its value when a later line sets it in a way that is not understood.
+        let good = "$Env:PATH = \"C:\\x;\" + $Env:PATH";
+        for bad in [
+            "$Env:PATH += \";C:\\y\"",
+            "$env:path+=\";C:\\y\"",
+            "$Env:PATH ??= \"C:\\y\"",
+            "${Env:PATH} = \"C:\\y\"",
+            "$x = 1; $Env:PATH = \"C:\\y\"",
+            "if ($x) { $Env:PATH = \"C:\\y\" }",
+            "$Env:PATH `\n= \"C:\\y\"",
+        ] {
+            for text in [format!("{good}\n{bad}"), format!("{bad}\n{good}")] {
+                assert_eq!(v(&text, "PATH"), None, "{text}");
+            }
+        }
+        // Lines that do not set it are ignored.
+        for other in [
+            "# $Env:PATH += \"C:\\y\"",
+            "$Env:PATHEXT += \";.PY\"",
+            "$Env:LIBCLANG_PATH += \"x\"",
+            "Write-Host $Env:PATH",
+            "$old = $Env:PATH",
+            "$Env:OTHER = $Env:PATH",
+            "\u{e9} $Env:PATH",
+        ] {
+            assert_eq!(
+                v(&format!("{good}\n{other}"), "PATH").as_deref(),
+                Some(r"C:\x;C:\Windows"),
+                "{other}"
+            );
+        }
         // Only PATH is added to.
         assert_eq!(v("$Env:A = \"x;\" + $Env:PATH", "A"), None);
     }
@@ -1570,6 +1631,15 @@ mod tests {
             without_esp_path(OsStr::new("/usr/bin")),
             OsStr::new("/usr/bin")
         );
+        // Windows does not tell directories apart by letter case, Linux does.
+        let odd = "/h/.rustup/ToolChains/ESP/XTENSA-ESP-elf/bin";
+        let kept = without_esp_path(&join(&["/usr/bin", odd]));
+        let want: &[&str] = if cfg!(windows) {
+            &["/usr/bin"]
+        } else {
+            &["/usr/bin", odd]
+        };
+        assert_eq!(kept, join(want));
         let c = fw_command("cargo", Path::new("/x"));
         let env: std::collections::HashMap<_, _> = c.get_envs().collect();
         assert_eq!(env.get(OsStr::new("LIBCLANG_PATH")), Some(&None));
