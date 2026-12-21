@@ -103,6 +103,46 @@ jobs:
       - name: cargo xtask list
         run: cargo --locked xtask list
 
+  windows:
+    name: xtask on Windows (clippy, tests, one nRF52840 image)
+    needs: lint
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: embermesh
+    steps:
+      # ember-meshcore has no .gitattributes: without this its files get CRLF line ends.
+      - name: Keep the line ends of the repositories
+        working-directory: ${{ github.workspace }}
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: embermesh
+          persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-xtask-${{ hashFiles('embermesh/Cargo.lock', 'embermesh/fw-nrf/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-xtask-
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      # --no-deps: the lint job checks the other crates, with the features they are meant to have.
+      - name: cargo clippy (xtask)
+        run: cargo clippy --locked --no-deps -p xtask --all-targets -- -D warnings
+      - name: cargo test (xtask)
+        run: cargo test --locked -p xtask
+      - name: Install toolchain from fw-nrf/rust-toolchain.toml
+        working-directory: embermesh/fw-nrf
+        run: rustup toolchain install
+      # clang (LLVM) and Python 3 are on the runner image.
+      - name: Build one image
+        run: cargo --locked xtask build t1000e companion
+
   em-web:
     name: em-web (wasm build and Node tests)
     needs: lint
