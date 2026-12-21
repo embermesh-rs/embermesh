@@ -2784,6 +2784,7 @@ fn gps_fix_sets_clock_position_and_blocks_phone_time() {
         sats: 8,
         utc: Some(gps_time),
         at_ms: 1_000,
+        approved: None,
     }));
     n.step();
     assert_eq!(n.rig.rtc.0, gps_time + 3);

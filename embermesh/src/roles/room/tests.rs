@@ -1840,6 +1840,7 @@ fn gps_fix_sets_the_clock_anchor_and_live_position() {
         at_ms: 0,
         sats: 7,
         alt_cm: 0,
+        approved: None,
     }));
     r.board.inner.gps = Some(g);
     r.tick();
@@ -1848,6 +1849,64 @@ fn gps_fix_sets_the_clock_anchor_and_live_position() {
     let t = r.t;
     let floor = r.handler().anchor.floor(1_795_000_000, t);
     assert_eq!(floor, 1_795_000_000 - meshcore::acl::REPLAY_WINDOW_SECS);
+}
+
+#[test]
+fn a_gps_time_past_the_sign_ceiling_is_not_signed_with() {
+    let build = 1_700_000_000u32;
+    let ceiling = build + crate::uplink::TOKEN_MAX_AHEAD_SECS;
+    for (utc, signed) in [(ceiling + 1, false), (ceiling, true)] {
+        let mut r = Room::new(32);
+        r.handler().timesync =
+            crate::ext::timesync::MeshTimeSync::new(true).with_build_epoch(build);
+        let g = crate::testkit::FakeGps::default();
+        g.available.set(true);
+        g.fix.set(Some(crate::gps::GpsFix {
+            lat_ndeg: 10_500_000_000,
+            lon_ndeg: -20_250_000_000,
+            utc: Some(utc),
+            ..crate::gps::GpsFix::default()
+        }));
+        r.board.inner.gps = Some(g);
+        r.tick();
+        assert_eq!(r.rig.rtc.0, utc);
+        let t = r.t;
+        // The admin floor follows the GPS either way; what is signed only up to the ceiling.
+        assert!(r.handler().anchor.projected(t).is_some());
+        assert_eq!(
+            r.handler().sign_anchor.projected(t).is_some(),
+            signed,
+            "{utc}"
+        );
+    }
+}
+
+#[test]
+fn automatic_adverts_wait_for_a_vouched_gps_time() {
+    let adverts = |r: &Room| {
+        r.air
+            .iter()
+            .filter(|a| parse(&a.1).payload_type() == PAYLOAD_TYPE_ADVERT)
+            .count()
+    };
+    let mut r = Room::new(33);
+    r.board.inner.gps = Some(crate::testkit::FakeGps::unvouched());
+    // The first advert after boot is held, the zero-hop kind.
+    r.run(12_000);
+    assert_eq!(adverts(&r), 0);
+    assert!(r.handler().advert_held && !r.handler().held_flood);
+    // `advert` still sends (on a radio set on purpose).
+    r.role.tx.mark_configured();
+    r.run(1);
+    let out = r.console("advert");
+    assert!(out.contains("-> OK - Advert sent"), "{out:?}");
+    r.run(2_000);
+    assert_eq!(adverts(&r), 1);
+    // Vouched for: the held advert goes out.
+    crate::gps::note_clock_set(&r.board, meshcore::time::TimeSource::Manual);
+    r.run(1_000);
+    assert_eq!(adverts(&r), 2);
+    assert!(!r.handler().advert_held);
 }
 
 // ---------------------------------------------------------------------------------------------

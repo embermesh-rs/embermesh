@@ -19,6 +19,8 @@ use super::{Cx, region, reply, say};
 use crate::effects::{
     AdvertRequest, ModemConfig, RadioChange, RebootKind, SaveMask, TEMPRADIO_MAX_MINS,
 };
+#[cfg(any(test, feature = "gps-guard"))]
+use crate::gps::guard::FENCE_MAX_M;
 use crate::prefs::{
     ADVERT_LOC_NONE, ADVERT_LOC_PREFS, AIRTIME_FACTOR_MAX, BLE_NAME_PREFIX, CAD_OFFSET_MAX,
     CAD_OFFSET_MIN, EXTRA_SF_MAX, FLOOD_ADVERT_GAP_MAX_MIN, FLOOD_RETRY_COMPANION, FLOOD_RETRY_MAX,
@@ -398,6 +400,7 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
         let p = cx.host.prefs_mut();
         p.node_lat = lat;
         p.node_lon = lon;
+        gps_guard_reference(cx);
         cx.save_prefs();
         say!(cx, "OK");
     } else if command.starts_with(b"gps advert") {
@@ -739,6 +742,12 @@ fn gps_command(cx: &mut Cx<'_>, command: &[u8]) -> bool {
         } else {
             gps_fix_stats(cx);
         }
+    } else if cfg!(any(test, feature = "gps-guard"))
+        && (command.starts_with(b"gps guard")
+            || command.starts_with(b"gps fence")
+            || command == b"gps ref")
+    {
+        return gps_guard_command(cx, command, found);
     } else if command == b"gps diag" {
         if found {
             reply!(cx, "> req:{} ", u32::from(cx.host.gps_enabled()));
@@ -758,6 +767,99 @@ fn gps_command(cx: &mut Cx<'_>, command: &[u8]) -> bool {
     }
     true
 }
+
+/// The GPS guard's commands (ZephCore 1.18.3 `handleGpsCmd` with `CONFIG_ZEPHCORE_GPS_GUARD`):
+/// `gps guard [on|off|accept]`, `gps fence [<m>]`, `gps ref`. Only a board with a GPS has the guard
+/// (ZephCore builds it only with GNSS); on any other these lines are unknown, as before. False:
+/// not one of them (ZephCore matches `gps guard` and `gps fence` by prefix, then the exact forms,
+/// and lets any other tail go on). Built with feature `gps-guard` (the images with a GPS).
+#[cfg(any(test, feature = "gps-guard"))]
+#[inline(never)]
+fn gps_guard_command(cx: &mut Cx<'_>, command: &[u8], found: bool) -> bool {
+    if !cx.host.gps_guard(&mut |_| {}) {
+        return false;
+    }
+    if !found {
+        say!(cx, "Error, gps guard not supported");
+    } else if command == b"gps guard" {
+        say!(cx, "> ");
+        // `formatStatus(reply + 2, cap - 2)`: at most cap - 3 characters after the `> `.
+        let end = cx.r.len() + cx.reply_cap().saturating_sub(3);
+        let mut w = Capped {
+            inner: &mut cx.r,
+            end,
+        };
+        cx.host.gps_guard_status(&mut w);
+    } else if command == b"gps guard on" || command == b"gps guard off" {
+        let on = command[11] == b'n';
+        cx.host.gps_guard(&mut |g| g.set_enabled(on));
+        cx.host.prefs_mut().gps_guard = u8::from(on);
+        cx.save_prefs();
+        say!(cx, "OK");
+    } else if command == b"gps guard accept" {
+        use super::host::AlertAccept;
+        match cx.host.gps_guard_accept() {
+            AlertAccept::Accepted => say!(cx, "OK - clock set from GPS"),
+            AlertAccept::NoAlert => say!(cx, "Error, no time alert"),
+            AlertAccept::NoFix => say!(cx, "Error, no current trusted fix with the alerted time"),
+        }
+    } else if command == b"gps fence" {
+        let mut fence = 0;
+        cx.host.gps_guard(&mut |g| fence = g.fence());
+        reply!(cx, "> {fence}");
+    } else if let Some(arg) = command.strip_prefix(b"gps fence ") {
+        // `strtoul` with the first character a digit and nothing after the number: digits only.
+        let metres = (!arg.is_empty() && arg.iter().all(u8::is_ascii_digit))
+            .then(|| {
+                arg.iter().try_fold(0u32, |n, &c| {
+                    n.checked_mul(10)?.checked_add(u32::from(c - b'0'))
+                })
+            })
+            .flatten()
+            .filter(|&m| m <= FENCE_MAX_M);
+        match metres {
+            Some(m) => {
+                cx.host.gps_guard(&mut |g| g.set_fence(m));
+                // At most FENCE_MAX_M, so it fits the pref's `i32`.
+                cx.host.prefs_mut().gps_fence = m as i32;
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+            None => say!(cx, "Error, invalid fence"),
+        }
+    } else if command == b"gps ref" {
+        let mut reference = (0.0, 0.0);
+        cx.host.gps_guard(&mut |g| reference = g.reference());
+        say_fixed(cx, "> ", reference.0, 6);
+        cx.r.push_str(", ");
+        let _ = write_fixed(&mut cx.r, reference.1, 6);
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Without feature `gps-guard` (an image without a GPS) the guard's lines are unknown.
+#[cfg(not(any(test, feature = "gps-guard")))]
+fn gps_guard_command(_cx: &mut Cx<'_>, _command: &[u8], _found: bool) -> bool {
+    false
+}
+
+/// The GPS guard's fence follows the configured position on a server (`set lat`, `set lon`,
+/// `gps setloc`); a companion has none, its position follows the GPS (ZephCore
+/// `gpsGuardReference`).
+#[cfg(any(test, feature = "gps-guard"))]
+fn gps_guard_reference(cx: &mut Cx<'_>) {
+    if cx.host.caps().role == Role::Companion {
+        return;
+    }
+    let (lat, lon) = (cx.host.prefs().node_lat, cx.host.prefs().node_lon);
+    cx.host.gps_guard(&mut |g| g.set_reference(lat, lon));
+}
+
+/// Without feature `gps-guard` there is no guard to tell.
+#[cfg(not(any(test, feature = "gps-guard")))]
+fn gps_guard_reference(_cx: &mut Cx<'_>) {}
 
 /// The first-fix window when the pref holds -1 (`CONFIG_ZEPHCORE_GPS_FIRST_FIX_TIMEOUT_SEC`).
 const GPS_FIRST_FIX_DEFAULT_S: u32 = 300;
@@ -2157,6 +2259,7 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
         } else {
             atof(arg)
         };
+        gps_guard_reference(cx);
         cx.save_prefs();
         say!(cx, "OK");
     } else if let Some(arg) = config.strip_prefix(b"lon ") {
@@ -2166,6 +2269,7 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
         } else {
             atof(arg)
         };
+        gps_guard_reference(cx);
         cx.save_prefs();
         say!(cx, "OK");
     } else if let Some(arg) = config.strip_prefix(b"flood.max.advert ") {

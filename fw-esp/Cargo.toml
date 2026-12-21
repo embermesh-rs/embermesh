@@ -629,6 +629,8 @@ tdeck-ui = [
     "dep:em-age",
     "dep:rand_core",
     "dep:embedded-graphics-core",
+    # The T-Deck's GPS: the GPS guard's commands.
+    "embermesh/gps-guard",
 ]
 # The PA fan control of the LilyGo T-Beam 1W (`fan`: the thermistor on ADC2, the fan task, the fan
 # commands of `embermesh/pa-fan`). Every T-Beam 1W image needs it (its board module is built only

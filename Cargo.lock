@@ -988,6 +988,7 @@ dependencies = [
  "ember-meshcore",
  "heapless",
  "hkdf",
+ "libm",
  "serde_json",
  "sha2",
  "zeroize",

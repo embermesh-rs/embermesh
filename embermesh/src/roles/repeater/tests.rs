@@ -176,6 +176,32 @@ impl Node {
     fn radio(&mut self) -> &mut Rd {
         self.role.mesh_mut().radio()
     }
+
+    /// Takes every free packet out of the pool, so nothing can be sent until they are given back.
+    fn drain_pool(&mut self) -> Vec<meshcore::pool::PacketHandle> {
+        let role = &mut self.role;
+        let mut env = Env {
+            ms: &self.rig.clock,
+            rtc: &mut self.rig.rtc,
+            rng: &mut self.rig.rng,
+        };
+        role.mesh.with_ctx(role.zc.inner_mut(), &mut env, |_, ctx| {
+            core::iter::from_fn(|| ctx.obtain_new_packet()).collect()
+        })
+    }
+
+    /// Returns packets [`drain_pool`](Self::drain_pool) took.
+    fn refill_pool(&mut self, held: Vec<meshcore::pool::PacketHandle>) {
+        let role = &mut self.role;
+        let mut env = Env {
+            ms: &self.rig.clock,
+            rtc: &mut self.rig.rtc,
+            rng: &mut self.rig.rng,
+        };
+        role.mesh.with_ctx(role.zc.inner_mut(), &mut env, |_, ctx| {
+            held.into_iter().for_each(|h| ctx.release(h));
+        });
+    }
 }
 
 /// Nodes in a sim with directed links; every TX goes to the linked nodes at once.
@@ -2011,6 +2037,7 @@ fn gps_fix_sets_the_clock_and_reanchors_the_replay_floor() {
         at_ms: 0,
         sats: 9,
         alt_cm: 0,
+        approved: None,
     }));
     n.step(2_000);
     // The fix waited 2 s: the clock is `gps_time + 2`, and the floor is an hour behind it.
@@ -2051,6 +2078,210 @@ fn gps_fix_sets_the_clock_and_reanchors_the_replay_floor() {
     n.step(4_000);
     assert_eq!(n.rig.rtc.0, live);
     assert_eq!(n.role.zc.inner().live_lat, 2.0);
+}
+
+#[test]
+fn a_gps_time_past_the_sign_ceiling_is_not_signed_with() {
+    use crate::gps::GpsFix;
+    let build = 1_700_000_000u32;
+    let ceiling = build + crate::uplink::TOKEN_MAX_AHEAD_SECS;
+    let fix = |utc, at_ms| GpsFix {
+        lat_ndeg: 1_000_000_000,
+        lon_ndeg: 1_000_000_000,
+        utc: Some(utc),
+        at_ms,
+        ..GpsFix::default()
+    };
+    // Past two years after the build: the admin floor follows the GPS, what is signed does not.
+    let mut n = Node::new(24);
+    fake_gps(&mut n).available.set(true);
+    n.role.zc.inner_mut().timesync =
+        crate::ext::timesync::MeshTimeSync::new(false).with_build_epoch(build);
+    fake_gps(&mut n).fix.set(Some(fix(ceiling + 1, 2_000)));
+    n.step(2_000);
+    assert_eq!(n.rig.rtc.0, ceiling + 1);
+    let h = n.role.zc.inner_mut();
+    assert!(h.anchor.projected(2_000).is_some());
+    assert_eq!(h.sign_anchor.projected(2_000), None);
+    // At the ceiling it is signed with.
+    let mut n = Node::new(25);
+    fake_gps(&mut n).available.set(true);
+    n.role.zc.inner_mut().timesync =
+        crate::ext::timesync::MeshTimeSync::new(false).with_build_epoch(build);
+    fake_gps(&mut n).fix.set(Some(fix(ceiling, 2_000)));
+    n.step(2_000);
+    assert_eq!(
+        n.role.zc.inner_mut().sign_anchor.projected(2_000),
+        Some(ceiling)
+    );
+}
+
+#[test]
+fn a_gps_time_on_an_unset_clock_leaves_the_replay_floor_until_vouched_for() {
+    use crate::gps::GpsFix;
+    use crate::gps::guard::GpsGuard;
+    let gps_time = 1_795_000_000u32;
+    let mut n = Node::new(23);
+    fake_gps(&mut n).available.set(true);
+    n.role.zc.inner_mut().timesync =
+        crate::ext::timesync::MeshTimeSync::new(false).with_build_epoch(1_790_000_000);
+    // A guard with a trusted fix at 4 s.
+    let mut g = GpsGuard::new(0, 1000);
+    for i in 0..5u32 {
+        g.check_fix(47.5, 19.05, 8, 12, gps_time - 4 + i, i * 1000);
+    }
+    *fake_gps(&mut n).guard.borrow_mut() = Some(g);
+    // The clock is unset: the GPS sets it, but the admin replay floor stays unanchored.
+    n.rig.rtc = ManualRtc(0);
+    let fix = |at_ms| GpsFix {
+        lat_ndeg: 47_500_000_000,
+        lon_ndeg: 19_050_000_000,
+        utc: Some(gps_time),
+        at_ms,
+        ..GpsFix::default()
+    };
+    fake_gps(&mut n).fix.set(Some(fix(4_000)));
+    n.step(4_000);
+    assert_eq!(n.rig.rtc.0, gps_time);
+    assert_eq!(n.role.zc.inner_mut().anchor.floor(gps_time, 4_000), 0);
+    // Set by hand (the operator agrees): the next GPS time anchors it.
+    crate::gps::note_clock_set(&n.rig.board, meshcore::time::TimeSource::Manual);
+    n.role.zc.inner_mut().anchor = Default::default();
+    fake_gps(&mut n).fix.set(Some(fix(4_500)));
+    n.step(4_500);
+    assert_eq!(
+        n.role.zc.inner_mut().anchor.floor(gps_time, 4_500),
+        gps_time - meshcore::acl::REPLAY_WINDOW_SECS
+    );
+}
+
+#[test]
+fn automatic_adverts_wait_for_a_vouched_gps_time() {
+    let adverts = |w: &World| {
+        w.frames_from(0, 0)
+            .iter()
+            .filter(|f| World::type_of(&f.2) == PAYLOAD_TYPE_ADVERT)
+            .count()
+    };
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].rig.board.gps = Some(crate::testkit::FakeGps::unvouched());
+    // Neither the first advert after boot nor a flood advert that falls due goes out.
+    w.run(12_000);
+    w.nodes[0].role.zc.inner_mut().next_flood_advert = Some(13_000);
+    w.run(2_000);
+    assert_eq!(adverts(&w), 0);
+    let h = w.nodes[0].role.zc.inner_mut();
+    assert!(h.held_flood, "the flood one is kept");
+    assert!(h.next_flood_advert.is_some_and(|t| t > 14_000), "re-armed");
+    // `advert` still sends, with its usual reply.
+    let out = console(&mut w, 0, "advert");
+    assert!(out.contains("-> OK - Advert sent"), "{out:?}");
+    w.run(2_000);
+    assert_eq!(adverts(&w), 1);
+    // Set by hand: vouched for, and the held advert goes out at once, as a flood.
+    crate::gps::note_clock_set(&w.nodes[0].rig.board, meshcore::time::TimeSource::Manual);
+    let t = w.t;
+    w.run(1_000);
+    let f = w.frames_from(0, t);
+    assert_eq!(f.len(), 1, "one held advert");
+    let p = parse(&f[0].2);
+    assert_eq!(p.payload_type(), PAYLOAD_TYPE_ADVERT);
+    assert!(p.is_route_flood());
+    assert!(!w.nodes[0].role.zc.inner_mut().advert_held);
+    // The timers send again.
+    w.nodes[0].role.zc.inner_mut().next_flood_advert = Some(w.t + 10);
+    w.run(1_000);
+    assert_eq!(adverts(&w), 3);
+}
+
+#[test]
+fn a_held_advert_stays_held_while_the_packet_pool_is_empty() {
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].rig.board.gps = Some(crate::testkit::FakeGps::unvouched());
+    w.run(12_000);
+    assert!(w.nodes[0].role.zc.inner_mut().advert_held);
+    // Vouched for while no packet is free: nothing goes out, and the advert stays held.
+    let taken = w.nodes[0].drain_pool();
+    assert!(!taken.is_empty());
+    crate::gps::note_clock_set(&w.nodes[0].rig.board, meshcore::time::TimeSource::Manual);
+    w.run(1_000);
+    assert!(w.frames_from(0, 0).is_empty());
+    assert!(
+        w.nodes[0].role.zc.inner_mut().advert_held,
+        "kept for the next try"
+    );
+    // A free packet again: the held advert goes out at the next call, not an interval later.
+    w.nodes[0].refill_pool(taken);
+    w.run(1_000);
+    assert_eq!(w.frames_from(0, 0).len(), 1, "the held advert");
+    assert!(!w.nodes[0].role.zc.inner_mut().advert_held);
+}
+
+#[test]
+fn the_advert_hold_ends_after_a_day_without_vouching_for_the_time() {
+    use crate::ext::timesync::ADVERT_HOLD_MAX_SECS;
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].rig.board.gps = Some(crate::testkit::FakeGps::unvouched());
+    w.run(12_000);
+    assert!(w.nodes[0].role.zc.inner_mut().advert_held);
+    assert!(w.frames_from(0, 0).is_empty());
+    // Short of a day of uptime: still held.
+    let ts = &mut w.nodes[0].role.zc.inner_mut().timesync;
+    ts.age_gps_hold(ADVERT_HOLD_MAX_SECS - 100);
+    w.run(1_000);
+    assert!(w.frames_from(0, 0).is_empty());
+    // A day: the held advert goes out...
+    let ts = &mut w.nodes[0].role.zc.inner_mut().timesync;
+    ts.age_gps_hold(100);
+    w.run(1_000);
+    assert_eq!(w.frames_from(0, 0).len(), 1, "the held advert");
+    let now = w.t;
+    assert!(!w.nodes[0].role.zc.inner_mut().advert_held);
+    // ...but the time is still not vouched for: no replay floor, nothing signed with it.
+    assert!(crate::gps::time_unvouched(&w.nodes[0].rig.board));
+    let h = w.nodes[0].role.zc.inner_mut();
+    assert_eq!(h.anchor.projected(now), None, "no admin replay floor");
+    assert_eq!(h.sign_anchor.projected(now), None, "nothing signed with it");
+}
+
+#[test]
+fn an_unvouched_gps_time_restored_at_a_warm_reset_stays_untrusted_until_vouched_for() {
+    // What the platform does after a warm reset whose retained block marked the GPS time as
+    // not vouched for (`em_app::clock::trust_restored`): no `trust_clock`, and the guard holds
+    // the time as not vouched for again.
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].rig.board.gps = Some(crate::testkit::FakeGps::unvouched());
+    w.run(12_000);
+    let now = w.t;
+    let h = w.nodes[0].role.zc.inner_mut();
+    assert_eq!(h.anchor.projected(now), None, "no admin replay floor");
+    assert_eq!(h.sign_anchor.projected(now), None, "nothing signed with it");
+    assert!(h.advert_held, "the first advert is held");
+    assert!(w.frames_from(0, 0).is_empty());
+    // Set on the local console: vouched for, both anchors follow, the held advert goes out.
+    let out = console(&mut w, 0, &std::format!("time {}", T0_RTC + 100));
+    assert!(out.contains("-> OK"), "{out:?}");
+    w.run(1_000);
+    let now = w.t;
+    let h = w.nodes[0].role.zc.inner_mut();
+    assert!(h.anchor.projected(now).is_some());
+    assert!(h.sign_anchor.projected(now).is_some());
+    assert!(!h.advert_held);
+    assert_eq!(w.frames_from(0, 0).len(), 1);
+}
+
+#[test]
+fn a_vouched_time_restored_at_a_warm_reset_is_trusted() {
+    // A vouched-for block: the platform calls `trust_clock`; the guard is fresh (vouched for).
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].rig.board.gps = Some(crate::testkit::FakeGps::default());
+    w.nodes[0].role.trust_clock(T0_RTC, 0);
+    w.run(12_000);
+    let now = w.t;
+    let h = w.nodes[0].role.zc.inner_mut();
+    assert!(h.anchor.projected(now).is_some());
+    assert!(!h.advert_held);
+    assert_eq!(w.frames_from(0, 0).len(), 1, "the first advert");
 }
 
 #[test]

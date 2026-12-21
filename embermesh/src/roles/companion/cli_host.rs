@@ -131,6 +131,7 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     /// A manual set arms the sync's 7-day suppression (`MeshTimeSync::noteManualSync`).
     fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError> {
         self.sys.env.rtc.set(secs, src)?;
+        crate::gps::note_clock_set(&*self.sys.board, src);
         if src == TimeSource::Manual {
             let at = self.sys.env.rtc.now();
             self.zc

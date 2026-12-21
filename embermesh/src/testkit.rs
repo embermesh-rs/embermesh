@@ -258,6 +258,25 @@ impl<const N: usize> Console for BufConsole<N> {
     }
 }
 
+impl FakeGps {
+    /// A receiver whose guard holds a GPS time it set on an unset clock, not vouched for yet
+    /// (firmware built on 1,790,000,000, the time 1,795,000,000).
+    pub fn unvouched() -> Self {
+        use crate::gps::guard::GpsGuard;
+        let t = 1_795_000_000u32;
+        let mut g = GpsGuard::new(1_790_000_000, 1000);
+        for i in 0..5u32 {
+            g.check_fix(47.5, 19.05, 8, 12, t - 4 + i, i * 1000);
+        }
+        assert!(g.accept_time(t, 0, 4_000), "an unset clock takes it");
+        assert!(!g.is_time_vouched());
+        let f = Self::default();
+        f.available.set(true);
+        *f.guard.borrow_mut() = Some(g);
+        f
+    }
+}
+
 /// A GPS receiver whose answers are set by the test, and which records what it was told.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FakeGps {
@@ -287,6 +306,8 @@ pub struct FakeGps {
     pub first_fix: core::cell::Cell<u32>,
     /// What `fix_stats` reports.
     pub stats: core::cell::Cell<crate::cli::GpsFixStats>,
+    /// The GPS guard, when the test gives the receiver one.
+    pub guard: core::cell::RefCell<Option<crate::gps::guard::GpsGuard>>,
 }
 
 impl crate::gps::GpsLink for FakeGps {
@@ -351,6 +372,57 @@ impl crate::gps::GpsLink for FakeGps {
     }
     fn take_ui_toggle(&self) -> Option<bool> {
         self.toggle.take()
+    }
+    fn with_guard(&self, f: &mut dyn FnMut(&mut crate::gps::guard::GpsGuard)) -> bool {
+        match self.guard.borrow_mut().as_mut() {
+            Some(g) => {
+                f(g);
+                true
+            }
+            None => false,
+        }
+    }
+    fn guard_judge_time(
+        &self,
+        approved: Option<crate::gps::guard::TimeJudgement>,
+        gps_time: u32,
+        clock: u32,
+        now_ms: u32,
+        build_epoch: u32,
+    ) -> Option<crate::gps::guard::TimeJudgement> {
+        match self.guard.borrow_mut().as_mut() {
+            Some(g) => {
+                g.set_build_epoch(build_epoch);
+                Some(g.judge_queued_time(approved, gps_time, clock, now_ms))
+            }
+            None => approved,
+        }
+    }
+    fn note_gps_time(
+        &self,
+        j: Option<crate::gps::guard::TimeJudgement>,
+        taken: bool,
+        corroborated: bool,
+        now_ms: u32,
+    ) -> bool {
+        let mut guard = self.guard.borrow_mut();
+        let vouched = guard.as_mut().is_none_or(|g| {
+            if let Some(j) = j {
+                g.record_time(j, now_ms);
+            }
+            if corroborated {
+                g.vouch_time();
+            }
+            g.is_time_vouched()
+        });
+        self.synced.set(taken && vouched);
+        vouched
+    }
+    fn time_vouched(&self) -> bool {
+        self.guard
+            .borrow()
+            .as_ref()
+            .is_none_or(crate::gps::guard::GpsGuard::is_time_vouched)
     }
 }
 

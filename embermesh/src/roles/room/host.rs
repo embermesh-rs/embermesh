@@ -101,6 +101,7 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError> {
         let before = self.sys.env.rtc.now();
         self.sys.env.rtc.set(secs, src)?;
+        crate::gps::note_clock_set(&*self.sys.board, src);
         // A manual or admin set, a companion sync, GPS or a retained clock are trusted; the mesh
         // time sync never goes through here. What the uplink signs with follows only the local
         // ones: a remote admin's `time` or `clock sync` must not date its login tokens.

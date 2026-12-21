@@ -474,14 +474,18 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     /// as ZephCore: GPS jitter would otherwise rewrite the prefs on nearly every fix. The switch goes
     /// to the prefs. Also keeps what telemetry reports of the receiver.
     fn gps_step(&mut self, sys: &mut Sys<'_>, fx: &mut Effects) {
-        let p = crate::gps::poll(sys, self.h().timesync.build_epoch());
+        let p = crate::gps::poll(sys, &self.h().timesync);
         let now_ms = sys.env.ms.millis();
         let h = self.h();
+        let clock = sys.env.rtc.now();
+        crate::gps::track_unvouched(&*sys.board, &mut h.timesync, now_ms, clock);
         let mut clock_set = false;
         if let Some(f) = p.fix {
             h.prefs.node_lat = f.lat;
             h.prefs.node_lon = f.lon;
-            if f.clock.is_some() {
+            // A time set on an unset clock and not vouched for yet (`AppliedFix::vouched`)
+            // leaves the mesh time sync free to correct it, and the v-contact waits.
+            if f.clock.is_some() && f.vouched {
                 h.timesync.note_manual_sync(now_ms);
                 clock_set = true;
             }

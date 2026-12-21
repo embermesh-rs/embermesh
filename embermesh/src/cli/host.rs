@@ -17,6 +17,7 @@ use super::offgrid::OffgridResult;
 use super::region::RegionState;
 use crate::effects::ModemConfig;
 use crate::ext::flood_retry::FloodRetryStats;
+pub use crate::gps::guard::{AlertAccept, GpsGuard};
 use crate::prefs::{BuildDefaults, NodePrefs};
 use crate::roles::repeater::flood_filter::FloodDropStats;
 use crate::tx_guard::TxGate;
@@ -769,6 +770,21 @@ pub trait CliHost {
     /// The duty interval now in force (0 = always on).
     fn gps_poll_interval_sec(&self) -> u32 {
         0
+    }
+    /// Runs `f` on the GPS guard (`gps guard`, `gps fence`, `gps ref`); false, without running
+    /// it, on a board without a GPS, which has no guard. Only with feature `gps-guard`.
+    #[cfg(any(test, feature = "gps-guard"))]
+    fn gps_guard(&mut self, _f: &mut dyn FnMut(&mut GpsGuard)) -> bool {
+        false
+    }
+    /// Writes the GPS guard's status (`gps guard`, after `> `). Only with feature `gps-guard`.
+    #[cfg(any(test, feature = "gps-guard"))]
+    fn gps_guard_status(&mut self, _out: &mut dyn fmt::Write) {}
+    /// `gps guard accept`: takes the alerted GPS time and sets the clock from it. Only with
+    /// feature `gps-guard`.
+    #[cfg(any(test, feature = "gps-guard"))]
+    fn gps_guard_accept(&mut self) -> AlertAccept {
+        AlertAccept::NoAlert
     }
     /// `CONFIG_ZEPHCORE_GPS_POLL_INTERVAL_SEC` for the role (`set gps duty default`).
     fn default_gps_interval_sec(&self) -> u32 {

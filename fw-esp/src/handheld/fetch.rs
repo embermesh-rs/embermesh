@@ -295,12 +295,19 @@ impl First {
 /// Waits for the WiFi station to have an address.
 async fn station() -> Result<(), Failure> {
     let end = Instant::now() + Duration::from_millis(STATION_WAIT_MS);
+    // The station may be in a long pause after losing its link: ask once for a rejoin now, so
+    // the wait below is for a join, not for the end of a pause.
+    let mut asked = false;
     loop {
         match wifi::now_keyless() {
             WifiNow::Station { .. } => return Ok(()),
             WifiNow::Error(e) => {
                 info!("fetch: WiFi not usable: {e:?}");
                 return Err(Failure::NoWifi);
+            }
+            WifiNow::Joining if !asked => {
+                asked = true;
+                crate::net::wifi::request_rejoin();
             }
             WifiNow::Off | WifiNow::Joining | WifiNow::Hotspot { .. } => {}
         }

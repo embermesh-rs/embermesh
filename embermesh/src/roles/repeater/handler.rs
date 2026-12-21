@@ -191,6 +191,10 @@ pub struct RepeaterMesh<A = NoUplink, B = NoBridge> {
     pub(crate) next_local_advert: Option<u32>,
     pub(crate) next_flood_advert: Option<u32>,
     pub(crate) initial_advert_at: Option<u32>,
+    /// An automatic advert is held while the clock's GPS time is not vouched for, sent once it
+    /// is; `held_flood`: a flood one. Two flags, not an `Option`, so a blank role is all zero.
+    pub(crate) advert_held: bool,
+    pub(crate) held_flood: bool,
     pub(crate) set_radio_at: Option<u32>,
     pub(crate) revert_radio_at: Option<u32>,
     pub(crate) pending_radio: Option<ModemConfig>,
@@ -273,6 +277,8 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             next_local_advert: None,
             next_flood_advert: None,
             initial_advert_at: None,
+            advert_held: false,
+            held_flood: false,
             set_radio_at: None,
             revert_radio_at: None,
             pending_radio: None,
@@ -565,12 +571,18 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         b.encode_to(out)
     }
 
-    /// `sendSelfAdvertisement(delay, flood)`.
-    pub(crate) fn send_self_advert(&mut self, ctx: &mut MeshCtx<'_>, delay_ms: u32, flood: bool) {
+    /// `sendSelfAdvertisement(delay, flood)`. False when no advert was queued (the packet pool
+    /// was empty).
+    pub(crate) fn send_self_advert(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        delay_ms: u32,
+        flood: bool,
+    ) -> bool {
         let mut app = [0u8; MAX_ADVERT_DATA_SIZE];
         let n = self.advert_data(&mut app);
         let Some(h) = ctx.create_advert(&app[..n]) else {
-            return;
+            return false;
         };
         if flood {
             let scope = self.default_scope;
@@ -584,18 +596,44 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         } else {
             ctx.send_zero_hop(h, None, delay_ms);
         }
+        true
     }
 
-    /// The loop's periodic adverts (flood first, else local), re-arming both timers after a
-    /// flood and the local one after a local advert.
-    pub(crate) fn run_advert_timers(&mut self, ctx: &mut MeshCtx<'_>) {
+    /// The automatic adverts: the first after boot (`initial`, zero-hop after `initial_delay_ms`)
+    /// and the loop's periodic ones (flood first, else local), re-arming both timers after a
+    /// flood and the local one after a local advert. While `held` (the clock's GPS time is not
+    /// vouched for) none is sent and the timers run on: one advert is kept, a flood over a
+    /// zero-hop, and sent at the first call that is no longer held.
+    pub(crate) fn run_advert_timers(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        initial: Option<u32>,
+        held: bool,
+    ) {
         let now = ctx.millis();
+        // The held advert stays held until one is queued: an empty packet pool tries again at
+        // the next call rather than waiting out a whole advert interval.
+        if !held && self.advert_held && self.send_self_advert(ctx, 0, self.held_flood) {
+            self.advert_held = false;
+            self.held_flood = false;
+        }
+        let send = |h: &mut Self, ctx: &mut MeshCtx<'_>, delay_ms, flood| {
+            if held {
+                h.advert_held = true;
+                h.held_flood |= flood;
+            } else {
+                h.send_self_advert(ctx, delay_ms, flood);
+            }
+        };
+        if let Some(delay_ms) = initial {
+            send(self, ctx, delay_ms, false);
+        }
         if self.next_flood_advert.is_some_and(|t| is_due(now, t)) {
-            self.send_self_advert(ctx, 0, true);
+            send(self, ctx, 0, true);
             self.update_flood_advert_timer(now);
             self.update_advert_timer(now);
         } else if self.next_local_advert.is_some_and(|t| is_due(now, t)) {
-            self.send_self_advert(ctx, 0, false);
+            send(self, ctx, 0, false);
             self.update_advert_timer(now);
         }
     }

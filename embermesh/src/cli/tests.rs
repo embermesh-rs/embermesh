@@ -45,6 +45,10 @@ struct Mock {
     gps_first_fix: Option<u32>,
     gps_fresh: u32,
     gps_stats: GpsFixStats,
+    /// The GPS guard of a board with a GPS.
+    guard: Option<crate::gps::guard::GpsGuard>,
+    /// What `gps guard accept` reports.
+    guard_accept: crate::gps::guard::AlertAccept,
     gpio: u32,
     gpio_writes: Vec<u32>,
     battery: u16,
@@ -118,6 +122,8 @@ impl Mock {
             gps_once: 0,
             gps_first_fix: None,
             gps_fresh: 0,
+            guard: None,
+            guard_accept: crate::gps::guard::AlertAccept::NoAlert,
             gps_stats: GpsFixStats::default(),
             gpio: 0,
             gpio_writes: Vec::new(),
@@ -352,6 +358,17 @@ impl CliHost for Mock {
     }
     fn gps_detected(&self) -> bool {
         self.gps_detected
+    }
+    fn gps_guard(&mut self, f: &mut dyn FnMut(&mut crate::gps::guard::GpsGuard)) -> bool {
+        self.guard.as_mut().map(f).is_some()
+    }
+    fn gps_guard_status(&mut self, out: &mut dyn core::fmt::Write) {
+        if let Some(g) = &self.guard {
+            let _ = g.format_status(out, 0);
+        }
+    }
+    fn gps_guard_accept(&mut self) -> crate::gps::guard::AlertAccept {
+        self.guard_accept
     }
     fn gps_enabled(&self) -> bool {
         self.gps_on
@@ -4365,4 +4382,127 @@ fn set_fan_thresholds_keep_lo_below_hi() {
     eq(&mut m, "set fan.lo 100", "OK - fan.lo 100");
     eq(&mut m, "set fan.hi 101", "OK - fan.hi 101");
     assert_eq!((m.prefs.fan_lo, m.prefs.fan_hi), (100, 101));
+}
+
+// ---- ZephCore 1.18.3's GPS guard ------------------------------------------------------------------
+
+fn guard_mock(role: Role) -> Mock {
+    let mut m = gps_mock(role);
+    m.guard = Some(crate::gps::guard::GpsGuard::new(1_790_000_000, 1000));
+    m
+}
+
+#[test]
+fn gps_guard_commands_are_unknown_without_a_gps() {
+    let mut m = Mock::new(Role::Repeater);
+    for c in [
+        "gps guard",
+        "gps guard on",
+        "gps fence",
+        "gps fence 5",
+        "gps ref",
+    ] {
+        eq(&mut m, c, "Unknown command");
+    }
+    assert_eq!(m.prefs.gps_guard, 1);
+}
+
+#[test]
+fn gps_guard_commands_need_a_receiver_that_answered() {
+    let mut m = guard_mock(Role::Repeater);
+    m.gps_detected = false;
+    for c in [
+        "gps guard",
+        "gps guard on",
+        "gps guard accept",
+        "gps guard bogus",
+        "gps guardian",
+        "gps fence",
+        "gps fence 5",
+        "gps fencex",
+        "gps ref",
+    ] {
+        eq(&mut m, c, "Error, gps guard not supported");
+    }
+    // `gps ref` is exact: a tail is another command.
+    eq(&mut m, "gps ref x", "Unknown command");
+}
+
+#[test]
+fn gps_guard_status_switch_and_accept() {
+    use crate::gps::guard::AlertAccept;
+    let mut m = guard_mock(Role::Repeater);
+    eq(&mut m, "gps guard", "> no fix time -");
+    let (r, fx) = run(&mut m, "gps guard off", 0);
+    assert_eq!(r, "OK");
+    assert!(fx.save.contains(crate::effects::SaveMask::PREFS));
+    assert_eq!(m.prefs.gps_guard, 0);
+    eq(&mut m, "gps guard", "> off");
+    eq(&mut m, "gps guard on", "OK");
+    assert_eq!(m.prefs.gps_guard, 1);
+    // Exact forms only; any other tail goes on to the other commands.
+    eq(&mut m, "gps guard  on", "Unknown command");
+    eq(&mut m, "gps guard onx", "Unknown command");
+    eq(&mut m, "gps guardx", "Unknown command");
+    eq(&mut m, "gps guard accept", "Error, no time alert");
+    m.guard_accept = AlertAccept::NoFix;
+    eq(
+        &mut m,
+        "gps guard accept",
+        "Error, no current trusted fix with the alerted time",
+    );
+    m.guard_accept = AlertAccept::Accepted;
+    eq(&mut m, "gps guard accept", "OK - clock set from GPS");
+}
+
+#[test]
+fn gps_fence_reads_and_sets() {
+    let mut m = guard_mock(Role::Repeater);
+    eq(&mut m, "gps fence", "> 1000");
+    eq(&mut m, "gps fence 0", "OK");
+    eq(&mut m, "gps fence", "> 0");
+    assert_eq!(m.prefs.gps_fence, 0);
+    eq(&mut m, "gps fence 007", "OK");
+    eq(&mut m, "gps fence", "> 7");
+    eq(&mut m, "gps fence 20000000", "OK");
+    assert_eq!(m.prefs.gps_fence, 20_000_000);
+    for bad in [
+        "gps fence ",
+        "gps fence 20000001",
+        "gps fence -1",
+        "gps fence +5",
+        "gps fence 5 ",
+        "gps fence 5m",
+        "gps fence abc",
+        "gps fence  5",
+        "gps fence 4294967296",
+        "gps fence 99999999999999999999",
+    ] {
+        eq(&mut m, bad, "Error, invalid fence");
+    }
+    assert_eq!(m.prefs.gps_fence, 20_000_000);
+    eq(&mut m, "gps fence", "> 20000000");
+}
+
+#[test]
+fn gps_ref_follows_the_configured_position_on_a_server_only() {
+    let mut m = guard_mock(Role::Repeater);
+    eq(&mut m, "gps ref", "> 0.000000, 0.000000");
+    eq(&mut m, "set lat 47.5", "OK");
+    eq(&mut m, "gps ref", "> 47.500000, 0.000000");
+    eq(&mut m, "set lon -19.0512345", "OK");
+    eq(&mut m, "gps ref", "> 47.500000, -19.051234");
+    let mut c = guard_mock(Role::Companion);
+    eq(&mut c, "set lat 47.5", "OK");
+    eq(&mut c, "gps ref", "> 0.000000, 0.000000");
+}
+
+#[test]
+fn gps_guard_read_forms_reach_a_companion_over_the_mesh() {
+    let mut m = guard_mock(Role::Companion);
+    assert_eq!(remote(&mut m, "gps guard"), "> no fix time -");
+    assert_eq!(remote(&mut m, "gps fence"), "> 1000");
+    assert_eq!(remote(&mut m, "gps ref"), "> 0.000000, 0.000000");
+    assert_ne!(remote(&mut m, "gps fence 5"), "OK");
+    assert_eq!(m.prefs.gps_fence, -1);
 }

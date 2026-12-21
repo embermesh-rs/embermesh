@@ -235,8 +235,13 @@ impl<R: Radio> SensorRole<R> {
             return;
         };
         let delta = h.timesync.last_step_delta();
+        if sys.env.rtc.set(t, TimeSource::MeshConsensus).is_err() {
+            return;
+        }
+        // Only a step the clock took, and shows, may end the advert hold.
+        h.timesync.note_mesh_step_taken(now_ms, sys.env.rtc.now());
         // A backward verdict is slewed: the clock does not jump, so nothing moves with it.
-        if sys.env.rtc.set(t, TimeSource::MeshConsensus).is_ok() && delta > 0 {
+        if delta > 0 {
             h.shift_clock_bookkeeping(delta);
         }
     }
@@ -245,15 +250,22 @@ impl<R: Radio> SensorRole<R> {
     /// trusted source: it re-anchors the admin replay floor and arms the mesh time sync's
     /// suppression, like a manual set) and becomes the live position; the switch goes to the prefs.
     fn gps_step(&mut self, sys: &mut Sys<'_>) {
-        let p = crate::gps::poll(sys, self.zc.inner().timesync.build_epoch());
+        let p = crate::gps::poll(sys, &self.zc.inner().timesync);
         let now_ms = sys.env.ms.millis();
         let h = self.zc.inner_mut();
+        let clock = sys.env.rtc.now();
+        crate::gps::track_unvouched(&*sys.board, &mut h.timesync, now_ms, clock);
         if let Some(f) = p.fix {
             h.live_lat = f.lat;
             h.live_lon = f.lon;
             if let Some(t) = f.clock {
-                h.anchor.set(t, now_ms);
-                h.timesync.note_manual_sync(now_ms);
+                // A time set on an unset clock and not vouched for yet (`AppliedFix::vouched`)
+                // does not move the admin replay floor, and leaves the mesh time sync free to
+                // correct it.
+                if f.vouched {
+                    h.anchor.set(t, now_ms);
+                    h.timesync.note_manual_sync(now_ms);
+                }
                 // As the mesh time sync does: a real forward step moves the clock-anchored
                 // bookkeeping with it. A second of drift does not (it would reset the login
                 // limiters), and an earlier time is slewed to, so the clock does not jump.
@@ -325,13 +337,15 @@ impl<R: Radio> SensorRole<R> {
         }
         let periodic = h.next_flood_advert.is_some_and(|t| is_due(now, t))
             || h.next_local_advert.is_some_and(|t| is_due(now, t));
-        if initial || periodic {
+        // No automatic advert while the clock's GPS time is not vouched for: it would date the
+        // node's identity with a time nobody confirmed. Not for more than a day, though, nor
+        // once the mesh stepped the clock to agree with it (`advert_hold_released`).
+        let held = crate::gps::time_unvouched(&*sys.board) && !h.timesync.advert_hold_released(now);
+        let release = !held && h.advert_held;
+        if initial || periodic || release {
+            let initial = initial.then_some(INITIAL_ADVERT_SEND_DELAY_MS);
             self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
-                if initial {
-                    zc.inner_mut()
-                        .send_self_advert(ctx, INITIAL_ADVERT_SEND_DELAY_MS, false);
-                }
-                zc.inner_mut().run_advert_timers(ctx);
+                zc.inner_mut().run_advert_timers(ctx, initial, held);
             });
         }
         // The lazy ACL write.

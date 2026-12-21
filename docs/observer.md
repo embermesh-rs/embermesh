@@ -285,8 +285,18 @@ the clock, the observer sends no self-advert and no token.
 
 ## Connection and retries
 
-- **WiFi.** After a failed join the node waits 10 seconds, after a drop 5 seconds, then joins again.
-  It waits up to 30 seconds for an address. A new SSID or PSK rejoins after 200 ms.
+- **WiFi.** After a failed first join the node waits 10 seconds, and after a join without an
+  address 5 seconds, then joins again. It waits up to 30 seconds for an address. A link that was
+  up and is lost (the access point goes away) is rejoined after short, then growing pauses: 1
+  second three times, then 2, 4, 8, 16 and 32 seconds, then every 60 seconds until an address
+  comes back. Failed joins during that outage keep growing the pause; the next loss starts short
+  again. A join that never gets an address keeps growing the pauses too. A new SSID or PSK
+  rejoins after 200 ms, and a failed join with it waits the plain 10 seconds again.
+- **Receiver watchdog.** The radio service resets a stuck receiver (the SX1262's jammed AGC): after
+  10 minutes without a frame, good or damaged, and 8 noise-floor samples in a row that read the
+  same value (one sample every 15 seconds), and never while a frame is arriving. The reset
+  restarts reception and counts as activity. The SX1262 has no temperature recalibration, so
+  there is none on the observer.
 - **Broker.** A failed connect, refused connection or dropped session waits 5 seconds, then 10, 20,
   and so on up to 300 seconds. The wait restarts from 5 seconds once a session has proven itself:
   a PINGRESP to the node's own PINGREQ, or 60 seconds up. A broker that accepts and then drops the

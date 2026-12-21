@@ -12,7 +12,7 @@ workspace = true
 
 [dev-dependencies]
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore" }
-embermesh = { path = "../embermesh", features = ["ram", "testkit"] }
+embermesh = { path = "../embermesh", features = ["ram", "testkit", "gps-guard"] }
 serde_json = "1"
 # Names the `heapless::Vec` in `MeshHandler` lookup signatures (same version meshcore uses).
 heapless = { version = "0.9.4", default-features = false }

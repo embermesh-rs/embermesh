@@ -314,7 +314,8 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
     given and run clamped). The file carries `gps.period` only when it is not `gps.int`, so a
     file that never set a different period is ZephCore's byte for byte; a file with
     `gps.period` (MeshCore 1.19's) runs on it. Stock 1.19 reads a file without it as continuous.
-  - The GPS guard (`gps guard`, `gps fence`, `gps ref`) is not ported.
+  - The GPS guard (`gps guard`, `gps fence`, `gps ref`) is ZephCore 1.18.3's, on by default: see
+    [GPS guard](#gps-guard-zephcore-1183).
   - On a board without a GPS, `gps period` answers its stored value (`> 300`), where `gps`,
     `gps fix` and `gps period <s>` say `Error, gps provider not found`. Stock 1.19 reports the
     missing provider for all of them.
@@ -519,6 +520,141 @@ changes what a repeater forwards compared with ZephCore.
   evade the limit by varying its first hop or its payload length. Zero-hop logins from different
   neighbours with the same target and length share one bucket. It is meant for clients that
   misbehave by mistake.
+
+## GPS guard (ZephCore 1.18.3)
+
+A GPS can be fooled (spoofing, jamming, a receiver's own bad fixes), and a node trusts its GPS for
+its position and its clock. ZephCore 1.18.3's GPS guard checks both, and EmberMesh ports it rule
+for rule: the commands and replies are in the [CLI reference](cli.md#gps), checked byte for byte
+against ZephCore built with the guard. Stock MeshCore has nothing like it.
+
+- **On by default, on every image with a GPS** (Heltec T1 and T096, LilyGo T-Echo and T-Deck,
+  SenseCAP Solar P1, Heltec T114, Seeed T1000-E). ZephCore's release builds leave the guard out
+  (`CONFIG_ZEPHCORE_GPS_GUARD` is off), so on ZephCore the commands answer `Unknown command` and
+  every fix is taken as it comes. `gps guard off` turns it off here. On an image without a GPS the
+  commands answer `Unknown command`, as on ZephCore; with a GPS that did not answer at boot,
+  `Error, gps guard not supported`.
+- **The rules.** A fix needs 4 satellites, an HDOP of 4.0 or better and coordinates on the
+  Earth. On a repeater, room server or sensor it must lie within the fence (`gps fence`, 1000 m by
+  default, 0 = no fence) of the configured position (`set lat`, `set lon`, `gps setloc`; `gps ref`
+  shows it; a companion has no fence). A fix that moved faster than 250 km/h from the last trusted
+  one is refused, and a new place is trusted after 5 fixes, each in a different GPS second, within
+  100 m. A refused fix restarts the receiver's count of good fixes; a settling one counts towards
+  it, but the position, its satellite count and the clock wait until the guard trusts it (`gps`,
+  `gps diag` and the screen show the last trusted fix, as ZephCore's `current_pos`).
+- **Fixes the guard never sees.** A fix whose `GGA` has no HDOP that parses, or a `GGA` or `RMC`
+  without its partner of the same second, is ignored: it neither counts towards the good fixes nor
+  restarts them. This follows Zephyr's NMEA layer, which feeds ZephCore: it publishes a fix only for
+  a `GGA` and an `RMC` of one second and drops a `GGA` whose HDOP does not parse (checked against
+  a Zephyr checkout of `drivers/gnss/gnss_nmea0183.c` and `gnss_nmea0183_match.c`, not the exact
+  revision ZephCore pins).
+- **The clock.** A GPS time is taken only between the build date minus one day and ten years
+  after that. While the clock itself is outside that window (unset, after a power loss without a
+  battery-backed clock), the 10-minute limit does not apply then, as in ZephCore, so do not count
+  on it to hold off a bad GPS before the clock is set (see the next point for what EmberMesh does
+  instead). EmberMesh then takes a time only up to two years after the build date (the mesh time
+  sync's bootstrap ceiling, `BOOTSTRAP_MAX_AHEAD_SECS`), not ten: a later one is refused as out
+  of range (`rej range`), so a spoofed GPS cannot put an unset clock years ahead. ZephCore takes
+  any time in the ten-year window. With `gps guard off` every time is taken, as in ZephCore. Once the clock is in the window, a GPS time is
+  taken at most 10 minutes from it the first time, and after that only within the drift since
+  the last GPS set (5 s plus 100 ppm). EmberMesh also never sets the clock to a time
+  before the build day itself (as for `time` and the app), and checks that first: a GPS time in
+  the day before the build day is not taken and the guard does not see it (ZephCore takes it and
+  anchors its drift check on it). When the GPS keeps the same refused offset (within a minute) for
+  an hour, `gps guard` shows `ALERT gps-clk`, and `gps guard accept` sets the clock from the
+  current trusted fix. EmberMesh sets it at the role's next GPS poll rather than at once; if the
+  clock is set by hand (`time`, `clock sync`, the app) before that, the accept is void and the
+  GPS time is judged against the new clock like any other. The accept is not a new fix:
+  `gps`, `gps fix` and `gps diag` keep showing the last fix's age (ZephCore resets the age that
+  `gps` and `gps diag` show, though not `gps fix`'s). A refused time does not set the clock, and a phone's time is taken again;
+  the GPS blocks a phone's time sync only once the clock has really taken a GPS time, as
+  ZephCore's `gps_time_synced`. The guard records a time it accepted (its drift anchor, `time ok`)
+  only once the clock has taken it.
+- **A GPS time set on an unset clock is not trusted until confirmed.** It sets the clock (the
+  screen, `clock` and the timestamps the node sends show it), but a repeater, room server or
+  sensor does not anchor its admin replay floor to it, the uplink does not sign with it, the mesh
+  time sync is not held off (it may correct the clock), the phone may still set the clock, and a
+  companion's v-contact waits. A repeater, room server or sensor also sends no automatic advert
+  meanwhile (neither the first one after boot nor the periodic zero-hop and flood ones), so its
+  identity is not dated with a time nobody confirmed; ZephCore sends them. The `advert` command
+  still sends, with the same reply. The advert timers run on, and one held advert (a flood one
+  if any fell due) goes out as soon as the time is confirmed. The hold ends without
+  confirmation too, after 24 hours of uptime from when it began (counted on uptime, not on the
+  clock, which may be the spoofed one), or as soon as a mesh time sync step brings the clock
+  within 10 minutes of the GPS time; that only lets the adverts go again: the time still
+  anchors no replay floor and is not signed with until it is confirmed. `get meshtimesync` is
+  ZephCore's reply and does not show the hold. The companion sends no automatic
+  adverts of its own. The GPS time is confirmed by a manual set (`time`, `clock sync`, the app's
+  time), by `gps guard accept`, or by the mesh time sync, checked each time the GPS sets the
+  clock: at least six senders, each heard for 6 hours or more with at least three adverts (a mesh
+  step needs only an hour and two), that are a strict majority of all such senders and whose
+  consensus lies within 10 minutes of the GPS time, and never for a time more than two years
+  after the build (the mesh bootstrap ceiling). The long tenure means fresh keys made after a
+  reboot emptied the table cannot vouch for a spoofed time within hours. Only senders whose
+  tenure began before the GPS time was set count (for a time restored at a warm reset, before
+  the boot), so keys made once a spoofed time appeared never vouch for it; after a reboot that
+  emptied the table, and on a node whose GPS fixes before it hears the mesh, the mesh cannot
+  vouch at all and the time waits for the operator. The mesh time sync's table of 32 senders
+  also admits at most 8 that are short of that 6-hour, three-advert tenure: past that a fresh
+  key takes no free slot, and may only displace another such entry that is farther away (a
+  newcomer never displaces an entry as close as it, as in ZephCore), so a flood of fresh keys
+  cannot fill the table. Such an entry whose last advert is more than 5 days old (it no longer
+  votes) gives its slot back when a new sender is heard, so neighbours that advertised and left
+  do not hold those 8 slots for good. ZephCore admits any sender to a free slot. This slows how fast a node
+  that just rebooted fills its table (eight at a time, more as those earn the tenure) for the mesh
+  step as well; the uplink's corroboration counts the same table as before. On a small mesh, with
+  fewer than six long-tenured senders, a node that rebooted without a battery-backed clock stays
+  unconfirmed until an operator sets the time or runs `gps guard accept`. Later GPS times that
+  agree with the clock it set confirm nothing. A confirmed GPS time past two years after the
+  build moves the admin replay floor but is not signed with (as for a retained clock). ZephCore
+  trusts the first GPS time on an unset clock at once, so a spoofed GPS could push the replay
+  floor years ahead. This holds with `gps guard off` too; no CLI reply changes. The state
+  survives a warm reset: the retained clock block marks such a time (another magic word), and
+  after the reset the clock comes back to it but it still anchors nothing, automatic adverts stay
+  held, and it waits to be confirmed as before. The mark is kept from the moment the clock is
+  restored, so a second reset during boot does not lose it. An image without a GPS (a KISS image,
+  a board whose GPS is not fitted) given a marked block does not trust that time either, and
+  keeps the mark until the clock is set by hand. A block from an older image has no mark and is
+  trusted as that image trusted it; an older image given a marked block does not restore the
+  clock at all (it boots unset).
+- **The drift is also counted from a fixed point.** ZephCore restarts the 5 s plus 100 ppm budget
+  at every GPS time it takes, so GPS times a few seconds off each could walk the clock away by
+  minutes an hour. EmberMesh also checks each GPS time against the first one taken after a manual
+  set or `gps guard accept` (the time set, not what a clock slewing back to it shows), carried
+  forward by the uptime: it must lie within 5 s plus 100 ppm of the time since then. The point
+  moves on to the time then taken after a day, or when a GPS time is more than 10 minutes plus
+  the budget off it (the point is stale: the millisecond clock wrapped, which no walk can reach).
+  A refusal reads as ZephCore's, `rej step <s>s` with the step from the clock.
+- **A manual clock set resets the drift check.** `time`, `clock sync` and the app's time let the
+  next GPS time move the clock by up to 10 minutes again. The mesh time sync does not, so whoever
+  can nudge the mesh time cannot reopen that window. ZephCore 1.19.1 resets it through
+  `time_sync_report`, which does something only on boards with a screen; EmberMesh resets it on
+  every board, so a manual fix of the clock is never held against the GPS.
+- **Fail-closed edges.** A fix with a coordinate that is not a number, or whose distance to the
+  fence centre or the last trusted fix cannot be measured, is refused (ZephCore lets a NaN pass
+  its comparisons). A configured position that is not on the Earth (out of range, not finite) is
+  no fence centre: the fence is off, as for 0, 0; `gps ref` still shows it as set. A fix counts
+  towards the 5 only 0.9 s after the last one that did, so a burst of fixes with made-up GPS
+  seconds cannot make a place trusted at once (ZephCore counts by GPS second alone). No honest
+  receiver, and none of the conformance vectors, sees a difference.
+- **Saved as ZephCore's keys**: `gps.guard` (1 on, 0 off) and `gps.fence` (metres; -1 is the
+  build default, 1000 m), after `gps.ffix`, and always read. A guard build of ZephCore writes both
+  always; EmberMesh writes them only when one is not the default, so a node that never touched the
+  guard keeps a ZephCore release's file byte for byte. A file from a guard build reads the same in
+  EmberMesh, and a release build of ZephCore ignores the two keys. Out-of-range values read as
+  ZephCore reads them on the device (a `guard` that is not 0 or 1 is on, a `fence` outside -1 to
+  20000000 is -1). A number beyond 32 bits saturates there, as the device's 32-bit `atol` does,
+  so `fence:4294967296` reads as -1; a ZephCore built for a 64-bit host (the conformance oracle)
+  cuts it to 32 bits instead and reads 0, a fence of 0 (none).
+- **No region box.** ZephCore's build option `CONFIG_ZEPHCORE_GPS_GUARD_REGION` (refuse fixes
+  outside a latitude and longitude box, `rej region`) is off by default and has no EmberMesh
+  counterpart; the guard's code for it is there, unused.
+- **The HDOP is read from the NMEA `GGA` sentence** and cut to tenths (4.09 is 4.0), as Zephyr's
+  GNSS driver reports it to ZephCore: read in thousandths, where below zero (even -0.01) or
+  above 2^32 - 1 drops the sentence. A HDOP of 65.536 or more is refused here as over 4.0;
+  ZephCore keeps only the low 16 bits of the thousandths, so some of those read as a small
+  HDOP there. Without a date (`RMC`) a fix's GPS second is its time of
+  day, and it has no time for `gps guard accept`.
 
 ## Companion v-contact
 
@@ -952,7 +1088,7 @@ the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one too, mar
     years past the firmware build is never trusted. An SNTP answer still sets the clock as
     ZephCore's does, but it becomes the trusted reading only if it is within a day of the
     trusted reading before it (or there was none), or the mesh time sync's consensus agrees
-    with it: one bad time server cannot date the self-advert or a login token far ahead.
+    with it (at least six tenured senders, a strict majority of them): one bad time server cannot date the self-advert or a login token far ahead.
 12. **The connect-time status and self-advert are retried every second** if the queue is full.
     Queued packets are sent before the status.
 13. **Unreadable credentials are never overwritten with defaults.** The credentials file is
@@ -1002,6 +1138,26 @@ the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one too, mar
     counts as one line end. ESC, Ctrl-C or the line `abort` aborts. Text outside the
     `BEGIN CERTIFICATE`/`END CERTIFICATE` blocks (a command typed into the paste, say), or a
     line inside one that is not base64, refuses the whole paste and clears the CA.
+25. **A lost WiFi link is rejoined after short, then growing pauses** (ZephCore 1.18.3: the
+    ESP32 driver reconnects, and the replaced 5-second retry is gone). ZephCore does not specify
+    the driver's pauses; EmberMesh's station loop uses 1 second three times, then 2, 4, 8, 16 and
+    32 seconds, then 60 seconds, from the loss until an address comes back. A station that never
+    had a link keeps ZephCore's 10 seconds after a failed join and 5 seconds without an address.
+    The same loop serves the repeater and room server uplink, the WiFi companion and the T-Deck.
+    A T-Deck update check that finds the station still joining asks it to rejoin at once, which
+    cuts a long pause short and starts the growth over.
+26. **No raw packet console line.** ZephCore 1.18.3's observer prints
+    `HH:MM:SS - D/M/YYYY U RAW: <hex>` for every reception, but only in a build with
+    `CONFIG_ZEPHCORE_PACKET_LOGGING` (`packet_logging.conf`; off in ZephCore's normal builds and
+    in the conformance oracle). EmberMesh has no packet-logging build for any role (see the
+    repeater's missing `DEAD`, `FLT` and `TWIN` lines), so the observer prints no such line. A
+    consumer that reads packets from the console cannot; the MQTT feed carries the same frame in
+    `raw`.
+27. **Receiver watchdog and temperature recalibration are the radio service's**, as in ZephCore
+    1.18.3: the jammed-AGC reset after 10 minutes of silence and 8 frozen noise-floor samples (the
+    SX1262), and the board-temperature recalibration (5 C, read hourly, confirmed 15 s later; the
+    LR1110 and LR2021 only, never on an observer, whose SX1262 has none). The observer runs the
+    radio maintenance on its deadlines like the other roles.
 
 TRACE packets are published with ZephCore's hash. It matches ZephCore and differs from upstream
 MeshCore's.
@@ -1590,11 +1746,9 @@ not act on them.
 | `get/set cad.ceiling` (send without CAD after a long LBT hold) | Not available; EmberMesh has its own LBT starvation relief |
 | `get/set lbt.cad` (4, 8 or 16 CAD symbols); `get cad.stats` prints the count (`b<base>/<n>s`), two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | CAD is always 4 symbols; `get cad.stats` has the 1.18.2 fields only |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
-| The GPS guard (`gps guard`, `gps fence`, `gps ref`) | Not available (`Unknown command`) |
 | Forwarder role (two radios) | Not available |
 | RAK3401 image on a RAK4631 core puts the unused SX1262 to sleep | Not applied |
 | LR2021 SDK v2.1.0 (PRAM 0x16, new PA tables) | The older PRAM and tables |
-| Observer: RX watchdog and temperature recalibration, raw console line; WiFi reconnect pauses grow | Not checked against EmberMesh's own loops |
 
 ## Status
 

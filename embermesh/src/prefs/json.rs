@@ -56,6 +56,14 @@ impl ConfigSchema for Gps<'_> {
         }
         v.def_u8("adv_loc", &mut p.advert_loc_policy);
         v.def_i32("ffix", &mut p.gps_first_fix);
+        // The GPS guard's keys, as ZephCore's guard builds write them (`CONFIG_ZEPHCORE_GPS_GUARD`,
+        // upstream's `GPS_GUARD`). Written only while one is not its default (fence -1 = the
+        // build's 1000 m, guard on), both together, so a file that never changed them keeps the
+        // bytes of ZephCore's release builds, which have no guard; always read.
+        if !saving || p.gps_fence != -1 || p.gps_guard != 1 {
+            v.def_i32("fence", &mut p.gps_fence);
+            v.def_u8("guard", &mut p.gps_guard);
+        }
     }
 }
 
@@ -760,6 +768,36 @@ mod tests {
         let mut q = companion_defaults();
         load_companion(&mut q, "{zc:{msg_lt:7}}").unwrap();
         assert_eq!(q.msg_light, 0, "not a boolean: the default");
+    }
+
+    #[test]
+    fn gps_guard_keys_are_written_only_when_set() {
+        // Defaults (fence -1, guard 1): ZephCore release bytes, no keys.
+        let mut p = NodePrefs::companion(&BuildDefaults::default());
+        assert!(!companion_text(&p).contains("fence"));
+        let mut s = NodePrefs::repeater(&BuildDefaults::default());
+        assert!(!server_text(&s).contains("guard"));
+        // A guard build's file: read, and written back as that build writes it.
+        load_companion(&mut p, "{gps:{ffix:-1,fence:500,guard:0}}").unwrap();
+        assert_eq!((p.gps_fence, p.gps_guard), (500, 0));
+        assert!(companion_text(&p).contains(",ffix:-1,fence:500,guard:0}"));
+        load_server(&mut s, "{gps:{guard:0}}").unwrap();
+        assert!(server_text(&s).contains(",ffix:-1,fence:-1,guard:0}"));
+        load_server(&mut s, "{gps:{fence:0,guard:1}}").unwrap();
+        assert_eq!((s.gps_fence, s.gps_guard), (0, 1));
+        assert!(server_text(&s).contains(",fence:0,guard:1}"));
+        // Its defaults written out read back as defaults and are dropped again.
+        load_server(&mut s, "{gps:{fence:-1,guard:1}}").unwrap();
+        assert!(!server_text(&s).contains("fence"));
+        // Out of range: sanitised as ZephCore does (guard falls back to on, fence to -1).
+        for (text, want) in [
+            ("{gps:{fence:20000000,guard:1}}", (20_000_000, 1)),
+            ("{gps:{fence:20000001,guard:2}}", (-1, 1)),
+            ("{gps:{fence:-2,guard:255}}", (-1, 1)),
+        ] {
+            load_server(&mut s, text).unwrap();
+            assert_eq!((s.gps_fence, s.gps_guard), want, "{text}");
+        }
     }
 
     #[test]
