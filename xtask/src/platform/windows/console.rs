@@ -1,4 +1,7 @@
-//! The end of the console session: the window is closed, the user logs off, the system shuts down.
+//! The end of the console session: the window is closed.
+//!
+//! Only that is relied on. A logoff or a shutdown has events of its own, but Windows may end an
+//! interactive console program without sending them; they are handled the same way if they come.
 
 use std::io;
 use std::sync::OnceLock;
@@ -27,7 +30,7 @@ unsafe extern "system" fn handler(event: u32) -> BOOL {
     1
 }
 
-/// Runs `cleanup` when the session ends, before the process does. Windows asks the newest handler
+/// Runs `cleanup` when the console window is closed, before the process ends. Windows asks the newest handler
 /// first, so this goes after any other handler that takes these events.
 ///
 /// # Errors

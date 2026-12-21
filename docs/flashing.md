@@ -129,6 +129,9 @@ cannot risk the node. What to install: [building.md](building.md#windows).
   encrypted `.embackup` file may go on such a drive. Do not put a backup in a folder that OneDrive
   or another service syncs: that uploads the private keys in it. While a backup runs, its directory
   and the ones above it cannot be renamed.
+- Ctrl-C and closing the console window remove an unfinished backup. A logoff or a shutdown may not:
+  Windows can end xtask without warning. Then delete the unfinished directory (it has no `.crc`)
+  yourself.
 - If `espflash.toml`, `espflash_ports.toml` or `esptool.cfg` is in `%LOCALAPPDATA%` or a directory
   above it, xtask refuses to run those tools, since they could read it.
 

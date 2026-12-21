@@ -637,7 +637,7 @@ pub fn env_has_prefix(name: &str, prefix: &str) -> bool {
     name.starts_with(prefix)
 }
 
-/// Runs `cleanup` when the session ends. Nothing to do here: that comes as a signal.
+/// Runs `cleanup` when the console window is closed. Nothing to do here: that comes as a signal.
 ///
 /// # Errors
 ///
