@@ -1583,6 +1583,10 @@ that comes in needs a free place in the same pool.
 - **The node's own packets are never dropped for their age** (replies, ACKs, adverts, room posts,
   the app's messages), and may use every place. An automatic resend (`flood.retry`) counts as a
   forward, because the packet has been sent once already.
+- **A room server queues one push per client at a time.** ZephCore queues another copy each time the
+  ACK does not come in time, also when the first copy is still waiting for a free channel, so
+  clients that do not answer can fill the pool. EmberMesh waits until the push has left, and does
+  not count that wait as a failed push.
 - **Only the node's own admin packets pass a spent duty cycle.** ZephCore lets the queue out beyond
   the limit while a request, response, login or control packet is due, so that the owner can still
   reach a node that has used up its airtime. It does not ask whose packet it is, and it may send

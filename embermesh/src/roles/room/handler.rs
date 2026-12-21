@@ -570,6 +570,26 @@ impl<A: UplinkHook> RoomMesh<A> {
         false
     }
 
+    /// How long to wait for the ACK of a push along a stored path of this encoded length.
+    fn push_ack_timeout_ms(out_path_len: u8) -> u32 {
+        if out_path_len == OUT_PATH_UNKNOWN {
+            PUSH_ACK_TIMEOUT_FLOOD_MS
+        } else {
+            let hops = u32::from(out_path_len & 63);
+            PUSH_TIMEOUT_BASE_MS + PUSH_ACK_TIMEOUT_FACTOR_MS * (hops + 1)
+        }
+    }
+
+    /// Whether a text from this node to `to` is still in the send queue. Pushes are encrypted, so
+    /// a CLI reply to that client, or a text to one with the same first key byte, counts too: the
+    /// push then only waits for that packet to leave as well.
+    fn text_queued_for(ctx: &MeshCtx<'_>, to: &Identity) -> bool {
+        let addr = [to.pub_key[0], ctx.self_id().identity().pub_key[0]];
+        (0..ctx.outbound_total())
+            .filter_map(|i| ctx.outbound_packet(i))
+            .any(|p| p.payload_type() == PAYLOAD_TYPE_TXT_MSG && p.payload[..2] == addr)
+    }
+
     /// `pushPostToClient` for the client at `idx`.
     fn push_post(&mut self, ctx: &mut MeshCtx<'_>, idx: usize, post: &super::PostInfo) {
         let Some(c) = self.acl.get_by_idx(idx) else {
@@ -604,19 +624,15 @@ impl<A: UplinkHook> RoomMesh<A> {
             }
             return;
         };
-        let timeout = match out {
+        match out {
             None => {
                 let scope = self.default_scope;
                 send_flood_scoped(ctx, &scope, h, 0, self.prefs.path_hash_mode.wrapping_add(1));
-                PUSH_ACK_TIMEOUT_FLOOD_MS
             }
-            Some((path, path_len)) => {
-                ctx.send_direct(h, &path, path_len, 0);
-                let hops = u32::from(path_len & 63);
-                PUSH_TIMEOUT_BASE_MS + PUSH_ACK_TIMEOUT_FACTOR_MS * (hops + 1)
-            }
-        };
+            Some((path, path_len)) => ctx.send_direct(h, &path, path_len, 0),
+        }
         if let Some(c) = self.acl.get_by_idx_mut(idx) {
+            let timeout = Self::push_ack_timeout_ms(c.out_path_len);
             c.extra.room.pending_ack = u32::from_le_bytes(ack);
             c.extra.room.push_post_timestamp = post.post_timestamp;
             c.extra.room.ack_timeout = now.wrapping_add(timeout);
@@ -625,7 +641,8 @@ impl<A: UplinkHook> RoomMesh<A> {
     }
 
     /// The push engine of `loop()`: once `next_push` has passed, expire unACKed pushes and
-    /// serve one client round-robin.
+    /// serve one client round-robin. Unlike ZephCore's, it never queues a push to a client while
+    /// one is still in the send queue: on a busy channel the copies would fill the packet pool.
     pub(crate) fn run_push(&mut self, ctx: &mut MeshCtx<'_>) {
         let now = ctx.millis();
         let n = self.acl.len();
@@ -634,10 +651,16 @@ impl<A: UplinkHook> RoomMesh<A> {
         }
         let mut i = 0;
         while let Some(c) = self.acl.get_by_idx_mut(i) {
-            let room = &mut c.extra.room;
-            if room.pending_ack != 0 && is_due(now, room.ack_timeout) {
-                room.push_failures = room.push_failures.saturating_add(1);
-                room.pending_ack = 0;
+            if c.extra.room.pending_ack != 0 && is_due(now, c.extra.room.ack_timeout) {
+                if Self::text_queued_for(ctx, &c.id) {
+                    // The client cannot have heard it yet: wait again, and it is no failure.
+                    let timeout = Self::push_ack_timeout_ms(c.out_path_len);
+                    c.extra.room.ack_timeout = now.wrapping_add(timeout);
+                } else {
+                    let room = &mut c.extra.room;
+                    room.push_failures = room.push_failures.saturating_add(1);
+                    room.pending_ack = 0;
+                }
             }
             i += 1;
         }
@@ -648,6 +671,8 @@ impl<A: UplinkHook> RoomMesh<A> {
             && c.extra.room.pending_ack == 0
             && c.last_activity != 0
             && c.extra.room.push_failures < MAX_PUSH_FAILURES
+            // A login or keep-alive clears `pending_ack` with the push still queued.
+            && !Self::text_queued_for(ctx, &c.id)
         {
             let rtc_now = ctx.rtc().now();
             let post = self

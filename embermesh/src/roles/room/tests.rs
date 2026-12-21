@@ -1105,6 +1105,47 @@ fn an_unacked_flood_push_times_out_after_12_s_and_stops_after_three_failures() {
     );
 }
 
+/// While the channel is busy a push cannot leave, so no ACK can come: the room does not queue
+/// another copy (ZephCore does, at every timeout), nor give the client up.
+#[test]
+fn a_push_that_has_not_left_is_not_queued_again() {
+    let (mut r, a, _b) = room_with_two();
+    let me = r.rep();
+    let now = r.t;
+    r.role.mesh_mut().radio().receiving = true;
+    r.handler().add_system_post(&me, "held", T0_RTC, now);
+    r.rig.rtc.0 = T0_RTC + 10;
+    let queued = |r: &Room| {
+        let pool = r.role.mesh().dispatcher().pool();
+        (0..pool.outbound_total())
+            .filter_map(|i| pool.outbound_packet(i))
+            .filter(|p| p.payload_type() == PAYLOAD_TYPE_TXT_MSG)
+            .count()
+    };
+    r.run(60_000);
+    assert_eq!(queued(&r), 2, "one push per client");
+    assert_eq!(r.handler().num_post_pushes(), 2);
+    // A login starts the client's sync again, but its push is still there.
+    r.send(&a.login(&me, 300, 0, PW, ROUTE_TYPE_DIRECT), 5_000);
+    assert_eq!(r.handler().num_post_pushes(), 2);
+    assert_eq!(queued(&r), 2);
+    let failures = |r: &mut Room| -> Vec<u8> {
+        r.handler()
+            .acl()
+            .iter()
+            .map(|c| c.extra.room.push_failures)
+            .collect()
+    };
+    assert_eq!(failures(&mut r), [0, 0]);
+
+    // Once it has left, an unanswered push times out and is tried again as before.
+    r.role.mesh_mut().radio().receiving = false;
+    assert!(r.next_push_to(&a, 5_000).is_some());
+    r.run(60_000);
+    assert_eq!(queued(&r), 0);
+    assert_eq!(failures(&mut r), [3, 3]);
+}
+
 #[test]
 fn a_direct_push_timeout_scales_with_the_path_length() {
     let (mut r, a, _b) = room_with_two();
