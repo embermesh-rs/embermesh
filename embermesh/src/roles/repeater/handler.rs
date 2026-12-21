@@ -571,12 +571,18 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         b.encode_to(out)
     }
 
-    /// `sendSelfAdvertisement(delay, flood)`.
-    pub(crate) fn send_self_advert(&mut self, ctx: &mut MeshCtx<'_>, delay_ms: u32, flood: bool) {
+    /// `sendSelfAdvertisement(delay, flood)`. False when no advert was queued (the packet pool
+    /// was empty).
+    pub(crate) fn send_self_advert(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        delay_ms: u32,
+        flood: bool,
+    ) -> bool {
         let mut app = [0u8; MAX_ADVERT_DATA_SIZE];
         let n = self.advert_data(&mut app);
         let Some(h) = ctx.create_advert(&app[..n]) else {
-            return;
+            return false;
         };
         if flood {
             let scope = self.default_scope;
@@ -590,6 +596,7 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         } else {
             ctx.send_zero_hop(h, None, delay_ms);
         }
+        true
     }
 
     /// The automatic adverts: the first after boot (`initial`, zero-hop after `initial_delay_ms`)
@@ -604,9 +611,11 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         held: bool,
     ) {
         let now = ctx.millis();
-        if !held && core::mem::take(&mut self.advert_held) {
-            let flood = core::mem::take(&mut self.held_flood);
-            self.send_self_advert(ctx, 0, flood);
+        // The held advert stays held until one is queued: an empty packet pool tries again at
+        // the next call rather than waiting out a whole advert interval.
+        if !held && self.advert_held && self.send_self_advert(ctx, 0, self.held_flood) {
+            self.advert_held = false;
+            self.held_flood = false;
         }
         let send = |h: &mut Self, ctx: &mut MeshCtx<'_>, delay_ms, flood| {
             if held {

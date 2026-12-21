@@ -176,6 +176,32 @@ impl Node {
     fn radio(&mut self) -> &mut Rd {
         self.role.mesh_mut().radio()
     }
+
+    /// Takes every free packet out of the pool, so nothing can be sent until they are given back.
+    fn drain_pool(&mut self) -> Vec<meshcore::pool::PacketHandle> {
+        let role = &mut self.role;
+        let mut env = Env {
+            ms: &self.rig.clock,
+            rtc: &mut self.rig.rtc,
+            rng: &mut self.rig.rng,
+        };
+        role.mesh.with_ctx(role.zc.inner_mut(), &mut env, |_, ctx| {
+            core::iter::from_fn(|| ctx.obtain_new_packet()).collect()
+        })
+    }
+
+    /// Returns packets [`drain_pool`](Self::drain_pool) took.
+    fn refill_pool(&mut self, held: Vec<meshcore::pool::PacketHandle>) {
+        let role = &mut self.role;
+        let mut env = Env {
+            ms: &self.rig.clock,
+            rtc: &mut self.rig.rtc,
+            rng: &mut self.rig.rng,
+        };
+        role.mesh.with_ctx(role.zc.inner_mut(), &mut env, |_, ctx| {
+            held.into_iter().for_each(|h| ctx.release(h));
+        });
+    }
 }
 
 /// Nodes in a sim with directed links; every TX goes to the linked nodes at once.
@@ -2166,6 +2192,29 @@ fn automatic_adverts_wait_for_a_vouched_gps_time() {
     w.nodes[0].role.zc.inner_mut().next_flood_advert = Some(w.t + 10);
     w.run(1_000);
     assert_eq!(adverts(&w), 3);
+}
+
+#[test]
+fn a_held_advert_stays_held_while_the_packet_pool_is_empty() {
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].rig.board.gps = Some(crate::testkit::FakeGps::unvouched());
+    w.run(12_000);
+    assert!(w.nodes[0].role.zc.inner_mut().advert_held);
+    // Vouched for while no packet is free: nothing goes out, and the advert stays held.
+    let taken = w.nodes[0].drain_pool();
+    assert!(!taken.is_empty());
+    crate::gps::note_clock_set(&w.nodes[0].rig.board, meshcore::time::TimeSource::Manual);
+    w.run(1_000);
+    assert!(w.frames_from(0, 0).is_empty());
+    assert!(
+        w.nodes[0].role.zc.inner_mut().advert_held,
+        "kept for the next try"
+    );
+    // A free packet again: the held advert goes out at the next call, not an interval later.
+    w.nodes[0].refill_pool(taken);
+    w.run(1_000);
+    assert_eq!(w.frames_from(0, 0).len(), 1, "the held advert");
+    assert!(!w.nodes[0].role.zc.inner_mut().advert_held);
 }
 
 #[test]
