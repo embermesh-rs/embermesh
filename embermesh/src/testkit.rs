@@ -579,6 +579,10 @@ pub struct RecordingRadioCtl {
     pub cad_relaxes: u32,
     /// Number of `cad_reset_stats` calls.
     pub cad_resets: u32,
+    /// What `format_lbt_counters` writes.
+    pub lbt_text: &'static str,
+    /// Number of `reset_lbt_counters` calls.
+    pub lbt_resets: u32,
     /// Every `cad_visit` call, oldest first.
     pub cad_visits: Vec<CadVisit, 8>,
     /// The last RX duty-cycle request (`None` until one is made).
@@ -699,6 +703,12 @@ impl RadioCtl for RecordingRadioCtl {
     }
     fn cad_reset_stats(&mut self) {
         self.cad_resets += 1;
+    }
+    fn format_lbt_counters(&mut self, out: &mut dyn core::fmt::Write) {
+        let _ = out.write_str(self.lbt_text);
+    }
+    fn reset_lbt_counters(&mut self) {
+        self.lbt_resets += 1;
     }
     fn cad_visit(&mut self, v: CadVisit) {
         let _ = self.cad_visits.push(v);

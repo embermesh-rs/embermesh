@@ -1740,9 +1740,8 @@ EmberMesh follows ZephCore 1.18.3 (its conformance oracle) except for these, whi
 
 | ZephCore 1.18.3 | EmberMesh |
 |---|---|
-| `get lbt.stats` | Not available |
-| `get/set cad.ceiling` (send without CAD after a long LBT hold) | The hold limit works, from the saved `zc.cad_ceil` (default 15 s); there is no command to change it |
-| `get/set lbt.cad` (4, 8 or 16 CAD symbols); `get cad.stats` prints the count (`b<base>/<n>s`), two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | CAD is always 4 symbols; `get cad.stats` has the 1.18.2 fields only |
+| `get lbt.stats`: after the streak counters, the radio's own (`clr:.. busy:..(..%) rx:.. err:.. gate:.. slot:..ms cad:..s`) | The streak counters only (`streak:..ms max:..ms ref:.. ceil:..`) |
+| `get cad.stats` prints two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | The 1.18.2 fields only. CAD is always 4 symbols, ZephCore's default (its `lbt.cadsym` exists only in LBT-logging trial builds) |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
 | Forwarder role (two radios) | Not available |
 | RAK3401 image on a RAK4631 core puts the unused SX1262 to sleep | Not applied |

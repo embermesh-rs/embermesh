@@ -680,6 +680,39 @@ mod cad_duty {
     }
     per_role!(offset, offset_changes_are_saved);
 
+    // ---- listen-before-talk outcomes ----
+
+    fn lbt_stats_and_ceiling<Ro>(kind: Kind, make: impl Fn() -> Ro)
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        let mut n = Booted::boot(make(), kind.upgraded_store());
+        n.rig.radio.lbt_text = " clr:3 busy:1(25%) rx:0 err:0 gate:0 slot:12ms cad:4s";
+        assert_eq!(
+            n.say("get lbt.stats"),
+            "> streak:0ms max:0ms ref:0 ceil:0 clr:3 busy:1(25%) rx:0 err:0 gate:0 slot:12ms cad:4s",
+            "{kind:?}"
+        );
+        assert_eq!(n.rig.radio.lbt_resets, 0, "{kind:?}");
+        assert_eq!(n.say("clear stats"), "(OK - stats reset)", "{kind:?}");
+        assert_eq!(n.rig.radio.lbt_resets, 1, "{kind:?}");
+
+        let slots = if matches!(kind, Kind::Companion) {
+            "> slots (est=-1.0 win=0)"
+        } else {
+            "> slots (est=0.0 win=10)"
+        };
+        assert_eq!(n.say("get txdelay"), slots, "{kind:?}");
+
+        n.take_saved();
+        assert_eq!(n.say("set cad.ceiling 20"), "OK", "{kind:?}");
+        n.step(n.t + 10);
+        assert!(n.take_saved().contains(SaveMask::PREFS), "{kind:?}");
+        let mut n = n.reboot(make());
+        assert_eq!(n.say("get cad.ceiling"), "> 20", "{kind:?}");
+    }
+    per_role!(lbt_cli, lbt_stats_and_ceiling);
+
     // ---- starvation relax ----
 
     /// Steps every 100 ms up to `until`, returning the first time `cad_relaxes` moved.

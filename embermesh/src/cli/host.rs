@@ -598,6 +598,11 @@ pub trait CliHost {
     fn format_cad_status(&mut self, _out: &mut dyn fmt::Write, _cap: usize) -> bool {
         false
     }
+    /// Writes the listen-before-talk outcomes (`get lbt.stats`, without the `> ` prefix) within
+    /// `cap` bytes; false when there are none (`not available`).
+    fn format_lbt_stats(&mut self, _out: &mut dyn fmt::Write, _cap: usize) -> bool {
+        false
+    }
     /// Writes the carrier frequency error; false when the radio cannot measure it.
     fn format_freq_error(&mut self, _out: &mut dyn fmt::Write, _cap: usize) -> bool {
         false

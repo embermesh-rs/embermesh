@@ -19,7 +19,7 @@ use crate::policy::ZcPolicy;
 use crate::prefs::NodePrefs;
 use crate::role::RoleKind;
 use crate::role::Sys;
-use crate::roles::radio_glue::{apply_cad_prefs, dc_state};
+use crate::roles::radio_glue::{apply_cad_prefs, dc_state, format_lbt_stats};
 use crate::roles::server::gather_stats;
 use crate::tx_guard::TxGate;
 use crate::uplink::addon::UplinkHook;
@@ -200,6 +200,10 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
     fn format_cad_status(&mut self, out: &mut dyn fmt::Write, cap: usize) -> bool {
         self.sys.radio.format_cad_status(out, cap)
     }
+    fn format_lbt_stats(&mut self, out: &mut dyn fmt::Write, _cap: usize) -> bool {
+        let stats = self.mesh.lbt_stats(self.sys.env.ms.millis());
+        format_lbt_stats(&stats, &mut *self.sys.radio, out)
+    }
     fn apply_cad_prefs(&mut self) {
         apply_cad_prefs(&mut self.zc.inner_mut().prefs, &mut *self.sys.radio);
     }
@@ -212,6 +216,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
 
     fn clear_stats(&mut self) {
         self.mesh.reset_stats();
+        self.sys.radio.reset_lbt_counters();
         self.mesh.tables_mut().reset_stats();
         self.zc.flood_retry_mut().reset_stats();
         self.zc.inner_mut().flood_filter.reset_stats();

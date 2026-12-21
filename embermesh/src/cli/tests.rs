@@ -69,6 +69,7 @@ struct Mock {
     wifi_ip: Option<&'static str>,
     pm_text: Option<&'static str>,
     cad_text: Option<&'static str>,
+    lbt_text: Option<&'static str>,
     freq_text: Option<&'static str>,
     ota_stop: OtaStop,
     key_export: bool,
@@ -143,6 +144,7 @@ impl Mock {
             wifi_ip: None,
             pm_text: None,
             cad_text: None,
+            lbt_text: None,
             freq_text: None,
             ota_stop: OtaStop::NotSupported,
             key_export: true,
@@ -451,6 +453,9 @@ impl CliHost for Mock {
     }
     fn format_cad_status(&mut self, out: &mut dyn core::fmt::Write, _cap: usize) -> bool {
         self.cad_text.is_some_and(|t| out.write_str(t).is_ok())
+    }
+    fn format_lbt_stats(&mut self, out: &mut dyn core::fmt::Write, _cap: usize) -> bool {
+        self.lbt_text.is_some_and(|t| out.write_str(t).is_ok())
     }
     fn format_freq_error(&mut self, out: &mut dyn core::fmt::Write, _cap: usize) -> bool {
         self.freq_text.is_some_and(|t| out.write_str(t).is_ok())
@@ -815,6 +820,10 @@ fn host_formatted_replies() {
     // The text is cut to the reply limit.
     m.cad_text = Some(&"c".repeat(200).leak()[..]);
     assert_eq!(remote(&mut m, "get cad.stats").len(), 160);
+    m.lbt_text = Some("streak:0ms max:0ms ref:0 ceil:0");
+    eq(&mut m, "get lbt.stats", "> streak:0ms max:0ms ref:0 ceil:0");
+    m.lbt_text = Some(&"l".repeat(200).leak()[..]);
+    assert_eq!(remote(&mut m, "get lbt.stats").len(), 160);
 }
 
 #[test]
@@ -1766,6 +1775,7 @@ fn get_radio_values() {
     eq(&mut m, "get cad.offset", "> 0");
     eq(&mut m, "get cad.busycap", "> 15");
     eq(&mut m, "get cad.stats", "not available");
+    eq(&mut m, "get lbt.stats", "not available");
     eq(&mut m, "get probe.interval", "> 15");
     eq(&mut m, "get dc.restarts", "> 0");
     eq(&mut m, "get extra.sf", "No extra SF configured");
@@ -2576,6 +2586,20 @@ fn cad_commands() {
         "set probe.interval 256",
         "Error: interval is 0 (probing off) or 10-255 seconds",
     );
+    eq(&mut m, "get cad.ceiling", "> 15");
+    eq(&mut m, "set cad.ceiling 5", "OK");
+    eq(&mut m, "get cad.ceiling", "> 5");
+    eq(&mut m, "set cad.ceiling 59", "OK");
+    for bad in ["4", "60", "0", "-1", "256", "x", ""] {
+        eq(
+            &mut m,
+            &std::format!("set cad.ceiling {bad}"),
+            "Error: ceiling is 5-59 seconds, or default",
+        );
+    }
+    assert_eq!(m.prefs.cad_ceiling, 59);
+    eq(&mut m, "set cad.ceiling default", "OK");
+    assert_eq!(m.prefs.cad_ceiling, 15);
     eq(&mut m, "set cad.busycap 0", "OK");
     eq(&mut m, "get cad.busycap", "> 0 (off)");
     eq(

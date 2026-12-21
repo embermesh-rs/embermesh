@@ -92,6 +92,12 @@ pub trait RadioCtl {
     fn format_cad_status(&mut self, _out: &mut dyn core::fmt::Write, _cap: usize) -> bool {
         false
     }
+    /// Writes the radio's listen-before-talk counters for `get lbt.stats`, starting with a space
+    /// (` clr:120 busy:30(20%) ..`): they follow the dispatcher's part. The default writes
+    /// nothing, a radio that counts none (`Radio::formatLbtCounters`).
+    fn format_lbt_counters(&mut self, _out: &mut dyn core::fmt::Write) {}
+    /// Zeroes those counters (`clear stats`).
+    fn reset_lbt_counters(&mut self) {}
     /// Last instantaneous RSSI sample (dBm), at most a few seconds old; `None` if none yet.
     fn current_rssi(&mut self) -> Option<i16> {
         None

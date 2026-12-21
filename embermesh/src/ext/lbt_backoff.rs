@@ -5,6 +5,9 @@
 //! heard per forward), which neighbours share, never with this node's own refusals: only the
 //! loser would widen, and lose the next gap too.
 
+use core::fmt;
+
+use meshcore::dispatcher::LbtStats;
 use meshcore::rng::Rng;
 
 /// Smallest window in slots, also the one in use before the estimate has warmed up.
@@ -57,6 +60,17 @@ pub const fn forward_delay_ms(draw_ms: u32, lag_ms: u32) -> u32 {
 pub fn discover_reply_delay_ms(rng: &mut dyn Rng, airtime_ms: u32) -> u32 {
     let max = airtime_ms.saturating_mul(5) / 2 + 1;
     rng.next_int(0, max).saturating_mul(4)
+}
+
+/// The dispatcher's half of `get lbt.stats` (`Dispatcher::formatLbtStatus`): the refusal streak,
+/// the longest one, the refusals in the streak and the packets `cad.ceiling` sent. The radio's
+/// counters follow it.
+pub fn format_lbt_status(s: &LbtStats, out: &mut dyn fmt::Write) -> fmt::Result {
+    write!(
+        out,
+        "streak:{}ms max:{}ms ref:{} ceil:{}",
+        s.streak_ms, s.max_ms, s.refusals, s.forced
+    )
 }
 
 const fn slot_or_fallback(slot_ms: u32) -> u32 {
@@ -128,6 +142,22 @@ mod tests {
         assert_eq!(rng.1, 500 * 4);
         let d = lbt_draw_ms(&mut rng, 0, 10);
         assert!(d.is_multiple_of(10) && (10..=100).contains(&d), "{d}");
+    }
+
+    #[test]
+    fn status_text() {
+        let mut out = std::string::String::new();
+        format_lbt_status(&LbtStats::default(), &mut out).unwrap();
+        assert_eq!(out, "streak:0ms max:0ms ref:0 ceil:0");
+        out.clear();
+        let s = LbtStats {
+            streak_ms: 5,
+            max_ms: u32::MAX,
+            refusals: 255,
+            forced: 7,
+        };
+        format_lbt_status(&s, &mut out).unwrap();
+        assert_eq!(out, "streak:5ms max:4294967295ms ref:255 ceil:7");
     }
 
     #[test]

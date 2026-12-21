@@ -83,7 +83,7 @@ the BLE PIN from the app. The `wifi.*` commands exist on the XIAO ESP32-S3 compa
 | `powersaving`, `powersaving on`, `powersaving off` | `on` / `off`. On nRF boards, and on the ESP32-S3 images with no light sleep (on the XIAO ESP32-S3 and the RAK3112 the companion, KISS, observer, uplink and bridge images, and every Heltec WiFi LoRa 32 image), the setting is stored and replies `on - Immediate effect`; nothing changes. On the XIAO ESP32-S3 and RAK3112 repeater, room server and sensor images (light sleep) it takes effect at once, and `powersaving on` replies `on - After <n> s (console window)` while the awake window after boot or a user action is still open, else `on - Immediate effect` (ZephCore's replies). It is on by default on a new XIAO ESP32-S3 or RAK3112 repeater or room server and off on a sensor, as in ZephCore (see [Light sleep](differences.md#esp32-s3-light-sleep)) |
 | `get pm` | XIAO ESP32-S3 and RAK3112 repeater, room server and sensor (the RAK3112 is an untested board): `> on asleep 87.3% awake 12s of 98s`, with ` win <n>s` appended while the awake window is open (`off` in place of `on` with `powersaving off`). The first two fields are ZephCore's; it then prints sleep and wake-cause counts, which esp-rtos does not expose, so this reply has the time awake and the time covered instead **(EM)**. Every other image: `Error: no light sleep on this build` |
 | `erase` | **Local only.** Factory reset: formats `/lfs` and erases the BLE bonds, then reboots. Replies `File system erase: OK - rebooting` **(EM: always replies OK, even if the erase fails)** |
-| `clear stats` | `(OK - stats reset)`. Also zeroes the `flood.retry.stats` and `flood.drop.stats` counters **(EM)** and the `filter` counters |
+| `clear stats` | `(OK - stats reset)`. Also zeroes `max` and `ceil` and the radio's counters in `lbt.stats`, the `flood.retry.stats` and `flood.drop.stats` counters **(EM)** and the `filter` counters |
 
 ## Clock
 
@@ -145,6 +145,8 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `get dc.restarts` | Count of RX duty-cycle re-arms. Read it as a rate |
 | `get cad` | Always `> on` |
 | `get cad.stats` | Adaptive CAD status, or `not available` |
+| `get lbt.stats` | Listen-before-talk outcomes: `> streak:<ms>ms max:<ms>ms ref:<n> ceil:<n>`, then the radio's counters. `streak` is how long the channel check has refused every transmit, `max` the longest such time, `ref` the refusals in the current streak, and `ceil` the packets sent without the check because of `cad.ceiling` |
+| `get cad.ceiling`, `set cad.ceiling <5-59\|default>` | Seconds a packet may be held back by a busy channel, from its first refusal, before it is sent without the channel check. Default 15. Applied at once. Error: `Error: ceiling is 5-59 seconds, or default` |
 | `get cad.auto`, `set cad.auto <on\|off>` | Adaptive CAD staircase. Default on |
 | `get cad.offset`, `set cad.offset <-8..12>` | Operating detection-peak offset. Default 0 |
 | `get cad.busycap`, `set cad.busycap <0\|10-90>` | Faint-tolerance cap in percent. Default 15; 0 is off |
@@ -894,5 +896,5 @@ companion's [find me](#find-me) commands.
 | `flood.retry` | 1 on a companion; 0 (off) on repeater, room server, sensor |
 | `flood.retry.wait`, `flood.advert.gap`, `flood.rate` | auto, 0 (off), 0 (off) |
 | Repeater `filter`, `filter rate`, `twin.guard` | on, on, on |
-| `cad.auto`, `cad.offset`, `cad.busycap`, `probe.interval` | on, 0, 15, 15 |
+| `cad.auto`, `cad.offset`, `cad.busycap`, `cad.ceiling`, `probe.interval` | on, 0, 15, 15, 15 |
 | `rxduty`, `meshtimesync` | 0, off |
