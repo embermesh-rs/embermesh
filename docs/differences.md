@@ -1400,7 +1400,7 @@ differences:
     point of ZephCore's battery curve (4160 mV) is used.
   - **Accelerometer.** The LIS2DH is not used. The 3V3 rail that feeds it is switched with the GPS.
   - **Bootloader.** The board id `WisMesh-Tag` is accepted for this board only; a RAK4631 board id,
-    which a factory Tag may report, is accepted with a warning
+    which a factory Tag reports, is accepted with a warning
     ([flashing.md](flashing.md#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested)).
 - **Heltec T1**: wake from power-off with the bottom button (ZephCore's top button is read by the
   bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen

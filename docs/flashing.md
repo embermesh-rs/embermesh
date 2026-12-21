@@ -572,7 +572,7 @@ cargo xtask flash wismesh-tag repeater --serial <SERIAL>
   and refuse other boards' ids for this one.
   - **Do not flash a Wio Tracker L1 1W.** It is a different product and not supported: its radio and
     1 W amplifier have their own power switch and it has no receive-enable line. Its bootloader
-    likely reports the same `TRACKER L1`, so the tools cannot tell them apart; `flash` and `backup`
+    reports the same `TRACKER L1` as shipped, so the tools cannot tell them apart; `flash` and `backup`
     print a warning.
     An id that says `1W` is refused.
   - Contacts and channels live on the 2 MB QSPI flash, as in ZephCore, so an in-place upgrade from
@@ -581,9 +581,9 @@ cargo xtask flash wismesh-tag repeater --serial <SERIAL>
     power-cycle the board.
 - **RAK WisMesh Tag** (`rak-wismesh-tag`). SoftDevice S140 6.1.1, app base `0x26000`. The
   OTAFIX bootloader reports board id `WisMesh-Tag` (its drive is still labelled `RAK4631`): the
-  tools refuse it for every other board. A factory Tag may carry the RAK4631's own bootloader
-  (`WisBlock-RAK4631-Board`; not confirmed). The tools accept that for `wismesh-tag` with a warning,
-  because they cannot tell the two boards apart.
+  tools refuse it for every other board. A factory Tag has the RAK4631's own bootloader
+  (`WisBlock-RAK4631-Board`). The tools accept that for `wismesh-tag` and for `rak4631`, with a
+  warning for both, because they cannot tell the two boards apart.
   - **Never flash a Tag as `rak4631`.** The tools cannot stop you when the Tag has the RAK4631's
     bootloader, and the radio's oscillator voltage and the GPS power differ. The Tag's debug pins are
     inside the sealed case, so a damaged bootloader is very hard to recover.

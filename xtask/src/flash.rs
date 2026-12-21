@@ -784,7 +784,7 @@ mod tests {
             (Board::Rak4631, "WisBlock RAK4631", "WisBlock-RAK4631-Board"),
             (Board::SeeedWioTrackerL1, "Seeed TRACKER L1", "TRACKER L1"),
             (Board::RakWismeshTag, "WisMesh Tag", "WisMesh-Tag"),
-            // A factory Tag may carry the RAK4631's bootloader.
+            // A factory Tag has the RAK4631's bootloader.
             (
                 Board::RakWismeshTag,
                 "WisBlock RAK4631",
