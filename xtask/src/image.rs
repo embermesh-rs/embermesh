@@ -419,9 +419,11 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
 
     std::fs::create_dir_all(&tools.out)?;
     let out = |ext: &str| tools.out.join(format!("{stem}.{ext}"));
-    std::fs::copy(&elf_path, out("elf"))?;
+    // The file `flash` takes (the UF2, or the ELF on the nRF54L15) gets its name last.
     match chip {
         Chip::Nrf52840 => {
+            std::fs::copy(&elf_path, out("elf"))?;
+            let unchecked = out("unchecked.uf2");
             run(Command::new(&tools.objcopy)
                 .args(["-O", "binary"])
                 .arg(&elf_path)
@@ -438,14 +440,16 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
                     &format!("{:#x}", img.base),
                     "-o",
                 ])
-                .arg(out("uf2"))
+                .arg(&unchecked)
                 .arg(out("bin")))?;
             run(platform::python()?
                 .arg("-I")
                 .arg(&tools.check_uf2)
-                .arg(out("uf2"))
+                .arg(&unchecked)
                 .arg(format!("{:#x}", img.base)))?;
             crate::dfu_pkg::write_for_image(img, &stem, &tools.out)?;
+            std::fs::rename(&unchecked, out("uf2"))?;
+            println!("    UF2: {}", out("uf2").display());
             if let Some(name) = wipe_uf2_name(img) {
                 // The file a person drags onto the bootloader drive: the name says what it does.
                 std::fs::copy(out("uf2"), tools.out.join(&name))?;
@@ -463,12 +467,14 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
                 c.arg("-I").arg(&tools.guard).args(extra).arg(file);
                 Ok(c.status()?.success())
             };
-            if !guard(&[], out("elf"))? || !guard(&["--hex"], out("hex"))? {
+            if !guard(&[], elf_path.clone())? || !guard(&["--hex"], out("hex"))? {
                 return Err(Error::from(format!(
-                    "FAIL: elf-guard refused {stem} (its files stay in {} for inspection; do not flash them)",
-                    tools.out.display()
+                    "FAIL: elf-guard refused {stem} ({} and {} stay for inspection; do not flash them)",
+                    elf_path.display(),
+                    out("hex").display()
                 )));
             }
+            publish(&elf_path, &out("elf"))?;
             let (euninit, stack_end) = ram.unwrap_or((0, 0));
             Ok(Built {
                 warned,
@@ -482,6 +488,16 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
         }
         Chip::Esp32s3 => unreachable!("ESP32-S3 images are built by build_esp"),
     }
+}
+
+/// Copies `src` to `dest` so that `dest` is either the old file or the whole new one, also when
+/// the build is interrupted.
+fn publish(src: &Path, dest: &Path) -> Result<()> {
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    std::fs::copy(src, &part)?;
+    std::fs::rename(&part, dest)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -891,7 +907,6 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
         crate::backup::esp32s3::espflash::flash_size_arg(crate::backup::layout::layout(img.board))?;
     std::fs::create_dir_all(&tools.out)?;
     let out = |name: String| tools.out.join(name);
-    std::fs::copy(&elf_path, out(format!("{stem}.elf")))?;
     let save = |dest: PathBuf, merge: bool| -> Result<()> {
         let mut c = Command::new("espflash");
         c.env_remove(crate::ota::SIGNING_KEY_ENV);
@@ -941,6 +956,8 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
     }
     save(out(format!("{stem}-merged.bin")), true)?;
     crate::ota::write_for_image(img, &stem, &tools.out)?;
+    // Last: `flash` takes the ELF, so it must not be there before the checks have passed.
+    publish(&elf_path, &out(format!("{stem}.elf")))?;
     Ok(Built { warned, row: None })
 }
 
@@ -948,6 +965,22 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
 mod tests {
     use super::*;
     use crate::table::{self, Board};
+
+    #[test]
+    fn publish_replaces_the_file_and_leaves_no_part() {
+        let d = std::env::temp_dir().join(format!("xtask-publish-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (src, dest) = (d.join("a"), d.join("b.elf"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dest, b"older").unwrap();
+        publish(&src, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        // A failed copy leaves the old file.
+        assert!(publish(&d.join("missing"), &dest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn the_wipe_uf2_is_published_under_a_telling_name() {

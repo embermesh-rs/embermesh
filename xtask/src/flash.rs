@@ -216,7 +216,12 @@ pub(crate) fn precheck(args: &FlashArgs) -> Result<()> {
     }
     crate::backup::require_probe_serial(img.board, args.serial.as_deref())?;
     let Some(serial) = args.serial.as_deref() else {
-        return Ok(());
+        return match img.chip {
+            // Only the boards with a default probe go without one.
+            Chip::Nrf54l15 => Ok(()),
+            Chip::Nrf52840 => choose(&attached(), None).map(|_| ()),
+            Chip::Esp32s3 => crate::backup::esp32s3::serial_mac(None).map(|_| ()),
+        };
     };
     match img.chip {
         Chip::Esp32s3 => crate::backup::esp32s3::mac_arg(serial).map(|_| ()),
@@ -455,6 +460,16 @@ fn vet_boot_info(
 fn foreign_spec(board: crate::table::Board) -> Result<&'static em_flashrules::BoardSpec> {
     em_flashrules::board(board.name())
         .ok_or_else(|| Error::from(format!("flash --foreign does not know {board}")))
+}
+
+/// The refusals of [`flash_foreign`] that need neither the file nor the board.
+///
+/// # Errors
+///
+/// A board without rules, or an `--image-for` that names another board.
+pub(crate) fn precheck_foreign(args: &crate::cli::FlashForeignArgs) -> Result<()> {
+    foreign_spec(args.board)?;
+    given_confirms(args).map(|_| ())
 }
 
 /// The confirmations the command line gives for `flash --foreign`: `--replace-bootloader` gives

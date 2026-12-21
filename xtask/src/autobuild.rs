@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use crate::backup::args::BackupCommand;
-use crate::backup::nrf52::AppPlan;
+use crate::backup::nrf52::{self, AppPlan};
 use crate::cli::{BuildArgs, FlashArgs, Selection};
 use crate::flash::{image_path, precheck};
 use crate::table::{self, Board, Chip, Image, Role};
@@ -19,21 +19,27 @@ pub type Builder<'a> = &'a mut dyn FnMut(&BuildArgs) -> Result<()>;
 
 /// Makes sure the image of `flash <board> <role>` exists.
 ///
-/// `key_set` says whether an OTA public key is configured. Without one an ESP32-S3 image accepts
+/// `key_set` says whether the build would find an OTA public key; it is asked only when a missing
+/// ESP32-S3 image is about to be built. Without a key an ESP32-S3 image accepts
 /// unsigned updates from anyone in range, so it is only built when the user asked with `--build`.
 ///
 /// # Errors
 ///
 /// A refusal of `flash` that does not depend on the board, a missing ESP32-S3 image without a
 /// key, or a failed build.
-pub fn for_flash(root: &Path, args: &FlashArgs, key_set: bool, build: Builder<'_>) -> Result<()> {
+pub fn for_flash(
+    root: &Path,
+    args: &FlashArgs,
+    key_set: &dyn Fn() -> Result<bool>,
+    build: Builder<'_>,
+) -> Result<()> {
     precheck(args)?;
     let path = image_path(root, args);
     if !args.build {
         if path.is_file() {
             return found(&path, "add --build to rebuild it");
         }
-        if args.image.chip == Chip::Esp32s3 && !key_set {
+        if args.image.chip == Chip::Esp32s3 && !key_set()? {
             return Err(Error::from(format!(
                 "{} not found, and {} is not set: an image built now would accept unsigned OTA \
                  updates from anyone in range. Set {} to your key's public half (docs/ota.md), or \
@@ -59,11 +65,15 @@ pub fn for_flash(root: &Path, args: &FlashArgs, key_set: bool, build: Builder<'_
 ///
 /// # Errors
 ///
-/// An unusable `--app` value, or a failed build.
+/// Arguments the command would refuse whatever the board says, or a failed build.
 pub fn for_backup(root: &Path, cmd: &BackupCommand, build: Builder<'_>) -> Result<()> {
     let board = cmd.board();
+    if !is_nrf52(board) {
+        return Ok(());
+    }
+    nrf52::check_args(cmd)?;
     let app = match cmd {
-        BackupCommand::Restore { opts, .. } if is_nrf52(board) => match AppPlan::from_opts(opts)? {
+        BackupCommand::Restore { opts, .. } => match AppPlan::from_opts(opts)? {
             AppPlan::Role(role) => Some(role),
             _ => None,
         },
@@ -128,18 +138,13 @@ fn run(path: &Path, asked: bool, args: &BuildArgs, build: Builder<'_>) -> Result
     } else {
         eprintln!("{} not found: building it first", path.display());
     }
-    let modified = || std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    let before = modified();
-    if let Err(e) = build(args) {
-        // The build copies some files out before its last checks. Remove an image it refused, or
-        // the next run would find it and use it.
-        if modified() != before {
-            std::fs::remove_file(path)?;
-        }
-        return Err(Error::from(format!(
+    // The build puts the file there only after its last check, so what a failed or interrupted
+    // build leaves is never found by a later run.
+    build(args).map_err(|e| {
+        Error::from(format!(
             "the build failed, so the board was not touched: {e}"
-        )));
-    }
+        ))
+    })?;
     if path.is_file() {
         Ok(())
     } else {
@@ -229,7 +234,7 @@ mod tests {
     fn flash_run(root: &Path, line: &str, key: bool) -> (Result<()>, Vec<BuildArgs>) {
         let args = flash_args(line);
         let mut built = Vec::new();
-        let r = for_flash(root, &args, key, &mut |b| {
+        let r = for_flash(root, &args, &|| Ok(key), &mut |b| {
             touch(&image_path(root, &args));
             built.push(BuildArgs {
                 extras: Vec::new(),
@@ -307,6 +312,8 @@ mod tests {
             "flash xiao54 companion --serial nope --build",
             "flash t1 companion --serial ../x --build",
             "flash xiaos3 repeater --serial nope --build",
+            "flash t1 companion --build",
+            "flash xiaos3 repeater --build",
         ] {
             let (r, built) = flash_run(&dir.0, line, true);
             assert!(r.is_err() && built.is_empty(), "{line}");
@@ -325,22 +332,15 @@ mod tests {
             if args.build {
                 touch(&image_path(&dir.0, &args));
             }
-            let e = for_flash(&dir.0, &args, true, &mut |_| Err(Error::from("boom")))
-                .unwrap_err()
-                .to_string();
+            let e = for_flash(&dir.0, &args, &|| Ok(true), &mut |_| {
+                Err(Error::from("boom"))
+            })
+            .unwrap_err()
+            .to_string();
             assert!(e.contains("not touched") && e.contains("boom"), "{e}");
         }
-        // An image the build wrote and then refused does not stay for the next run.
-        let dir = Scratch::new();
-        let args = flash_args("flash xiao54 companion");
-        let path = image_path(&dir.0, &args);
-        let r = for_flash(&dir.0, &args, true, &mut |_| {
-            touch(&path);
-            Err(Error::from("refused"))
-        });
-        assert!(r.is_err() && !path.exists());
         // A build that reports success but leaves no file.
-        let cmd = backup_cmd("backup t1 --serial ABC123 d");
+        let cmd = backup_cmd("backup t1 --serial 0123456789ABCDEF d");
         let e = for_backup(&dir.0, &cmd, &mut |_| Ok(()))
             .unwrap_err()
             .to_string();
@@ -351,12 +351,15 @@ mod tests {
     fn backup_commands_build_what_they_need() {
         const MAINT: &str = "heltec_t1_maint";
         for (line, want) in [
-            ("backup t1 --serial ABC123 d", vec![MAINT]),
-            ("recover t1 --serial ABC123 d", vec![MAINT]),
-            ("restore t1 --serial ABC123 d", vec![MAINT]),
-            ("restore t1 --serial ABC123 d --app none", vec![MAINT]),
+            ("backup t1 --serial 0123456789ABCDEF d", vec![MAINT]),
+            ("recover t1 --serial 0123456789ABCDEF d", vec![MAINT]),
+            ("restore t1 --serial 0123456789ABCDEF d", vec![MAINT]),
             (
-                "restore t1 --serial ABC123 d --app repeater",
+                "restore t1 --serial 0123456789ABCDEF d --app none",
+                vec![MAINT],
+            ),
+            (
+                "restore t1 --serial 0123456789ABCDEF d --app repeater",
                 vec![MAINT, "heltec_t1_repeater"],
             ),
             // No maint image on the other chips.
@@ -379,18 +382,24 @@ mod tests {
                 assert_eq!(built, want, "{line}");
             }
         }
-        // A tool image is no app: refused before anything is built.
+        // Refused before anything is built.
         let dir = Scratch::new();
-        let cmd = backup_cmd("restore t1 --serial ABC123 d --app wipe");
-        let mut calls = 0;
-        assert!(
-            for_backup(&dir.0, &cmd, &mut |_| {
+        for line in [
+            "restore t1 --serial 0123456789ABCDEF d --app wipe",
+            "backup t1 --serial ../x d",
+            "backup t1 --serial ABC123 d",
+            "restore t1 --serial ../x d",
+            "recover t1 --serial ../x d",
+            "recover t1 --serial 0123456789ABCDEF d --stock-hex",
+            "backup t1 d",
+        ] {
+            let mut calls = 0;
+            let r = for_backup(&dir.0, &backup_cmd(line), &mut |_| {
                 calls += 1;
                 Ok(())
-            })
-            .is_err()
-        );
-        assert_eq!(calls, 0);
+            });
+            assert!(r.is_err() && calls == 0, "{line}");
+        }
     }
 
     #[test]
