@@ -39,7 +39,9 @@ use meshcore::consts::MAX_TRANS_UNIT;
 use meshcore::dispatcher::{AirtimeAccounting, DutyCycle, Env, LbtRefusal};
 use meshcore::envelope::Envelope;
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
-use meshcore::mesh::{MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, Mesh, MeshCtx, MeshHandler};
+use meshcore::mesh::{
+    EnvelopePeer, MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, Mesh, MeshCtx, MeshHandler,
+};
 use meshcore::packet::Packet;
 use meshcore::radio::{Radio, RxMeta, TxOutcome, TxStartError};
 use meshcore::rng::Rng;
@@ -630,7 +632,8 @@ fn base_retransmit_delay_ms(ctx: &mut MeshCtx<'_>, p: &Packet) -> u32 {
 /// The production [`ZcPolicy`] under a trace's policy. Every production role draws its forward
 /// delays (`computeForwardDelay`) and keeps the one-hour duty window; a trace may ask for
 /// MeshCore's own delays (`zc_adaptive_delays` false) or another window, and only those two are
-/// answered here. The rest goes to `ZcPolicy`.
+/// answered here. The rest goes to `ZcPolicy`; the lint keeps a new `MeshHandler` hook from being
+/// answered by the trait's default instead.
 struct TracePolicy(ZcPolicy<Node>);
 
 impl TracePolicy {
@@ -639,6 +642,7 @@ impl TracePolicy {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl MeshHandler for TracePolicy {
     fn rx_delay_ms(&self, score: f32, airtime_ms: u32) -> u32 {
         self.0.rx_delay_ms(score, airtime_ms)
@@ -662,7 +666,11 @@ impl MeshHandler for TracePolicy {
         self.0.duty_cycle()
     }
     fn duty_cycle_window_ms(&self) -> u32 {
-        self.pol().duty_window_ms
+        match self.pol().duty_window_ms {
+            // The one-hour traces check the production value.
+            3_600_000 => self.0.duty_cycle_window_ms(),
+            other => other,
+        }
     }
     fn lbt_refusal(&self) -> LbtRefusal {
         self.0.lbt_refusal()
@@ -740,6 +748,9 @@ impl MeshHandler for TracePolicy {
         out: &mut heapless::Vec<GroupChannel, MAX_HASH_MATCHES>,
     ) {
         self.0.search_channels_by_hash(hash, out);
+    }
+    fn accept_envelope(&mut self, from: EnvelopePeer<'_>, env: Envelope) -> bool {
+        self.0.accept_envelope(from, env)
     }
     fn on_peer_data_recv(
         &mut self,

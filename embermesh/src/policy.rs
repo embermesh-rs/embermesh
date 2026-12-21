@@ -176,6 +176,9 @@ const TX_STARVATION_MS: u32 = 60_000;
 /// Shortest time the radio may look busy, with no reception ending, before it is recovered.
 const RX_STUCK_MIN_MS: u32 = 10_000;
 
+// A hook this wrapper does not name would silently get the trait's default, not the role's answer.
+// Without `crypto-v2` it leaves out `accept_envelope` on purpose (see there).
+#[cfg_attr(feature = "crypto-v2", deny(clippy::missing_trait_methods))]
 impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     // ---- wrapper owns: dispatcher policy ----
     fn rx_delay_ms(&self, _score: f32, _airtime_ms: u32) -> u32 {

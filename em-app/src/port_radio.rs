@@ -31,6 +31,8 @@ fn with_port<T>(none: T, f: impl FnOnce(&mut RadioPort) -> T) -> T {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PortRadio;
 
+// A method left out here would silently get the trait's default on every node.
+#[deny(clippy::missing_trait_methods)]
 impl Radio for PortRadio {
     fn recv_raw(&mut self, buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
         with_port(None, |p| p.recv_raw(buf))
