@@ -654,7 +654,7 @@ Every ESP32-S3 image embeds a key block: a marker, the 32-byte public key and a 
 
 ### One-time setup
 
-1. Make the key outside any git work tree:
+1. Make the key outside any git work tree (on Linux; `ota-keygen` does not run on Windows):
 
    ```sh
    cargo xtask ota-keygen ~/em-ota-key
@@ -717,7 +717,7 @@ cargo xtask sign fw-esp/out/xiao_esp32s3_repeater.ota --key-file ~/em-ota-test-k
 ```
 
 `sign` signs the file in place and prints `signed <file>`. Instead of `--key-file`, `--key-stdin`
-reads the 64 hex digits from standard input.
+reads the 64 hex digits from standard input (on Windows `--key-file` is refused).
 
 `sign` refuses:
 
