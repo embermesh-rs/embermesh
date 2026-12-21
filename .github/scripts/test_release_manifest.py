@@ -144,6 +144,9 @@ class Table(unittest.TestCase):
         # The SenseCAP Solar Node P1 and the Heltec T114 have the five nRF52840 roles.
         self.assertEqual(by_board["seeed-sensecap-solar"], nrf)
         self.assertEqual(by_board["heltec-t114"], nrf)
+        # So do the Seeed Wio Tracker L1 and the RAK WisMesh Tag.
+        self.assertEqual(by_board["seeed-wio-tracker-l1"], nrf)
+        self.assertEqual(by_board["rak-wismesh-tag"], nrf)
         # The Seeed T1000-E has the repeater and companion only, as the RAK3401.
         self.assertEqual(by_board["seeed-t1000e"], by_board["rak3401-1w"])
         self.assertEqual(by_board["seeed-t1000e"],
@@ -161,7 +164,7 @@ class Table(unittest.TestCase):
         self.assertTrue({("maint-dfu", "rak4631"), ("wipe-dfu", "rak4631"), ("wipe-uf2", "rak4631")} <= tools)
         self.assertTrue({("maint-dfu", "seeed-t1000e"), ("wipe-dfu", "seeed-t1000e"),
                          ("wipe-uf2", "seeed-t1000e")} <= tools)
-        for b in ("seeed-sensecap-solar", "heltec-t114"):
+        for b in ("seeed-sensecap-solar", "heltec-t114", "seeed-wio-tracker-l1", "rak-wismesh-tag"):
             self.assertTrue({("maint-dfu", b), ("wipe-dfu", b), ("wipe-uf2", b)} <= tools, b)
 
 

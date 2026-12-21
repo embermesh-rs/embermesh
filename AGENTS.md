@@ -56,9 +56,16 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   `gps`; the RAK4631's role set; the OTAFIX Solar bootloader reports `nRF52840-SeeedSenseCAPSolarP1-v1`; some units ship with the XIAO bootloader, which the tools accept with a warning), `untested`.
   `heltec-t114` (`t114`): the Heltec Mesh Node T114 (nRF52840 with an SX1262 and a GPS header;
   feature `gps`; the RAK4631's role set; headless: its TFT stays off), `untested`.
+  `seeed-wio-tracker-l1` (`wio-l1`): the Seeed Wio Tracker L1 and L1 Pro (nRF52840 with an SX1262,
+  an L76KB GPS and 2 MB QSPI flash; features `qspi`, `gps` and `env-sensors`; the RAK4631's role
+  set; headless; bootloader id `TRACKER L1`), `untested`. The L1 1W is a different product, not
+  supported: it likely reports the same id, so never flash it. `rak-wismesh-tag` (`wismesh-tag`):
+  the RAK WisMesh Tag (nRF52840 with an SX1262 and an AT6558R GPS; feature `gps`; the RAK4631's role
+  set; the OTAFIX bootloader's id is `WisMesh-Tag`, its drive label `RAK4631`; a factory Tag may
+  report the RAK4631's id, which the tools accept with a warning: never flash a Tag as `rak4631`), `untested`.
   Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
   `cargo xtask list --json`): `released`, `untested` or `unreleased`. The RAK3112 (the
-  module on the RAK3312 core), the T-Deck, the three Heltec WiFi LoRa 32 boards, the Seeed T1000-E, the SenseCAP Solar Node P1, the Heltec T114 and the LilyGo T-Beam 1W are `untested`: they are released and the web flasher offers them,
+  module on the RAK3312 core), the T-Deck, the three Heltec WiFi LoRa 32 boards, the Seeed T1000-E, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag and the LilyGo T-Beam 1W are `untested`: they are released and the web flasher offers them,
   but the release notes and the flasher mark them "Untested" (not tested on hardware, or not soaked
   yet; expect bugs), to attract testers. The AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
@@ -307,7 +314,7 @@ A mistake here can brick a board or flash someone else's.
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112, LilyGo T-Deck, Heltec V3, V4 and V4-R8, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114 and LilyGo T-Beam 1W images are released, marked Untested (`Board::status`). Only
+- RAK3112, LilyGo T-Deck, Heltec V3, V4 and V4-R8, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag and LilyGo T-Beam 1W images are released, marked Untested (`Board::status`). Only
   the AB Labs LR2021 carrier is unreleased: do not publish its images. The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
   feature `ui-stress`) never goes on a node the user uses. The T1000-E's `bringup_t1000e` image is
   dev only and never shipped. The T1000-E bootloader may not read its button (it expects the

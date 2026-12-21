@@ -877,6 +877,8 @@ mod tests {
                 "seeed_t1000e_WIPE-identity-and-contacts.uf2",
                 "seeed_sensecap_solar_WIPE-identity-and-contacts.uf2",
                 "heltec_t114_WIPE-identity-and-contacts.uf2",
+                "seeed_wio_tracker_l1_WIPE-identity-and-contacts.uf2",
+                "rak_wismesh_tag_WIPE-identity-and-contacts.uf2",
                 "lilygo_techo_WIPE-identity-and-contacts.uf2",
             ]
         );
@@ -1010,6 +1012,49 @@ mod tests {
             assert_eq!(
                 feats(Board::HeltecT114, role, false, false),
                 feats(Board::HeltecT1, role, false, false),
+                "{role}"
+            );
+        }
+    }
+
+    #[test]
+    fn wio_tracker_l1_images_carry_the_flash_env_sensors_and_gps() {
+        assert_eq!(
+            feats(Board::SeeedWioTrackerL1, Role::Companion, false, false),
+            "nrf52840,qspi,gps,env-sensors,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::SeeedWioTrackerL1, Role::Sensor, false, false),
+            "nrf52840,qspi,gps,env-sensors,stack-logs,info-logs"
+        );
+        // KISS has no GPS.
+        assert_eq!(
+            feats(Board::SeeedWioTrackerL1, Role::Kiss, false, false),
+            "nrf52840,qspi,env-sensors,stack-logs,info-logs"
+        );
+        for role in [Role::Maint, Role::Wipe] {
+            assert_eq!(
+                feats(Board::SeeedWioTrackerL1, role, false, false),
+                feats(Board::Xiao, role, false, false),
+                "{role}"
+            );
+        }
+    }
+
+    #[test]
+    fn wismesh_tag_images_carry_gps_only() {
+        for role in [
+            Role::Companion,
+            Role::Repeater,
+            Role::RoomServer,
+            Role::Sensor,
+            Role::Kiss,
+            Role::Maint,
+            Role::Wipe,
+        ] {
+            assert_eq!(
+                feats(Board::RakWismeshTag, role, false, false),
+                feats(Board::HeltecT114, role, false, false),
                 "{role}"
             );
         }

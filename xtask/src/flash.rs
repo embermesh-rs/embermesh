@@ -782,6 +782,14 @@ mod tests {
                 "Seeed_XIAO_nRF52840_Sense",
             ),
             (Board::Rak4631, "WisBlock RAK4631", "WisBlock-RAK4631-Board"),
+            (Board::SeeedWioTrackerL1, "Seeed TRACKER L1", "TRACKER L1"),
+            (Board::RakWismeshTag, "WisMesh Tag", "WisMesh-Tag"),
+            // A factory Tag may carry the RAK4631's bootloader.
+            (
+                Board::RakWismeshTag,
+                "WisBlock RAK4631",
+                "WisBlock-RAK4631-Board",
+            ),
             (
                 Board::SeeedT1000e,
                 "Seeed T1000-E for Meshtastic",
@@ -810,6 +818,22 @@ mod tests {
                 "nRF52840-T1000-E-v1",
             ),
             (Board::Rak4631, "", "HT-n5262"),
+            // The two new ids, neither for a board with a family word in them (`Seeed`, the
+            // Tag's `RAK4631` drive) nor the reverse.
+            (Board::Xiao, "Seeed TRACKER L1", "TRACKER L1"),
+            (Board::SeeedSensecapSolar, "Seeed TRACKER L1", "TRACKER L1"),
+            (Board::Rak4631, "WisMesh Tag", "WisMesh-Tag"),
+            (Board::Rak3401, "WisMesh Tag", "WisMesh-Tag"),
+            (
+                Board::SeeedWioTrackerL1,
+                "Seeed TRACKER L1",
+                "TRACKER L1 1W",
+            ),
+            (
+                Board::SeeedWioTrackerL1,
+                "Seeed XIAO nRF52840",
+                "Seeed_XIAO_nRF52840_Sense",
+            ),
         ] {
             for allow in [false, true] {
                 let e = vet_boot_info(&info_text(model, id), board, allow)

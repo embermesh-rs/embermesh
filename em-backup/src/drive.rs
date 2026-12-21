@@ -120,7 +120,21 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 /// carry ids that start with it (`HT-n5262G`, the T096's, which is whole-word matched for the
 /// T096; `HT-n5262-e213`, the Mesh Pocket). The T114 does not share the `heltec` family word, so a T1 or T096 id is refused
 /// for it, and an id naming the T114 is refused for the T1 and the T096.
-const NRF52_BOARDS: [&str; 9] = [
+///
+/// `seeed-wio-tracker-l1`: the OTAFIX `wio_tracker_l1` build (as Seeed's) reads Model `Seeed
+/// TRACKER L1`, Board-ID `TRACKER L1`. It has the XIAO nRF52840's app base and says `Seeed`, but
+/// has no family word: only the whole id `TRACKER L1` is its own, and it is a hard refusal for
+/// every other board. An id that names the XIAO, the Solar Node or the T1000-E is refused for it.
+/// The Wio Tracker L1 1W, which is not supported, likely reports the same id
+/// ([`shared_bootloader_warning`]).
+///
+/// `rak-wismesh-tag`: the OTAFIX `wismesh_tag` build reads Model `WisMesh Tag`, Board-ID
+/// `WisMesh-Tag`. Its drive is labelled `RAK4631`, which is not read here. It has no family word
+/// (`rak` is the RAK4631's and RAK3401's). RAK ships its RAK4630-based products with the RAK4631's
+/// bootloader, so a factory Tag may well report `WisBlock-RAK4631-Board`: that id is accepted
+/// for the Tag, with a warning ([`shared_bootloader_warning`]). `WisMesh-Tag` is refused for every
+/// other board, and a RAK3401 id for the Tag.
+const NRF52_BOARDS: [&str; 11] = [
     "xiao-nrf52840",
     "heltec-t1",
     "rak3401-1w",
@@ -130,6 +144,8 @@ const NRF52_BOARDS: [&str; 9] = [
     "seeed-t1000e",
     "seeed-sensecap-solar",
     "heltec-t114",
+    "seeed-wio-tracker-l1",
+    "rak-wismesh-tag",
 ];
 
 /// The words that put a Model or Board-ID in a board's family.
@@ -143,6 +159,9 @@ fn family_words(board: &str) -> &'static [&'static str] {
         "heltec-t096" => &["heltec", "t096"],
         "rak3401-1w" | "rak4631" => &["rak"],
         "lilygo-techo" => &["techo", "t-echo", "t_echo", "lilygo"],
+        // The RAK4631's bootloader, which a factory Tag may carry.
+        "rak-wismesh-tag" => &["wisblock-rak4631-board"],
+        // The Wio Tracker L1 is named by its whole id only.
         _ => &[],
     }
 }
@@ -153,6 +172,8 @@ fn whole_ids(board: &str) -> &'static [&'static str] {
         "heltec-t114" => &["ht-n5262"],
         "heltec-t096" => &["ht-n5262g"],
         "seeed-sensecap-solar" => &["nrf52840-seeedsensecapsolarp1-v1"],
+        "seeed-wio-tracker-l1" => &["tracker l1"],
+        "rak-wismesh-tag" => &["wismesh-tag", "wismesh tag"],
         _ => &[],
     }
 }
@@ -187,6 +208,13 @@ fn sibling_words(board: &str) -> &'static [(&'static [&'static str], &'static st
             (&["solar"], "seeed-sensecap-solar"),
         ],
         "seeed-sensecap-solar" => &[(&["t1000"], "seeed-t1000e")],
+        "seeed-wio-tracker-l1" => &[
+            // `seeedxiao`: the OTAFIX XIAO ids, where `xiao` does not start a word.
+            (&["xiao", "seeedxiao"], "xiao-nrf52840"),
+            (&["solar"], "seeed-sensecap-solar"),
+            (&["t1000"], "seeed-t1000e"),
+        ],
+        "rak-wismesh-tag" => &[(&["rak3401"], "rak3401-1w")],
         _ => &[],
     }
 }
@@ -217,7 +245,9 @@ fn has_whole_word(text: &str, w: &str) -> bool {
     })
 }
 
-/// A warning for a board whose bootloader may share its identity with another board: the XIAO
+/// A warning for a board whose bootloader may share its identity with another board: the Wio
+/// Tracker L1 (with the unsupported L1 1W), the WisMesh Tag when the drive shows another identity
+/// than its own (the RAK4631's), and the XIAO
 /// nRF52840 and the SenseCAP Solar Node P1 when the drive shows the XIAO's identity (the RAK3401
 /// and the RAK4631 are the other pair, and are covered in the docs). A Solar image drives P0.02
 /// (GNSS wakeup) high, which is the XIAO's user button to GND; a XIAO image on a Solar Node drives
@@ -225,6 +255,25 @@ fn has_whole_word(text: &str, w: &str) -> bool {
 /// (the OTAFIX Solar build), which no XIAO reports.
 #[must_use]
 pub fn shared_bootloader_warning(board: &str, info: &BootInfo) -> Option<String> {
+    if board == "seeed-wio-tracker-l1" {
+        return Some(
+            "the Wio Tracker L1 1W is a different product, not supported, and likely reports the \
+             same bootloader identity, so this tool cannot tell which board is attached. Do not \
+             flash an L1 1W with a Wio Tracker L1 image: its radio power and RF switch are wired \
+             differently"
+                .into(),
+        );
+    }
+    if board == "rak-wismesh-tag" {
+        let text = format!("{} {}", info.model, info.board_id).to_ascii_lowercase();
+        let own = whole_ids(board).iter().any(|w| has_whole_word(&text, w));
+        return (!own).then(|| {
+            "the drive does not show the WisMesh Tag's own bootloader identity (`WisMesh-Tag`). A \
+             Tag may carry the RAK4631's bootloader, so this tool cannot tell a Tag from a RAK4631. \
+             Make sure the attached board really is a WisMesh Tag, and that --serial is its serial"
+                .into()
+        });
+    }
     let (this, other) = match board {
         "seeed-sensecap-solar" => ("seeed-sensecap-solar (solar-p1)", "xiao-nrf52840"),
         "xiao-nrf52840" => ("xiao-nrf52840", "seeed-sensecap-solar (solar-p1)"),
@@ -262,6 +311,18 @@ pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
         ));
     }
     let text = format!("{} {}", info.model, info.board_id).to_ascii_lowercase();
+    // The Wio Tracker L1 1W is not supported and wired differently: an id that names it is never the
+    // L1's.
+    if board == "seeed-wio-tracker-l1" && has_word(&text, "1w") {
+        return Err(Error::new(
+            ErrorKind::OtherBoard,
+            format!(
+                "the bootloader says Model `{}`, Board-ID `{}`: that is a 1W board, not a {board}; \
+                 nothing was written",
+                info.model, info.board_id
+            ),
+        ));
+    }
     let hits = |b: &str| {
         family_words(b).iter().any(|w| has_word(&text, w))
             || whole_ids(b).iter().any(|w| has_whole_word(&text, w))
@@ -729,6 +790,101 @@ mod tests {
     }
 
     #[test]
+    fn the_wio_l1_and_the_wismesh_tag_are_named_by_their_own_ids_only() {
+        let info = |model: &str, id: &str| BootInfo {
+            version: "UF2 Bootloader 0.9.2".into(),
+            model: model.into(),
+            board_id: id.into(),
+            softdevice: None,
+        };
+        const L1: &str = "seeed-wio-tracker-l1";
+        const TAG: &str = "rak-wismesh-tag";
+        let l1 = info("Seeed TRACKER L1", "TRACKER L1");
+        let tag = info("WisMesh Tag", "WisMesh-Tag");
+        for (own, drive) in [(L1, &l1), (TAG, &tag)] {
+            assert!(check_boot_info(drive, own).unwrap(), "{own}");
+            // Either field alone is enough.
+            assert!(check_boot_info(&info(&drive.model, ""), own).unwrap());
+            assert!(check_boot_info(&info("", &drive.board_id), own).unwrap());
+            // Every other board refuses the id, though `TRACKER L1` comes with `Seeed` and the
+            // Tag's drive is labelled RAK4631.
+            for other in NRF52_BOARDS.into_iter().filter(|b| *b != own) {
+                for d in [drive, &info(&drive.model, ""), &info("", &drive.board_id)] {
+                    let e = check_boot_info(d, other).unwrap_err();
+                    assert_eq!(e.kind(), ErrorKind::OtherBoard, "{own} as {other}");
+                    assert!(e.to_string().contains(own), "{own} as {other}: {e}");
+                }
+            }
+        }
+        // A Tag may carry the RAK4631's bootloader: accepted, with a warning. Never for the L1.
+        for (model, id) in [
+            ("WisBlock RAK4631", "WisBlock-RAK4631-Board"),
+            ("", "WisBlock-RAK4631-Board"),
+            ("WisMesh Tag", "WisBlock-RAK4631-Board"),
+        ] {
+            let d = info(model, id);
+            assert!(check_boot_info(&d, TAG).unwrap(), "{model} / {id}");
+            let e = check_boot_info(&d, L1).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{model} / {id}");
+        }
+        let w = shared_bootloader_warning(TAG, &info("WisBlock RAK4631", "WisBlock-RAK4631-Board"))
+            .unwrap();
+        assert!(w.contains("RAK4631") && w.contains("WisMesh Tag"), "{w}");
+        // An id that names the unsupported 1W is refused for the L1.
+        for id in ["TRACKER L1 1W", "TRACKER L1-1W", "Seeed Tracker L1 Pro 1W"] {
+            let e = check_boot_info(&info("Seeed TRACKER L1", id), L1).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{id}");
+        }
+        // The ids of the other boards are refused for both.
+        for (model, id) in [
+            ("RAK4631 WisBlock", "RAK4631-R"),
+            ("WisBlock RAK3401", "WisBlock-RAK3401-Board"),
+            ("Seeed XIAO nRF52840", "nRF52840-SeeedXiao-v1"),
+            ("Seeed Solar Node P1", "nRF52840-SeeedSenseCAPSolarP1-v1"),
+            ("Seeed T1000-E for Meshtastic", "nRF52840-T1000-E-v1"),
+            ("Heltec Mesh Node T1", "Heltec-T1"),
+            ("HT-n5262", "HT-n5262"),
+            ("", "HT-n5262G"),
+            ("LilyGo T-Echo", "nRF52840-TEcho-v1"),
+        ] {
+            for target in [L1, TAG] {
+                let e = check_boot_info(&info(model, id), target).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::OtherBoard, "{id} as {target}");
+            }
+        }
+        // A drive that mixes its own id with another board's is refused.
+        for (target, model, id) in [
+            (L1, "Seeed XIAO nRF52840", "TRACKER L1"),
+            (L1, "Seeed TRACKER L1", "nRF52840-SeeedXiao-v1"),
+            (L1, "Seeed TRACKER L1", "nRF52840-T1000-E-v1"),
+            (TAG, "WisMesh Tag", "WisBlock-RAK3401-Board"),
+            (TAG, "WisMesh Tag", "TRACKER L1"),
+        ] {
+            let e = check_boot_info(&info(model, id), target).unwrap_err();
+            assert_eq!(
+                e.kind(),
+                ErrorKind::OtherBoard,
+                "{model} / {id} as {target}"
+            );
+        }
+        // Ids that only start like these, or name a family, are nobody's: unknown.
+        for (target, id) in [
+            (L1, "TRACKER L10"),
+            (L1, "Tracker"),
+            (TAG, "WisMesh-Tag2"),
+            (TAG, "WisMesh-Pocket"),
+        ] {
+            assert!(!check_boot_info(&info("", id), target).unwrap(), "{id}");
+        }
+        // The L1 is warned about the unsupported 1W on every drive; a Tag with its own id is not.
+        let w = shared_bootloader_warning(L1, &l1).unwrap();
+        assert!(w.contains("1W"), "{w}");
+        assert!(shared_bootloader_warning(TAG, &tag).is_none());
+        assert_eq!(app_area(L1).unwrap(), app_area(XIAO).unwrap());
+        assert_eq!(app_area(TAG).unwrap(), app_area("rak4631").unwrap());
+    }
+
+    #[test]
     fn the_t114_is_named_by_its_whole_heltec_id() {
         let info = |model: &str, id: &str| BootInfo {
             version: "UF2 Bootloader 0.9.0".into(),
@@ -872,6 +1028,8 @@ mod tests {
             ("lilygo-techo", "LilyGo-T-Echo-v1"),
             ("seeed-t1000e", "nRF52840-T1000-E-v1"),
             ("heltec-t114", "HT-n5262"),
+            ("seeed-wio-tracker-l1", "TRACKER L1"),
+            ("rak-wismesh-tag", "WisMesh-Tag"),
         ];
         for (own, id) in ids {
             let info = BootInfo {
@@ -978,6 +1136,8 @@ mod tests {
             "seeed-t1000e",
             "seeed-sensecap-solar",
             "heltec-t114",
+            "seeed-wio-tracker-l1",
+            "rak-wismesh-tag",
         ] {
             assert_eq!(bond_from_current_uf2(b, &cur).unwrap(), bond);
         }

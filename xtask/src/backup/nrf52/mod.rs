@@ -1199,6 +1199,8 @@ mod tests {
             (Board::HeltecT1, "mesh-node-t1"),
             (Board::Rak3401, "RAK4631-R"),
             (Board::Techo, "LilyGo-T-Echo-v1"),
+            (Board::SeeedWioTrackerL1, "TRACKER L1"),
+            (Board::RakWismeshTag, "WisMesh-Tag"),
         ];
         for (own, id) in ids {
             let info = BootInfo {

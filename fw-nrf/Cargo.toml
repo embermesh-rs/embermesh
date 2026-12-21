@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 WisBlock, Heltec Mesh Node T096, Seeed SenseCAP Solar Node P1, Heltec Mesh Node T114); nRF54L15 in progress"
+description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 WisBlock, Heltec Mesh Node T096, Seeed SenseCAP Solar Node P1, Heltec Mesh Node T114, Seeed Wio Tracker L1, RAK WisMesh Tag); nRF54L15 in progress"
 autobins = false
 
 # Separate firmware workspace: not a member of the embermesh workspace.
@@ -469,6 +469,112 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
+# The Seeed Wio Tracker L1 (untested on hardware), headless. cargo xtask builds every image with
+# `qspi`, the node roles with `env-sensors`, and the node roles but KISS with `gps`.
+[[bin]]
+name = "seeed_wio_tracker_l1_companion"
+path = "src/bin/seeed_wio_tracker_l1_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "seeed_wio_tracker_l1_repeater"
+path = "src/bin/seeed_wio_tracker_l1_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "seeed_wio_tracker_l1_room_server"
+path = "src/bin/seeed_wio_tracker_l1_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "seeed_wio_tracker_l1_sensor"
+path = "src/bin/seeed_wio_tracker_l1_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "seeed_wio_tracker_l1_kiss"
+path = "src/bin/seeed_wio_tracker_l1_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool images, not nodes: the backup and restore server and the wipe image for the Wio Tracker L1
+# (with the external flash).
+[[bin]]
+name = "seeed_wio_tracker_l1_maint"
+path = "src/bin/seeed_wio_tracker_l1_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "seeed_wio_tracker_l1_wipe"
+path = "src/bin/seeed_wio_tracker_l1_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# The RAK WisMesh Tag (untested on hardware). cargo xtask builds the node roles but KISS with
+# `gps`.
+[[bin]]
+name = "rak_wismesh_tag_companion"
+path = "src/bin/rak_wismesh_tag_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "rak_wismesh_tag_repeater"
+path = "src/bin/rak_wismesh_tag_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "rak_wismesh_tag_room_server"
+path = "src/bin/rak_wismesh_tag_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "rak_wismesh_tag_sensor"
+path = "src/bin/rak_wismesh_tag_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "rak_wismesh_tag_kiss"
+path = "src/bin/rak_wismesh_tag_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool images, not nodes: the backup and restore server and the wipe image for the WisMesh Tag
+# (no external flash).
+[[bin]]
+name = "rak_wismesh_tag_maint"
+path = "src/bin/rak_wismesh_tag_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "rak_wismesh_tag_wipe"
+path = "src/bin/rak_wismesh_tag_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
 # Dev only, not shipped: hardware bring-up.
 [[bin]]
 name = "bringup"
@@ -625,7 +731,7 @@ gps = ["embermesh/gps-guard"]
 rs232-bridge = ["em-app/bridge"]
 # The WisBlock environment sensors (RAK1901 SHTC3, RAK1906 BME680) on the I2C bus (TWIM0): a task
 # samples them every minute and the roles' telemetry reports the cached readings. nRF52840 only
-# (the RAK4631 images; cargo xtask enables it for their node roles).
+# (the RAK4631 and Wio Tracker L1 images; cargo xtask enables it for their node roles).
 env-sensors = ["dep:em-sensors"]
 # The T-Echo's SSD1681 e-paper (200x200, 1 bpp) in place of the T1's TFT: the UI draws into a 200x200
 # frame buffer, refreshes are partial with a periodic full one. Implies `display`.

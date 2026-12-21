@@ -132,6 +132,11 @@ pub const SENSECAP_SOLAR_FILES: &[FileSpec] = XIAO52_FILES;
 /// Files of the Heltec Mesh Node T114: the T1's (S140 v6 base 0x26000; its QSPI flash is not
 /// used).
 pub const T114_FILES: &[FileSpec] = T1_FILES;
+/// Files of the Seeed Wio Tracker L1: the XIAO nRF52840's, external flash and all (S140 7.3.0, app
+/// base 0x27000, the same P25Q16H).
+pub const WIO_TRACKER_L1_FILES: &[FileSpec] = XIAO52_FILES;
+/// Files of the RAK WisMesh Tag: the RAK4631's (S140 v6 base 0x26000, no external flash).
+pub const WISMESH_TAG_FILES: &[FileSpec] = RAK4631_FILES;
 /// Files of the LilyGo T-Echo.
 pub const TECHO_FILES: &[FileSpec] = &[
     spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
@@ -172,7 +177,7 @@ pub const HELTEC_V4R8_FILES: &[FileSpec] = RAK3112_FILES;
 pub const LILYGO_TBEAM_1W_FILES: &[FileSpec] = RAK3112_FILES;
 
 /// Every board, in the order of `xtask`'s `Board::ALL`.
-pub static LAYOUTS: [Layout; 18] = [
+pub static LAYOUTS: [Layout; 20] = [
     Layout {
         board: "xiao-nrf52840",
         chip: NRF52840,
@@ -263,6 +268,16 @@ pub static LAYOUTS: [Layout; 18] = [
         chip: NRF52840,
         files: T114_FILES,
     },
+    Layout {
+        board: "seeed-wio-tracker-l1",
+        chip: NRF52840,
+        files: WIO_TRACKER_L1_FILES,
+    },
+    Layout {
+        board: "rak-wismesh-tag",
+        chip: NRF52840,
+        files: WISMESH_TAG_FILES,
+    },
 ];
 
 /// The layout of the board called `name`, if there is one.
@@ -332,6 +347,20 @@ mod tests {
             layout("heltec-t1").unwrap().files
         );
         assert!(layout("t114").is_none());
+        // The Wio Tracker L1 has the XIAO nRF52840's layout, the WisMesh Tag the RAK4631's.
+        assert_eq!(
+            layout("seeed-wio-tracker-l1").unwrap().files,
+            layout("xiao-nrf52840").unwrap().files
+        );
+        assert_eq!(app_window("seeed-wio-tracker-l1").unwrap().addr, 0x27000);
+        assert_eq!(
+            layout("rak-wismesh-tag").unwrap().files,
+            layout("rak4631").unwrap().files
+        );
+        assert_eq!(app_window("rak-wismesh-tag").unwrap().addr, 0x26000);
+        assert!(layout("rak-wismesh-tag").unwrap().file("ext.bin").is_none());
+        assert!(layout("wio-l1").is_none());
+        assert!(layout("wismesh-tag").is_none());
         // The Heltec V3 has its own windows (ZephCore's V3 map), the V4 and V4-R8 the RAK3112's
         // partition table.
         let v3 = layout("heltec-v3").unwrap();

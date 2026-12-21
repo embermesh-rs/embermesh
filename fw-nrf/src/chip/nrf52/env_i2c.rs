@@ -22,7 +22,8 @@
 //! The data read from the sensors is untrusted: `em-sensors` checks CRCs and chip IDs and its
 //! decoding never panics.
 //!
-//! Peripherals: TWISPI0 (as TWIM0), on the pins the board names (RAK4631: SDA P0.13, SCL P0.14).
+//! Peripherals: TWISPI0 (as TWIM0), on the pins the board names (RAK4631: SDA P0.13, SCL P0.14; Wio Tracker
+//! L1, the Grove header: SDA P1.12, SCL P1.11).
 //! SPIM2 is the radio's and SPIM3 the display's; nothing else uses instance 0.
 
 use core::cell::Cell;

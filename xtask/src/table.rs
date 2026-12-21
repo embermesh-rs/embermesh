@@ -158,6 +158,12 @@ pub enum Board {
     /// ST7789 stays unpowered). Released, marked untested. Its Heltec bootloader names the board
     /// `HT-n5262`, not `Heltec`.
     HeltecT114,
+    /// Seeed Wio Tracker L1 (nRF52840, SX1262 with an RXEN line, L76KB GNSS, 2 MB QSPI flash; S140
+    /// 7.3.0, app at 0x27000), headless. Released, marked untested. Not the L1 1W.
+    SeeedWioTrackerL1,
+    /// RAK WisMesh Tag (nRF52840, SX1262, AT6558R GNSS; S140 6.1.1, app at 0x26000). Released,
+    /// marked untested. Its bootloader's Board-ID is `WisMesh-Tag`, its drive label `RAK4631`.
+    RakWismeshTag,
 }
 
 impl Board {
@@ -174,7 +180,7 @@ impl Board {
     }
 
     /// Every board, in table order.
-    pub const ALL: [Board; 18] = [
+    pub const ALL: [Board; 20] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -193,6 +199,8 @@ impl Board {
         Board::LilygoTbeam1w,
         Board::SeeedSensecapSolar,
         Board::HeltecT114,
+        Board::SeeedWioTrackerL1,
+        Board::RakWismeshTag,
     ];
 
     /// Canonical command-line name.
@@ -216,6 +224,8 @@ impl Board {
             Board::LilygoTbeam1w => "lilygo-tbeam-1w",
             Board::SeeedSensecapSolar => "seeed-sensecap-solar",
             Board::HeltecT114 => "heltec-t114",
+            Board::SeeedWioTrackerL1 => "seeed-wio-tracker-l1",
+            Board::RakWismeshTag => "rak-wismesh-tag",
         }
     }
 
@@ -238,7 +248,9 @@ impl Board {
             | Board::SeeedT1000e
             | Board::LilygoTbeam1w
             | Board::SeeedSensecapSolar
-            | Board::HeltecT114 => BoardStatus::Untested,
+            | Board::HeltecT114
+            | Board::SeeedWioTrackerL1
+            | Board::RakWismeshTag => BoardStatus::Untested,
             Board::Xiao54Lr2021 => BoardStatus::Unreleased,
         }
     }
@@ -264,6 +276,8 @@ impl Board {
             Board::LilygoTbeam1w => "LilyGo T-Beam 1W",
             Board::SeeedSensecapSolar => "Seeed SenseCAP Solar Node P1",
             Board::HeltecT114 => "Heltec Mesh Node T114",
+            Board::SeeedWioTrackerL1 => "Seeed Wio Tracker L1",
+            Board::RakWismeshTag => "RAK WisMesh Tag",
         }
     }
 
@@ -277,9 +291,13 @@ impl Board {
             | Board::HeltecT1
             | Board::HeltecT096
             | Board::HeltecT114
+            | Board::RakWismeshTag
             | Board::Techo => Some(0x00B6),
             // s140 7.3.0
-            Board::Xiao | Board::SeeedT1000e | Board::SeeedSensecapSolar => Some(0x0123),
+            Board::Xiao
+            | Board::SeeedT1000e
+            | Board::SeeedSensecapSolar
+            | Board::SeeedWioTrackerL1 => Some(0x0123),
             Board::Xiao54
             | Board::Xiao54Lr2021
             | Board::XiaoEsp32s3
@@ -314,6 +332,8 @@ impl Board {
             Board::LilygoTbeam1w => "tbeam1w",
             Board::SeeedSensecapSolar => "solar-p1",
             Board::HeltecT114 => "t114",
+            Board::SeeedWioTrackerL1 => "wio-l1",
+            Board::RakWismeshTag => "wismesh-tag",
         }
     }
 
@@ -518,7 +538,7 @@ pub enum Feature {
     Rs232Bridge,
     /// The repeater's ESP-NOW bridge (`fw-esp`; implies `ota-ap`, the hotspot, there).
     EspnowBridge,
-    /// The WisBlock environment sensors (`fw-nrf`, `env-sensors`: the RAK4631 images).
+    /// The environment sensors (`fw-nrf`, `env-sensors`: the RAK4631 and Wio Tracker L1 images).
     EnvSensors,
     /// The LR1110 radio driver in place of the SX126x one (`fw-nrf`, nRF52840: the Seeed
     /// T1000-E).
@@ -1058,8 +1078,8 @@ const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 898;
 
 use Board::{
     HeltecT1, HeltecT096, HeltecT114, HeltecV3, HeltecV4, HeltecV4R8, LilygoTbeam1w, LilygoTdeck,
-    Rak3112, Rak3401, Rak4631, SeeedSensecapSolar, SeeedT1000e, Techo, Xiao, Xiao54, Xiao54Lr2021,
-    XiaoEsp32s3,
+    Rak3112, Rak3401, Rak4631, RakWismeshTag, SeeedSensecapSolar, SeeedT1000e, SeeedWioTrackerL1,
+    Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3,
 };
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
@@ -1075,7 +1095,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 122] = [
+pub const IMAGES: [Image; 136] = [
     img(
         Xiao,
         Repeater,
@@ -1408,6 +1428,91 @@ pub const IMAGES: [Image; 122] = [
         360,
     ),
     img(HeltecT114, Kiss, "heltec_t114_kiss", &[], S140V6_BASE, 240),
+    // The Seeed Wio Tracker L1: released, marked untested. Headless, with the external flash
+    // (`qspi` on every image), the Grove environment sensors (`env-sensors`, as the RAK4631) and
+    // GPS on every role but KISS; the role size targets of a board without a screen.
+    img(
+        SeeedWioTrackerL1,
+        Companion,
+        "seeed_wio_tracker_l1_companion",
+        &[Feature::Qspi, Feature::Gps, Feature::EnvSensors],
+        XIAO_BASE,
+        560,
+    ),
+    img(
+        SeeedWioTrackerL1,
+        Repeater,
+        "seeed_wio_tracker_l1_repeater",
+        &[Feature::Qspi, Feature::Gps, Feature::EnvSensors],
+        XIAO_BASE,
+        450,
+    ),
+    img(
+        SeeedWioTrackerL1,
+        RoomServer,
+        "seeed_wio_tracker_l1_room_server",
+        &[Feature::Qspi, Feature::Gps, Feature::EnvSensors],
+        XIAO_BASE,
+        360,
+    ),
+    img(
+        SeeedWioTrackerL1,
+        Sensor,
+        "seeed_wio_tracker_l1_sensor",
+        &[Feature::Qspi, Feature::Gps, Feature::EnvSensors],
+        XIAO_BASE,
+        360,
+    ),
+    img(
+        SeeedWioTrackerL1,
+        Kiss,
+        "seeed_wio_tracker_l1_kiss",
+        &[Feature::Qspi, Feature::EnvSensors],
+        XIAO_BASE,
+        240,
+    ),
+    // The RAK WisMesh Tag: released, marked untested. No screen, external flash or environment
+    // sensors; GPS on every role but KISS.
+    img(
+        RakWismeshTag,
+        Companion,
+        "rak_wismesh_tag_companion",
+        &[Feature::Gps],
+        S140V6_BASE,
+        560,
+    ),
+    img(
+        RakWismeshTag,
+        Repeater,
+        "rak_wismesh_tag_repeater",
+        &[Feature::Gps],
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        RakWismeshTag,
+        RoomServer,
+        "rak_wismesh_tag_room_server",
+        &[Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        RakWismeshTag,
+        Sensor,
+        "rak_wismesh_tag_sensor",
+        &[Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        RakWismeshTag,
+        Kiss,
+        "rak_wismesh_tag_kiss",
+        &[],
+        S140V6_BASE,
+        240,
+    ),
     // Tool images: the backup and restore server, one per nRF52840 board. Warn-only size gate.
     img(
         Xiao,
@@ -1432,6 +1537,22 @@ pub const IMAGES: [Image; 122] = [
     ),
     img(HeltecT114, Maint, "heltec_t114_maint", &[], S140V6_BASE, 48),
     img(
+        SeeedWioTrackerL1,
+        Maint,
+        "seeed_wio_tracker_l1_maint",
+        &[Feature::Qspi],
+        XIAO_BASE,
+        48,
+    ),
+    img(
+        RakWismeshTag,
+        Maint,
+        "rak_wismesh_tag_maint",
+        &[],
+        S140V6_BASE,
+        48,
+    ),
+    img(
         Techo,
         Maint,
         "lilygo_techo_maint",
@@ -1440,7 +1561,7 @@ pub const IMAGES: [Image; 122] = [
         48,
     ),
     // Tool images: the wipe image, one per nRF52840 board. Warn-only size gate. The XIAO, the
-    // T-Echo and the SenseCAP Solar Node carry the external flash driver (the wipe clears it when its JEDEC id matches).
+    // T-Echo, the SenseCAP Solar Node and the Wio Tracker L1 carry the external flash driver (the wipe clears it when its JEDEC id matches).
     img(
         Xiao,
         Wipe,
@@ -1463,6 +1584,22 @@ pub const IMAGES: [Image; 122] = [
         48,
     ),
     img(HeltecT114, Wipe, "heltec_t114_wipe", &[], S140V6_BASE, 48),
+    img(
+        SeeedWioTrackerL1,
+        Wipe,
+        "seeed_wio_tracker_l1_wipe",
+        &[Feature::Qspi],
+        XIAO_BASE,
+        48,
+    ),
+    img(
+        RakWismeshTag,
+        Wipe,
+        "rak_wismesh_tag_wipe",
+        &[],
+        S140V6_BASE,
+        48,
+    ),
     img(
         Techo,
         Wipe,
@@ -2016,7 +2153,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (41, 7, 49)
+            (51, 7, 49)
         );
     }
 
@@ -2040,7 +2177,10 @@ mod tests {
     fn bases_follow_the_softdevice_layout() {
         for i in &IMAGES {
             let want = match i.board {
-                Board::Xiao | Board::SeeedT1000e | Board::SeeedSensecapSolar => 0x27000,
+                Board::Xiao
+                | Board::SeeedT1000e
+                | Board::SeeedSensecapSolar
+                | Board::SeeedWioTrackerL1 => 0x27000,
                 Board::Xiao54 | Board::Xiao54Lr2021 => 0,
                 Board::XiaoEsp32s3
                 | Board::Rak3112
@@ -2078,6 +2218,8 @@ mod tests {
                 Board::LilygoTbeam1w => "lilygo_tbeam_1w",
                 Board::SeeedSensecapSolar => "seeed_sensecap_solar",
                 Board::HeltecT114 => "heltec_t114",
+                Board::SeeedWioTrackerL1 => "seeed_wio_tracker_l1",
+                Board::RakWismeshTag => "rak_wismesh_tag",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
@@ -2115,9 +2257,81 @@ mod tests {
         assert_eq!(Board::Rak4631.sd_fwid(), Board::Rak3401.sd_fwid());
         assert_eq!(Board::Rak4631.sd_fwid(), Some(0x00B6));
         assert!(!Board::Rak4631.requires_probe_serial());
-        // The env-sensors feature is on no other board's images.
-        for i in IMAGES.iter().filter(|i| i.board != Board::Rak4631) {
+        // The env-sensors feature is on no board's images but these two.
+        for i in IMAGES
+            .iter()
+            .filter(|i| !matches!(i.board, Board::Rak4631 | Board::SeeedWioTrackerL1))
+        {
             assert!(!i.features.contains(&Feature::EnvSensors), "{}", i.bin);
+        }
+    }
+
+    #[test]
+    fn wio_tracker_l1_and_wismesh_tag_rows_are_released_as_untested() {
+        let l1: &[Feature] = &[Feature::Qspi, Feature::Gps, Feature::EnvSensors];
+        let l1_kiss: &[Feature] = &[Feature::Qspi, Feature::EnvSensors];
+        let qspi: &[Feature] = &[Feature::Qspi];
+        let gps: &[Feature] = &[Feature::Gps];
+        type Want = [(Role, &'static str, u32, &'static [Feature]); 7];
+        let boards: [(Board, u32, u16, Want); 2] = [
+            (
+                Board::SeeedWioTrackerL1,
+                0x27000,
+                0x0123,
+                [
+                    (Role::Companion, "seeed_wio_tracker_l1_companion", 560, l1),
+                    (Role::Repeater, "seeed_wio_tracker_l1_repeater", 450, l1),
+                    (
+                        Role::RoomServer,
+                        "seeed_wio_tracker_l1_room_server",
+                        360,
+                        l1,
+                    ),
+                    (Role::Sensor, "seeed_wio_tracker_l1_sensor", 360, l1),
+                    (Role::Kiss, "seeed_wio_tracker_l1_kiss", 240, l1_kiss),
+                    (Role::Maint, "seeed_wio_tracker_l1_maint", 48, qspi),
+                    (Role::Wipe, "seeed_wio_tracker_l1_wipe", 48, qspi),
+                ],
+            ),
+            (
+                Board::RakWismeshTag,
+                0x26000,
+                0x00B6,
+                [
+                    (Role::Companion, "rak_wismesh_tag_companion", 560, gps),
+                    (Role::Repeater, "rak_wismesh_tag_repeater", 450, gps),
+                    (Role::RoomServer, "rak_wismesh_tag_room_server", 360, gps),
+                    (Role::Sensor, "rak_wismesh_tag_sensor", 360, gps),
+                    (Role::Kiss, "rak_wismesh_tag_kiss", 240, &[]),
+                    (Role::Maint, "rak_wismesh_tag_maint", 48, &[]),
+                    (Role::Wipe, "rak_wismesh_tag_wipe", 48, &[]),
+                ],
+            ),
+        ];
+        for (board, base, fwid, want) in boards {
+            let rows = IMAGES.iter().filter(|i| i.board == board).count();
+            assert_eq!(rows, want.len(), "{board}");
+            for (role, bin, kib, features) in want {
+                let i = find(board, role).unwrap();
+                assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, base));
+                assert_eq!(i.features, features, "{bin}");
+                let node = !role.is_tool();
+                assert_eq!((i.shipped, i.release), (node, node), "{bin}");
+            }
+            assert_eq!(board.status(), BoardStatus::Untested);
+            assert_eq!(board.sd_fwid(), Some(fwid));
+            assert_eq!(board.chip(), Chip::Nrf52840);
+            assert!(!board.requires_probe_serial());
+        }
+        for near in [
+            "wio",
+            "l1",
+            "wio-l1-1w",
+            "tag",
+            "wismesh",
+            "rak_wismesh_tag",
+        ] {
+            assert_eq!(Board::parse(near), None, "{near}");
         }
     }
 
@@ -2330,7 +2544,10 @@ mod tests {
             let want = i.chip == Chip::Nrf52840
                 && matches!(
                     i.board,
-                    Board::Xiao | Board::Techo | Board::SeeedSensecapSolar
+                    Board::Xiao
+                        | Board::Techo
+                        | Board::SeeedSensecapSolar
+                        | Board::SeeedWioTrackerL1
                 );
             assert_eq!(has, want, "{}", i.bin);
         }
@@ -2533,6 +2750,8 @@ mod tests {
             Board::SeeedT1000e,
             Board::SeeedSensecapSolar,
             Board::HeltecT114,
+            Board::SeeedWioTrackerL1,
+            Board::RakWismeshTag,
         ] {
             let i = find(b, Role::Wipe).unwrap_or_else(|| panic!("{b} has no wipe image"));
             let m = find(b, Role::Maint).unwrap();
@@ -2558,6 +2777,8 @@ mod tests {
             Board::SeeedT1000e,
             Board::SeeedSensecapSolar,
             Board::HeltecT114,
+            Board::SeeedWioTrackerL1,
+            Board::RakWismeshTag,
         ] {
             let i = find(b, Role::Maint).unwrap_or_else(|| panic!("{b} has no maint image"));
             assert!(!i.shipped && i.chip == Chip::Nrf52840, "{}", i.bin);
@@ -2692,6 +2913,10 @@ mod tests {
             ("solar-p1", Board::SeeedSensecapSolar),
             ("heltec-t114", Board::HeltecT114),
             ("t114", Board::HeltecT114),
+            ("seeed-wio-tracker-l1", Board::SeeedWioTrackerL1),
+            ("wio-l1", Board::SeeedWioTrackerL1),
+            ("rak-wismesh-tag", Board::RakWismeshTag),
+            ("wismesh-tag", Board::RakWismeshTag),
         ] {
             assert_eq!(Board::parse(s), Some(b), "{s}");
         }
@@ -2852,6 +3077,8 @@ mod tests {
             Board::SeeedT1000e,
             Board::SeeedSensecapSolar,
             Board::HeltecT114,
+            Board::SeeedWioTrackerL1,
+            Board::RakWismeshTag,
         ] {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
