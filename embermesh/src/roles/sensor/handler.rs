@@ -147,6 +147,8 @@ pub struct SensorMesh {
     key_store: TransportKeyStore,
     default_scope: TransportKey,
     login_fail_limiter: RateLimiter,
+    /// Node-discover requests looked at, as on the repeater (ZephCore `discover_limiter`).
+    discover_limiter: RateLimiter,
     /// Logins refused by the failed-login limit (ZephCore only logs them).
     pub(crate) login_rate_limited: u32,
     /// The last CLI replies, refused when they come back as commands.
@@ -213,6 +215,7 @@ impl SensorMesh {
                 key: [0; TRANSPORT_KEY_SIZE],
             },
             login_fail_limiter: RateLimiter::new(0, 0),
+            discover_limiter: RateLimiter::new(0, 0),
             login_rate_limited: 0,
             reply_echo: ReplyEchoGuard::new(),
             unique: UniqueTime::new(),
@@ -258,6 +261,7 @@ impl SensorMesh {
         self.manufacturer = Some(manufacturer);
         self.regions.init();
         self.login_fail_limiter = RateLimiter::new(4, 180);
+        self.discover_limiter = RateLimiter::new(4, 120);
         self.timesync = MeshTimeSync::new(true).with_build_epoch(build_epoch);
         self.telemetry = TelemetryLpp::new();
         self.battery.set_interval(BATTERY_SERIES_INTERVAL_SECS);
@@ -291,6 +295,8 @@ impl SensorMesh {
             self.last_read_rtc = shift(self.last_read_rtc);
         }
         self.battery.shift(delta);
+        // A backward step would otherwise wedge this shut until the wall clock catches up.
+        self.discover_limiter.reset();
         // The failed-login window moves with the clock: a backward step does not wedge it shut,
         // and a step does not reopen guessing.
         self.login_fail_limiter.shift(delta);
@@ -1345,7 +1351,12 @@ impl MeshHandler for SensorMesh {
 
     fn on_control_data_recv(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) {
         let len = usize::from(p.payload_len);
-        if len < 6 || p.payload[0] & 0xF0 != CTL_TYPE_NODE_DISCOVER_REQ {
+        // Every request counts, one for another node type included, as ZephCore. The replies may
+        // pass a spent duty budget, so without the limit anyone in range could lift it.
+        if len < 6
+            || p.payload[0] & 0xF0 != CTL_TYPE_NODE_DISCOVER_REQ
+            || !self.discover_limiter.allow(ctx.rtc().now())
+        {
             return;
         }
         let filter = p.payload[1];
