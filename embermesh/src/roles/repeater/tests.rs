@@ -2011,6 +2011,7 @@ fn gps_fix_sets_the_clock_and_reanchors_the_replay_floor() {
         at_ms: 0,
         sats: 9,
         alt_cm: 0,
+        approved: None,
     }));
     n.step(2_000);
     // The fix waited 2 s: the clock is `gps_time + 2`, and the floor is an hour behind it.

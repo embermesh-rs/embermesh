@@ -27,7 +27,50 @@ const ALLOW: &[(&str, &str)] = &[
         "a tz_offset in range loads as written (0.3), as MeshCore 1.19; ZephCore rounds it to the \
          quarter hour (0.25). docs/differences.md, companion `set tz.offset`",
     ),
+    (
+        "prefs/load/companion/gps-guard-keys",
+        "the GPS guard is always built in: a guard build's gps.fence and gps.guard are kept, where \
+         ZephCore built without the guard drops them. docs/differences.md, GPS guard",
+    ),
+    (
+        "prefs/load/repeater/gps-guard-keys",
+        "the GPS guard is always built in: a guard build's gps.fence and gps.guard are kept, where \
+         ZephCore built without the guard drops them. docs/differences.md, GPS guard",
+    ),
+    (
+        "prefs/load/room/gps-guard-keys",
+        "the GPS guard is always built in: a guard build's gps.fence and gps.guard are kept, where \
+         ZephCore built without the guard drops them. docs/differences.md, GPS guard",
+    ),
+    (
+        "prefs/guard/load/companion/fence-big",
+        "integer loads use 32-bit `long` atol (ARM); the host oracle's 64-bit atol loads 4294967296",
+    ),
+    (
+        "prefs/guard/load/repeater/fence-big",
+        "integer loads use 32-bit `long` atol (ARM); the host oracle's 64-bit atol loads 4294967296",
+    ),
+    (
+        "prefs/guard/load/room/fence-big",
+        "integer loads use 32-bit `long` atol (ARM); the host oracle's 64-bit atol loads 4294967296",
+    ),
 ];
+
+/// `gps.fence` and `gps.guard` at their defaults, as a ZephCore GPS guard build writes them
+/// (always, right after `ffix`).
+const GUARD_DEFAULTS: &str = ",fence:-1,guard:1}";
+
+/// The oracle text of a GPS guard build with the default `fence` and `guard` removed when
+/// EmberMesh's text has no `fence` key. Deliberate difference (docs/differences.md, GPS guard: the
+/// two keys are written only when one is set, so a node that never touched the guard keeps the
+/// bytes of a ZephCore release, which is built without it). Any other value still has to match.
+fn without_default_guard_keys(oracle: &str, ours: &str) -> String {
+    if ours.contains(",fence:") {
+        oracle.to_string()
+    } else {
+        oracle.replacen(GUARD_DEFAULTS, "}", 1)
+    }
+}
 
 /// `ro_pass:""` as ZephCore 1.19.0 / MeshCore 1.19 write it (always, right after `guest`).
 const RO_PASS_EMPTY: &str = "ro_pass:\"\",";
@@ -115,6 +158,11 @@ fn prefs_vectors() {
         } else {
             without_empty_ro_pass(&lossy(&want), &lossy(&text)).into_bytes()
         };
+        let want = if i["gps_guard"].as_bool() == Some(true) {
+            without_default_guard_keys(&lossy(&want), &lossy(&text)).into_bytes()
+        } else {
+            want
+        };
         if let Some(lo) = e.get("load_ok")
             && lo.as_bool().unwrap() != ok
         {
@@ -188,6 +236,21 @@ fn allow_list_rationales_hold() {
         );
         assert_eq!(without_empty_ro_pass(&out, &ours), ours, "{id}");
     }
+    // The guard normalization: a guard build writes the default keys, EmberMesh does not.
+    for role in ["companion", "repeater", "room"] {
+        let id = format!("prefs/guard/default/{role}");
+        let c = doc["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id.as_str())
+            .unwrap();
+        let out = String::from_utf8(unhex(c["expect"]["text"].as_str().unwrap())).unwrap();
+        assert!(out.contains(",ffix:-1,fence:-1,guard:1}"), "{id}: oracle");
+        let (_, ours) = run(role, None);
+        let ours = lossy(&ours);
+        assert!(!ours.contains("fence"), "{id}: EmberMesh omits them");
+    }
     for (id, _) in ALLOW {
         let c = doc["cases"]
             .as_array()
@@ -196,6 +259,27 @@ fn allow_list_rationales_hold() {
             .find(|c| c["id"] == *id)
             .unwrap();
         let input = String::from_utf8(unhex(c["input"]["text"].as_str().unwrap())).unwrap();
+        if id.ends_with("/gps-guard-keys") {
+            let out = String::from_utf8(unhex(c["expect"]["text"].as_str().unwrap())).unwrap();
+            let (_, ours) = run(c["input"]["role"].as_str().unwrap(), Some(input.as_bytes()));
+            assert!(input.contains("fence:500,guard:0"), "{id}: input");
+            assert!(!out.contains("fence"), "{id}: oracle drops the keys");
+            assert!(
+                lossy(&ours).contains(",ffix:30,fence:500,guard:0}"),
+                "{id}: EmberMesh keeps them"
+            );
+            continue;
+        }
+        if id.ends_with("/fence-big") {
+            // 64-bit atol: 4294967296 truncated to the int32 field is 0, a valid fence; a 32-bit
+            // atol saturates to 2147483647, out of range, so -1 (the default, not written).
+            let out = String::from_utf8(unhex(c["expect"]["text"].as_str().unwrap())).unwrap();
+            let (_, ours) = run(c["input"]["role"].as_str().unwrap(), Some(input.as_bytes()));
+            assert!(input.contains("fence:4294967296"), "{id}: input");
+            assert!(out.contains(",fence:0,guard:1}"), "{id}: oracle truncates");
+            assert!(!lossy(&ours).contains("fence"), "{id}: EmberMesh saturates");
+            continue;
+        }
         if *id == "prefs/load/companion/tz-bad" {
             let out = String::from_utf8(unhex(c["expect"]["text"].as_str().unwrap())).unwrap();
             assert!(input.contains("comp:{tz_offset:0.3}"), "{id}: input");

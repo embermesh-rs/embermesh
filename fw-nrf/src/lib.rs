@@ -1021,18 +1021,13 @@ where
             // The modem has no GPS: the rail and reset pins keep their off levels.
             core::mem::forget(hw);
         } else {
-            use embermesh::gps::GpsLink;
-            let p = driver.role().prefs();
-            em_app::gps::GpsHandle.configure(
-                p.gps_interval,
-                p.gps_standby_max,
+            // The duty cycle, the first-fix window and the GPS guard (a server fences around its
+            // configured position).
+            embermesh::gps::apply_boot_prefs(
+                &em_app::gps::GpsHandle,
+                driver.role().prefs(),
                 Ro::KIND != RoleKind::Companion,
-                p.gps_enabled != 0,
             );
-            // `gps firstfix`: -1 keeps the built-in cold-start window.
-            if let Ok(first_fix) = u32::try_from(p.gps_first_fix) {
-                em_app::gps::GpsHandle.set_first_fix_timeout_s(first_fix);
-            }
             spawn!(spawner, "gps", chip::gps::gps_task(hw));
         }
     }

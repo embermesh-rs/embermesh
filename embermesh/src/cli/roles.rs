@@ -204,7 +204,7 @@ fn strtoul_hex(s: &[u8]) -> (u32, bool) {
 fn is_upstream_companion_command(cmd: &[u8]) -> bool {
     // `get wifi.pwd` is left out (upstream has it): a remote contact never reads the WiFi
     // password.
-    const EXACT: [&[u8]; 36] = [
+    const EXACT: [&[u8]; 39] = [
         b"get radio",
         b"get freq",
         b"get af",
@@ -243,6 +243,10 @@ fn is_upstream_companion_command(cmd: &[u8]) -> bool {
         b"gps firstfix",
         b"gps fix_stats",
         b"gps diag",
+        // The GPS guard's read-only forms (ZephCore's `CompanionMesh` list, its guard builds).
+        b"gps guard",
+        b"gps fence",
+        b"gps ref",
     ];
     const PREFIX: [&[u8]; 27] = [
         b"set radio ",

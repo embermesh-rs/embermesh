@@ -616,7 +616,8 @@ button-debug = ["display", "em-app/usb-trace"]
 # The GPS receiver (UARTE0 + a rail and reset pin, NMEA) and its duty cycle, on a board that has one
 # (Heltec T1 and T096). Without it the board holds the GNSS rail off and the image carries no GPS
 # code. cargo xtask enables it for the heltec_t1 and heltec_t096 images that run a role (all but KISS).
-gps = []
+# It brings the GPS guard's commands (`embermesh/gps-guard`).
+gps = ["embermesh/gps-guard"]
 # The repeater's RS-232 bridge (upstream MeshCore's `RS232Bridge`): a 3.3 V TTL UART on UARTE0
 # (XIAO nRF52840: D6/D7; RAK3401: the WisBlock UART) carrying bridge frames. Repeater images only;
 # not with `gps` (the same UARTE) and nRF52840 only. cargo xtask enables it for the

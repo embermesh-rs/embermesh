@@ -218,6 +218,11 @@ pub struct NodePrefs {
     /// the build default. Kept and saved so a ZephCore file survives a round trip; this port's
     /// GPS manager does not use it.
     pub gps_first_fix: i32,
+    /// `gps.fence` (ZephCore 1.18.3's GPS guard, `gps fence`): the fence radius around the
+    /// configured position in metres, 0 = off, -1 = the build default (1000 m).
+    pub gps_fence: i32,
+    /// `gps.guard` (`gps guard on|off`): 1 = the GPS guard checks fixes and GPS time.
+    pub gps_guard: u8,
     /// `zc.cad_ceil` (ZephCore 1.18.3 `cad.ceiling`), 5-59 s, default 15. Kept and saved for the
     /// round trip; not used (EmberMesh has its own LBT starvation relief).
     pub cad_ceiling: u8,
@@ -523,6 +528,8 @@ impl NodePrefs {
         direct_tx_delay_factor: 0.0,
         backoff_multiplier: 0.0,
         gps_first_fix: 0,
+        gps_fence: 0,
+        gps_guard: 0,
         cad_ceiling: 0,
         twin_guard: 0,
         fwd_filter: 0,
@@ -636,6 +643,8 @@ impl NodePrefs {
             direct_tx_delay_factor: 0.3,
             backoff_multiplier: 0.2,
             gps_first_fix: -1,
+            gps_fence: -1,
+            gps_guard: 1,
             cad_ceiling: CAD_CEILING_DEFAULT_S,
             twin_guard: 1,
             fwd_filter: 1,
@@ -910,6 +919,13 @@ impl NodePrefs {
         self.gps_enabled_set = sane_bool(self.gps_enabled_set, 0);
         if !(-1..=86_400).contains(&self.gps_first_fix) {
             self.gps_first_fix = -1;
+        }
+        self.gps_guard = sane_bool(self.gps_guard, 1);
+        // A match rather than `RangeInclusive::contains`, which a second call site here makes the
+        // compiler keep as an out-of-line function in every image.
+        const FENCE_MAX: i32 = crate::gps::guard::FENCE_MAX_M as i32;
+        if !matches!(self.gps_fence, -1..=FENCE_MAX) {
+            self.gps_fence = -1;
         }
         self.twin_guard = sane_bool(self.twin_guard, 1);
         self.rad_on = sane_bool(self.rad_on, 0);

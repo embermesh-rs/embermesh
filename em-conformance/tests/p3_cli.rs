@@ -8,6 +8,19 @@
 //! is out of scope here, so `apply_cad_prefs` is a no-op on both sides; MeshTimeSync, GPS module,
 //! display, Wi-Fi and OTA are absent.
 //!
+//! The GPS guard sessions (`input.gps`) run on a board with a GPS: the host holds EmberMesh's
+//! [`GpsGuard`], set at boot from the prefs as `embermesh::gps::apply_boot_prefs` does, and the
+//! `#` steps drive it as the oracle harness drives ZephCore's (`#fix`, `#nofix`, `#time`, `#wait`,
+//! `#manual`).
+//!
+//! What these sessions check against ZephCore is `embermesh::gps::guard` (`GpsGuard`: the fix and
+//! time verdicts and the status text) and the CLI (`gps guard`, `gps fence`, `gps ref`, the
+//! reference from `set lat`/`set lon`/`gps setloc`, the prefs). The receiver glue is NOT checked
+//! here: `Host::receiver_step` and `Host::gps_guard_accept` below are this test's own model of
+//! it, written after the oracle harness, not calls into `em_app::gps` (`on_solution`,
+//! `accept_alert`, crate-private and driven by NMEA bytes) or `embermesh::gps::poll` (which
+//! needs a role). Those are covered by their own unit tests in `em-app` and `embermesh`.
+//!
 //! Run: `cargo test -p em-conformance --test p3_cli -- --nocapture`
 
 use std::fmt::Write as _;
@@ -16,6 +29,7 @@ use std::path::PathBuf;
 use embermesh::cli::{
     CliCaps, CliHost, CoreStats, Neighbor, OtaStart, PacketStats, RadioStats, RegionState,
 };
+use embermesh::gps::guard::{AlertAccept, DEFAULT_FENCE_M, GpsGuard, HDOP_UNKNOWN, Verdict};
 use embermesh::prefs::json::{ServerJson, server_to_json};
 use embermesh::prefs::{BuildDefaults, NodePrefs};
 use meshcore::acl::ClientAcl;
@@ -78,6 +92,31 @@ fn without_empty_ro_pass(oracle: &str, ours: &str) -> String {
     }
 }
 
+/// `gps.fence` and `gps.guard` at their defaults, as a ZephCore GPS guard build writes them
+/// (always, right after `ffix`).
+const GUARD_DEFAULTS: &str = ",fence:-1,guard:1}";
+
+/// A guard session's oracle text with the default `fence` and `guard` removed when EmberMesh's
+/// text has no `fence` key. Deliberate difference (docs/differences.md, GPS guard: the two keys are
+/// written only when one is set, so an untouched node keeps a ZephCore release's bytes). Any
+/// other value still has to match.
+fn without_default_guard_keys(oracle: &str, ours: &str) -> String {
+    if ours.contains(",fence:") {
+        oracle.to_string()
+    } else {
+        oracle.replacen(GUARD_DEFAULTS, "}", 1)
+    }
+}
+
+/// A board with a GPS and its guard (the guard sessions).
+struct Gps {
+    /// The receiver answered (`isGPSDetected`).
+    found: bool,
+    guard: GpsGuard,
+    /// The last trusted fix: its GPS time and when it came (ms), as `current_pos`.
+    pos: Option<(u32, u32)>,
+}
+
 /// Cases from whose step on the saved prefs may differ only in `zc.backoff` (a
 /// `set backoff.multiplier` that ZephCore 1.18.3 refuses as an unknown key; see [`LBT`]).
 const PREFS_BACKOFF_FROM: &[(&str, usize)] = &[("cli/repeater/set-routing", 13)];
@@ -114,6 +153,8 @@ struct Host {
     /// `input.ext.bootloader`: the bootloader version the board reports (absent: the harness
     /// default; null: none).
     bootloader: Option<String>,
+    /// `input.gps`: a board with a GPS and the guard.
+    gps: Option<Gps>,
 }
 
 impl Host {
@@ -158,7 +199,85 @@ impl Host {
                 None => Some("UF2 Bootloader 0.9.2".to_string()),
                 Some(v) => v.as_str().map(str::to_string),
             },
+            gps: i.get("gps").map(|g| {
+                let epoch = g["guard_build_epoch"].as_u64().unwrap() as u32;
+                let fence = g["fence_default_m"].as_u64().unwrap() as u32;
+                assert_eq!(fence, DEFAULT_FENCE_M, "the build's default fence");
+                Gps {
+                    found: g["found"].as_bool().unwrap(),
+                    guard: GpsGuard::new(epoch, fence),
+                    pos: None,
+                }
+            }),
         }
+    }
+
+    /// The boot settings of the guard (`embermesh::gps::apply_boot_prefs` for a server).
+    fn boot_guard(&mut self) {
+        let p = &self.prefs;
+        if let Some(g) = self.gps.as_mut().filter(|g| g.found) {
+            g.guard.set_enabled(p.gps_guard != 0);
+            if let Ok(f) = u32::try_from(p.gps_fence) {
+                g.guard.set_fence(f);
+            }
+            g.guard.set_reference(p.node_lat, p.node_lon);
+        }
+    }
+
+    /// A `#` step of a guard session (see `oracle/src/cli_harness.cpp`): what happened.
+    fn receiver_step(&mut self, cmd: &str) -> Option<String> {
+        let rtc = self.rtc;
+        let now = self.uptime_ms;
+        let g = self.gps.as_mut().filter(|g| g.found)?;
+        let mut a = cmd.split(' ');
+        let op = a.next()?;
+        let mut num = || a.next().unwrap().parse::<i64>().unwrap();
+        Some(match op {
+            "#fix" => {
+                let (lat, lon) = (num(), num());
+                let (sats, hdop10, t) = (num() as u32, num(), num() as u32);
+                // `em_app::gps`: (0, 0) never reaches the guard; HDOP below "unknown".
+                if lat == 0 && lon == 0 {
+                    return Some("ignored".into());
+                }
+                let hdop10 = hdop10.min(i64::from(HDOP_UNKNOWN) - 1) as u8;
+                let v = g
+                    .guard
+                    .check_fix(lat as f64 / 1e9, lon as f64 / 1e9, sats, hdop10, t, now);
+                if v == Verdict::Trusted {
+                    g.pos = Some((t, now));
+                }
+                match v {
+                    Verdict::Reject => "REJECT",
+                    Verdict::Settle => "SETTLE",
+                    Verdict::Trusted => "TRUSTED",
+                }
+                .into()
+            }
+            "#nofix" => {
+                g.guard.no_fix(num() as u32);
+                String::new()
+            }
+            "#time" => {
+                // `embermesh::gps::poll`: the guard judges the time against the clock.
+                let t = num() as u32;
+                let ok = g.guard.accept_time(t, rtc, now);
+                if ok {
+                    self.rtc = t;
+                }
+                if ok { "taken" } else { "refused" }.into()
+            }
+            "#wait" => {
+                self.uptime_ms = self.uptime_ms.wrapping_add(num() as u32);
+                String::new()
+            }
+            "#manual" => {
+                // `embermesh::gps::note_clock_set` for a source other than the GPS.
+                g.guard.clock_set_manually();
+                String::new()
+            }
+            _ => return None,
+        })
     }
 }
 
@@ -298,6 +417,37 @@ impl CliHost for Host {
     fn console_write(&mut self, bytes: &[u8]) {
         self.console.push_str(&String::from_utf8_lossy(bytes));
     }
+    fn gps_detected(&self) -> bool {
+        self.gps.as_ref().is_some_and(|g| g.found)
+    }
+    fn gps_guard(&mut self, f: &mut dyn FnMut(&mut GpsGuard)) -> bool {
+        self.gps.as_mut().map(|g| f(&mut g.guard)).is_some()
+    }
+    fn gps_guard_status(&mut self, out: &mut dyn std::fmt::Write) {
+        if let Some(g) = &self.gps {
+            let _ = g.guard.format_status(out, self.uptime_ms);
+        }
+    }
+    fn gps_guard_accept(&mut self) -> AlertAccept {
+        // `em_app::gps`'s accept: the trusted fix's time aged to now, then the clock is set.
+        let (rtc, now) = (self.rtc, self.uptime_ms);
+        let Some(g) = self.gps.as_mut() else {
+            return AlertAccept::NoAlert;
+        };
+        if !g.guard.is_time_alert() {
+            return AlertAccept::NoAlert;
+        }
+        let gps_time = g
+            .pos
+            .filter(|p| p.0 != 0)
+            .map_or(0, |(t, at)| t.saturating_add(now.wrapping_sub(at) / 1000));
+        let offset = gps_time.wrapping_sub(rtc) as i32;
+        if gps_time == 0 || !g.guard.accept_alerted_time(offset, gps_time, now) {
+            return AlertAccept::NoFix;
+        }
+        self.rtc = gps_time;
+        AlertAccept::Accepted
+    }
     fn gps_diag_report(&mut self, out: &mut dyn std::fmt::Write, _cap: usize) {
         let _ = out.write_str("never run");
     }
@@ -352,6 +502,8 @@ fn cli_vectors() {
     for c in doc["cases"].as_array().unwrap() {
         let id = c["id"].as_str().unwrap();
         let mut h = Host::new(c);
+        h.boot_guard();
+        let guard_session = h.gps.is_some();
         let results = c["expect"]["results"].as_array().unwrap();
         for (k, (st, want)) in c["input"]["steps"]
             .as_array()
@@ -365,7 +517,16 @@ fn cli_vectors() {
             let ts = st["sender_ts"].as_u64().unwrap() as u32;
             h.console.clear();
             let mut reply = heapless::String::<512>::new();
-            let fx = embermesh::cli::handle(&cmd, ts, &mut reply, &mut h);
+            let fx = if let Some(r) = cmd
+                .starts_with('#')
+                .then(|| h.receiver_step(&cmd))
+                .flatten()
+            {
+                reply.push_str(&r).unwrap();
+                embermesh::effects::Effects::default()
+            } else {
+                embermesh::cli::handle(&cmd, ts, &mut reply, &mut h)
+            };
             let mut prefs: heapless::Vec<u8, 4096> = heapless::Vec::new();
             server_to_json(&h.prefs, &mut prefs, ServerJson { bridge: false }).unwrap();
             for (field, exp, act) in [
@@ -373,11 +534,11 @@ fn cli_vectors() {
                 ("console", txt(&want["console"]), h.console.clone()),
                 {
                     let act = String::from_utf8_lossy(&prefs).into_owned();
-                    (
-                        "prefs",
-                        without_empty_ro_pass(&txt(&want["prefs"]), &act),
-                        act,
-                    )
+                    let mut exp = without_empty_ro_pass(&txt(&want["prefs"]), &act);
+                    if guard_session {
+                        exp = without_default_guard_keys(&exp, &act);
+                    }
+                    ("prefs", exp, act)
                 },
             ] {
                 if exp == act {

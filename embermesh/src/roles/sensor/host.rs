@@ -96,6 +96,7 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
     /// A manual set arms the sync's 7-day suppression (`MeshTimeSync::noteManualSync`).
     fn clock_set(&mut self, secs: u32, src: TimeSource) -> Result<(), ClockError> {
         self.sys.env.rtc.set(secs, src)?;
+        crate::gps::note_clock_set(&*self.sys.board, src);
         // A manual or admin set, a companion sync, GPS or a retained clock are trusted; the mesh
         // time sync never goes through here.
         if matches!(

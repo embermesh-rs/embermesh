@@ -170,6 +170,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     // goes back), unless it is before the firmware's build day.
                     } else if secs >= sys.env.rtc.now() || secs >= self.h().timesync.build_epoch() {
                         if sys.env.rtc.set(secs, TimeSource::Manual).is_ok() {
+                            crate::gps::note_clock_set(&*sys.board, TimeSource::Manual);
                             let at = sys.env.rtc.now();
                             self.h().note_time_source(crate::ui::TimeTag::App, at);
                             // `_timesync.noteManualSync`: arms the 7-day suppression.

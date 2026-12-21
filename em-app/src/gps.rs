@@ -11,6 +11,13 @@
 //! * [`set_on`] switches the receiver from the device (UI, button). The running role stores it in
 //!   `prefs.gps_enabled` at its next step, so it survives a reboot.
 //! * [`GpsHandle`] is the [`GpsLink`] a board hands to the roles ([`embermesh::board::Board::gps`]).
+//!
+//! # GPS guard
+//!
+//! Every fix passes ZephCore's GPS guard ([`embermesh::gps::guard`]) here, as in ZephCore's
+//! `gnss_data_cb`: a rejected fix restarts the five-fix count, a settling one counts towards it
+//! but is not the position, and only a trusted fix becomes the position and completes a
+//! validated fix. The role checks the fix's time with the guard when it takes the fix.
 
 use core::cell::RefCell;
 use core::fmt;
@@ -20,6 +27,9 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use embermesh::cli::{GpsFixStats, GpsInfo, GpsState as Duty};
+use embermesh::gps::guard::{
+    AlertAccept, DEFAULT_FENCE_M, GpsGuard, HDOP_UNKNOWN, TimeJudgement, Verdict,
+};
 use embermesh::gps::nmea::{Nmea, Solution, Solver};
 pub use embermesh::gps::{GpsFix, GpsLink, GpsState, MIN_GPS_UTC};
 use embermesh::role::MeshEvent;
@@ -123,6 +133,10 @@ pub(crate) struct Shared {
     miss_run: u32,
     synced_at: Option<u32>,
     pending: Option<GpsFix>,
+    /// The GPS guard (`gps guard`, `gps fence`, `gps ref`).
+    guard: GpsGuard,
+    /// When the position and `utc` (the last trusted fix) were taken, for `gps guard accept`.
+    pos_at_ms: u32,
     ok: u32,
     bad: u32,
     power_on: u32,
@@ -159,6 +173,8 @@ impl Shared {
             miss_run: 0,
             synced_at: None,
             pending: None,
+            guard: GpsGuard::new(0, DEFAULT_FENCE_M),
+            pos_at_ms: 0,
             ok: 0,
             bad: 0,
             power_on: 0,
@@ -397,27 +413,59 @@ impl Core {
     }
 
     fn on_solution(&mut self, sh: &mut Shared, now: u32, s: &Solution) -> (Option<Hw>, bool) {
-        sh.sats = s.sats;
-        // A real fix; (0, 0) is a GGA/RMC mix-up, never a position.
-        if !s.fix || (s.lat_ndeg == 0 && s.lon_ndeg == 0) {
+        if !s.fix {
+            sh.sats = s.sats;
+            sh.fix = false;
+            self.good = 0;
+            sh.guard.no_fix(u32::from(s.sats));
+            return (None, false);
+        }
+        // Zephyr's NMEA layer, which feeds ZephCore, publishes a fix only for a GGA and an RMC
+        // of the same second, and drops a GGA whose HDOP does not parse: such a fix never
+        // reaches ZephCore's guard or its fix count, so here it neither counts nor restarts.
+        if !s.paired || s.hdop10 == HDOP_UNKNOWN {
+            return (None, false);
+        }
+        // (0, 0) is a GGA/RMC mix-up, never a position; the guard does not see it either.
+        if s.lat_ndeg == 0 && s.lon_ndeg == 0 {
             sh.fix = false;
             self.good = 0;
             return (None, false);
         }
-        sh.fix = true;
-        sh.have_pos = true;
-        sh.lat_ndeg = s.lat_ndeg;
-        sh.lon_ndeg = s.lon_ndeg;
-        sh.alt_cm = s.alt_cm;
-        if let Some(u) = s.utc {
-            sh.utc = u;
+        // The guard: each GPS second counts once; without a date the time of day tells them
+        // apart.
+        let verdict = sh.guard.check_fix(
+            s.lat_ndeg as f64 / 1e9,
+            s.lon_ndeg as f64 / 1e9,
+            u32::from(s.sats),
+            s.hdop10,
+            s.utc.or(s.tod).unwrap_or(0),
+            now,
+        );
+        if verdict == Verdict::Reject {
+            self.good = 0;
+            return (None, false);
+        }
+        let trusted = verdict == Verdict::Trusted;
+        // Only a trusted fix is the position, its satellites and its time (ZephCore's
+        // `current_pos` and `current_utc`); a fix without a date has no time (0).
+        if trusted {
+            sh.fix = true;
+            sh.sats = s.sats;
+            sh.have_pos = true;
+            sh.lat_ndeg = s.lat_ndeg;
+            sh.lon_ndeg = s.lon_ndeg;
+            sh.alt_cm = s.alt_cm;
+            sh.pos_at_ms = now;
+            sh.utc = s.utc.unwrap_or(0);
         }
         if s.sats < MIN_SATS {
             self.good = 0;
             return (None, false);
         }
-        self.good += 1;
-        if self.good < GOOD_FIXES {
+        // A settling fix still counts; validation waits for a trusted one.
+        self.good = self.good.saturating_add(1);
+        if self.good < GOOD_FIXES || !trusted {
             return (None, false);
         }
         // Validated.
@@ -435,9 +483,7 @@ impl Core {
         self.first_fix = true;
         self.good = 0;
         sh.last_fix_ms = Some(now);
-        if s.utc.is_some_and(|u| u >= MIN_GPS_UTC) {
-            sh.synced_at = Some(now);
-        }
+        // The clock and `synced_at` follow once the role has taken the time (`note_gps_time`).
         let post = |sh: &mut Shared| {
             sh.pending = Some(GpsFix {
                 lat_ndeg: s.lat_ndeg,
@@ -446,6 +492,7 @@ impl Core {
                 sats: s.sats,
                 utc: s.utc,
                 at_ms: now,
+                approved: None,
             });
         };
         if self.interval_s != 0 {
@@ -645,6 +692,78 @@ impl GpsLink for GpsHandle {
     fn take_ui_toggle(&self) -> Option<bool> {
         with(|s| s.ui_toggle.take())
     }
+    fn with_guard(&self, f: &mut dyn FnMut(&mut GpsGuard)) -> bool {
+        with(|s| f(&mut s.guard));
+        true
+    }
+    fn guard_judge_time(
+        &self,
+        gps_time: u32,
+        clock: u32,
+        now_ms: u32,
+        build_epoch: u32,
+    ) -> Option<TimeJudgement> {
+        with(|s| {
+            s.guard.set_build_epoch(build_epoch);
+            Some(s.guard.judge_time(gps_time, clock, now_ms))
+        })
+    }
+    fn note_gps_time(&self, j: Option<TimeJudgement>, taken: bool, now_ms: u32) {
+        with(|s| {
+            if let Some(j) = j {
+                s.guard.record_time(j, now_ms);
+            }
+            note_time(s, taken, now_ms);
+        });
+    }
+    fn guard_accept_alert(&self, clock: u32, now_ms: u32, build_epoch: u32) -> AlertAccept {
+        let r = with(|s| accept_alert(s, clock, now_ms, build_epoch));
+        if r == AlertAccept::Accepted {
+            MESH.raise(MeshEvent::GPS);
+        }
+        r
+    }
+}
+
+/// `gps_process_event`'s `gps_time_synced`: set once the clock has taken a GPS time, cleared
+/// when the guard refused one (another source may set the clock meanwhile).
+fn note_time(s: &mut Shared, taken: bool, now_ms: u32) {
+    s.synced_at = taken.then_some(now_ms);
+}
+
+/// `gps_guard_accept`: the current trusted fix's time, aged to now, if it carries the alerted
+/// offset; then the fix goes to the role again, approved, to set the clock, and the guard records
+/// the accept once the clock has taken it.
+fn accept_alert(s: &mut Shared, clock: u32, now_ms: u32, build_epoch: u32) -> AlertAccept {
+    s.guard.set_build_epoch(build_epoch);
+    if !s.guard.is_time_alert() {
+        return AlertAccept::NoAlert;
+    }
+    // `utc` was taken with the position, at `pos_at_ms`; 0 when that fix had no date.
+    let gps_time = if s.have_pos && s.utc != 0 {
+        s.utc
+            .saturating_add(now_ms.wrapping_sub(s.pos_at_ms) / 1000)
+    } else {
+        0
+    };
+    let offset = gps_time.wrapping_sub(clock) as i32;
+    let judged = (gps_time != 0)
+        .then(|| s.guard.judge_alerted_time(offset, gps_time, now_ms))
+        .flatten();
+    let Some(j) = judged else {
+        return AlertAccept::NoFix;
+    };
+    s.last_fix_ms = Some(now_ms);
+    s.pending = Some(GpsFix {
+        lat_ndeg: s.lat_ndeg,
+        lon_ndeg: s.lon_ndeg,
+        alt_cm: s.alt_cm,
+        sats: s.sats,
+        utc: Some(gps_time),
+        at_ms: now_ms,
+        approved: Some(j),
+    });
+    AlertAccept::Accepted
 }
 
 /// Marks the receiver present. Call before [`run`] (or on its start): a board without one never
@@ -826,7 +945,8 @@ mod tests {
         );
         assert_eq!(f.utc, Some(1_795_564_800 + 12 * 3600 + 5));
         assert!(r.sh.fix && r.sh.have_pos && r.sh.last_fix_ms.is_some());
-        assert!(r.sh.synced_at.is_some());
+        // The clock is the role's to set (`gps::poll`), which then reports it.
+        assert!(r.sh.synced_at.is_none());
         // Standby lasts the interval, then it acquires again; the position stays known.
         assert_eq!(r.advance(299_000), []);
         assert_eq!(r.advance(1_000), [Hw::On]);
@@ -926,13 +1046,14 @@ mod tests {
         // Three satellites never validate, however long.
         let (hw, posted) = r.feed(20, 1, 3, "251126");
         assert!(hw.is_empty() && !posted);
-        assert!(r.sh.fix && r.sh.sats == 3);
+        // The guard rejects them: not the position, and not what the receiver reports.
+        assert!(!r.sh.fix && r.sh.sats == 0);
         // A gap resets the count: four good, one without a fix, four good.
         r.feed(4, 1, 8, "251126");
         r.feed(2, 0, 0, "251126");
         let (hw, posted) = r.feed(4, 1, 8, "251126");
         assert!(hw.is_empty() && !posted);
-        assert!(r.sh.fix);
+        assert!(!r.sh.fix);
         // No fix at all: not a fix, no position is invented.
         let mut r = Rig::new(T1);
         r.on();
@@ -1095,17 +1216,238 @@ mod tests {
         assert_eq!(r.core.deadline, None);
     }
 
+    /// One second at the position `lat` (`ddmm.mmmm`) with HDOP `hdop` (empty: none).
+    fn epoch_at(sec: u32, lat: &str, hdop: &str) -> Vec<u8> {
+        let t = std::format!("1200{:02}.00", sec % 60);
+        let mut v = sentence(&std::format!(
+            "GNRMC,{t},A,{lat},N,01131.000,E,0,0,251126,,,A"
+        ));
+        v.extend(sentence(&std::format!(
+            "GNGGA,{t},{lat},N,01131.000,E,1,08,{hdop},545.4,M,46.9,M,,"
+        )));
+        v
+    }
+
+    impl Rig {
+        fn feed_at(&mut self, n: u32, lat: &str, hdop: &str) -> (Vec<Hw>, bool) {
+            let (mut hw, mut posted) = (Vec::new(), false);
+            for _ in 0..n {
+                self.now = self.now.wrapping_add(1000);
+                self.sec += 1;
+                let bytes = epoch_at(self.sec, lat, hdop);
+                let (h, p) = self.core.on_bytes(&mut self.sh, self.now, &bytes);
+                hw.extend(h);
+                posted |= p;
+            }
+            (hw, posted)
+        }
+    }
+
     #[test]
-    fn the_clock_is_synced_only_by_a_plausible_date() {
+    fn the_guard_keeps_an_implausible_fix_from_validating() {
+        // HDOP over 4.0: never a fix, never a position.
         let mut r = Rig::new(T1);
         r.on();
-        // 2000 + 23 = 2023: before MIN_GPS_UTC, so no time sync, but the position still counts.
-        r.feed(8, 1, 8, "010123");
-        assert!(r.sh.pending.is_some() && r.sh.synced_at.is_none());
+        let (hw, posted) = r.feed_at(10, "4807.038", "4.1");
+        assert!(hw.is_empty() && !posted && !r.sh.have_pos);
+        assert_eq!(status(&r), "rej hdop time -");
+        // 4.0 passes, truncated as Zephyr does (4.09 is 4.0).
+        let (hw, posted) = r.feed_at(5, "4807.038", "4.09");
+        assert!(posted && hw == [Hw::Off] && r.sh.have_pos);
+    }
+
+    fn status(r: &Rig) -> String {
+        let mut st = String::new();
+        r.sh.guard.format_status(&mut st, r.now).unwrap();
+        st
+    }
+
+    #[test]
+    fn a_fix_zephyr_would_not_publish_neither_counts_nor_restarts() {
+        let mut r = Rig::new(T1);
+        r.on();
+        r.feed_at(3, "4807.038", "0.9");
+        assert_eq!(status(&r), "settle 3/5 time -");
+        // A GGA whose HDOP does not parse, and an RMC alone: ignored, the count goes on.
+        r.feed_at(2, "4807.038", "");
+        r.now += 1000;
+        r.sec += 1;
+        let t = std::format!("1200{:02}.00", r.sec % 60);
+        let rmc = sentence(&std::format!(
+            "GNRMC,{t},A,4807.038,N,01131.000,E,0,0,251126,,,A"
+        ));
+        r.core.on_bytes(&mut r.sh, r.now, &rmc);
+        assert_eq!(status(&r), "settle 3/5 time -");
+        assert!(!r.sh.have_pos && r.sh.sats == 0);
+        let (_, posted) = r.feed_at(2, "4807.038", "0.9");
+        assert!(posted && r.sh.have_pos);
+    }
+
+    #[test]
+    fn a_rejected_fix_is_not_what_the_receiver_reports() {
+        let mut r = Rig::new(T1);
+        r.sh.interval_s = 0;
+        r.on();
+        r.feed_at(5, "4807.038", "0.9");
+        assert!(r.sh.fix && r.sh.sats == 8);
+        let (lat, utc) = (r.sh.lat_ndeg, r.sh.utc);
+        // A jump of 2 km in a second: rejected; the position, satellites and time stay.
+        r.feed_at(1, "4808.120", "0.9");
+        assert_eq!(
+            status(&r).split(' ').take(2).collect::<Vec<_>>(),
+            ["rej", "jump"]
+        );
+        assert_eq!((r.sh.lat_ndeg, r.sh.utc, r.sh.sats), (lat, utc, 8));
+    }
+
+    #[test]
+    fn the_fence_holds_a_server_to_its_position() {
+        let mut r = Rig::new(T1);
+        r.sh.server = true;
+        // The configured position: 48.1173, 11.516667; the fix 2 km north is outside 1000 m.
+        r.sh.guard.set_reference(48.1173, 11.516_666_667);
+        r.on();
+        let (_, posted) = r.feed_at(10, "4808.120", "0.9");
+        assert!(!posted && !r.sh.have_pos);
+        let mut st = String::new();
+        r.sh.guard.format_status(&mut st, r.now).unwrap();
+        assert_eq!(st, "rej fence 2.0km time -");
+        // At the configured position it settles, then validates; a wider fence lets the other in.
+        let (_, posted) = r.feed_at(5, "4807.038", "0.9");
+        assert!(posted && r.sh.have_pos);
+        let mut r2 = Rig::new(T1);
+        r2.sh.guard.set_reference(48.1173, 11.516_666_667);
+        r2.sh.guard.set_fence(5000);
+        r2.on();
+        assert!(r2.feed_at(5, "4808.120", "0.9").1);
+        // Off: every fix is trusted at once.
+        let mut r3 = Rig::new(T1);
+        r3.sh.guard.set_reference(48.1173, 11.516_666_667);
+        r3.sh.guard.set_enabled(false);
+        r3.on();
+        assert!(r3.feed_at(5, "4808.120", "9.9").1);
+    }
+
+    #[test]
+    fn a_settling_fix_counts_but_validation_waits_for_trust() {
+        let mut r = Rig::new(T1);
+        r.on();
+        // Four fixes, then a hop of 2 km: the guard's count restarts at 1, the receiver's goes
+        // on; validation comes at the fifth fix at the new place, not before.
+        r.feed_at(4, "4807.038", "0.9");
+        let (_, posted) = r.feed_at(4, "4808.120", "0.9");
+        assert!(!posted && !r.sh.have_pos);
+        let (_, posted) = r.feed_at(1, "4808.120", "0.9");
+        assert!(posted && r.sh.have_pos);
+    }
+
+    /// What `gps::poll` does with a validated fix's GPS time, on the receiver's guard: judged,
+    /// then recorded (the clock "takes" every time it is offered here) and reported.
+    fn offer_time(sh: &mut Shared, gps_time: u32, clock: u32, now: u32, build: u32) -> bool {
+        sh.guard.set_build_epoch(build);
+        let j = sh.guard.judge_time(gps_time, clock, now);
+        sh.guard.record_time(j, now);
+        note_time(sh, j.is_take(), now);
+        j.is_take()
+    }
+
+    #[test]
+    fn the_guard_checks_the_time_and_an_alert_can_be_accepted() {
+        const BUILD: u32 = 1_795_478_400;
+        let mut r = Rig::new(T1);
+        r.sh.interval_s = 0; // always on: fixes keep coming
+        r.on();
+        r.feed_at(5, "4807.038", "0.9");
+        let f = r.sh.pending.take().expect("fix");
+        let t = f.utc.expect("utc");
+        assert!(offer_time(&mut r.sh, t, t - 3, r.now, BUILD));
+        assert!(r.sh.synced_at.is_some());
+        // The clock an hour behind: past the drift budget, so refused, and a phone may set the
+        // clock again; the fixes after it do not mark it synced again.
+        assert!(!offer_time(&mut r.sh, t, t - 3600, r.now, BUILD));
+        assert!(r.sh.synced_at.is_none());
+        r.feed_at(30, "4807.038", "0.9");
+        assert!(r.sh.synced_at.is_none());
+        // No alert yet.
+        assert_eq!(
+            accept_alert(&mut r.sh, t - 3600, r.now, BUILD),
+            AlertAccept::NoAlert
+        );
+        // An hour of the same offset raises the alert.
+        let clock = t - 3600;
+        for _ in 0..60 {
+            r.feed_at(60, "4807.038", "0.9");
+            let utc = r.sh.utc;
+            assert!(!offer_time(&mut r.sh, utc, clock + (utc - t), r.now, BUILD));
+        }
+        assert!(r.sh.guard.is_time_alert());
+        // A stale fix cannot be accepted.
+        let later = r.now + 6000;
+        let clock_now = clock + (r.sh.utc - t);
+        assert_eq!(
+            accept_alert(&mut r.sh, clock_now + 6, later, BUILD),
+            AlertAccept::NoFix
+        );
+        // A current one can: it goes to the role again, approved, with the time aged to now;
+        // the guard records it only when the role's clock has taken it.
+        let before = r.sh.guard;
+        assert_eq!(
+            accept_alert(&mut r.sh, clock_now, r.now, BUILD),
+            AlertAccept::Accepted
+        );
+        assert_eq!(r.sh.guard, before);
+        let f = r.sh.pending.expect("approved fix");
+        let j = f.approved.expect("judged");
+        assert!(j.is_take() && f.utc == Some(r.sh.utc));
+        r.sh.guard.record_time(j, r.now);
+        assert!(!r.sh.guard.is_time_alert());
+        assert!(status(&r).ends_with("time ok manual"), "{}", status(&r));
+    }
+
+    #[test]
+    fn an_accept_never_ages_a_time_from_another_fix() {
+        const BUILD: u32 = 1_795_478_400;
+        let mut r = Rig::new(T1);
+        r.sh.interval_s = 0;
+        r.on();
+        r.feed_at(5, "4807.038", "0.9");
+        let t = r.sh.utc;
+        let clock = t - 3600;
+        for _ in 0..61 {
+            r.feed_at(60, "4807.038", "0.9");
+            let utc = r.sh.utc;
+            offer_time(&mut r.sh, utc, clock + (utc - t), r.now, BUILD);
+        }
+        assert!(r.sh.guard.is_time_alert());
+        // The latest trusted fix came without a date: no time to accept, not an old one aged.
+        r.now += 1000;
+        r.sec += 1;
+        let tt = std::format!("1200{:02}.00", r.sec % 60);
+        let mut b = sentence(&std::format!(
+            "GNRMC,{tt},A,4807.038,N,01131.000,E,0,0,,,,A"
+        ));
+        b.extend(sentence(&std::format!(
+            "GNGGA,{tt},4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,"
+        )));
+        r.core.on_bytes(&mut r.sh, r.now, &b);
+        assert_eq!(r.sh.utc, 0);
+        assert_eq!(
+            accept_alert(&mut r.sh, clock + 3700, r.now, BUILD),
+            AlertAccept::NoFix
+        );
+    }
+
+    #[test]
+    fn a_validated_fix_does_not_mark_the_clock_synced_by_itself() {
         let mut r = Rig::new(T1);
         r.on();
         r.feed(8, 1, 8, "251126");
-        assert!(r.sh.synced_at.is_some());
+        assert!(r.sh.pending.is_some() && r.sh.synced_at.is_none());
+        // The role took its time.
+        note_time(&mut r.sh, true, r.now);
+        assert_eq!(r.sh.synced_at, Some(r.now));
+        note_time(&mut r.sh, false, r.now);
+        assert_eq!(r.sh.synced_at, None);
     }
 
     #[test]

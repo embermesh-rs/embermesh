@@ -684,7 +684,9 @@ const ESP_COMPANION_TARGET: u32 = 1248;
 // for its companion.
 /// Warn target (KiB) of the Heltec V3 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V3's ESP32-S3FN8 has no PSRAM for it). Measured 1,246,640 bytes (1217.4 KiB).
-const HELTEC_V3_COMPANION_TARGET: u32 = 1218;
+/// Raised from 1218 to 1219 KiB for ZephCore 1.18.3's GPS guard keys in `prefs.json` (`gps.fence`, `gps.guard`: read, sanitised and written on every board so a file keeps them) and the larger `NodePrefs` they make: 128 bytes, measured 1,247,408 bytes
+/// against 1,247,280 before (CI stand-in key; that was already 48 bytes over 1218 KiB).
+const HELTEC_V3_COMPANION_TARGET: u32 = 1219;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
 /// with the transmit-start signal and the fan prefs keys every board now carries.
@@ -693,19 +695,27 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1213;
 /// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
 /// switching, the eFuse PSRAM guard, the battery reading). Measured 1,282,528 bytes (1252.5 KiB),
 /// over [`ESP_COMPANION_TARGET`], hence its own target.
-const HELTEC_V4R8_COMPANION_TARGET: u32 = 1253;
+/// Raised from 1253 to 1254 KiB for ZephCore 1.18.3's GPS guard keys in `prefs.json` (`gps.fence`, `gps.guard`: read, sanitised and written on every board so a file keeps them) and the larger `NodePrefs` they make: 144 bytes, measured 1,283,232 bytes
+/// against 1,283,088 before (CI stand-in key; that was already 16 bytes over 1253 KiB).
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1254;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
 /// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
 /// server 870,592 bytes (850.2 KiB).
-const HELTEC_V3_OTA_TARGET: u32 = 870;
+/// Raised from 870 to 871 KiB for ZephCore 1.18.3's GPS guard keys in `prefs.json` (`gps.fence`, `gps.guard`: read, sanitised and written on every board so a file keeps them) and the larger `NodePrefs` they make: 144 bytes, the repeater 890,992 bytes
+/// against 890,848 before (CI stand-in key).
+const HELTEC_V3_OTA_TARGET: u32 = 871;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 repeater and room server (WiFi OTA, as
 /// the plain OTA target, plus the FEM code). Measured: the repeaters 883,904 bytes (V4, 863.2 KiB,
 /// which sets it) and 883,520 bytes (V4-R8), the room servers 864,464 and 864,064 bytes.
-const HELTEC_V4_OTA_TARGET: u32 = 864;
+/// Raised from 864 to 865 KiB for ZephCore 1.18.3's GPS guard keys in `prefs.json` (`gps.fence`, `gps.guard`: read, sanitised and written on every board so a file keeps them) and the larger `NodePrefs` they make: 272 bytes, the V4 repeater 884,800 bytes
+/// against 884,528 before (CI stand-in key).
+const HELTEC_V4_OTA_TARGET: u32 = 865;
 /// Warn target (KiB) of the Heltec V3 sensor and KISS modem (no WiFi, as [`ESP_TARGET`]).
 /// Measured: the sensor 455,088 bytes (444.4 KiB), which sets it, the KISS modem 308,944 bytes
 /// (301.7 KiB).
-const HELTEC_V3_TARGET: u32 = 445;
+/// Raised from 445 to 446 KiB for ZephCore 1.18.3's GPS guard keys in `prefs.json` (`gps.fence`, `gps.guard`: read, sanitised and written on every board so a file keeps them) and the larger `NodePrefs` they make: 208 bytes, the sensor 455,888 bytes
+/// against 455,680 before (CI stand-in key).
+const HELTEC_V3_TARGET: u32 = 446;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 sensor and KISS modem (no WiFi, as
 /// [`ESP_TARGET`]). Measured: the sensors 449,296 bytes (V4, 438.8 KiB, which sets it) and
 /// 448,960 bytes (V4-R8), the KISS modems 303,760 and 303,504 bytes.
@@ -951,7 +961,11 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 882;
 /// 2026.8 KiB (2,075,456 bytes); 2096 KiB is that plus 64 KiB, rounded up to the next 8 KiB.
 /// Kept at 2096 KiB through Bluetooth upload and the live hotspot (`handheld-hotspot`): measured
 /// 2072.7 KiB (2,122,464 bytes), leaving about 23 KiB.
-const ESP_TDECK_TARGET: u32 = 2096;
+/// Raised from 2096 to 2097 KiB for ZephCore 1.18.3's GPS guard (`gps guard`, `gps fence`,
+/// `gps ref`; feature `embermesh/gps-guard`): the fix and time checks, the haversine (libm's
+/// `sinf`, `cosf`, `atan2f`, `sqrtf` and their argument reduction) and the commands, 12.5 KiB:
+/// measured 2,146,848 bytes against 2,134,032 before (built with the CI stand-in OTA key).
+const ESP_TDECK_TARGET: u32 = 2097;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration

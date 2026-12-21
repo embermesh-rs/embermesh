@@ -10,14 +10,19 @@
 //! * [`poll`] is the one place a role takes a validated fix: it sets the wall clock
 //!   ([`TimeSource::Gps`], a trusted source) and hands back what the role has to anchor and store.
 //! * [`GpsState`] is the plain snapshot the UI reads.
+//! * [`guard`] is ZephCore 1.18.3's GPS guard (`gps guard`, `gps fence`, `gps ref`): the receiver
+//!   checks every fix with it, [`poll`] every GPS time.
 
 use core::fmt;
 
 use meshcore::time::TimeSource;
 
+use self::guard::{AlertAccept, GpsGuard, TimeJudgement};
+
 use crate::cli::GpsInfo;
 use crate::role::Sys;
 
+pub mod guard;
 pub mod nmea;
 
 /// The earliest UNIX time a GPS fix may set the clock to (2025-01-01). A receiver that reports a
@@ -59,6 +64,9 @@ pub struct GpsFix {
     pub utc: Option<u32>,
     /// The millisecond clock when the fix was validated, to age `utc` by the time it queued.
     pub at_ms: u32,
+    /// The operator confirmed this time with `gps guard accept`: the guard's judgement of it,
+    /// recorded once the clock has taken the time ([`poll`]).
+    pub approved: Option<TimeJudgement>,
 }
 
 /// The receiver as the roles see it. Every method takes `&self`: the implementation keeps its state
@@ -105,6 +113,77 @@ pub trait GpsLink {
     fn take_fix(&self) -> Option<GpsFix>;
     /// A switch made on the device (the UI or a button), once, for the role to put in its prefs.
     fn take_ui_toggle(&self) -> Option<bool>;
+    /// Runs `f` on the receiver's GPS guard; false, without running it, when there is none.
+    fn with_guard(&self, _f: &mut dyn FnMut(&mut GpsGuard)) -> bool {
+        false
+    }
+    /// The GPS guard's judgement of a validated fix's GPS time against the clock (`clock`, UNIX
+    /// seconds; `now_ms` the millisecond clock; `build_epoch` the firmware's build day), without
+    /// changing anything; `None` when there is no guard.
+    fn guard_judge_time(
+        &self,
+        _gps_time: u32,
+        _clock: u32,
+        _now_ms: u32,
+        _build_epoch: u32,
+    ) -> Option<TimeJudgement> {
+        None
+    }
+    /// What became of a validated fix's GPS time ([`poll`]), called when the clock took it
+    /// (`taken`; a phone's time sync is then ignored for a while) or the GPS guard refused it
+    /// (a phone's time sync is taken again). The guard's judgement `j`, if any, is recorded in
+    /// the guard: a refusal, or the time the clock took (the drift anchor).
+    fn note_gps_time(&self, _j: Option<TimeJudgement>, _taken: bool, _now_ms: u32) {}
+    /// `gps guard accept`: judges the alerted GPS time of the current trusted fix. On
+    /// [`AlertAccept::Accepted`] that fix is pending again, [`approved`](GpsFix::approved), for
+    /// the role's next [`poll`] to set the clock and record it in the guard.
+    fn guard_accept_alert(&self, _clock: u32, _now_ms: u32, _build_epoch: u32) -> AlertAccept {
+        AlertAccept::NoAlert
+    }
+}
+
+/// Applies the GPS settings of freshly loaded prefs (`apply_boot_prefs` and the companion's boot
+/// in ZephCore): the duty cycle, the first-fix window and the GPS guard. A server (repeater, room
+/// server, sensor) wants the fixed time-sync window and fences around its configured position;
+/// a companion has no fence centre, its position follows the GPS.
+pub fn apply_boot_prefs(g: &dyn GpsLink, p: &crate::prefs::NodePrefs, server: bool) {
+    g.configure(
+        p.gps_interval,
+        p.gps_standby_max,
+        server,
+        p.gps_enabled != 0,
+    );
+    // `gps firstfix`: -1 keeps the built-in cold-start window.
+    if let Ok(first_fix) = u32::try_from(p.gps_first_fix) {
+        g.set_first_fix_timeout_s(first_fix);
+    }
+    g.with_guard(&mut |guard| {
+        guard.set_enabled(p.gps_guard != 0);
+        // -1 keeps the build default.
+        if let Ok(m) = u32::try_from(p.gps_fence) {
+            guard.set_fence(m);
+        }
+        if server {
+            guard.set_reference(p.node_lat, p.node_lon);
+        }
+    });
+}
+
+/// Someone set the clock by hand (the CLI's `time` or `clock sync`, the app): the GPS guard's
+/// drift anchor no longer describes it, and an alert about it is over
+/// (`gps_guard_clock_set_manually`). Other sources (the mesh time sync, the GPS itself) leave the
+/// anchor alone, so whoever can nudge the mesh time cannot reopen the guard's 10-minute window.
+/// Only images with a GPS have a guard (feature `gps-guard`); elsewhere this does nothing.
+#[inline]
+pub fn note_clock_set(board: &dyn crate::board::Board, src: TimeSource) {
+    #[cfg(any(test, feature = "gps-guard"))]
+    if src == TimeSource::Manual
+        && let Some(g) = board.gps()
+    {
+        g.with_guard(&mut GpsGuard::clock_set_manually);
+    }
+    #[cfg(not(any(test, feature = "gps-guard")))]
+    let _ = (board, src);
 }
 
 /// What a role applies after [`poll`].
@@ -145,23 +224,39 @@ pub fn poll(sys: &mut Sys<'_>, build_epoch: u32) -> GpsPoll {
         return GpsPoll { fix: None, toggled };
     };
     let now_ms = sys.env.ms.millis();
-    // The fix waited in a queue: age its time by that.
     let before = sys.env.rtc.now();
-    let clock = f
+    // The fix waited in a queue: age its time by that. Not before the firmware's build day:
+    // `time` and the app refuse that, and a slew to such a time would run for years. This comes
+    // before the guard, whose window opens a day earlier, so the guard never anchors on a time
+    // the clock does not take.
+    let time = f
         .utc
         .map(|u| u.saturating_add(now_ms.wrapping_sub(f.at_ms) / 1000))
-        // Not before the firmware's build day either: `time` and the app refuse that, and a
-        // slew to such a time would run for years.
-        .filter(|&t| t >= MIN_GPS_UTC && t >= build_epoch)
-        .and_then(|t| {
-            sys.env
-                .rtc
-                .set(t, TimeSource::Gps)
-                .ok()
-                // The fix's time, not the clock's: an earlier one is slewed to, and the clock
-                // shows it only once the slew is done.
-                .map(|()| t)
-        });
+        .filter(|&t| t >= MIN_GPS_UTC && t >= build_epoch);
+    // The GPS guard: a current trusted fix, a plausible time, a step no larger than drift; a
+    // time the operator accepted was judged already. Judged without changing anything, recorded
+    // below once the clock has taken it (a refusal at once). Only images with a GPS have one.
+    #[cfg(any(test, feature = "gps-guard"))]
+    let judgement = match (time, f.approved) {
+        (Some(_), Some(j)) => Some(j),
+        (Some(t), None) => g.guard_judge_time(t, before, now_ms, build_epoch),
+        (None, _) => None,
+    };
+    #[cfg(not(any(test, feature = "gps-guard")))]
+    let judgement: Option<TimeJudgement> = None;
+    let refused = judgement.is_some_and(|j| !j.is_take());
+    let clock = time.filter(|_| !refused).and_then(|t| {
+        sys.env
+            .rtc
+            .set(t, TimeSource::Gps)
+            .ok()
+            // The fix's time, not the clock's: an earlier one is slewed to, and the clock
+            // shows it only once the slew is done.
+            .map(|()| t)
+    });
+    if clock.is_some() || refused {
+        g.note_gps_time(judgement, clock.is_some(), now_ms);
+    }
     GpsPoll {
         fix: Some(AppliedFix {
             lat: f.lat_ndeg as f64 / 1e9,
@@ -267,6 +362,31 @@ macro_rules! gps_cli_host {
         fn gps_poll_interval_sec(&self) -> u32 {
             self.sys.board.gps().map_or(0, |g| g.poll_interval_s())
         }
+        // The GPS guard's commands (feature `gps-guard`, the images with a GPS).
+        #[cfg(any(test, feature = "gps-guard"))]
+        fn gps_guard(&mut self, f: &mut dyn FnMut(&mut $crate::gps::guard::GpsGuard)) -> bool {
+            self.sys.board.gps().is_some_and(|g| g.with_guard(f))
+        }
+        #[cfg(any(test, feature = "gps-guard"))]
+        fn gps_guard_status(&mut self, out: &mut dyn ::core::fmt::Write) {
+            let now = ::meshcore::time::MillisClock::millis(self.sys.env.ms);
+            if let Some(g) = self.sys.board.gps() {
+                g.with_guard(&mut |guard| {
+                    let _ = guard.format_status(out, now);
+                });
+            }
+        }
+        #[cfg(any(test, feature = "gps-guard"))]
+        fn gps_guard_accept(&mut self) -> $crate::gps::guard::AlertAccept {
+            let now = ::meshcore::time::MillisClock::millis(self.sys.env.ms);
+            let (clock, build) = (self.clock_now(), self.build_epoch());
+            self.sys
+                .board
+                .gps()
+                .map_or($crate::gps::guard::AlertAccept::NoAlert, |g| {
+                    g.guard_accept_alert(clock, now, build)
+                })
+        }
         fn sensor_num_settings(&self) -> usize {
             usize::from(self.gps_detected())
         }
@@ -365,6 +485,226 @@ mod tests {
         assert_eq!(lpp.len(), 11);
         assert_eq!(&lpp.as_bytes()[..2], &[1, 136]);
         assert_eq!(g.fresh.get(), 2);
+    }
+
+    /// A rig whose board has a GPS with a guard built on `BUILD`, a trusted fix just now (5 s
+    /// of fixes, one a second) and the clock at `T`.
+    fn guarded_rig() -> crate::testkit::Rig {
+        let mut rig = crate::testkit::Rig::new();
+        let g = crate::testkit::FakeGps::default();
+        let mut guard = GpsGuard::new(BUILD, 1000);
+        for i in 0..guard::STABLE_FIXES {
+            guard.check_fix(
+                47.5,
+                19.05,
+                8,
+                12,
+                T + u32::from(i),
+                NOW - 4000 + 1000 * u32::from(i),
+            );
+        }
+        assert!(guard.trusted_fix_is_current(NOW));
+        *g.guard.borrow_mut() = Some(guard);
+        rig.board.gps = Some(g);
+        rig.clock.0.set(NOW);
+        rig.rtc.0 = T;
+        rig
+    }
+
+    const BUILD: u32 = 1_790_000_000;
+    const T: u32 = BUILD + 86_400;
+    const NOW: u32 = 10_000;
+
+    fn gps(rig: &crate::testkit::Rig) -> &crate::testkit::FakeGps {
+        rig.board.gps.as_ref().expect("gps")
+    }
+
+    fn pending(rig: &crate::testkit::Rig, utc: u32, approved: Option<TimeJudgement>) {
+        gps(rig).fix.set(Some(GpsFix {
+            lat_ndeg: 47_500_000_000,
+            lon_ndeg: 19_050_000_000,
+            utc: Some(utc),
+            at_ms: NOW,
+            approved,
+            ..GpsFix::default()
+        }));
+    }
+
+    fn guard(rig: &crate::testkit::Rig) -> GpsGuard {
+        gps(rig).guard.borrow().expect("guard")
+    }
+
+    fn guard_status(rig: &crate::testkit::Rig) -> std::string::String {
+        let mut s = std::string::String::new();
+        let _ = guard(rig).format_status(&mut s, NOW);
+        s
+    }
+
+    fn polled_clock(rig: &mut crate::testkit::Rig) -> Option<u32> {
+        poll(&mut rig.sys(), BUILD).fix.and_then(|f| f.clock)
+    }
+
+    #[test]
+    fn poll_lets_the_guard_refuse_a_time_but_takes_the_position() {
+        let mut rig = guarded_rig();
+        gps(&rig).synced.set(true);
+        // An hour ahead of a plausible clock: refused, the clock stays, the position is taken,
+        // and a phone may set the clock again.
+        pending(&rig, T + 3600, None);
+        let p = poll(&mut rig.sys(), BUILD);
+        let fix = p.fix.expect("fix");
+        assert_eq!((fix.lat, fix.clock), (47.5, None));
+        assert_eq!(rig.rtc.0, T);
+        assert_eq!(guard_status(&rig), "ok 8sat time rej step 3600s");
+        assert!(!gps(&rig).synced.get());
+        // Within ten minutes: taken, and only now the GPS holds the clock.
+        pending(&rig, T + 30, None);
+        assert_eq!(polled_clock(&mut rig), Some(T + 30));
+        assert_eq!(guard_status(&rig), "ok 8sat time ok +30s");
+        assert!(gps(&rig).synced.get());
+    }
+
+    #[test]
+    fn a_refused_time_stays_refused_for_the_fixes_after_it() {
+        let mut rig = guarded_rig();
+        // The same spoofed hour, fix after fix: never taken, never marked as synced.
+        for _ in 0..5 {
+            pending(&rig, T + 3600, None);
+            assert_eq!(polled_clock(&mut rig), None);
+            assert!(!gps(&rig).synced.get());
+        }
+        assert_eq!(rig.rtc.0, T);
+    }
+
+    #[test]
+    fn a_time_before_the_build_day_never_reaches_the_guard() {
+        // The guard's window opens a day before the build; the clock never takes such a time,
+        // so the guard must not anchor on it either.
+        let mut rig = guarded_rig();
+        rig.rtc.0 = 0;
+        pending(&rig, BUILD - 3600, None);
+        assert_eq!(polled_clock(&mut rig), None);
+        assert_eq!(guard_status(&rig), "ok 8sat time -");
+        assert!(!gps(&rig).synced.get());
+    }
+
+    #[test]
+    fn the_guard_records_a_time_only_once_the_clock_took_it() {
+        struct Refusing;
+        impl meshcore::time::RtcClock for Refusing {
+            fn now(&self) -> u32 {
+                T
+            }
+            fn set(&mut self, _t: u32, _src: TimeSource) -> Result<(), meshcore::time::ClockError> {
+                Err(meshcore::time::ClockError::Unsupported)
+            }
+        }
+        let mut rig = guarded_rig();
+        pending(&rig, T + 30, None);
+        let before = guard(&rig);
+        let mut rtc = Refusing;
+        let crate::testkit::Rig {
+            clock,
+            rng,
+            link,
+            console,
+            board,
+            radio,
+            ..
+        } = &mut rig;
+        let mut sys = Sys {
+            env: meshcore::dispatcher::Env {
+                ms: clock,
+                rtc: &mut rtc,
+                rng,
+            },
+            link,
+            console,
+            board,
+            radio,
+        };
+        assert_eq!(poll(&mut sys, BUILD).fix.and_then(|f| f.clock), None);
+        assert_eq!(guard(&rig), before);
+        assert!(!gps(&rig).synced.get());
+    }
+
+    #[test]
+    fn poll_takes_an_approved_time_and_records_it() {
+        let mut rig = guarded_rig();
+        // An hour of the same refused offset raises the alert.
+        let mut g = guard(&rig);
+        g.accept_time(T + 3600, T, NOW);
+        g.check_fix(47.5, 19.05, 8, 12, T + 3600, NOW + 3_600_000);
+        g.accept_time(T + 7200, T + 3600, NOW + 3_600_000);
+        assert!(g.is_time_alert());
+        // Judged at the CLI (`gps guard accept`), taken at the next poll.
+        rig.clock.0.set(NOW + 3_600_000);
+        rig.rtc.0 = T + 3600;
+        let j = g.judge_alerted_time(3600, T + 7200, NOW + 3_600_000);
+        *gps(&rig).guard.borrow_mut() = Some(g);
+        gps(&rig).fix.set(Some(GpsFix {
+            utc: Some(T + 7200),
+            at_ms: NOW + 3_600_000,
+            approved: j,
+            ..GpsFix::default()
+        }));
+        assert!(guard(&rig).is_time_alert());
+        assert_eq!(polled_clock(&mut rig), Some(T + 7200));
+        assert_eq!(rig.rtc.0, T + 7200);
+        let mut s = std::string::String::new();
+        let _ = guard(&rig).format_status(&mut s, NOW + 3_600_000);
+        assert_eq!(s, "ok 8sat time ok manual");
+        assert!(gps(&rig).synced.get());
+    }
+
+    #[test]
+    fn only_a_manual_clock_set_drops_the_guard_anchor() {
+        let mut rig = guarded_rig();
+        pending(&rig, T + 3, None);
+        assert!(polled_clock(&mut rig).is_some());
+        // Right after a sync only drift is allowed: 60 s more is refused ...
+        pending(&rig, T + 63, None);
+        assert!(polled_clock(&mut rig).is_none());
+        // ... a GPS or mesh set keeps the anchor, a manual set (CLI, app) drops it: 10 minutes
+        // again.
+        for src in [
+            TimeSource::Gps,
+            TimeSource::MeshConsensus,
+            TimeSource::ClockReboot,
+        ] {
+            note_clock_set(&rig.board, src);
+            pending(&rig, T + 63, None);
+            assert!(polled_clock(&mut rig).is_none(), "{src:?}");
+        }
+        note_clock_set(&rig.board, TimeSource::Manual);
+        pending(&rig, T + 63, None);
+        assert_eq!(polled_clock(&mut rig), Some(T + 63));
+        // A board without a GPS: nothing to tell.
+        note_clock_set(&crate::testkit::FakeBoard::default(), TimeSource::Manual);
+    }
+
+    #[test]
+    fn boot_prefs_configure_the_guard() {
+        let rig = guarded_rig();
+        let g = rig.board.gps.as_ref().expect("gps");
+        let mut p = crate::prefs::NodePrefs::repeater(&crate::prefs::BuildDefaults::default());
+        p.node_lat = 47.25;
+        p.node_lon = -1.5;
+        p.gps_guard = 0;
+        p.gps_fence = 250;
+        apply_boot_prefs(g, &p, true);
+        let guard = g.guard.borrow().expect("guard");
+        assert!(!guard.is_enabled());
+        assert_eq!((guard.fence(), guard.reference()), (250, (47.25, -1.5)));
+        // A companion has no centre; -1 keeps the build's fence.
+        *g.guard.borrow_mut() = Some(GpsGuard::new(BUILD, 1000));
+        p.gps_guard = 1;
+        p.gps_fence = -1;
+        apply_boot_prefs(g, &p, false);
+        let guard = g.guard.borrow().expect("guard");
+        assert!(guard.is_enabled());
+        assert_eq!((guard.fence(), guard.reference()), (1000, (0.0, 0.0)));
+        assert!(g.enabled.get());
     }
 
     #[test]

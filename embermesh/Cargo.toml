@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 meshcore = { package = "ember-meshcore", path = "../../ember-meshcore/meshcore" }
+# The GPS guard's haversine (`gps::guard`): `sinf`, `cosf`, `atan2f` and `sqrtf`, which `core` lacks.
+libm = "0.2.16"
 heapless = { version = "0.9.4", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1.9", default-features = false, features = ["derive"] }
 # The v-contact key derivation hashes the identity key straight into a wiped buffer (meshcore
@@ -55,6 +57,13 @@ handheld-cli = []
 # board's image. The `zc.fan*` keys of `prefs.json` are read and kept either way. The unit tests
 # always build it.
 pa-fan = []
+# The GPS guard (ZephCore 1.18.3) on an image with a GPS (fw-nrf's `gps`, fw-esp's `tdeck-ui`):
+# its commands (`gps guard`, `gps fence`, `gps ref`), its check of a fix's time before it sets the
+# clock, and the reset of its drift check when another source sets the clock. Without it those
+# lines are unknown commands, as on a board without a GPS, and the code (about 3 KB on the xtensa
+# images) stays out. The `gps.fence` and `gps.guard` keys of `prefs.json` are read, kept and
+# written either way. The unit tests always build it.
+gps-guard = []
 
 [dev-dependencies]
 # The unit tests always build `ui_tap`, which needs hkdf without the feature.

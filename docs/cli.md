@@ -62,7 +62,7 @@ upstream's companion has): `get`/`set radio`, `freq`, `af`, `dutycycle`, `int.th
 `radio.rxgain`, `tx`, `rxdelay`, `txdelay`, `direct.txdelay`, `agc.reset.interval`,
 `path.hash.mode`, `multi.acks`, `name`, `tz.offset`, `ble.name`, `adc.multiplier`, `buzzer` (boards
 with one; `target` and `full` excepted), the [`gps`](#gps) commands except `gps setloc` and
-`gps advert`; `reboot`, `poweroff`, `shutdown`, `board`, `ver`, and **(EM)** the
+`gps advert` (of the GPS guard, only `gps guard`, `gps fence` and `gps ref`, which read); `reboot`, `poweroff`, `shutdown`, `board`, `ver`, and **(EM)** the
 [find me](#find-me) commands. Anything else replies `Unknown command`. (Upstream's list also names `set pin` and the
 `wifi.*` commands. EmberMesh passes them through. `set pin` replies `unknown config: ...`: change
 the BLE PIN from the app. The `wifi.*` commands exist on the XIAO ESP32-S3 companion only.)
@@ -412,8 +412,10 @@ writes no log file)**
 ## GPS
 
 On boards with a GPS (Heltec T1, Heltec T096, LilyGo T-Echo). Without one: `Error, gps provider not found` and
-similar. The replies are MeshCore 1.19's. **(EM: the GPS guard (`gps guard`, `gps fence`) is not
-there; see [differences.md](differences.md) for what the receiver driver approximates)**
+similar. The replies are MeshCore 1.19's, and the GPS guard's are ZephCore 1.18.3's. **(EM: the
+GPS guard is on by default, where ZephCore's release builds leave it out; see
+[differences.md](differences.md#gps-guard-zephcore-1183), also for what the receiver driver
+approximates)**
 
 | Command | Reply or effect |
 |---|---|
@@ -427,6 +429,11 @@ there; see [differences.md](differences.md) for what the receiver driver approxi
 | `gps on`, `gps off` | Switch the receiver. Saved. `OK`, or `Error, gps toggle not found` |
 | `gps sync` | Take a fresh fix now if the GPS is on. `OK`, also with the GPS off |
 | `gps setloc` | Store the last fix as the node position. `OK` |
+| `gps guard` | The GPS guard's view of the fix and of the GPS time: `> off`, or `> <fix> time <time>[ ALERT gps-clk <+-s>s <m>m]`. `<fix>`: `no fix`, `no fix <n>sat`, `rej <why>[ <km>km]` (`coord`, `sats`, `hdop`, `fence`, `jump`), `settle <n>/5`, `ok <n>sat`. `<time>`: `-`, `ok <+-s>s`, `ok manual`, `wait` (no current trusted fix), `rej <why>[ <s>s]` (`nofix`, `range`, `step`; `step` also for a time beyond the drift allowed since the last GPS set). Without a GPS `Unknown command`; with one that did not answer `Error, gps guard not supported` (also for the commands below) |
+| `gps guard on`, `gps guard off` | Switch the guard. Saved (`gps.guard`). `OK` |
+| `gps guard accept` | Set the clock from the current trusted fix after a `gps-clk` alert: `OK - clock set from GPS`, `Error, no time alert`, `Error, no current trusted fix with the alerted time` |
+| `gps fence`, `gps fence <m>` | How far a server's fix may be from its configured position (0 = no fence, at most 20000000): `> <m>`; `OK`, `Error, invalid fence`. Saved (`gps.fence`) |
+| `gps ref` | The fence's centre: `> <lat>, <lon>`. A repeater, room server or sensor follows `set lat`, `set lon` and `gps setloc`; a companion has none (`> 0.000000, 0.000000`) |
 | `gps advert [none\|share\|prefs]`, `get advert.loc`, `set advert.loc <none\|share\|prefs>` | What position adverts carry. `OK`, `Error, invalid policy` |
 | `gps diag`, `get gps diag`, `set gps diag <0\|1\|on\|off>` | Receiver diagnostics. `set` is not saved |
 | `get gps duty`, `set gps duty <sec\|default>` | Seconds between fixes. 0 is always on; 10 to 604800 otherwise |

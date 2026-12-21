@@ -2160,6 +2160,7 @@ fn gps_fix_sets_the_clock_anchor_and_live_position() {
         at_ms: 0,
         sats: 7,
         alt_cm: 0,
+        approved: None,
     }));
     n.board.gps = Some(g);
     n.step(1_000);

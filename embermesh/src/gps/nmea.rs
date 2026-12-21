@@ -20,6 +20,9 @@ pub struct Gga {
     pub fix: bool,
     /// Satellites used in the solution.
     pub sats: u8,
+    /// Horizontal dilution of precision in tenths, truncated (as Zephyr's `hdop / 100`) and
+    /// capped at 254; `None` if the field was empty or not a number.
+    pub hdop10: Option<u8>,
     /// Latitude and longitude in nano-degrees, if both parsed.
     pub pos: Option<(i64, i64)>,
     /// Altitude above mean sea level in centimetres.
@@ -176,7 +179,11 @@ fn parse(body: &[u8]) -> Option<Sentence> {
             let (lon, ew) = (f.next(), f.next());
             let quality = f.next()?;
             let sats = f.next().and_then(|s| fixed(s, 0)).unwrap_or(0);
-            f.next(); // HDOP
+            let hdop10 = f
+                .next()
+                .and_then(|s| fixed(s, 1))
+                .filter(|&v| v >= 0)
+                .map(|v| v.min(254) as u8);
             let alt_cm = f
                 .next()
                 .and_then(|s| fixed(s, 2))
@@ -185,6 +192,7 @@ fn parse(body: &[u8]) -> Option<Sentence> {
                 tod,
                 fix: matches!(quality, b"1" | b"2"),
                 sats: sats.clamp(0, 255) as u8,
+                hdop10,
                 pos: position(lat, ns, lon, ew),
                 alt_cm,
             }))
@@ -340,6 +348,10 @@ pub struct Solution {
     pub fix: bool,
     /// Satellites used (from GGA; 0 when only an RMC arrived).
     pub sats: u8,
+    /// HDOP in tenths from GGA; [`HDOP_UNKNOWN`](super::guard::HDOP_UNKNOWN) without one.
+    pub hdop10: u8,
+    /// UTC time of day in seconds, from either sentence, if one carried it.
+    pub tod: Option<u32>,
     /// Latitude in nano-degrees (0 without a fix).
     pub lat_ndeg: i64,
     /// Longitude in nano-degrees (0 without a fix).
@@ -348,6 +360,8 @@ pub struct Solution {
     pub alt_cm: i32,
     /// UNIX seconds of the epoch, only from a valid RMC that carries both date and time.
     pub utc: Option<u32>,
+    /// The `GGA` and the `RMC` of one second, paired; false for a half reported alone.
+    pub paired: bool,
 }
 
 /// Pairs the `GGA` and `RMC` of one epoch.
@@ -423,6 +437,10 @@ fn merge(g: Option<Gga>, r: Option<Rmc>) -> Solution {
     Solution {
         fix,
         sats: g.map_or(0, |g| g.sats),
+        hdop10: g
+            .and_then(|g| g.hdop10)
+            .unwrap_or(super::guard::HDOP_UNKNOWN),
+        tod: g.and_then(|g| g.tod).or_else(|| r.and_then(|r| r.tod)),
         lat_ndeg,
         lon_ndeg,
         alt_cm: if fix {
@@ -431,6 +449,7 @@ fn merge(g: Option<Gga>, r: Option<Rmc>) -> Solution {
             0
         },
         utc: r.filter(|r| r.valid && fix).and_then(|r| r.utc),
+        paired: g.is_some() && r.is_some(),
     }
 }
 
@@ -471,6 +490,44 @@ mod tests {
         assert_eq!(g.pos, Some((48_117_300_000, 11_516_666_667)));
         assert_eq!(g.alt_cm, Some(54_540));
         assert_eq!(n.accepted(), 1);
+    }
+
+    #[test]
+    fn gga_hdop_in_tenths_for_the_guard() {
+        let hdop = |field: &str| {
+            let mut n = Nmea::new();
+            let body =
+                std::format!("GNGGA,123519.00,4807.038,N,01131.000,E,1,08,{field},545.4,M,,M,,");
+            match feed_all(&mut n, &line(&body))[..] {
+                [Sentence::Gga(g)] => g.hdop10,
+                ref s => panic!("{s:?}"),
+            }
+        };
+        // Truncated to tenths, as Zephyr's `hdop / 100`; capped at 254; none when not a number.
+        assert_eq!(hdop("0.9"), Some(9));
+        assert_eq!(hdop("4.09"), Some(40));
+        assert_eq!(hdop("4"), Some(40));
+        assert_eq!(hdop("25.4"), Some(254));
+        assert_eq!(hdop("99.9"), Some(254));
+        assert_eq!(hdop(""), None);
+        assert_eq!(hdop("x"), None);
+        assert_eq!(hdop("-1.0"), None);
+        // In a solution: the GGA's, or unknown (255) without one; the time of day from either.
+        let mut sv = Solver::new();
+        let mut n = Nmea::new();
+        let mut out = Vec::new();
+        for s in feed_all(&mut n, &[line(GGA), line(RMC)].concat()) {
+            out.extend(sv.push(s));
+        }
+        assert_eq!(
+            (out[0].hdop10, out[0].tod),
+            (9, Some(12 * 3600 + 35 * 60 + 19))
+        );
+        let mut sv = Solver::new();
+        let rmc_only: Vec<_> = feed_all(&mut n, &line(RMC));
+        sv.push(rmc_only[0]);
+        let sol = sv.push(rmc_only[0]).expect("the first RMC alone");
+        assert_eq!((sol.hdop10, sol.tod), (255, Some(12 * 3600 + 35 * 60 + 19)));
     }
 
     #[test]
