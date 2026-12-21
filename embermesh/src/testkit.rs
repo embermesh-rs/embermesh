@@ -365,15 +365,19 @@ impl crate::gps::GpsLink for FakeGps {
     }
     fn guard_judge_time(
         &self,
+        approved: Option<crate::gps::guard::TimeJudgement>,
         gps_time: u32,
         clock: u32,
         now_ms: u32,
         build_epoch: u32,
     ) -> Option<crate::gps::guard::TimeJudgement> {
-        self.guard.borrow_mut().as_mut().map(|g| {
-            g.set_build_epoch(build_epoch);
-            g.judge_time(gps_time, clock, now_ms)
-        })
+        match self.guard.borrow_mut().as_mut() {
+            Some(g) => {
+                g.set_build_epoch(build_epoch);
+                Some(g.judge_queued_time(approved, gps_time, clock, now_ms))
+            }
+            None => approved,
+        }
     }
     fn note_gps_time(&self, j: Option<crate::gps::guard::TimeJudgement>, taken: bool, now_ms: u32) {
         if let (Some(j), Some(g)) = (j, self.guard.borrow_mut().as_mut()) {

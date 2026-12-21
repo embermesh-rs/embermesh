@@ -698,6 +698,7 @@ impl GpsLink for GpsHandle {
     }
     fn guard_judge_time(
         &self,
+        approved: Option<TimeJudgement>,
         gps_time: u32,
         clock: u32,
         now_ms: u32,
@@ -705,7 +706,7 @@ impl GpsLink for GpsHandle {
     ) -> Option<TimeJudgement> {
         with(|s| {
             s.guard.set_build_epoch(build_epoch);
-            Some(s.guard.judge_time(gps_time, clock, now_ms))
+            Some(s.guard.judge_queued_time(approved, gps_time, clock, now_ms))
         })
     }
     fn note_gps_time(&self, j: Option<TimeJudgement>, taken: bool, now_ms: u32) {
@@ -753,7 +754,7 @@ fn accept_alert(s: &mut Shared, clock: u32, now_ms: u32, build_epoch: u32) -> Al
     let Some(j) = judged else {
         return AlertAccept::NoFix;
     };
-    s.last_fix_ms = Some(now_ms);
+    // No new fix came: `last_fix_ms` (the fix's age, `gps fix`'s live fix) stays.
     s.pending = Some(GpsFix {
         lat_ndeg: s.lat_ndeg,
         lon_ndeg: s.lon_ndeg,
@@ -1389,16 +1390,21 @@ mod tests {
             AlertAccept::NoFix
         );
         // A current one can: it goes to the role again, approved, with the time aged to now;
-        // the guard records it only when the role's clock has taken it.
+        // the guard records it only when the role's clock has taken it. No new fix came, so
+        // the last fix keeps its age (`gps fix` does not show the old position as live).
         let before = r.sh.guard;
+        let fix_ms = r.sh.last_fix_ms;
+        r.now += 4000;
+        let clock_now = clock_now + 4;
         assert_eq!(
             accept_alert(&mut r.sh, clock_now, r.now, BUILD),
             AlertAccept::Accepted
         );
         assert_eq!(r.sh.guard, before);
+        assert_eq!(r.sh.last_fix_ms, fix_ms);
         let f = r.sh.pending.expect("approved fix");
         let j = f.approved.expect("judged");
-        assert!(j.is_take() && f.utc == Some(r.sh.utc));
+        assert!(j.is_take() && f.utc == Some(r.sh.utc + 4));
         r.sh.guard.record_time(j, r.now);
         assert!(!r.sh.guard.is_time_alert());
         assert!(status(&r).ends_with("time ok manual"), "{}", status(&r));

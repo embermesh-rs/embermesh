@@ -431,7 +431,7 @@ approximates)**
 | `gps setloc` | Store the last fix as the node position. `OK` |
 | `gps guard` | The GPS guard's view of the fix and of the GPS time: `> off`, or `> <fix> time <time>[ ALERT gps-clk <+-s>s <m>m]`. `<fix>`: `no fix`, `no fix <n>sat`, `rej <why>[ <km>km]` (`coord`, `sats`, `hdop`, `fence`, `jump`), `settle <n>/5`, `ok <n>sat`. `<time>`: `-`, `ok <+-s>s`, `ok manual`, `wait` (no current trusted fix), `rej <why>[ <s>s]` (`nofix`, `range`, `step`; `step` also for a time beyond the drift allowed since the last GPS set). Without a GPS `Unknown command`; with one that did not answer `Error, gps guard not supported` (also for the commands below) |
 | `gps guard on`, `gps guard off` | Switch the guard. Saved (`gps.guard`). `OK` |
-| `gps guard accept` | Set the clock from the current trusted fix after a `gps-clk` alert: `OK - clock set from GPS`, `Error, no time alert`, `Error, no current trusted fix with the alerted time` |
+| `gps guard accept` | Set the clock from the current trusted fix after a `gps-clk` alert: `OK - clock set from GPS`, `Error, no time alert`, `Error, no current trusted fix with the alerted time`. **(EM)** The clock is set at the next GPS poll; a `time` or `clock sync` before then voids the accept |
 | `gps fence`, `gps fence <m>` | How far a server's fix may be from its configured position (0 = no fence, at most 20000000): `> <m>`; `OK`, `Error, invalid fence`. Saved (`gps.fence`) |
 | `gps ref` | The fence's centre: `> <lat>, <lon>`. A repeater, room server or sensor follows `set lat`, `set lon` and `gps setloc`; a companion has none (`> 0.000000, 0.000000`) |
 | `gps advert [none\|share\|prefs]`, `get advert.loc`, `set advert.loc <none\|share\|prefs>` | What position adverts carry. `OK`, `Error, invalid policy` |

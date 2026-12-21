@@ -21,7 +21,8 @@ pub struct Gga {
     /// Satellites used in the solution.
     pub sats: u8,
     /// Horizontal dilution of precision in tenths, truncated (as Zephyr's `hdop / 100`) and
-    /// capped at 254; `None` if the field was empty or not a number.
+    /// capped at 254; `None` if the field was empty, not a number, or one Zephyr refuses (below
+    /// zero or above 2^32 - 1 in thousandths: Zephyr then drops the whole sentence).
     pub hdop10: Option<u8>,
     /// Latitude and longitude in nano-degrees, if both parsed.
     pub pos: Option<(i64, i64)>,
@@ -179,11 +180,13 @@ fn parse(body: &[u8]) -> Option<Sentence> {
             let (lon, ew) = (f.next(), f.next());
             let quality = f.next()?;
             let sats = f.next().and_then(|s| fixed(s, 0)).unwrap_or(0);
+            // Zephyr reads thousandths (truncated, so -0.0001 is 0 but -0.01 is refused), and
+            // ZephCore takes `hdop / 100`.
             let hdop10 = f
                 .next()
-                .and_then(|s| fixed(s, 1))
-                .filter(|&v| v >= 0)
-                .map(|v| v.min(254) as u8);
+                .and_then(|s| fixed(s, 3))
+                .filter(|&v| (0..=i64::from(u32::MAX)).contains(&v))
+                .map(|v| (v / 100).min(254) as u8);
             let alt_cm = f
                 .next()
                 .and_then(|s| fixed(s, 2))
@@ -512,6 +515,15 @@ mod tests {
         assert_eq!(hdop(""), None);
         assert_eq!(hdop("x"), None);
         assert_eq!(hdop("-1.0"), None);
+        // Zephyr's limits, in thousandths: below zero is refused, even a hundredth below
+        // (truncated to tenths it would read as a perfect 0); less than a thousandth below is
+        // 0; above 2^32 - 1 is refused.
+        assert_eq!(hdop("-0.01"), None);
+        assert_eq!(hdop("-0.001"), None);
+        assert_eq!(hdop("-0.0001"), Some(0));
+        assert_eq!(hdop("-0"), Some(0));
+        assert_eq!(hdop("4294967.295"), Some(254));
+        assert_eq!(hdop("4294967.296"), None);
         // In a solution: the GGA's, or unknown (255) without one; the time of day from either.
         let mut sv = Solver::new();
         let mut n = Nmea::new();

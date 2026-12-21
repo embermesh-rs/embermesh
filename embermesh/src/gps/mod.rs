@@ -119,15 +119,17 @@ pub trait GpsLink {
     }
     /// The GPS guard's judgement of a validated fix's GPS time against the clock (`clock`, UNIX
     /// seconds; `now_ms` the millisecond clock; `build_epoch` the firmware's build day), without
-    /// changing anything; `None` when there is no guard.
+    /// changing anything ([`GpsGuard::judge_queued_time`]): `approved`, the fix's
+    /// [`GpsFix::approved`], stands only while its alert does. Without a guard, `approved`.
     fn guard_judge_time(
         &self,
+        approved: Option<TimeJudgement>,
         _gps_time: u32,
         _clock: u32,
         _now_ms: u32,
         _build_epoch: u32,
     ) -> Option<TimeJudgement> {
-        None
+        approved
     }
     /// What became of a validated fix's GPS time ([`poll`]), called when the clock took it
     /// (`taken`; a phone's time sync is then ignored for a while) or the GPS guard refused it
@@ -234,14 +236,13 @@ pub fn poll(sys: &mut Sys<'_>, build_epoch: u32) -> GpsPoll {
         .map(|u| u.saturating_add(now_ms.wrapping_sub(f.at_ms) / 1000))
         .filter(|&t| t >= MIN_GPS_UTC && t >= build_epoch);
     // The GPS guard: a current trusted fix, a plausible time, a step no larger than drift; a
-    // time the operator accepted was judged already. Judged without changing anything, recorded
-    // below once the clock has taken it (a refusal at once). Only images with a GPS have one.
+    // time the operator accepted was judged already, and that holds while the alert does (a
+    // `time` typed after `gps guard accept` ends it, and the time is judged again). Judged
+    // without changing anything, recorded below once the clock has taken it (a refusal at
+    // once). Only images with a GPS have one.
     #[cfg(any(test, feature = "gps-guard"))]
-    let judgement = match (time, f.approved) {
-        (Some(_), Some(j)) => Some(j),
-        (Some(t), None) => g.guard_judge_time(t, before, now_ms, build_epoch),
-        (None, _) => None,
-    };
+    let judgement =
+        time.and_then(|t| g.guard_judge_time(f.approved, t, before, now_ms, build_epoch));
     #[cfg(not(any(test, feature = "gps-guard")))]
     let judgement: Option<TimeJudgement> = None;
     let refused = judgement.is_some_and(|j| !j.is_take());
@@ -628,19 +629,19 @@ mod tests {
         assert!(!gps(&rig).synced.get());
     }
 
-    #[test]
-    fn poll_takes_an_approved_time_and_records_it() {
+    /// A guarded rig an hour on, its clock an hour behind the GPS for that hour (the alert is
+    /// up), and the current fix queued as `gps guard accept` judged it.
+    fn approved_rig() -> crate::testkit::Rig {
         let mut rig = guarded_rig();
-        // An hour of the same refused offset raises the alert.
         let mut g = guard(&rig);
         g.accept_time(T + 3600, T, NOW);
         g.check_fix(47.5, 19.05, 8, 12, T + 3600, NOW + 3_600_000);
         g.accept_time(T + 7200, T + 3600, NOW + 3_600_000);
         assert!(g.is_time_alert());
-        // Judged at the CLI (`gps guard accept`), taken at the next poll.
         rig.clock.0.set(NOW + 3_600_000);
         rig.rtc.0 = T + 3600;
         let j = g.judge_alerted_time(3600, T + 7200, NOW + 3_600_000);
+        assert!(j.is_some());
         *gps(&rig).guard.borrow_mut() = Some(g);
         gps(&rig).fix.set(Some(GpsFix {
             utc: Some(T + 7200),
@@ -648,13 +649,42 @@ mod tests {
             approved: j,
             ..GpsFix::default()
         }));
+        rig
+    }
+
+    fn status_later(rig: &crate::testkit::Rig) -> std::string::String {
+        let mut s = std::string::String::new();
+        let _ = guard(rig).format_status(&mut s, NOW + 3_600_000);
+        s
+    }
+
+    #[test]
+    fn poll_takes_an_approved_time_and_records_it() {
+        // Judged at the CLI (`gps guard accept`), taken at the next poll.
+        let mut rig = approved_rig();
         assert!(guard(&rig).is_time_alert());
         assert_eq!(polled_clock(&mut rig), Some(T + 7200));
         assert_eq!(rig.rtc.0, T + 7200);
-        let mut s = std::string::String::new();
-        let _ = guard(&rig).format_status(&mut s, NOW + 3_600_000);
-        assert_eq!(s, "ok 8sat time ok manual");
+        assert_eq!(status_later(&rig), "ok 8sat time ok manual");
         assert!(gps(&rig).synced.get());
+    }
+
+    #[test]
+    fn a_manual_clock_set_after_an_accept_has_the_time_judged_again() {
+        // `gps guard accept` then `time` before the next poll: the operator's clock stands, and
+        // the queued GPS time is judged against it as any other.
+        let mut rig = approved_rig();
+        note_clock_set(&rig.board, TimeSource::Manual);
+        assert_eq!(polled_clock(&mut rig), None);
+        assert_eq!(rig.rtc.0, T + 3600);
+        assert_eq!(status_later(&rig), "ok 8sat time rej step 3600s");
+        assert!(!gps(&rig).synced.get());
+        // Set by hand to within ten minutes of the GPS: taken, as an ordinary GPS time.
+        let mut rig = approved_rig();
+        rig.rtc.0 = T + 7200 - 10;
+        note_clock_set(&rig.board, TimeSource::Manual);
+        assert_eq!(polled_clock(&mut rig), Some(T + 7200));
+        assert_eq!(status_later(&rig), "ok 8sat time ok +10s");
     }
 
     #[test]

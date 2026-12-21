@@ -578,6 +578,22 @@ impl GpsGuard {
         }
     }
 
+    /// Judges a queued GPS time: `approved`, the judgement of a `gps guard accept`, stands while
+    /// the alert it answered does; once the alert is over (a manual clock set ends it) or with
+    /// none, the time is judged afresh as [`judge_time`](Self::judge_time) does.
+    pub fn judge_queued_time(
+        &self,
+        approved: Option<TimeJudgement>,
+        gps_time: u32,
+        clock_time: u32,
+        now_ms: u32,
+    ) -> TimeJudgement {
+        match approved {
+            Some(j) if self.time_alert => j,
+            _ => self.judge_time(gps_time, clock_time, now_ms),
+        }
+    }
+
     /// Judges `gps guard accept` as [`accept_alerted_time`](Self::accept_alerted_time) does,
     /// without changing anything: `Some` to take it, recorded with
     /// [`record_time`](Self::record_time) once the clock has.

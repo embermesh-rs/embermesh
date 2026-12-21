@@ -549,13 +549,20 @@ against ZephCore built with the guard. Stock MeshCore has nothing like it.
   a Zephyr checkout of `drivers/gnss/gnss_nmea0183.c` and `gnss_nmea0183_match.c`, not the exact
   revision ZephCore pins).
 - **The clock.** A GPS time is taken only between the build date minus one day and ten years
-  after that, at most 10 minutes from the clock the first time, and after that only within the
-  drift since the last GPS set (5 s plus 100 ppm). EmberMesh also never sets the clock to a time
+  after that. While the clock itself is outside that window (unset, after a power loss without a
+  battery-backed clock), any time in the window is taken: the 10-minute limit does not apply
+  then, as in ZephCore, so do not count on it to hold off a bad GPS before the clock is set. Once
+  the clock is in the window, a GPS time is taken at most 10 minutes from it the first time, and
+  after that only within the drift since the last GPS set (5 s plus 100 ppm). EmberMesh also never sets the clock to a time
   before the build day itself (as for `time` and the app), and checks that first: a GPS time in
   the day before the build day is not taken and the guard does not see it (ZephCore takes it and
   anchors its drift check on it). When the GPS keeps the same refused offset (within a minute) for
   an hour, `gps guard` shows `ALERT gps-clk`, and `gps guard accept` sets the clock from the
-  current trusted fix. A refused time does not set the clock, and a phone's time is taken again;
+  current trusted fix. EmberMesh sets it at the role's next GPS poll rather than at once; if the
+  clock is set by hand (`time`, `clock sync`, the app) before that, the accept is void and the
+  GPS time is judged against the new clock like any other. The accept is not a new fix:
+  `gps`, `gps fix` and `gps diag` keep showing the last fix's age (ZephCore resets the age that
+  `gps` and `gps diag` show, though not `gps fix`'s). A refused time does not set the clock, and a phone's time is taken again;
   the GPS blocks a phone's time sync only once the clock has really taken a GPS time, as
   ZephCore's `gps_time_synced`. The guard records a time it accepted (its drift anchor, `time ok`)
   only once the clock has taken it.
@@ -576,12 +583,18 @@ against ZephCore built with the guard. Stock MeshCore has nothing like it.
   always; EmberMesh writes them only when one is not the default, so a node that never touched the
   guard keeps a ZephCore release's file byte for byte. A file from a guard build reads the same in
   EmberMesh, and a release build of ZephCore ignores the two keys. Out-of-range values read as
-  ZephCore reads them (a `guard` that is not 0 or 1 is on, a `fence` outside -1 to 20000000 is -1).
+  ZephCore reads them on the device (a `guard` that is not 0 or 1 is on, a `fence` outside -1 to
+  20000000 is -1). A number beyond 32 bits saturates there, as the device's 32-bit `atol` does,
+  so `fence:4294967296` reads as -1; a ZephCore built for a 64-bit host (the conformance oracle)
+  cuts it to 32 bits instead and reads 0, a fence of 0 (none).
 - **No region box.** ZephCore's build option `CONFIG_ZEPHCORE_GPS_GUARD_REGION` (refuse fixes
   outside a latitude and longitude box, `rej region`) is off by default and has no EmberMesh
   counterpart; the guard's code for it is there, unused.
 - **The HDOP is read from the NMEA `GGA` sentence** and cut to tenths (4.09 is 4.0), as Zephyr's
-  GNSS driver reports it to ZephCore. Without a date (`RMC`) a fix's GPS second is its time of
+  GNSS driver reports it to ZephCore: read in thousandths, where below zero (even -0.01) or
+  above 2^32 - 1 drops the sentence. A HDOP of 65.536 or more is refused here as over 4.0;
+  ZephCore keeps only the low 16 bits of the thousandths, so some of those read as a small
+  HDOP there. Without a date (`RMC`) a fix's GPS second is its time of
   day, and it has no time for `gps guard accept`.
 
 ## Companion v-contact
