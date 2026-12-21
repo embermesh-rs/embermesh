@@ -145,6 +145,9 @@ impl Sim {
             Board::SeeedSensecapSolar => ("Seeed XIAO nRF52840", "nRF52840-SeeedXiao-v1"),
             // Heltec's T114 bootloader (0.9.0).
             Board::HeltecT114 => ("HT-n5262", "HT-n5262"),
+            // The OTAFIX builds' UF2 product name and Board-ID. Not seen on hardware.
+            Board::SeeedWioTrackerL1 => ("Seeed TRACKER L1", "TRACKER L1"),
+            Board::RakWismeshTag => ("WisMesh Tag", "WisMesh-Tag"),
             Board::Xiao54
             | Board::Xiao54Lr2021
             | Board::XiaoEsp32s3

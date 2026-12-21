@@ -55,7 +55,8 @@ def stub_inputs(root):
     out, tools, esp, maint, emweb, otafix = (os.path.join(root, d) for d in
                                              ("out", "fw-nrf/tools", "esp", "maint", "emweb", "otafix"))
     for board in ("xiao_nrf52840", "heltec_t1", "heltec_t096", "lilygo_techo", "rak3401_1w", "rak4631",
-                  "seeed_sensecap_solar", "heltec_t114"):
+                  "seeed_sensecap_solar", "heltec_t114",
+                  "seeed_wio_tracker_l1", "rak_wismesh_tag"):
         for role in ROLES:
             put(os.path.join(out, f"{board}_{role}.uf2"))
             dfu(os.path.join(out, f"{board}_{role}-ota.zip"))

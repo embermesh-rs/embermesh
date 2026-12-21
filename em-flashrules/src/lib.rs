@@ -172,7 +172,8 @@ const NRF54_DATA: &[Region] = &[
 /// nRF54L15 RRAM: 1524 KiB.
 const NRF54_FLASH: u32 = 0x17_D000;
 const NRF54_APP: Region = Region::new(0, 0x14_A000);
-/// The QSPI flash of the XIAO nRF52840, the T-Echo and the SenseCAP Solar Node: 2 MiB (`CAPACITY` in
+/// The QSPI flash of the XIAO nRF52840, the T-Echo, the SenseCAP Solar Node and the Wio Tracker L1:
+/// 2 MiB (`CAPACITY` in
 /// `fw-nrf/src/chip/nrf52/qspi.rs`, `EXT_LEN` in `xtask/src/backup/layout.rs`).
 const EXT_QSPI: Region = Region::new(0, 0x20_0000);
 
@@ -333,6 +334,14 @@ pub const BOARDS: &[BoardSpec] = &[
     // The Heltec Mesh Node T114: the T1's layout (S140 6.1.1, app at 0x26000; its QSPI flash is
     // not used).
     nrf52("heltec-t114", "t114", 0x2_6000),
+    // The Seeed Wio Tracker L1: the XIAO nRF52840's layout (S140 7.3.0, app at 0x27000) and its
+    // external flash (the same P25Q16H, where ZephCore keeps `/ext`).
+    BoardSpec {
+        ext: Some(EXT_QSPI),
+        ..nrf52("seeed-wio-tracker-l1", "wio-l1", 0x2_7000)
+    },
+    // The RAK WisMesh Tag: the RAK4631's layout (S140 6.1.1, app at 0x26000).
+    nrf52("rak-wismesh-tag", "wismesh-tag", 0x2_6000),
 ];
 
 /// The board with canonical name or alias `name`.
@@ -933,11 +942,11 @@ mod tests {
                 assert!(d.end() <= u64::from(b.flash_size), "{}", b.name);
             }
         }
-        assert_eq!(BOARDS.len(), 18);
+        assert_eq!(BOARDS.len(), 20);
         for b in BOARDS {
             let want = matches!(
                 b.name,
-                "xiao-nrf52840" | "lilygo-techo" | "seeed-sensecap-solar"
+                "xiao-nrf52840" | "lilygo-techo" | "seeed-sensecap-solar" | "seeed-wio-tracker-l1"
             );
             assert_eq!(b.ext, want.then(|| Region::new(0, 0x20_0000)), "{}", b.name);
         }
@@ -1070,6 +1079,27 @@ mod tests {
         );
         assert_eq!(t114.app.addr, 0x2_6000);
         assert_eq!(board("t14"), None);
+    }
+
+    #[test]
+    fn the_wio_l1_and_the_wismesh_tag_have_their_siblings_layouts() {
+        for (name, alias, like, base) in [
+            ("seeed-wio-tracker-l1", "wio-l1", "xiao-nrf52840", 0x2_7000),
+            ("rak-wismesh-tag", "wismesh-tag", "rak4631", 0x2_6000),
+        ] {
+            let b = board(name).unwrap();
+            let s = board(like).unwrap();
+            assert_eq!(board(alias), Some(b));
+            assert_ne!(b, s);
+            assert_eq!(
+                (b.chip, b.flash_size, b.app, b.data, b.ext),
+                (s.chip, s.flash_size, s.app, s.data, s.ext),
+                "{name}"
+            );
+            assert_eq!(b.app.addr, base, "{name}");
+        }
+        assert_eq!(board("wio"), None);
+        assert_eq!(board("tag"), None);
     }
 
     #[test]

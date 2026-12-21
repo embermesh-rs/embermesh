@@ -14,9 +14,13 @@ pub mod rak3401_1w;
 #[cfg(feature = "nrf52840")]
 pub mod rak4631;
 #[cfg(feature = "nrf52840")]
+pub mod rak_wismesh_tag;
+#[cfg(feature = "nrf52840")]
 pub mod seeed_sensecap_solar;
 #[cfg(feature = "nrf52840")]
 pub mod seeed_t1000e;
+#[cfg(feature = "nrf52840")]
+pub mod seeed_wio_tracker_l1;
 #[cfg(feature = "nrf52840")]
 pub mod xiao_nrf52840;
 

@@ -183,11 +183,19 @@ mod tests {
             "seeed-t1000e",
             "seeed-sensecap-solar",
             "heltec-t114",
+            "seeed-wio-tracker-l1",
+            "rak-wismesh-tag",
         ] {
             let c = check(&good(b), b, Some(SERIAL)).unwrap();
             assert_eq!(
                 c.has_ext,
-                matches!(b, "xiao-nrf52840" | "lilygo-techo" | "seeed-sensecap-solar")
+                matches!(
+                    b,
+                    "xiao-nrf52840"
+                        | "lilygo-techo"
+                        | "seeed-sensecap-solar"
+                        | "seeed-wio-tracker-l1"
+                )
             );
             assert_eq!(c.files.len(), 2 + usize::from(c.has_ext));
             assert_eq!(c.device_id, SERIAL);

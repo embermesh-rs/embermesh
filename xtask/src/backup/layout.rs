@@ -118,6 +118,23 @@ const T114: Layout = Layout {
     implemented: true,
 };
 
+/// The Seeed Wio Tracker L1: the XIAO nRF52840's layout (S140 7.3.0, app base 0x27000) with its
+/// external flash.
+const WIO_TRACKER_L1: Layout = Layout {
+    board: Board::SeeedWioTrackerL1,
+    chip: NRF52840,
+    files: em_backup::layout::WIO_TRACKER_L1_FILES,
+    implemented: true,
+};
+
+/// The RAK WisMesh Tag: the RAK4631's layout (S140 v6 base 0x26000, no external flash).
+const WISMESH_TAG: Layout = Layout {
+    board: Board::RakWismeshTag,
+    chip: NRF52840,
+    files: em_backup::layout::WISMESH_TAG_FILES,
+    implemented: true,
+};
+
 /// The XIAO ESP32-S3 (8 MB flash). The bond store and `/lfs` sit where ZephCore keeps its
 /// settings partition and `/lfs`, so an in-place upgrade keeps `/lfs`.
 pub const XIAO_S3: Layout = Layout {
@@ -197,6 +214,8 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::HeltecV4R8 => &HELTEC_V4R8,
         Board::SeeedSensecapSolar => &SENSECAP_SOLAR,
         Board::HeltecT114 => &T114,
+        Board::SeeedWioTrackerL1 => &WIO_TRACKER_L1,
+        Board::RakWismeshTag => &WISMESH_TAG,
         Board::SeeedT1000e => &T1000E,
         Board::LilygoTbeam1w => &LILYGO_TBEAM_1W,
     }

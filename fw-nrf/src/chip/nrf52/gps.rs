@@ -45,7 +45,8 @@ pub struct GpsHw {
     pub ppi_group: Peri<'static, PPI_GROUP0>,
     /// The pin the module's TX line is on.
     pub rx: Peri<'static, AnyPin>,
-    /// The supply rail switch.
+    /// The supply rail switch, or the module's standby line where there is no switch (the Wio
+    /// Tracker L1's WAKEUP, high = run).
     pub rail: Output<'static>,
     /// The rail is on at a low level (a P-channel high-side switch).
     pub rail_active_low: bool,
