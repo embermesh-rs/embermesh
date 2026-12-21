@@ -829,8 +829,14 @@ pub fn c_compiler_env(root: &Path, llvm_bin: &Path) -> Result<Vec<(String, OsStr
     Ok(env)
 }
 
-/// A directory of `PATH` with `/` between its parts.
-pub fn with_slashes(dir: &Path) -> String {
+/// A directory of `PATH` as text to look for a part in: with `/` between its parts, and in lower
+/// case, as Windows does not tell paths apart by it.
+pub fn path_key(dir: &Path) -> String {
+    with_slashes(dir).to_ascii_lowercase()
+}
+
+/// `dir` with `/` between its parts.
+fn with_slashes(dir: &Path) -> String {
     dir.to_string_lossy().replace('\\', "/")
 }
 

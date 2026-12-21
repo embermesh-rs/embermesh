@@ -815,8 +815,8 @@ pub fn c_compiler_env(_root: &Path, _llvm_bin: &Path) -> Result<Vec<(String, OsS
     Ok(Vec::new())
 }
 
-/// A directory of `PATH` with `/` between its parts.
-pub fn with_slashes(dir: &Path) -> String {
+/// A directory of `PATH` as text to look for a part in.
+pub fn path_key(dir: &Path) -> String {
     dir.to_string_lossy().into_owned()
 }
 
