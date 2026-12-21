@@ -36,7 +36,7 @@ use embermesh::ext::MAINTENANCE_IDLE;
 use embermesh::ext::contention::{ContentionTracker, packet_hash32};
 use embermesh::policy::{ZcConfigSource, ZcPolicy, ZcPolicyConfig};
 use meshcore::consts::MAX_TRANS_UNIT;
-use meshcore::dispatcher::{AirtimeAccounting, DutyCycle, Env, LbtRefusal};
+use meshcore::dispatcher::{AirtimeAccounting, DutyCycle, Env, LbtRefusal, LbtStats};
 use meshcore::envelope::Envelope;
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::{
@@ -131,6 +131,10 @@ struct RxFrame {
 ///
 /// A `refuse_tx` refusal (C++ `startSendRaw` returning false) is expressed as follows: `start_send_raw` succeeds and the outcome is `TxOutcome::LbtRefused`. A `fail_tx`
 /// transmit ends without a completion latch, so no outcome is ever reported (as in C++).
+///
+/// With `refusal_delay` 0, which every vector uses, the refusal is collected in the poll that
+/// started the send, as in C++. The firmware's radio task reports it in a later poll: a longer
+/// delay does the same, with the radio reading as transmitting until then.
 struct ScriptRadio {
     now: Now,
     log: Log,
@@ -149,7 +153,12 @@ struct ScriptRadio {
     tx_failing: bool,
     tx_end: u32,
     tx_len: usize,
-    refused_pending: bool,
+    /// A refusal, and when it can be collected.
+    refused_pending: Option<(TxOutcome, u32)>,
+    /// Polls (one per ms) between a start and its refusal.
+    refusal_delay: u32,
+    /// `gate_tx`: this many starts are refused by the radio's own receive gate.
+    gate: u32,
     /// Upstream: one `recvRaw` per `loop()`.
     one_frame_per_poll: bool,
     popped_this_poll: bool,
@@ -177,6 +186,12 @@ impl ScriptRadio {
 }
 
 impl ScriptRadio {
+    /// Refuses a transmit with `outcome`, logged as `ev`.
+    fn refuse(&mut self, ev: &str, outcome: TxOutcome, frame: &[u8]) {
+        emit(&self.log, &self.now, ev, json!({"bytes": hex(frame)}));
+        self.refused_pending = Some((outcome, self.now.0.get() + self.refusal_delay));
+    }
+
     /// Starts a transmit, logged as `ev`.
     fn start(&mut self, ev: &str, frame: &[u8]) {
         emit(&self.log, &self.now, ev, json!({"bytes": hex(frame)}));
@@ -215,15 +230,14 @@ impl Radio for ScriptRadio {
         self.last_score
     }
     fn start_send_raw(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
+        if self.gate > 0 {
+            self.gate -= 1;
+            self.refuse("tx_gated", TxOutcome::Gated, frame);
+            return Ok(());
+        }
         if self.refuse > 0 {
             self.refuse -= 1;
-            emit(
-                &self.log,
-                &self.now,
-                "tx_refused",
-                json!({"bytes": hex(frame)}),
-            );
-            self.refused_pending = true;
+            self.refuse("tx_refused", TxOutcome::LbtRefused, frame);
             return Ok(());
         }
         self.start("tx", frame);
@@ -244,9 +258,11 @@ impl Radio for ScriptRadio {
         self.rx_end_at
     }
     fn take_send_outcome(&mut self) -> Option<TxOutcome> {
-        if self.refused_pending {
-            self.refused_pending = false;
-            return Some(TxOutcome::LbtRefused);
+        if let Some((outcome, at)) = self.refused_pending
+            && self.now.0.get() >= at
+        {
+            self.refused_pending = None;
+            return Some(outcome);
         }
         if self.tx_latched {
             self.tx_latched = false;
@@ -257,7 +273,7 @@ impl Radio for ScriptRadio {
         None
     }
     fn is_tx_active(&self) -> bool {
-        self.tx_active
+        self.tx_active || self.refused_pending.is_some()
     }
     fn on_send_finished(&mut self) {
         self.tx_active = false;
@@ -621,6 +637,10 @@ struct Outcome {
     out: Vec<Value>,
     maintenance: Vec<Value>,
     finals: BTreeMap<String, Value>,
+    /// The refusal streak at the end of the trace.
+    lbt: LbtStats,
+    /// The production policy asked for a CAD relief.
+    relaxed: bool,
 }
 
 /// `Mesh::getRetransmitDelay`, which a trace without `zc_adaptive_delays` keeps.
@@ -1031,7 +1051,9 @@ fn replay_with(case: &Value, drain_all: Option<bool>, mode: Mode) -> Outcome {
         tx_failing: false,
         tx_end: 0,
         tx_len: 0,
-        refused_pending: false,
+        refused_pending: None,
+        refusal_delay: i["radio"]["refusal_delay_ms"].as_u64().unwrap_or(0) as u32,
+        gate: 0,
         one_frame_per_poll: !drain_all.unwrap_or(zc),
         popped_this_poll: false,
         lbt_slot: i["radio"]["lbt_slot_ms"].as_u64().unwrap_or(0) as u32,
@@ -1074,14 +1096,18 @@ fn replay_with(case: &Value, drain_all: Option<bool>, mode: Mode) -> Outcome {
     let mut mesh: Mesh<ScriptRadio> = Mesh::new(radio, self_id, t_start);
     let mut rng = rng;
     let mut rtc = rtc;
+    let mut relaxed = false;
     let (maintenance, rng) = match mode {
         Mode::ZcProduction => {
             let mut h = TracePolicy(ZcPolicy::new(node));
-            drive(&mut mesh, &mut h, i, zc, &now, &mut rtc, &mut rng)
+            let r = drive(&mut mesh, &mut h, i, zc, &now, &mut rtc, &mut rng);
+            relaxed = h.0.take_cad_relax();
+            r
         }
         _ => drive(&mut mesh, &mut node, i, zc, &now, &mut rtc, &mut rng),
     };
-    finish_outcome(&mut mesh, rng, &log, maintenance)
+    let lbt = mesh.lbt_stats(now.0.get());
+    finish_outcome(&mut mesh, rng, &log, maintenance, lbt, relaxed)
 }
 
 fn drive<'r, H: Driven>(
@@ -1113,6 +1139,7 @@ fn drive<'r, H: Driven>(
                     score: e["score"].as_f64().unwrap() as f32,
                 }),
                 "busy" => mesh.radio().busy = e["on"].as_bool().unwrap(),
+                "gate_tx" => mesh.radio().gate = e["count"].as_u64().unwrap() as u32,
                 "refuse_tx" => mesh.radio().refuse = e["count"].as_u64().unwrap() as u32,
                 "rx_end" => {
                     let r = mesh.radio();
@@ -1152,6 +1179,8 @@ fn finish_outcome(
     rng: &mut ScriptRng,
     log: &Log,
     maintenance: Vec<Value>,
+    lbt: LbtStats,
+    relaxed: bool,
 ) -> Outcome {
     let st = mesh.stats();
     let pool = mesh.dispatcher().pool();
@@ -1180,6 +1209,8 @@ fn finish_outcome(
         out,
         maintenance,
         finals,
+        lbt,
+        relaxed,
     }
 }
 
@@ -1446,4 +1477,140 @@ fn zephcore_reference_handler() {
         "{} reference-handler divergences",
         fails.len()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Refusals reported in a later poll
+// ---------------------------------------------------------------------------------------------
+
+/// Runs the production policy for `t_end` ms from 1000 over `events`, with each refusal reported
+/// `delay` polls after its start. The LBT slot is 20 ms and the RNG gives zeros, so every retry
+/// draw is one slot. This has no oracle: C++ reports a refusal at once.
+fn late(delay: u32, t_end: u32, events: Value) -> Outcome {
+    let doc = load("scenario.json");
+    let mut case = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["oracle"] == "zephcore")
+        .expect("a ZephCore case")
+        .clone();
+    let i = &mut case["input"];
+    i["t_start"] = json!(1000);
+    i["t_end"] = json!(t_end);
+    i["rng"] = json!("");
+    i["events"] = events;
+    i["policy"]["zc_duty_pct"] = json!(100);
+    i["policy"]["duty_window_ms"] = json!(3_600_000);
+    i["policy"]["zc_lbt_ceiling_ms"] = json!(0);
+    i["radio"]["lbt_slot_ms"] = json!(20);
+    i["radio"]["refusal_delay_ms"] = json!(delay);
+    replay(&case)
+}
+
+/// Queues a zero-hop raw packet with payload `data`.
+fn raw(t: u32, data: &str) -> Value {
+    json!({"t": t, "ev": "send", "kind": 7, "route": 2, "a0": 0, "a1": 0, "a2": 0, "data": data,
+           "path": "", "path_len": 0, "rpath": "", "rpath_len": 0, "path_hash_size": 1,
+           "delay_ms": 0, "codes": [0, 0]})
+}
+
+/// `(time, event, last payload byte)` of every transmit start, refused or not.
+fn starts(o: &Outcome) -> Vec<(u64, &str, &str)> {
+    o.out
+        .iter()
+        .filter(|e| e["ev"].as_str().unwrap().starts_with("tx"))
+        .map(|e| {
+            let b = e["bytes"].as_str().unwrap();
+            (
+                e["t"].as_u64().unwrap(),
+                e["ev"].as_str().unwrap(),
+                &b[b.len() - 2..],
+            )
+        })
+        .collect()
+}
+
+/// A second packet queued while the refusal is outstanding does not overtake the refused one, and
+/// without a reception the hold runs one draw from when the refusal is known.
+#[test]
+fn a_late_refusal_keeps_its_place_and_holds_from_its_report() {
+    for (kind, ev) in [("refuse_tx", "tx_refused"), ("gate_tx", "tx_gated")] {
+        for delay in [0, 1, 5] {
+            let o = late(
+                delay,
+                1500,
+                json!([{"t": 1000, "ev": kind, "count": 1}, raw(1000, "aa"), raw(1001, "bb")]),
+            );
+            let s = starts(&o);
+            assert_eq!(s.len(), 3, "{kind} {delay}: {s:?}");
+            assert_eq!(s[0], (1000, ev, "aa"), "{kind} {delay}");
+            let again = u64::from(1000 + delay + 20);
+            assert_eq!(s[1], (again, "tx", "aa"), "{kind} {delay}");
+            assert_eq!((s[2].1, s[2].2), ("tx", "bb"), "{kind} {delay}");
+            assert_eq!(o.finals["free_packets"], 32);
+        }
+    }
+}
+
+/// A reception that ends between the start and the late refusal is not missed: the retry counts
+/// from its end, at the same time as if the refusal had been immediate.
+#[test]
+fn a_reception_that_ends_before_a_late_refusal_sets_the_retry() {
+    for (kind, ev) in [("refuse_tx", "tx_refused"), ("gate_tx", "tx_gated")] {
+        for delay in [0, 1, 5, 12] {
+            let o = late(
+                delay,
+                1500,
+                json!([
+                    {"t": 1000, "ev": kind, "count": 1},
+                    raw(1000, "aa"),
+                    raw(1002, "bb"),
+                    {"t": 1003, "ev": "rx_end", "at": 1003},
+                ]),
+            );
+            let s = starts(&o);
+            assert_eq!(
+                s[..2],
+                [(1000, ev, "aa"), (1023, "tx", "aa")],
+                "{kind} {delay}"
+            );
+            assert_eq!((s[2].1, s[2].2), ("tx", "bb"), "{kind} {delay}");
+        }
+    }
+}
+
+/// Late busy verdicts build one streak, which asks for a CAD relief after 60 s and ends with a
+/// clear send. Late receive-gate refusals over the same time do neither.
+#[test]
+fn late_busy_verdicts_feed_the_streak_and_gate_refusals_do_not() {
+    for delay in [0, 5] {
+        let run = |kind: &str, count: u32, t_end| {
+            late(
+                delay,
+                t_end,
+                json!([{"t": 1000, "ev": kind, "count": count}, raw(1000, "aa"), raw(1001, "bb")]),
+            )
+        };
+        let o = run("refuse_tx", 1_000_000, 60_000);
+        assert!(!o.relaxed, "{delay}: not before 60 s");
+        assert_eq!(o.lbt.streak_ms, 60_000 - 1000 - delay);
+        assert_eq!(o.lbt.refusals, 255);
+        assert!(run("refuse_tx", 1_000_000, 62_000).relaxed, "{delay}");
+
+        let o = run("refuse_tx", 3, 2_000);
+        assert_eq!((o.lbt.streak_ms, o.lbt.refusals), (0, 0), "{delay}");
+        // First refusal to the clear start: three holds, and two more reports.
+        assert_eq!(o.lbt.max_ms, 3 * 20 + 2 * delay, "{delay}");
+
+        let o = run("gate_tx", 1_000_000, 62_000);
+        assert!(!o.relaxed, "{delay}");
+        assert_eq!(
+            (o.lbt.streak_ms, o.lbt.max_ms, o.lbt.refusals),
+            (0, 0, 0),
+            "{delay}"
+        );
+        // Queued, or in flight when the trace ends.
+        assert_eq!(o.finals["free_packets"], 30, "both packets are kept");
+    }
 }
