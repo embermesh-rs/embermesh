@@ -735,7 +735,10 @@ const HELTEC_V3_TARGET: u32 = 447;
 /// 449,552 bytes keyed.
 /// Raised from 440 to 441 KiB for the retained clock marking a GPS time not vouched for across a warm reset: the V4 sensor 450,608 bytes
 /// keyed against 450,368 before (+240).
-const HELTEC_V4_TARGET: u32 = 441;
+/// Raised from 441 to 442 KiB for keeping a held advert until it is queued and ending the advert
+/// hold only on a mesh step the clock took: the V4 sensor 451,472 bytes keyed (112 bytes under
+/// 441 KiB, less than local keyed builds come out under CI's).
+const HELTEC_V4_TARGET: u32 = 442;
 /// Warn target (KiB) of the Heltec V3 observer (as [`ESP_OBSERVER_TARGET`]). Measured 1,027,424
 /// bytes (1003.3 KiB).
 /// Raised from 1004 to 1005 KiB for the retained clock marking a GPS time not vouched for across a warm reset: 1,028,224 bytes keyed
@@ -914,7 +917,10 @@ const BRIDGE_RELEASED: bool = true;
 /// the RAK3112 repeater-bridge-rs232 897,136 bytes against 896,672 before.
 /// Raised from 877 to 878 KiB for the retained clock marking a GPS time not vouched for across a warm reset: the RAK3112
 /// repeater-bridge-rs232 898,128 bytes keyed against 897,920 before (+208).
-const ESP_BRIDGE_RS232_TARGET: u32 = 878;
+/// Raised from 878 to 879 KiB for keeping a held advert until it is queued and ending the advert
+/// hold only on a mesh step the clock took: the RAK3112 repeater-bridge-rs232 899,072 bytes keyed
+/// (at 878 KiB exactly; local keyed builds come out about 100 bytes under CI's).
+const ESP_BRIDGE_RS232_TARGET: u32 = 879;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
@@ -935,7 +941,10 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 878;
 /// bridge 902,272 bytes keyed.
 /// Raised by 1 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the RAK3112 ESP-NOW bridge 903,328 bytes keyed against 903,120
 /// before (+208).
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 883;
+/// Raised from 883 to 884 KiB for keeping a held advert until it is queued and ending the advert
+/// hold only on a mesh step the clock took: the RAK3112 ESP-NOW bridge 904,112 bytes keyed (80
+/// bytes under 883 KiB, less than local keyed builds come out under CI's).
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 884;
 /// Raised again from 879 to 881 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 ESP-NOW bridge 901,200 bytes (880.1 KiB) keyed.
 /// Warn target (KiB) of the T-Deck companion (feature `tdeck-ui`, no OTA hotspot, no WiFi): the
 /// first build measured 863.6 KiB (884,352 bytes): the companion without the WiFi driver blobs
