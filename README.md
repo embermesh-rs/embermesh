@@ -105,8 +105,8 @@ Espressif toolchain; `cargo xtask build all --no-esp` skips them
    cargo xtask build all
    ```
 
-   This works on Linux and Windows ([what Windows needs](docs/building.md#windows); flashing from
-   Windows is not tested on hardware yet). Images are written to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). `cargo xtask list` shows every board, role and image;
+   This works on Linux and Windows ([what Windows needs](docs/building.md#windows); on
+   Windows only a Heltec T1 has been tested so far). Images are written to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). `cargo xtask list` shows every board, role and image;
    `cargo xtask build <board> <role>` builds one, for example `cargo xtask build xiao repeater`.
 2. **Flash.** For an nRF52840 board, run
    `cargo xtask flash <board> <role> --serial <SERIAL>`. `--serial` is required: it is the board's

@@ -98,7 +98,7 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   ~/export-esp.sh`). xtask removes the Espressif environment before it builds `fw-nrf`, so sourcing
   the file does no harm to nRF builds.
 - `cargo xtask` also runs on Windows (`x86_64-pc-windows-msvc`; needs the MSVC build tools, LLVM and
-  Python 3, see `docs/building.md`). Flashing from Windows is not tested on hardware yet. Everything
+  Python 3, see `docs/building.md`). Tested on Windows with a Heltec T1 only; the other boards, and `restore` and `recover`, are not. Everything
   that differs between the systems is in `xtask/src/platform/`: keep `cfg(windows)` and `cfg(unix)`
   out of the other modules (tests excepted). When you change it, also run
   `cargo clippy --locked --no-deps -p xtask --all-targets --target x86_64-pc-windows-gnu -- -D warnings`

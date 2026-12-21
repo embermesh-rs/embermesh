@@ -114,8 +114,9 @@ To do it by hand, follow the steps below.
 
 ### Windows
 
-`cargo xtask` runs on Windows with the same commands and the same checks. **It has not been tested with
-a board on Windows yet**: back up first, and use Linux or the [web flasher](#web-flasher) if you
+`cargo xtask` runs on Windows with the same commands and the same checks. **On Windows it
+has only been tested with a Heltec T1 so far**, not with the other boards, the nRF54L15 or the ESP32-S3,
+and not `restore` or `recover`: back up first, and use Linux or the [web flasher](#web-flasher) if you
 cannot risk the node. What to install: [building.md](building.md#windows).
 
 - Boards are still chosen by `--serial` only, never by a COM port or drive letter. Windows has no
@@ -894,7 +895,7 @@ in `fw-esp/out/`.
   `esptool` 5 or newer. `esptool` clears the chip's download-mode flag before every reset that xtask
   makes, so a flashed or backed-up board starts its firmware instead of the ROM loader. The commands
   stop early with an install hint if either tool is missing or too old.
-- Linux, or [Windows](#windows) (not tested with a board yet), with the board plugged in over USB.
+- Linux, or [Windows](#windows) (not tested with an ESP32-S3 board yet), with the board plugged in over USB.
 - The board's MAC address, for `--serial`.
 
 ### Find the board
