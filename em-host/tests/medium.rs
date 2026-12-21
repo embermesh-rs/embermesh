@@ -348,3 +348,135 @@ fn packet_score_follows_upstream() {
     );
     assert_eq!(r.packet_score(30.0, 0), 1.0);
 }
+
+/// `n` bare radios with open gates, every pair linked both ways.
+fn radios(
+    clock: &em_host::SimClock,
+    n: usize,
+) -> (em_host::medium::MediumRef, Vec<em_host::SimRadio>) {
+    let medium = em_host::Medium::new_ref(clock.clone(), 1);
+    let radios: Vec<_> = (0..n).map(|_| em_host::SimRadio::attach(&medium)).collect();
+    for r in &radios {
+        open_gate(r);
+        for o in &radios {
+            if r.id() != o.id() {
+                medium.borrow_mut().set_link(r.id(), o.id(), good());
+            }
+        }
+    }
+    (medium, radios)
+}
+
+#[test]
+fn reception_ends_are_counted_on_the_nodes_clock() {
+    use em_host::medium::{LinkParams, WAKE_RX};
+    use meshcore::radio::Radio;
+    // The nodes' clock wraps during the first frame.
+    let clock = em_host::SimClock::new(u32::MAX - 5);
+    let (medium, mut r) = radios(&clock, 2);
+    let (a, b) = (r[0].id(), r[1].id());
+    assert_eq!((r[1].rx_end_seq(), r[1].last_rx_end_ms()), (0, 0));
+
+    let mut end = 0;
+    let mut send = |r: &mut Vec<em_host::SimRadio>| {
+        r[0].start_send_raw(&[1; 10]).unwrap();
+        end += airtime(10);
+        // Collected late: the stamp is the frame's end, not the time it was noticed.
+        clock.advance_to(end + 3);
+        medium.borrow_mut().finish_due();
+        let at = clock.wrap(end);
+        end += 3;
+        at
+    };
+    let at = send(&mut r);
+    assert_eq!((r[1].rx_end_seq(), r[1].last_rx_end_ms()), (1, at));
+    assert_eq!(at, airtime(10) as u32 - 6, "wrapped");
+    // The sender received nothing.
+    assert_eq!((r[0].rx_end_seq(), r[0].last_rx_end_ms()), (0, 0));
+
+    // A frame with a CRC error ends a reception, and wakes the node.
+    medium.borrow_mut().take_wake(b);
+    medium.borrow_mut().set_corrupt(a, b, 1.0);
+    let at = send(&mut r);
+    assert_eq!((r[1].rx_end_seq(), r[1].last_rx_end_ms()), (2, at));
+    assert_eq!(medium.borrow_mut().take_wake(b), WAKE_RX);
+
+    // One the link lost does not.
+    medium.borrow_mut().set_corrupt(a, b, 0.0);
+    medium.borrow_mut().set_link(
+        a,
+        b,
+        LinkParams {
+            loss: 1.0,
+            ..good()
+        },
+    );
+    send(&mut r);
+    assert_eq!((r[1].rx_end_seq(), r[1].last_rx_end_ms()), (2, at));
+
+    // A reboot starts afresh.
+    medium.borrow_mut().reset_radio(b);
+    assert_eq!((r[1].rx_end_seq(), r[1].last_rx_end_ms()), (0, 0));
+}
+
+#[test]
+fn a_send_without_lbt_skips_the_check_but_not_a_reception() {
+    use meshcore::radio::{Radio, TxStartError};
+    let clock = em_host::SimClock::new(0);
+    let (medium, mut r) = radios(&clock, 2);
+    let b = r[1].id();
+    medium.borrow_mut().set_cad_jammed(b, true);
+    assert!(!r[1].is_receiving(), "nothing it could receive");
+    r[1].start_send_raw(&[2; 10]).unwrap();
+    assert_eq!(r[1].take_send_outcome(), Some(TxOutcome::LbtRefused));
+
+    // A frame arriving refuses both.
+    r[0].start_send_raw(&[1; 10]).unwrap();
+    clock.advance_to(1);
+    r[1].start_send_raw_no_lbt(&[2; 10]).unwrap();
+    assert_eq!(r[1].take_send_outcome(), Some(TxOutcome::LbtRefused));
+
+    clock.advance_to(airtime(10));
+    medium.borrow_mut().finish_due();
+    r[1].start_send_raw_no_lbt(&[2; 10]).unwrap();
+    assert!(r[1].is_tx_active());
+    assert_eq!(medium.borrow().air_log().len(), 2);
+
+    // The transmit gate still applies.
+    let mut c = em_host::SimRadio::attach(&medium);
+    assert_eq!(c.start_send_raw_no_lbt(&[3]), Err(TxStartError::Blocked));
+}
+
+#[test]
+fn starts_within_one_slot_overlap_when_the_cad_window_is_on() {
+    use meshcore::radio::Radio;
+    for (window, delay, overlap) in [(false, 1, false), (true, 0, true), (true, 1, true)] {
+        let clock = em_host::SimClock::new(0);
+        let (medium, mut r) = radios(&clock, 3);
+        medium.borrow_mut().cad_window = window;
+        // SF8 at 62.5 kHz: 4 symbols of 4.096 ms plus 3 ms.
+        assert_eq!(r[0].lbt_slot_ms(), 20);
+        r[0].start_send_raw(&[1; 30]).unwrap();
+        // `delay` 1: the last millisecond of the slot (without a window, any time is late).
+        clock.advance_to(delay * 19);
+        r[1].start_send_raw(&[2; 30]).unwrap();
+        assert_eq!(r[1].is_tx_active(), overlap, "window {window}, {delay}");
+        // From one slot on, the first frame is noticed.
+        clock.advance_to(20);
+        assert!(r[2].is_receiving());
+        r[2].start_send_raw(&[3; 30]).unwrap();
+        assert_eq!(r[2].take_send_outcome(), Some(TxOutcome::LbtRefused));
+
+        clock.advance_to(5000);
+        medium.borrow_mut().finish_due();
+        let fate = if overlap {
+            Fate::Collided
+        } else {
+            Fate::Delivered
+        };
+        let log = medium.borrow().air_log().to_vec();
+        assert!(fates(&log, 0).contains(&(r[2].id(), fate)));
+        // Both collided frames end as receptions with an error.
+        assert_eq!(r[2].rx_end_seq(), log.len() as u32);
+    }
+}
