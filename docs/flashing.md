@@ -100,8 +100,12 @@ It checks the UF2 file, does the 1200-baud touch if needed, waits for the drive,
 reports the same serial, mounts it with `udisksctl` if needed (it needs `lsblk`, `stty` and
 `udisksctl`), checks the bootloader's `INFO_UF2.TXT` as `backup` does (a Model or Board-ID of
 another board is refused; one it does not know needs `--allow-unknown-bootloader`), copies the file and waits for the board to restart. If no EmberMesh USB port comes
-back within 60 seconds it only warns, since bring-up images may not enumerate. It needs the `.uf2`
-in `fw-nrf/out/` first. For the nRF54L15 the same command runs `elf-guard.py` and
+back within 60 seconds it only warns, since bring-up images may not enumerate. If the
+image is not built yet, `flash` builds it first; a failed build stops before the board is touched. An
+image that is already in the output folder is used as it is, and `flash` prints its age: after a
+`git pull` add `--build` to rebuild it. A missing ESP32-S3 image is only built by itself when
+`EM_OTA_PUBKEY` is set, because without a key it accepts unsigned updates from anyone in range;
+`--build` builds it anyway. For the nRF54L15 the same command runs `elf-guard.py` and
 `tools/nrf54-flash.sh` (see [XIAO nRF54L15](#xiao-nrf54l15-swd)); back up first.
 
 To do it by hand, follow the steps below.
@@ -286,7 +290,8 @@ The commands need `git` and, on Linux, `lsblk`, `stty` and `udisksctl` (the same
 data back by copying a UF2 file. The identity and settings are data, and on the XIAO, SenseCAP Solar Node P1 and T-Echo
 the contacts live in the external flash, which a UF2 cannot reach at all. `maint` is a small app
 that reads and writes these areas over USB. The tool flashes it for you, then puts an app back.
-Build it once per board before you use the commands (`cargo xtask build all` builds it too):
+If it is not built yet, the commands build it first (`--app <role>` builds that role's image too). One
+that is there is used, and its age is printed. To rebuild it, for example after a `git pull`:
 
 ```sh
 cargo xtask build xiao maint

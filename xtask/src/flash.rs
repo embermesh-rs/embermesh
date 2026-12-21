@@ -176,17 +176,35 @@ pub fn valid_probe(s: &str) -> bool {
     }
 }
 
-/// Flashes `args.image` from `out_dir`.
-pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
-    let out_dir = root.join("fw-nrf/out");
-    let img = args.image;
-    let stem = img.stem(args.dev);
-    let esp = FlashOpts {
-        erase_data: args.erase_data,
-        backup: args.backup.as_deref(),
-        port: args.port.as_deref(),
+/// The built file `flash` writes for `args`: the UF2 (nRF52840) or the ELF.
+pub(crate) fn image_path(root: &Path, args: &FlashArgs) -> PathBuf {
+    let mut name = args.image.stem(args.dev);
+    for (on, suffix) in [
+        (args.settings_probe, crate::image::SETTINGS_PROBE_SUFFIX),
+        (args.ota_bench, crate::image::OTA_BENCH_SUFFIX),
+        (args.dmg_test, "-dmg-test"),
+        (args.crypto_v2, crate::image::CRYPTO_V2_SUFFIX),
+    ] {
+        if on {
+            name.push_str(suffix);
+        }
+    }
+    let (out, ext) = match args.image.chip {
+        Chip::Esp32s3 => ("fw-esp/out", "elf"),
+        Chip::Nrf54l15 => ("fw-nrf/out", "elf"),
+        Chip::Nrf52840 => ("fw-nrf/out", "uf2"),
     };
-    esp.check_board(img.board)?;
+    root.join(out).join(format!("{name}.{ext}"))
+}
+
+/// The refusals of [`flash`] that need neither the image nor the board.
+///
+/// # Errors
+///
+/// The wipe image, an option of another chip, or a missing or malformed `--serial`.
+pub(crate) fn precheck(args: &FlashArgs) -> Result<()> {
+    let img = args.image;
+    esp_opts(args).check_board(img.board)?;
     if img.role == Role::Wipe {
         // The wipe image erases the node's identity, contacts and bonds the moment it boots, with
         // no backup and no question. It is for the web flasher, which takes a backup first.
@@ -196,18 +214,45 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
             img.bin
         )));
     }
+    crate::backup::require_probe_serial(img.board, args.serial.as_deref())?;
+    let Some(serial) = args.serial.as_deref() else {
+        return Ok(());
+    };
+    match img.chip {
+        Chip::Esp32s3 => crate::backup::esp32s3::mac_arg(serial).map(|_| ()),
+        Chip::Nrf54l15 if !valid_probe(serial) => Err(Error::from(format!(
+            "`{serial}` is not a probe selector; want VID:PID:SERIAL (hex:hex:alphanumeric)"
+        ))),
+        Chip::Nrf52840 if !valid_serial(serial) => {
+            Err(Error::from(format!("`{serial}` is not a board serial")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The options only the ESP32-S3 has.
+fn esp_opts(args: &FlashArgs) -> FlashOpts<'_> {
+    FlashOpts {
+        erase_data: args.erase_data,
+        backup: args.backup.as_deref(),
+        port: args.port.as_deref(),
+    }
+}
+
+/// Flashes the built file of `args.image`.
+pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
+    precheck(args)?;
+    let img = args.image;
+    let file = image_path(root, args);
     match img.chip {
         Chip::Esp32s3 => {
-            let mut name = stem.clone();
             if args.settings_probe {
                 println!("    {}", crate::image::SETTINGS_PROBE_WARNING);
-                name.push_str(crate::image::SETTINGS_PROBE_SUFFIX);
             }
             if args.ota_bench {
                 println!("    {}", crate::image::OTA_BENCH_WARNING);
-                name.push_str(crate::image::OTA_BENCH_SUFFIX);
             }
-            let elf = root.join("fw-esp/out").join(format!("{name}.elf"));
+            let elf = file;
             if !elf.is_file() {
                 return Err(Error::from(format!(
                     "{} not found; run `cargo xtask build {} {}{}` first",
@@ -223,11 +268,16 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
                     }
                 )));
             }
-            crate::backup::flash_elf(root, img.board, &elf, args.serial.as_deref(), &esp)
+            crate::backup::flash_elf(
+                root,
+                img.board,
+                &elf,
+                args.serial.as_deref(),
+                &esp_opts(args),
+            )
         }
         Chip::Nrf54l15 => {
-            crate::backup::require_probe_serial(img.board, args.serial.as_deref())?;
-            let elf = out_dir.join(format!("{stem}.elf"));
+            let elf = file;
             if !elf.is_file() {
                 return Err(Error::from(format!(
                     "{} not found; run `cargo xtask build {} {}{}` first",
@@ -235,13 +285,6 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
                     img.board,
                     img.role,
                     if args.dev { " --dev" } else { "" }
-                )));
-            }
-            if let Some(probe) = &args.serial
-                && !valid_probe(probe)
-            {
-                return Err(Error::from(format!(
-                    "`{probe}` is not a probe selector; want VID:PID:SERIAL (hex:hex:alphanumeric)"
                 )));
             }
             crate::backup::flash_elf(
@@ -253,19 +296,15 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
             )
         }
         Chip::Nrf52840 => {
-            let mut name = stem.clone();
             if args.dmg_test {
                 println!(
                     "    BENCH IMAGE (dmg-test): it corrupts received frames; never flash it to a node in use"
                 );
-                name.push_str("-dmg-test");
             }
             if args.crypto_v2 {
                 println!("    {}", crate::image::CRYPTO_V2_WARNING);
-                name.push_str(crate::image::CRYPTO_V2_SUFFIX);
             }
-            name.push_str(".uf2");
-            flash_uf2(root, &out_dir.join(name), img.base, args)
+            flash_uf2(root, &file, img.base, args)
         }
     }
 }
@@ -660,6 +699,7 @@ mod tests {
                 settings_probe: false,
                 ota_bench: false,
                 allow_unknown_bootloader: false,
+                build: false,
             };
             // Refused before the (missing) image or the serial is looked at.
             let e = flash(Path::new("/nonexistent-root"), &args)
@@ -683,6 +723,7 @@ mod tests {
             settings_probe: false,
             ota_bench: false,
             allow_unknown_bootloader: false,
+            build: false,
         };
         // Refused before the (missing) image is even looked for.
         let e = flash(
