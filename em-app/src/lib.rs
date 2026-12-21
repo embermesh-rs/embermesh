@@ -22,6 +22,19 @@
 
 #[cfg(test)]
 extern crate std;
+
+/// Serialises the tests that touch the GPS guard's statics (the shared guard and the retained
+/// clock's copy of its state), which the test harness would otherwise run in parallel.
+#[cfg(test)]
+pub(crate) static TEST_STATICS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes [`TEST_STATICS`], whether or not a test that held it panicked.
+#[cfg(test)]
+pub(crate) fn lock_statics() -> std::sync::MutexGuard<'static, ()> {
+    TEST_STATICS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 // The UI bridge keeps its history on the heap.
 #[cfg(any(test, feature = "ui"))]
 extern crate alloc;

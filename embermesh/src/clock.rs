@@ -23,6 +23,11 @@ pub trait RtcSink {
     /// Persists `t` (UNIX seconds). Called after every accepted set that steps the clock, not
     /// for one that slews it back.
     fn write(&mut self, t: u32);
+
+    /// Told the source of every accepted set, stepped or slewed, before [`write`](Self::write)
+    /// if that is called. The firmware's retained clock uses it to learn that the clock was set
+    /// by hand. Does nothing by default.
+    fn note_source(&mut self, _src: TimeSource) {}
 }
 
 /// Placeholder sink type for a [`WallClock`] without hardware RTC.
@@ -197,8 +202,11 @@ impl<M: MillisClock, S: RtcSink> RtcClock for WallClock<M, S> {
             return Err(ClockError::BackwardStep);
         }
         self.slew.set(slew);
-        if !slewing && let Some(sink) = self.sink.as_mut() {
-            sink.write(t);
+        if let Some(sink) = self.sink.as_mut() {
+            sink.note_source(src);
+            if !slewing {
+                sink.write(t);
+            }
         }
         Ok(())
     }
@@ -456,6 +464,33 @@ mod tests {
         // The true time, still behind the time shown, restarts the slew from the time shown.
         c.set(10_000, TimeSource::Manual).unwrap();
         assert_eq!((c.now(), c.slew_remaining_ms()), (10_501, 501_000));
+    }
+
+    #[test]
+    fn the_sink_hears_the_source_of_every_accepted_set() {
+        struct Src<'a>(&'a Cell<Option<TimeSource>>, &'a Cell<u32>);
+        impl RtcSink for Src<'_> {
+            fn write(&mut self, _t: u32) {
+                self.1.set(self.1.get() + 1);
+            }
+            fn note_source(&mut self, src: TimeSource) {
+                self.0.set(Some(src));
+            }
+        }
+        let ms = Cell::new(0);
+        let (src, writes) = (Cell::new(None), Cell::new(0));
+        let mut c = WallClock::with_sink(Ms(&ms), Src(&src, &writes), 0);
+        c.set(10_000, TimeSource::Gps).unwrap();
+        assert_eq!((src.get(), writes.get()), (Some(TimeSource::Gps), 1));
+        // A slew is not written, but its source is told.
+        c.set(9_000, TimeSource::Manual).unwrap();
+        assert_eq!((src.get(), writes.get()), (Some(TimeSource::Manual), 1));
+        // A refused set tells nothing.
+        assert_eq!(
+            c.set(8_000, TimeSource::MeshConsensus),
+            Err(ClockError::BackwardStep)
+        );
+        assert_eq!(src.get(), Some(TimeSource::Manual));
     }
 
     #[test]

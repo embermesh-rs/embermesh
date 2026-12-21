@@ -594,7 +594,10 @@ against ZephCore built with the guard. Stock MeshCore has nothing like it.
   floor years ahead. This holds with `gps guard off` too; no CLI reply changes. The state
   survives a warm reset: the retained clock block marks such a time (another magic word), and
   after the reset the clock comes back to it but it still anchors nothing, automatic adverts stay
-  held, and it waits to be confirmed as before. A block from an older image has no mark and is
+  held, and it waits to be confirmed as before. The mark is kept from the moment the clock is
+  restored, so a second reset during boot does not lose it. An image without a GPS (a KISS image,
+  a board whose GPS is not fitted) given a marked block does not trust that time either, and
+  keeps the mark until the clock is set by hand. A block from an older image has no mark and is
   trusted as that image trusted it; an older image given a marked block does not restore the
   clock at all (it boots unset).
 - **The drift is also counted from a fixed point.** ZephCore restarts the 5 s plus 100 ppm budget

@@ -677,7 +677,9 @@ const ESP_BASE: u32 = 0x10000;
 /// The RAK3112 companion has the same features (BLE, the OTA hotspot and the companion's WiFi: both
 /// boards have the 8 MB PSRAM), so it shares this target: its first build measured 1,265,808 bytes
 /// (1236 KiB) with the CI stand-in key, 1,277,088 bytes with the battery reading's shared code.
-const ESP_COMPANION_TARGET: u32 = 1248;
+/// Raised from 1248 to 1249 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the XIAO ESP32-S3 companion 1,278,128 bytes keyed
+/// against 1,277,840 before (+288), the RAK3112's 1,278,208 against 1,277,920.
+const ESP_COMPANION_TARGET: u32 = 1249;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
 // larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
@@ -911,7 +913,9 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 878;
 /// Raised by 1 KiB for ZephCore 1.18.3's clock slew (the slewing wall clock, the retained slew lead and the time-source rules, about 0.6 KiB): measured keyed (`EM_OTA_PUBKEY` set), the RAK3112 ESP-NOW bridge 899,408 bytes.
 /// Raised by 1 KiB for the unmountable-storage boot warning (about 0.2 KiB): the RAK3112 ESP-NOW
 /// bridge 902,272 bytes keyed.
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 882;
+/// Raised by 1 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the RAK3112 ESP-NOW bridge 903,328 bytes keyed against 903,120
+/// before (+208).
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 883;
 /// Raised again from 879 to 881 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 ESP-NOW bridge 901,200 bytes (880.1 KiB) keyed.
 /// Warn target (KiB) of the T-Deck companion (feature `tdeck-ui`, no OTA hotspot, no WiFi): the
 /// first build measured 863.6 KiB (884,352 bytes): the companion without the WiFi driver blobs
@@ -989,13 +993,18 @@ const ESP_TDECK_TARGET: u32 = 2099;
 const TBEAM_1W_COMPANION_TARGET: u32 = 1261;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.
-const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 877;
+/// Raised from 877 to 878 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the repeater 898,112 bytes keyed against 897,920 (+192).
+const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 878;
 /// Warn target (KiB) of the T-Beam 1W sensor (light sleep): measured 461,952 bytes (451.1 KiB).
-const TBEAM_1W_SENSOR_SLEEP_TARGET: u32 = 452;
+/// Raised from 452 to 453 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): 463,024 bytes keyed against 462,832 (+192).
+const TBEAM_1W_SENSOR_SLEEP_TARGET: u32 = 453;
 /// Warn target (KiB) of the T-Beam 1W KISS modem: measured 308,320 bytes (301.1 KiB).
 const TBEAM_1W_TARGET: u32 = 302;
 /// Warn target (KiB) of the T-Beam 1W observer: measured 1,029,216 bytes (1005.1 KiB).
-const TBEAM_1W_OBSERVER_TARGET: u32 = 1006;
+/// Raised from 1006 to 1007 KiB for the retained clock's unvouched GPS time marking in the shared
+/// clock code: CI measured 1,030,240 bytes at the warm-reset marking (96 bytes over), and keeping
+/// the mark through boot adds 192 (1,030,320 against 1,030,128 locally, keyed).
+const TBEAM_1W_OBSERVER_TARGET: u32 = 1007;
 /// Warn target (KiB) of the T-Beam 1W uplink repeater and room server: measured the repeater
 /// 1,162,592 bytes (1135.3 KiB), which sets it, the room server 1,143,376. Raised 1 KiB for the
 /// GPS vouch's majority and tenure checks and the GPS signing ceiling (+32 bytes, the keyed

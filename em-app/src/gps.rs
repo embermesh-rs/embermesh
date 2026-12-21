@@ -34,6 +34,7 @@ use embermesh::gps::guard::{
 use embermesh::gps::nmea::{Nmea, Solution, Solver};
 pub use embermesh::gps::{GpsFix, GpsLink, GpsState, MIN_GPS_UTC};
 use embermesh::role::MeshEvent;
+use meshcore::time::TimeSource;
 
 use crate::Cs;
 use crate::signals::MESH;
@@ -534,10 +535,42 @@ fn sync_unvouched(s: &Shared) {
     UNVOUCHED.store(!s.guard.is_time_vouched(), Ordering::Relaxed);
 }
 
+/// The clock holds a time restored at boot from a retained block marked not vouched for, and no
+/// guard holds that state for it: set by `crate::clock::restore_slew` before it sets the clock,
+/// so the retained block it rewrites keeps the mark. `crate::clock::trust_restored` hands it to
+/// the board's guard, if there is one; without a guard it stays until the clock is set by hand
+/// ([`note_clock_source`]). It is apart from [`UNVOUCHED`] because the boot code renews that from
+/// a guard that does not know the restored state yet (`sync_unvouched`).
+static RESTORED_UNVOUCHED: AtomicBool = AtomicBool::new(false);
+
 /// The clock holds a GPS time set on an unset clock that is not vouched for yet (or is about to:
-/// see `guard_judge_time`). Lock-free, for the retained clock (`crate::clock::encode_now`).
+/// see `guard_judge_time`), or restored from a block marked so ([`RESTORED_UNVOUCHED`]).
+/// Lock-free, for the retained clock (`crate::clock::encode_now`).
 pub fn time_unvouched() -> bool {
-    UNVOUCHED.load(Ordering::Relaxed)
+    UNVOUCHED.load(Ordering::Relaxed) || RESTORED_UNVOUCHED.load(Ordering::Relaxed)
+}
+
+/// Records whether the time restored at boot is vouched for ([`RESTORED_UNVOUCHED`]).
+pub(crate) fn set_restored_unvouched(unvouched: bool) {
+    RESTORED_UNVOUCHED.store(unvouched, Ordering::Relaxed);
+}
+
+/// Hands an unvouched restored time to the board's guard: the guard holds it from now on, and
+/// [`UNVOUCHED`] with it, before the restored mark is dropped, so [`time_unvouched`] never reads
+/// false in between.
+pub(crate) fn hand_restored_to_guard(g: &dyn GpsLink) {
+    g.with_guard(&mut GpsGuard::mark_unvouched);
+    UNVOUCHED.store(true, Ordering::Relaxed);
+    set_restored_unvouched(false);
+}
+
+/// The wall clock accepted a set from `src` (`crate::clock::RetainedSink`). A set by hand (the
+/// CLI's `time` or `clock sync`, the app) vouches for the time, so it ends an unvouched restored
+/// time that no guard holds. Other sources leave it, as they leave a guard's.
+pub(crate) fn note_clock_source(src: TimeSource) {
+    if src == TimeSource::Manual {
+        set_restored_unvouched(false);
+    }
 }
 
 fn ms() -> u32 {
@@ -1505,9 +1538,11 @@ mod tests {
 
     #[test]
     fn the_handle_reports_what_the_core_published() {
-        // The statics are shared: this is the only test that touches them.
+        // The statics are shared with the retained clock's tests (`crate::clock`).
+        let _statics = crate::lock_statics();
         let h = GpsHandle;
         with(|s| *s = Shared::new());
+        set_restored_unvouched(false);
         assert!(!h.available());
         assert_eq!(state(), GpsState::default());
         mark_present();

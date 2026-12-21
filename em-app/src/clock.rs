@@ -3,7 +3,6 @@
 
 use embermesh::clock::{RtcSink, WallClock};
 use embermesh::gps::GpsLink;
-use embermesh::gps::guard::GpsGuard;
 use embermesh::role::Role;
 use meshcore::time::{MillisClock, RtcClock, TimeSource};
 
@@ -161,13 +160,19 @@ pub fn restore_slew<M: MillisClock, S: RtcSink>(
     build_epoch: u32,
 ) -> Option<Restored> {
     let vouched = decode_vouched(words)?.1;
+    // Before the clock is set: setting it rewrites the retained block (`encode_now`), which must
+    // keep the mark, or a reset before `trust_restored` would trust the time.
+    crate::gps::set_restored_unvouched(!vouched);
     let shown = restore(wall, words)?;
     let target = decode_lead(lead_word, shown)
         .and_then(|lead| shown.checked_sub(lead))
         .filter(|&t| t >= build_epoch && t >= MIN_VALID_TIME);
     if let Some(t) = target {
-        // A set below the time shown slews; it cannot be refused.
+        // A set below the time shown slews; it cannot be refused. It is a `Manual` set, which
+        // the sink takes as a set by hand that vouches for the time: put the mark back (a slew
+        // writes no block, so none was written without it).
         wall.set(t, TimeSource::Manual).ok()?;
+        crate::gps::set_restored_unvouched(!vouched);
     }
     Some(Restored {
         shown,
@@ -181,7 +186,8 @@ pub fn restore_slew<M: MillisClock, S: RtcSink>(
 /// ([`Role::trust_clock`], [`Role::trust_clock_slewing`] while a slew resumes). One that is not
 /// anchors nothing: the board's GPS guard (`gps`) is told the clock holds an unvouched time
 /// again, so the roles keep holding their automatic adverts and the time waits to be vouched
-/// for, as before the reset. Returns whether the role trusted it.
+/// for, as before the reset. Without a guard (no GPS, or a KISS image) the retained clock keeps
+/// it marked until the clock is set by hand. Returns whether the role trusted it.
 pub fn trust_restored<R: Role>(
     role: &mut R,
     gps: Option<&dyn GpsLink>,
@@ -190,8 +196,9 @@ pub fn trust_restored<R: Role>(
     now_ms: u32,
 ) -> bool {
     if !r.vouched {
-        if let Some(g) = gps {
-            g.with_guard(&mut GpsGuard::mark_unvouched);
+        match gps {
+            Some(g) => crate::gps::hand_restored_to_guard(g),
+            None => crate::gps::set_restored_unvouched(true),
         }
         return false;
     }
@@ -225,11 +232,15 @@ impl RtcSink for RetainedSink {
     fn write(&mut self, t: u32) {
         (self.store)(t);
     }
+    fn note_source(&mut self, src: TimeSource) {
+        crate::gps::note_clock_source(src);
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use embermesh::gps::guard::GpsGuard;
 
     /// A role that records what it was told to trust.
     #[derive(Default)]
@@ -277,6 +288,8 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_vouched_for_restored_time_is_trusted() {
+        // `restore_slew` records the block's mark in the GPS statics.
+        let _statics = crate::lock_statics();
         let t = 1_800_000_000;
         let ms = core::cell::Cell::new(0);
         let kept = core::cell::Cell::new(0);
@@ -300,6 +313,137 @@ pub(crate) mod tests {
             restore_slew(&mut wall, encode_vouched(t, false), 0, 1_790_000_000).expect("restored");
         assert_eq!((r.shown, r.vouched), (t, false));
         assert_eq!(wall.now(), t);
+        crate::gps::set_restored_unvouched(false);
+    }
+
+    /// The retained block of the boot tests below, written as the firmware's store does.
+    static BLOCK: std::sync::Mutex<[u32; 3]> = std::sync::Mutex::new([0; 3]);
+
+    fn store_block(t: u32) {
+        *BLOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = encode_now(t);
+    }
+
+    fn block() -> Option<(u32, bool)> {
+        decode_vouched(
+            *BLOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// A boot's wall clock over the firmware's retained sink, after a power cycle (no guard
+    /// state, no restored mark).
+    fn boot_clock(ms: &core::cell::Cell<u32>) -> WallClock<Ms2<'_>, RetainedSink> {
+        crate::gps::GpsHandle.with_guard(&mut GpsGuard::clock_set_manually);
+        crate::gps::set_restored_unvouched(false);
+        *BLOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = [0; 3];
+        WallClock::with_sink(Ms2(ms), RetainedSink { store: store_block }, 0)
+    }
+
+    /// The block `restore` rewrites while it sets the clock keeps an unvouched mark, before
+    /// `trust_restored` runs, so a reset in between (a watchdog, a brownout, a failed role boot)
+    /// still does not trust the time. With a resumed slew too.
+    #[test]
+    fn restoring_an_unvouched_block_rewrites_it_unvouched() {
+        let _statics = crate::lock_statics();
+        let t = 1_800_000_000;
+        let ms = core::cell::Cell::new(0);
+        for lead in [0, encode_lead(t, 600)] {
+            let mut wall = boot_clock(&ms);
+            let r = restore_slew(&mut wall, encode_vouched(t, false), lead, 1_790_000_000)
+                .expect("restored");
+            assert!(!r.vouched);
+            assert_eq!(block(), Some((t, false)), "lead word {lead:#x}");
+            // The boot code renews the guard's copy from a guard that does not know the restored
+            // state yet (the GPS boot prefs): the mark holds.
+            assert!(crate::gps::GpsHandle.time_vouched());
+            store_block(t + 1);
+            assert_eq!(block(), Some((t + 1, false)));
+        }
+        crate::gps::set_restored_unvouched(false);
+    }
+
+    /// Without a guard (no GPS, a KISS image) the restored time stays unvouched: the role is
+    /// not told to trust it and the block keeps the mark, through other sources' sets, until the
+    /// clock is set by hand.
+    #[test]
+    fn an_unvouched_restored_time_without_a_guard_waits_for_a_set_by_hand() {
+        let _statics = crate::lock_statics();
+        let t = 1_800_000_000;
+        let ms = core::cell::Cell::new(0);
+        let mut wall = boot_clock(&ms);
+        let r =
+            restore_slew(&mut wall, encode_vouched(t, false), 0, 1_790_000_000).expect("restored");
+        let mut role = TrustLog::default();
+        assert!(!trust_restored(&mut role, None, r, t, 0));
+        assert_eq!(role.trusted, None);
+        // `after_step` stores the time shown: still marked.
+        store_block(wall.now());
+        assert_eq!(block(), Some((t, false)));
+        // Neither the mesh nor a GPS time vouches for it here.
+        wall.set(t + 700, TimeSource::MeshConsensus).expect("step");
+        assert_eq!(block(), Some((t + 700, false)));
+        wall.set(t + 800, TimeSource::Gps).expect("step");
+        assert_eq!(block(), Some((t + 800, false)));
+        // A set by hand does, stepped or slewed.
+        wall.set(t + 900, TimeSource::Manual).expect("step");
+        assert_eq!(block(), Some((t + 900, true)));
+        let mut wall = boot_clock(&ms);
+        let r =
+            restore_slew(&mut wall, encode_vouched(t, false), 0, 1_790_000_000).expect("restored");
+        assert!(!trust_restored(&mut TrustLog::default(), None, r, t, 0));
+        wall.set(t - 60, TimeSource::Manual).expect("slew");
+        store_block(wall.now());
+        assert_eq!(block(), Some((t, true)));
+    }
+
+    /// With the board's guard, `trust_restored` hands the mark to it: the block stays marked
+    /// until the guard vouches for the time.
+    #[test]
+    fn an_unvouched_restored_time_is_handed_to_the_guard() {
+        let _statics = crate::lock_statics();
+        let t = 1_800_000_000;
+        let ms = core::cell::Cell::new(0);
+        let mut wall = boot_clock(&ms);
+        let r =
+            restore_slew(&mut wall, encode_vouched(t, false), 0, 1_790_000_000).expect("restored");
+        let mut role = TrustLog::default();
+        let h = crate::gps::GpsHandle;
+        assert!(!trust_restored(&mut role, Some(&h), r, t, 0));
+        assert_eq!(role.trusted, None);
+        assert!(!h.time_vouched());
+        store_block(wall.now());
+        assert_eq!(block(), Some((t, false)));
+        // The guard vouches (here a set by hand): so does the block.
+        h.with_guard(&mut GpsGuard::clock_set_manually);
+        store_block(wall.now());
+        assert_eq!(block(), Some((t, true)));
+    }
+
+    /// A vouched-for block is rewritten vouched for and trusted, with or without a guard.
+    #[test]
+    fn a_vouched_restored_block_stays_vouched() {
+        let _statics = crate::lock_statics();
+        let t = 1_800_000_000;
+        let ms = core::cell::Cell::new(0);
+        let h = crate::gps::GpsHandle;
+        for gps in [None, Some(&h as &dyn GpsLink)] {
+            let mut wall = boot_clock(&ms);
+            // A restored mark left from an earlier boot in this process does not stick.
+            crate::gps::set_restored_unvouched(true);
+            let r = restore_slew(&mut wall, encode(t), 0, 1_790_000_000).expect("restored");
+            assert!(r.vouched);
+            assert_eq!(block(), Some((t, true)));
+            let mut role = TrustLog::default();
+            assert!(trust_restored(&mut role, gps, r, t, 0));
+            assert_eq!(role.trusted, Some((t, None)));
+            store_block(wall.now());
+            assert_eq!(block(), Some((t, true)));
+        }
     }
 
     #[test]
@@ -505,6 +649,8 @@ pub(crate) mod tests {
     /// second repeats) and resumes the slew towards the true time, which the role anchors.
     #[test]
     fn a_reset_during_a_long_slew_resumes_it() {
+        // `restore_slew` records the block's mark in the GPS statics.
+        let _statics = crate::lock_statics();
         let build = 1_790_000_000;
         let true_time = 1_800_000_000;
         let (retained, lead_words) = (core::cell::Cell::new(0), core::cell::Cell::new(0u32));
