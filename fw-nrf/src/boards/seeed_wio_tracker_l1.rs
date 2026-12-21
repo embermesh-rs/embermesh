@@ -9,7 +9,7 @@
 //! disagree, ZephCore is followed (below).
 //!
 //! **Not the Wio Tracker L1 1W** (`L1 Pro 1W`), a different product: its radio and 1 W PA are
-//! powered from P0.14 and it has no RXEN line on P1.08. Its bootloader likely reports the same
+//! powered from P0.14 and it has no RXEN line on P1.08. Its stock bootloader reports the same
 //! identity, so the tools cannot tell the two apart. Do not flash it with these images.
 //!
 //! | function | pin |

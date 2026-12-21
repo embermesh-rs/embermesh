@@ -59,10 +59,10 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   `seeed-wio-tracker-l1` (`wio-l1`): the Seeed Wio Tracker L1 and L1 Pro (nRF52840 with an SX1262,
   an L76KB GPS and 2 MB QSPI flash; features `qspi`, `gps` and `env-sensors`; the RAK4631's role
   set; headless; bootloader id `TRACKER L1`), `untested`. The L1 1W is a different product, not
-  supported: it likely reports the same id, so never flash it. `rak-wismesh-tag` (`wismesh-tag`):
+  supported: its stock bootloader reports the same id, so never flash it. `rak-wismesh-tag` (`wismesh-tag`):
   the RAK WisMesh Tag (nRF52840 with an SX1262 and an AT6558R GPS; feature `gps`; the RAK4631's role
-  set; the OTAFIX bootloader's id is `WisMesh-Tag`, its drive label `RAK4631`; a factory Tag may
-  report the RAK4631's id, which the tools accept with a warning: never flash a Tag as `rak4631`), `untested`.
+  set; the OTAFIX bootloader's id is `WisMesh-Tag`, its drive label `RAK4631`; a factory Tag
+  reports the RAK4631's id, which the tools accept with a warning for both boards: never flash a Tag as `rak4631`), `untested`.
   Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
   `cargo xtask list --json`): `released`, `untested` or `unreleased`. The RAK3112 (the
   module on the RAK3312 core), the T-Deck, the three Heltec WiFi LoRa 32 boards, the Seeed T1000-E, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag and the LilyGo T-Beam 1W are `untested`: they are released and the web flasher offers them,

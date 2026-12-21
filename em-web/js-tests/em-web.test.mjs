@@ -583,7 +583,7 @@ test("checkBootInfo keeps the Wio Tracker L1 and WisMesh Tag ids to their own bo
     throwsCode(() => em.checkBootInfo(board, tag), "E_BOOT_OTHER_BOARD");
   }
   const rak = info("WisBlock RAK4631", "WisBlock-RAK4631-Board");
-  // A factory Tag may carry the RAK4631's bootloader. The unsupported L1 1W is refused by name.
+  // A factory Tag has the RAK4631's bootloader. The unsupported L1 1W is refused by name.
   assert.equal(em.checkBootInfo("rak-wismesh-tag", rak), "match");
   throwsCode(() => em.checkBootInfo("seeed-wio-tracker-l1", rak), "E_BOOT_OTHER_BOARD");
   throwsCode(() => em.checkBootInfo("seeed-wio-tracker-l1", info("", "TRACKER L1 1W")), "E_BOOT_OTHER_BOARD");

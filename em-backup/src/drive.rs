@@ -125,13 +125,13 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 /// TRACKER L1`, Board-ID `TRACKER L1`. It has the XIAO nRF52840's app base and says `Seeed`, but
 /// has no family word: only the whole id `TRACKER L1` is its own, and it is a hard refusal for
 /// every other board. An id that names the XIAO, the Solar Node or the T1000-E is refused for it.
-/// The Wio Tracker L1 1W, which is not supported, likely reports the same id
+/// The Wio Tracker L1 1W, which is not supported, reports the same id with its stock bootloader
 /// ([`shared_bootloader_warning`]).
 ///
 /// `rak-wismesh-tag`: the OTAFIX `wismesh_tag` build reads Model `WisMesh Tag`, Board-ID
 /// `WisMesh-Tag`. Its drive is labelled `RAK4631`, which is not read here. It has no family word
 /// (`rak` is the RAK4631's and RAK3401's). RAK ships its RAK4630-based products with the RAK4631's
-/// bootloader, so a factory Tag may well report `WisBlock-RAK4631-Board`: that id is accepted
+/// bootloader, and a factory Tag reports `WisBlock-RAK4631-Board`: that id is accepted
 /// for the Tag, with a warning ([`shared_bootloader_warning`]). `WisMesh-Tag` is refused for every
 /// other board, and a RAK3401 id for the Tag.
 const NRF52_BOARDS: [&str; 11] = [
@@ -159,7 +159,7 @@ fn family_words(board: &str) -> &'static [&'static str] {
         "heltec-t096" => &["heltec", "t096"],
         "rak3401-1w" | "rak4631" => &["rak"],
         "lilygo-techo" => &["techo", "t-echo", "t_echo", "lilygo"],
-        // The RAK4631's bootloader, which a factory Tag may carry.
+        // The RAK4631's bootloader, which a factory Tag has.
         "rak-wismesh-tag" => &["wisblock-rak4631-board"],
         // The Wio Tracker L1 is named by its whole id only.
         _ => &[],
@@ -247,7 +247,8 @@ fn has_whole_word(text: &str, w: &str) -> bool {
 
 /// A warning for a board whose bootloader may share its identity with another board: the Wio
 /// Tracker L1 (with the unsupported L1 1W), the WisMesh Tag when the drive shows another identity
-/// than its own (the RAK4631's), and the XIAO
+/// than its own (the RAK4631's), the
+/// RAK4631 when the drive shows the identity a factory WisMesh Tag has too, and the XIAO
 /// nRF52840 and the SenseCAP Solar Node P1 when the drive shows the XIAO's identity (the RAK3401
 /// and the RAK4631 are the other pair, and are covered in the docs). A Solar image drives P0.02
 /// (GNSS wakeup) high, which is the XIAO's user button to GND; a XIAO image on a Solar Node drives
@@ -257,8 +258,8 @@ fn has_whole_word(text: &str, w: &str) -> bool {
 pub fn shared_bootloader_warning(board: &str, info: &BootInfo) -> Option<String> {
     if board == "seeed-wio-tracker-l1" {
         return Some(
-            "the Wio Tracker L1 1W is a different product, not supported, and likely reports the \
-             same bootloader identity, so this tool cannot tell which board is attached. Do not \
+            "the Wio Tracker L1 1W is a different product, not supported, and its stock \
+             bootloader reports the same identity, so this tool cannot tell which board is attached. Do not \
              flash an L1 1W with a Wio Tracker L1 image: its radio power and RF switch are wired \
              differently"
                 .into(),
@@ -269,8 +270,20 @@ pub fn shared_bootloader_warning(board: &str, info: &BootInfo) -> Option<String>
         let own = whole_ids(board).iter().any(|w| has_whole_word(&text, w));
         return (!own).then(|| {
             "the drive does not show the WisMesh Tag's own bootloader identity (`WisMesh-Tag`). A \
-             Tag may carry the RAK4631's bootloader, so this tool cannot tell a Tag from a RAK4631. \
+             factory Tag has the RAK4631's bootloader, so this tool cannot tell a Tag from a RAK4631. \
              Make sure the attached board really is a WisMesh Tag, and that --serial is its serial"
+                .into()
+        });
+    }
+    if board == "rak4631" {
+        let text = format!("{} {}", info.model, info.board_id).to_ascii_lowercase();
+        let stock = family_words("rak-wismesh-tag")
+            .iter()
+            .any(|w| has_word(&text, w));
+        return stock.then(|| {
+            "a factory RAK WisMesh Tag shows this same bootloader identity, so this tool cannot tell \
+             a RAK4631 from a Tag. Never flash a Tag with a RAK4631 image: use `wismesh-tag`. Make \
+             sure the attached board really is a RAK4631, and that --serial is its serial"
                 .into()
         });
     }
@@ -816,7 +829,7 @@ mod tests {
                 }
             }
         }
-        // A Tag may carry the RAK4631's bootloader: accepted, with a warning. Never for the L1.
+        // A factory Tag has the RAK4631's bootloader: accepted, with a warning. Never for the L1.
         for (model, id) in [
             ("WisBlock RAK4631", "WisBlock-RAK4631-Board"),
             ("", "WisBlock-RAK4631-Board"),
@@ -830,8 +843,19 @@ mod tests {
         let w = shared_bootloader_warning(TAG, &info("WisBlock RAK4631", "WisBlock-RAK4631-Board"))
             .unwrap();
         assert!(w.contains("RAK4631") && w.contains("WisMesh Tag"), "{w}");
-        // An id that names the unsupported 1W is refused for the L1.
-        for id in ["TRACKER L1 1W", "TRACKER L1-1W", "Seeed Tracker L1 Pro 1W"] {
+        // The RAK4631 gets the reverse warning on that identity only.
+        let stock = info("WisBlock RAK4631", "WisBlock-RAK4631-Board");
+        let w = shared_bootloader_warning("rak4631", &stock).unwrap();
+        assert!(w.contains("WisMesh Tag"), "{w}");
+        assert!(shared_bootloader_warning("rak4631", &info("RAK4631", "RAK4631-R")).is_none());
+        // An id that names the unsupported 1W is refused for the L1 (the last one is what an
+        // upgraded 1W reports).
+        for id in [
+            "TRACKER L1 1W",
+            "TRACKER L1-1W",
+            "Seeed Tracker L1 Pro 1W",
+            "nRF52840-WioTracker-L1-Pro-1W",
+        ] {
             let e = check_boot_info(&info("Seeed TRACKER L1", id), L1).unwrap_err();
             assert_eq!(e.kind(), ErrorKind::OtherBoard, "{id}");
         }
