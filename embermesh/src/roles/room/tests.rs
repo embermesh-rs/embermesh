@@ -1881,6 +1881,34 @@ fn a_gps_time_past_the_sign_ceiling_is_not_signed_with() {
     }
 }
 
+#[test]
+fn automatic_adverts_wait_for_a_vouched_gps_time() {
+    let adverts = |r: &Room| {
+        r.air
+            .iter()
+            .filter(|a| parse(&a.1).payload_type() == PAYLOAD_TYPE_ADVERT)
+            .count()
+    };
+    let mut r = Room::new(33);
+    r.board.inner.gps = Some(crate::testkit::FakeGps::unvouched());
+    // The first advert after boot is held, the zero-hop kind.
+    r.run(12_000);
+    assert_eq!(adverts(&r), 0);
+    assert!(r.handler().advert_held && !r.handler().held_flood);
+    // `advert` still sends (on a radio set on purpose).
+    r.role.tx.mark_configured();
+    r.run(1);
+    let out = r.console("advert");
+    assert!(out.contains("-> OK - Advert sent"), "{out:?}");
+    r.run(2_000);
+    assert_eq!(adverts(&r), 1);
+    // Vouched for: the held advert goes out.
+    crate::gps::note_clock_set(&r.board, meshcore::time::TimeSource::Manual);
+    r.run(1_000);
+    assert_eq!(adverts(&r), 2);
+    assert!(!r.handler().advert_held);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Role escalation, request marks, reflected replies, padding
 // ---------------------------------------------------------------------------------------------

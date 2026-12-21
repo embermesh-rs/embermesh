@@ -2130,6 +2130,45 @@ fn a_gps_time_on_an_unset_clock_leaves_the_replay_floor_until_vouched_for() {
 }
 
 #[test]
+fn automatic_adverts_wait_for_a_vouched_gps_time() {
+    let adverts = |w: &World| {
+        w.frames_from(0, 0)
+            .iter()
+            .filter(|f| World::type_of(&f.2) == PAYLOAD_TYPE_ADVERT)
+            .count()
+    };
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].rig.board.gps = Some(crate::testkit::FakeGps::unvouched());
+    // Neither the first advert after boot nor a flood advert that falls due goes out.
+    w.run(12_000);
+    w.nodes[0].role.zc.inner_mut().next_flood_advert = Some(13_000);
+    w.run(2_000);
+    assert_eq!(adverts(&w), 0);
+    let h = w.nodes[0].role.zc.inner_mut();
+    assert!(h.held_flood, "the flood one is kept");
+    assert!(h.next_flood_advert.is_some_and(|t| t > 14_000), "re-armed");
+    // `advert` still sends, with its usual reply.
+    let out = console(&mut w, 0, "advert");
+    assert!(out.contains("-> OK - Advert sent"), "{out:?}");
+    w.run(2_000);
+    assert_eq!(adverts(&w), 1);
+    // Set by hand: vouched for, and the held advert goes out at once, as a flood.
+    crate::gps::note_clock_set(&w.nodes[0].rig.board, meshcore::time::TimeSource::Manual);
+    let t = w.t;
+    w.run(1_000);
+    let f = w.frames_from(0, t);
+    assert_eq!(f.len(), 1, "one held advert");
+    let p = parse(&f[0].2);
+    assert_eq!(p.payload_type(), PAYLOAD_TYPE_ADVERT);
+    assert!(p.is_route_flood());
+    assert!(!w.nodes[0].role.zc.inner_mut().advert_held);
+    // The timers send again.
+    w.nodes[0].role.zc.inner_mut().next_flood_advert = Some(w.t + 10);
+    w.run(1_000);
+    assert_eq!(adverts(&w), 3);
+}
+
+#[test]
 fn gps_commands_reach_the_receiver() {
     use crate::cli::{GpsInfo, GpsState};
     let mut n = Node::new(22);

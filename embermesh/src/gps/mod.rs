@@ -146,6 +146,11 @@ pub trait GpsLink {
     ) -> bool {
         true
     }
+    /// The clock's GPS time is vouched for ([`GpsGuard::is_time_vouched`]); true without a
+    /// guard.
+    fn time_vouched(&self) -> bool {
+        true
+    }
     /// `gps guard accept`: judges the alerted GPS time of the current trusted fix. On
     /// [`AlertAccept::Accepted`] that fix is pending again, [`approved`](GpsFix::approved), for
     /// the role's next [`poll`] to set the clock and record it in the guard.
@@ -179,6 +184,20 @@ pub fn apply_boot_prefs(g: &dyn GpsLink, p: &crate::prefs::NodePrefs, server: bo
             guard.set_reference(p.node_lat, p.node_lon);
         }
     });
+}
+
+/// The clock holds a GPS time set while it was unset that is not vouched for yet (see
+/// [`AppliedFix::vouched`]): a repeater, room server or sensor then holds its automatic adverts.
+/// Only images with a GPS have a guard (feature `gps-guard`); elsewhere this is false.
+#[inline]
+pub fn time_unvouched(board: &dyn crate::board::Board) -> bool {
+    #[cfg(any(test, feature = "gps-guard"))]
+    return board.gps().is_some_and(|g| !g.time_vouched());
+    #[cfg(not(any(test, feature = "gps-guard")))]
+    {
+        let _ = board;
+        false
+    }
 }
 
 /// Someone set the clock by hand (the CLI's `time` or `clock sync`, the app): the GPS guard's
@@ -226,7 +245,8 @@ pub struct AppliedFix {
     /// The clock's GPS time is vouched for (false without `clock`): it was not set on an unset
     /// clock, or since then
     /// a manual set, an accepted alert or the mesh agreed with it. Until then a role keeps it
-    /// out of its replay floor and what it signs, and does not hold off the mesh time sync.
+    /// out of its replay floor and what it signs, sends no automatic advert
+    /// ([`time_unvouched`]), and does not hold off the mesh time sync.
     pub vouched: bool,
 }
 

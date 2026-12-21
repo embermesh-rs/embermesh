@@ -258,6 +258,25 @@ impl<const N: usize> Console for BufConsole<N> {
     }
 }
 
+impl FakeGps {
+    /// A receiver whose guard holds a GPS time it set on an unset clock, not vouched for yet
+    /// (firmware built on 1,790,000,000, the time 1,795,000,000).
+    pub fn unvouched() -> Self {
+        use crate::gps::guard::GpsGuard;
+        let t = 1_795_000_000u32;
+        let mut g = GpsGuard::new(1_790_000_000, 1000);
+        for i in 0..5u32 {
+            g.check_fix(47.5, 19.05, 8, 12, t - 4 + i, i * 1000);
+        }
+        assert!(g.accept_time(t, 0, 4_000), "an unset clock takes it");
+        assert!(!g.is_time_vouched());
+        let f = Self::default();
+        f.available.set(true);
+        *f.guard.borrow_mut() = Some(g);
+        f
+    }
+}
+
 /// A GPS receiver whose answers are set by the test, and which records what it was told.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FakeGps {
@@ -398,6 +417,12 @@ impl crate::gps::GpsLink for FakeGps {
         });
         self.synced.set(taken && vouched);
         vouched
+    }
+    fn time_vouched(&self) -> bool {
+        self.guard
+            .borrow()
+            .as_ref()
+            .is_none_or(crate::gps::guard::GpsGuard::is_time_vouched)
     }
 }
 

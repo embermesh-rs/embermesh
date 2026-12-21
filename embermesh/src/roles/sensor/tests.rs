@@ -2149,6 +2149,36 @@ fn a_path_that_did_not_change_does_not_arm_an_acl_write() {
 }
 
 #[test]
+fn automatic_adverts_wait_for_a_vouched_gps_time() {
+    let adverts = |w: &World| {
+        w.frames_from(0, 0)
+            .iter()
+            .filter(|f| World::type_of(&f.2) == PAYLOAD_TYPE_ADVERT)
+            .count()
+    };
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].board.gps = Some(crate::testkit::FakeGps::unvouched());
+    // Neither the first advert nor a flood advert that falls due goes out.
+    w.run(12_000);
+    w.nodes[0].role.zc.inner_mut().next_flood_advert = Some(13_000);
+    w.run(2_000);
+    assert_eq!(adverts(&w), 0);
+    assert!(w.nodes[0].role.zc.inner_mut().held_flood);
+    // `advert` still sends (on a radio set on purpose).
+    w.nodes[0].role.tx.mark_configured();
+    w.run(1);
+    let out = console(&mut w, 0, "advert");
+    assert!(out.contains("-> OK - Advert sent"), "{out:?}");
+    w.run(2_000);
+    assert_eq!(adverts(&w), 1);
+    // Vouched for: the held advert goes out, and only one.
+    crate::gps::note_clock_set(&w.nodes[0].board, meshcore::time::TimeSource::Manual);
+    w.run(1_000);
+    assert_eq!(adverts(&w), 2);
+    assert!(!w.nodes[0].role.zc.inner_mut().advert_held);
+}
+
+#[test]
 fn gps_fix_sets_the_clock_anchor_and_live_position() {
     let mut n = Node::new(32);
     let g = crate::testkit::FakeGps::default();

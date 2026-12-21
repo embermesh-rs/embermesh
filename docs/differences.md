@@ -550,9 +550,12 @@ against ZephCore built with the guard. Stock MeshCore has nothing like it.
   revision ZephCore pins).
 - **The clock.** A GPS time is taken only between the build date minus one day and ten years
   after that. While the clock itself is outside that window (unset, after a power loss without a
-  battery-backed clock), any time in the window is taken: the 10-minute limit does not apply
-  then, as in ZephCore, so do not count on it to hold off a bad GPS before the clock is set (see
-  the next point for what EmberMesh does instead). Once the clock is in the window, a GPS time is
+  battery-backed clock), the 10-minute limit does not apply then, as in ZephCore, so do not count
+  on it to hold off a bad GPS before the clock is set (see the next point for what EmberMesh does
+  instead). EmberMesh then takes a time only up to two years after the build date (the mesh time
+  sync's bootstrap ceiling, `BOOTSTRAP_MAX_AHEAD_SECS`), not ten: a later one is refused as out
+  of range (`rej range`), so a spoofed GPS cannot put an unset clock years ahead. ZephCore takes
+  any time in the ten-year window. With `gps guard off` every time is taken, as in ZephCore. Once the clock is in the window, a GPS time is
   taken at most 10 minutes from it the first time, and after that only within the drift since
   the last GPS set (5 s plus 100 ppm). EmberMesh also never sets the clock to a time
   before the build day itself (as for `time` and the app), and checks that first: a GPS time in
@@ -571,7 +574,12 @@ against ZephCore built with the guard. Stock MeshCore has nothing like it.
   screen, `clock` and the timestamps the node sends show it), but a repeater, room server or
   sensor does not anchor its admin replay floor to it, the uplink does not sign with it, the mesh
   time sync is not held off (it may correct the clock), the phone may still set the clock, and a
-  companion's v-contact waits. It is confirmed by a manual set (`time`, `clock sync`, the app's
+  companion's v-contact waits. A repeater, room server or sensor also sends no automatic advert
+  meanwhile (neither the first one after boot nor the periodic zero-hop and flood ones), so its
+  identity is not dated with a time nobody confirmed; ZephCore sends them. The `advert` command
+  still sends, with the same reply. The advert timers run on, and one held advert (a flood one
+  if any fell due) goes out as soon as the time is confirmed. The companion sends no automatic
+  adverts of its own. The GPS time is confirmed by a manual set (`time`, `clock sync`, the app's
   time), by `gps guard accept`, or by the mesh time sync, checked each time the GPS sets the
   clock: at least six senders, each heard for 6 hours or more with at least three adverts (a mesh
   step needs only an hour and two), that are a strict majority of all such senders and whose

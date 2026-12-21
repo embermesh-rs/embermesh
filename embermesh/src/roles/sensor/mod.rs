@@ -330,13 +330,14 @@ impl<R: Radio> SensorRole<R> {
         }
         let periodic = h.next_flood_advert.is_some_and(|t| is_due(now, t))
             || h.next_local_advert.is_some_and(|t| is_due(now, t));
-        if initial || periodic {
+        // No automatic advert while the clock's GPS time is not vouched for: it would date the
+        // node's identity with a time nobody confirmed.
+        let held = crate::gps::time_unvouched(&*sys.board);
+        let release = !held && h.advert_held;
+        if initial || periodic || release {
+            let initial = initial.then_some(INITIAL_ADVERT_SEND_DELAY_MS);
             self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
-                if initial {
-                    zc.inner_mut()
-                        .send_self_advert(ctx, INITIAL_ADVERT_SEND_DELAY_MS, false);
-                }
-                zc.inner_mut().run_advert_timers(ctx);
+                zc.inner_mut().run_advert_timers(ctx, initial, held);
             });
         }
         // The lazy ACL write.

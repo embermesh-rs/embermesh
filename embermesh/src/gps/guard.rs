@@ -32,7 +32,11 @@
 //!   at a time (ZephCore re-anchors on every accepted time);
 //! * a GPS time taken while the clock was unset (outside the plausible window) is not vouched
 //!   for ([`GpsGuard::is_time_vouched`]) until the clock is set by hand or the mesh agrees with
-//!   it: the roles then do not anchor their replay floor or what they sign to it.
+//!   it: the roles then do not anchor their replay floor or what they sign to it, and send no
+//!   automatic adverts;
+//! * an unset clock takes a GPS time only up to two years after the build
+//!   ([`GpsGuard::max_unset_epoch`], the mesh bootstrap ceiling), not ten: with no clock to
+//!   compare against, a spoofed time years ahead would otherwise be taken.
 
 use core::fmt::{self, Write};
 
@@ -390,6 +394,15 @@ impl GpsGuard {
         self.min_epoch.wrapping_add(10 * 365 * 86_400)
     }
 
+    /// The latest GPS time an unset clock takes: the build day plus
+    /// [`BOOTSTRAP_MAX_AHEAD_SECS`](crate::ext::timesync::BOOTSTRAP_MAX_AHEAD_SECS) (two years),
+    /// the ceiling of the mesh time sync's bootstrap step.
+    pub const fn max_unset_epoch(&self) -> u32 {
+        self.min_epoch
+            .saturating_add(86_400)
+            .saturating_add(crate::ext::timesync::BOOTSTRAP_MAX_AHEAD_SECS as u32)
+    }
+
     /// A trusted fix arrived within [`TRUSTED_MS`] of `now_ms`.
     pub fn trusted_fix_is_current(&self, now_ms: u32) -> bool {
         self.have_trusted && now_ms.wrapping_sub(self.last_trusted_ms) <= TRUSTED_MS
@@ -531,7 +544,8 @@ impl GpsGuard {
         let mut step = 0i32;
         let why = if !self.trusted_fix_is_current(now_ms) {
             Some(TimeWhy::NoFix)
-        } else if !self.plausible(gps_time) {
+        } else if !self.plausible(gps_time) || (unset && gps_time > self.max_unset_epoch()) {
+            // An unset clock has nothing to check a step against: only up to two years on.
             Some(TimeWhy::Range)
         } else if !unset {
             // A clock outside the plausible window counts as unset: GPS sets it.
@@ -1117,9 +1131,18 @@ mod tests {
         assert!(g.accept_time(lo, 0, now));
         g.clock_set_manually();
         assert!(!g.accept_time(lo - 1, 0, now));
-        assert!(g.accept_time(hi, 0, now));
+        // An unset clock takes a time only up to two years after the build day.
+        let top = g.max_unset_epoch();
+        assert_eq!(top, BUILD + 730 * 86_400);
+        assert!(g.accept_time(top, 0, now));
         g.clock_set_manually();
-        assert!(!g.accept_time(hi + 1, 0, now));
+        assert!(!g.accept_time(top + 1, 0, now));
+        assert_eq!(status(&g, now), "ok 8sat time rej range");
+        assert!(!g.accept_time(hi, 0, now));
+        // A clock in the window takes one up to ten years on.
+        assert!(g.accept_time(hi, hi - 1, now));
+        g.clock_set_manually();
+        assert!(!g.accept_time(hi + 1, hi, now));
         assert_eq!(status(&g, now), "ok 8sat time rej range");
         // Drift: 5 s plus 100 ppm of the time since the last sync, at most 10 min.
         assert!(g.accept_time(t, t, now));

@@ -729,6 +729,9 @@ impl GpsLink for GpsHandle {
             vouched
         })
     }
+    fn time_vouched(&self) -> bool {
+        with(|s| s.guard.is_time_vouched())
+    }
     fn guard_accept_alert(&self, clock: u32, now_ms: u32, build_epoch: u32) -> AlertAccept {
         let r = with(|s| accept_alert(s, clock, now_ms, build_epoch));
         if r == AlertAccept::Accepted {

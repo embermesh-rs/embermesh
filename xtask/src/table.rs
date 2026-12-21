@@ -996,8 +996,9 @@ const TBEAM_1W_UPLINK_TARGET: u32 = 1137;
 /// Warn target (KiB) of the T-Beam 1W RS-232 bridge repeater: measured 911,616 bytes (890.3 KiB).
 const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 891;
 /// Warn target (KiB) of the T-Beam 1W ESP-NOW bridge repeater: measured 916,752 bytes
-/// (895.3 KiB).
-const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 896;
+/// (895.3 KiB). Raised 1 KiB for the advert hold while a GPS time is not vouched for and the
+/// GPS window on an unset clock (+128 bytes, keyed 917,568 bytes, 896.06 KiB).
+const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 897;
 
 use Board::{
     HeltecT1, HeltecT096, HeltecT114, HeltecV3, HeltecV4, HeltecV4R8, LilygoTbeam1w, LilygoTdeck,
