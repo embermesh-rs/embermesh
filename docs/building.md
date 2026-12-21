@@ -31,6 +31,38 @@ paths, so keep this layout:
 MeshCore's `uf2conv.py` is vendored in `vendor/meshcore/` (see its `UPSTREAM` file), so no
 upstream checkout is needed. To use another copy set `UF2CONV=/path/to/uf2conv.py`.
 
+### Windows
+
+`cargo xtask` also runs on 64-bit Windows (`x86_64-pc-windows-msvc`). CI builds and tests xtask and
+builds one nRF52840 image there. **Flashing, backup, restore and recover on Windows have not been
+tested with a board yet**, and neither have the ESP32-S3 builds.
+
+Install these first:
+
+| Need | How | For |
+|---|---|---|
+| MSVC build tools | "Desktop development with C++" in the Visual Studio Build Tools | everything (Rust's linker) |
+| `rustup` | [rustup.rs](https://rustup.rs) | everything |
+| LLVM (`clang`) | `winget install LLVM.LLVM` | nRF images. xtask also finds it in `C:\Program Files\LLVM` when it is not on `PATH` |
+| Python 3 | `winget install Python.Python.3.13` | `cargo xtask` (it tries `py -3`, `python` and `python3`). The Microsoft Store stand-in is not enough |
+| Git | `winget install Git.Git` | the checkout, and `backup` |
+| `espup`, `espflash`, `esptool` | as in [ESP32-S3 toolchain](#esp32-s3-toolchain) | ESP32-S3 images and boards. Skip the images with `--no-esp` |
+| `probe-rs` | [probe.rs](https://probe.rs) | nRF54L15 boards |
+
+- Clone `ember-meshcore` without line-end conversion:
+  `git clone -c core.autocrlf=false <url>`. This repository sets that itself (`.gitattributes`). If you
+  cloned it before it had that file, clone it again.
+- A short path such as `C:\src\embermesh` avoids the path length limit of some tools.
+- Build with `cargo xtask build`. It selects `clang`, the shim headers and `llvm-ar` itself. A plain
+  `cargo build` in `fw-nrf/` does not work on Windows, because `fw-nrf/.cargo/config.toml` names a shell
+  script as the C compiler.
+- `espup` writes `export-esp.ps1` in your user directory. xtask reads it (it does not run it) if only
+  you, the system and administrators can change it.
+
+These work on Linux only: `cargo xtask sign --key-file`, `sign-manifest --key-file` and `ota-keygen`
+(xtask checks the owner and mode of a key file, and has no such check on Windows; use `--key-stdin`
+to sign), and the `tools/*.sh` scripts. CI runs the host tests of the other crates on Linux only.
+
 ## Three toolchains
 
 | Where you run `cargo` | Toolchain | Why |

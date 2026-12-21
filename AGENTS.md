@@ -90,6 +90,13 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   the file must be a regular file you own that group and others cannot write (`chmod go-w
   ~/export-esp.sh`). xtask removes the Espressif environment before it builds `fw-nrf`, so sourcing
   the file does no harm to nRF builds.
+- `cargo xtask` also runs on Windows (`x86_64-pc-windows-msvc`; needs the MSVC build tools, LLVM and
+  Python 3, see `docs/building.md`). Flashing from Windows is not tested on hardware yet. Everything
+  that differs between the systems is in `xtask/src/platform/`: keep `cfg(windows)` and `cfg(unix)`
+  out of the other modules (tests excepted). When you change it, also run
+  `cargo clippy --locked --no-deps -p xtask --all-targets --target x86_64-pc-windows-gnu -- -D warnings`
+  (`rustup target add x86_64-pc-windows-gnu`); CI runs the tests on Windows. `ota-keygen` and signing
+  with `--key-file` work on Linux only.
 - On nRF52840, `--serial` is required. Never guess the board: several boards share one flash base,
   so an image for the wrong board passes every check. Ask which board and serial. The stock RAK
   bootloader reports the same identity on a RAK3401 and a RAK4631, so the explicit board name

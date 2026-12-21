@@ -76,7 +76,8 @@ use base `0x27000`, the others `0x26000`. Only flash the image named for your bo
 
 ### The quick way: `cargo xtask flash`
 
-On Linux, `cargo xtask flash` does steps 1 and 2 below for you:
+`cargo xtask flash` does steps 1 and 2 below for you (on Linux, and on Windows with the
+differences in [Windows](#windows)):
 
 ```sh
 cargo xtask build xiao repeater
@@ -104,6 +105,27 @@ in `fw-nrf/out/` first. For the nRF54L15 the same command runs `elf-guard.py` an
 `tools/nrf54-flash.sh` (see [XIAO nRF54L15](#xiao-nrf54l15-swd)); back up first.
 
 To do it by hand, follow the steps below.
+
+### Windows
+
+`cargo xtask` runs on Windows with the same commands and the same checks. **It has not been tested with
+a board on Windows yet**: back up first, and use Linux or the [web flasher](#web-flasher) if you
+cannot risk the node. What to install: [building.md](building.md#windows).
+
+- Boards are still chosen by `--serial` only, never by a COM port or drive letter. Windows has no
+  `/dev/serial/by-id`, so xtask makes the same names from what Windows reports about each USB
+  device, and shows the port with them: `COM7 (usb-EmberMesh_EmberMesh_Companion_<SERIAL>-if00)`.
+- To find a serial, leave out `--serial`: in a terminal the [board picker](#the-board-picker) lists
+  the boards.
+- The Heltec V3 takes `--port COMn` (Device Manager shows the number, under "Ports (COM & LPT)"). The
+  port must be a CP210x, and xtask checks before each step that it is still the same device.
+- The bootloader's drive needs a drive letter. Windows normally gives it one. Close Explorer windows
+  and serial terminals that use the board.
+- Backup directories and files are open to your user and the system only. xtask sets that access
+  list and reads it back, and refuses a drive that cannot keep it (FAT and exFAT USB sticks). An
+  encrypted `.embackup` file may go on such a drive.
+- If `espflash.toml`, `espflash_ports.toml` or `esptool.cfg` is in `%LOCALAPPDATA%` or a directory
+  above it, xtask refuses to run those tools, since they could read it.
 
 ### The board picker
 
@@ -249,8 +271,8 @@ cargo xtask recover <board> --serial <SERIAL> <dir>
 [The quick way](#the-quick-way-cargo-xtask-flash). `<dir>` is the backup directory, for example
 `~/em-backup/xiao`.
 
-The commands need Linux with `lsblk`, `stty` and `udisksctl` (the same as `cargo xtask flash`), and
-`git`. Only one process may use the board's serial port at a time.
+The commands need `git` and, on Linux, `lsblk`, `stty` and `udisksctl` (the same as
+`cargo xtask flash`). On Windows see [Windows](#windows). Only one process may use the board's serial port at a time.
 
 **Why a `maint` image.** The UF2 bootloader only accepts writes below `0xEA000`, so you cannot put
 data back by copying a UF2 file. The identity and settings are data, and on the XIAO, SenseCAP Solar Node P1 and T-Echo
@@ -811,7 +833,7 @@ in `fw-esp/out/`.
   `esptool` 5 or newer. `esptool` clears the chip's download-mode flag before every reset that xtask
   makes, so a flashed or backed-up board starts its firmware instead of the ROM loader. The commands
   stop early with an install hint if either tool is missing or too old.
-- Linux, with the board plugged in over USB.
+- Linux, or [Windows](#windows) (not tested with a board yet), with the board plugged in over USB.
 - The board's MAC address, for `--serial`.
 
 ### Find the board
