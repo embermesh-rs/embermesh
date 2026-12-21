@@ -1582,6 +1582,14 @@ Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
   the unused IMU rail enable (P0.01) low. ZephCore leaves them as they ran. Boot restores them.
 - The adaptive CAD, RX duty-cycle and low-battery power-off policies are ZephCore's. Where
   EmberMesh differs, it is in how the radio chip is driven, not what you see.
+- **Refusals at the receive gate.** Before a transmit, ZephCore reads the chip for an arriving frame
+  twice: in the dispatcher, where a hit only holds the packet, and again a moment later in the radio
+  driver, where it counts as a listen-before-talk refusal. EmberMesh's dispatcher sees only the last
+  verdict its radio task published, so the first fresh read is the radio task's. A hit there holds
+  the packet as ZephCore's first read does: `ref` and `streak` in `get lbt.stats` do not move, and
+  60 s of it do not make the adaptive CAD one step less sensitive. The same holds for a packet handed
+  over just as a recovery left the radio unconfigured, which ZephCore counts as a failed start. A
+  busy or failed channel check counts as in ZephCore.
 - **LR2021 image recalibration** (LR2021 radios only). The baseline temperature is set when the
   recalibration is requested, not after it runs. The radio service runs it only when the radio is
   configured and not receiving. Until then it stays pending. If it fails, it is tried again, up to

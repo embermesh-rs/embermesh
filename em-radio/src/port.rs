@@ -10,7 +10,7 @@
 //! State the service publishes is one service step old when read here. The
 //! decisions that need it fresh (the RX-busy gate before a transmit) are
 //! taken again by the service, which reports a refusal as
-//! [`TxOutcome::LbtRefused`].
+//! [`TxOutcome::Gated`].
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicU8, AtomicU32, Ordering};

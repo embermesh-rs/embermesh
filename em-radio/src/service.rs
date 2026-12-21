@@ -10,9 +10,10 @@
 //! - **TX:** RX-busy gate, then LBT (one CAD, unless the frame was handed over
 //!   without it), then SetTx and a wait for
 //!   TX_DONE bounded by [`tx_wait_budget_ms`]. Nothing on air for any reason
-//!   before SetTx (radio not configured, gate busy, CAD busy, CAD or SetTx error) is
-//!   [`TxOutcome::LbtRefused`]: ZephCore's `startSendRaw` returns false on
-//!   all of these and the dispatcher re-queues. A lost transmit after SetTx
+//!   before SetTx is a refusal, and the dispatcher re-queues:
+//!   [`TxOutcome::Gated`] before the CAD (gate busy, radio not configured),
+//!   [`TxOutcome::LbtRefused`] from it on (CAD busy, CAD or SetTx error).
+//!   Only the second feeds the dispatcher's CAD relief. A lost transmit after SetTx
 //!   (chip TIMEOUT, no TX_DONE in time, bus error) is [`TxOutcome::Failed`].
 //!   The outcome is published before RX is re-entered, and `tx_active` is
 //!   cleared after.
@@ -792,13 +793,14 @@ impl<C: LoRaChip> RadioService<C> {
             // Accepted while the radio was ready, then a recovery in the same batch of requests
             // failed to configure the chip. The frame was never on air, so it goes back.
             self.shared.count_lbt(|c| c.gate = c.gate.wrapping_add(1));
-            return self.finish(TxOutcome::LbtRefused, false).await;
+            return self.finish(TxOutcome::Gated, false).await;
         }
 
-        // Final gate before leaving RX (startSendRaw's isReceiving()).
+        // Final gate before leaving RX. The mesh task only sees the last published verdict, so
+        // this is the first read of the chip and stands for the dispatcher's own final gate.
         if self.rx_armed && self.receiving_now().await {
             self.shared.count_lbt(|c| c.gate = c.gate.wrapping_add(1));
-            return self.finish(TxOutcome::LbtRefused, false).await;
+            return self.finish(TxOutcome::Gated, false).await;
         }
 
         self.leave_rx();

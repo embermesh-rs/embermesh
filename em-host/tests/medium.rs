@@ -188,7 +188,7 @@ fn lbt_refusal_when_the_channel_is_busy() {
     sim.run_for(1);
     let out = sim.probe(b).unwrap().take_outcomes();
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].1, TxOutcome::LbtRefused);
+    assert_eq!(out[0].1, TxOutcome::Gated);
     assert_eq!(sim.air_log().len(), 1, "nothing went on air");
     sim.run_for(10_000);
     // The probe retries until the channel is free; b's frame goes out after a's ends.
@@ -434,7 +434,7 @@ fn a_send_without_lbt_skips_the_check_but_not_a_reception() {
     r[0].start_send_raw(&[1; 10]).unwrap();
     clock.advance_to(1);
     r[1].start_send_raw_no_lbt(&[2; 10]).unwrap();
-    assert_eq!(r[1].take_send_outcome(), Some(TxOutcome::LbtRefused));
+    assert_eq!(r[1].take_send_outcome(), Some(TxOutcome::Gated));
 
     clock.advance_to(airtime(10));
     medium.borrow_mut().finish_due();
@@ -465,7 +465,7 @@ fn starts_within_one_slot_overlap_when_the_cad_window_is_on() {
         clock.advance_to(20);
         assert!(r[2].is_receiving());
         r[2].start_send_raw(&[3; 30]).unwrap();
-        assert_eq!(r[2].take_send_outcome(), Some(TxOutcome::LbtRefused));
+        assert_eq!(r[2].take_send_outcome(), Some(TxOutcome::Gated));
 
         clock.advance_to(5000);
         medium.borrow_mut().finish_due();

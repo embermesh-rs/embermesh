@@ -450,7 +450,7 @@ impl Medium {
     /// either way.
     fn start_send(&mut self, id: NodeId, frame: &[u8], lbt: bool) -> Result<(), TxStartError> {
         let now = self.now();
-        let busy = self.channel_busy(id) || (lbt && self.nodes[id].cad_jammed);
+        let receiving = self.channel_busy(id);
         let n = &mut self.nodes[id];
         if frame.len() > MAX_TRANS_UNIT {
             return Err(TxStartError::TooLong);
@@ -467,8 +467,11 @@ impl Medium {
             n.wake |= WAKE_TX_DONE;
             return Ok(());
         }
-        if busy {
-            n.outcome = Some(TxOutcome::LbtRefused);
+        if receiving || (lbt && n.cad_jammed) {
+            n.outcome = Some(match receiving {
+                true => TxOutcome::Gated,
+                false => TxOutcome::LbtRefused,
+            });
             n.wake |= WAKE_TX_DONE;
             return Ok(());
         }

@@ -855,7 +855,7 @@ fn header_valid_gate_refuses_tx_before_cad() {
         // The dispatcher skipped its check: the service still refuses.
         port.start_send_raw(&[1; 10]).unwrap();
         until("tx end", || !port.is_tx_active()).await;
-        assert_eq!(port.take_send_outcome(), Some(TxOutcome::LbtRefused));
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::Gated));
         // The frame completes: drained, gate released.
         fake.deliver(&[7; 12], -80, 20);
         until("rx", || !port.is_receiving()).await;
@@ -940,7 +940,7 @@ fn pending_rx_done_blocks_tx_and_frame_survives() {
         }
         port.start_send_raw(&[1]).unwrap();
         until("tx end", || !port.is_tx_active()).await;
-        assert_eq!(port.take_send_outcome(), Some(TxOutcome::LbtRefused));
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::Gated));
         // DIO1 then reaches the service and the frame is read.
         fake.raise(Irq::RX_DONE);
         until("rx", || port.stats().recv == 1).await;
@@ -1497,7 +1497,7 @@ fn a_frame_accepted_before_a_failed_recovery_goes_back() {
         port.recover_rx_state();
         assert_eq!(port.start_send_raw(&[1, 2]), Ok(()));
         until("tx end", || !port.is_tx_active()).await;
-        assert_eq!(port.take_send_outcome(), Some(TxOutcome::LbtRefused));
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::Gated));
         assert!(!port.is_radio_ready());
         assert_eq!(port.control().lbt_counters().gate, 1);
 
@@ -2302,7 +2302,7 @@ fn dc_tx_refused_while_a_header_is_latched() {
         settle().await;
         assert_eq!(port.start_send_raw(&[1]), Ok(()));
         until("done", || !port.is_tx_active()).await;
-        assert_eq!(port.take_send_outcome(), Some(TxOutcome::LbtRefused));
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::Gated));
     });
     assert_eq!(fake.count("cad"), 0);
 }
@@ -3763,7 +3763,7 @@ fn lbt_counters_follow_the_verdicts() {
         fake.raise(Irq::HEADER_VALID);
         until("latched", || port.is_receiving()).await;
         let out = send_and_finish(&fake, &mut port, true).await;
-        assert_eq!(out, Some(TxOutcome::LbtRefused));
+        assert_eq!(out, Some(TxOutcome::Gated));
         assert_eq!(lbt(&port), (2, 2, 0, 3, 2));
         port.control().reset_lbt_counters();
         assert_eq!(lbt(&port), (0, 0, 0, 0, 0));
@@ -3818,7 +3818,7 @@ fn a_send_without_lbt_keeps_the_receive_gate() {
         fake.raise(Irq::HEADER_VALID);
         until("latched", || port.is_receiving()).await;
         let out = send_and_finish(&fake, &mut port, false).await;
-        assert_eq!(out, Some(TxOutcome::LbtRefused));
+        assert_eq!(out, Some(TxOutcome::Gated));
         assert_eq!(lbt(&port), (0, 0, 0, 0, 1));
     });
     assert_eq!(fake.count("start_tx"), 0);
