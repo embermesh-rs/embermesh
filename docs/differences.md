@@ -1575,11 +1575,11 @@ that comes in needs a free place in the same pool.
   some places that forwards never take: 8 of 32 on a repeater, 16 on a room server and a companion,
   which send more of their own. A forward that finds no other place is dropped, as in a full pool,
   and sets the same bit (1) in the error flags that `stats-core` and the status request report.
-- **A forward is dropped after waiting 10 minutes** past the time it was due. ZephCore and MeshCore
-  send it however old it is. By then its sender has given up or tried again. Waits of a working
-  mesh are shorter, on slow presets and with a duty-cycle limit too. The one exception is a node
-  that has used up a 1% limit on SF12 (or SF11 at 62.5 kHz), which can wait longer for its next
-  packet.
+- **A forward is dropped after waiting 30 minutes** past the time it was due. ZephCore and MeshCore
+  send it however old it is. By then its sender has given up or tried again. The time is longer than
+  a node waits for airtime after using up its duty cycle: 24 minutes at worst, with a 1% limit on
+  SF12 at 62.5 kHz. Only when several long packets wait for airtime at such a setting can the later
+  ones be dropped where ZephCore would still send them.
 - **The node's own packets are never dropped for their age** (replies, ACKs, adverts, room posts,
   the app's messages), and may use every place. An automatic resend (`flood.retry`) counts as a
   forward, because the packet has been sent once already.

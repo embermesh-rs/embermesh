@@ -785,6 +785,8 @@ pub struct QueueRadio<const N: usize> {
     pub rx_end_ms: u32,
     /// A reception is in progress the whole time (`is_receiving`): someone keeps the channel busy.
     pub receiving: bool,
+    /// Airtime of every frame in ms ([`Self::AIRTIME_MS`] unless a test sets it).
+    pub airtime_ms: u32,
     outcome: Option<TxOutcome>,
 }
 
@@ -795,7 +797,7 @@ impl<const N: usize> Default for QueueRadio<N> {
 }
 
 impl<const N: usize> QueueRadio<N> {
-    /// Airtime of every frame in ms.
+    /// Airtime of every frame of a new radio in ms.
     pub const AIRTIME_MS: u32 = 50;
 
     /// An idle radio with empty queues.
@@ -810,6 +812,7 @@ impl<const N: usize> QueueRadio<N> {
             lbt_slot_ms: 0,
             rx_end_ms: 0,
             receiving: false,
+            airtime_ms: Self::AIRTIME_MS,
             outcome: None,
         }
     }
@@ -852,7 +855,7 @@ impl<const N: usize> QueueRadio<N> {
         // Cannot fail: a slot was freed above.
         let _ = self.tx_log.push_back(raw);
         self.outcome = Some(TxOutcome::Sent {
-            airtime_ms: Self::AIRTIME_MS,
+            airtime_ms: self.airtime_ms,
         });
         Ok(())
     }
@@ -865,7 +868,7 @@ impl<const N: usize> Radio for QueueRadio<N> {
         Some(meta)
     }
     fn est_airtime_ms(&self, _len: usize) -> u32 {
-        Self::AIRTIME_MS
+        self.airtime_ms
     }
     fn packet_score(&self, _snr: f32, _len: usize) -> f32 {
         1.0

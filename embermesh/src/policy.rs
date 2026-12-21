@@ -195,18 +195,19 @@ const TX_STARVATION_MS: u32 = 60_000;
 /// Shortest time the radio may look busy, with no reception ending, before it is recovered.
 const RX_STUCK_MIN_MS: u32 = 10_000;
 
-/// How long a forward may wait past the time it was due before it is dropped: 10 minutes.
+/// How long a forward may wait past the time it was due before it is dropped: 30 minutes.
 ///
-/// It has to be longer than the waits a working mesh causes:
-/// - Lost rounds: on the slowest preset (SF12 at 62.5 kHz) a full packet lasts 19 to 29 s and the
-///   widest draw (64 slots of 266 ms) 17 s, so a forward can lose a dozen rounds in a row to full
-///   packets.
-/// - Duty cycle: an exhausted budget opens again once half a full packet's airtime is refilled. At
-///   the default 10 % that takes at most 2.4 minutes, on SF12 at 62.5 kHz. At a 1 % limit it takes
-///   1.6 to 3.3 minutes at SF8 and 62.5 kHz or SF11 and 250 kHz. Only SF12, and SF11 at 62.5 kHz,
-///   can need more than 10 minutes at 1 % (up to 24), and a forward that late helps nobody: its
-///   sender gave up or tried again long before.
-const FORWARD_MAX_WAIT_MS: u32 = 10 * 60 * 1000;
+/// This only clears out what is stuck: `forward_reserve` is what keeps places free for reception
+/// and for the node's own replies. So it is longer than the waits a working mesh causes:
+/// - Duty cycle: an exhausted budget opens again once half a full packet's airtime is refilled. The
+///   longest such wait is at a 1 % limit on SF12 at 62.5 kHz: 24 minutes. At the default 10 % it is
+///   2.4 minutes.
+/// - Lost rounds: on that preset a full packet lasts 19 to 29 s and the widest draw (64 slots of
+///   266 ms) 17 s, so a forward can lose a few dozen rounds in a row to full packets.
+///
+/// It covers one such budget wait, not two: with several long forwards queued on a spent 1 % budget
+/// at SF12, the later ones can still run out of time.
+const FORWARD_MAX_WAIT_MS: u32 = 30 * 60 * 1000;
 
 // A hook this wrapper does not name would silently get the trait's default, not the role's answer.
 // Without `crypto-v2` it leaves out `accept_envelope` on purpose (see there).
@@ -687,7 +688,7 @@ mod tests {
     fn production_limits_what_forwards_take() {
         let zc = ZcPolicy::new(Probe::default());
         let l = zc.forward_limits(32);
-        assert_eq!((l.max_wait_ms, l.reserve), (600_000, 8));
+        assert_eq!((l.max_wait_ms, l.reserve), (1_800_000, 8));
         assert_eq!(zc.forward_limits(4).reserve, 1);
         assert_eq!(zc.forward_limits(usize::MAX).reserve, u8::MAX);
     }

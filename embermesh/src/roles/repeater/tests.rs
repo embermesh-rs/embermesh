@@ -1593,6 +1593,54 @@ fn forwarded_admin_packets_do_not_lift_the_duty_limit() {
     assert_eq!(w.frames_from(0, t).len(), 4);
 }
 
+/// The longest wait for airtime a forward can meet: a 1 % limit, and full packets of 29 s (SF12 at
+/// 62.5 kHz). It is held for 24 minutes and still sent, as ZephCore does.
+#[test]
+fn a_forward_outlives_the_longest_wait_for_airtime() {
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].role.zc.inner_mut().prefs.airtime_factor = 99.0; // 1 %: 36 s an hour
+    w.run(12_000); // the boot advert is out
+    w.nodes[0].radio().airtime_ms = 29_000;
+    let queued = |w: &World| w.nodes[0].role.mesh().dispatcher().pool().outbound_total();
+    let budget = |w: &World| w.nodes[0].role.mesh().stats().tx_budget_ms;
+    let second = |w: &mut World| {
+        w.t += 999;
+        w.tick();
+    };
+
+    // Two packets of its own spend the budget: the second goes out at half a packet's airtime.
+    {
+        let n = &mut w.nodes[0];
+        let mut sys = n.rig.sys();
+        let role = &mut n.role;
+        role.mesh.with_ctx(&mut role.zc, &mut sys.env, |_, ctx| {
+            for n in 0..2 {
+                let h = ctx.create_raw_data(&[n, 2, 3, 4]).expect("free packet");
+                ctx.send_zero_hop(h, None, 0);
+            }
+        });
+    }
+    for _ in 0..30 * 60 {
+        if queued(&w) == 0 && budget(&w) == 0 {
+            break;
+        }
+        second(&mut w);
+    }
+    assert_eq!((queued(&w), budget(&w)), (0, 0));
+
+    let t = w.t + 1;
+    w.inject(0, &group_flood(1));
+    for _ in 0..24 * 60 {
+        second(&mut w);
+    }
+    assert_eq!(w.frames_from(0, t).len(), 0, "no airtime yet");
+    assert_eq!(queued(&w), 1, "still waiting for it");
+    for _ in 0..60 {
+        second(&mut w);
+    }
+    assert_eq!(w.frames_from(0, t).len(), 1, "sent once there is");
+}
+
 /// A channel message from someone else, told apart by `n`.
 fn group_flood(n: u8) -> Vec<u8> {
     build(
@@ -1605,7 +1653,7 @@ fn group_flood(n: u8) -> Vec<u8> {
 }
 
 /// Someone keeps the channel busy while flood after flood comes in to be forwarded. The queue
-/// fills, but the admin's requests are still heard and answered, and what has waited more than 10
+/// fills, but the admin's requests are still heard and answered, and what has waited more than 30
 /// minutes is not sent any more.
 #[test]
 fn a_busy_channel_does_not_shut_the_admin_out() {
@@ -1646,7 +1694,7 @@ fn a_busy_channel_does_not_shut_the_admin_out() {
     w.inject(0, &a.req(&rep, 300, &[0x01]));
     w.run(1_000);
     assert_eq!(queued(&w), 11);
-    for _ in 0..11 {
+    for _ in 0..31 {
         w.t += 60_000;
         w.run(1_000);
     }
