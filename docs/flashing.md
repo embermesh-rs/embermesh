@@ -119,12 +119,16 @@ cannot risk the node. What to install: [building.md](building.md#windows).
   the boards.
 - The Heltec V3 takes `--port COMn` (Device Manager shows the number, under "Ports (COM & LPT)"). The
   port must be a CP210x, and xtask checks before each step that it is still the same device.
+- Do not unplug, replug or swap boards during an operation. `espflash` and `esptool` open an ESP32-S3
+  as `COMn`, which does not say which board it is: xtask reads the MAC before and after each step and
+  stops if it differs, but it cannot rule out that a board swapped in between was written or erased.
 - The bootloader's drive needs a drive letter. Windows normally gives it one. Close Explorer windows
   and serial terminals that use the board.
 - Backup directories and files are open to your user and the system only. xtask sets that access
   list and reads it back, and refuses a drive that cannot keep it (FAT and exFAT USB sticks). An
   encrypted `.embackup` file may go on such a drive. Do not put a backup in a folder that OneDrive
-  or another service syncs: that uploads the private keys in it.
+  or another service syncs: that uploads the private keys in it. While a backup runs, its directory
+  and the ones above it cannot be renamed.
 - If `espflash.toml`, `espflash_ports.toml` or `esptool.cfg` is in `%LOCALAPPDATA%` or a directory
   above it, xtask refuses to run those tools, since they could read it.
 
