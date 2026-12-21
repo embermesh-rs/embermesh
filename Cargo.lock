@@ -2211,6 +2211,7 @@ dependencies = [
  "rpassword",
  "sha2",
  "unicode-normalization",
+ "windows-sys",
  "zeroize",
 ]
 
