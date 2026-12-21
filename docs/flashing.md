@@ -123,7 +123,8 @@ cannot risk the node. What to install: [building.md](building.md#windows).
   and serial terminals that use the board.
 - Backup directories and files are open to your user and the system only. xtask sets that access
   list and reads it back, and refuses a drive that cannot keep it (FAT and exFAT USB sticks). An
-  encrypted `.embackup` file may go on such a drive.
+  encrypted `.embackup` file may go on such a drive. Do not put a backup in a folder that OneDrive
+  or another service syncs: that uploads the private keys in it.
 - If `espflash.toml`, `espflash_ports.toml` or `esptool.cfg` is in `%LOCALAPPDATA%` or a directory
   above it, xtask refuses to run those tools, since they could read it.
 

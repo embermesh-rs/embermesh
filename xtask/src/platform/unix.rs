@@ -165,6 +165,10 @@ pub fn serial_device_in(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Whether [`tool_port`] of an ESP32-S3's own USB port names the board: here the by-id path carries
+/// its MAC.
+pub const TOOL_PORT_HAS_MAC: bool = true;
+
 /// How `espflash` and `esptool` are told to open `port`.
 pub fn tool_port(port: &Path) -> OsString {
     port.as_os_str().to_owned()
@@ -246,8 +250,9 @@ pub fn uart_port_in(by_id: &Path, dev: &Path, port: &Path) -> Result<UartPort> {
 // The UF2 drive
 
 /// The UF2 drive of one board: the block device its by-id name led to when it was opened.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Drive {
+    by_id: PathBuf,
     dev: PathBuf,
     tools: DriveTools,
 }
@@ -263,7 +268,11 @@ impl Drive {
             DriveTools::Plain => Error::from(e),
             DriveTools::Timed => Error::from(format!("the UF2 drive is not there: {e}")),
         })?;
-        Ok(Drive { dev, tools })
+        Ok(Drive {
+            by_id: path.to_path_buf(),
+            dev,
+            tools,
+        })
     }
 
     fn run(&self, cmd: &mut Command) -> Result<String> {
@@ -330,6 +339,59 @@ impl Drive {
     pub fn recheck(&self, _mount: &Path) -> Result<()> {
         Ok(())
     }
+
+    /// Checks that a file just made below `mount` is on this drive. Nothing to do here: see
+    /// [`Drive::recheck`].
+    ///
+    /// # Errors
+    ///
+    /// None on Linux.
+    pub fn check_file(&self, _file: &File, _mount: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    /// Prepares the copy of the UF2 file `from` to `to`, below `mount`. [`DriveCopy::finish`]
+    /// makes it.
+    ///
+    /// # Errors
+    ///
+    /// None on Linux.
+    pub fn start_copy(&self, from: &Path, _mount: &Path, to: &Path) -> Result<DriveCopy> {
+        Ok(DriveCopy {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+        })
+    }
+
+    /// Whether the drive has gone.
+    pub fn left(&self) -> bool {
+        !self.by_id.exists()
+    }
+
+    /// Whether the drive has gone, asked after a write to it failed.
+    pub fn left_after_error(&self) -> bool {
+        self.left()
+    }
+
+    /// Whether the port called `name` is the bootloader's own, not the firmware's. Never said
+    /// here.
+    pub fn has_port(&self, _name: &str) -> bool {
+        false
+    }
+}
+
+/// A copy to the drive, ready to be made.
+#[derive(Debug)]
+pub struct DriveCopy {
+    from: PathBuf,
+    to: PathBuf,
+}
+
+impl DriveCopy {
+    /// Copies the file.
+    pub fn finish(self) -> io::Result<()> {
+        fs::copy(self.from, self.to).map(drop)
+    }
 }
 
 fn output(cmd: &mut Command) -> Result<String> {
@@ -377,16 +439,6 @@ fn unescape(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Copies the UF2 file `from` to `to` on the drive.
-pub fn copy_to_drive(from: &Path, to: &Path) -> io::Result<()> {
-    fs::copy(from, to).map(drop)
-}
-
-/// Whether the drive at `path` has gone, asked after a write to it failed.
-pub fn drive_left(path: &Path) -> bool {
-    !path.exists()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -527,6 +579,25 @@ pub fn tool_dir_bases() -> Vec<PathBuf> {
     bases
 }
 
+/// Creates the directory `dir`, in which the working directories of `espflash` are made.
+pub fn create_tool_dir(dir: &Path) -> io::Result<()> {
+    create_private_dir_all(dir)
+}
+
+/// Whether the environment variable `name` starts with `prefix`.
+pub fn env_has_prefix(name: &str, prefix: &str) -> bool {
+    name.starts_with(prefix)
+}
+
+/// Runs `cleanup` when the session ends. Nothing to do here: that comes as a signal.
+///
+/// # Errors
+///
+/// None on Linux.
+pub fn on_session_end(_cleanup: fn()) -> io::Result<()> {
+    Ok(())
+}
+
 /// Checks that every directory from `dir` up is the user's or root's and not writable by
 /// everyone, and holds none of `configs` that someone else owns.
 ///
@@ -645,13 +716,13 @@ pub const EXPORT_FILE: &str = "export-esp.sh";
 /// The language of [`EXPORT_FILE`].
 pub const EXPORT_FORMAT: ExportFormat = ExportFormat::Sh;
 
-/// Checks that [`EXPORT_FILE`] is a regular file (not a symlink) of the current user that group
-/// and others cannot write. `meta` is of the path itself.
+/// Opens [`EXPORT_FILE`], a regular file (not a symlink) of the current user that group and others
+/// cannot write. `meta` is of the path itself.
 ///
 /// # Errors
 ///
-/// It is not.
-pub fn check_export_file(path: &Path, meta: &Metadata) -> Result<()> {
+/// It is not that, or it cannot be opened.
+pub fn open_export_file(path: &Path, meta: &Metadata) -> Result<File> {
     if !meta.file_type().is_file() || !is_mine(meta) || meta.mode() & 0o022 != 0 {
         return Err(Error::from(format!(
             "{} is not a regular file of yours that only you can write; not reading it. Fix its \
@@ -659,7 +730,7 @@ pub fn check_export_file(path: &Path, meta: &Metadata) -> Result<()> {
             path.display()
         )));
     }
-    Ok(())
+    File::open(path).map_err(|e| Error::from(format!("{}: {e}", path.display())))
 }
 
 /// The home directory.

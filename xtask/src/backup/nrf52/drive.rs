@@ -32,6 +32,8 @@ const INFO_MAX: u64 = 16 * 1024;
 pub struct UsbStation {
     serial: String,
     write_error: Option<String>,
+    /// The bootloader's drive that took the last UF2.
+    flashed: Option<platform::Drive>,
 }
 
 /// Reads a regular file of a drive the board controls: no symlink, no blocking open, a regular
@@ -54,15 +56,32 @@ pub fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
 }
 
 /// Writes `data` to a new file `path` on the drive: any file of that name is removed first, the
-/// new one is created exclusively and a symlink is never followed.
-pub fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// new one is created exclusively and a symlink is never followed. `check` sees the new file
+/// before any data goes into it.
+///
+/// # Errors
+///
+/// The outer error is that of `check`: nothing was written, and the file is removed again. The
+/// inner one is a failed write, which can also mean that the board has taken the UF2 and reset.
+pub fn write_new(
+    path: &Path,
+    data: &[u8],
+    check: impl FnOnce(&fs::File) -> Result<()>,
+) -> Result<std::io::Result<()>> {
     match fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Ok(Err(e)),
         _ => {}
     }
-    let mut f = platform::create_nofollow(path)?;
-    f.write_all(data)?;
-    f.sync_all()
+    let mut f = match platform::create_nofollow(path) {
+        Ok(f) => f,
+        Err(e) => return Ok(Err(e)),
+    };
+    if let Err(e) = check(&f) {
+        drop(f);
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(f.write_all(data).and_then(|()| f.sync_all()))
 }
 
 impl UsbStation {
@@ -71,6 +90,7 @@ impl UsbStation {
         UsbStation {
             serial: serial.to_owned(),
             write_error: None,
+            flashed: None,
         }
     }
 
@@ -179,17 +199,22 @@ impl Station for UsbStation {
     }
 
     fn flash_uf2(&mut self, uf2: &[u8]) -> Result<()> {
-        let dest = self.mount()?.join("EMBER.UF2");
+        let drive = self.device()?;
+        let mount = drive.mount()?;
         let data = uf2.to_vec();
-        let drive = self.drive();
         self.write_error = None;
+        self.flashed = Some(drive.clone());
+        let target = drive.clone();
         let res = bounded("writing the UF2 to the drive", WRITE_S, move || {
-            write_new(&dest, &data)
-        })?;
+            target.recheck(&mount)?;
+            write_new(&mount.join("EMBER.UF2"), &data, |f| {
+                target.check_file(f, &mount)
+            })
+        })??;
         if let Err(e) = res {
             // The bootloader resets when the last block lands, so the drive can vanish under
             // the write. Whether the app arrived is decided by the port coming back.
-            if !platform::drive_left(&drive) {
+            if !drive.left_after_error() {
                 return Err(Error::from(format!("cannot write the UF2: {e}")));
             }
             eprintln!(
@@ -197,9 +222,7 @@ impl Station for UsbStation {
             );
             self.write_error = Some(e.to_string());
         }
-        wait_for("the UF2 drive to leave", DRIVE_WAIT_S, || {
-            !platform::present(&drive)
-        })
+        wait_for("the UF2 drive to leave", DRIVE_WAIT_S, || drive.left())
     }
 
     fn last_write_error(&mut self) -> Option<String> {
@@ -227,7 +250,9 @@ impl Station for UsbStation {
 
     fn wait_app(&mut self) -> bool {
         wait_for("the board to reappear", PORT_WAIT_S, || {
-            self.port(|n| !n.contains("_Maint_")).is_some()
+            // The bootloader's own port, where the system still lists it, is not the app's.
+            let boot = |n: &str| self.flashed.as_ref().is_some_and(|d| d.has_port(n));
+            self.port(|n| !n.contains("_Maint_") && !boot(n)).is_some()
         })
         .is_ok()
     }
@@ -279,12 +304,12 @@ mod tests {
         // A file the drive already had is replaced.
         let dest = d.join("EMBER.UF2");
         fs::write(&dest, b"old old old").unwrap();
-        write_new(&dest, b"new").unwrap();
+        write_new(&dest, b"new", |_| Ok(())).unwrap().unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"new");
         // A link of that name is removed, not followed.
         fs::remove_file(&dest).unwrap();
         platform::try_symlink(&victim, &dest);
-        write_new(&dest, b"uf2").unwrap();
+        write_new(&dest, b"uf2", |_| Ok(())).unwrap().unwrap();
         assert_eq!(fs::read(&victim).unwrap(), b"keep");
         assert_eq!(fs::read(&dest).unwrap(), b"uf2");
         assert!(
@@ -293,6 +318,17 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+        // A file that turns out to be on another drive gets no data and does not stay.
+        let e = write_new(&dest, b"uf2", |f| {
+            assert_eq!(f.metadata()?.len(), 0);
+            Err(Error::from("another drive"))
+        })
+        .unwrap_err();
+        assert!(e.to_string().contains("another drive"), "{e}");
+        assert!(!dest.exists());
+        // A failed write is told from a failed check.
+        let missing = d.join("missing").join("EMBER.UF2");
+        assert!(write_new(&missing, b"uf2", |_| Ok(())).unwrap().is_err());
         fs::remove_dir_all(&d).unwrap();
     }
 }

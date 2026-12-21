@@ -9,6 +9,7 @@
 //! Nothing here calls Windows: the records come from `windows::device`, and the tests feed made-up
 //! ones on every system.
 
+use std::io;
 use std::path::PathBuf;
 
 use crate::backup::esp32s3::espflash::check_bridge_name;
@@ -80,7 +81,7 @@ struct UsbId {
 }
 
 /// `s` without `prefix`, in any letter case.
-fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+pub fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then(|| &s[prefix.len()..])
@@ -116,12 +117,12 @@ fn usb_id(instance: &str) -> Option<UsbId> {
 
 /// The USB device behind a port or disk (the nearest node that is a whole device, not one
 /// interface of it), and the interface number the chain passed through, 0 if none.
-fn usb_device(nodes: &[Node]) -> Option<(UsbId, u8, &str)> {
+fn usb_device(nodes: &[Node]) -> Option<(UsbId, u8, &Node)> {
     let mut interface = None;
     for n in nodes {
         match usb_id(&n.instance) {
             Some(id) if id.interface.is_some() => interface = interface.or(id.interface),
-            Some(id) => return Some((id, interface.unwrap_or(0), &n.product)),
+            Some(id) => return Some((id, interface.unwrap_or(0), n)),
             None => {}
         }
     }
@@ -172,7 +173,8 @@ impl Port {
     /// The by-id name of this port. A device without a serial number has none (no board could be
     /// told by it), except a CP210x bridge, which the user names by its port anyway.
     fn name(&self) -> Option<String> {
-        let (id, interface, product) = usb_device(&self.nodes)?;
+        let (id, interface, device) = usb_device(&self.nodes)?;
+        let product = device.product.as_str();
         let bridge = id.vid == VID_SILABS;
         if id.serial.is_none() && !bridge {
             return None;
@@ -196,6 +198,11 @@ impl Port {
         ))
     }
 
+    /// Whether this port is on the USB device with the instance id `device`.
+    pub fn is_on(&self, device: &str) -> bool {
+        usb_device(&self.nodes).is_some_and(|(_, _, n)| n.instance.eq_ignore_ascii_case(device))
+    }
+
     /// What stays the same while the same device is on this port: the port and the device's
     /// instance id. Opaque; only compared.
     fn identity(&self) -> PathBuf {
@@ -207,7 +214,8 @@ impl Port {
 impl Volume {
     /// The by-id name of this volume's disk; `None` if it is not a USB disk with a serial number.
     fn name(&self) -> Option<String> {
-        // `USBSTOR\DISK&VEN_..&PROD_..&REV_..\<serial>&<lun>`
+        // `USBSTOR\DISK&VEN_..&PROD_..&REV_..\<id>&<lun>`: the id is the USB serial number of
+        // a plain stick, and one Windows made up for the disk of a composite device.
         let disk = strip_ci(&self.nodes.first()?.instance, r"USBSTOR\")?;
         let lun: u8 = disk.rsplit_once('&')?.1.parse().ok()?;
         let serial = usb_device(&self.nodes)?.0.serial?;
@@ -223,6 +231,26 @@ impl Volume {
     pub fn serial(&self) -> Option<String> {
         usb_device(&self.nodes)?.0.serial
     }
+
+    /// The instance id of the USB device this volume is on.
+    pub fn device(&self) -> Option<&str> {
+        usb_device(&self.nodes).map(|(_, _, n)| n.instance.as_str())
+    }
+}
+
+/// Whether the USB device with the instance id `device` has gone, given the ids of the present
+/// ones. A failed query proves nothing, so it has not. (The firmware that starts after a flash has
+/// the same serial number and another product id, so another instance id.)
+pub fn has_left(present: &io::Result<Vec<String>>, device: &str) -> bool {
+    present
+        .as_ref()
+        .is_ok_and(|ids| !ids.iter().any(|id| id.eq_ignore_ascii_case(device)))
+}
+
+/// The device path of the volume in `\\?\Volume{<guid>}\<file>`.
+pub fn volume_device(path: &str) -> Option<&str> {
+    strip_ci(path, r"\\?\Volume{")?;
+    path.find('}').map(|end| &path[..=end])
 }
 
 /// The one of `all` called `name`. Two are refused: they could be two boards.
@@ -255,9 +283,17 @@ impl System {
     ///
     /// # Errors
     ///
-    /// There is none, or more than one.
+    /// There is none, or more than one, or another device claims its COM port too: the `COMn` that
+    /// is then opened could be either.
     pub fn port(&self, name: &str) -> Result<&Port> {
-        only(&self.ports, name, Port::name)
+        let port = only(&self.ports, name, Port::name)?;
+        if self.ports.iter().filter(|p| p.com == port.com).count() > 1 {
+            return Err(Error::from(format!(
+                "two devices claim {}, the port of {name}; unplug one of them",
+                port.com
+            )));
+        }
+        Ok(port)
     }
 
     /// The volume with this by-id name.
@@ -427,7 +463,7 @@ mod tests {
             root: root.into(),
             nodes: vec![
                 node(
-                    &format!(r"USBSTOR\DISK&VEN_ADAFRUIT&PROD_NRF_UF2&REV_1.0\{serial}&0"),
+                    r"USBSTOR\DISK&VEN_ADAFRUIT&PROD_NRF_UF2&REV_1.0\7&5&0&0002&0",
                     "",
                 ),
                 node(r"USB\VID_239A&PID_0029&MI_02\7&5&0&0002", ""),
@@ -555,6 +591,67 @@ mod tests {
     }
 
     #[test]
+    fn a_com_port_that_two_devices_claim_is_refused() {
+        // The other one is another board, or has no by-id name at all.
+        for other in [
+            companion("COM7", 0, "FEDCBA9876543210"),
+            companion("COM7", 0, "5&2f1c&0&4"),
+        ] {
+            let sys = system(
+                vec![companion("COM7", 0, S), other, companion("COM8", 0, "1")],
+                vec![],
+            );
+            let names = sys.serial_names();
+            let e = sys.port(&names[0]).unwrap_err().to_string();
+            assert!(e.contains("two devices claim COM7"), "{e}");
+            assert_eq!(sys.port(names.last().unwrap()).unwrap().com, "COM8");
+        }
+    }
+
+    #[test]
+    fn a_bootloader_has_left_only_when_its_usb_device_is_gone() {
+        let v = uf2(r"E:\", S);
+        let boot = v.device().unwrap();
+        assert_eq!(boot, format!(r"USB\VID_239A&PID_0029\{S}"));
+        let ids = |all: &[&str]| Ok(all.iter().map(|s| (*s).to_owned()).collect());
+        let hub = r"USB\ROOT_HUB30\4&1&0&0";
+        let app = format!(r"USB\VID_2FE3&PID_0006\{S}");
+        // The drive letter was ejected: the device is still there.
+        assert!(!has_left(&ids(&[hub, boot]), boot));
+        assert!(!has_left(&ids(&[&boot.to_ascii_lowercase()]), boot));
+        // The query failed.
+        assert!(!has_left(&Err(io::Error::other("x")), boot));
+        // It is gone, or the firmware runs, with the same serial number.
+        assert!(has_left(&ids(&[hub]), boot));
+        assert!(has_left(&ids(&[hub, &app]), boot));
+    }
+
+    #[test]
+    fn the_bootloaders_own_port_is_told_from_the_firmwares() {
+        let v = uf2(r"E:\", S);
+        let boot = Port {
+            com: "COM9".into(),
+            nodes: vec![
+                node(r"USB\VID_239A&PID_0029&MI_00\7&5&0&0000", ""),
+                v.nodes[2].clone(),
+            ],
+        };
+        assert!(boot.is_on(v.device().unwrap()));
+        assert!(!companion("COM7", 0, S).is_on(v.device().unwrap()));
+    }
+
+    #[test]
+    fn the_volume_of_a_file() {
+        assert_eq!(
+            volume_device(r"\\?\Volume{12-ab}\EMBER.UF2"),
+            Some(r"\\?\Volume{12-ab}")
+        );
+        for other in [r"\\?\Volume{12", r"\\?\E:\{a}", r"E:\EMBER.UF2", ""] {
+            assert_eq!(volume_device(other), None, "{other}");
+        }
+    }
+
+    #[test]
     fn a_uf2_drive_is_found_by_the_serial_of_its_usb_device() {
         let sys = system(
             vec![],
@@ -576,8 +673,18 @@ mod tests {
         stick.vendor = "SanDisk".into();
         assert_eq!(drive_serial(&stick.name().unwrap()), None);
         let mut unit = uf2(r"E:\", S);
-        unit.nodes[0].instance = format!(r"USBSTOR\DISK&VEN_A&PROD_B&REV_1\{S}&1");
+        unit.nodes[0].instance = r"USBSTOR\DISK&VEN_A&PROD_B&REV_1\7&5&0&0002&1".into();
         assert_eq!(drive_serial(&unit.name().unwrap()), None);
+        // A bootloader that is no composite device: its serial is in the disk's id too.
+        let mut plain = uf2(r"E:\", S);
+        plain.nodes = vec![
+            node(
+                &format!(r"USBSTOR\DISK&VEN_ADAFRUIT&PROD_NRF_UF2&REV_1.0\{S}&0"),
+                "",
+            ),
+            node(&format!(r"USB\VID_239A&PID_0029\{S}"), "nRF UF2"),
+        ];
+        assert_eq!(plain.name().as_deref(), Some(names[0].as_str()));
         let mut sata = uf2(r"E:\", S);
         sata.nodes = vec![node(r"SCSI\DISK&VEN_A&PROD_B\4&1&0&0", "")];
         assert_eq!(sata.name(), None);

@@ -334,15 +334,15 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
     let name = uf2.file_name().ok_or("the UF2 path has no file name")?;
     let dest = mount.join(name);
     println!("copying {} to {}", uf2.display(), dest.display());
-    dev.recheck(&mount)?;
-    if let Err(e) = platform::copy_to_drive(uf2, &dest) {
+    let copy = dev.start_copy(uf2, &mount, &dest)?;
+    if let Err(e) = copy.finish() {
         // The bootloader resets when the last block lands, so the drive can vanish under the copy.
-        if !platform::drive_left(&drive) {
+        if !dev.left_after_error() {
             return Err(e.into());
         }
         eprintln!("note: the drive went away during the copy ({e}); checking the board restarts");
     }
-    wait_for("the UF2 drive to leave", 30, || !platform::present(&drive))?;
+    wait_for("the UF2 drive to leave", 30, || dev.left())?;
     // The new image may enumerate under another name or not at all (bring-up and test images),
     // so a missing port is a warning: the bootloader already took the image.
     match wait_for("the board to reappear", 30, || cdc_path(&serial).is_some()) {

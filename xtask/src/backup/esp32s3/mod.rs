@@ -983,7 +983,7 @@ pub fn check_port_arg(board: Board, serial: Option<&str>, port: Option<&Path>) -
 fn open_tool(l: &'static Layout, mac: &[u8; 6], port: Option<&Path>) -> Result<Espflash> {
     match port {
         Some(p) if needs_port(l.board) => Espflash::over_uart(uart_port(p)?, l, *mac),
-        None if !needs_port(l.board) => Espflash::new(port_for(mac)?, l),
+        None if !needs_port(l.board) => Espflash::new(port_for(mac)?, l, *mac),
         _ => Err(check_port_arg(l.board, Some(&mac_colon(mac)), port)
             .err()
             .unwrap_or_else(|| Error::from("--port does not fit this board"))),
