@@ -182,8 +182,9 @@ fn stop_and_clean() {
 }
 
 /// On SIGINT and SIGTERM: kill the running tool, clean up, then exit with the shell's status for
-/// the signal. On Windows also when the console window is closed or the session ends; there it is
-/// done before the system is answered, as the process ends right after.
+/// the signal. On Windows also when the console window is closed; there it is done before the system
+/// is answered, as the process ends right after. (At a logoff or shutdown Windows may end the process
+/// without telling it.)
 pub fn install_signal_cleanup() -> Result<()> {
     let cannot = |e: &dyn std::fmt::Display| {
         Error::from(format!("cannot install the interrupt handler: {e}"))
