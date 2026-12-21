@@ -181,6 +181,10 @@ impl<A> ZcConfigSource for RoomMesh<A> {
     fn zc_config(&self) -> ZcPolicyConfig {
         ZcPolicyConfig::from_prefs(&self.prefs, None)
     }
+    // Half the pool: a room pushes posts to every client, and repeating is off by default.
+    fn forward_reserve(&self, pool: usize) -> usize {
+        pool / 2
+    }
 }
 
 impl<A: UplinkHook> RoomMesh<A> {

@@ -7,7 +7,7 @@
 
 use heapless::Vec;
 use meshcore::chat::{ChatHandler, ChatMesh};
-use meshcore::dispatcher::{AirtimeAccounting, DutyCycle, LbtRefusal};
+use meshcore::dispatcher::{AirtimeAccounting, DutyCycle, ForwardLimits, LbtRefusal};
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::{MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
 use meshcore::packet::Packet;
@@ -57,6 +57,17 @@ impl ZcPolicyConfig {
 pub trait ZcConfigSource {
     /// The current config.
     fn zc_config(&self) -> ZcPolicyConfig;
+
+    /// Slots of a pool of `pool` packets that forwards never take ([`ForwardLimits::reserve`]):
+    /// a quarter by default, 8 of the 32 every role has. That holds the frame being received, the
+    /// answer to it (at most a path return, a reply and two ACKs), and an advert and telemetry of
+    /// the node's own on top. The 24 slots left are 15 to 30 s of 100-byte packets back to back on
+    /// the common presets (SF8 at 62.5 kHz to SF11 at 250 kHz), more than a working mesh has
+    /// waiting. A role that sends more of its own, and for which forwarding is a side job, keeps
+    /// more.
+    fn forward_reserve(&self, pool: usize) -> usize {
+        pool / 4
+    }
 }
 
 impl<H: ChatHandler + ZcConfigSource, const C: usize, const CH: usize> ZcConfigSource
@@ -64,6 +75,9 @@ impl<H: ChatHandler + ZcConfigSource, const C: usize, const CH: usize> ZcConfigS
 {
     fn zc_config(&self) -> ZcPolicyConfig {
         self.handler().zc_config()
+    }
+    fn forward_reserve(&self, pool: usize) -> usize {
+        self.handler().forward_reserve(pool)
     }
 }
 
@@ -159,7 +173,12 @@ impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
                 0
             };
             let delay = 20 + ctx.rng().next_int(0, airtime.saturating_add(1));
-            ctx.send_packet(h, prio, delay);
+            // The packet has been on the air once already, so a resend gets no more than a
+            // forward does, whoever sent it first.
+            if !ctx.send_forward(h, prio, delay) {
+                self.retry.on_tx_fail(&p);
+                break;
+            }
         }
     }
 }
@@ -175,6 +194,19 @@ const DUTY_WINDOW_MS: u32 = 3_600_000;
 const TX_STARVATION_MS: u32 = 60_000;
 /// Shortest time the radio may look busy, with no reception ending, before it is recovered.
 const RX_STUCK_MIN_MS: u32 = 10_000;
+
+/// How long a forward may wait past the time it was due before it is dropped: 10 minutes.
+///
+/// It has to be longer than the waits a working mesh causes:
+/// - Lost rounds: on the slowest preset (SF12 at 62.5 kHz) a full packet lasts 19 to 29 s and the
+///   widest draw (64 slots of 266 ms) 17 s, so a forward can lose a dozen rounds in a row to full
+///   packets.
+/// - Duty cycle: an exhausted budget opens again once half a full packet's airtime is refilled. At
+///   the default 10 % that takes at most 2.4 minutes, on SF12 at 62.5 kHz. At a 1 % limit it takes
+///   1.6 to 3.3 minutes at SF8 and 62.5 kHz or SF11 and 250 kHz. Only SF12, and SF11 at 62.5 kHz,
+///   can need more than 10 minutes at 1 % (up to 24), and a forward that late helps nobody: its
+///   sender gave up or tried again long before.
+const FORWARD_MAX_WAIT_MS: u32 = 10 * 60 * 1000;
 
 // A hook this wrapper does not name would silently get the trait's default, not the role's answer.
 // Without `crypto-v2` it leaves out `accept_envelope` on purpose (see there).
@@ -224,6 +256,13 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     }
     fn deadline_maintenance(&self) -> bool {
         true
+    }
+    /// Not ZephCore's: there forwards may fill the pool and wait forever.
+    fn forward_limits(&self, pool: usize) -> ForwardLimits {
+        ForwardLimits {
+            max_wait_ms: FORWARD_MAX_WAIT_MS,
+            reserve: u8::try_from(self.inner.forward_reserve(pool)).unwrap_or(u8::MAX),
+        }
     }
 
     // ---- wrapper owns: delays ----
@@ -639,6 +678,37 @@ mod tests {
                 assert!((1..=100).contains(&d), "{d}");
             }
         }
+    }
+
+    /// Forwards are limited in production, by the size of the pool the role runs on.
+    #[test]
+    fn production_limits_what_forwards_take() {
+        let zc = ZcPolicy::new(Probe::default());
+        let l = zc.forward_limits(32);
+        assert_eq!((l.max_wait_ms, l.reserve), (600_000, 8));
+        assert_eq!(zc.forward_limits(4).reserve, 1);
+        assert_eq!(zc.forward_limits(usize::MAX).reserve, u8::MAX);
+    }
+
+    /// A resend is a repeat: it takes no slot of the reserve, and one refused is given up.
+    #[test]
+    fn a_resend_is_queued_as_a_forward() {
+        let mut zc = ZcPolicy::new(Probe {
+            cfg: retry_cfg(1, 500),
+            ..Probe::default()
+        });
+        let mut rig = Rig::new();
+        let mut mesh = new_mesh();
+        let p = flood_packet(6);
+        zc.log_tx(&p, p.raw_len());
+        for _ in 0..2 {
+            let mut sys = rig.sys();
+            mesh.with_ctx(&mut zc, &mut sys.env, |zc, ctx| zc.on_maintenance(ctx));
+            rig.clock.advance(500);
+        }
+        let pool = mesh.dispatcher().pool();
+        assert_eq!(pool.outbound_total(), 1);
+        assert!(pool.outbound_is_forward(0));
     }
 
     #[test]

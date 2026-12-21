@@ -1538,6 +1538,71 @@ fn lbt_refusal_requeues_and_the_frame_goes_out() {
     );
 }
 
+/// A channel message from someone else, told apart by `n`.
+fn group_flood(n: u8) -> Vec<u8> {
+    build(
+        ROUTE_TYPE_FLOOD,
+        PAYLOAD_TYPE_GRP_TXT,
+        None,
+        &[],
+        &[0x5A, n, 1, 2, 3, 4, 5, 6],
+    )
+}
+
+/// Someone keeps the channel busy while flood after flood comes in to be forwarded. The queue
+/// fills, but the admin's requests are still heard and answered, and what has waited more than 10
+/// minutes is not sent any more.
+#[test]
+fn a_busy_channel_does_not_shut_the_admin_out() {
+    let a = Client::new(50);
+    let mut w = World::new(vec![Node::new(1)]);
+    w.run(2);
+    admin_login(&mut w, 0, &a, 100);
+    w.run(12_000); // the boot advert is out
+    let queued = |w: &World| w.nodes[0].role.mesh().dispatcher().pool().outbound_total();
+    assert_eq!(queued(&w), 0);
+
+    w.nodes[0].radio().receiving = true;
+    for n in 0..60 {
+        w.inject(0, &group_flood(n));
+        w.run(1_000);
+    }
+    assert_eq!(queued(&w), 24, "forwards stop short of the reserve");
+    let rep = w.nodes[0].pub_key();
+    w.inject(0, &a.req(&rep, 200, &[0x01]));
+    w.inject(0, &a.txt(&rep, 201, TXT_TYPE_CLI_DATA, "ver"));
+    w.run(1_000);
+    assert_eq!(queued(&w), 26, "both were heard and answered");
+
+    // The channel clears for a while: the answers go out.
+    let t = w.t;
+    w.nodes[0].radio().receiving = false;
+    w.run(5_000);
+    let got = replies_to(&w, 0, &a, t);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(queued(&w), 0);
+
+    // Busy again. The answer to a request made now outlives every forward.
+    w.nodes[0].radio().receiving = true;
+    for n in 100..110 {
+        w.inject(0, &group_flood(n));
+        w.run(100);
+    }
+    w.inject(0, &a.req(&rep, 300, &[0x01]));
+    w.run(1_000);
+    assert_eq!(queued(&w), 11);
+    for _ in 0..11 {
+        w.t += 60_000;
+        w.run(1_000);
+    }
+    assert_eq!(queued(&w), 1, "only the node's own packet is left");
+    let t = w.t;
+    w.nodes[0].radio().receiving = false;
+    w.run(2_000);
+    assert_eq!(replies_to(&w, 0, &a, t).len(), 1);
+    assert_eq!(w.frames_from(0, t).len(), 1, "nothing stale is forwarded");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Catalog ports
 // ---------------------------------------------------------------------------------------------

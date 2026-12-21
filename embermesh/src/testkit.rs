@@ -783,6 +783,8 @@ pub struct QueueRadio<const N: usize> {
     pub lbt_slot_ms: u32,
     /// What `last_rx_end_ms` reports (0 = none).
     pub rx_end_ms: u32,
+    /// A reception is in progress the whole time (`is_receiving`): someone keeps the channel busy.
+    pub receiving: bool,
     outcome: Option<TxOutcome>,
 }
 
@@ -807,6 +809,7 @@ impl<const N: usize> QueueRadio<N> {
             no_lbt_sends: 0,
             lbt_slot_ms: 0,
             rx_end_ms: 0,
+            receiving: false,
             outcome: None,
         }
     }
@@ -890,7 +893,7 @@ impl<const N: usize> Radio for QueueRadio<N> {
         self.outcome.is_none()
     }
     fn is_receiving(&mut self) -> bool {
-        false
+        self.receiving
     }
 }
 

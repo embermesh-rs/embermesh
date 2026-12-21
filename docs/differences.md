@@ -1564,6 +1564,28 @@ RAK3112, the Heltec WiFi LoRa 32 V3, V4 and V4-R8 and the LilyGo T-Beam 1W. How 
 Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
 [migrating-from-zephcore.md](migrating-from-zephcore.md#go-back-to-zephcore).
 
+## Send queue
+
+A packet waits in a pool of 32 until the channel is free and the duty cycle allows it. A frame
+that comes in needs a free place in the same pool.
+
+- **Forwards cannot fill the pool.** In ZephCore and MeshCore they can. While the channel stays busy,
+  a forward never leaves the queue, so anyone in range who keeps the receiver busy can fill the
+  pool. From then on every received frame is lost, the owner's admin commands too. EmberMesh keeps
+  some places that forwards never take: 8 of 32 on a repeater, 16 on a room server and a companion,
+  which send more of their own. A forward that finds no other place is dropped, as in a full pool,
+  and sets the same bit (1) in the error flags that `stats-core` and the status request report.
+- **A forward is dropped after waiting 10 minutes** past the time it was due. ZephCore and MeshCore
+  send it however old it is. By then its sender has given up or tried again. Waits of a working
+  mesh are shorter, on slow presets and with a duty-cycle limit too. The one exception is a node
+  that has used up a 1% limit on SF12 (or SF11 at 62.5 kHz), which can wait longer for its next
+  packet.
+- **The node's own packets are never dropped for their age** (replies, ACKs, adverts, room posts,
+  the app's messages), and may use every place. An automatic resend (`flood.retry`) counts as a
+  forward, because the packet has been sent once already.
+- **What you see.** A dropped forward is a failed transmission in the packet log. There is no
+  counter for it, because no ZephCore reply has a field that fits.
+
 ## Power and reliability
 
 - A 30-second hardware watchdog restarts a hung node.

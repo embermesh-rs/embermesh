@@ -36,7 +36,9 @@ use embermesh::ext::MAINTENANCE_IDLE;
 use embermesh::ext::contention::{ContentionTracker, packet_hash32};
 use embermesh::policy::{ZcConfigSource, ZcPolicy, ZcPolicyConfig};
 use meshcore::consts::MAX_TRANS_UNIT;
-use meshcore::dispatcher::{AirtimeAccounting, DutyCycle, Env, LbtRefusal, LbtStats};
+use meshcore::dispatcher::{
+    AirtimeAccounting, DutyCycle, Env, ForwardLimits, LbtRefusal, LbtStats,
+};
 use meshcore::envelope::Envelope;
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::{
@@ -706,6 +708,9 @@ impl MeshHandler for TracePolicy {
     }
     fn deadline_maintenance(&self) -> bool {
         self.0.deadline_maintenance()
+    }
+    fn forward_limits(&self, pool: usize) -> ForwardLimits {
+        self.0.forward_limits(pool)
     }
     fn retransmit_delay_ms(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> u32 {
         if self.pol().zc_adaptive_delays {
