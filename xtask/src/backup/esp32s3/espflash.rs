@@ -11,15 +11,16 @@
 //! is checked once the chip answers. Only the given port is ever opened: opening a bridge's port
 //! resets the board behind it.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use super::super::layout::{ESP32S3, Layout};
-use super::super::probe::capture_max;
+use super::super::probe::{capture, capture_max};
 use super::super::safety::PrivateDir;
 use crate::flash::run_bounded;
 use crate::platform;
@@ -617,6 +618,50 @@ pub fn same_chip(want: &[u8; 6], info: &ChipInfo) -> Result<()> {
     Ok(())
 }
 
+/// The MAC that a tool printed about the chip of the session it ran: `espflash` 4 prints it for
+/// `read-flash`, `write-bin` and `flash` (`MAC address:`), `esptool` 5 for every command (`MAC:`).
+/// `None` if there is no such line.
+///
+/// # Errors
+///
+/// A MAC is malformed, or two lines disagree.
+pub fn session_mac(raw: &[u8]) -> Result<Option<[u8; 6]>> {
+    let text = String::from_utf8_lossy(raw);
+    let mut found = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !matches!(key.trim(), "MAC address" | "MAC") {
+            continue;
+        }
+        let mac = mac_arg(value.trim())?;
+        if found.replace(mac).is_some_and(|m| m != mac) {
+            return Err(Error::from("the tool printed two different MAC addresses"));
+        }
+    }
+    Ok(found)
+}
+
+/// Checks `got`, the MAC of the chip that `step` ran on, against the job's chip `want`. For a check
+/// after the step: whatever it did is done.
+///
+/// # Errors
+///
+/// They differ.
+fn ran_on(step: &str, want: &[u8; 6], got: &[u8; 6]) -> Result<()> {
+    if got == want {
+        return Ok(());
+    }
+    Err(Error::from(format!(
+        "after `{step}` the board behind the port reports MAC {}, not {}: was another board plugged \
+         in? What was read is not used; what was written, erased or reset may be on that other \
+         board. Check both boards",
+        mac_colon(got),
+        mac_colon(want)
+    )))
+}
+
 /// Parses the output of `esptool read-mem <addr>`: exactly one line `0x<addr> = 0x<value>`, as
 /// esptool 5 prints it (`cmds.read_mem`: `f"{address:#010x} = {value:#010x}"`); the other lines
 /// (`Connecting...`, the chip name) are ignored. The output is bounded like `board-info`'s.
@@ -754,6 +799,8 @@ pub struct Espflash {
     /// The MAC of the chip the job is for, read again before the steps that write where the port
     /// does not carry it ([`Espflash::check_chip_before_write`]).
     mac: Option<[u8; 6]>,
+    /// Whether what the tools open names the board ([`platform::TOOL_PORT_HAS_MAC`]).
+    port_has_mac: bool,
     layout: &'static Layout,
     /// An empty private directory the tool runs in, so it finds no config file or project of the
     /// caller's working directory (it reads `espflash.toml` and `Cargo.toml` there).
@@ -795,6 +842,7 @@ impl Espflash {
             link: Link::UsbJtag,
             device: None,
             mac: None,
+            port_has_mac: platform::TOOL_PORT_HAS_MAC,
             layout,
             cwd: tool_cwd()?,
         })
@@ -838,17 +886,39 @@ impl Espflash {
     fn check_chip_before_write(&self) -> Result<()> {
         let Some(want) = self
             .mac
-            .filter(|_| rechecks_chip(self.link, platform::TOOL_PORT_HAS_MAC))
+            .filter(|_| rechecks_chip(self.link, self.port_has_mac))
         else {
             return Ok(());
         };
+        same_chip(&want, &self.chip_now("before a write")?)
+    }
+
+    /// `board-info` again, for the check of the chip at the moment `when`.
+    fn chip_now(&self, when: &str) -> Result<ChipInfo> {
         let out = capture_max(&mut self.command("board-info", &[])?, limit::INFO, MAX_INFO)
             .map_err(|e| {
                 Error::from(format!(
-                    "espflash board-info, the check of the chip before a write: {e}"
+                    "espflash board-info, the check of the chip {when}: {e}"
                 ))
             })?;
-        same_chip(&want, &parse_board_info(&out)?)
+        parse_board_info(&out)
+    }
+
+    /// The MAC to check around every step, reads and resets too, where the port that the tools open
+    /// does not name the board: a `COMn` on Windows. `None` on Linux, whose by-id path does.
+    ///
+    /// `espflash` and `esptool` open the port themselves, each in a new process, so what xtask knew
+    /// about a `COMn` a moment before says nothing certain about the chip they reach. Before a step
+    /// the MAC is read with `board-info`. After it, the MAC that the tool printed in that very
+    /// session counts, which proves what the step ran on; for a step that prints none (an erase)
+    /// `board-info` runs again.
+    ///
+    /// What remains: a board that is swapped between the check and the step can still be written,
+    /// erased or reset by mistake, which is reported but not prevented, and one that is swapped for
+    /// an erase and swapped back before the check after it is not noticed. Boards must not be
+    /// unplugged or swapped during an operation; the documentation says so.
+    fn unnamed_port_mac(&self) -> Option<[u8; 6]> {
+        self.mac.filter(|_| !self.port_has_mac)
     }
 
     /// Checks that `espflash` is installed and new enough.
@@ -965,13 +1035,25 @@ impl Espflash {
         if self.link == Link::UartBridge {
             return Ok(());
         }
+        self.run_esptool("write-mem", self.esptool_args())
+            .map_err(|e| Error::from(format!("clearing FORCE_DOWNLOAD_BOOT: {e}")))
+    }
+
+    /// Runs `esptool` with `args`, whose command is `sub`.
+    fn run_esptool(&self, sub: &str, args: Vec<OsString>) -> Result<()> {
         let mut c = Command::new(&self.esptool);
-        c.args(self.esptool_args())
+        c.args(args)
             .current_dir(self.cwd.path())
             .stdin(Stdio::null());
         self.scrub(&mut c);
-        run_bounded(&mut c, limit::INFO)
-            .map_err(|e| Error::from(format!("clearing FORCE_DOWNLOAD_BOOT: {e}")))
+        let Some(want) = self.unnamed_port_mac() else {
+            return run_bounded(&mut c, limit::INFO);
+        };
+        // The chip is not asked again if there is no MAC: that would reset it.
+        match session_mac(&run_shown(&mut c, limit::INFO)?)? {
+            Some(got) => ran_on(&format!("esptool {sub}"), &want, &got),
+            None => Ok(()),
+        }
     }
 
     /// Reads the 32-bit word at `addr` through the stub `board-info` left running (at 115200
@@ -989,6 +1071,9 @@ impl Espflash {
         self.scrub(&mut c);
         let out = capture_max(&mut c, limit::INFO, MAX_INFO)
             .map_err(|e| Error::from(format!("esptool read-mem: {e}")))?;
+        if let (Some(want), Some(got)) = (self.unnamed_port_mac(), session_mac(&out)?) {
+            ran_on("esptool read-mem", &want, &got)?;
+        }
         parse_read_mem(&out, addr)
     }
 
@@ -1099,10 +1184,74 @@ impl Espflash {
         }
     }
 
-    fn run(&self, sub: &str, extra: &[OsString], secs: u64) -> Result<()> {
+    /// Runs `sub`, with no check of the chip it runs on.
+    fn run_unchecked(&self, sub: &str, extra: &[OsString], secs: u64) -> Result<()> {
         run_bounded(&mut self.command(sub, extra)?, secs)
             .map_err(|e| Error::from(format!("espflash {sub}: {e}")))
     }
+
+    /// Runs `sub`, which leaves the chip in the ROM loader, and where the port does not name the
+    /// board, checks what it ran on ([`Espflash::unnamed_port_mac`]).
+    fn run(&self, sub: &str, extra: &[OsString], secs: u64) -> Result<()> {
+        let Some(want) = self.unnamed_port_mac() else {
+            return self.run_unchecked(sub, extra, secs);
+        };
+        let out = run_shown(&mut self.command(sub, extra)?, secs)
+            .map_err(|e| Error::from(format!("espflash {sub}: {e}")))?;
+        let step = format!("espflash {sub}");
+        let got = match session_mac(&out)? {
+            Some(mac) => mac,
+            None => self.chip_now(&format!("after `{step}`"))?.mac,
+        };
+        ran_on(&step, &want, &got)
+    }
+
+    /// After a reset into the firmware, where the port does not name the board: checks that the
+    /// job's board is still on the port `opened` that the tool was told to open. The chip is not
+    /// asked for its MAC, which would stop the firmware again; its USB port has the MAC in its name.
+    /// A bridge has no such name: there it must be the same bridge.
+    fn check_after_reset(&self, opened: &OsStr) -> Result<()> {
+        if self.link == Link::UartBridge {
+            return self.check_port();
+        }
+        let gone = self.port.as_os_str();
+        let end = Instant::now() + Duration::from_secs(limit::PORT);
+        loop {
+            let now = platform::tool_port(&self.port);
+            if now == opened {
+                return Ok(());
+            }
+            if port_moved(&now, opened, gone) {
+                return Err(Error::from(format!(
+                    "the board was reset through {}, but is on {} now: another board may have been \
+                     reset. Check both boards",
+                    opened.display(),
+                    now.display()
+                )));
+            }
+            if now != gone || Instant::now() >= end {
+                // A firmware that is not EmberMesh can leave the chip without this port.
+                eprintln!("note: the port the board was reset through could not be checked again");
+                return Ok(());
+            }
+            sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Whether the board called `name` is on another port `now` than the one that was `opened`. Both are
+/// what [`platform::tool_port`] gave: `name` itself, which says nothing, if the board was not there.
+fn port_moved(now: &OsStr, opened: &OsStr, name: &OsStr) -> bool {
+    now != opened && now != name && opened != name
+}
+
+/// Runs `c` as [`run_bounded`] does, and returns what it wrote to its standard output, which is also
+/// shown, once it has ended.
+fn run_shown(c: &mut Command, secs: u64) -> Result<Vec<u8>> {
+    let out = capture(c, secs)?;
+    // Whether it can be shown does not matter to the board.
+    let _ = std::io::stdout().write_all(&out);
+    Ok(out)
 }
 
 /// A path as the tools take it: absolute, because they run in a private working directory of
@@ -1141,6 +1290,9 @@ impl EspTool for Espflash {
         check_in_flash(self.layout, addr, len)?;
         if out.exists() {
             return Err(Error::from(format!("{} exists; refusing", out.display())));
+        }
+        if let Some(want) = self.unnamed_port_mac() {
+            same_chip(&want, &self.chip_now("before a read")?)?;
         }
         self.run(
             "read-flash",
@@ -1211,25 +1363,32 @@ impl EspTool for Espflash {
         if self.link != Link::UartBridge {
             return Ok(false);
         }
-        self.run("reset", &[], limit::INFO).map(|()| true)
+        // Not checked: a board with another MAC is one of the reasons to be here.
+        self.run_unchecked("reset", &[], limit::INFO).map(|()| true)
     }
 
     fn hard_reset(&self) -> Result<()> {
+        let opened = match self.unnamed_port_mac() {
+            Some(want) => {
+                same_chip(&want, &self.chip_now("before the reset")?)?;
+                Some(platform::tool_port(&self.port))
+            }
+            None => None,
+        };
         // A failure to clear the bit does not stop the reset (the chip would stay in the ROM
         // loader), but is reported: the board then needs a power cycle. Over a USB-UART bridge
         // nothing is cleared (see `clear_force_download`).
         let cleared = self.clear_force_download();
         let reset = if self.resets_by_watchdog() {
-            let mut c = Command::new(&self.esptool);
-            c.args(self.esptool_watchdog_reset_args())
-                .current_dir(self.cwd.path())
-                .stdin(Stdio::null());
-            self.scrub(&mut c);
-            run_bounded(&mut c, limit::INFO)
+            self.run_esptool("read-mac", self.esptool_watchdog_reset_args())
                 .map_err(|e| Error::from(format!("esptool watchdog reset: {e}")))
         } else {
-            self.run("reset", &[], limit::INFO)
+            self.run_unchecked("reset", &[], limit::INFO)
         };
+        let reset = reset.and_then(|()| match &opened {
+            Some(port) => self.check_after_reset(port),
+            None => Ok(()),
+        });
         match (cleared, reset) {
             (Ok(()), r) => r,
             (Err(e), Ok(())) => Err(Error::from(format!(
@@ -2017,6 +2176,152 @@ mod tests {
         assert_eq!(ran(&tools), ["write-bin"]);
         let _ = fs::remove_dir_all(&d);
         let _ = fs::remove_dir_all(&tools);
+    }
+
+    /// A stand-in for both tools in `dir`, for a port that does not name the board. It logs its
+    /// command, and prints the chip `dir/mac` for the commands that the real tools print it for;
+    /// `dir/swap`, if it is there, names a command during which another board is plugged in: after
+    /// connecting for a command that prints nothing, before it for one that does.
+    #[cfg(unix)]
+    fn fake_tools(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("tool");
+        let script = r#"#!/bin/sh
+d=$(dirname "$0")
+case "$1" in --chip) for sub in "$@"; do case "$sub" in write-mem|read-mac) break;; esac; done;; *) sub=$1;; esac
+echo "$sub" >> "$d/log"
+if [ "$(cat "$d/swap" 2>/dev/null)" = "$sub" ]; then echo 02:00:00:ab:cd:e0 > "$d/mac"; fi
+case "$sub" in
+board-info|read-flash|write-bin|flash)
+  printf 'Chip type:         esp32s3 (revision v0.2)\nFlash size:        8MB\nMAC address:       %s\n' "$(cat "$d/mac")";;
+write-mem|read-mac) printf 'MAC:                %s\n' "$(cat "$d/mac")";;
+esac
+"#;
+        fs::write(&p, script).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+        p
+    }
+
+    /// The tool as it is on Windows, on the board [`MAC`] at first; `swap` is for [`fake_tools`].
+    #[cfg(unix)]
+    fn on_unnamed_port(dir: &Path, swap: &str) -> Espflash {
+        let tool = fake_tools(dir);
+        fs::write(dir.join("mac"), "02:00:00:ab:cd:ef").unwrap();
+        fs::write(dir.join("swap"), swap).unwrap();
+        let port = dir.join("port");
+        fs::write(&port, b"").unwrap();
+        let mut t = Espflash::with_programs(&tool, &tool, port, &XIAO_S3).unwrap();
+        t.mac = Some(MAC);
+        t.port_has_mac = false;
+        t
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_a_port_that_does_not_name_the_board_every_step_is_checked_before_and_after() {
+        let d = tmpdir("unnamed");
+        let file = d.join("data.bin");
+        fs::write(&file, [0u8; 0x1000]).unwrap();
+        type Step<'a> = (
+            &'a str,
+            &'a [&'a str],
+            Box<dyn Fn(&Espflash) -> Result<()> + 'a>,
+        );
+        let steps: Vec<Step<'_>> = vec![
+            (
+                "read-flash",
+                &["board-info", "read-flash"],
+                Box::new(|t| t.read_flash(0, 0x1000, &d.join("out"))),
+            ),
+            (
+                "write-bin",
+                &["board-info", "write-bin"],
+                Box::new(|t| t.write_bin(0x1_0000, &file)),
+            ),
+            (
+                "flash",
+                &["board-info", "write-mem", "flash"],
+                Box::new(|t| t.flash_elf(&file, &file, "8mb")),
+            ),
+            // An erase prints no MAC: it is read again.
+            (
+                "erase-flash",
+                &["board-info", "erase-flash", "board-info"],
+                Box::new(|t| t.erase_flash()),
+            ),
+            (
+                "erase-region",
+                &["board-info", "erase-region", "board-info"],
+                Box::new(|t| t.erase_region(0x3A_0000, 0x1000)),
+            ),
+        ];
+        for (sub, runs, step) in &steps {
+            let t = on_unnamed_port(&d, "");
+            step(&t).unwrap();
+            assert_eq!(ran(&d), *runs, "{sub}");
+            // Another board gets plugged in during the step: reported, whatever the tool says.
+            let t = on_unnamed_port(&d, sub);
+            let e = step(&t).unwrap_err().to_string();
+            assert!(
+                e.contains(&format!("after `espflash {sub}`"))
+                    && e.contains("MAC 02:00:00:AB:CD:E0, not 02:00:00:AB:CD:EF"),
+                "{sub}: {e}"
+            );
+            // It was there before the step: the step is not run.
+            let _ = ran(&d);
+            let e = step(&t).unwrap_err().to_string();
+            assert!(e.contains("This step was not run"), "{sub}: {e}");
+            assert_eq!(ran(&d), ["board-info"], "{sub}");
+        }
+        // The register write before a flash reaches another board: the flash does not run.
+        let t = on_unnamed_port(&d, "write-mem");
+        let e = t.flash_elf(&file, &file, "8mb").unwrap_err().to_string();
+        assert!(e.contains("after `esptool write-mem`"), "{e}");
+        assert_eq!(ran(&d), ["board-info", "write-mem"]);
+        // A reset is checked before; after it, the chip is not stopped again.
+        let t = on_unnamed_port(&d, "");
+        t.hard_reset().unwrap();
+        assert_eq!(ran(&d), ["board-info", "write-mem", "reset"]);
+        fs::write(d.join("mac"), "02:00:00:ab:cd:e0").unwrap();
+        assert!(t.hard_reset().is_err());
+        assert_eq!(ran(&d), ["board-info"], "another board is not reset");
+        // A board that was reset through another port than the one it is on.
+        let moved = |now: &str, opened: &str| {
+            let os = OsStr::new;
+            port_moved(os(now), os(opened), os("usb-x"))
+        };
+        assert!(moved("COM8", "COM7"));
+        assert!(!moved("COM7", "COM7"));
+        assert!(!moved("usb-x", "COM7") && !moved("COM7", "usb-x"), "gone");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_of_a_board_that_was_swapped_gets_no_manifest() {
+        let d = tmpdir("swapped");
+        let out = d.join("backup");
+        let t = on_unnamed_port(&d, "read-flash");
+        let e = super::super::backup(&t, &XIAO_S3, &MAC, &out, true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("after `espflash read-flash`"), "{e}");
+        assert!(!out.exists(), "nothing is kept");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_mac_of_a_session_is_read_from_what_the_tools_print() {
+        let mac = |s: &str| session_mac(s.as_bytes());
+        assert_eq!(mac(INFO).unwrap(), Some(MAC));
+        // esptool: once when it connects, and once more for `read-mac`.
+        let line = "MAC:                02:00:00:ab:cd:ef\n";
+        let out = format!("Connected to ESP32-S3 on COM7:\n{line}\n{line}Staying in bootloader.\n");
+        assert_eq!(mac(&out).unwrap(), Some(MAC));
+        assert_eq!(mac("").unwrap(), None);
+        assert_eq!(mac("Flash has been erased!\r\n").unwrap(), None);
+        assert!(mac("MAC address: garbage\n").is_err());
+        assert!(mac(&format!("{INFO}{}", line.replace("ef", "e0"))).is_err());
     }
 
     #[test]
