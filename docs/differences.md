@@ -598,7 +598,9 @@ against ZephCore built with the guard. Stock MeshCore has nothing like it.
   also admits at most 8 that are short of that 6-hour, three-advert tenure: past that a fresh
   key takes no free slot, and may only displace another such entry that is farther away (a
   newcomer never displaces an entry as close as it, as in ZephCore), so a flood of fresh keys
-  cannot fill the table. ZephCore admits any sender to a free slot. This slows how fast a node
+  cannot fill the table. Such an entry whose last advert is more than 5 days old (it no longer
+  votes) gives its slot back when a new sender is heard, so neighbours that advertised and left
+  do not hold those 8 slots for good. ZephCore admits any sender to a free slot. This slows how fast a node
   that just rebooted fills its table (eight at a time, more as those earn the tenure) for the mesh
   step as well; the uplink's corroboration counts the same table as before. On a small mesh, with
   fewer than six long-tenured senders, a node that rebooted without a battery-backed clock stays

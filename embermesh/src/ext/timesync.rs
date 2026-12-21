@@ -493,6 +493,18 @@ impl MeshTimeSync {
             return;
         }
 
+        // A sender short of the vouch tenure whose sample expired no longer votes: it gives its
+        // slot back, so neighbours that advertised and left do not hold the cap below for good.
+        // A live entry and a sender with the vouch tenure are kept. Saturating: a sample
+        // stamped later than `up` is not expired (uptime in seconds wraps after 136 years).
+        for s in &mut self.slots {
+            if s.used
+                && Self::unproven(s, up)
+                && up.saturating_sub(s.arrival_uptime) > MAX_SAMPLE_AGE_SECS
+            {
+                *s = Slot::default();
+            }
+        }
         // Senders short of the vouch tenure hold at most `YOUNG_SLOTS_MAX` slots (embermesh
         // hardening): past that a newcomer takes no free slot and may only displace one of them.
         let unproven = self
@@ -1657,6 +1669,34 @@ mod tests {
         f.advert(40, 0, 21_701, 0);
         assert!(in_table(&f, 40));
         assert_eq!(used(&f), YOUNG_SLOTS_MAX + 1);
+    }
+
+    #[test]
+    fn expired_senders_short_of_the_vouch_tenure_give_their_slots_back() {
+        // Eight direct neighbours advertise once and go: they fill the young slots.
+        let mut f = Fixture::new(EPOCH, false);
+        for id in 1..=8 {
+            f.advert(id, 0, 100, 0);
+        }
+        // One of them is still heard, the others stay silent.
+        f.advert(8, 0, 100 + MAX_SAMPLE_AGE_SECS, 0);
+        // While their samples still vote, an equally close newcomer is turned away.
+        f.advert(40, 0, 100 + MAX_SAMPLE_AGE_SECS, 0);
+        assert!(!in_table(&f, 40));
+        assert_eq!(used(&f), YOUNG_SLOTS_MAX);
+        // Once they expire, their slots come back and the newcomer is admitted; the live one
+        // stays.
+        f.advert(41, 0, 101 + MAX_SAMPLE_AGE_SECS, 0);
+        assert!(in_table(&f, 41) && in_table(&f, 8));
+        assert!((1..=7).all(|id| !in_table(&f, id)));
+        assert_eq!(used(&f), 2);
+        // A sender with the vouch tenure is kept, however long it is silent.
+        let mut f = Fixture::new(EPOCH, false);
+        for up in [100, 10_000, 21_700] {
+            f.advert(1, 0, up, 0);
+        }
+        f.advert(2, 0, 21_701 + MAX_SAMPLE_AGE_SECS, 0);
+        assert!(in_table(&f, 1) && in_table(&f, 2));
     }
 
     #[test]
