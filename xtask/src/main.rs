@@ -14,6 +14,7 @@ mod menu;
 mod ota;
 mod otafix;
 mod pick;
+mod platform;
 mod sign_manifest;
 mod table;
 
@@ -357,7 +358,10 @@ fn dispatch() -> Result<()> {
     }
     match cli::parse(args)? {
         cli::Command::Menu => menu::run(&root())?,
-        cli::Command::Help => write_text(std::io::stdout().lock(), &format!("{}\n", cli::USAGE))?,
+        cli::Command::Help => write_text(
+            std::io::stdout().lock(),
+            &format!("{}\n{}", cli::USAGE, platform::USAGE_NOTE),
+        )?,
         cli::Command::List { json } => {
             let text = if json { list_json() } else { list_text() };
             write_text(std::io::stdout().lock(), &text)?;

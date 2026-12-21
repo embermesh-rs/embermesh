@@ -1,7 +1,8 @@
 //! Flashing one image to a board.
 //!
 //! nRF52840 boards take a UF2 file on the bootloader's mass-storage drive; the drive is found by
-//! the board serial under `/dev/disk/by-id`, never by a `/dev/sdX` or `/dev/ttyACMn` name. The
+//! the board serial under `/dev/disk/by-id`, never by a `/dev/sdX` or `/dev/ttyACMn` name (on
+//! Windows by the same names, see [`crate::platform`], never by a drive letter or `COMn`). The
 //! nRF54L15 is flashed over SWD and the ESP32-S3 with `espflash`, both by `backup::flash_elf`. Nothing but the image is written.
 
 use std::collections::BTreeMap;
@@ -14,11 +15,10 @@ use std::time::{Duration, Instant};
 use crate::backup::esp32s3::FlashOpts;
 use crate::backup::safety::Tracked;
 use crate::cli::FlashArgs;
+use crate::platform::{self, DriveTools};
 use crate::table::{Chip, Role};
 use crate::{Error, Result, run};
 
-pub(crate) const SERIAL_DIR: &str = "/dev/serial/by-id";
-pub(crate) const DISK_DIR: &str = "/dev/disk/by-id";
 /// Prefix of the USB CDC port names of EmberMesh firmware.
 const CDC_PREFIX: &str = "usb-EmberMesh_";
 /// Prefix of the Adafruit UF2 bootloader drive names.
@@ -81,25 +81,19 @@ fn list(set: &BTreeMap<String, String>) -> String {
     }
 }
 
-pub(crate) fn names(dir: &str) -> Vec<String> {
-    fs::read_dir(dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn attached() -> BTreeMap<String, String> {
     let mut found = BTreeMap::new();
-    for n in names(DISK_DIR) {
+    for n in platform::disk_names() {
         if let Some(serial) = drive_serial(&n) {
-            found.insert(serial.to_owned(), format!("UF2 drive {DISK_DIR}/{n}"));
+            found.insert(
+                serial.to_owned(),
+                format!("UF2 drive {}", platform::disk_label(&n)),
+            );
         }
     }
-    for n in names(SERIAL_DIR) {
+    for n in platform::serial_names() {
         if let Some(serial) = cdc_serial(&n) {
-            found.insert(serial.to_owned(), format!("{SERIAL_DIR}/{n}"));
+            found.insert(serial.to_owned(), platform::serial_label(&n));
         }
     }
     found
@@ -119,7 +113,7 @@ pub fn touch_name<I: IntoIterator<Item = String>>(names: I, serial: &str) -> Opt
 }
 
 pub(crate) fn cdc_path(serial: &str) -> Option<PathBuf> {
-    touch_name(names(SERIAL_DIR), serial).map(|n| Path::new(SERIAL_DIR).join(n))
+    touch_name(platform::serial_names(), serial).map(|n| platform::serial_path(&n))
 }
 
 /// Runs `cmd`, killing it if it has not exited within `secs` (or when this process is
@@ -150,7 +144,7 @@ pub(crate) fn run_bounded(cmd: &mut Command, secs: u64) -> Result<()> {
 }
 
 pub(crate) fn drive_path(serial: &str) -> PathBuf {
-    Path::new(DISK_DIR).join(format!("{DRIVE_PREFIX}{serial}-0:0"))
+    platform::disk_path(&format!("{DRIVE_PREFIX}{serial}-0:0"))
 }
 
 pub(crate) fn wait_for(what: &str, secs: u64, mut ready: impl FnMut() -> bool) -> Result<()> {
@@ -162,56 +156,6 @@ pub(crate) fn wait_for(what: &str, secs: u64, mut ready: impl FnMut() -> bool) -
         sleep(Duration::from_millis(200));
     }
     Ok(())
-}
-
-fn output(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output()?;
-    if !out.status.success() {
-        return Err(Error::from(format!(
-            "{:?} failed: {}",
-            cmd.get_program(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// Undoes the escapes of `lsblk -r`: `\xHH` (a space is `\x20`); `\NNN` octal is accepted too.
-pub fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
-    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
-    while i < b.len() {
-        let decoded = if b[i] == b'\\' {
-            let hex = (b.get(i + 1) == Some(&b'x'))
-                .then(|| s.get(i + 2..i + 4))
-                .flatten()
-                .and_then(|h| u8::from_str_radix(h, 16).ok());
-            let oct = s
-                .get(i + 1..i + 4)
-                .filter(|o| o.bytes().all(|c| (b'0'..=b'7').contains(&c)))
-                .and_then(|o| u8::from_str_radix(o, 8).ok());
-            hex.map(|v| (v, 4)).or(oct.map(|v| (v, 4)))
-        } else {
-            None
-        };
-        if let Some((v, len)) = decoded {
-            out.push(v);
-            i += len;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn mount_point(dev: &Path) -> Result<Option<String>> {
-    let out = output(Command::new("lsblk").args(["-rno", "MOUNTPOINT"]).arg(dev))?;
-    Ok(out
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(unescape))
 }
 
 /// A probe selector as `nrf54-common.sh` accepts it: `VID:PID:SERIAL` (4 hex, 4 hex, alphanumeric).
@@ -336,7 +280,7 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
         )));
     }
     // The same check the build ran: right family, right base, nothing at or above the bond store.
-    run(Command::new("python3")
+    run(platform::python()?
         .arg("-I")
         .arg(root.join("fw-nrf/tools/check_uf2.py"))
         .arg(uf2)
@@ -344,21 +288,21 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
 
     let serial = choose(&attached(), args.serial.as_deref())?;
     let drive = drive_path(&serial);
-    if !drive.exists() {
+    if !platform::present(&drive) {
         let port = cdc_path(&serial).ok_or_else(|| {
             Error::from(format!(
                 "board {serial} has neither a CDC port nor a UF2 drive"
             ))
         })?;
         println!("1200-baud touch on {}", port.display());
-        run_bounded(Command::new("stty").arg("-F").arg(&port).arg("1200"), 5).map_err(|e| {
+        platform::touch_1200(&port).map_err(|e| {
             Error::from(format!(
                 "1200-baud touch of board {serial} on {} failed: {e}",
                 port.display()
             ))
         })?;
         wait_for("the UF2 drive after the 1200-baud touch", 30, || {
-            drive.exists()
+            platform::present(&drive)
         })
         .map_err(|e| {
             Error::from(format!(
@@ -367,8 +311,8 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
             ))
         })?;
     }
-    let dev = fs::canonicalize(&drive)?;
-    let drive_serial = output(Command::new("lsblk").args(["-rno", "SERIAL"]).arg(&dev))?;
+    let dev = platform::Drive::open(&drive, DriveTools::Plain)?;
+    let drive_serial = dev.serial()?;
     if !drive_serial
         .lines()
         .any(|l| l.trim().eq_ignore_ascii_case(&serial))
@@ -379,35 +323,26 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
             drive_serial.trim()
         )));
     }
-    let mount = match mount_point(&dev)? {
-        Some(m) => m,
-        None => {
-            output(
-                Command::new("udisksctl")
-                    .args(["mount", "--no-user-interaction", "-b"])
-                    .arg(&dev),
-            )?;
-            mount_point(&dev)?.ok_or("the drive is not mounted after udisksctl mount")?
-        }
-    };
+    let mount = dev.mount()?;
     // The same bootloader check backup and restore run: a drive that says it belongs to another
     // board is refused, and an unknown one needs --allow-unknown-bootloader.
-    let info = read_info(&Path::new(&mount).join(INFO_FILE))?;
+    let info = read_info(&mount.join(INFO_FILE))?;
     let boot = vet_boot_info(&info, args.image.board, args.allow_unknown_bootloader)?;
     if let Some(w) = em_backup::drive::shared_bootloader_warning(args.image.board.name(), &boot) {
         eprintln!("warning: {w}");
     }
     let name = uf2.file_name().ok_or("the UF2 path has no file name")?;
-    let dest = Path::new(&mount).join(name);
+    let dest = mount.join(name);
     println!("copying {} to {}", uf2.display(), dest.display());
-    if let Err(e) = fs::copy(uf2, &dest) {
+    dev.recheck(&mount)?;
+    if let Err(e) = platform::copy_to_drive(uf2, &dest) {
         // The bootloader resets when the last block lands, so the drive can vanish under the copy.
-        if drive.exists() {
+        if !platform::drive_left(&drive) {
             return Err(e.into());
         }
         eprintln!("note: the drive went away during the copy ({e}); checking the board restarts");
     }
-    wait_for("the UF2 drive to leave", 30, || !drive.exists())?;
+    wait_for("the UF2 drive to leave", 30, || !platform::present(&drive))?;
     // The new image may enumerate under another name or not at all (bring-up and test images),
     // so a missing port is a warning: the bootloader already took the image.
     match wait_for("the board to reappear", 30, || cdc_path(&serial).is_some()) {
@@ -888,6 +823,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn run_bounded_kills_a_stuck_command() {
         let t = Instant::now();
@@ -938,17 +874,6 @@ mod tests {
         assert!(err.contains("AAA"), "{err}");
         assert!(choose(&two, Some("../x")).is_err());
         assert!(choose(&set(&[]), Some("AAA")).is_err());
-    }
-
-    #[test]
-    fn mount_escapes() {
-        assert_eq!(unescape("/run/media/me/UF2BOOT"), "/run/media/me/UF2BOOT");
-        assert_eq!(unescape(r"/run/media/a\x20b"), "/run/media/a b");
-        assert_eq!(unescape(r"/m/a\040b"), "/m/a b");
-        assert_eq!(unescape(r"/m/caf\xc3\xa9"), "/m/caf\u{e9}");
-        assert_eq!(unescape(r"trail\"), r"trail\");
-        assert_eq!(unescape(r"\xZZ\x2"), r"\xZZ\x2");
-        assert_eq!(unescape(r"\089"), r"\089");
     }
 
     #[test]

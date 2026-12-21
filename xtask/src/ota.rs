@@ -14,10 +14,7 @@
 //! shipped signed.
 
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
-use std::os::fd::AsFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
@@ -28,6 +25,7 @@ use embermesh::ota_image::{
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::platform;
 use crate::table::{self, Chip, Image, Role};
 use crate::{Error, Result};
 
@@ -351,38 +349,18 @@ fn read_seed(r: impl Read, what: &dyn std::fmt::Display) -> Result<Zeroizing<[u8
 /// others, inside a git work tree, or does not hold exactly 64 hex digits. The error names the
 /// file, never its content.
 pub fn load_key_file(path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    platform::key_files_supported()?;
     let shown = path.display();
     let io = |e: std::io::Error| Error::from(format!("{shown}: {e}"));
     let canon = fs::canonicalize(path).map_err(io)?;
-    let check = |meta: &fs::Metadata| -> Result<()> {
-        if !meta.is_file() {
-            return Err(Error::from(format!("{shown} is not a regular file")));
-        }
-        if meta.nlink() != 1 {
-            return Err(Error::from(format!(
-                "{shown} has other hard links; keep the key in a single file"
-            )));
-        }
-        if Some(meta.uid()) != crate::backup::safety::current_uid() {
-            return Err(Error::from(format!("{shown} is not your file")));
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Err(Error::from(format!(
-                "{shown} is open to group or others (mode {:03o}): `chmod 600` it, and treat the \
-                 key as exposed if others could read it",
-                meta.mode() & 0o777
-            )));
-        }
-        Ok(())
-    };
-    check(&fs::symlink_metadata(&canon).map_err(io)?)?;
+    platform::check_key_file(&shown, &fs::symlink_metadata(&canon).map_err(io)?)?;
     let dir = canon
         .parent()
         .ok_or_else(|| Error::from(format!("{shown} has no directory")))?;
     check_outside_git(&shown, dir)?;
     let file = fs::File::open(&canon).map_err(io)?;
     // Again on the opened file, so a swap after the first check cannot change what is read.
-    check(&file.metadata().map_err(io)?)?;
+    platform::check_key_file(&shown, &file.metadata().map_err(io)?)?;
     read_seed(file, &shown)
 }
 
@@ -398,17 +376,14 @@ pub fn load_key(source: &KeySource) -> Result<Zeroizing<[u8; KEY_LEN]>> {
         KeySource::Stdin => {
             // Read through an unbuffered handle on fd 0: the buffer of `io::stdin()` would keep
             // a copy of the key that is never wiped.
-            let fd = std::io::stdin()
-                .as_fd()
-                .try_clone_to_owned()
-                .map_err(|e| Error::from(format!("standard input: {e}")))?;
-            read_seed(fs::File::from(fd), &"standard input")
+            let file =
+                platform::stdin_file().map_err(|e| Error::from(format!("standard input: {e}")))?;
+            read_seed(file, &"standard input")
         }
         KeySource::Env => {
-            use std::os::unix::ffi::OsStringExt;
             let value = Zeroizing::new(
                 std::env::var_os(SIGNING_KEY_ENV)
-                    .map(OsStringExt::into_vec)
+                    .map(std::ffi::OsString::into_encoded_bytes)
                     .unwrap_or_default(),
             );
             if value.trim_ascii().is_empty() {
@@ -477,7 +452,9 @@ pub fn sign_files(files: &[PathBuf], key: &KeySource) -> Result<()> {
     }
     for (f, (file, raw)) in files.iter().zip(&signed) {
         let shown = f.display();
-        file.write_all_at(raw, 0)
+        let mut file: &fs::File = file;
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(raw))
             .and_then(|()| file.sync_all())
             .map_err(|e| Error::from(format!("{shown}: {e}")))?;
         println!("signed {shown}");
@@ -488,9 +465,7 @@ pub fn sign_files(files: &[PathBuf], key: &KeySource) -> Result<()> {
 /// 32 bytes from the kernel's random source.
 fn random_seed() -> Result<Zeroizing<[u8; KEY_LEN]>> {
     let mut seed = Zeroizing::new([0u8; KEY_LEN]);
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut *seed))
-        .map_err(|e| Error::from(format!("/dev/urandom: {e}")))?;
+    platform::random(&mut *seed)?;
     if *seed == [0; KEY_LEN] {
         return Err(Error::from("/dev/urandom returned zeros"));
     }
@@ -503,7 +478,6 @@ fn random_seed() -> Result<Zeroizing<[u8; KEY_LEN]>> {
 fn key_dir(dir: &Path) -> Result<PathBuf> {
     let shown = dir.display();
     let io = |e: std::io::Error| Error::from(format!("{shown}: {e}"));
-    let me = crate::backup::safety::current_uid();
     let abs = std::path::absolute(dir).map_err(io)?;
     // Before anything is created: the nearest directory that exists decides.
     let existing = abs
@@ -523,17 +497,13 @@ fn key_dir(dir: &Path) -> Result<PathBuf> {
         .map_err(|_| Error::from(format!("{shown}: cannot resolve the path")))?
         .to_path_buf();
     if !missing.as_os_str().is_empty() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&abs)
-            .map_err(io)?;
+        platform::create_private_dir_all(&abs).map_err(io)?;
         // Each directory made here must be a real directory of this user.
         let mut d = base.clone();
         for c in missing.components() {
             d.push(c);
             let m = fs::symlink_metadata(&d).map_err(io)?;
-            if !m.file_type().is_dir() || Some(m.uid()) != me {
+            if !m.file_type().is_dir() || !platform::is_mine(&m) {
                 return Err(Error::from(format!(
                     "{} is not a directory of yours",
                     d.display()
@@ -546,7 +516,7 @@ fn key_dir(dir: &Path) -> Result<PathBuf> {
     if !m.file_type().is_dir() {
         return Err(Error::from(format!("{shown} is not a directory")));
     }
-    if Some(m.uid()) != me || m.mode() & 0o077 != 0 {
+    if !platform::is_mine_alone(&m) {
         return Err(Error::from(format!(
             "{shown} must be your directory and closed to group and others (`chmod 700`)"
         )));
@@ -563,6 +533,7 @@ fn key_dir(dir: &Path) -> Result<PathBuf> {
 ///
 /// `dir` is in a git work tree, open to others or not a directory; the key file exists; I/O.
 pub fn keygen(dir: &Path) -> Result<(PathBuf, [u8; KEY_LEN])> {
+    platform::key_files_supported()?;
     let dir = key_dir(dir)?;
     let path = dir.join(KEY_FILE_NAME);
     let seed = random_seed()?;
@@ -574,21 +545,16 @@ pub fn keygen(dir: &Path) -> Result<(PathBuf, [u8; KEY_LEN])> {
         }
     }
     text.push('\n');
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| {
-            if e.kind() == ErrorKind::AlreadyExists {
-                Error::from(format!(
-                    "{} already exists; not overwriting a key",
-                    path.display()
-                ))
-            } else {
-                Error::from(format!("{}: {e}", path.display()))
-            }
-        })?;
+    let mut file = platform::create_private_file(&path).map_err(|e| {
+        if e.kind() == ErrorKind::AlreadyExists {
+            Error::from(format!(
+                "{} already exists; not overwriting a key",
+                path.display()
+            ))
+        } else {
+            Error::from(format!("{}: {e}", path.display()))
+        }
+    })?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
         .map_err(|e| Error::from(format!("{}: {e}", path.display())))?;
@@ -653,7 +619,7 @@ pub fn pubkey_from_env() -> Result<Option<String>> {
     check_pubkey(
         std::env::var_os(PUBKEY_ENV)
             .as_deref()
-            .map(OsStrExt::as_bytes),
+            .map(std::ffi::OsStr::as_encoded_bytes),
     )
 }
 
@@ -684,6 +650,8 @@ pub fn write_for_image(img: &Image, stem: &str, out: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use embermesh::ota_image::{HeaderError, KEY_MARKER, check_header, check_signature};
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     /// Test seed, made up here; never a release key.
     const SEED: [u8; 32] = [0x5A; 32];
@@ -780,10 +748,11 @@ mod tests {
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("xtask-ota-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
-        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        platform::create_private_dir(&d).unwrap();
         d
     }
 
+    #[cfg(unix)]
     fn write_key(dir: &Path, mode: u32) -> PathBuf {
         let p = dir.join("key.hex");
         fs::OpenOptions::new()
@@ -1095,6 +1064,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn key_file_checks() {
         let d = scratch("keyfile");
@@ -1144,12 +1114,13 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn key_file_in_a_git_tree_is_refused() {
         let d = scratch("keygit");
         fs::create_dir(d.join(".git")).unwrap();
         let sub = d.join("a");
-        fs::DirBuilder::new().mode(0o700).create(&sub).unwrap();
+        platform::create_private_dir(&sub).unwrap();
         let p = write_key(&sub, 0o600);
         let e = load_key_file(&p).unwrap_err().to_string();
         assert!(e.contains("git work tree"), "{e}");
@@ -1172,6 +1143,7 @@ mod tests {
         fs::remove_dir_all(&out).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn keygen_writes_a_private_key_once() {
         let d = scratch("keygen");
@@ -1199,6 +1171,7 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn keygen_refuses_git_trees_and_open_dirs() {
         let d = scratch("keygengit");
@@ -1224,6 +1197,7 @@ mod tests {
         fs::remove_dir_all(&open).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn sign_files_is_all_or_nothing_and_in_place() {
         let d = scratch("signfiles");
@@ -1284,6 +1258,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn key_file_fifo_and_hard_links_are_refused() {
         let d = scratch("keyspecial");
@@ -1310,6 +1285,7 @@ mod tests {
     }
 
     /// Whether `git` runs here; the tests that need it pass trivially without it.
+    #[cfg(unix)]
     fn have_git() -> bool {
         std::process::Command::new("git")
             .arg("--version")
@@ -1317,6 +1293,7 @@ mod tests {
             .is_ok_and(|o| o.status.success())
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_itself_is_asked_too() {
         if !have_git() {
@@ -1358,6 +1335,7 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn keygen_checks_the_directories_it_makes() {
         let d = scratch("keygendirs");
