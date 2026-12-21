@@ -153,15 +153,15 @@ nRF52840 images (43):
 | RAK3401 + RAK13302 1 W | `rak3401_1w_{repeater,companion}`, `rak3401_1w_repeater_bridge_rs232` | `0x26000` |
 | RAK4631 WisBlock core | `rak4631_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | Heltec Mesh Node T096 | `heltec_t096_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
-| Seeed T1000-E (untested) | `seeed_t1000e_{repeater,companion,maint,wipe}`, and the dev-only `bringup_t1000e` | `0x27000` |
+| Seeed T1000-E | `seeed_t1000e_{repeater,companion,maint,wipe}`, and the dev-only `bringup_t1000e` | `0x27000` |
 | Seeed SenseCAP Solar Node P1 (untested) | `seeed_sensecap_solar_{repeater,companion,room_server,sensor,kiss}` | `0x27000` |
 | Heltec Mesh Node T114 (untested) | `heltec_t114_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | Seeed Wio Tracker L1 (untested) | `seeed_wio_tracker_l1_{repeater,companion,room_server,sensor,kiss}` | `0x27000` |
 | RAK WisMesh Tag (untested) | `rak_wismesh_tag_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 
 The RAK4631 images are built (also by `build all`) and released. They carry the
-`env-sensors` feature. The T1000-E's companion and repeater are built the same way and released,
-marked Untested; they carry the `lr1110` and `gps` features. Its `maint` and `wipe` carry neither
+`env-sensors` feature. The T1000-E's companion and repeater are built the same way and released.
+They carry the `lr1110` and `gps` features. Its `maint` and `wipe` carry neither
 and go into the tools bundle, as the other nRF52840 boards' tools. The T1000-E has no screen, so
 its companion is the display-less one. `bringup_t1000e` is the first image to flash on new
 hardware: it checks the radio, GPS and battery and never transmits; it is dev only and never

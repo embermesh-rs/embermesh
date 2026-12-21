@@ -512,10 +512,10 @@ mod tests {
     }
 
     #[test]
-    fn list_json_shows_the_t1000e_untested_with_its_node_images_released() {
+    fn list_json_shows_the_t1000e_released_with_its_node_images_released() {
         let j = list_json();
         assert!(j.contains(
-            r#"{"name":"seeed-t1000e","alias":"t1000e","title":"Seeed T1000-E","chip":"nrf52840","status":"untested"}"#
+            r#"{"name":"seeed-t1000e","alias":"t1000e","title":"Seeed T1000-E","chip":"nrf52840","status":"released"}"#
         ));
         for role in ["companion", "repeater"] {
             assert!(j.contains(&format!(
@@ -641,7 +641,7 @@ mod tests {
         assert_eq!(steps[24].0.bin, "heltec_t096_companion");
         assert_eq!(steps[28].0.bin, "heltec_t096_kiss");
         assert!(steps[24..29].iter().all(|(i, _)| i.shipped && i.release));
-        // The Seeed T1000-E images (released, marked untested) come after them.
+        // The Seeed T1000-E images (released) come after them.
         assert_eq!(steps[29].0.bin, "seeed_t1000e_companion");
         assert_eq!(steps[30].0.bin, "seeed_t1000e_repeater");
         assert!(steps[29..31].iter().all(|(i, _)| i.shipped && i.release));

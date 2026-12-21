@@ -36,7 +36,7 @@ ESP32-S3; the RAK3112 ones too, marked Untested (see
 | RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
 | RAK4631 WisBlock core | nRF52840 | SX1262 | all five, with RAK1901 and RAK1906 sensor support | UF2 |
 | Heltec Mesh Node T096 | nRF52840 | SX1262 + KCT8103L PA/LNA | all five | UF2 |
-| Seeed T1000-E | nRF52840 | LR1110 (GPS: Airoha AG3335) | companion (no screen), repeater | UF2. Untested on hardware: released, marked Untested |
+| Seeed T1000-E | nRF52840 | LR1110 (GPS: Airoha AG3335) | companion (no screen), repeater | UF2 |
 | Seeed SenseCAP Solar Node P1 | nRF52840 | SX1262 (GPS: Quectel L76KB) | all five | UF2. Untested on hardware: released, marked Untested |
 | Heltec Mesh Node T114 | nRF52840 | SX1262 (GPS on the header) | all five, headless (the screen stays off) | UF2. Untested on hardware: released, marked Untested |
 | Seeed Wio Tracker L1 (and L1 Pro; not the L1 1W) | nRF52840 | SX1262 (GPS: Quectel L76KB) | all five, headless (the screen stays off), with RAK1901 and RAK1906 sensor support on the Grove port | UF2. Untested on hardware: released, marked Untested |
@@ -56,7 +56,7 @@ RAK3401 report the same identity to the stock bootloader: use the full board nam
 is the RAK3401) and check `--serial`.
 
 The T1000-E has no screen and its radio is an LR1110, not an SX1262. Use the board name
-`seeed-t1000e` (alias `t1000e`); see [docs/flashing.md](docs/flashing.md#seeed-t1000-e-untested)
+`seeed-t1000e` (alias `t1000e`); see [docs/flashing.md](docs/flashing.md#seeed-t1000-e)
 and [docs/differences.md](docs/differences.md#boards).
 
 The SenseCAP Solar Node P1 (`seeed-sensecap-solar`, alias `solar-p1`) is a XIAO nRF52840 on a

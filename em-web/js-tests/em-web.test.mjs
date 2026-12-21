@@ -98,7 +98,7 @@ test("boards: the twenty boards with their windows and backup files", () => {
   assert.deepEqual(t1000e.app, xiao.app);
   assert.equal(t1000e.ext, null);
   assert.equal(t1000e.backupFiles.some((f) => f.name === "ext.bin"), false);
-  assert.equal(t1000e.status, "untested");
+  assert.equal(t1000e.status, "released");
   // The SenseCAP Solar Node P1 has the XIAO nRF52840's windows, external flash and backup files.
   const solar = list.find((b) => b.name === "seeed-sensecap-solar");
   assert.equal(solar.alias, "solar-p1");

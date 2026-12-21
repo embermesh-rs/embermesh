@@ -10,7 +10,7 @@ name: Release
 # workflow starts it by hand on the tag it makes (Run workflow, on a tag, does the same as pushing
 # that tag). Only -rc.<n> tags are accepted: a final release is a decision for a later change here.
 # Boards whose status is `untested` (Board::status in xtask/src/table.rs; `xtask list --json`: the
-# RAK3112, the LilyGo T-Deck, the Heltec WiFi LoRa 32 V3, V4 and V4-R8, the Seeed T1000-E, the
+# RAK3112, the LilyGo T-Deck, the Heltec WiFi LoRa 32 V3, V4 and V4-R8, the
 # LilyGo T-Beam 1W, the Seeed SenseCAP Solar Node P1, the Heltec T114, the Seeed Wio Tracker L1 and the RAK WisMesh Tag) are published too, marked Untested in the notes and
 # by the web flasher; `unreleased` boards (the AB Labs LR2021 carrier) never are.
 #
