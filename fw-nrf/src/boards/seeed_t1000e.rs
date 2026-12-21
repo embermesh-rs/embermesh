@@ -1,6 +1,8 @@
 //! Seeed SenseCAP Card Tracker T1000-E (nRF52840, LR1110, Airoha AG3335 GNSS, no screen).
 //!
-//! **Untested on hardware: dev and test only.** Every value is taken from upstream MeshCore's
+//! **Tested on hardware (companion):** it sends and receives on a mesh, the LR1110 (firmware
+//! 0x0307) probes and configures, the battery reading works and the GPS sends NMEA data. A GPS
+//! position fix, the repeater role and a soak are not confirmed. Every value is taken from upstream MeshCore's
 //! `variants/t1000-e` (`variant.h`, `variant.cpp`, `target.cpp`, `T1000eBoard.h`,
 //! `AirohaGpsDriver.h`) and ZephCore's `boards/nrf52840/t1000_e` (`t1000_e_nrf52840.dts`,
 //! `-pinctrl.dtsi`, `board.overlay`, `board.conf`); the two agree on every pin:

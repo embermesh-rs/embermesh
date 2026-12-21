@@ -12,7 +12,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | LilyGo T-Echo | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
 | RAK4631 WisBlock core | nRF52840 | UF2 drive | [RAK4631](#rak4631) |
 | Heltec Mesh Node T096 | nRF52840 | UF2 drive | [Heltec T096](#heltec-t096) |
-| Seeed T1000-E | nRF52840 | UF2 drive (label `T1000-E`). Untested on hardware: released, marked Untested | [Seeed T1000-E](#seeed-t1000-e-untested) |
+| Seeed T1000-E | nRF52840 | UF2 drive (label `T1000-E`) | [Seeed T1000-E](#seeed-t1000-e) |
 | Seeed SenseCAP Solar Node P1 | nRF52840 | UF2 drive (the OTAFIX Solar bootloader, or the XIAO's). Untested on hardware: released, marked Untested | [Solar Node P1 and T114](#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) |
 | Heltec Mesh Node T114 | nRF52840 | UF2 drive (label `HT-n5262`). Untested on hardware: released, marked Untested | [Solar Node P1 and T114](#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) |
 | Seeed Wio Tracker L1 (not the L1 1W) | nRF52840 | UF2 drive (label `TRACKER L1`). Untested on hardware: released, marked Untested | [Wio Tracker L1 and WisMesh Tag](#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested) |
@@ -189,7 +189,7 @@ as the release or the DEV variant (flagged). An ESP32-S3 build is signed or not 
 without it the summary says `DEV, UNSIGNED` and warns that it accepts unsigned updates; with it, it
 says the image is signed with that key, and a stand-in or throwaway key is not for a node in use. The
 summary also reminds you that an ESP32-S3 node running another image needs `cargo xtask backup`
-and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, T1000-E, SenseCAP Solar Node P1, T114, Wio Tracker L1, WisMesh Tag) say so, and the LR2021 carrier's, which
+and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, SenseCAP Solar Node P1, T114, Wio Tracker L1, WisMesh Tag) say so, and the LR2021 carrier's, which
 are built but not released, say that.
 
 ```
@@ -504,10 +504,12 @@ cargo xtask flash rak4631 sensor --serial <SERIAL>
 - **Sensors.** RAK1901 and RAK1906 modules in the WisBlock sensor slots are found at boot; see
   [differences.md](differences.md#boards).
 
-## Seeed T1000-E (untested)
+## Seeed T1000-E
 
-No one has run the T1000-E images on hardware. The companion and repeater are released, marked
-Untested, so expect bugs and please report what you find; `cargo xtask build` makes them too. The
+Tested on hardware (companion): it sends and receives on a real mesh, the LR1110 (firmware
+`0x0307`) probes and configures cleanly, the battery reading works and the GPS sends NMEA data. The
+repeater has no separate report, and a GPS position fix and a soak are not confirmed; please report
+what you find. The companion and repeater are released, and `cargo xtask build` makes them too. The
 `bringup_t1000e` image is dev only and never released. The board has an nRF52840, an LR1110 radio and an
 AG3335 GPS, and no screen. Its bootloader is the Adafruit UF2 bootloader with SoftDevice S140
 7.3.0, so the app base is `0x27000`, as on the XIAO. Flash with the full board name or the alias
@@ -524,7 +526,8 @@ battery output before you flash a node image.
 - **Enter the bootloader by serial, not by the button.** Try the 1200-baud touch first, or send
   `start dfu` from the repeater CLI (see [Enter the bootloader](#1-enter-the-bootloader)).
   Holding the button while you plug the cable in rarely works: the bootloader expects the
-  opposite button polarity to the one the board has. The UF2 drive is labelled `T1000-E`.
+  opposite button polarity to the one the board has. On the tested unit, button entry failed and
+  the 1200-baud touch worked. The UF2 drive is labelled `T1000-E`.
 - **From Meshtastic or another non-ZephCore firmware: flash the wipe image once, first.** Meshtastic's app
   code still sits where EmberMesh keeps its internal `/lfs` volume, so the volume cannot be
   mounted. EmberMesh never formats data it does not recognise, so nothing is saved: the node gets
@@ -571,7 +574,7 @@ cargo xtask flash t114 repeater --serial <SERIAL>
   the T1 even with `--allow-unknown-bootloader`. The T114 runs headless: the TFT stays
   off.
 - **From Meshtastic or another incompatible firmware: flash the wipe image once, first**, as on
-  the [T1000-E](#seeed-t1000-e-untested). This is only for a node migrating from foreign firmware
+  the [T1000-E](#seeed-t1000-e). This is only for a node migrating from foreign firmware
   whose data EmberMesh cannot mount (the boot console says `WARNING: storage cannot be mounted:
   ...`). Never for an EmberMesh update, and not when coming from ZephCore, whose files EmberMesh
   reads in place: the wipe erases the node's identity, contacts, channels and settings
@@ -618,7 +621,7 @@ cargo xtask flash wismesh-tag repeater --serial <SERIAL>
     bootloader, and the radio's oscillator voltage and the GPS power differ. The Tag's debug pins are
     inside the sealed case, so a damaged bootloader is very hard to recover.
 - **From Meshtastic or another incompatible firmware: flash the wipe image once, first**, as on
-  the [T1000-E](#seeed-t1000-e-untested), only if the boot console says
+  the [T1000-E](#seeed-t1000-e), only if the boot console says
   `WARNING: storage cannot be mounted: ...`. Never for an EmberMesh update or coming from ZephCore.
   Back up first: `seeed_wio_tracker_l1_WIPE-identity-and-contacts.uf2` or
   `rak_wismesh_tag_WIPE-identity-and-contacts.uf2` erases the identity, contacts, channels,

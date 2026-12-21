@@ -31,8 +31,7 @@ for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak4631 seeed_sens
     install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"
   done
 done
-# The RAK3401 and the Seeed T1000-E (an untested board, marked Untested) have repeater and
-# companion only.
+# The RAK3401 and the Seeed T1000-E have repeater and companion only.
 for board in rak3401_1w seeed_t1000e; do
   for role in repeater companion; do
     install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"

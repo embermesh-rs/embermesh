@@ -1,6 +1,6 @@
 # fw-nrf
 
-EmberMesh firmware for the nRF52840 boards (Seeed XIAO nRF52840 + Wio-SX1262, Heltec Mesh Node T1, RAK3401 + RAK13302 1 W booster, LilyGo T-Echo, Heltec Mesh Node T096, RAK4631 WisBlock core, and, not yet tested on hardware, Seeed T1000-E, Seeed SenseCAP Solar Node P1, Heltec Mesh Node T114, Seeed Wio Tracker L1 and RAK WisMesh Tag) and the Seeed XIAO nRF54L15.
+EmberMesh firmware for the nRF52840 boards (Seeed XIAO nRF52840 + Wio-SX1262, Heltec Mesh Node T1, RAK3401 + RAK13302 1 W booster, LilyGo T-Echo, Heltec Mesh Node T096, RAK4631 WisBlock core, Seeed T1000-E, and, not yet tested on hardware, Seeed SenseCAP Solar Node P1, Heltec Mesh Node T114, Seeed Wio Tracker L1 and RAK WisMesh Tag) and the Seeed XIAO nRF54L15.
 A separate firmware workspace (targets `thumbv7em-none-eabihf` for the nRF52840, `thumbv8m.main-none-eabihf` for the nRF54L15), excluded from the embermesh
 workspace.
 

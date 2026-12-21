@@ -142,8 +142,8 @@ pub enum Board {
     /// the V4). Released, marked untested.
     HeltecV4R8,
     /// Seeed SenseCAP T1000-E tracker (nRF52840, LR1110 radio with GNSS and WiFi scanning; S140
-    /// 7.3.0 and a UF2 bootloader with the app at 0x27000, no external flash). Released, marked
-    /// untested. Its bootloader names the board `T1000-E` but also says
+    /// 7.3.0 and a UF2 bootloader with the app at 0x27000, no external flash). Released (tested on
+    /// hardware as a companion). Its bootloader names the board `T1000-E` but also says
     /// `Seeed`, like the XIAO nRF52840's, at the same flash base: the flash rules tell them apart
     /// by the word `t1000` (`em-backup`'s family words).
     SeeedT1000e,
@@ -239,13 +239,13 @@ impl Board {
             | Board::Xiao54
             | Board::XiaoEsp32s3
             | Board::HeltecT096
-            | Board::Rak4631 => BoardStatus::Released,
+            | Board::Rak4631
+            | Board::SeeedT1000e => BoardStatus::Released,
             Board::Rak3112
             | Board::LilygoTdeck
             | Board::HeltecV3
             | Board::HeltecV4
             | Board::HeltecV4R8
-            | Board::SeeedT1000e
             | Board::LilygoTbeam1w
             | Board::SeeedSensecapSolar
             | Board::HeltecT114
@@ -1323,7 +1323,7 @@ pub const IMAGES: [Image; 136] = [
         360,
     ),
     img(HeltecT096, Kiss, "heltec_t096_kiss", &[], S140V6_BASE, 240),
-    // The Seeed T1000-E tracker (LR1110): released, marked untested (`Board::status`).
+    // The Seeed T1000-E tracker (LR1110): released (tested on hardware as a companion).
     // S140 7.3.0 like the XIAO nRF52840, so the app starts at 0x27000. Companion and repeater only.
     img(
         SeeedT1000e,
@@ -2385,7 +2385,7 @@ mod tests {
     }
 
     #[test]
-    fn seeed_t1000e_node_rows_are_released_as_untested() {
+    fn seeed_t1000e_node_rows_are_released() {
         let want = [
             (Role::Companion, "seeed_t1000e_companion", 560, true),
             (Role::Repeater, "seeed_t1000e_repeater", 450, true),
@@ -2402,7 +2402,7 @@ mod tests {
             let i = find(Board::SeeedT1000e, role).unwrap();
             assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, 0x27000));
             assert_eq!(i.chip, Chip::Nrf52840);
-            // The node images are released (marked untested); the tools and the bring-up never.
+            // The node images are released; the tools and the bring-up never.
             assert_eq!(i.release, node, "{bin}");
             assert_eq!(i.shipped, node, "{bin}");
             let feats: &[Feature] = if node || role == Role::Bringup {
@@ -2413,7 +2413,7 @@ mod tests {
             assert_eq!(i.features, feats, "{bin}");
         }
         assert_eq!(Feature::Lr1110.name(), "lr1110");
-        assert_eq!(Board::SeeedT1000e.status(), BoardStatus::Untested);
+        assert_eq!(Board::SeeedT1000e.status(), BoardStatus::Released);
         assert_eq!(Board::SeeedT1000e.title(), "Seeed T1000-E");
         // The XIAO's SoftDevice (S140 7.3.0) and app base, so its legacy DFU packages.
         assert_eq!(Board::SeeedT1000e.sd_fwid(), Some(0x0123));

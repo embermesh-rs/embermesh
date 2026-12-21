@@ -223,7 +223,7 @@ pub const BOARD_STATUS: &[(&str, &str)] = &[
     ("heltec-v3", "untested"),
     ("heltec-v4", "untested"),
     ("heltec-v4r8", "untested"),
-    ("seeed-t1000e", "untested"),
+    ("seeed-t1000e", "released"),
     ("lilygo-tbeam-1w", "untested"),
     ("seeed-sensecap-solar", "untested"),
     ("heltec-t114", "untested"),

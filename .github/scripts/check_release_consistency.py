@@ -63,7 +63,7 @@ def stub_inputs(root):
         dfu(os.path.join(maint, f"{board}_maint-ota.zip"))
         dfu(os.path.join(maint, f"{board}_wipe-ota.zip"))
         put(os.path.join(maint, f"{board}_WIPE-identity-and-contacts.uf2"))
-    # The Seeed T1000-E (untested) builds the repeater and companion only, and its tool images.
+    # The Seeed T1000-E builds the repeater and companion only, and its tool images.
     for role in ("repeater", "companion"):
         put(os.path.join(out, f"seeed_t1000e_{role}.uf2"))
         dfu(os.path.join(out, f"seeed_t1000e_{role}-ota.zip"))
