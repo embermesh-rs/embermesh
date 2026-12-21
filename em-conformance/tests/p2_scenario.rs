@@ -37,7 +37,7 @@ use embermesh::ext::contention::{ContentionTracker, packet_hash32};
 use embermesh::policy::{ZcConfigSource, ZcPolicy, ZcPolicyConfig};
 use meshcore::consts::MAX_TRANS_UNIT;
 use meshcore::dispatcher::{
-    AirtimeAccounting, DutyCycle, Env, ForwardLimits, LbtRefusal, LbtStats,
+    AdminExempt, AirtimeAccounting, DutyCycle, Env, ForwardLimits, LbtRefusal, LbtStats,
 };
 use meshcore::envelope::Envelope;
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
@@ -60,6 +60,12 @@ struct Allow {
     /// `(case id, field)`; field is `out`, `maintenance` or `final.<key>`.
     entries: &'static [(&'static str, &'static str)],
 }
+
+/// The traces in which ZephCore's admin exemption lets other packets out on a spent duty budget.
+/// Production exempts only the node's own admin packet (`AdminExempt::Local`), so these run with
+/// ZephCore's rule. `the_production_admin_exemption_sends_only_the_admin_packet` runs the same trace
+/// with the production rule. Every other trace runs with the production rule.
+const ADMIN_GATE_TRACES: &[&str] = &["scenario/21-duty-cycle-admin@zephcore"];
 
 /// Named, deliberate divergences (accepted differences only).
 const ALLOW: &[Allow] = &[];
@@ -322,6 +328,8 @@ struct Policy {
     up_airtime_budget_factor: f32,
     duty_window_ms: u32,
     zc_lbt_ceiling_ms: u32,
+    /// Run the production policy with ZephCore's admin exemption ([`ADMIN_GATE_TRACES`]).
+    zc_admin_gate: bool,
 }
 
 impl Policy {
@@ -396,7 +404,7 @@ impl MeshHandler for Node {
         if self.zc {
             DutyCycle::Percent {
                 pct: self.pol.zc_duty_pct,
-                admin_exempt: true,
+                admin_exempt: AdminExempt::AnyDue,
             }
         } else {
             DutyCycle::AirtimeBudgetFactor(self.pol.up_airtime_budget_factor)
@@ -685,7 +693,13 @@ impl MeshHandler for TracePolicy {
         self.0.interference_threshold()
     }
     fn duty_cycle(&self) -> DutyCycle {
-        self.0.duty_cycle()
+        match self.0.duty_cycle() {
+            DutyCycle::Percent { pct, .. } if self.pol().zc_admin_gate => DutyCycle::Percent {
+                pct,
+                admin_exempt: AdminExempt::AnyDue,
+            },
+            production => production,
+        }
     }
     fn duty_cycle_window_ms(&self) -> u32 {
         match self.pol().duty_window_ms {
@@ -1014,8 +1028,14 @@ fn replay(case: &Value) -> Outcome {
     replay_with(case, None, default_mode(case))
 }
 
-/// `drain_all`: override the upstream one-frame-per-poll radio (None = README model).
 fn replay_with(case: &Value, drain_all: Option<bool>, mode: Mode) -> Outcome {
+    let id = case["id"].as_str().unwrap();
+    replay_gate(case, drain_all, mode, ADMIN_GATE_TRACES.contains(&id))
+}
+
+/// `drain_all`: override the upstream one-frame-per-poll radio (None = README model).
+/// `admin_gate`: ZephCore's admin exemption in place of the production one.
+fn replay_gate(case: &Value, drain_all: Option<bool>, mode: Mode, admin_gate: bool) -> Outcome {
     let i = &case["input"];
     let zc = case["oracle"] == "zephcore";
     let p = &i["policy"];
@@ -1028,6 +1048,7 @@ fn replay_with(case: &Value, drain_all: Option<bool>, mode: Mode) -> Outcome {
         up_airtime_budget_factor: p["up_airtime_budget_factor"].as_f64().unwrap() as f32,
         duty_window_ms: p["duty_window_ms"].as_u64().unwrap() as u32,
         zc_lbt_ceiling_ms: p["zc_lbt_ceiling_ms"].as_u64().unwrap_or(0) as u32,
+        zc_admin_gate: admin_gate,
     };
     let t_start = i["t_start"].as_u64().unwrap() as u32;
     let now = Now(Rc::new(Cell::new(t_start)));
@@ -1482,6 +1503,50 @@ fn zephcore_reference_handler() {
         "{} reference-handler divergences",
         fails.len()
     );
+}
+
+/// The trace that needs ZephCore's admin exemption, with the production one. The budget is spent
+/// on raw packets and more of them wait when the node's own REQ is queued at 2500 ms. ZephCore then
+/// sends every raw packet and the REQ last; production sends the REQ at once and nothing else
+/// before the budget is back.
+#[test]
+fn the_production_admin_exemption_sends_only_the_admin_packet() {
+    let doc = load("scenario.json");
+    let [id] = ADMIN_GATE_TRACES else {
+        panic!("one trace expected");
+    };
+    let case = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == *id)
+        .expect("the trace");
+    // `(time, is the REQ)` of every transmission from the REQ on.
+    let sent = |admin_gate: bool| -> Vec<(u64, bool)> {
+        replay_gate(case, None, Mode::ZcProduction, admin_gate)
+            .out
+            .iter()
+            .filter(|e| e["ev"] == "tx" && e["t"].as_u64().unwrap() >= 2500)
+            .map(|e| {
+                let header = &e["bytes"].as_str().unwrap()[..2];
+                (e["t"].as_u64().unwrap(), header == "01")
+            })
+            .collect()
+    };
+    let zephcore = sent(true);
+    assert_eq!(zephcore[0], (2500, false));
+    assert_eq!(zephcore.iter().position(|s| s.1), Some(10));
+
+    let production = sent(false);
+    assert_eq!(production[0], (2500, true));
+    assert_eq!(production.iter().filter(|s| s.1).count(), 1);
+    // The raw packets wait for budget: each takes 154 ms of airtime at 10 %. ZephCore sends
+    // them back to back.
+    assert!(production.len() > 2, "the others follow");
+    for w in production[1..].windows(2) {
+        assert!(w[1].0 - w[0].0 >= 1500, "{production:?}");
+    }
+    assert!(zephcore[1].0 - zephcore[0].0 < 200);
 }
 
 // ---------------------------------------------------------------------------------------------

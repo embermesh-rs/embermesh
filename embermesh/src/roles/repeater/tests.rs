@@ -1505,13 +1505,13 @@ fn tempradio_applies_after_two_seconds_and_reverts() {
 
 #[test]
 fn duty_cycle_follows_prefs_immediately() {
-    use meshcore::dispatcher::DutyCycle;
+    use meshcore::dispatcher::{AdminExempt, DutyCycle};
     use meshcore::mesh::MeshHandler;
     let mut w = World::new(vec![Node::new(1)]);
     w.run(2);
     let pct = |w: &World| match w.nodes[0].role.policy().duty_cycle() {
         DutyCycle::Percent { pct, admin_exempt } => {
-            assert!(admin_exempt);
+            assert_eq!(admin_exempt, AdminExempt::Local);
             pct
         }
         other => panic!("{other:?}"),
@@ -1536,6 +1536,61 @@ fn lbt_refusal_requeues_and_the_frame_goes_out() {
         1,
         "requeued after each refusal, then sent"
     );
+}
+
+/// On a spent duty budget, requests and responses this node only repeats wait like everything
+/// else, and do not let anything else out. Its own answer to the admin still goes.
+#[test]
+fn forwarded_admin_packets_do_not_lift_the_duty_limit() {
+    let a = Client::new(51);
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].role.zc.inner_mut().prefs.airtime_factor = 99.0; // 1 %
+    w.run(2);
+    admin_login(&mut w, 0, &a, 100);
+    w.run(12_000); // the boot advert is out
+
+    // Spend the hour's 36 s, one 50 ms frame at a time, down to nothing. The gate opens at 25 ms.
+    let budget = |w: &World| w.nodes[0].role.mesh().stats().tx_budget_ms;
+    for _ in 0..10_000 {
+        if budget(&w) == 0 {
+            break;
+        }
+        if budget(&w) >= 25 {
+            let n = &mut w.nodes[0];
+            let mut sys = n.rig.sys();
+            let role = &mut n.role;
+            role.mesh.with_ctx(&mut role.zc, &mut sys.env, |_, ctx| {
+                let h = ctx.create_raw_data(&[1, 2, 3, 4]).expect("free packet");
+                ctx.send_zero_hop(h, None, 0);
+            });
+        }
+        w.tick();
+    }
+    assert_eq!(budget(&w), 0);
+
+    let t = w.t + 1;
+    w.inject(0, &group_flood(1));
+    for ty in [PAYLOAD_TYPE_REQ, PAYLOAD_TYPE_RESPONSE] {
+        let far = [
+            0x11, 0x22, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, ty,
+        ];
+        w.inject(0, &build(ROUTE_TYPE_FLOOD, ty, None, &[], &far));
+    }
+    w.run(500);
+    assert_eq!(
+        w.nodes[0].role.mesh().dispatcher().pool().outbound_total(),
+        3
+    );
+    assert_eq!(w.frames_from(0, t).len(), 0, "the limit holds");
+
+    let rep = w.nodes[0].pub_key();
+    w.inject(0, &a.req(&rep, 200, &[0x01]));
+    w.run(500);
+    assert_eq!(replies_to(&w, 0, &a, t).len(), 1);
+    assert_eq!(w.frames_from(0, t).len(), 1, "the answer, and only it");
+    // The forwards go out as the budget comes back: 25 ms of it takes 2.5 s at 1 %.
+    w.run(20_000);
+    assert_eq!(w.frames_from(0, t).len(), 4);
 }
 
 /// A channel message from someone else, told apart by `n`.

@@ -7,7 +7,7 @@
 
 use heapless::Vec;
 use meshcore::chat::{ChatHandler, ChatMesh};
-use meshcore::dispatcher::{AirtimeAccounting, DutyCycle, ForwardLimits, LbtRefusal};
+use meshcore::dispatcher::{AdminExempt, AirtimeAccounting, DutyCycle, ForwardLimits, LbtRefusal};
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::{MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
 use meshcore::packet::Packet;
@@ -235,7 +235,9 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     fn duty_cycle(&self) -> DutyCycle {
         DutyCycle::Percent {
             pct: self.inner.zc_config().duty_pct,
-            admin_exempt: true,
+            // Not ZephCore's `AnyDue`: there a repeated request, which anyone can send, opens the
+            // limit for the whole queue.
+            admin_exempt: AdminExempt::Local,
         }
     }
     fn duty_cycle_window_ms(&self) -> u32 {
@@ -558,7 +560,7 @@ mod tests {
             zc.duty_cycle(),
             DutyCycle::Percent {
                 pct: 10,
-                admin_exempt: true
+                admin_exempt: AdminExempt::Local
             }
         );
         assert_eq!(zc.duty_cycle_window_ms(), 3_600_000);

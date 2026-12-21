@@ -1583,6 +1583,12 @@ that comes in needs a free place in the same pool.
 - **The node's own packets are never dropped for their age** (replies, ACKs, adverts, room posts,
   the app's messages), and may use every place. An automatic resend (`flood.retry`) counts as a
   forward, because the packet has been sent once already.
+- **Only the node's own admin packets pass a spent duty cycle.** ZephCore lets the queue out beyond
+  the limit while a request, response, login or control packet is due, so that the owner can still
+  reach a node that has used up its airtime. It does not ask whose packet it is, and it may send
+  another one first. So anyone can lift the limit by sending such packets for the node to repeat.
+  EmberMesh exempts only packets the node itself made, and then sends that packet and no other, also
+  when a busy channel keeps it waiting. A repeated admin packet waits for airtime like any forward.
 - **What you see.** A dropped forward is a failed transmission in the packet log. There is no
   counter for it, because no ZephCore reply has a field that fits.
 

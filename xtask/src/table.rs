@@ -762,7 +762,10 @@ const HELTEC_V3_TARGET: u32 = 450;
 /// Raised from 442 to 444 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
 /// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
 /// `heltec_v4_sensor` 454,192 bytes keyed against 451,408 (+2,784).
-const HELTEC_V4_TARGET: u32 = 444;
+/// Raised from 444 to 445 KiB for the limits on what forwards take of the packet pool and of a
+/// spent duty budget: `heltec_v4_sensor` 454,592 bytes keyed against 454,192 (+400), which left
+/// too little for the slightly larger CI builds.
+const HELTEC_V4_TARGET: u32 = 445;
 /// Warn target (KiB) of the Heltec V3 observer (as [`ESP_OBSERVER_TARGET`]). Measured 1,027,424
 /// bytes (1003.3 KiB).
 /// Raised from 1004 to 1005 KiB for the retained clock marking a GPS time not vouched for across a warm reset: 1,028,224 bytes keyed
@@ -876,7 +879,10 @@ const ESP_OTA_SLEEP_TARGET: u32 = 867;
 /// Raised from 1124 to 1127 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
 /// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
 /// `rak3112_repeater_uplink` 1,153,744 bytes keyed against 1,150,560 (+3,184).
-const ESP_UPLINK_TARGET: u32 = 1127;
+/// Raised from 1127 to 1128 KiB for the limits on what forwards take of the packet pool and of a
+/// spent duty budget: `rak3112_repeater_uplink` 1,153,952 bytes keyed against 1,153,696 (+256), which left
+/// too little for the slightly larger CI builds.
+const ESP_UPLINK_TARGET: u32 = 1128;
 /// Raised again from 1119 to 1121 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 repeater uplink 1,147,232 bytes (1120.3 KiB) keyed.
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
@@ -965,7 +971,10 @@ const BRIDGE_RELEASED: bool = true;
 /// Raised from 879 to 881 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
 /// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
 /// `rak3112_repeater_bridge_rs232` 901,824 bytes keyed against 899,072 (+2,752).
-const ESP_BRIDGE_RS232_TARGET: u32 = 881;
+/// Raised from 881 to 882 KiB for the limits on what forwards take of the packet pool and of a
+/// spent duty budget: `rak3112_repeater_bridge_rs232` 902,128 bytes keyed against 901,824 (+304), which left
+/// too little for the slightly larger CI builds.
+const ESP_BRIDGE_RS232_TARGET: u32 = 882;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
@@ -992,7 +1001,10 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 881;
 /// Raised from 884 to 886 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
 /// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
 /// `rak3112_repeater_bridge_espnow` 906,912 bytes keyed against 904,096 (+2,816).
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 886;
+/// Raised from 886 to 887 KiB for the limits on what forwards take of the packet pool and of a
+/// spent duty budget: `rak3112_repeater_bridge_espnow` 907,232 bytes keyed against 907,008 (+224), which left
+/// too little for the slightly larger CI builds.
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 887;
 /// Raised again from 879 to 881 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 ESP-NOW bridge 901,200 bytes (880.1 KiB) keyed.
 /// Warn target (KiB) of the T-Deck companion (feature `tdeck-ui`, no OTA hotspot, no WiFi): the
 /// first build measured 863.6 KiB (884,352 bytes): the companion without the WiFi driver blobs
@@ -1083,7 +1095,10 @@ const TBEAM_1W_COMPANION_TARGET: u32 = 1267;
 /// Raised from 878 to 881 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
 /// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
 /// `lilygo_tbeam_1w_repeater` 901,808 bytes keyed against 898,656 (+3,152).
-const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 881;
+/// Raised from 881 to 882 KiB for the limits on what forwards take of the packet pool and of a
+/// spent duty budget: `lilygo_tbeam_1w_repeater` 902,096 bytes keyed against 901,808 (+288), which left
+/// too little for the slightly larger CI builds.
+const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 882;
 /// Warn target (KiB) of the T-Beam 1W sensor (light sleep): measured 461,952 bytes (451.1 KiB).
 /// Raised from 452 to 453 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): 463,024 bytes keyed against 462,832 (+192).
 /// Raised from 453 to 457 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
