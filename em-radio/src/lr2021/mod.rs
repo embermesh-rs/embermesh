@@ -1154,13 +1154,15 @@ where
 
     /// No jammed-AGC fault on this part; drift is handled by
     /// [`recalibrate`](Lr2021::recalibrate) (`image_cal_on_temp`).
+    fn cad_base_peak(&self, symbols: u8) -> u8 {
+        self.cfg.map_or(0, |c| cad_det_peak(c.sf, symbols))
+    }
+
     fn caps(&self) -> ChipCaps {
         ChipCaps {
             needs_agc_reset: false,
             image_cal_on_temp: true,
-            cad_base_peak: self
-                .cfg
-                .map_or(0, |c| cad_det_peak(c.sf, DEFAULT_CAD_SYMBOLS)),
+            cad_base_peak: self.cad_base_peak(DEFAULT_CAD_SYMBOLS),
             ..ChipCaps::default()
         }
     }

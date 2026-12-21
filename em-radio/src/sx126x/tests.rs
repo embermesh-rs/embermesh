@@ -792,6 +792,8 @@ fn configure_programs_modem() {
     );
     assert_eq!(d.config(), Some(&modem()));
     assert_eq!(d.caps().cad_base_peak, 22);
+    // Longer CADs take the lower peak.
+    assert_eq!([4, 8, 16].map(|n| d.cad_base_peak(n)), [22, 21, 21]);
     assert!(d.caps().needs_agc_reset);
 }
 

@@ -391,6 +391,10 @@ impl LoRaChip for Fake {
         st.mode = Mode::Off;
         Ok(())
     }
+    /// One lower from 8 symbols, as the real chips correct it.
+    fn cad_base_peak(&self, symbols: u8) -> u8 {
+        self.st().base.saturating_sub(u8::from(symbols >= 8))
+    }
     fn caps(&self) -> ChipCaps {
         let st = self.st();
         ChipCaps {
@@ -629,7 +633,7 @@ fn tx_success() {
         Some(CadParams {
             det_peak: 22,
             det_min: CAD_DET_MIN,
-            symbols: CAD_SYMBOLS
+            symbols: 4
         })
     );
 }
@@ -1124,7 +1128,8 @@ fn rx_bad_frame_counts_error() {
     let mut buf = [0u8; MAX_TRANS_UNIT];
     assert_eq!(port.recv_raw(&mut buf), None);
     assert_eq!(port.stats().recv, 0);
-    assert_eq!(wake.take(), RadioEvent::empty());
+    // An error wakes the mesh too: a deferred transmit waits for any reception to end.
+    assert_eq!(wake.take(), RadioEvent::RX);
     assert_eq!(fake.mode(), Mode::Rx);
 }
 
@@ -1257,8 +1262,8 @@ fn damaged_frame_with_full_slot_is_dropped_and_counted() {
     });
     assert_eq!(ctl.damaged_stats(), (1, 1));
     assert_eq!(port.stats().recv, 0);
-    // The dropped frame did not wake the mesh task.
-    assert_eq!(wake.take(), RadioEvent::empty());
+    // The dropped frame still woke the mesh task: a reception ended.
+    assert_eq!(wake.take(), RadioEvent::RX);
     let mut buf = [0u8; MAX_TRANS_UNIT];
     assert_eq!(port.recv_raw(&mut buf), None);
     let meta = ctl.take_damaged(&mut buf).unwrap();
@@ -2426,7 +2431,7 @@ fn probe_free_records_adapts_and_rearms() {
         let (p, timeout) = fake.st().probe_log[0];
         // base 22 + the first sweep level, under the driver clamp.
         assert_eq!(p.det_min, CAD_DET_MIN);
-        assert_eq!(p.symbols, CAD_SYMBOLS);
+        assert_eq!(p.symbols, 4);
         assert_eq!(timeout, max_payload_ms(8, 62_500));
         let level = p.det_peak as i8 - 22;
         let st = level_stats(shared, level);
@@ -3565,5 +3570,295 @@ fn a_requested_agc_reset_is_dropped_while_a_frame_arrives() {
         port.control().reset_agc();
         settle().await;
         assert_eq!(fake.count("agc_reset"), 0);
+    });
+}
+
+// --- listen-before-talk: reception ends, counters, sends without CAD ---------
+
+/// `(clear, busy, busy_rx, err, gate)`.
+fn lbt(port: &RadioPort) -> (u32, u32, u32, u32, u32) {
+    let c = port.control().lbt_counters();
+    (c.clear, c.busy, c.busy_rx, c.err, c.gate)
+}
+
+/// Hands one frame over and waits until the service is done with it, ending it if it got on air.
+async fn send_and_finish(fake: &Fake, port: &mut RadioPort, with_lbt: bool) -> Option<TxOutcome> {
+    let started = if with_lbt {
+        port.start_send_raw(&[1, 2, 3])
+    } else {
+        port.start_send_raw_no_lbt(&[1, 2, 3])
+    };
+    started.unwrap();
+    for _ in 0..10_000 {
+        if fake.mode() == Mode::Tx && fake.st().irq.is_empty() {
+            fake.raise(Irq::TX_DONE);
+        }
+        if !port.is_tx_active() {
+            return port.take_send_outcome();
+        }
+        yield_now().await;
+    }
+    panic!("the transmit did not end");
+}
+
+#[test]
+fn every_reception_end_is_stamped_counted_and_wakes() {
+    let _c = clock();
+    let Rig {
+        fake,
+        wake,
+        service,
+        port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        assert_eq!((port.rx_end_seq(), port.last_rx_end_ms()), (0, 0));
+        // At clock 0 the stamp reads 1: 0 means "none".
+        fake.deliver(&[1; 5], -80, 8);
+        until("frame", || port.rx_end_seq() == 1).await;
+        assert_eq!(port.last_rx_end_ms(), 1);
+        settle().await;
+        assert_eq!(wake.take(), RadioEvent::RX);
+
+        let bad = [
+            Irq::RX_DONE | Irq::CRC_ERR | Irq::HEADER_VALID,
+            Irq::CRC_ERR,
+            Irq::HEADER_ERR,
+        ];
+        for (i, irq) in bad.into_iter().enumerate() {
+            advance_ms(100);
+            fake.raise(irq);
+            let seq = 2 + i as u32;
+            until("error", || port.rx_end_seq() == seq).await;
+            // The mesh's millisecond clock is the same one.
+            assert_eq!(port.last_rx_end_ms(), Instant::now().as_millis() as u32);
+            settle().await;
+            assert_eq!(wake.take(), RadioEvent::RX, "{irq:?}");
+        }
+
+        // A frame starting, an old header error beside it, or a timeout end no reception.
+        for irq in [
+            Irq::HEADER_VALID,
+            Irq::HEADER_VALID | Irq::HEADER_ERR,
+            Irq::TIMEOUT,
+        ] {
+            fake.raise(irq);
+            settle().await;
+            assert_eq!(port.rx_end_seq(), 4, "{irq:?}");
+            assert_eq!(wake.take(), RadioEvent::empty(), "{irq:?}");
+        }
+    });
+}
+
+#[test]
+fn a_reception_end_in_duty_cycle_is_noted() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    port.control().set_rx_duty_cycle(true);
+    drive(service, async {
+        until("cycling", || port.control().rx_duty_cycle_active()).await;
+        advance_ms(500);
+        fake.deliver(&[1; 5], -80, 8);
+        until("frame", || port.rx_end_seq() == 1).await;
+        assert_eq!(port.last_rx_end_ms(), 500);
+        until("re-entered", || fake.count("start_dc") == 2).await;
+        advance_ms(500);
+        fake.raise(Irq::RX_DONE | Irq::CRC_ERR);
+        until("error", || port.rx_end_seq() == 2).await;
+        assert_eq!(port.last_rx_end_ms(), 1000);
+        let mut buf = [0u8; MAX_TRANS_UNIT];
+        assert!(port.recv_raw(&mut buf).is_some());
+    });
+}
+
+#[test]
+fn lbt_counters_follow_the_verdicts() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| {
+        // Host path clear, busy and failed, then the chip-side path clear, busy and failed.
+        s.cad = [Ok(false), Ok(true), Err(FakeErr)].into();
+        s.cad_tx = [
+            Ok(CadTx::Unsupported),
+            Ok(CadTx::Unsupported),
+            Ok(CadTx::Unsupported),
+            Ok(CadTx::Started),
+            Ok(CadTx::Busy),
+            Err(FakeErr),
+        ]
+        .into();
+    });
+    // Not ready yet: refused at the port.
+    assert_eq!(port.start_send_raw(&[1]), Err(TxStartError::NotReady));
+    assert_eq!(lbt(&port), (0, 0, 0, 0, 1));
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        for want in [
+            (1, 0, 0, 0, 1),
+            (1, 1, 0, 0, 1),
+            (1, 1, 0, 1, 1),
+            (2, 1, 0, 1, 1),
+            (2, 2, 0, 1, 1),
+            (2, 2, 0, 2, 1),
+        ] {
+            let _ = send_and_finish(&fake, &mut port, true).await;
+            assert_eq!(lbt(&port), want);
+        }
+        // A clear channel but no transmission is an error, not a clear.
+        fake.st().start_tx_ok = false;
+        let out = send_and_finish(&fake, &mut port, true).await;
+        assert_eq!(out, Some(TxOutcome::LbtRefused));
+        assert_eq!(lbt(&port), (2, 2, 0, 3, 1));
+        // The receive gate.
+        fake.raise(Irq::HEADER_VALID);
+        until("latched", || port.is_receiving()).await;
+        let out = send_and_finish(&fake, &mut port, true).await;
+        assert_eq!(out, Some(TxOutcome::LbtRefused));
+        assert_eq!(lbt(&port), (2, 2, 0, 3, 2));
+        port.control().reset_lbt_counters();
+        assert_eq!(lbt(&port), (0, 0, 0, 0, 0));
+    });
+}
+
+#[test]
+fn a_send_without_lbt_skips_every_cad_and_is_not_a_clear() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| {
+        // Either CAD path would refuse.
+        s.cad_tx.push_back(Ok(CadTx::Busy));
+        s.cad.push_back(Ok(true));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        let out = send_and_finish(&fake, &mut port, false).await;
+        assert!(matches!(out, Some(TxOutcome::Sent { .. })));
+        assert_eq!((fake.count("cad"), fake.count("cad_then_tx")), (0, 0));
+        assert_eq!(fake.count("start_tx"), 1);
+        assert_eq!(lbt(&port), (0, 0, 0, 0, 0));
+        assert_eq!(port.control().cad_status().runs, 0);
+        // The next normal send checks the channel again.
+        let out = send_and_finish(&fake, &mut port, true).await;
+        assert_eq!(out, Some(TxOutcome::LbtRefused));
+        assert_eq!(fake.count("cad_then_tx"), 1);
+        // A start the chip fails leaves standby and RX is re-entered.
+        fake.st().start_tx_ok = false;
+        let out = send_and_finish(&fake, &mut port, false).await;
+        assert_eq!(out, Some(TxOutcome::LbtRefused));
+        assert_eq!(lbt(&port), (0, 1, 0, 1, 0));
+        assert!(port.is_in_recv_mode());
+    });
+}
+
+#[test]
+fn a_send_without_lbt_keeps_the_receive_gate() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.raise(Irq::HEADER_VALID);
+        until("latched", || port.is_receiving()).await;
+        let out = send_and_finish(&fake, &mut port, false).await;
+        assert_eq!(out, Some(TxOutcome::LbtRefused));
+        assert_eq!(lbt(&port), (0, 0, 0, 0, 1));
+    });
+    assert_eq!(fake.count("start_tx"), 0);
+    assert_eq!(fake.mode(), Mode::Rx);
+}
+
+#[test]
+fn a_reception_after_a_busy_verdict_counts_once_within_the_window() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.cad = [Ok(true), Ok(true), Ok(true)].into());
+    // One full-length packet plus 100 ms.
+    let window = u64::from(time_on_air_ms(&modem(8), MAX_TRANS_UNIT)) + 100;
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        for (wait, frames, want) in [(window, 2, 1), (window + 1, 1, 1), (0, 1, 2)] {
+            let _ = send_and_finish(&fake, &mut port, true).await;
+            advance_ms(wait);
+            for _ in 0..frames {
+                let seq = port.rx_end_seq();
+                fake.deliver(&[1; 5], -80, 8);
+                until("frame", || port.rx_end_seq() == seq + 1).await;
+                settle().await;
+            }
+            assert_eq!(lbt(&port).2, want, "after {wait} ms");
+        }
+    });
+}
+
+#[test]
+fn cad_symbols_change_the_peak_and_reset_the_statistics() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    let ctl = port.control();
+    // No CAD base before the first configuration.
+    assert!(!ctl.set_lbt_cad_symbols(8));
+    assert_eq!(ctl.lbt_cad_symbols(), 0);
+    let mut cfg = probe_cfg(0);
+    cfg.offset = 3;
+    ctl.set_cad_config(cfg);
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        assert_eq!(ctl.lbt_cad_symbols(), 4);
+        for n in [0, 1, 2, 5, 32, 255] {
+            assert!(!ctl.set_lbt_cad_symbols(n), "{n}");
+        }
+        shared
+            .cad
+            .lock(|c| c.borrow_mut().ctl.record_probe(0, true));
+        assert_eq!(ctl.lbt_slot_ms(), 20);
+        assert!(ctl.set_lbt_cad_symbols(16));
+        until("reconfigured", || fake.count("configure") == 2).await;
+        until("rx", || port.is_in_recv_mode()).await;
+        assert_eq!(ctl.lbt_cad_symbols(), 16);
+        assert_eq!((ctl.lbt_slot_ms(), port.lbt_slot_ms()), (69, 69));
+        // A base for the longer CAD, the same offset, fresh statistics.
+        assert_eq!(ctl.cad_offset_base(), (3, 21));
+        assert_eq!(level_stats(shared, 0).probes, 0);
+        let mut text = std::string::String::new();
+        assert!(ctl.format_cad_status(&mut text, 160));
+        assert!(text.contains("(b21/16s)"), "{text}");
+        let _ = send_and_finish(&fake, &mut port, true).await;
+        let p = *fake.st().cad_log.last().unwrap();
+        assert_eq!((p.det_peak, p.symbols), (24, 16));
+        // From SF9 only 4 symbols fit, whatever is requested.
+        ctl.set_modem_config(modem(9));
+        until("sf9", || ctl.cad_offset_base().1 == 22).await;
+        until("rx", || port.is_in_recv_mode()).await;
+        assert_eq!(ctl.lbt_cad_symbols(), 4);
+        let _ = send_and_finish(&fake, &mut port, true).await;
+        assert_eq!(fake.st().cad_log.last().unwrap().symbols, 4);
     });
 }

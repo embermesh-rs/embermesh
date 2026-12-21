@@ -160,6 +160,12 @@ pub trait LoRaChip {
     /// Chip properties the layer above needs.
     fn caps(&self) -> ChipCaps;
 
+    /// Base CAD detection peak of the current modem configuration for a CAD of `symbols` symbols;
+    /// 0 when not configured or without CAD. Default: `ChipCaps::cad_base_peak` for every length.
+    fn cad_base_peak(&self, _symbols: u8) -> u8 {
+        self.caps().cad_base_peak
+    }
+
     /// Diagnostics `(packet-status retries, frames delivered with RSSI raw 0)`; chips that do
     /// not track them report zeros.
     fn rx_diag(&self) -> (u32, u32) {

@@ -1390,13 +1390,15 @@ where
         Ok(())
     }
 
+    fn cad_base_peak(&self, symbols: u8) -> u8 {
+        self.cfg.map_or(0, |c| cad_det_peak(c.sf, c.bw_hz, symbols))
+    }
+
     fn caps(&self) -> ChipCaps {
         ChipCaps {
             needs_agc_reset: true,
             image_cal_on_temp: false,
-            cad_base_peak: self
-                .cfg
-                .map_or(0, |c| cad_det_peak(c.sf, c.bw_hz, DEFAULT_CAD_SYMBOLS)),
+            cad_base_peak: self.cad_base_peak(DEFAULT_CAD_SYMBOLS),
             // SX126X_CAD_PEAK_MIN / SX126X_CAD_PEAK_MAX (ZephCore patch 0003).
             cad_peak_min: 12,
             cad_peak_max: 48,
