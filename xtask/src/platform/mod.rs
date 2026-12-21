@@ -14,11 +14,17 @@ use std::time::Duration;
 
 use crate::{Error, Result};
 
+#[cfg(any(windows, test))]
+mod names;
 #[cfg(unix)]
 pub mod unix;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(unix)]
 pub use unix::*;
+#[cfg(windows)]
+pub use windows::*;
 
 /// How the Linux drive tools are run. Windows needs no tools and makes every check either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
