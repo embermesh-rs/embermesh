@@ -1138,6 +1138,26 @@ the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one too, mar
     counts as one line end. ESC, Ctrl-C or the line `abort` aborts. Text outside the
     `BEGIN CERTIFICATE`/`END CERTIFICATE` blocks (a command typed into the paste, say), or a
     line inside one that is not base64, refuses the whole paste and clears the CA.
+25. **A lost WiFi link is rejoined after short, then growing pauses** (ZephCore 1.18.3: the
+    ESP32 driver reconnects, and the replaced 5-second retry is gone). ZephCore does not specify
+    the driver's pauses; EmberMesh's station loop uses 1 second three times, then 2, 4, 8, 16 and
+    32 seconds, then 60 seconds, from the loss until an address comes back. A station that never
+    had a link keeps ZephCore's 10 seconds after a failed join and 5 seconds without an address.
+    The same loop serves the repeater and room server uplink, the WiFi companion and the T-Deck.
+    A T-Deck update check that finds the station still joining asks it to rejoin at once, which
+    cuts a long pause short and starts the growth over.
+26. **No raw packet console line.** ZephCore 1.18.3's observer prints
+    `HH:MM:SS - D/M/YYYY U RAW: <hex>` for every reception, but only in a build with
+    `CONFIG_ZEPHCORE_PACKET_LOGGING` (`packet_logging.conf`; off in ZephCore's normal builds and
+    in the conformance oracle). EmberMesh has no packet-logging build for any role (see the
+    repeater's missing `DEAD`, `FLT` and `TWIN` lines), so the observer prints no such line. A
+    consumer that reads packets from the console cannot; the MQTT feed carries the same frame in
+    `raw`.
+27. **Receiver watchdog and temperature recalibration are the radio service's**, as in ZephCore
+    1.18.3: the jammed-AGC reset after 10 minutes of silence and 8 frozen noise-floor samples (the
+    SX1262), and the board-temperature recalibration (5 C, read hourly, confirmed 15 s later; the
+    LR1110 and LR2021 only, never on an observer, whose SX1262 has none). The observer runs the
+    radio maintenance on its deadlines like the other roles.
 
 TRACE packets are published with ZephCore's hash. It matches ZephCore and differs from upstream
 MeshCore's.
@@ -1729,7 +1749,6 @@ not act on them.
 | Forwarder role (two radios) | Not available |
 | RAK3401 image on a RAK4631 core puts the unused SX1262 to sleep | Not applied |
 | LR2021 SDK v2.1.0 (PRAM 0x16, new PA tables) | The older PRAM and tables |
-| Observer: RX watchdog and temperature recalibration, raw console line; WiFi reconnect pauses grow | Not checked against EmberMesh's own loops |
 
 ## Status
 
