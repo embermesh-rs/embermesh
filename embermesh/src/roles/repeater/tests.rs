@@ -22,7 +22,6 @@ use meshcore::txt::{TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str};
 use super::flood_filter::FloodDropStats;
 use super::*;
 use crate::cli::CliCaps;
-use crate::ext::contention::flood_jitter_max_ms;
 use crate::prefs::{BuildDefaults, set_cstr};
 use crate::role::{Driver, IdentitySource, Step, perform};
 use crate::roles::server::{
@@ -504,12 +503,10 @@ fn initial_zero_hop_advert_is_heard_as_a_neighbour() {
 }
 
 #[test]
-fn flood_is_forwarded_once_after_the_adaptive_delay() {
+fn flood_is_forwarded_once_after_the_slot_draw() {
     let ext = LocalIdentity::from_seed(&[40; 32]);
     let mut w = World::new(vec![Node::new(1), Node::new(2)]);
     w.link_both(0, 1);
-    let factor = w.nodes[0].role.policy().contention().flood_delay_factor();
-    let max = flood_jitter_max_ms(QueueRadio::<32>::AIRTIME_MS, factor);
     let advert = signed_advert(&ext, ROUTE_TYPE_FLOOD, &[], b"ext");
     w.run(5);
     let t_in = w.t;
@@ -518,11 +515,8 @@ fn flood_is_forwarded_once_after_the_adaptive_delay() {
     let fw = w.frames_from(0, t_in);
     assert_eq!(fw.len(), 1, "forwarded exactly once");
     let dt = fw[0].0 - t_in;
-    assert!(
-        (20..=22 + max).contains(&dt),
-        "delay {dt} not in 20..={}",
-        20 + max
-    );
+    // One to ten slots of 10 ms (the radio double names no slot width), plus the poll steps.
+    assert!((10..=102).contains(&dt), "delay {dt} not in 10..=102");
     let p = parse(&fw[0].2);
     assert!(p.is_route_flood());
     assert_eq!(

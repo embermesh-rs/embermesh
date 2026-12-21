@@ -767,6 +767,12 @@ pub struct QueueRadio<const N: usize> {
     pub blocked: bool,
     /// TX starts refused while `blocked`.
     pub blocked_count: u32,
+    /// Frames sent without listen-before-talk; `lbt_refuse` does not hold those back.
+    pub no_lbt_sends: u32,
+    /// What `lbt_slot_ms` reports (0 = unknown).
+    pub lbt_slot_ms: u32,
+    /// What `last_rx_end_ms` reports (0 = none).
+    pub rx_end_ms: u32,
     outcome: Option<TxOutcome>,
 }
 
@@ -788,6 +794,9 @@ impl<const N: usize> QueueRadio<N> {
             lbt_refuse: 0,
             blocked: false,
             blocked_count: 0,
+            no_lbt_sends: 0,
+            lbt_slot_ms: 0,
+            rx_end_ms: 0,
             outcome: None,
         }
     }
@@ -806,6 +815,36 @@ impl<const N: usize> QueueRadio<N> {
     }
 }
 
+impl<const N: usize> QueueRadio<N> {
+    fn start(&mut self, frame: &[u8], lbt: bool) -> Result<(), TxStartError> {
+        if self.blocked {
+            self.blocked_count += 1;
+            return Err(TxStartError::Blocked);
+        }
+        if self.outcome.is_some() {
+            return Err(TxStartError::Busy);
+        }
+        let raw = RawFrame::from_slice(frame).map_err(|_| TxStartError::TooLong)?;
+        if lbt && self.lbt_refuse > 0 {
+            self.lbt_refuse -= 1;
+            self.outcome = Some(TxOutcome::LbtRefused);
+            return Ok(());
+        }
+        if !lbt {
+            self.no_lbt_sends += 1;
+        }
+        if self.tx_log.is_full() {
+            self.tx_log.pop_front();
+        }
+        // Cannot fail: a slot was freed above.
+        let _ = self.tx_log.push_back(raw);
+        self.outcome = Some(TxOutcome::Sent {
+            airtime_ms: Self::AIRTIME_MS,
+        });
+        Ok(())
+    }
+}
+
 impl<const N: usize> Radio for QueueRadio<N> {
     fn recv_raw(&mut self, buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
         let (raw, meta) = self.rx.pop_front()?;
@@ -819,28 +858,16 @@ impl<const N: usize> Radio for QueueRadio<N> {
         1.0
     }
     fn start_send_raw(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
-        if self.blocked {
-            self.blocked_count += 1;
-            return Err(TxStartError::Blocked);
-        }
-        if self.outcome.is_some() {
-            return Err(TxStartError::Busy);
-        }
-        let raw = RawFrame::from_slice(frame).map_err(|_| TxStartError::TooLong)?;
-        if self.lbt_refuse > 0 {
-            self.lbt_refuse -= 1;
-            self.outcome = Some(TxOutcome::LbtRefused);
-            return Ok(());
-        }
-        if self.tx_log.is_full() {
-            self.tx_log.pop_front();
-        }
-        // Cannot fail: a slot was freed above.
-        let _ = self.tx_log.push_back(raw);
-        self.outcome = Some(TxOutcome::Sent {
-            airtime_ms: Self::AIRTIME_MS,
-        });
-        Ok(())
+        self.start(frame, true)
+    }
+    fn start_send_raw_no_lbt(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
+        self.start(frame, false)
+    }
+    fn lbt_slot_ms(&self) -> u32 {
+        self.lbt_slot_ms
+    }
+    fn last_rx_end_ms(&self) -> u32 {
+        self.rx_end_ms
     }
     fn take_send_outcome(&mut self) -> Option<TxOutcome> {
         self.outcome.take()

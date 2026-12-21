@@ -37,46 +37,6 @@ use meshcore::identity::LocalIdentity;
 use meshcore::time::{ClockError, TimeSource};
 use serde_json::Value;
 
-/// Deliberate divergences: `(case id, step index, field, the exact text EmberMesh sends,
-/// reason)`. A difference is accepted only when EmberMesh's text is exactly the one given.
-const ALLOW: &[(&str, usize, &str, &str, &str)] = &[
-    (
-        "cli/repeater/get-all",
-        10,
-        "reply",
-        "> adaptive (est=0.0 flood=0.50)",
-        LBT,
-    ),
-    ("cli/repeater/get-all", 13, "reply", "> 0.20", LBT),
-    (
-        "cli/repeater/set-routing",
-        6,
-        "reply",
-        "> adaptive (est=0.0 flood=0.50)",
-        LBT,
-    ),
-    (
-        "cli/repeater/set-routing",
-        8,
-        "reply",
-        "> adaptive (est=0.0 flood=0.50)",
-        LBT,
-    ),
-    ("cli/repeater/set-routing", 13, "reply", "OK", LBT),
-    ("cli/repeater/set-routing", 14, "reply", "> 0.50", LBT),
-    (
-        "cli/repeater/set-routing",
-        15,
-        "reply",
-        "Error, range 0.0-2.0",
-        LBT,
-    ),
-];
-/// See [`ALLOW`].
-const LBT: &str = "Not yet ported (docs/differences.md): ZephCore 1.18.3's LBT rework retires \
-                   `backoff.multiplier` and reports `get txdelay` as LBT slots; EmberMesh keeps \
-                   the 1.18.2 adaptive delays and their setting";
-
 /// `ro_pass:""` as ZephCore 1.19.0 / MeshCore 1.19 write it (always, right after `guest`).
 const RO_PASS_EMPTY: &str = "ro_pass:\"\",";
 
@@ -115,21 +75,6 @@ struct Gps {
     guard: GpsGuard,
     /// The last trusted fix: its GPS time and when it came (ms), as `current_pos`.
     pos: Option<(u32, u32)>,
-}
-
-/// Cases from whose step on the saved prefs may differ only in `zc.backoff` (a
-/// `set backoff.multiplier` that ZephCore 1.18.3 refuses as an unknown key; see [`LBT`]).
-const PREFS_BACKOFF_FROM: &[(&str, usize)] = &[("cli/repeater/set-routing", 13)];
-
-/// `text` without its `backoff:<value>,` key.
-fn without_backoff(text: &str) -> String {
-    match text.find("backoff:") {
-        Some(at) => {
-            let end = text[at..].find(',').map_or(text.len(), |e| at + e + 1);
-            format!("{}{}", &text[..at], &text[end..])
-        }
-        None => text.to_string(),
-    }
 }
 
 struct Host {
@@ -497,7 +442,6 @@ fn txt(hexs: &Value) -> String {
 fn cli_vectors() {
     let doc = load("cli.json");
     let mut fails = vec![];
-    let mut allowed = vec![];
     let mut steps = 0;
     for c in doc["cases"].as_array().unwrap() {
         let id = c["id"].as_str().unwrap();
@@ -544,22 +488,6 @@ fn cli_vectors() {
                 if exp == act {
                     continue;
                 }
-                if let Some((.., why)) = ALLOW
-                    .iter()
-                    .find(|a| a.0 == id && a.1 == k && a.2 == field && a.3 == act)
-                {
-                    allowed.push(format!("{id}#{k} {field}: {why}"));
-                    continue;
-                }
-                if field == "prefs"
-                    && PREFS_BACKOFF_FROM
-                        .iter()
-                        .any(|(c, from)| *c == id && k >= *from)
-                    && without_backoff(&exp) == without_backoff(&act)
-                {
-                    allowed.push(format!("{id}#{k} {field}: {LBT}"));
-                    continue;
-                }
                 let mut s = format!(
                     "FAIL {id} step {k} [{field}] cmd {cmd:?} (sender_ts {ts})\n    expected: {exp:?}\n    actual:   {act:?}"
                 );
@@ -585,22 +513,7 @@ fn cli_vectors() {
             }
         }
     }
-    for a in ALLOW {
-        assert!(
-            allowed
-                .iter()
-                .any(|x| x.starts_with(&format!("{}#{} {}", a.0, a.1, a.2))),
-            "stale allow-list entry {a:?}"
-        );
-    }
-    println!(
-        "== cli: steps {steps}, mismatching fields {}, allow-listed {}",
-        fails.len(),
-        allowed.len()
-    );
-    for a in &allowed {
-        println!("   allow-listed {a}");
-    }
+    println!("== cli: steps {steps}, mismatching fields {}", fails.len());
     for f in &fails {
         println!("{f}");
     }

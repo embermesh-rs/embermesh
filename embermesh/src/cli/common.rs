@@ -1132,13 +1132,9 @@ fn radio_get(cx: &mut Cx<'_>, config: &[u8]) -> bool {
         say!(cx, "> adaptive (rxdelay deprecated)");
     } else if config.starts_with(b"txdelay") {
         let est = cx.host.contention_estimate();
-        let ff = cx.host.flood_delay_factor();
-        cx.r.truncate(cx.base);
-        cx.r.push_str("> adaptive (est=");
-        let _ = write_fixed(&mut cx.r, f64::from(est), 1);
-        cx.r.push_str(" flood=");
-        let _ = write_fixed(&mut cx.r, f64::from(ff), 2);
-        cx.r.push_str(")");
+        let win = cx.host.lbt_window_slots();
+        say_fixed(cx, "> slots (est=", f64::from(est), 1);
+        let _ = write!(cx.r, " win={win})");
     } else if config.starts_with(b"direct.txdelay") {
         say!(cx, "> adaptive (direct.txdelay deprecated)");
     } else if config.starts_with(b"path.hash.mode") {
@@ -1614,8 +1610,6 @@ pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
             s.advert,
             s.rate
         );
-    } else if config.starts_with(b"backoff.multiplier") {
-        say_fixed(cx, "> ", f64::from(cx.host.prefs().backoff_multiplier), 2);
     } else if config.starts_with(b"owner.info") {
         cx.r.set_str(cx.base, "> ");
         let mut info = cx.host.prefs().owner_info;
@@ -2325,22 +2319,6 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
                     say!(cx, "OK");
                 }
                 None => say!(cx, "Error: range 0-255, off, or default"),
-            }
-        }
-    } else if let Some(arg) = config.strip_prefix(b"backoff.multiplier ") {
-        if companion {
-            say!(cx, "Error: not supported on companion");
-        } else {
-            // `initNodePrefs` leaves this at 0.0 while the live default is 0.2.
-            match cli_float(arg, 0.2) {
-                None => say!(cx, "Error, range 0.0-2.0, or default"),
-                Some(f) if (0.0..=2.0).contains(&f) => {
-                    cx.host.prefs_mut().backoff_multiplier = f;
-                    cx.host.set_backoff_multiplier(f);
-                    cx.save_prefs();
-                    say!(cx, "OK");
-                }
-                Some(_) => say!(cx, "Error, range 0.0-2.0"),
             }
         }
     } else if let Some(arg) = config.strip_prefix(b"owner.info ") {

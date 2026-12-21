@@ -1737,13 +1737,11 @@ you move a node.
 ## Not yet ported from ZephCore 1.18.3
 
 EmberMesh follows ZephCore 1.18.3 (its conformance oracle) except for these, which are planned.
-Settings a ZephCore 1.18.3 file holds for them (`zc.cad_ceil`) are kept and saved, so a node moved from ZephCore and back loses none; EmberMesh does
-not act on them.
 
 | ZephCore 1.18.3 | EmberMesh |
 |---|---|
-| Listen-before-talk rework: forwards and post-busy retries draw from a contention-sized slot window counted from the reception end; a refused packet keeps its place in the queue; `backoff.multiplier` retired; `get txdelay` replies `> slots (est=.. win=..)`; `get lbt.stats` | The 1.18.2 model: adaptive flood and direct delays, the reactive backoff and `get/set backoff.multiplier`, `get txdelay` replies `> adaptive (est=.. flood=..)` |
-| `get/set cad.ceiling` (send without CAD after a long LBT hold) | Not available; EmberMesh has its own LBT starvation relief |
+| `get lbt.stats` | Not available |
+| `get/set cad.ceiling` (send without CAD after a long LBT hold) | The hold limit works, from the saved `zc.cad_ceil` (default 15 s); there is no command to change it |
 | `get/set lbt.cad` (4, 8 or 16 CAD symbols); `get cad.stats` prints the count (`b<base>/<n>s`), two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | CAD is always 4 symbols; `get cad.stats` has the 1.18.2 fields only |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
 | Forwarder role (two radios) | Not available |

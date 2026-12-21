@@ -137,7 +137,8 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `get radio.rxgain`, `set radio.rxgain <on\|off\|0\|1>` | RX gain boost, applied live. `Error: unsupported` where the radio has none |
 | `get radio.fem.rxgain`, `set radio.fem.rxgain <..>` | External front-end LNA in the RX path: `on` (default) receives through the LNA, `off` bypasses it (about 17 dB less sensitive, less current). Applied at once and saved; transmit is unaffected. Only the Heltec T096 can switch it; every other board answers `Error: unsupported` and the setting is saved anyway |
 | `get rxduty`, `set rxduty <0\|1\|on\|off>` | RX duty cycle. `OK - rxduty=<n> (reboot to apply)`. **(EM: only the companion and sensor honour it; a repeater, room server or KISS modem always listens continuously, and `get radio.active` shows `dc:forced-off`)** |
-| `get txdelay`, `get rxdelay`, `get direct.txdelay` | `> adaptive (...)`. The delays are adaptive; `get txdelay` shows `> adaptive (est=<n> flood=<n>)` |
+| `get txdelay` | `> slots (est=<n> win=<n>)`: every forward and every retry after a busy channel waits a random number of listen-before-talk slots, 1 to `win`. `est` is the contention estimate (copies heard per forward) and `win` grows with it, from 10 to 64. A companion always shows `est=-1.0 win=0` |
+| `get rxdelay`, `get direct.txdelay` | `> adaptive (...)`. Deprecated |
 | `set txdelay`, `set rxdelay`, `set direct.txdelay` | Accepted and ignored: `OK (ignored: ... is now adaptive)` |
 | `get agc.reset.interval`, `set agc.reset.interval` | `Removed - Automatic AGC reset is on` |
 | `get freqerr` | `not available` (LR2021 only in ZephCore) |
@@ -162,7 +163,6 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `get flood.advert.interval`, `set flood.advert.interval <0\|3-168>` | Hours between flood adverts. Default 47. 0 is off |
 | `get advert.interval`, `set advert.interval <0\|60-240>` | Minutes between zero-hop adverts. Default 0 (off). Stored in steps of 2 minutes |
 | `get loop.detect`, `set loop.detect <off\|minimal\|moderate\|strict>` | Not on a companion. Default off; a repeater starts on `moderate` |
-| `get backoff.multiplier`, `set backoff.multiplier <0.0-2.0>` | Not on a companion. Default 0.2 |
 | `get flood.retry`, `set flood.retry <0-3\|off\|default>` | **(EM)** Resends of a packet that was not heard repeated. `> off` or `> <n>`. Default 1 on a companion, 0 (off) on every other role. Error: `Error: range 0-3, off, or default`. See [Flood resend and spam rules](#flood-resend-and-spam-rules) |
 | `get flood.retry.wait`, `set flood.retry.wait <500-30000\|auto\|default>` | **(EM)** Milliseconds to wait for a repeat before a resend. `> auto` or `> <ms>`. Default `auto`; `default` sets `auto`. Error: `Error: range 500-30000, auto, or default` |
 | `get flood.retry.stats` | **(EM)** `> tracked=<n> echoed=<n> resent=<n> rescued=<n> skipped=<n>`. Companion, repeater, room server, sensor |

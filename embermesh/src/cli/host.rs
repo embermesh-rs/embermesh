@@ -585,12 +585,10 @@ pub trait CliHost {
     fn contention_estimate(&self) -> f32 {
         -1.0
     }
-    /// The flood delay factor (`get txdelay`).
-    fn flood_delay_factor(&self) -> f32 {
-        0.5
+    /// The listen-before-talk window in slots (`get txdelay`), 0 when unknown.
+    fn lbt_window_slots(&self) -> u32 {
+        0
     }
-    /// Passes the backoff multiplier to the contention tracker.
-    fn set_backoff_multiplier(&mut self, _m: f32) {}
     /// Duty-cycle RX restarts (`get dc.restarts`).
     fn duty_cycle_restarts(&self) -> u32 {
         0

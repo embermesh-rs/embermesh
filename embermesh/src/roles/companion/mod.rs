@@ -348,7 +348,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     pub const fn blank(radio: R) -> Self {
         Self {
             mesh: Mesh::blank(radio),
-            zc: ZcPolicy::blank(ChatMesh::new(CompanionHandler::blank())),
+            zc: ZcPolicy::new(ChatMesh::new(CompanionHandler::blank())),
             cfg: Slot::Empty,
             caps: Slot::Empty,
             iter: ContactIter::NONE,
@@ -1630,7 +1630,6 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
         let now = sys.env.ms.millis();
         self.cfg = Slot::Full(*cfg);
         self.caps = Slot::Full(caps);
-        self.zc.contention_mut().init_defaults();
         self.mesh.start(id, now);
         self.iter = ContactIter::NONE;
         self.sign.clear();

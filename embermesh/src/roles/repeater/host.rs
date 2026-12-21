@@ -194,11 +194,8 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
     fn contention_estimate(&self) -> f32 {
         self.zc.contention().contention_estimate()
     }
-    fn flood_delay_factor(&self) -> f32 {
-        self.zc.contention().flood_delay_factor()
-    }
-    fn set_backoff_multiplier(&mut self, m: f32) {
-        self.zc.contention_mut().set_backoff_multiplier(m);
+    fn lbt_window_slots(&self) -> u32 {
+        self.zc.contention().window_slots()
     }
     fn format_cad_status(&mut self, out: &mut dyn fmt::Write, cap: usize) -> bool {
         self.sys.radio.format_cad_status(out, cap)

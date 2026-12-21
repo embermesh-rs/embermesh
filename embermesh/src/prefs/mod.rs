@@ -213,6 +213,8 @@ pub struct NodePrefs {
     /// it, as upstream.
     pub ro_password: [u8; 16],
     pub direct_tx_delay_factor: f32,
+    /// `zc.backoff` (ZephCore `backoff.multiplier`, retired in 1.18.3): kept, sanitised and
+    /// saved for the round trip; not used.
     pub backoff_multiplier: f32,
     /// `gps.ffix` (ZephCore 1.18.3 `gps firstfix`): the first-fix timeout in seconds, -1 for
     /// the build default. Kept and saved so a ZephCore file survives a round trip; this port's
@@ -223,8 +225,8 @@ pub struct NodePrefs {
     pub gps_fence: i32,
     /// `gps.guard` (`gps guard on|off`): 1 = the GPS guard checks fixes and GPS time.
     pub gps_guard: u8,
-    /// `zc.cad_ceil` (ZephCore 1.18.3 `cad.ceiling`), 5-59 s, default 15. Kept and saved for the
-    /// round trip; not used (EmberMesh has its own LBT starvation relief).
+    /// `zc.cad_ceil` (`cad.ceiling`), 5-59 s, default 15: how long listen-before-talk may hold a
+    /// packet back, from its first refusal, before it is sent without the channel check.
     pub cad_ceiling: u8,
     /// `zc.twin` (ZephCore `twin.guard`), default 1: the repeater does not forward a damaged copy
     /// of a flood it forwarded (see [`crate::ext::twin_guard`]).

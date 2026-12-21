@@ -195,7 +195,7 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
     pub const fn with_uplink(radio: R, uplink: A) -> Self {
         Self {
             mesh: Mesh::blank(radio),
-            zc: ZcPolicy::blank(RoomMesh::blank(uplink)),
+            zc: ZcPolicy::new(RoomMesh::blank(uplink)),
             console: CliConsole::new(),
             wake: Wake::Now,
             last_ms: 0,
@@ -644,9 +644,6 @@ impl<R: Radio, A: UplinkHook, S: Storage> BootInPlace<S> for RoomServerRole<R, A
         sys.radio.set_rx_boosted_gain(handler.prefs.rx_boost != 0);
         boot_radio_policy(&mut handler.prefs, RoleKind::RoomServer, &mut *sys.radio);
 
-        let bm = handler.prefs.backoff_multiplier;
-        self.zc.contention_mut().init_defaults();
-        self.zc.contention_mut().set_backoff_multiplier(bm);
         self.publish_tx_gate(sys);
         self.mesh.start(id, now);
         self.wake = Wake::Now;

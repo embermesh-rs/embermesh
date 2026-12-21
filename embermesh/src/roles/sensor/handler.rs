@@ -40,7 +40,7 @@ use super::series::{MinMaxAvg, TimeSeries, put_rounded};
 use crate::board::TelemetryLpp;
 use crate::cli::{CliCaps, RegionState};
 use crate::effects::{ModemConfig, SaveMask};
-use crate::ext::contention::flood_jitter_max_ms;
+use crate::ext::lbt_backoff::discover_reply_delay_ms;
 use crate::ext::rate_limiter::RateLimiter;
 use crate::ext::timesync::MeshTimeSync;
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
@@ -167,8 +167,6 @@ pub struct SensorMesh {
     /// Client timestamps not yet in the sidecar file.
     pub(crate) ts_flush: TsFlush,
     pub(crate) staged_identity: Option<LocalIdentity>,
-    /// The contention tracker's flood-delay factor, refreshed by the role before each poll.
-    pub(crate) flood_factor: f32,
     pub(crate) next_local_advert: Option<u32>,
     pub(crate) next_flood_advert: Option<u32>,
     pub(crate) initial_advert_at: Option<u32>,
@@ -226,7 +224,6 @@ impl SensorMesh {
             live_lon: 0.0,
             ts_flush: TsFlush::new(),
             staged_identity: None,
-            flood_factor: 0.0,
             next_local_advert: None,
             next_flood_advert: None,
             initial_advert_at: None,
@@ -261,7 +258,6 @@ impl SensorMesh {
         self.manufacturer = Some(manufacturer);
         self.regions.init();
         self.login_fail_limiter = RateLimiter::new(4, 180);
-        self.flood_factor = 0.5;
         self.timesync = MeshTimeSync::new(true).with_build_epoch(build_epoch);
         self.telemetry = TelemetryLpp::new();
         self.battery.set_interval(BATTERY_SERIES_INTERVAL_SECS);
@@ -1368,10 +1364,9 @@ impl MeshHandler for SensorMesh {
             data[6..].copy_from_slice(&ctx.self_id().identity().pub_key);
             let n = if prefix_only { 6 + 8 } else { 6 + PUB_KEY_SIZE };
             if let Some(h) = ctx.create_control_data(&data[..n]) {
-                // Widened x4: several nodes answer the same request.
+                // Several nodes answer the same request.
                 let airtime = ctx.airtime_ms(2 + n);
-                let max = flood_jitter_max_ms(airtime, self.flood_factor);
-                let delay = (20 + ctx.rng().next_int(0, max + 1)) * 4;
+                let delay = discover_reply_delay_ms(ctx.rng(), airtime);
                 ctx.send_zero_hop(h, None, delay);
             }
         }

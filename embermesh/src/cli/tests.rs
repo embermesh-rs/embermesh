@@ -245,9 +245,6 @@ impl CliHost for Mock {
         self.calls.push(std::format!("side {sfs:?}"));
         self.side_ok
     }
-    fn set_backoff_multiplier(&mut self, m: f32) {
-        self.calls.push(std::format!("backoff {m}"));
-    }
     fn apply_cad_prefs(&mut self) {
         self.calls.push("apply_cad".to_string());
     }
@@ -1757,7 +1754,7 @@ fn get_radio_values() {
         "get direct.txdelay",
         "> adaptive (direct.txdelay deprecated)",
     );
-    eq(&mut m, "get txdelay", "> adaptive (est=-1.0 flood=0.50)");
+    eq(&mut m, "get txdelay", "> slots (est=-1.0 win=0)");
     eq(
         &mut m,
         "get agc.reset.interval",
@@ -2216,15 +2213,13 @@ fn advert_and_flood_settings() {
         "set loop.detect none",
         "Error, must be: off, minimal, moderate, strict, or default",
     );
-    eq(&mut m, "set backoff.multiplier 0.5", "OK");
-    eq(&mut m, "get backoff.multiplier", "> 0.50");
-    eq(&mut m, "set backoff.multiplier 3", "Error, range 0.0-2.0");
+    // Retired by ZephCore: an unknown setting, and the stored value stays.
+    eq(&mut m, "get backoff.multiplier", "??: backoff.multiplier");
     eq(
         &mut m,
-        "set backoff.multiplier x",
-        "Error, range 0.0-2.0, or default",
+        "set backoff.multiplier 0.5",
+        "unknown config: backoff.multiplier 0.5",
     );
-    eq(&mut m, "set backoff.multiplier default", "OK");
     assert_eq!(m.prefs.backoff_multiplier, 0.2);
     eq(&mut m, "get repeat", "> on");
     eq(&mut m, "set repeat off", "OK - repeat is now OFF");
@@ -2871,7 +2866,7 @@ fn companion_local() {
     eq(
         &mut m,
         "set backoff.multiplier 1",
-        "Error: not supported on companion",
+        "unknown config: backoff.multiplier 1",
     );
     eq(
         &mut m,

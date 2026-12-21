@@ -716,7 +716,17 @@ mod cad_duty {
                 fn lbt_refusals_relax_cad_after_the_starvation_window_and_persist() {
                     let mut n = node();
                     n.d.role_mut().mesh_mut().radio().lbt_refuse = u32::MAX;
-                    let t = run_until(&mut n, 200_000).expect("relaxed");
+                    // `cad.ceiling` sends each advert after 15 s; a new one every 5 s keeps the
+                    // queue from emptying, which would end the streak.
+                    let t = (5_000..200_000)
+                        .step_by(5_000)
+                        .find_map(|t| {
+                            let at = run_until(&mut n, t);
+                            assert!(n.say("advert").starts_with("OK"));
+                            at
+                        })
+                        .expect("relaxed");
+                    assert!(n.d.role_mut().mesh_mut().radio().no_lbt_sends > 0);
                     // The dispatcher's 60 s window, from the first refusal.
                     assert!((60_000..70_000).contains(&t), "relaxed at {t}");
                     assert_eq!(n.rig.radio.cad_relaxes, 1);
