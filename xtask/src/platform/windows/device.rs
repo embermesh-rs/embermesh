@@ -21,7 +21,8 @@ use windows_sys::Win32::Devices::Properties::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetDriveTypeW, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, GetLogicalDrives, GetVolumeInformationW, VOLUME_NAME_GUID,
+    GetFinalPathNameByHandleW, GetLogicalDrives, GetVolumeInformationW,
+    GetVolumeNameForVolumeMountPointW, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -341,6 +342,18 @@ fn disk_path(id: &str) -> Option<String> {
     .next()
 }
 
+/// The path of the volume at the drive root `root` (`E:\`) now: `\\?\Volume{<guid>}\`.
+pub fn volume_path(root: &str) -> Option<String> {
+    let root = wide(root);
+    // The path has 49 characters.
+    let mut buf = [0u16; 64];
+    // SAFETY: `root` is NUL-terminated and `buf` is writable for the length given.
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(root.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+    };
+    (ok != 0).then(|| text(&buf))
+}
+
 /// The mounted volumes on removable USB disks. One that cannot be asked about is left out, so a
 /// volume that is missing here does not prove that its device has gone: see [`usb_ids`].
 pub fn volumes() -> System {
@@ -370,11 +383,15 @@ pub fn volumes() -> System {
             if unsafe { GetDriveTypeW(wide_root.as_ptr()) } != DRIVE_REMOVABLE {
                 return None;
             }
-            let number = device_number(&open_device(&format!(r"\\.\{letter}:")).ok()?)?;
+            // The letter is read once. The volume it led to is what is matched with its disk here,
+            // and what is used from then on, wherever the letter goes.
+            let path = volume_path(&root)?;
+            let number = device_number(&open_device(volume_device(&path)?).ok()?)?;
             let (id, disk, _) = disks.iter().find(|(_, _, n)| *n == number)?;
             let (vendor, product) = inquiry(disk)?;
             Some(Volume {
                 root,
+                path,
                 nodes: chain(locate(id)?),
                 vendor,
                 product,
@@ -387,12 +404,12 @@ pub fn volumes() -> System {
     }
 }
 
-/// Whether the open file `f` is on the same disk as the drive root `root` is now.
+/// Whether the open file `f` is on the same disk as the volume `volume` (`\\?\Volume{<guid>}\`).
 ///
 /// # Errors
 ///
 /// Windows does not say which disk one of them is on.
-pub fn on_same_disk(f: &File, root: &str) -> io::Result<bool> {
+pub fn on_same_disk(f: &File, volume: &str) -> io::Result<bool> {
     let mut buf = [0u16; 1024];
     // SAFETY: `f` is open and `buf` is writable for the length given.
     let len = unsafe {
@@ -411,13 +428,13 @@ pub fn on_same_disk(f: &File, root: &str) -> io::Result<bool> {
         device_number(&open_device(device)?)
             .ok_or_else(|| io::Error::other(format!("no disk number for {device}")))
     };
-    let volume = volume_device(&path)
+    let of_file = volume_device(&path)
         .ok_or_else(|| io::Error::other("the file is on no volume that Windows names"))?;
-    let drive = format!(r"\\.\{}", root.trim_end_matches('\\'));
-    Ok(number(volume)? == number(&drive)?)
+    let wanted = volume_device(volume).ok_or_else(|| io::Error::other("not a volume path"))?;
+    Ok(number(of_file)? == number(wanted)?)
 }
 
-/// The name of the file system at the drive root `root`.
+/// The name of the file system of the drive or volume with the root `root`.
 pub fn file_system(root: &str) -> io::Result<String> {
     let root = wide(root);
     let mut name = [0u16; 64];

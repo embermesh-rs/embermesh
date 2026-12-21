@@ -326,14 +326,15 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
     let mount = dev.mount()?;
     // The same bootloader check backup and restore run: a drive that says it belongs to another
     // board is refused, and an unknown one needs --allow-unknown-bootloader.
-    let info = read_info(&mount.join(INFO_FILE))?;
+    let info_path = mount.join(INFO_FILE);
+    let info = read_info(&dev.shown(&info_path), dev.open_file(&info_path, &mount))?;
     let boot = vet_boot_info(&info, args.image.board, args.allow_unknown_bootloader)?;
     if let Some(w) = em_backup::drive::shared_bootloader_warning(args.image.board.name(), &boot) {
         eprintln!("warning: {w}");
     }
     let name = uf2.file_name().ok_or("the UF2 path has no file name")?;
     let dest = mount.join(name);
-    println!("copying {} to {}", uf2.display(), dest.display());
+    println!("copying {} to {}", uf2.display(), dev.shown(&dest));
     let copy = dev.start_copy(uf2, &mount, &dest)?;
     if let Err(e) = copy.finish() {
         // The bootloader resets when the last block lands, so the drive can vanish under the copy.
@@ -357,20 +358,15 @@ fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()>
 /// The bootloader's description of itself on the UF2 drive.
 const INFO_FILE: &str = "INFO_UF2.TXT";
 
-/// Reads `INFO_UF2.TXT` from the mounted drive, at most one byte over what
-/// [`em_backup::drive::parse_boot_info`] accepts (so an oversized file is refused there).
-fn read_info(path: &Path) -> Result<String> {
+/// Reads `INFO_UF2.TXT`, opened on the mounted drive, at most one byte over what
+/// [`em_backup::drive::parse_boot_info`] accepts (so an oversized file is refused there). `shown`
+/// is its path for messages.
+fn read_info(shown: &str, file: Result<fs::File>) -> Result<String> {
     use std::io::Read;
     let max = em_backup::drive::MAX_INFO as u64 + 1;
     let mut raw = Vec::new();
-    fs::File::open(path)
-        .and_then(|f| f.take(max).read_to_end(&mut raw))
-        .map_err(|e| {
-            Error::from(format!(
-                "cannot read {}: {e}; nothing was written",
-                path.display()
-            ))
-        })?;
+    file.and_then(|f| Ok(f.take(max).read_to_end(&mut raw)?))
+        .map_err(|e| Error::from(format!("cannot read {shown}: {e}; nothing was written")))?;
     Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
