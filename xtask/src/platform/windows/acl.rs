@@ -23,15 +23,16 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_WRITE_DATA, GetVolumeInformationByHandleW, READ_CONTROL, WRITE_DAC,
-    WRITE_OWNER,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+    GetVolumeInformationByHandleW, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_PERSISTENT_ACLS,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+use super::super::names::to_verbatim;
 use super::device::wide;
 
 /// Any of these rights lets its holder change what a file says.
@@ -51,20 +52,21 @@ fn check(ok: i32) -> io::Result<()> {
     }
 }
 
-/// `path` as Windows takes it. Made absolute, which also gives a long path its prefix.
+/// `path` as Windows takes it: absolute and with the `\\?\` prefix, without which a long path is
+/// refused.
 fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
-    let w: Vec<u16> = std::path::absolute(path)?
+    let full: Vec<u16> = std::path::absolute(path)?
         .as_os_str()
         .encode_wide()
         .collect();
-    if w.contains(&0) {
+    if full.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "a NUL in the path",
         ));
     }
-    Ok(w.into_iter().chain([0]).collect())
+    Ok(to_verbatim(&full).into_iter().chain([0]).collect())
 }
 
 /// Memory that Windows allocated with `LocalAlloc`; freed when dropped.
@@ -322,10 +324,32 @@ fn verify(f: &File, dir: bool) -> io::Result<()> {
     ))
 }
 
-/// Opens the directory `path` itself, not what a junction or symlink there leads to.
-fn open_dir(path: &Path, access: u32) -> io::Result<File> {
+/// Opens the directory `path` itself, not what a junction or symlink there leads to, only to ask
+/// about it.
+pub fn open_dir(path: &Path) -> io::Result<File> {
+    open_dir_with(
+        path,
+        READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
+/// Opens the directory `path` itself, with the right `more` too, so that it cannot be renamed or
+/// removed while the handle is open. Windows also refuses to rename a directory above one that is
+/// open. The right to list it is asked for because the sharing mode of a handle that can only read
+/// attributes or the access list does not count.
+fn hold_dir(path: &Path, more: u32) -> io::Result<File> {
+    open_dir_with(
+        path,
+        READ_CONTROL | FILE_LIST_DIRECTORY | more,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )
+}
+
+fn open_dir_with(path: &Path, access: u32, share: u32) -> io::Result<File> {
     let f = OpenOptions::new()
         .access_mode(access)
+        .share_mode(share)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     // Neither a symlink nor a junction counts as a directory here; one that OneDrive keeps, which
@@ -336,14 +360,16 @@ fn open_dir(path: &Path, access: u32) -> io::Result<File> {
     Ok(f)
 }
 
-/// Creates the private directory `path`, and removes it again if it did not become private.
-pub fn create_dir(path: &Path) -> io::Result<()> {
+/// Creates the private directory `path`, and removes it again if it did not become private. The
+/// handle returned is the one its rights were checked on; it holds the directory ([`hold_dir`]).
+pub fn create_dir(path: &Path) -> io::Result<File> {
     let name = wide_path(path)?;
     let d = Descriptor::private(true)?;
     let attributes = d.attributes();
     // SAFETY: `name` is NUL-terminated; the attributes and the descriptor live through the call.
     check(unsafe { CreateDirectoryW(name.as_ptr(), &attributes) })?;
-    let r = open_dir(path, READ_CONTROL).and_then(|f| verify(&f, true));
+    // The handle is closed by the time the directory is removed.
+    let r = hold_dir(path, 0).and_then(|f| verify(&f, true).map(|()| f));
     if r.is_err() {
         let _ = fs::remove_dir(path);
     }
@@ -351,11 +377,12 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
 }
 
 /// Makes the existing directory `path` private. Its owner can always change its rights, so it
-/// must be the user (or the system or the administrators).
-pub fn protect_dir(path: &Path) -> io::Result<()> {
-    let f = open_dir(path, READ_CONTROL | WRITE_DAC)?;
+/// must be the user (or the system or the administrators). The handle returned is the one its rights
+/// were checked on; it holds the directory ([`hold_dir`]).
+pub fn protect_dir(path: &Path) -> io::Result<File> {
+    let f = hold_dir(path, WRITE_DAC)?;
     if Rights::of(&f, true)?.dir_is_private()? {
-        return Ok(());
+        return Ok(f);
     }
     let want = Descriptor::private(true)?;
     // SAFETY: `f` is open with the right to change the list, which lives in `want`.
@@ -373,7 +400,8 @@ pub fn protect_dir(path: &Path) -> io::Result<()> {
     if e != 0 {
         return Err(io::Error::from_raw_os_error(e as i32));
     }
-    verify(&f, true)
+    verify(&f, true)?;
+    Ok(f)
 }
 
 fn create_with(path: &Path, d: &Descriptor) -> io::Result<File> {
@@ -451,7 +479,7 @@ pub fn only_user_can_write(f: &File) -> io::Result<bool> {
 pub fn is_private(path: &Path) -> io::Result<bool> {
     let dir = path.is_dir();
     let f = if dir {
-        open_dir(path, READ_CONTROL)?
+        open_dir(path)?
     } else {
         File::open(path)?
     };
@@ -486,11 +514,25 @@ mod tests {
     }
 
     #[test]
+    fn raw_calls_get_full_verbatim_paths() {
+        let w = |p: &str| {
+            let w = wide_path(Path::new(p)).unwrap();
+            assert_eq!(w.last(), Some(&0));
+            String::from_utf16(&w[..w.len() - 1]).unwrap()
+        };
+        assert_eq!(w(r"C:/a/../b"), r"\\?\C:\b");
+        assert_eq!(w(r"\\host\share\b"), r"\\?\UNC\host\share\b");
+        assert_eq!(w(r"\\?\C:\b"), r"\\?\C:\b");
+        assert!(w("rel").starts_with(r"\\?\") && w("rel").ends_with(r"\rel"));
+        assert!(wide_path(Path::new("a\0b")).is_err());
+    }
+
+    #[test]
     fn a_directory_made_here_has_a_trusted_owner() {
         let d = std::env::temp_dir().join(format!("xtask-owner-{}", std::process::id()));
         let _ = fs::remove_dir(&d);
         fs::create_dir(&d).unwrap();
-        let f = open_dir(&d, READ_CONTROL).unwrap();
+        let f = open_dir(&d).unwrap();
         assert!(Rights::of(&f, true).unwrap().trusted_owner);
         drop(f);
         fs::remove_dir(&d).unwrap();

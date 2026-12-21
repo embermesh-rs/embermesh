@@ -376,6 +376,22 @@ impl System {
     }
 }
 
+/// The absolute path `path` with the prefix that lets Windows take it at any length: `\\?\C:\..`
+/// for a drive, `\\?\UNC\server\share\..` for a network path. One that has the prefix, or names a
+/// device (`\\.\`), is returned as it is. `path` must be in the form Windows gives a full path (`\`
+/// only, no `.` or `..`): after the prefix nothing is changed any more.
+pub fn to_verbatim(path: &[u16]) -> Vec<u16> {
+    let slash = u16::from(b'\\');
+    let (prefix, rest) = match path {
+        [a, b, c, ..] if *a == slash && *b == slash && !(*b"?.").map(u16::from).contains(c) => {
+            (r"\\?\UNC\", &path[2..])
+        }
+        [_, colon, s, ..] if *colon == u16::from(b':') && *s == slash => (r"\\?\", path),
+        _ => return path.to_vec(),
+    };
+    prefix.encode_utf16().chain(rest.iter().copied()).collect()
+}
+
 /// A canonical Windows path without its `\\?\` prefix, where the plain form names the same file:
 /// git, esptool and others do not take the prefix. A long path, or one with a name that Windows
 /// reads differently without the prefix, is returned as it is.
@@ -819,6 +835,32 @@ mod tests {
         let mut p = companion("COM7", 0, S);
         p.nodes[1].product.clear();
         assert_eq!(p.name().unwrap(), format!("usb-2fe3_0006_{S}-if00"));
+    }
+
+    #[test]
+    fn full_paths_get_the_verbatim_prefix() {
+        let v = |s: &str| {
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            String::from_utf16(&to_verbatim(&wide)).unwrap()
+        };
+        assert_eq!(v(r"C:\a b\c"), r"\\?\C:\a b\c");
+        assert_eq!(v(r"C:\"), r"\\?\C:\");
+        assert_eq!(v(r"\\host\share\x"), r"\\?\UNC\host\share\x");
+        for same in [
+            r"\\?\C:\a",
+            r"\\?\UNC\host\share\x",
+            r"\\?\Volume{1}\a",
+            r"\\.\COM3",
+            r"rel\a",
+            r"C:rel",
+            "",
+        ] {
+            assert_eq!(v(same), same);
+        }
+        // A path longer than Windows takes without the prefix.
+        let long = format!(r"C:\{}", r"dir\".repeat(100));
+        assert_eq!(v(&long), format!(r"\\?\{long}"));
+        assert_eq!(strip_verbatim(&v(r"\\host\share\x")), r"\\host\share\x");
     }
 
     #[test]

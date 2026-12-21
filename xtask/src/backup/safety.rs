@@ -17,13 +17,14 @@ use super::manifest::{
     verify_manifest,
 };
 use super::probe::limit;
-use crate::platform;
+use crate::platform::{self, DirGuard};
 use crate::{Error, Result};
 
 /// What an interrupt must remove, like the scripts' `trap ... EXIT`.
 enum Cleanup {
-    /// A scratch directory, with its contents.
-    Dir(PathBuf),
+    /// A scratch directory, with its contents. The guard holds it until it is removed; it is kept
+    /// here so that the signal handler can let it go too.
+    Dir(PathBuf, DirGuard),
     /// The key-bearing files of an unfinished backup: removed unless `unless` exists.
     Files {
         files: Vec<PathBuf>,
@@ -32,9 +33,10 @@ enum Cleanup {
 }
 
 impl Cleanup {
-    fn run(&self) {
+    fn run(self) {
         match self {
-            Cleanup::Dir(p) => {
+            Cleanup::Dir(p, guard) => {
+                guard.release();
                 let _ = fs::remove_dir_all(p);
             }
             Cleanup::Files { files, unless } => {
@@ -90,7 +92,7 @@ pub(super) fn cleanup_under(root: &Path) {
         std::mem::take(&mut *pending())
             .into_iter()
             .partition(|(_, c)| match c {
-                Cleanup::Dir(p) => p.starts_with(root),
+                Cleanup::Dir(p, _) => p.starts_with(root),
                 Cleanup::Files { files, .. } => files.iter().all(|f| f.starts_with(root)),
             });
     pending().extend(keep);
@@ -196,7 +198,7 @@ pub fn install_signal_cleanup() -> Result<()> {
 }
 
 /// A private directory (mode 700; on Windows open to the user and the system only) that is
-/// removed, with its contents, when dropped.
+/// removed, with its contents, when dropped. Until then it is held where it is ([`DirGuard`]).
 #[derive(Debug)]
 pub struct PrivateDir(PathBuf, u64);
 
@@ -212,9 +214,9 @@ impl PrivateDir {
                 std::process::id(),
                 nanos.wrapping_add(n)
             ));
-            match platform::create_private_dir(&path) {
-                Ok(()) => {
-                    let id = register(Cleanup::Dir(path.clone()));
+            match platform::create_held_dir(&path) {
+                Ok(guard) => {
+                    let id = register(Cleanup::Dir(path.clone(), guard));
                     return Ok(PrivateDir(path, id));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -237,6 +239,7 @@ impl PrivateDir {
 
 impl Drop for PrivateDir {
     fn drop(&mut self) {
+        // This lets the directory go too.
         unregister(self.1);
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -501,6 +504,8 @@ pub struct OutDir {
     tmp: PathBuf,
     staged: Vec<&'static str>,
     created: bool,
+    /// Holds the directory `abs` while it is used.
+    guard: Option<DirGuard>,
 }
 
 impl OutDir {
@@ -524,15 +529,17 @@ impl OutDir {
         }
         let created = !out.exists();
         platform::create_private_dir_all(out)?;
-        platform::make_private(out)?;
+        let guard = platform::make_private(out)?;
         // Absolute, so git sees the real location whatever the working directory is.
         let abs = platform::canonicalize(out)?;
+        guard.check(&abs)?;
         let mut dir = OutDir {
             cleanup: Some(BackupCleanup::new(&abs, names)),
             tmp: PathBuf::new(),
             abs,
             staged: Vec::new(),
             created,
+            guard: Some(guard),
         };
         git_verdict(git_state(&dir.abs)?, allow_no_git, out)?;
         let tmp = PrivateDir::create_in(&dir.abs, ".tmp.")?;
@@ -602,6 +609,9 @@ impl Drop for OutDir {
     fn drop(&mut self) {
         // Removes the unfinished files, then the directory if this run made it and it is empty.
         drop(self.cleanup.take());
+        if let Some(guard) = self.guard.take() {
+            guard.release();
+        }
         if self.created && !self.abs.join(MANIFEST).exists() {
             let _ = fs::remove_dir(&self.abs);
         }
