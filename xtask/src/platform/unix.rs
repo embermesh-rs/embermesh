@@ -330,6 +330,11 @@ impl Drive {
             .ok_or_else(|| Error::from("the drive is not mounted after udisksctl mount"))
     }
 
+    /// `path`, below what [`Drive::mount`] gave, for messages.
+    pub fn shown(&self, path: &Path) -> String {
+        path.display().to_string()
+    }
+
     /// Checks right before a write that `mount` is still this drive. Nothing to do here: a mount
     /// point keeps its device while it is mounted.
     ///
@@ -348,6 +353,25 @@ impl Drive {
     /// None on Linux.
     pub fn check_file(&self, _file: &File, _mount: &Path) -> Result<()> {
         Ok(())
+    }
+
+    /// Checks that a file just opened below `mount` for reading is on this drive. Nothing to do
+    /// here: see [`Drive::recheck`].
+    ///
+    /// # Errors
+    ///
+    /// None on Linux.
+    pub fn check_read(&self, _file: &File, _mount: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    /// Opens the file `path`, below `mount`, for reading.
+    ///
+    /// # Errors
+    ///
+    /// It cannot be opened.
+    pub fn open_file(&self, path: &Path, _mount: &Path) -> Result<File> {
+        Ok(File::open(path)?)
     }
 
     /// Prepares the copy of the UF2 file `from` to `to`, below `mount`. [`DriveCopy::finish`]

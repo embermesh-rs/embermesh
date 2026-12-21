@@ -175,11 +175,15 @@ fn retry<T>(limit: Duration, mut f: impl FnMut() -> io::Result<T>) -> io::Result
     }
 }
 
-/// The UF2 drive of one board, by the drive letter it had when it was opened.
+/// The UF2 drive of one board, by the path of the volume that was on the board when it was opened
+/// (`\\?\Volume{<guid>}\`). A drive letter can go to another drive at any time; this path cannot, so
+/// every file of the drive is reached through it.
 #[derive(Debug, Clone)]
 pub struct Drive {
     name: String,
+    /// The drive letter it had when it was opened, for messages.
     root: String,
+    volume: String,
     serial: String,
     /// The instance id of the bootloader's USB device.
     device: String,
@@ -200,6 +204,7 @@ impl Drive {
         Ok(Drive {
             name: name.to_owned(),
             root: v.root.clone(),
+            volume: v.path.clone(),
             serial: v.serial().unwrap_or_default(),
             device: v
                 .device()
@@ -208,29 +213,29 @@ impl Drive {
         })
     }
 
-    /// The serial number of the USB device that is behind the drive letter now.
+    /// The serial number of the USB device that the volume is on now.
     ///
     /// # Errors
     ///
     /// No USB drive is there any more.
     pub fn serial(&self) -> Result<String> {
         device::volumes()
-            .volume_at(&self.root)
+            .volume_at(&self.volume)
             .and_then(super::names::Volume::serial)
             .ok_or_else(|| Error::from(format!("the UF2 drive {} is gone", self.root)))
     }
 
-    /// The root of the drive. Windows has mounted it already.
+    /// The root of the drive, as the path of its volume. Windows has mounted it already.
     ///
     /// # Errors
     ///
-    /// It cannot be read, it is not a FAT volume, the only kind the bootloader has, or another
-    /// drive took its letter.
+    /// It cannot be read, it is not a FAT volume, the only kind the bootloader has, or it is no
+    /// longer the board's.
     pub fn mount(&self) -> Result<PathBuf> {
-        let root = PathBuf::from(&self.root);
+        let root = PathBuf::from(&self.volume);
         self.recheck(&root)?;
         // Windows says `FAT` for FAT12 and FAT16.
-        let fs = retry(READY, || device::file_system(&self.root))
+        let fs = retry(READY, || device::file_system(&self.volume))
             .map_err(|e| Error::from(format!("cannot read the UF2 drive {}: {e}", self.root)))?;
         if !matches!(fs.as_str(), "FAT" | "FAT32") {
             return Err(Error::from(
@@ -240,46 +245,82 @@ impl Drive {
         Ok(root)
     }
 
-    /// Checks right before a write that `mount` is still this drive: Windows can give a letter to
-    /// another drive at any time.
-    ///
-    /// # Errors
-    ///
-    /// It is not.
-    pub fn recheck(&self, mount: &Path) -> Result<()> {
+    /// `path`, below what [`Drive::mount`] gave, for messages: with the drive letter.
+    pub fn shown(&self, path: &Path) -> String {
+        match path.strip_prefix(&self.volume) {
+            Ok(below) => format!("{}{}", self.root, below.display()),
+            Err(_) => path.display().to_string(),
+        }
+    }
+
+    /// Whether `mount` is the volume of this drive and still on the board.
+    fn still_there(&self, mount: &Path) -> Result<()> {
         let sys = device::volumes();
         let v = sys.volume(&self.name)?;
-        if Path::new(&v.root) != mount || v.serial().as_deref() != Some(self.serial.as_str()) {
+        if Path::new(&v.path) != mount || v.serial().as_deref() != Some(self.serial.as_str()) {
             return Err(Error::from(format!(
-                "{} is no longer the UF2 drive {}; nothing was written",
-                mount.display(),
-                self.name
+                "{} is no longer the UF2 drive {}",
+                self.root, self.name
             )));
         }
         Ok(())
     }
 
-    /// Checks that `file`, just made below `mount` and still empty, is on this drive: the letter
-    /// can go to another drive between [`Drive::recheck`] and the open, but an open file stays
-    /// where it is.
+    /// Whether the open `file` is on this drive, and the drive still on the board.
+    fn holds(&self, file: &File, mount: &Path) -> Result<()> {
+        let same = device::on_same_disk(file, &self.volume)
+            .map_err(|e| Error::from(format!("cannot tell which drive the file is on ({e})")))?;
+        if !same {
+            return Err(Error::from(format!(
+                "the file is on another drive than {}",
+                self.root
+            )));
+        }
+        self.still_there(mount)
+    }
+
+    /// Checks right before a write that `mount` is still this drive.
+    ///
+    /// # Errors
+    ///
+    /// It is not.
+    pub fn recheck(&self, mount: &Path) -> Result<()> {
+        self.still_there(mount)
+            .map_err(|e| Error::from(format!("{e}; nothing was written")))
+    }
+
+    /// Checks that `file`, just made below `mount` and still empty, is on this drive.
     ///
     /// # Errors
     ///
     /// It is not, or Windows does not say.
     pub fn check_file(&self, file: &File, mount: &Path) -> Result<()> {
-        let same = device::on_same_disk(file, &self.root).map_err(|e| {
-            Error::from(format!(
-                "cannot tell which drive the UF2 file is on ({e}); nothing was written"
-            ))
-        })?;
-        if !same {
-            return Err(Error::from(format!(
-                "{} went to another drive; nothing was written",
-                mount.display()
-            )));
+        self.holds(file, mount)
+            .map_err(|e| Error::from(format!("{e}; nothing was written")))
+    }
+
+    /// Checks that `file`, just opened below `mount` for reading, is on this drive.
+    ///
+    /// # Errors
+    ///
+    /// It is not, or Windows does not say.
+    pub fn check_read(&self, file: &File, mount: &Path) -> Result<()> {
+        self.holds(file, mount)
+    }
+
+    /// Opens the file `path`, below `mount`, for reading: a regular file on this drive, and no
+    /// link.
+    ///
+    /// # Errors
+    ///
+    /// It is anything else, or cannot be opened.
+    pub fn open_file(&self, path: &Path, mount: &Path) -> Result<File> {
+        let f = open_nofollow(path)?;
+        if !f.metadata()?.is_file() {
+            return Err(Error::from("not a regular file"));
         }
-        // The letter that was just compared with is still this board's.
-        self.recheck(mount)
+        self.check_read(&f, mount)?;
+        Ok(f)
     }
 
     /// Reads the UF2 file `from` and opens `to`, below `mount`, on the drive for it, checked to be
@@ -296,7 +337,7 @@ impl Drive {
         let cannot = |e: io::Error| {
             Error::from(format!(
                 "cannot open {}: {e}; nothing was written",
-                to.display()
+                self.shown(to)
             ))
         };
         // Not cut to nothing before it is known to be on the right drive.
@@ -944,12 +985,44 @@ mod tests {
         fs::write(&f, b"").unwrap();
         let full = canonicalize(&f).unwrap();
         let root = &full.to_str().unwrap()[..3];
+        let volume = device::volume_path(root).unwrap();
+        assert!(volume.starts_with(r"\\?\Volume{") && volume.ends_with(r"}\"));
+        // The volume path leads to the same files as the letter, for all that is done on a drive.
+        let same = Path::new(&volume).join(&full.to_str().unwrap()[3..]);
+        let id = |p: &Path| device::file_id(&open_nofollow(p).unwrap()).unwrap();
+        assert_eq!(id(&same), id(&f));
+        device::file_system(&volume).unwrap();
+        let new = same.with_file_name("new");
+        create_nofollow(&new).unwrap().write_all(b"uf2").unwrap();
+        assert_eq!(fs::read(d.join("new")).unwrap(), b"uf2");
+        fs::remove_file(&new).unwrap();
+        assert!(!d.join("new").exists());
         // Not every volume has a disk number (a spanned one, or any under Wine).
-        match device::on_same_disk(&File::open(&f).unwrap(), root) {
-            Ok(same) => assert!(same, "{root}"),
+        match device::on_same_disk(&File::open(&f).unwrap(), &volume) {
+            Ok(same) => assert!(same, "{volume}"),
             Err(e) => eprintln!("not checked: {e}"),
         }
+        assert!(device::on_same_disk(&File::open(&f).unwrap(), root).is_err());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_drive_is_shown_by_its_letter() {
+        let volume = r"\\?\Volume{0000-e}\".to_owned();
+        let d = Drive {
+            name: "usb-x".into(),
+            root: r"E:\".into(),
+            serial: "1".into(),
+            device: "USB".into(),
+            volume: volume.clone(),
+        };
+        let mount = Path::new(&volume);
+        assert_eq!(d.shown(&mount.join("INFO_UF2.TXT")), r"E:\INFO_UF2.TXT");
+        assert_eq!(d.shown(mount), r"E:\");
+        assert_eq!(d.shown(Path::new(r"C:\x")), r"C:\x");
+        // It is not connected: nothing is taken for it.
+        let e = d.recheck(mount).unwrap_err().to_string();
+        assert!(e.contains("nothing was written"), "{e}");
     }
 
     #[test]

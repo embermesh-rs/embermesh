@@ -37,14 +37,20 @@ pub struct UsbStation {
 }
 
 /// Reads a regular file of a drive the board controls: no symlink, no blocking open, a regular
-/// file, and at most `cap` bytes (longer is refused, not cut).
-pub fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
-    let cannot =
-        |e: &dyn std::fmt::Display| Error::from(format!("cannot read {}: {e}", path.display()));
+/// file, and at most `cap` bytes (longer is refused, not cut). `check` sees the open file before
+/// anything is read from it. `shown` is the path for messages.
+pub fn read_capped(
+    path: &Path,
+    shown: &str,
+    cap: u64,
+    check: impl FnOnce(&fs::File) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let cannot = |e: &dyn std::fmt::Display| Error::from(format!("cannot read {shown}: {e}"));
     let f = platform::open_nofollow(path).map_err(|e| cannot(&e))?;
     if !f.metadata().map_err(|e| cannot(&e))?.is_file() {
         return Err(cannot(&"not a regular file"));
     }
+    check(&f).map_err(|e| cannot(&e))?;
     let mut data = Vec::new();
     f.take(cap + 1)
         .read_to_end(&mut data)
@@ -100,11 +106,6 @@ impl UsbStation {
 
     fn device(&self) -> Result<platform::Drive> {
         platform::Drive::open(&self.drive(), DriveTools::Timed)
-    }
-
-    /// The mount point of the drive, mounting it first if needed.
-    fn mount(&self) -> Result<PathBuf> {
-        self.device()?.mount()
     }
 
     /// The by-id name of a port of this board whose name passes `want`: the companion interface
@@ -191,10 +192,12 @@ impl Station for UsbStation {
             "CURRENT.UF2" => CURRENT_MAX,
             _ => return Err(Error::from(format!("{name}: not a file this tool reads"))),
         };
-        let path = self.mount()?.join(name);
-        let shown = path.clone();
-        bounded(&format!("reading {}", shown.display()), READ_S, move || {
-            read_capped(&path, cap)
+        let drive = self.device()?;
+        let mount = drive.mount()?;
+        let path = mount.join(name);
+        let shown = drive.shown(&path);
+        bounded(&format!("reading {shown}"), READ_S, move || {
+            read_capped(&path, &shown, cap, |f| drive.check_read(f, &mount))
         })?
     }
 
@@ -271,11 +274,22 @@ mod tests {
 
     #[test]
     fn drive_files_are_read_with_a_cap_and_without_following_links() {
+        let read_capped = |p: &Path, cap| super::read_capped(p, "SHOWN", cap, |_| Ok(()));
         let d = dir("read");
         fs::write(d.join("INFO"), b"hello").unwrap();
         assert_eq!(read_capped(&d.join("INFO"), 5).unwrap(), b"hello");
         let e = read_capped(&d.join("INFO"), 4).unwrap_err().to_string();
-        assert!(e.contains("longer than 4"), "{e}");
+        assert!(
+            e.contains("cannot read SHOWN") && e.contains("longer than 4"),
+            "{e}"
+        );
+        // A file on another drive is not read.
+        let e = super::read_capped(&d.join("INFO"), "SHOWN", 5, |_| {
+            Err(Error::from("another drive"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("another drive"), "{e}");
         platform::try_symlink(&d.join("INFO"), &d.join("LINK"));
         assert!(
             read_capped(&d.join("LINK"), 100).is_err(),

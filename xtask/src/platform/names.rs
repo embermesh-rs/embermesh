@@ -47,8 +47,11 @@ pub struct Port {
 /// A mounted volume of a disk.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Volume {
-    /// The root of the drive letter, such as `E:\`.
+    /// The root of the drive letter, such as `E:\`: for messages only, as Windows can give the
+    /// letter to another drive at any time.
     pub root: String,
+    /// The root of the volume itself, `\\?\Volume{<guid>}\`, which stays with it.
+    pub path: String,
     /// The disk's device node, then its parents, nearest first.
     pub nodes: Vec<Node>,
     /// The vendor string of the disk's inquiry data.
@@ -305,9 +308,9 @@ impl System {
         only(&self.volumes, name, Volume::name)
     }
 
-    /// The volume at the drive letter `root`.
-    pub fn volume_at(&self, root: &str) -> Option<&Volume> {
-        self.volumes.iter().find(|v| v.root == root)
+    /// The volume whose own root is `path`.
+    pub fn volume_at(&self, path: &str) -> Option<&Volume> {
+        self.volumes.iter().find(|v| v.path == path)
     }
 
     /// The whole USB devices, as the board picker takes them. A made-up id leaves the serial
@@ -458,9 +461,15 @@ mod tests {
         }
     }
 
+    /// A made-up volume path for the drive letter `root`.
+    fn volume_path(root: &str) -> String {
+        format!(r"\\?\Volume{{0000-{}}}\", &root[..1])
+    }
+
     fn uf2(root: &str, serial: &str) -> Volume {
         Volume {
             root: root.into(),
+            path: volume_path(root),
             nodes: vec![
                 node(
                     r"USBSTOR\DISK&VEN_ADAFRUIT&PROD_NRF_UF2&REV_1.0\7&5&0&0002&0",
@@ -663,8 +672,11 @@ mod tests {
         let v = sys.volume(&names[1]).unwrap();
         assert_eq!(v.root, r"F:\");
         assert_eq!(v.serial().as_deref(), Some("FEDCBA9876543210"));
-        assert_eq!(sys.volume_at(r"E:\").unwrap().serial().as_deref(), Some(S));
-        assert!(sys.volume_at(r"G:\").is_none());
+        // Looked up by the volume's own path, never by the letter.
+        let e = sys.volume_at(&volume_path(r"E:\")).unwrap();
+        assert_eq!(e.serial().as_deref(), Some(S));
+        assert!(sys.volume_at(&volume_path(r"G:\")).is_none());
+        assert!(sys.volume_at(r"E:\").is_none());
         let scan = scan_with(&sys.usb_devices(), &[], Some(&names));
         assert_eq!(scan.boards.len(), 2);
         assert_eq!(scan.boards[0].mode, Mode::Bootloader);
