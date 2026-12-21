@@ -516,7 +516,45 @@ pub fn open_regular(path: &Path) -> Result<File> {
 ///
 /// It exists, or the volume does not keep access rights (FAT): backups hold private keys.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
-    acl::create_dir(path)
+    acl::create_dir(path).map(drop)
+}
+
+/// A private directory, held open so that it stays where it is: while this lives, nobody can rename
+/// or remove the directory, nor rename a directory above it and put another one in its place. (A
+/// folder below `C:\` can often be renamed by every user.) It must be let go before the directory
+/// itself is renamed or removed; what is in it can be changed at any time.
+#[derive(Debug)]
+#[must_use = "the directory is held only while this lives"]
+pub struct DirGuard(File);
+
+impl DirGuard {
+    /// Checks that `path` leads to the held directory.
+    ///
+    /// # Errors
+    ///
+    /// It leads to another one, or cannot be opened.
+    pub fn check(&self, path: &Path) -> io::Result<()> {
+        if device::file_id(&acl::open_dir(path)?)? != device::file_id(&self.0)? {
+            return Err(io::Error::other(format!(
+                "{} is no longer the directory that was made private",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Lets the directory go, so that it can be renamed or removed.
+    pub fn release(self) {}
+}
+
+/// The same as [`create_private_dir`], and holds the new directory. The directory that is held is
+/// the one whose access rights were checked.
+///
+/// # Errors
+///
+/// See [`create_private_dir`].
+pub fn create_held_dir(path: &Path) -> io::Result<DirGuard> {
+    acl::create_dir(path).map(DirGuard)
 }
 
 /// Creates `path` and its missing parents, each as [`create_private_dir`]. A directory that is
@@ -534,13 +572,14 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Closes the existing directory `path` to everyone but the user and the system.
+/// Closes the existing directory `path` to everyone but the user and the system, and holds it. The
+/// directory that is held is the one whose access rights were checked.
 ///
 /// # Errors
 ///
 /// It is not the user's, or its access rights cannot be set and read back.
-pub fn make_private(path: &Path) -> io::Result<()> {
-    acl::protect_dir(path)
+pub fn make_private(path: &Path) -> io::Result<DirGuard> {
+    acl::protect_dir(path).map(DirGuard)
 }
 
 /// Creates the new file `path` for a secret: only the user and the system can open it.
@@ -572,7 +611,7 @@ pub fn tool_dir_bases() -> Vec<PathBuf> {
 /// it to others also when it was there already.
 pub fn create_tool_dir(dir: &Path) -> io::Result<()> {
     create_private_dir_all(dir)?;
-    make_private(dir)
+    make_private(dir).map(DirGuard::release)
 }
 
 /// Whether the environment variable `name` starts with `prefix`, in any letter case: Windows does
@@ -870,7 +909,7 @@ mod tests {
         let open = d.join("open");
         fs::create_dir(&open).unwrap();
         assert!(!is_private(&open));
-        make_private(&open).unwrap();
+        make_private(&open).unwrap().release();
         assert!(is_private(&open));
         assert!(make_private(&d.join("missing")).is_err());
         // A junction is not the directory it leads to.
@@ -886,6 +925,63 @@ mod tests {
             assert!(e.contains("not a plain directory"), "{e}");
             fs::remove_dir(&junction).unwrap();
         }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_held_directory_and_the_ones_above_it_stay_where_they_are() {
+        let d = dir("held");
+        let (parent, moved) = (d.join("parent"), d.join("moved"));
+        let p = parent.join("private");
+        fs::create_dir(&parent).unwrap();
+        for existing in [false, true] {
+            let guard = if existing {
+                fs::create_dir(&p).unwrap();
+                make_private(&p).unwrap()
+            } else {
+                create_held_dir(&p).unwrap()
+            };
+            guard.check(&p).unwrap();
+            // Another directory, also a private one, is not the held one.
+            let other = d.join("other");
+            create_private_dir(&other).unwrap();
+            assert!(guard.check(&other).is_err() && guard.check(&d.join("none")).is_err());
+            fs::remove_dir(&other).unwrap();
+            assert!(fs::rename(&p, parent.join("x")).is_err(), "itself");
+            assert!(fs::remove_dir(&p).is_err());
+            assert!(fs::rename(&parent, &moved).is_err(), "its parent");
+            assert!(p.is_dir() && !moved.exists());
+            // Files in it are made, renamed and removed as before, also by another program.
+            fs::write(p.join("a"), b"x").unwrap();
+            fs::rename(p.join("a"), p.join("b")).unwrap();
+            let out = Command::new("cmd")
+                .args(["/C", "echo x> c"])
+                .current_dir(&p)
+                .status();
+            assert!(out.unwrap().success() && p.join("c").is_file());
+            fs::remove_file(p.join("b")).unwrap();
+            fs::remove_file(p.join("c")).unwrap();
+            // Let go, it can be moved and removed.
+            guard.release();
+            fs::rename(&parent, &moved).unwrap();
+            fs::rename(&moved, &parent).unwrap();
+            fs::remove_dir(&p).unwrap();
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_long_path_can_be_made_private() {
+        let d = dir("long");
+        let mut p = canonicalize(&d).unwrap();
+        while p.as_os_str().len() < 300 {
+            p.push("a-directory-with-a-rather-long-name");
+        }
+        create_private_dir_all(&p).unwrap();
+        assert!(is_private(&p));
+        let f = p.join("key");
+        create_private_file(&f).unwrap().write_all(b"key").unwrap();
+        assert!(is_private(&f));
         fs::remove_dir_all(&d).unwrap();
     }
 

@@ -170,9 +170,11 @@ pub(super) fn backup(
         }
     }
     platform::create_private_dir_all(out)?;
-    platform::make_private(out)?;
+    // Holds the directory to the end of the backup.
+    let guard = platform::make_private(out)?;
     // Absolute, so git sees the real location whatever the working directory is.
     let abs = platform::canonicalize(out)?;
+    guard.check(&abs)?;
     let mut cleanup = BackupCleanup::new(&abs, backup_names(l));
     git_verdict(git_state(&abs)?, allow_no_git, out)?;
     if !probe.has_read() {

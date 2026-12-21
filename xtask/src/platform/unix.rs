@@ -567,9 +567,33 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
+/// A private directory that is in use. Nothing is held here: it stands for the open handle that
+/// Windows needs.
+#[derive(Debug)]
+pub struct DirGuard;
+
+impl DirGuard {
+    /// Checks that `path` leads to the directory. Nothing to do here.
+    ///
+    /// # Errors
+    ///
+    /// None on Linux.
+    pub fn check(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Lets the directory go, so that it can be renamed or removed.
+    pub fn release(self) {}
+}
+
+/// The same as [`create_private_dir`], for a directory that stays in use.
+pub fn create_held_dir(path: &Path) -> io::Result<DirGuard> {
+    create_private_dir(path).map(|()| DirGuard)
+}
+
 /// Closes the existing directory `path` to everyone but the user (mode 700).
-pub fn make_private(path: &Path) -> io::Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+pub fn make_private(path: &Path) -> io::Result<DirGuard> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map(|()| DirGuard)
 }
 
 /// Creates the new file `path` for a secret: only the user can read it (mode 600).
