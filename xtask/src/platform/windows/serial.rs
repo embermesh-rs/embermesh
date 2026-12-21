@@ -10,16 +10,13 @@ use windows_sys::Win32::Devices::Communication::{
     CLRDTR, COMMTIMEOUTS, DCB, EscapeCommFunction, GetCommState, NOPARITY, ONESTOPBIT,
     SetCommState, SetCommTimeouts,
 };
-use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_BAD_COMMAND, ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_REMOVED,
-    ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_NO_SUCH_DEVICE,
-    ERROR_OPERATION_ABORTED,
-};
+use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
 
 /// `DCB` bits: binary mode (always set), DTR on, RTS on; no flow control, nothing replaced.
 const DCB_FLAGS: u32 = 1 | 1 << 4 | 1 << 12;
-/// Milliseconds one write may take before it ends with what it wrote.
-const WRITE_MS: u32 = 100;
+/// Milliseconds one write may take before it ends with what it wrote. Long enough for a busy
+/// board: a write cut off with no count of what went out would be sent again.
+const WRITE_MS: u32 = 1500;
 
 fn check(ok: i32) -> io::Result<()> {
     if ok == 0 {
@@ -30,7 +27,7 @@ fn check(ok: i32) -> io::Result<()> {
 }
 
 /// Opens `com` (`COMn`) for this process alone. The device path works for `COM10` and up too.
-fn open(com: &str) -> io::Result<File> {
+pub fn open(com: &str) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -55,37 +52,21 @@ fn configure(f: &File, baud: u32) -> io::Result<()> {
     check(unsafe { SetCommState(f.as_raw_handle(), &dcb) })
 }
 
-/// Whether `e` is what a call on a port gives when the board behind it has just reset.
-fn board_reset(e: &io::Error) -> bool {
-    e.raw_os_error()
-        .and_then(|c| u32::try_from(c).ok())
-        .is_some_and(|c| {
-            matches!(
-                c,
-                ERROR_GEN_FAILURE
-                    | ERROR_BAD_COMMAND
-                    | ERROR_DEVICE_NOT_CONNECTED
-                    | ERROR_DEVICE_REMOVED
-                    | ERROR_NO_SUCH_DEVICE
-                    | ERROR_OPERATION_ABORTED
-                    | ERROR_FILE_NOT_FOUND
-                    | ERROR_INVALID_HANDLE
-                    | ERROR_ACCESS_DENIED
-            )
-        })
+/// Whether `e` says that the driver does not take the settings, not that the port went away.
+fn settings_refused(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
 }
 
-/// Opens `com` at 1200 baud with DTR on, then drops DTR and closes it. The board resets on that,
-/// possibly before the calls return, so an error that says the port went away counts as done: the
-/// caller waits for the bootloader's drive anyway.
+/// Sets the open port `f` to 1200 baud with DTR on, then drops DTR and closes it. The firmware
+/// resets on the new baud rate itself, so any call here can fail, with one of many codes, because
+/// the touch worked: the caller waits for the bootloader's drive, which decides.
 ///
 /// # Errors
 ///
-/// The port cannot be opened, or refuses the settings while it is there.
-pub fn touch(com: &str) -> io::Result<()> {
-    let f = open(com)?;
+/// The driver refuses the settings.
+pub fn touch(f: File) -> io::Result<()> {
     match configure(&f, 1200) {
-        Err(e) if !board_reset(&e) => return Err(e),
+        Err(e) if settings_refused(&e) => return Err(e),
         _ => {}
     }
     // SAFETY: `f` is open. A failure means the board has reset already.
@@ -161,13 +142,15 @@ mod tests {
     }
 
     #[test]
-    fn a_reset_board_is_told_from_other_failures() {
-        let e = |c: u32| io::Error::from_raw_os_error(c as i32);
-        assert!(board_reset(&e(ERROR_GEN_FAILURE)));
-        assert!(board_reset(&e(ERROR_DEVICE_NOT_CONNECTED)));
-        // A driver that does not take the settings (ERROR_INVALID_PARAMETER) is a failure.
-        assert!(!board_reset(&e(87)));
-        assert!(!board_reset(&io::Error::other("x")));
-        assert!(touch("COM250").is_err(), "no such port");
+    fn after_the_open_only_refused_settings_fail_the_touch() {
+        assert!(settings_refused(&io::Error::from_raw_os_error(87)));
+        // The board reset under the call: not ready, a device that does not work or respond, an
+        // aborted call, a semaphore time-out, no such device.
+        for code in [5, 21, 22, 31, 121, 433, 995, 1117, 1167] {
+            let e = io::Error::from_raw_os_error(code);
+            assert!(!settings_refused(&e), "{code}");
+        }
+        assert!(!settings_refused(&io::Error::other("x")));
+        assert!(open("COM250").is_err(), "no such port");
     }
 }

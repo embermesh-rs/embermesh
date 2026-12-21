@@ -20,8 +20,8 @@ use windows_sys::Win32::Devices::Properties::{
     DEVPKEY_Device_BusReportedDeviceDesc, DEVPROP_TYPE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, GetDriveTypeW, GetFileInformationByHandle, GetLogicalDrives,
-    GetVolumeInformationW,
+    BY_HANDLE_FILE_INFORMATION, GetDriveTypeW, GetFileInformationByHandle,
+    GetFinalPathNameByHandleW, GetLogicalDrives, GetVolumeInformationW, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -35,7 +35,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOVABLE;
 
-use super::super::names::{Node, Port, System, Volume, com_name};
+use super::super::names::{Node, Port, System, Volume, com_name, volume_device};
 
 /// The device class "Ports (COM & LPT)" (`GUID_DEVCLASS_PORTS`).
 const PORTS_CLASS: &str = "{4d36e978-e325-11ce-bfc1-08002be10318}";
@@ -66,24 +66,37 @@ fn list(buf: &[u16]) -> Vec<String> {
 
 /// Reads a list whose length is asked for first. It can grow in between (a board is plugged in):
 /// then it is read again.
-fn read_list(size: impl Fn(&mut u32) -> u32, read: impl Fn(&mut [u16]) -> u32) -> Vec<String> {
+///
+/// # Errors
+///
+/// The configuration manager does not answer. That is not an empty list.
+fn read_list(
+    size: impl Fn(&mut u32) -> u32,
+    read: impl Fn(&mut [u16]) -> u32,
+) -> io::Result<Vec<String>> {
+    let failed = |code: u32| {
+        io::Error::other(format!(
+            "Windows cannot list the devices (CONFIGRET {code})"
+        ))
+    };
     for _ in 0..5 {
         let mut len = 0u32;
-        if size(&mut len) != CR_SUCCESS {
-            break;
+        match size(&mut len) {
+            CR_SUCCESS => {}
+            code => return Err(failed(code)),
         }
         let mut buf = vec![0u16; len as usize + 1];
         match read(&mut buf) {
-            CR_SUCCESS => return list(&buf),
+            CR_SUCCESS => return Ok(list(&buf)),
             CR_BUFFER_SMALL => {}
-            _ => break,
+            code => return Err(failed(code)),
         }
     }
-    Vec::new()
+    Err(failed(CR_BUFFER_SMALL))
 }
 
 /// The instance ids of the present devices of one class or enumerator (`kind` says which).
-fn device_ids(filter: &str, kind: u32) -> Vec<String> {
+fn device_ids(filter: &str, kind: u32) -> io::Result<Vec<String>> {
     let filter = wide(filter);
     let flags = kind | CM_GETIDLIST_FILTER_PRESENT;
     read_list(
@@ -94,6 +107,15 @@ fn device_ids(filter: &str, kind: u32) -> Vec<String> {
             CM_Get_Device_ID_ListW(filter.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, flags)
         },
     )
+}
+
+/// The instance ids of the USB devices that are present.
+///
+/// # Errors
+///
+/// The query fails, which says nothing about any device.
+pub fn usb_ids() -> io::Result<Vec<String>> {
+    device_ids("USB", CM_GETIDLIST_FILTER_ENUMERATOR)
 }
 
 /// The device node of an instance id, if the device is present.
@@ -199,6 +221,7 @@ fn port_name(dev: u32) -> Option<String> {
 /// The serial ports that are present.
 pub fn ports() -> System {
     let ports = device_ids(PORTS_CLASS, CM_GETIDLIST_FILTER_CLASS)
+        .unwrap_or_default()
         .iter()
         .filter_map(|id| locate(id))
         .filter_map(|dev| {
@@ -216,7 +239,8 @@ pub fn ports() -> System {
 
 /// The USB devices that are present.
 pub fn usb() -> System {
-    let devices = device_ids("USB", CM_GETIDLIST_FILTER_ENUMERATOR)
+    let devices = usb_ids()
+        .unwrap_or_default()
         .iter()
         .filter_map(|id| locate(id).and_then(node))
         .collect();
@@ -312,15 +336,18 @@ fn disk_path(id: &str) -> Option<String> {
             )
         },
     )
+    .ok()?
     .into_iter()
     .next()
 }
 
-/// The mounted volumes on removable USB disks.
+/// The mounted volumes on removable USB disks. One that cannot be asked about is left out, so a
+/// volume that is missing here does not prove that its device has gone: see [`usb_ids`].
 pub fn volumes() -> System {
     // Every disk on USB, with its number.
     let disks: Vec<(String, File, (u32, u32))> =
         device_ids("USBSTOR", CM_GETIDLIST_FILTER_ENUMERATOR)
+            .unwrap_or_default()
             .into_iter()
             .filter_map(|id| {
                 let f = open_device(&disk_path(&id)?).ok()?;
@@ -358,6 +385,36 @@ pub fn volumes() -> System {
         volumes,
         ..System::default()
     }
+}
+
+/// Whether the open file `f` is on the same disk as the drive root `root` is now.
+///
+/// # Errors
+///
+/// Windows does not say which disk one of them is on.
+pub fn on_same_disk(f: &File, root: &str) -> io::Result<bool> {
+    let mut buf = [0u16; 1024];
+    // SAFETY: `f` is open and `buf` is writable for the length given.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            f.as_raw_handle(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            VOLUME_NAME_GUID,
+        )
+    };
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let path = text(&buf);
+    let number = |device: &str| {
+        device_number(&open_device(device)?)
+            .ok_or_else(|| io::Error::other(format!("no disk number for {device}")))
+    };
+    let volume = volume_device(&path)
+        .ok_or_else(|| io::Error::other("the file is on no volume that Windows names"))?;
+    let drive = format!(r"\\.\{}", root.trim_end_matches('\\'));
+    Ok(number(volume)? == number(&drive)?)
 }
 
 /// The name of the file system at the drive root `root`.

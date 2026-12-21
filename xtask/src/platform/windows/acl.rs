@@ -4,7 +4,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -23,9 +23,9 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
-    GetVolumeInformationByHandleW, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_DATA, GetVolumeInformationByHandleW, READ_CONTROL, WRITE_DAC,
+    WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_PERSISTENT_ACLS,
@@ -268,15 +268,52 @@ fn keeps_rights(f: &File) -> io::Result<bool> {
     Ok(flags & FILE_PERSISTENT_ACLS != 0)
 }
 
-/// Whether the access list of `f` is exactly the private one.
-fn has_private_list(f: &File, dir: bool) -> io::Result<bool> {
-    let want = Descriptor::private(dir)?;
-    let (got, _) = Descriptor::of(f)?;
-    Ok(keeps_rights(f)? && got.protected()? && got.entry_bytes()? == want.entry_bytes()?)
+/// Who can reach an open file or directory.
+struct Rights {
+    /// The owner is the user, the system or the administrators.
+    trusted_owner: bool,
+    /// The access list is exactly the private one.
+    private_list: bool,
 }
 
+impl Rights {
+    fn of(f: &File, dir: bool) -> io::Result<Rights> {
+        let want = Descriptor::private(dir)?;
+        let user = User::current()?;
+        let (got, owner) = Descriptor::of(f)?;
+        Ok(Rights {
+            // SAFETY: the owner is a valid SID inside `got`, or null, which is refused first.
+            trusted_owner: !owner.is_null() && unsafe { user.trusts(owner) },
+            private_list: keeps_rights(f)?
+                && got.protected()?
+                && got.entry_bytes()? == want.entry_bytes()?,
+        })
+    }
+
+    /// Whether a directory with these rights is private already. The owner counts first: it can
+    /// change the access list at any time, so a private list of another user's directory is worth
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// The owner is not trusted, whatever the list says.
+    fn dir_is_private(&self) -> io::Result<bool> {
+        if !self.trusted_owner {
+            return Err(io::Error::other("the directory belongs to another user"));
+        }
+        Ok(self.private_list)
+    }
+}
+
+/// Checks that `f` is private now; a directory must have a trusted owner too.
 fn verify(f: &File, dir: bool) -> io::Result<()> {
-    if has_private_list(f, dir)? {
+    let rights = Rights::of(f, dir)?;
+    let private = if dir {
+        rights.dir_is_private()?
+    } else {
+        rights.private_list
+    };
+    if private {
         return Ok(());
     }
     Err(io::Error::other(
@@ -291,8 +328,9 @@ fn open_dir(path: &Path, access: u32) -> io::Result<File> {
         .access_mode(access)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    let m = f.metadata()?;
-    if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    // Neither a symlink nor a junction counts as a directory here; one that OneDrive keeps, which
+    // is a reparse point of another kind, does.
+    if !f.metadata()?.is_dir() {
         return Err(io::Error::other("is not a plain directory"));
     }
     Ok(f)
@@ -316,15 +354,9 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
 /// must be the user (or the system or the administrators).
 pub fn protect_dir(path: &Path) -> io::Result<()> {
     let f = open_dir(path, READ_CONTROL | WRITE_DAC)?;
-    if has_private_list(&f, true)? {
+    if Rights::of(&f, true)?.dir_is_private()? {
         return Ok(());
     }
-    let (now, owner) = Descriptor::of(&f)?;
-    // SAFETY: the owner is a valid SID inside `now`, or null, which is refused first.
-    if owner.is_null() || !unsafe { User::current()?.trusts(owner) } {
-        return Err(io::Error::other("the directory belongs to another user"));
-    }
-    drop(now);
     let want = Descriptor::private(true)?;
     // SAFETY: `f` is open with the right to change the list, which lives in `want`.
     let e = unsafe {
@@ -423,11 +455,44 @@ pub fn is_private(path: &Path) -> io::Result<bool> {
     } else {
         File::open(path)?
     };
-    has_private_list(&f, dir)
+    Ok(Rights::of(&f, dir)?.private_list)
 }
 
 /// For the tests: a new file that everyone may change.
 #[cfg(test)]
 pub fn create_open_to_everyone(path: &Path) -> io::Result<()> {
     create_with(path, &Descriptor::parse("D:P(A;;FA;;;WD)")?).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_of_another_user_is_refused_whatever_its_list_says() {
+        let judge = |trusted_owner, private_list| {
+            Rights {
+                trusted_owner,
+                private_list,
+            }
+            .dir_is_private()
+        };
+        for private_list in [true, false] {
+            let e = judge(false, private_list).unwrap_err().to_string();
+            assert!(e.contains("another user"), "{private_list}: {e}");
+        }
+        assert!(judge(true, true).unwrap());
+        assert!(!judge(true, false).unwrap(), "its list must be set");
+    }
+
+    #[test]
+    fn a_directory_made_here_has_a_trusted_owner() {
+        let d = std::env::temp_dir().join(format!("xtask-owner-{}", std::process::id()));
+        let _ = fs::remove_dir(&d);
+        fs::create_dir(&d).unwrap();
+        let f = open_dir(&d, READ_CONTROL).unwrap();
+        assert!(Rights::of(&f, true).unwrap().trusted_owner);
+        drop(f);
+        fs::remove_dir(&d).unwrap();
+    }
 }

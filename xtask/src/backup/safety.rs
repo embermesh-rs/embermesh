@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -169,15 +169,30 @@ fn kill_running() {
     }
 }
 
-/// On SIGINT and SIGTERM: kill the running tool, clean up, then exit with the shell's status for
-/// the signal.
-pub fn install_signal_cleanup() -> Result<()> {
-    ctrlc::set_handler(|| {
+/// Kills the running tool and cleans up, once. A second caller waits until the first is done, so
+/// neither ends the process under the other.
+fn stop_and_clean() {
+    static DONE: Once = Once::new();
+    DONE.call_once(|| {
         kill_running();
         cleanup_all();
+    });
+}
+
+/// On SIGINT and SIGTERM: kill the running tool, clean up, then exit with the shell's status for
+/// the signal. On Windows also when the console window is closed or the session ends; there it is
+/// done before the system is answered, as the process ends right after.
+pub fn install_signal_cleanup() -> Result<()> {
+    let cannot = |e: &dyn std::fmt::Display| {
+        Error::from(format!("cannot install the interrupt handler: {e}"))
+    };
+    ctrlc::set_handler(|| {
+        stop_and_clean();
         std::process::exit(130);
     })
-    .map_err(|e| Error::from(format!("cannot install the interrupt handler: {e}")))
+    .map_err(|e| cannot(&e))?;
+    // After the handler above, which would take these events too and answer at once.
+    platform::on_session_end(stop_and_clean).map_err(|e| cannot(&e))
 }
 
 /// A private directory (mode 700; on Windows open to the user and the system only) that is

@@ -695,10 +695,10 @@ fn read_export(home: &str) -> Result<Option<String>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::from(format!("{}: {e}", path.display()))),
     };
-    platform::check_export_file(&path, &meta)?;
     let mut text = String::new();
-    std::fs::File::open(&path)
-        .and_then(|f| f.take(EXPORT_MAX).read_to_string(&mut text))
+    platform::open_export_file(&path, &meta)?
+        .take(EXPORT_MAX)
+        .read_to_string(&mut text)
         .map_err(|e| Error::from(format!("{}: {e}", path.display())))?;
     Ok(Some(text))
 }

@@ -1,9 +1,11 @@
 //! Windows: ports and drives from the device tree, the COM port calls, and private files by ACL.
 //!
 //! The calls into Windows are in the submodules, each in a small safe function: [`device`] (what
-//! is plugged in), [`serial`] (COM ports) and [`acl`] (who may open a file).
+//! is plugged in), [`serial`] (COM ports), [`acl`] (who may open a file) and [`console`] (the end
+//! of the session).
 
 mod acl;
+mod console;
 mod device;
 mod serial;
 
@@ -22,13 +24,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
 };
 
-use super::names::{com_name, strip_verbatim};
+use super::names::{com_name, has_left, strip_ci, strip_verbatim};
 use super::{DriveTools, bounded};
 use crate::backup::esp32s3::espflash::UartPort;
 use crate::image::ExportFormat;
 use crate::pick::UsbDev;
 use crate::{Error, Result};
 
+pub use console::on_session_end;
 pub use serial::SerialPort;
 
 /// Where the by-id names come from, for messages.
@@ -45,6 +48,8 @@ pub const USAGE_NOTE: &str = "\nOn Windows, --port is the bridge's port as COMn 
 const PORT_S: u64 = 5;
 /// How long a drive may still be listed after a write to it failed because the board reset.
 const LEAVE: Duration = Duration::from_secs(3);
+/// How long a drive that has just appeared may be not ready to be read.
+const READY: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------------------------
 // Finding ports and drives
@@ -121,6 +126,9 @@ pub fn serial_device(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Whether [`tool_port`] of an ESP32-S3's own USB port names the board: a `COMn` does not.
+pub const TOOL_PORT_HAS_MAC: bool = false;
+
 /// How `espflash` and `esptool` are told to open `port`: the `COMn` it is on now. A port that is
 /// not there keeps its by-id name, which the tools cannot open.
 pub fn tool_port(port: &Path) -> OsString {
@@ -156,12 +164,25 @@ pub fn uart_port(port: &Path) -> Result<UartPort> {
 // ---------------------------------------------------------------------------------------------
 // The UF2 drive
 
+/// Runs `f` again until it succeeds; after `limit` its last error stands.
+fn retry<T>(limit: Duration, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let end = Instant::now() + limit;
+    loop {
+        match f() {
+            Err(_) if Instant::now() < end => sleep(Duration::from_millis(100)),
+            r => return r,
+        }
+    }
+}
+
 /// The UF2 drive of one board, by the drive letter it had when it was opened.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Drive {
     name: String,
     root: String,
     serial: String,
+    /// The instance id of the bootloader's USB device.
+    device: String,
 }
 
 impl Drive {
@@ -180,6 +201,10 @@ impl Drive {
             name: name.to_owned(),
             root: v.root.clone(),
             serial: v.serial().unwrap_or_default(),
+            device: v
+                .device()
+                .ok_or("the UF2 drive is not on a USB device")?
+                .to_owned(),
         })
     }
 
@@ -199,13 +224,15 @@ impl Drive {
     ///
     /// # Errors
     ///
-    /// It is not a FAT volume, the only kind the bootloader has, or another drive took its letter.
+    /// It cannot be read, it is not a FAT volume, the only kind the bootloader has, or another
+    /// drive took its letter.
     pub fn mount(&self) -> Result<PathBuf> {
         let root = PathBuf::from(&self.root);
         self.recheck(&root)?;
         // Windows says `FAT` for FAT12 and FAT16.
-        let fs = device::file_system(&self.root);
-        if !matches!(fs.as_deref(), Ok("FAT" | "FAT32")) {
+        let fs = retry(READY, || device::file_system(&self.root))
+            .map_err(|e| Error::from(format!("cannot read the UF2 drive {}: {e}", self.root)))?;
+        if !matches!(fs.as_str(), "FAT" | "FAT32") {
             return Err(Error::from(
                 "the drive is not a FAT volume: not reading it (is it a UF2 bootloader?)",
             ));
@@ -231,27 +258,100 @@ impl Drive {
         }
         Ok(())
     }
-}
 
-/// Writes the UF2 file `from` to `to` on the drive, through to the device.
-pub fn copy_to_drive(from: &Path, to: &Path) -> io::Result<()> {
-    let data = fs::read(from)?;
-    let mut f = File::create(to)?;
-    f.write_all(&data)?;
-    f.sync_all()
-}
-
-/// Whether the drive at `path` has gone, asked after a write to it failed. The error can come a
-/// moment before Windows takes the drive off its list.
-pub fn drive_left(path: &Path) -> bool {
-    let end = Instant::now() + LEAVE;
-    while present(path) {
-        if Instant::now() >= end {
-            return false;
+    /// Checks that `file`, just made below `mount` and still empty, is on this drive: the letter
+    /// can go to another drive between [`Drive::recheck`] and the open, but an open file stays
+    /// where it is.
+    ///
+    /// # Errors
+    ///
+    /// It is not, or Windows does not say.
+    pub fn check_file(&self, file: &File, mount: &Path) -> Result<()> {
+        let same = device::on_same_disk(file, &self.root).map_err(|e| {
+            Error::from(format!(
+                "cannot tell which drive the UF2 file is on ({e}); nothing was written"
+            ))
+        })?;
+        if !same {
+            return Err(Error::from(format!(
+                "{} went to another drive; nothing was written",
+                mount.display()
+            )));
         }
-        sleep(Duration::from_millis(100));
+        // The letter that was just compared with is still this board's.
+        self.recheck(mount)
     }
-    true
+
+    /// Reads the UF2 file `from` and opens `to`, below `mount`, on the drive for it, checked to be
+    /// on this drive. [`DriveCopy::finish`] writes it.
+    ///
+    /// # Errors
+    ///
+    /// Any of that fails: nothing was written.
+    pub fn start_copy(&self, from: &Path, mount: &Path, to: &Path) -> Result<DriveCopy> {
+        // Read first: `from` can be slow, and the check must be right before the write.
+        let data = fs::read(from)
+            .map_err(|e| Error::from(format!("cannot read {}: {e}", from.display())))?;
+        self.recheck(mount)?;
+        let cannot = |e: io::Error| {
+            Error::from(format!(
+                "cannot open {}: {e}; nothing was written",
+                to.display()
+            ))
+        };
+        // Not cut to nothing before it is known to be on the right drive.
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(to)
+            .map_err(cannot)?;
+        self.check_file(&file, mount)?;
+        file.set_len(0).map_err(cannot)?;
+        Ok(DriveCopy { file, data })
+    }
+
+    /// Whether the bootloader has gone: its USB device is no longer there. A drive letter that is
+    /// missing (ejected, or a query about it failed) is not enough, nor is a failed query.
+    pub fn left(&self) -> bool {
+        has_left(&device::usb_ids(), &self.device)
+    }
+
+    /// Whether the bootloader has gone, asked after a write to the drive failed. The error can
+    /// come a moment before Windows takes the device off its list.
+    pub fn left_after_error(&self) -> bool {
+        let end = Instant::now() + LEAVE;
+        while !self.left() {
+            if Instant::now() >= end {
+                return false;
+            }
+            sleep(Duration::from_millis(100));
+        }
+        true
+    }
+
+    /// Whether the port called `name` is the bootloader's own, not the firmware's. One that
+    /// cannot be looked up counts as the bootloader's: it does not prove that the firmware runs.
+    pub fn has_port(&self, name: &str) -> bool {
+        device::ports()
+            .port(name)
+            .map_or(true, |p| p.is_on(&self.device))
+    }
+}
+
+/// A UF2 file and the open file on the drive it goes to.
+#[derive(Debug)]
+pub struct DriveCopy {
+    file: File,
+    data: Vec<u8>,
+}
+
+impl DriveCopy {
+    /// Writes the data, through to the device.
+    pub fn finish(mut self) -> io::Result<()> {
+        self.file.write_all(&self.data)?;
+        self.file.sync_all()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -261,12 +361,16 @@ pub fn drive_left(path: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// The port cannot be opened or set. The board resetting under the call is not an error.
+/// The port cannot be opened, or its driver refuses the settings. After the open, any other failure
+/// or a call that does not return can be the board resetting: the wait for its drive decides.
 pub fn touch_1200(port: &Path) -> Result<()> {
     let com = com_of(port)?;
-    bounded(&format!("the touch of {com}"), PORT_S, move || {
-        serial::touch(&com)
+    let f = bounded(&format!("opening {com}"), PORT_S, move || {
+        serial::open(&com)
     })??;
+    if let Ok(done) = bounded("the touch", PORT_S, move || serial::touch(f)) {
+        done?;
+    }
     Ok(())
 }
 
@@ -323,8 +427,10 @@ pub fn create_nofollow(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Opens the regular file `path` for reading; a symlink or any other reparse point is refused,
-/// and the opened file must be the one that was checked (volume serial number and file index).
+/// Opens the regular file `path` of the user for reading; a symlink or junction is refused, and the
+/// opened file must be the one that was checked (volume serial number and file index). Another
+/// kind of reparse point is not refused: it leads nowhere else, and every file that OneDrive keeps
+/// is one.
 ///
 /// # Errors
 ///
@@ -343,14 +449,18 @@ pub fn open_regular(path: &Path) -> Result<File> {
         )));
     }
     // A handle that can only read attributes, held while the file is opened for reading, so its
-    // index cannot be given to another file in between.
+    // index cannot be given to another file in between. It is of what is at `path` itself. The
+    // second open does follow a link, as OneDrive fetches a file only for a normal open; a link
+    // put there meanwhile then leads to a file with another index.
     let checked = OpenOptions::new()
         .access_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .and_then(refuse_reparse)
         .map_err(|e| cannot(&e))?;
-    let f = open_nofollow(path).map_err(|e| cannot(&e))?;
+    if !checked.metadata().map_err(|e| cannot(&e))?.is_file() {
+        return Err(cannot(&"changed while opening"));
+    }
+    let f = File::open(path).map_err(|e| cannot(&e))?;
     let id = |f: &File| device::file_id(f).map_err(|e| cannot(&e));
     if id(&checked)? != id(&f)? {
         return Err(cannot(&"changed while opening"));
@@ -415,6 +525,19 @@ pub fn tool_dir_bases() -> Vec<PathBuf> {
         .map(|p| p.join("EmberMesh"))
         .into_iter()
         .collect()
+}
+
+/// Creates the directory `dir`, in which the working directories of `espflash` are made, and closes
+/// it to others also when it was there already.
+pub fn create_tool_dir(dir: &Path) -> io::Result<()> {
+    create_private_dir_all(dir)?;
+    make_private(dir)
+}
+
+/// Whether the environment variable `name` starts with `prefix`, in any letter case: Windows does
+/// not tell the names apart by it.
+pub fn env_has_prefix(name: &str, prefix: &str) -> bool {
+    strip_ci(name, prefix).is_some()
 }
 
 /// Checks that no directory from `dir` up holds one of `configs`, whoever owns it.
@@ -504,25 +627,23 @@ pub const EXPORT_FILE: &str = "export-esp.ps1";
 /// The language of [`EXPORT_FILE`].
 pub const EXPORT_FORMAT: ExportFormat = ExportFormat::Ps1;
 
-/// Checks that [`EXPORT_FILE`] is a regular file (not a symlink) that only the user, the system
-/// and the administrators can change. `meta` is of the path itself.
+/// Opens [`EXPORT_FILE`], a regular file (not a symlink) that only the user, the system and the
+/// administrators can change. The file returned is the one that was checked.
 ///
 /// # Errors
 ///
-/// It is not.
-pub fn check_export_file(path: &Path, meta: &Metadata) -> Result<()> {
-    let safe = meta.is_file()
-        && open_nofollow(path)
-            .and_then(|f| acl::only_user_can_write(&f))
-            .unwrap_or(false);
-    if !safe {
-        return Err(Error::from(format!(
-            "{} is not a regular file that only you can write; not reading it. Fix its \
-             permissions, or run it before running xtask",
-            path.display()
-        )));
-    }
-    Ok(())
+/// It is not that, or it cannot be opened.
+pub fn open_export_file(path: &Path, _meta: &Metadata) -> Result<File> {
+    open_regular(path)
+        .ok()
+        .filter(|f| acl::only_user_can_write(f).unwrap_or(false))
+        .ok_or_else(|| {
+            Error::from(format!(
+                "{} is not a regular file that only you can write; not reading it. Fix its \
+                 permissions, or run it before running xtask",
+                path.display()
+            ))
+        })
 }
 
 /// The user's directory. `HOME` is usually not set here.
@@ -711,6 +832,19 @@ mod tests {
         make_private(&open).unwrap();
         assert!(is_private(&open));
         assert!(make_private(&d.join("missing")).is_err());
+        // A junction is not the directory it leads to.
+        let junction = d.join("junction");
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&junction, &open])
+            .output();
+        if made.is_ok_and(|o| o.status.success())
+            && fs::symlink_metadata(&junction).is_ok_and(|m| m.is_symlink())
+        {
+            let e = make_private(&junction).unwrap_err().to_string();
+            assert!(e.contains("not a plain directory"), "{e}");
+            fs::remove_dir(&junction).unwrap();
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -752,13 +886,17 @@ mod tests {
     fn an_export_file_others_can_write_is_refused() {
         let d = dir("export");
         let f = d.join(EXPORT_FILE);
-        drop(create_private_file(&f).unwrap());
+        create_private_file(&f).unwrap().write_all(b"x").unwrap();
         let meta = |p: &Path| fs::symlink_metadata(p).unwrap();
-        check_export_file(&f, &meta(&f)).unwrap();
-        assert!(check_export_file(&d, &meta(&d)).is_err(), "a directory");
+        let open = open_export_file(&f, &meta(&f)).unwrap();
+        // What is read is the file that was checked, whatever is at the path by then.
+        fs::rename(&f, d.join("old")).unwrap();
+        fs::write(&f, b"other").unwrap();
+        assert_eq!(io::read_to_string(open).unwrap(), "x");
+        assert!(open_export_file(&d, &meta(&d)).is_err(), "a directory");
         let shared = d.join("shared.ps1");
         acl::create_open_to_everyone(&shared).unwrap();
-        let e = check_export_file(&shared, &meta(&shared))
+        let e = open_export_file(&shared, &meta(&shared))
             .unwrap_err()
             .to_string();
         assert!(e.contains("only you can write"), "{e}");
@@ -769,7 +907,6 @@ mod tests {
     fn ports_and_drives_that_are_not_there() {
         let name = Path::new("usb-EmberMesh_EmberMesh_Companion_0000000000000000-if00");
         assert!(!present(name));
-        assert!(drive_left(name));
         assert!(touch_1200(name).is_err());
         assert!(open_serial(name).is_err());
         assert!(Drive::open(name, DriveTools::Timed).is_err());
@@ -780,6 +917,57 @@ mod tests {
         assert!(uart_port(Path::new(r"\\.\COM3")).is_err());
         // Listing what is there works, whatever it is.
         let _ = (serial_names(), disk_names(), usb_devices());
+    }
+
+    #[test]
+    fn a_failure_is_retried_until_the_limit_and_then_shown() {
+        // ERROR_NOT_READY
+        let not_ready = || io::Error::from_raw_os_error(21);
+        let mut left = 3;
+        let r = retry(Duration::from_secs(60), || {
+            left -= 1;
+            if left == 0 {
+                Ok("FAT")
+            } else {
+                Err(not_ready())
+            }
+        });
+        assert_eq!(r.unwrap(), "FAT");
+        let r: io::Result<()> = retry(Duration::ZERO, || Err(not_ready()));
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(21));
+    }
+
+    #[test]
+    fn a_file_is_on_the_disk_of_its_drive_letter() {
+        let d = dir("disk");
+        let f = d.join("f");
+        fs::write(&f, b"").unwrap();
+        let full = canonicalize(&f).unwrap();
+        let root = &full.to_str().unwrap()[..3];
+        // Not every volume has a disk number (a spanned one, or any under Wine).
+        match device::on_same_disk(&File::open(&f).unwrap(), root) {
+            Ok(same) => assert!(same, "{root}"),
+            Err(e) => eprintln!("not checked: {e}"),
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn environment_names_are_compared_in_any_letter_case() {
+        for name in ["ESPFLASH_PORT", "espflash_port", "EspFlash_"] {
+            assert!(env_has_prefix(name, "ESPFLASH_"), "{name}");
+        }
+        assert!(!env_has_prefix("ESPFLASH", "ESPFLASH_"));
+        assert!(!env_has_prefix("MY_ESPFLASH_PORT", "ESPFLASH_"));
+    }
+
+    #[test]
+    fn the_tool_directory_is_closed_also_when_it_was_there() {
+        let d = dir("tool-private");
+        assert!(!is_private(&d));
+        create_tool_dir(&d).unwrap();
+        assert!(is_private(&d));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
