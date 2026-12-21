@@ -34,8 +34,8 @@ upstream checkout is needed. To use another copy set `UF2CONV=/path/to/uf2conv.p
 ### Windows
 
 `cargo xtask` also runs on 64-bit Windows (`x86_64-pc-windows-msvc`). CI builds and tests xtask and
-builds one nRF52840 image there. **Flashing, backup, restore and recover on Windows have not been
-tested with a board yet**, and neither have the ESP32-S3 builds.
+builds one nRF52840 image there. **With a board, only a Heltec T1 has been
+tested from Windows so far.** The other boards, `restore`, `recover` and the ESP32-S3 builds have not.
 
 Install these first:
 
