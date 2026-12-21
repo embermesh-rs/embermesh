@@ -1851,6 +1851,36 @@ fn gps_fix_sets_the_clock_anchor_and_live_position() {
     assert_eq!(floor, 1_795_000_000 - meshcore::acl::REPLAY_WINDOW_SECS);
 }
 
+#[test]
+fn a_gps_time_past_the_sign_ceiling_is_not_signed_with() {
+    let build = 1_700_000_000u32;
+    let ceiling = build + crate::uplink::TOKEN_MAX_AHEAD_SECS;
+    for (utc, signed) in [(ceiling + 1, false), (ceiling, true)] {
+        let mut r = Room::new(32);
+        r.handler().timesync =
+            crate::ext::timesync::MeshTimeSync::new(true).with_build_epoch(build);
+        let g = crate::testkit::FakeGps::default();
+        g.available.set(true);
+        g.fix.set(Some(crate::gps::GpsFix {
+            lat_ndeg: 10_500_000_000,
+            lon_ndeg: -20_250_000_000,
+            utc: Some(utc),
+            ..crate::gps::GpsFix::default()
+        }));
+        r.board.inner.gps = Some(g);
+        r.tick();
+        assert_eq!(r.rig.rtc.0, utc);
+        let t = r.t;
+        // The admin floor follows the GPS either way; what is signed only up to the ceiling.
+        assert!(r.handler().anchor.projected(t).is_some());
+        assert_eq!(
+            r.handler().sign_anchor.projected(t).is_some(),
+            signed,
+            "{utc}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Role escalation, request marks, reflected replies, padding
 // ---------------------------------------------------------------------------------------------

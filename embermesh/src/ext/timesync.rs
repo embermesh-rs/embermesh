@@ -61,6 +61,13 @@ pub const PEDIGREE_BASE_SECS: i64 = 10 * 60;
 pub const BOOTSTRAP_MAX_AHEAD_SECS: i64 = 730 * 24 * 3600;
 /// Votes bootstrap mode needs.
 pub const BOOTSTRAP_QUORUM: u8 = 3;
+/// Tenure a sender needs before it counts toward vouching for a GPS time
+/// ([`MeshTimeSync::vouches_for_gps`]): 6 h, against the normal hour. A vouch moves the admin
+/// replay floor and arms a 7-day suppression, so the keys that grant it must cost more than an
+/// hour of adverts.
+pub const VOUCH_TENURE_SECS: u32 = 6 * 3600;
+/// Adverts a sender needs in its tenure to count toward vouching for a GPS time.
+pub const VOUCH_MIN_ADVERTS: u16 = 3;
 
 /// Bytes of a sender's public key that name it. 8 is a security floor, not a tuning knob: a
 /// shorter prefix lets an attacker grind key pairs that collide with a tenured honest voter.
@@ -242,16 +249,40 @@ impl MeshTimeSync {
     }
 
     /// Whether the mesh agrees that the time is `t` (UNIX seconds, at `now_ms`): a consensus of
-    /// at least [`QUORUM`] eligible senders whose midpoint lies within `tol_secs` of `t`. It
-    /// only reads the table, so it works whether or not the sync is enabled; a node that has
-    /// heard too few adverts never corroborates.
+    /// at least [`QUORUM`] eligible senders, a strict majority of all eligible senders (as a
+    /// step needs), whose midpoint lies within `tol_secs` of `t`. It only reads the table, so
+    /// it works whether or not the sync is enabled; a node that has heard too few adverts never
+    /// corroborates.
     pub fn corroborates(&self, now_ms: u32, t: u32, tol_secs: u32) -> bool {
         self.corroborates_at(self.peek(now_ms), t, tol_secs)
     }
 
     fn corroborates_at(&self, up: u32, t: u32, tol_secs: u32) -> bool {
-        let c = self.consensus(t, up);
-        c.valid && c.votes_for >= QUORUM && c.mid.unsigned_abs() <= u64::from(tol_secs)
+        self.agrees(t, up, TENURE_SECS, TENURE_MIN_ADVERTS, tol_secs)
+    }
+
+    /// Whether the mesh vouches for a GPS time `t` set on an unset clock: as
+    /// [`corroborates`](Self::corroborates), but counting only senders tenured for
+    /// [`VOUCH_TENURE_SECS`] with [`VOUCH_MIN_ADVERTS`] adverts, and never for a `t` past the
+    /// bootstrap ceiling (the build time plus [`BOOTSTRAP_MAX_AHEAD_SECS`]). A node that rebooted
+    /// with an empty table therefore needs hours of adverts before the mesh can vouch.
+    pub fn vouches_for_gps(&self, now_ms: u32, t: u32, tol_secs: u32) -> bool {
+        self.vouches_for_gps_at(self.peek(now_ms), t, tol_secs)
+    }
+
+    fn vouches_for_gps_at(&self, up: u32, t: u32, tol_secs: u32) -> bool {
+        i64::from(t) <= i64::from(self.build_epoch) + BOOTSTRAP_MAX_AHEAD_SECS
+            && self.agrees(t, up, VOUCH_TENURE_SECS, VOUCH_MIN_ADVERTS, tol_secs)
+    }
+
+    /// The shared check of [`corroborates`](Self::corroborates) and
+    /// [`vouches_for_gps`](Self::vouches_for_gps), counting senders with the given tenure.
+    fn agrees(&self, t: u32, up: u32, tenure_secs: u32, min_adverts: u16, tol_secs: u32) -> bool {
+        let c = self.consensus_with(t, up, tenure_secs, min_adverts);
+        c.valid
+            && c.votes_for >= QUORUM
+            && u16::from(c.votes_for) * 2 > u16::from(c.eligible)
+            && c.mid.unsigned_abs() <= u64::from(tol_secs)
     }
 
     /// `reset`: forgets everything and takes new settings.
@@ -303,16 +334,26 @@ impl MeshTimeSync {
     }
 
     fn tenured(s: &Slot, uptime: u32) -> bool {
-        uptime.wrapping_sub(s.first_uptime) >= TENURE_SECS && s.count >= TENURE_MIN_ADVERTS
+        Self::tenured_with(s, uptime, TENURE_SECS, TENURE_MIN_ADVERTS)
+    }
+
+    fn tenured_with(s: &Slot, uptime: u32, tenure_secs: u32, min_adverts: u16) -> bool {
+        uptime.wrapping_sub(s.first_uptime) >= tenure_secs && s.count >= min_adverts
     }
 
     /// Whether the slot counts toward an evaluation. Bootstrap needs the same tenure as the
     /// normal mode (embermesh hardening: ZephCore lets three fresh adverts step a dead clock at
     /// once). The one definition shared by the vote and by the status's "E" marker.
     fn eligible(s: &Slot, uptime: u32) -> bool {
+        Self::eligible_with(s, uptime, TENURE_SECS, TENURE_MIN_ADVERTS)
+    }
+
+    /// [`eligible`](Self::eligible) with a given tenure: `tenure_secs` in the table and
+    /// `min_adverts` adverts in it.
+    fn eligible_with(s: &Slot, uptime: u32, tenure_secs: u32, min_adverts: u16) -> bool {
         s.used
             && uptime.wrapping_sub(s.arrival_uptime) <= MAX_SAMPLE_AGE_SECS
-            && Self::tenured(s, uptime)
+            && Self::tenured_with(s, uptime, tenure_secs, min_adverts)
     }
 
     fn skew(s: &Slot, local_time: u32, uptime: u32) -> i64 {
@@ -430,13 +471,24 @@ impl MeshTimeSync {
     /// votes. There are no absolute outlier thresholds against our own clock, so a local clock
     /// at epoch 0 still finds the true cluster.
     fn consensus(&self, local_time: u32, up: u32) -> Consensus {
+        self.consensus_with(local_time, up, TENURE_SECS, TENURE_MIN_ADVERTS)
+    }
+
+    /// [`consensus`](Self::consensus) over the senders with the given tenure.
+    fn consensus_with(
+        &self,
+        local_time: u32,
+        up: u32,
+        tenure_secs: u32,
+        min_adverts: u16,
+    ) -> Consensus {
         let mut c = Consensus::default();
         let mut val = [0i64; 2 * TABLE_SIZE];
         let mut typ = [0i8; 2 * TABLE_SIZE];
         let mut n = 0u8;
         let mut m = 0usize;
         for s in &self.slots {
-            if !Self::eligible(s, up) {
+            if !Self::eligible_with(s, up, tenure_secs, min_adverts) {
                 continue;
             }
             let skew = Self::skew(s, local_time, up);
@@ -1347,5 +1399,114 @@ mod tests {
         let mut f = Fixture::new(EPOCH, false);
         f.g(5, 0);
         assert!(!f.sync.corroborates_at(up, EPOCH + up, 86_400));
+    }
+
+    /// Six senders that agree, plus seven tenured ones scattered in groups smaller than six,
+    /// all with three adverts over more than 6 h.
+    fn minority_fixture() -> Fixture {
+        let mut f = Fixture::new(EPOCH, false);
+        for (ids, skew) in [
+            (1..=6, 0),
+            (7..=9, 5_000),
+            (10..=11, -5_000),
+            (12..=13, 20_000),
+        ] {
+            for id in ids {
+                for up in [100, 10_000, 21_700] {
+                    f.advert(id, skew, up, 0);
+                }
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn a_minority_cluster_does_not_corroborate() {
+        let f = minority_fixture();
+        let up = 21_800;
+        // The six agree with EPOCH + up and form the largest cluster, but 13 senders are
+        // eligible: six are no majority.
+        let c = f.sync.consensus(EPOCH + up, up);
+        assert_eq!((c.eligible, c.votes_for), (13, 6));
+        assert!(c.mid.abs() <= 600, "{}", c.mid);
+        assert!(!f.sync.corroborates_at(up, EPOCH + up, 600));
+        assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+    }
+
+    #[test]
+    fn a_long_tenured_majority_vouches_for_a_gps_time() {
+        let mut f = Fixture::new(EPOCH, false);
+        for id in 1..=6 {
+            for up in [100, 10_000, 21_700] {
+                f.advert(id, 0, up, 0);
+            }
+        }
+        // One dissenter does not break the majority.
+        for up in [100, 10_000, 21_700] {
+            f.advert(7, 50_000, up, 0);
+        }
+        let up = 21_800;
+        assert!(f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+        assert!(f.sync.vouches_for_gps_at(up, EPOCH + up + 590, 600));
+        assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up + 3_600, 600));
+        // Through the millisecond clock as well.
+        f.sync.touch(up * 1000);
+        assert!(f.sync.vouches_for_gps(up * 1000, EPOCH + up, 600));
+    }
+
+    #[test]
+    fn fresh_senders_corroborate_but_do_not_vouch_for_a_gps_time() {
+        // Six fresh keys with the normal hour of tenure (a Sybil after a reboot emptied the
+        // table): they corroborate for the uplink, but do not vouch for a GPS time.
+        let mut f = Fixture::new(EPOCH, false);
+        f.g(6, 0);
+        let up = 3_800;
+        assert!(f.sync.corroborates_at(up, EPOCH + up, 600));
+        assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+        // Kept up for 6 h, two adverts are still too few.
+        let mut f = Fixture::new(EPOCH, false);
+        f.group(6, 0, 100, 21_700, 1);
+        let up = 21_800;
+        assert!(f.sync.corroborates_at(up, EPOCH + up, 600));
+        assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+        // Three adverts in an hour are too short a tenure.
+        let mut f = Fixture::new(EPOCH, false);
+        for id in 1..=6 {
+            for up in [100, 2_000, 3_700] {
+                f.advert(id, 0, up, 0);
+            }
+        }
+        let up = 3_800;
+        assert!(!f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+        // The third advert past the 6 h mark makes them count.
+        for id in 1..=6 {
+            f.advert(id, 0, 21_700, 0);
+        }
+        let up = 21_800;
+        assert!(f.sync.vouches_for_gps_at(up, EPOCH + up, 600));
+    }
+
+    #[test]
+    fn a_gps_time_past_the_bootstrap_ceiling_is_never_vouched_for() {
+        let ceiling = EPOCH + BOOTSTRAP_MAX_AHEAD_SECS as u32;
+        let up = 21_800;
+        // A long-tenured mesh that agrees with a time just at the ceiling vouches...
+        let at = (ceiling - EPOCH - up) as i32;
+        let mut f = Fixture::new(EPOCH, false);
+        for id in 1..=6 {
+            for u in [100, 10_000, 21_700] {
+                f.advert(id, at, u, 0);
+            }
+        }
+        assert!(f.sync.vouches_for_gps_at(up, ceiling, 600));
+        // ...but one a second past it does not, however many agree.
+        let mut f = Fixture::new(EPOCH, false);
+        for id in 1..=6 {
+            for u in [100, 10_000, 21_700] {
+                f.advert(id, at + 1, u, 0);
+            }
+        }
+        assert!(f.sync.corroborates_at(up, ceiling + 1, 600));
+        assert!(!f.sync.vouches_for_gps_at(up, ceiling + 1, 600));
     }
 }

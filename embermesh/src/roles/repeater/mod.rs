@@ -429,7 +429,10 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
                 if f.vouched {
                     h.anchor.set(t, now_ms);
                     // An earlier time is slewed to: what is signed never goes back with it.
-                    h.sign_anchor.set_slewed(t, now_ms, f.step_secs < 0);
+                    // Signed with only up to two years after the build, as on a warm reset.
+                    if below_sign_ceiling(t, h.timesync.build_epoch()) {
+                        h.sign_anchor.set_slewed(t, now_ms, f.step_secs < 0);
+                    }
                     h.timesync.note_manual_sync(now_ms);
                 }
                 // As the mesh time sync does: a real forward step moves the clock-anchored

@@ -572,11 +572,18 @@ against ZephCore built with the guard. Stock MeshCore has nothing like it.
   sensor does not anchor its admin replay floor to it, the uplink does not sign with it, the mesh
   time sync is not held off (it may correct the clock), the phone may still set the clock, and a
   companion's v-contact waits. It is confirmed by a manual set (`time`, `clock sync`, the app's
-  time), by `gps guard accept`, or by the mesh time sync: a consensus of at least six tenured
-  senders within 10 minutes of the GPS time, checked each time the GPS sets the clock. Later GPS
-  times that agree with the clock it set confirm nothing. ZephCore trusts the first GPS time on
-  an unset clock at once, so a spoofed GPS could push the replay floor years ahead. This holds
-  with `gps guard off` too; no CLI reply changes.
+  time), by `gps guard accept`, or by the mesh time sync, checked each time the GPS sets the
+  clock: at least six senders, each heard for 6 hours or more with at least three adverts (a mesh
+  step needs only an hour and two), that are a strict majority of all such senders and whose
+  consensus lies within 10 minutes of the GPS time, and never for a time more than two years
+  after the build (the mesh bootstrap ceiling). The long tenure means fresh keys made after a
+  reboot emptied the table cannot vouch for a spoofed time within hours. On a small mesh, with
+  fewer than six long-tenured senders, a node that rebooted without a battery-backed clock stays
+  unconfirmed until an operator sets the time or runs `gps guard accept`. Later GPS times that
+  agree with the clock it set confirm nothing. A confirmed GPS time past two years after the
+  build moves the admin replay floor but is not signed with (as for a retained clock). ZephCore
+  trusts the first GPS time on an unset clock at once, so a spoofed GPS could push the replay
+  floor years ahead. This holds with `gps guard off` too; no CLI reply changes.
 - **The drift is also counted from a fixed point.** ZephCore restarts the 5 s plus 100 ppm budget
   at every GPS time it takes, so GPS times a few seconds off each could walk the clock away by
   minutes an hour. EmberMesh also checks each GPS time against the first one taken after a manual
@@ -1048,7 +1055,7 @@ the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one too, mar
     years past the firmware build is never trusted. An SNTP answer still sets the clock as
     ZephCore's does, but it becomes the trusted reading only if it is within a day of the
     trusted reading before it (or there was none), or the mesh time sync's consensus agrees
-    with it: one bad time server cannot date the self-advert or a login token far ahead.
+    with it (at least six tenured senders, a strict majority of them): one bad time server cannot date the self-advert or a login token far ahead.
 12. **The connect-time status and self-advert are retried every second** if the queue is full.
     Queued packets are sent before the status.
 13. **Unreadable credentials are never overwritten with defaults.** The credentials file is

@@ -989,8 +989,10 @@ const TBEAM_1W_TARGET: u32 = 302;
 /// Warn target (KiB) of the T-Beam 1W observer: measured 1,029,216 bytes (1005.1 KiB).
 const TBEAM_1W_OBSERVER_TARGET: u32 = 1006;
 /// Warn target (KiB) of the T-Beam 1W uplink repeater and room server: measured the repeater
-/// 1,162,592 bytes (1135.3 KiB), which sets it, the room server 1,143,376.
-const TBEAM_1W_UPLINK_TARGET: u32 = 1136;
+/// 1,162,592 bytes (1135.3 KiB), which sets it, the room server 1,143,376. Raised 1 KiB for the
+/// GPS vouch's majority and tenure checks and the GPS signing ceiling (+32 bytes, the keyed
+/// repeater 1,163,280 bytes, 1136.02 KiB).
+const TBEAM_1W_UPLINK_TARGET: u32 = 1137;
 /// Warn target (KiB) of the T-Beam 1W RS-232 bridge repeater: measured 911,616 bytes (890.3 KiB).
 const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 891;
 /// Warn target (KiB) of the T-Beam 1W ESP-NOW bridge repeater: measured 916,752 bytes

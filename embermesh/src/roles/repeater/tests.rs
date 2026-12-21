@@ -2055,6 +2055,42 @@ fn gps_fix_sets_the_clock_and_reanchors_the_replay_floor() {
 }
 
 #[test]
+fn a_gps_time_past_the_sign_ceiling_is_not_signed_with() {
+    use crate::gps::GpsFix;
+    let build = 1_700_000_000u32;
+    let ceiling = build + crate::uplink::TOKEN_MAX_AHEAD_SECS;
+    let fix = |utc, at_ms| GpsFix {
+        lat_ndeg: 1_000_000_000,
+        lon_ndeg: 1_000_000_000,
+        utc: Some(utc),
+        at_ms,
+        ..GpsFix::default()
+    };
+    // Past two years after the build: the admin floor follows the GPS, what is signed does not.
+    let mut n = Node::new(24);
+    fake_gps(&mut n).available.set(true);
+    n.role.zc.inner_mut().timesync =
+        crate::ext::timesync::MeshTimeSync::new(false).with_build_epoch(build);
+    fake_gps(&mut n).fix.set(Some(fix(ceiling + 1, 2_000)));
+    n.step(2_000);
+    assert_eq!(n.rig.rtc.0, ceiling + 1);
+    let h = n.role.zc.inner_mut();
+    assert!(h.anchor.projected(2_000).is_some());
+    assert_eq!(h.sign_anchor.projected(2_000), None);
+    // At the ceiling it is signed with.
+    let mut n = Node::new(25);
+    fake_gps(&mut n).available.set(true);
+    n.role.zc.inner_mut().timesync =
+        crate::ext::timesync::MeshTimeSync::new(false).with_build_epoch(build);
+    fake_gps(&mut n).fix.set(Some(fix(ceiling, 2_000)));
+    n.step(2_000);
+    assert_eq!(
+        n.role.zc.inner_mut().sign_anchor.projected(2_000),
+        Some(ceiling)
+    );
+}
+
+#[test]
 fn a_gps_time_on_an_unset_clock_leaves_the_replay_floor_until_vouched_for() {
     use crate::gps::GpsFix;
     use crate::gps::guard::GpsGuard;

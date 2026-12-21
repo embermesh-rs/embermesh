@@ -276,9 +276,10 @@ pub fn poll(sys: &mut Sys<'_>, ts: &crate::ext::timesync::MeshTimeSync) -> GpsPo
             // shows it only once the slew is done.
             .map(|()| t)
     });
-    // A time set on an unset clock is vouched for once the mesh agrees with it.
+    // A time set on an unset clock is vouched for once the mesh agrees with it: a majority of
+    // long-tenured senders, and never past the bootstrap ceiling.
     #[cfg(any(test, feature = "gps-guard"))]
-    let corroborated = clock.is_some_and(|t| ts.corroborates(now_ms, t, VOUCH_TOL_SECS));
+    let corroborated = clock.is_some_and(|t| ts.vouches_for_gps(now_ms, t, VOUCH_TOL_SECS));
     #[cfg(not(any(test, feature = "gps-guard")))]
     let corroborated = false;
     let noted = (clock.is_some() || refused)
@@ -717,11 +718,11 @@ mod tests {
         assert_eq!(status_later(&rig), "ok 8sat time ok +10s");
     }
 
-    /// A mesh time sync for `BUILD` that has heard six tenured senders agreeing with `t` at
-    /// `NOW` (two adverts each, an hour apart, the last 100 s ago).
+    /// A mesh time sync for `BUILD` that has heard six senders agreeing with `t` at `NOW`, with
+    /// the tenure a GPS vouch needs (three adverts each over more than 6 h, the last 100 s ago).
     fn mesh_agreeing_with(t: u32) -> crate::ext::timesync::MeshTimeSync {
         let mut ts = TS;
-        for (back_s, back_ms) in [(3700, 3_700_000), (100, 100_000)] {
+        for (back_s, back_ms) in [(21_700, 21_700_000), (10_000, 10_000_000), (100, 100_000)] {
             for i in 1..=6u8 {
                 ts.note_advert(&[i; 32], t - back_s, 0, NOW.wrapping_sub(back_ms));
             }
@@ -746,6 +747,18 @@ mod tests {
         // A mesh that disagrees (an hour off) does not vouch; one within 10 minutes does.
         pending(&rig, T, None);
         let f = poll(&mut rig.sys(), &mesh_agreeing_with(T + 3600)).fix;
+        assert_eq!(f.map(|f| f.vouched), Some(false));
+        // Six fresh keys with only the hour of tenure a mesh step needs (a Sybil after a reboot)
+        // do not vouch, though they agree.
+        let mut sybil = TS;
+        for (back_s, back_ms) in [(3700, 3_700_000), (100, 100_000)] {
+            for i in 1..=6u8 {
+                sybil.note_advert(&[i; 32], T - back_s, 0, NOW.wrapping_sub(back_ms));
+            }
+        }
+        assert!(sybil.corroborates(NOW, T, VOUCH_TOL_SECS));
+        pending(&rig, T, None);
+        let f = poll(&mut rig.sys(), &sybil).fix;
         assert_eq!(f.map(|f| f.vouched), Some(false));
         pending(&rig, T, None);
         let f = poll(&mut rig.sys(), &mesh_agreeing_with(T + 590)).fix;
