@@ -11,6 +11,8 @@ extern crate std;
 
 pub mod app;
 #[cfg(test)]
+mod app_page_tests;
+#[cfg(test)]
 mod apps_tests;
 pub mod canvas;
 pub mod dirty;
@@ -39,6 +41,8 @@ mod settings_tests;
 mod shade_tests;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim_app;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim_fw;
 #[cfg(test)]

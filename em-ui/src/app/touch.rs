@@ -181,6 +181,17 @@ impl Ui {
             self.gesture = None;
             return;
         }
+        // The whole gesture goes to the page: a lift without its Down does nothing.
+        #[cfg(any(test, feature = "apps"))]
+        if phase == TouchPhase::Down
+            && self.screen_on
+            && self.fw.sheet.is_none()
+            && self.close_app_page()
+        {
+            self.last_input_ms = self.now_ms;
+            self.gesture = None;
+            return;
+        }
         match phase {
             TouchPhase::Down => self.touch_down(x, y, node),
             TouchPhase::Move => self.touch_move(x, y, node, false),

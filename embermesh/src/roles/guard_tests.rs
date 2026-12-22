@@ -1411,8 +1411,8 @@ mod marker_write_fails {
     }
 }
 
-/// A companion whose preset was refused keeps its off-grid repeat flag and home frequency: the
-/// fallback frequency says nothing about them.
+/// A companion in off-grid mode whose preset was refused keeps its off-grid frequency (to receive
+/// on), its repeat flag and its home frequency.
 mod refused_offgrid {
     use super::*;
     use crate::cli::offgrid::offgrid_active;
@@ -1440,11 +1440,11 @@ mod refused_offgrid {
     /// Boots, saves a setting, boots again.
     fn twice_booted() -> Comp {
         let mut n: Comp = Booted::boot(role(), store());
-        assert_eq!(state(&n), (1, 915.0, 869.618));
-        assert!(!offgrid_active(n.d.role().prefs()));
+        assert_eq!(state(&n), (1, 915.0, 869.495));
+        assert!(offgrid_active(n.d.role().prefs()));
         n.say("set name Other");
         let n = n.reboot(role());
-        assert_eq!(state(&n), (1, 915.0, 869.618));
+        assert_eq!(state(&n), (1, 915.0, 869.495));
         assert_eq!(n.gate(), TxGate::Unconfigured);
         n
     }

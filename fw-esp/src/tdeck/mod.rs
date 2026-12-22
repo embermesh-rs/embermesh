@@ -13,11 +13,20 @@
 //! service. On a board that handed nothing over (any other board in a `tdeck-ui` build) both do
 //! nothing.
 
+// Lua apps (`lua-apps`), their screen, and the test apps on the console (bench only).
+#[cfg(feature = "lua-bench")]
+pub mod app_bench;
+#[cfg(feature = "lua-apps")]
+pub mod app_screen;
+#[cfg(feature = "lua-apps")]
+pub mod apps;
 pub mod backlight;
 pub mod battery;
 pub mod bench;
 pub mod gps;
 pub mod input;
+#[cfg(feature = "lua-apps")]
+pub mod main_load;
 // The update controller's capability for the UI's decisions (`handheld-ota`).
 #[cfg(feature = "handheld-ota")]
 pub mod ota_cap;
@@ -115,6 +124,29 @@ static INPUT_HW: Mutex<CriticalSectionRawMutex, RefCell<Option<input::InputParts
 
 /// The SD card was put into SPI mode (or found absent) once.
 static CARD_WOKEN: AtomicBool = AtomicBool::new(false);
+
+/// The screen is on (the UI task's `Ui::screen_on`); on from boot, for the splash.
+static SCREEN_ON: AtomicBool = AtomicBool::new(true);
+
+/// The UI task reports the screen's state after each turn.
+pub fn set_screen_on(on: bool) {
+    SCREEN_ON.store(on, Ordering::Relaxed);
+}
+
+/// Whether the screen is on.
+pub fn screen_on() -> bool {
+    SCREEN_ON.load(Ordering::Relaxed)
+}
+
+/// The CPU clock of the T-Deck image, chosen at build time with `EM_TDECK_CPU_MHZ` (80, 160 or
+/// 240; see [`crate::pure::tdeck_power::cpu_mhz`]). Every other image runs at the chip's
+/// maximum.
+pub const CPU_CLOCK: esp_hal::clock::CpuClock =
+    match crate::pure::tdeck_power::cpu_mhz(option_env!("EM_TDECK_CPU_MHZ")) {
+        80 => esp_hal::clock::CpuClock::_80MHz,
+        160 => esp_hal::clock::CpuClock::_160MHz,
+        _ => esp_hal::clock::CpuClock::_240MHz,
+    };
 
 /// Raised by the display task once the first frame (the boot splash) is lit, or once it gave up
 /// on the panel.
@@ -256,4 +288,6 @@ pub fn start(spawner: Spawner) {
         Ok(t) => spawner.spawn(t),
         Err(e) => error!("cannot spawn the battery task: {e:?}"),
     }
+    #[cfg(feature = "lua-apps")]
+    apps::init();
 }

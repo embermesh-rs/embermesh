@@ -741,12 +741,13 @@ const ESP_BASE: u32 = 0x10000;
 /// Raised from 1249 to 1250 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 1,279,696 bytes keyed against 1,278,704 before (+992), the RAK3112 companion.
-/// Raised from 1,250 to 1,252 KiB for the radio preset checks (each radio's own frequency range,
-/// transmit kept off after a refused preset): `rak3112_companion` 1,281,296 bytes keyed
-/// against 1,279,760.
-/// Raised from 1252 to 1257 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
-/// the limits on forwards added up: `rak3112_companion` 1,285,840 bytes keyed
-/// against 1,280,640.
+/// Raised from 1250 to 1251 KiB for the contact dump that waits for room in the TCP queue (the
+/// room check through the link fan-out, the wake when the queue drains): the XIAO's 1,280,032
+/// bytes keyed against 1,279,680 before (+352), the RAK3112's 1,280,128 against 1,279,760 (+368).
+/// Raised from 1,251 to 1,253 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `rak3112_companion` 1,282,192 bytes keyed.
+/// Raised from 1253 to 1257 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
+/// forwards and the radio settings retry: `rak3112_companion` 1,286,800 bytes keyed.
 const ESP_COMPANION_TARGET: u32 = 1257;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
@@ -758,14 +759,12 @@ const ESP_COMPANION_TARGET: u32 = 1257;
 /// against 1,247,280 before (CI stand-in key; that was already 48 bytes over 1218 KiB).
 /// Raised from 1219 to 1220 KiB for the mesh time sync's vouch cutoff and the advert hold's end:
 /// 1,248,288 bytes keyed against 1,247,904 before both (+272, then +112).
-/// Raised from 1,220 to 1,222 KiB for the radio preset checks (each radio's own frequency range,
-/// transmit kept off after a refused preset): `heltec_v3_companion` 1,250,528 bytes keyed
-/// against 1,249,232.
-/// Raised from 1222 to 1226 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
-/// the limits on forwards added up: `heltec_v3_companion` 1,255,984 bytes keyed
-/// against 1,250,800.
-/// Raised from 1226 to 1227 KiB because the merge with the radio settings retry takes more than
-/// the sum of both: `heltec_v3_companion` 1,255,984 bytes keyed.
+/// Raised from 1220 to 1221 KiB for the contact dump's own room check through the link fan-out:
+/// 1,249,296 bytes keyed against 1,249,232 before (+64).
+/// Raised from 1,221 to 1,222 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `heltec_v3_companion` 1,251,136 bytes keyed.
+/// Raised from 1222 to 1227 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
+/// forwards and the radio settings retry: `heltec_v3_companion` 1,256,272 bytes keyed.
 const HELTEC_V3_COMPANION_TARGET: u32 = 1227;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
@@ -773,12 +772,12 @@ const HELTEC_V3_COMPANION_TARGET: u32 = 1227;
 /// Raised from 1213 to 1214 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 1,242,848 bytes keyed against 1,241,888 before (+960).
-/// Raised from 1,214 to 1,216 KiB for the radio preset checks (each radio's own frequency range,
-/// transmit kept off after a refused preset): `heltec_v4_companion` 1,244,512 bytes keyed
-/// against 1,242,928.
-/// Raised from 1216 to 1221 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
-/// the limits on forwards added up: `heltec_v4_companion` 1,249,792 bytes keyed
-/// against 1,244,592.
+/// Raised from 1214 to 1215 KiB for switching between an app and typed commands on a port without
+/// DTR: 1,243,392 bytes keyed against 1,242,992 before (+400).
+/// Raised from 1,215 to 1,216 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `heltec_v4_companion` 1,245,072 bytes keyed.
+/// Raised from 1216 to 1221 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
+/// forwards and the radio settings retry: `heltec_v4_companion` 1,250,000 bytes keyed.
 const HELTEC_V4_COMPANION_TARGET: u32 = 1221;
 /// Warn target (KiB) of the Heltec V4-R8 companion: the XIAO's companion (BLE, the OTA hotspot and
 /// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
@@ -791,12 +790,12 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1221;
 /// Raised from 1255 to 1256 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 1,285,296 bytes keyed against 1,284,288 before (+1008).
-/// Raised from 1,256 to 1,257 KiB for the radio preset checks (each radio's own frequency range,
-/// transmit kept off after a refused preset): `heltec_v4r8_companion` 1,286,848 bytes keyed
-/// against 1,285,392.
-/// Raised from 1257 to 1262 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
-/// the limits on forwards added up: `heltec_v4r8_companion` 1,291,392 bytes keyed
-/// against 1,286,176.
+/// Raised from 1256 to 1257 KiB for switching between an app and typed commands on a port without
+/// DTR: 1,286,160 bytes keyed against 1,285,728 before (+432).
+/// Raised from 1,257 to 1,258 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `heltec_v4r8_companion` 1,287,744 bytes keyed.
+/// Raised from 1258 to 1262 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
+/// forwards and the radio settings retry: `heltec_v4r8_companion` 1,292,384 bytes keyed.
 const HELTEC_V4R8_COMPANION_TARGET: u32 = 1262;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
 /// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
@@ -1190,16 +1189,26 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 890;
 /// bytes against 2,146,848 after the port, 1,200 bytes, rounded up to the next KiB.
 /// Raised from 2098 to 2099 KiB for the retained clock marking a GPS time not vouched for across a warm reset: 2,148,496 bytes keyed
 /// against 2,148,144 before (+352).
-/// Raised from 2099 to 2100 KiB for `wifi.keyexport` (the opt-in for the key
+/// Raised from 2099 to 2105 KiB for the power saving (GPS standby, checked for silence and sent
+/// again if needed; touch controller sleep with a checked wake; slower keyboard reads with the
+/// screen off; the USB power display): 2,154,848 bytes keyed against 2,149,904 before, built at the
+/// same path (+4,944; the image was already over the old target). The size depends on the path of
+/// the checkout: the same source gave 2,154,336 to 2,154,848 bytes at three paths.
+/// Raised from 2105 to 2106 KiB for the battery display following a USB plug within about 2 s
+/// (faster readings with the screen on, timed settling, a hold on what is published), retried
+/// keyboard light and touch sleep commands and a GPS probe at the switch-on: 2,155,408 bytes
+/// keyed against 2,154,336 before, built at the same path (+1,072); 2,155,824 at another path.
+/// Raised from 2106 to 2107 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 2,150,240 bytes keyed against 2,149,232 before (+1008).
-/// Raised from 2,100 to 2,103 KiB for the radio preset checks (each radio's own frequency range,
-/// transmit kept off after a refused preset): `lilygo_tdeck_companion` 2,152,528 bytes keyed
-/// against 2,150,352.
-/// Raised from 2103 to 2108 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
-/// the limits on forwards added up: `lilygo_tdeck_companion` 2,157,584 bytes keyed
-/// against 2,152,192.
-const ESP_TDECK_TARGET: u32 = 2108;
+/// Raised from 2107 to 2108 KiB for the contact dump's own room check through the link fan-out:
+/// 2,150,432 bytes keyed against 2,150,352 before (+80).
+/// Raised from 2,108 to 2,110 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `lilygo_tdeck_companion` 2,153,040 bytes keyed.
+/// Raised from 2110 to 2113 KiB for the read cache under littlefs and the one-mount scans of a save
+/// (`em-app/lfs-cache`), which cut the main thread's stall from about 0.45 s to 0.1 s:
+/// 2,153,888 bytes keyed against 2,150,240 before (+3,648).
+const ESP_TDECK_TARGET: u32 = 2113;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration
@@ -1213,12 +1222,12 @@ const ESP_TDECK_TARGET: u32 = 2108;
 /// Raised from 1262 to 1263 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 1,292,608 bytes keyed against 1,291,600 before (+1008).
-/// Raised from 1,263 to 1,265 KiB for the radio preset checks (each radio's own frequency range,
-/// transmit kept off after a refused preset): `lilygo_tbeam_1w_companion` 1,294,432 bytes keyed
-/// against 1,292,672.
-/// Raised from 1265 to 1270 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
-/// the limits on forwards added up: `lilygo_tbeam_1w_companion` 1,299,280 bytes keyed
-/// against 1,293,936.
+/// Raised from 1263 to 1264 KiB for switching between an app and typed commands on a port without
+/// DTR: 1,293,488 bytes keyed against 1,293,024 before (+464).
+/// Raised from 1,264 to 1,265 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `lilygo_tbeam_1w_companion` 1,295,232 bytes keyed.
+/// Raised from 1265 to 1270 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
+/// forwards and the radio settings retry: `lilygo_tbeam_1w_companion` 1,300,032 bytes keyed.
 const TBEAM_1W_COMPANION_TARGET: u32 = 1270;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.

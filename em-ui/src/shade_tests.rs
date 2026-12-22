@@ -660,6 +660,7 @@ fn the_status_line_follows_the_battery_and_bluetooth() {
         mv: 3500,
         percent: 12,
         charging: Some(false),
+        source: BatterySource::Cell,
     });
     n.status.ble.connected = false;
     n.touch_status();

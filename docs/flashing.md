@@ -659,7 +659,8 @@ cargo xtask flash m3 repeater --serial <SERIAL>
 - **Stock bootloader.** Its drive is labelled `ELECROWBOOT`. The board id it reports is not known,
   so `flash` and `backup` refuse it until you add `--allow-unknown-bootloader`. Check the board and
   `--serial` first. `flash --foreign` does not take that option: install the OTAFIX bootloader
-  (below) before you use it. Please send us its `INFO_UF2.TXT` (from the drive) in your test report.
+  (below) before you use it. Take a backup first and restore the data afterwards, as in
+  [ota.md](ota.md#nrf52840-boards-ble-dfu): the install can damage the node's data. Please send us its `INFO_UF2.TXT` (from the drive) in your test report.
   Its USB name is not known either, so `flash` may not find its drive (it looks for
   `/dev/disk/by-id/usb-Adafruit_nRF_UF2_*`). Then stop, and report the name the drive does have.
 - **Waking from power-off.** The OTAFIX source says its button pins are reversed from the stock

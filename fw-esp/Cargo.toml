@@ -734,6 +734,8 @@ tdeck-ui = [
     "psram",
     "em-app/ui",
     "em-app/sd",
+    # A settings save reads the flash thousands of times without it; the cache is on the PSRAM.
+    "em-app/lfs-cache",
     "dep:em-ui",
     "dep:em-sdstore",
     "dep:em-age",
@@ -824,6 +826,15 @@ settings-probe = ["tdeck-ui", "verbose-logs"]
 # per-window secret: this is what makes the image bench only); `bench panic` panics, so the
 # bench can make a new image fail its boots and roll back.
 ota-bench = ["handheld-ota", "verbose-logs"]
+# Lua apps on the T-Deck (`tdeck::apps`): one app at a time from memory, on a thread that can always
+# be deleted, with the WiFi off. In no image for use yet: users cannot open an app before there are
+# permissions and loading from the card, so only `lua-bench` turns it on.
+lua-apps = ["handheld-ota", "dep:em-lua", "em-ui/apps"]
+# Bench only, never in an image for use (built only by `cargo xtask build lilygo-tdeck companion
+# --lua-bench`, as `lilygo_tdeck_companion-lua-bench`; never in `build all`, a release or a signed
+# image; marks the image a bench image, which `cargo xtask sign` refuses): `lua ...` lines on the
+# USB console open built-in test apps, hostile ones among them (`tdeck::app_bench`).
+lua-bench = ["lua-apps", "verbose-logs"]
 # `radio_test_esp` only (needs `EM_TEST_RADIO`): the dev radio bring-up image. Never in a node image.
 radio-test = []
 # `ota_test_esp` only (needs EM_OTA_TEST_PKG_A and EM_OTA_TEST_PKG_B). Never in a node image.
@@ -833,6 +844,8 @@ ota-test = []
 em-app = { path = "../em-app", features = ["ble", "serial"] }
 # Feature `tdeck-ui`: the T-Deck's on-device UI.
 em-ui = { path = "../em-ui", optional = true }
+# Feature `lua-apps`: the Lua interpreter (C, built with the Espressif GCC).
+em-lua = { path = "../em-lua", optional = true }
 # Feature `tdeck-ui`: the microSD card store (format, journal, snapshots, backup export) and the
 # age writer for its backups.
 em-sdstore = { path = "../em-sdstore", optional = true }

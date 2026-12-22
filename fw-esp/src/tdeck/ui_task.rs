@@ -55,20 +55,21 @@ use crate::chip::shared_spi::{DisplaySpi, STRIP_BYTES, STRIP_PIXELS as BUS_STRIP
 /// The node the UI drives: the role's UI bridge, with the update controller's flow on the
 /// handheld build.
 #[cfg(feature = "handheld-ota")]
-type Node = em_ui::update_node::WithUpdate<em_app::ui_bridge::UiHandle, super::update::TdeckUpdate>;
+pub(super) type Node =
+    em_ui::update_node::WithUpdate<em_app::ui_bridge::UiHandle, super::update::TdeckUpdate>;
 /// The node the UI drives: the role's UI bridge.
 #[cfg(not(feature = "handheld-ota"))]
-type Node = UiHandle;
+pub(super) type Node = UiHandle;
 
 /// The update flow wants a read every second (see `TdeckUpdate::wants_poll`).
 #[cfg(all(feature = "handheld-ota", not(feature = "ui-stress")))]
-fn update_poll(ui: &Ui, node: &Node) -> bool {
+pub(super) fn update_poll(ui: &Ui, node: &Node) -> bool {
     ui.fw_sheet_open() || node.port.wants_poll()
 }
 
 /// No update flow without `handheld-ota`.
 #[cfg(not(any(feature = "handheld-ota", feature = "ui-stress")))]
-fn update_poll(_ui: &Ui, _node: &Node) -> bool {
+pub(super) fn update_poll(_ui: &Ui, _node: &Node) -> bool {
     false
 }
 
@@ -96,7 +97,7 @@ impl core::fmt::Debug for DisplayParts {
 }
 
 /// The millisecond clock the UI runs on (wraps after 49 days, as the UI expects).
-fn now_ms() -> u32 {
+pub(super) fn now_ms() -> u32 {
     Instant::now().as_millis() as u32
 }
 
@@ -119,7 +120,7 @@ fn render(ui: &Ui, r: Rect, buf: &mut DmaTxBuf) {
 
 /// How the strips of a frame are paced.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Pace {
+pub(super) enum Pace {
     /// Yield to the other tasks between strips (normal drawing).
     Yield,
     /// No yield between strips: the whole frame goes out in one run (about 70 ms for the full
@@ -132,7 +133,7 @@ enum Pace {
 
 /// Draws the rectangles of `dirty`, strip by strip: each is rendered with the bus free, then sent.
 /// Returns the buffer and the number of strips that failed to send.
-async fn paint(
+pub(super) async fn paint(
     lcd: &mut St7789,
     ui: &Ui,
     mut buf: DmaTxBuf,
@@ -160,7 +161,7 @@ async fn paint(
 
 /// Reads the node into the UI once the bridge is ready; before that only runs the UI's timers
 /// (the splash must not show the empty node the bridge reports until its first exchange).
-fn sync_or_tick(ui: &mut Ui, node: &mut Node, bridge: &UiBridge, now: u32) {
+pub(super) fn sync_or_tick(ui: &mut Ui, node: &mut Node, bridge: &UiBridge, now: u32) {
     if bridge.is_ready() {
         ui.sync(node, now);
     } else {
@@ -228,10 +229,17 @@ pub async fn ui_task(parts: DisplayParts) {
 /// The UI loop of the images for use: draws only what changed, and nothing with the screen off.
 #[cfg(not(feature = "ui-stress"))]
 mod normal {
+    #[cfg(feature = "lua-apps")]
+    use embassy_futures::select::select;
     use embassy_futures::select::{Either3, select3};
     use embassy_time::Timer;
 
+    #[cfg(feature = "lua-apps")]
+    use super::super::app_screen;
     use super::*;
+    #[cfg(feature = "lua-apps")]
+    use crate::pure::app_view::{RETRY_MS, Retry, UiPanel};
+    use crate::pure::tdeck_power::is_dark_touch;
 
     /// The longest wait without a deadline.
     const IDLE_MS: u32 = 60_000;
@@ -253,6 +261,23 @@ mod normal {
             None
         };
 
+    /// Hands one input event to the UI, except a touch from before the screen went dark.
+    fn take_input(ui: &mut Ui, node: &mut Node, ev: em_ui::InputEvent) {
+        if is_dark_touch(&ev, ui.screen_on()) {
+            return;
+        }
+        super::super::note_input();
+        #[cfg(feature = "lua-bench")]
+        let (ignored, key) = (ui.ignored_after_app(), ev);
+        ui.input(ev, node, now_ms());
+        #[cfg(feature = "lua-bench")]
+        if ui.ignored_after_app() == ignored {
+            super::super::app_bench::to_ui(&key);
+        } else {
+            super::super::app_bench::dropped([key]);
+        }
+    }
+
     pub(super) async fn run(
         lcd: &mut St7789,
         ui: &mut Ui,
@@ -267,7 +292,22 @@ mod normal {
         let mut slept_at: Option<u32> = None;
         #[cfg(feature = "settings-probe")]
         let mut settings_probe = super::probe::Probe::new();
+        #[cfg(feature = "lua-apps")]
+        let mut panel = UiPanel::default();
         loop {
+            // An app has the screen until it is closed. Then the UI is painted before anything else:
+            // nobody may act on a picture that is not the UI's any more.
+            #[cfg(feature = "lua-apps")]
+            let turned;
+            #[cfg(feature = "lua-apps")]
+            {
+                (strips, turned) =
+                    app_screen::turn(lcd, ui, node, strips, backlight, &mut panel.light).await;
+            }
+            #[cfg(feature = "lua-apps")]
+            let repaint = turned.repaint();
+            #[cfg(not(feature = "lua-apps"))]
+            let repaint = false;
             // The update bench: the console's WiFi save, and what the UI shows for `ui state`.
             #[cfg(feature = "ota-bench")]
             super::super::ota_bench::ui_turn(ui, node);
@@ -329,31 +369,41 @@ mod normal {
             } else {
                 wait_ms
             };
-            match select3(
-                INPUT.receive(),
-                UI_BRIDGE.changed(),
-                Timer::after_millis(u64::from(wait_ms)),
-            )
-            .await
-            {
-                Either3::First(ev) => {
-                    super::super::note_input();
-                    ui.input(ev, node, now_ms());
-                }
-                Either3::Second(()) => sync_or_tick(ui, node, &UI_BRIDGE, now_ms()),
-                Either3::Third(()) => {
-                    ui.tick(node, now_ms());
-                    // Reads the update view (and so runs the controller's timeout).
-                    if polling {
-                        sync_or_tick(ui, node, &UI_BRIDGE, now_ms());
+            // What failed is tried again: to wake the panel, to light it, to paint.
+            #[cfg(feature = "lua-apps")]
+            let wait_ms = if !ui.screen_on() {
+                wait_ms
+            } else if lcd.is_asleep() {
+                wait_ms.min(RETRY_MS)
+            } else {
+                panel.left(now_ms()).map_or(wait_ms, |ms| wait_ms.min(ms))
+            };
+            let timer = Timer::after_millis(u64::from(wait_ms));
+            #[cfg(feature = "lua-apps")]
+            let timer = select(timer, super::super::apps::wake());
+            if !repaint {
+                match select3(INPUT.receive(), UI_BRIDGE.changed(), timer).await {
+                    Either3::First(ev) => take_input(ui, node, ev),
+                    Either3::Second(()) => sync_or_tick(ui, node, &UI_BRIDGE, now_ms()),
+                    Either3::Third(_) => {
+                        ui.tick(node, now_ms());
+                        // Reads the update view (and so runs the controller's timeout).
+                        if polling {
+                            sync_or_tick(ui, node, &UI_BRIDGE, now_ms());
+                        }
                     }
                 }
-            }
-            while let Ok(ev) = INPUT.try_receive() {
-                super::super::note_input();
-                ui.input(ev, node, now_ms());
+                while let Ok(ev) = INPUT.try_receive() {
+                    take_input(ui, node, ev);
+                }
             }
             let dirty = ui.take_dirty();
+            #[cfg(feature = "lua-apps")]
+            let dirty = if panel.paint_due(now_ms()) {
+                DirtyList::full()
+            } else {
+                dirty
+            };
             if ui.screen_on() {
                 // Paint first, then light: a screen that wakes shows the new picture, not the
                 // one from before it went dark.
@@ -373,6 +423,11 @@ mod normal {
                     if failed > 0 {
                         log::warn!("ui: {failed} strips failed to send");
                     }
+                    #[cfg(feature = "lua-apps")]
+                    {
+                        let whole = dirty.pixels() == Rect::SCREEN.area();
+                        panel.painted(whole, failed == 0, now_ms());
+                    }
                     // Bench builds: the frame times, all of them in the first minute after the
                     // boot (the card's free-space count runs then) and the slow ones after it.
                     #[cfg(feature = "verbose-logs")]
@@ -391,12 +446,29 @@ mod normal {
                 if waking {
                     match lcd.display_on().await {
                         Ok(()) => info!("ui: panel on (SLPOUT, full frame, DISPON)"),
-                        Err(e) => log::warn!("ui: panel did not turn on: {e:?}"),
+                        Err(e) => {
+                            log::warn!("ui: panel did not turn on: {e:?}");
+                            #[cfg(feature = "lua-apps")]
+                            panel.light.tried(false, now_ms());
+                        }
                     }
+                }
+                #[cfg(feature = "lua-apps")]
+                if panel.light.due(now_ms()) {
+                    let lit = lcd.display_on().await;
+                    panel.light.tried(lit.is_ok(), now_ms());
+                    info!("ui: panel on: {lit:?}");
                 }
                 backlight.set_pct(UI_BRIDGE.backlight_pct());
             } else {
+                // Before the panel's sleep, which waits: the input task then stops reading touches
+                // for a screen that is dark already.
+                super::super::set_screen_on(false);
                 backlight.off();
+                #[cfg(feature = "lua-apps")]
+                {
+                    panel.light = Retry::default();
+                }
                 // Fully off: the panel's own drivers too, not only the backlight.
                 if !lcd.is_asleep() {
                     match lcd.sleep().await {
@@ -408,6 +480,9 @@ mod normal {
                     }
                 }
             }
+            // The input task follows the screen (touch sleep, slower polls, keyboard light); a
+            // screen that comes on counts once it is drawn.
+            super::super::set_screen_on(ui.screen_on());
             // The passphrase page just closed (and the screen behind it was drawn, if on): no
             // passphrase pixels may stay in the strip buffer.
             let open = ui.passphrase_open();
@@ -417,6 +492,16 @@ mod normal {
             pass_open = open;
             if ui.screen_on() {
                 splash_was_open = ui.splash_open();
+            }
+            #[cfg(feature = "lua-apps")]
+            {
+                // Pressed before the UI could be seen again: meant for the app.
+                if turned.discard() {
+                    app_screen::discard_input();
+                }
+                if ui.screen_on() && !lcd.is_asleep() && panel.seen() {
+                    ui.seen_after_app(now_ms());
+                }
             }
         }
     }

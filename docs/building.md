@@ -219,14 +219,17 @@ A GPS module fitted to the T-Deck (an NMEA module on UART1: GPIO43 to the module
 from its TX, as upstream MeshCore wires it) works like the GPS of the T1 and the T-Echo: the same
 `gps` commands, prefs and duty cycle, the GPS clock, the position in telemetry for a requester
 with the location permission, and in adverts only as `gps advert` (`advert.loc`) allows (`none`
-by default). The receiver is off until `gps on` (or the app's GPS switch). At the first switch-on
-the firmware listens at 38400, 115200 and 9600 baud in turn and keeps the first speed that brings
-NMEA until the next restart; if none does, it tries once more at the next switch-on, then counts
-the module as not fitted until a restart (no more probing at each wake). It asks the module for
+by default). The receiver is off until `gps on` (or the app's GPS switch). At every start, also
+with the GPS off, the firmware listens at 38400, 115200 and 9600 baud in turn and keeps the first
+speed that brings NMEA until the next restart; if none does, it tries once more, and again when the
+GPS is switched on. If nothing is heard then either, the GPS counts as not found until a restart.
+The start takes about 4 s with a module and 9 s without; a `gps on` in that time applies when it is
+done. It asks the module for
 its version once (MediaTek, CASIC, Quectel and u-blox queries, none of which changes a setting)
 and logs the identification replies (`TXT` sentences and the version replies); of any other
-proprietary sentence it logs only the name, never the fields, which can hold a position. The T-Deck has no GPS supply switch: the module
-runs whenever the board is on, and `gps off` only stops reading it. Settings, Device shows the
+proprietary sentence it logs only the name, never the fields, which can hold a position. The T-Deck has no GPS supply switch. With `gps off`, and between
+the fixes of the duty cycle, a u-blox module is put into its software standby and checked to have
+gone silent; any other module keeps running and is only no longer read. Settings, Device shows the
 GPS state and the last position. `VERBOSE=1 cargo xtask build lilygo-tdeck companion` builds it
 with every log record and its USB as a console (BLE only for the app); it also shows a test
 picture at boot and logs the display's redraw timings. `cargo xtask build lilygo-tdeck bringup`
@@ -365,6 +368,7 @@ Set these as environment variables or arguments:
 | `VERBOSE=1 cargo xtask build all` | Release images with every log record compiled in and the DEBUG level at run time (feature `verbose-logs`). For a companion with full logs. |
 | `UF2CONV=/path/to/uf2conv.py` | Where `uf2conv.py` is. Default: `vendor/meshcore/uf2conv.py`. |
 | `EM_OTA_PUBKEY=<64 hex digits>` | The OTA public key to build into the ESP32-S3 images. Set: a release build that takes only packages signed by the matching key. Unset or empty: a dev build that accepts unsigned packages. An all-zero or invalid key stops the build. Only the ESP32-S3 build sees it. See [OTA packages](#ota-packages). |
+| `EM_TDECK_CPU_MHZ=80\|160\|240` | The LilyGo T-Deck's CPU clock in MHz. Unset: 240, the chip's maximum. 160 saves power, but a full-screen redraw takes about 100 ms instead of 78 ms and the signature checks are 1.5 times slower; 80 is slower again. Any other value stops the build. Only the T-Deck image sees it. |
 | `SOURCE_DATE_EPOCH=<unix seconds>` | Fix the build date, for a reproducible build. |
 | `--bringup` | With `build all`, also build the dev-only `bringup` image (XIAO layout). Never shipped. |
 | `--p256-selftest` | Also build `p256_selftest`, which runs the P-256 known-answer test on a Heltec T1. Never shipped. |
@@ -515,6 +519,8 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `handheld-hotspot` | `handheld-ota` with a live WPA2 hotspot for the upload page (a fresh key per window), next to BLE and without a reboot; opened from the device's update app or by a local `start ota` (USB console or the app's command line, never a mesh contact). | `lilygo_tdeck_companion` (released, marked untested) |
 | `ui-stress` | Bench only: the T-Deck UI redraws the whole screen without pause and walks through its screens. Includes `tdeck-ui`, `dev-stats`, `verbose-logs` and `sd-bench`. | never |
 | `sd-bench` | Bench only: the T-Deck card store logs every backup passphrase and can hex-dump or delete a backup from the USB console. | never (part of `ui-stress`) |
+| `lua-apps` | Lua apps on the T-Deck ([Lua apps on the T-Deck](develop/lua-apps.md)). Includes `handheld-ota`. Marks the image a bench image, because users cannot choose an app and its permissions yet. | never |
+| `lua-bench` | Bench only: `lua-apps` with a USB console that opens built-in test apps, hostile ones among them (`cargo xtask build lilygo-tdeck companion --lua-bench`). | never |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
 | `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`, with the upload page on the station. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
 | `ota` | WiFi OTA updates: the upload page, the signed-package checks and the slot writer. Not for an image by itself. | every image with `ota-ap` or `wifi` |

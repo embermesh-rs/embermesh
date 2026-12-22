@@ -36,6 +36,8 @@
 //! | `bench panic` | panics (a new image that fails its boots rolls back) |
 //! | `bench wrong <n>` | counts `n` wrong web codes from `n` made-up addresses (the window's total limit on a one-host bench) |
 //!
+//! With `lua-bench` (bench only), `lua ...` lines drive the test apps (`super::app_bench`).
+//!
 //! The passphrase of a backup is shown on the screen only (and logged in the `sd-bench` build).
 
 use core::fmt::Write as _;
@@ -168,6 +170,12 @@ impl SdConsole {
             self.creds = Creds::Url;
             self.creds_at = embassy_time::Instant::now();
             self.reply(b"OK send the URL, then the SHA-256 (or an empty line), one line each");
+            return;
+        }
+        #[cfg(feature = "lua-bench")]
+        if let Some(cmd) = line.strip_prefix(b"lua ") {
+            let r = super::app_bench::command(core::str::from_utf8(cmd).unwrap_or(""));
+            self.reply(r.as_bytes());
             return;
         }
         if let Some(cmd) = line.strip_prefix(b"sd ") {

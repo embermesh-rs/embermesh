@@ -7,6 +7,8 @@ use littlefs2::driver::Storage as LfsStorage;
 use littlefs2::fs::{Config, Filesystem};
 use littlefs2::io::Error as LfsError;
 
+#[cfg(feature = "lfs-cache")]
+use super::block_cache::{BlockCache, Memo};
 use super::device::{BlockDevice, FlashFault};
 use super::superblock;
 
@@ -30,6 +32,8 @@ pub enum Probe {
 pub(crate) struct Adapter<'a, D: BlockDevice> {
     dev: &'a mut D,
     writable: bool,
+    #[cfg(feature = "lfs-cache")]
+    cache: &'a mut BlockCache,
 }
 
 impl<D: BlockDevice> LfsStorage for Adapter<'_, D> {
@@ -43,6 +47,9 @@ impl<D: BlockDevice> LfsStorage for Adapter<'_, D> {
 
     fn read(&mut self, off: usize, buf: &mut [u8]) -> littlefs2::io::Result<usize> {
         let off = u32::try_from(off).map_err(|_| LfsError::INVALID)?;
+        #[cfg(feature = "lfs-cache")]
+        self.cache.read(self.dev, off, buf).map_err(io)?;
+        #[cfg(not(feature = "lfs-cache"))]
         self.dev.read(off, buf).map_err(io)?;
         Ok(buf.len())
     }
@@ -51,6 +58,8 @@ impl<D: BlockDevice> LfsStorage for Adapter<'_, D> {
         if !self.writable {
             return Err(LfsError::IO);
         }
+        #[cfg(feature = "lfs-cache")]
+        self.cache.programming::<D>(off, data.len());
         let off = u32::try_from(off).map_err(|_| LfsError::INVALID)?;
         self.dev.write(off, data).map_err(io)?;
         Ok(data.len())
@@ -60,6 +69,8 @@ impl<D: BlockDevice> LfsStorage for Adapter<'_, D> {
         if !self.writable {
             return Err(LfsError::IO);
         }
+        #[cfg(feature = "lfs-cache")]
+        self.cache.erasing::<D>(off, len);
         let off = u32::try_from(off).map_err(|_| LfsError::INVALID)?;
         let len32 = u32::try_from(len).map_err(|_| LfsError::INVALID)?;
         self.dev.erase(off, len32).map_err(io)?;
@@ -94,6 +105,11 @@ pub(crate) fn store_error(e: LfsError) -> StoreError {
 pub struct Volume<D: BlockDevice> {
     dev: D,
     writable: bool,
+    /// Kept across mounts. Everything that changes the device past the [`Adapter`] must clear it.
+    #[cfg(feature = "lfs-cache")]
+    cache: BlockCache,
+    #[cfg(feature = "lfs-cache")]
+    free: Memo<usize>,
 }
 
 impl<D: BlockDevice> Volume<D> {
@@ -106,7 +122,28 @@ impl<D: BlockDevice> Volume<D> {
         Self {
             dev,
             writable: false,
+            #[cfg(feature = "lfs-cache")]
+            cache: BlockCache::new(),
+            #[cfg(feature = "lfs-cache")]
+            free: Memo::new(),
         }
+    }
+
+    /// The read cache, whose change count dates a [`Memo`].
+    #[cfg(feature = "lfs-cache")]
+    pub(super) fn cache(&self) -> &BlockCache {
+        &self.cache
+    }
+
+    /// Free blocks; the volume is scanned only if something changed it since the last time.
+    #[cfg(feature = "lfs-cache")]
+    pub(super) fn free_blocks(&mut self) -> littlefs2::io::Result<usize> {
+        if let Some(n) = self.free.get(&self.cache) {
+            return Ok(n);
+        }
+        let n = self.with_fs(|fs| fs.available_blocks())?;
+        self.free.set(&self.cache, n);
+        Ok(n)
     }
 
     /// The device back.
@@ -121,6 +158,9 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The device, mutable (host tests inject faults; firmware powers the flash down).
     pub fn device_mut(&mut self) -> &mut D {
+        // The caller may write through it.
+        #[cfg(feature = "lfs-cache")]
+        self.cache.clear();
         &mut self.dev
     }
 
@@ -189,6 +229,9 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     fn wipe_and_format(&mut self, version: u32) -> Result<(), StoreError> {
+        // The erases below do not go through the adapter.
+        #[cfg(feature = "lfs-cache")]
+        self.cache.clear();
         let mut buf = [0u8; 64];
         for block in 0..D::BLOCK_COUNT {
             let off = u32::try_from(block * D::BLOCK_SIZE).map_err(|_| StoreError::Io)?;
@@ -211,6 +254,8 @@ impl<D: BlockDevice> Volume<D> {
         let mut ad = Adapter {
             dev: &mut self.dev,
             writable: true,
+            #[cfg(feature = "lfs-cache")]
+            cache: &mut self.cache,
         };
         Filesystem::format_with_config(&mut ad, cfg).map_err(store_error)?;
         self.mount_as(true, |_| Ok(())).map_err(store_error)
@@ -238,6 +283,8 @@ impl<D: BlockDevice> Volume<D> {
         let mut ad = Adapter {
             dev: &mut self.dev,
             writable,
+            #[cfg(feature = "lfs-cache")]
+            cache: &mut self.cache,
         };
         let mut cfg = Config::default();
         let mut b0 = [0u8; 64];
@@ -249,7 +296,24 @@ impl<D: BlockDevice> Volume<D> {
         {
             cfg.disk_version = v;
         }
-        Filesystem::mount_and_then_with_config(&mut ad, cfg, f)
+        #[cfg(not(feature = "lfs-cache"))]
+        return Filesystem::mount_and_then_with_config(&mut ad, cfg, f);
+        #[cfg(feature = "lfs-cache")]
+        {
+            let mut mounted = false;
+            let r = Filesystem::mount_and_then_with_config(&mut ad, cfg, |fs| {
+                mounted = true;
+                f(fs)
+            });
+            // A block misread once must not stay: the next mount reads the flash again. Other
+            // errors of `f` (a missing file, no space) say nothing about the blocks held.
+            if let Err(e) = &r
+                && (!mounted || *e == LfsError::CORRUPTION)
+            {
+                self.cache.clear();
+            }
+            r
+        }
     }
 
     /// The on-disk version of the volume, if its superblock can be read.

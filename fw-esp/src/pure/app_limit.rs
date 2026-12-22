@@ -1,0 +1,141 @@
+//! How long an app has been at one thing, without the time the main thread took from it.
+//!
+//! An app runs only while the main thread is idle, and that thread can be busy for seconds (the
+//! microSD card). So the firmware adds up the main thread's time in a [`Meter`], notes it when a
+//! function of the app starts ([`Turn`]), and counts only the rest for the app.
+
+/// The longest a function of the app may run without coming back, in its own time, ms.
+pub const OWN_MS: u64 = 5_000;
+/// The same by the clock, however busy the main thread was, ms.
+pub const CLOCK_MS: u64 = 60_000;
+
+/// Adds up the time the main thread is busy. All times are in microseconds since the start.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Meter {
+    total: u64,
+    /// When the stretch began that is not over yet.
+    since: Option<u64>,
+}
+
+impl Meter {
+    /// Nothing counted.
+    pub const fn new() -> Self {
+        Self {
+            total: 0,
+            since: None,
+        }
+    }
+
+    /// The thread has work. Within a stretch this changes nothing.
+    pub fn begin(&mut self, now: u64) {
+        self.since.get_or_insert(now);
+    }
+
+    /// The thread has none and will sleep.
+    pub fn end(&mut self, now: u64) {
+        self.total = self.busy(now);
+        self.since = None;
+    }
+
+    /// The time it was busy until now, with the stretch that is not over.
+    pub fn busy(&self, now: u64) -> u64 {
+        let open = self.since.map_or(0, |s| now.saturating_sub(s));
+        self.total.saturating_add(open)
+    }
+}
+
+/// A function of the app that runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Turn {
+    began: u64,
+    busy: u64,
+}
+
+impl Turn {
+    /// It starts now.
+    pub fn start(meter: &Meter, now: u64) -> Self {
+        Self {
+            began: now,
+            busy: meter.busy(now),
+        }
+    }
+
+    /// Whether it has run for too long.
+    pub fn overdue(&self, meter: &Meter, now: u64) -> bool {
+        let clock = now.saturating_sub(self.began);
+        let taken = meter.busy(now).saturating_sub(self.busy);
+        clock.saturating_sub(taken) > OWN_MS * 1000 || clock > CLOCK_MS * 1000
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: u64 = 1_000_000;
+
+    #[test]
+    fn an_app_that_has_the_chip_ends_after_five_seconds() {
+        let m = Meter::new();
+        let t = Turn::start(&m, 7 * S);
+        assert!(!t.overdue(&m, 12 * S));
+        assert!(t.overdue(&m, 12 * S + 1));
+        assert!(!t.overdue(&m, 0), "a clock that is behind");
+    }
+
+    #[test]
+    fn the_main_threads_time_does_not_count() {
+        let mut m = Meter::new();
+        m.begin(0);
+        m.end(3 * S);
+        let t = Turn::start(&m, 4 * S);
+        // Fifteen seconds of card work, looked at from within the work.
+        m.begin(5 * S);
+        m.begin(9 * S);
+        assert_eq!(m.busy(20 * S), 18 * S);
+        assert!(!t.overdue(&m, 20 * S));
+        m.end(20 * S);
+        m.end(21 * S);
+        assert_eq!(m.busy(30 * S), 18 * S);
+        // One second before the work, four after it.
+        assert!(!t.overdue(&m, 24 * S));
+        assert!(t.overdue(&m, 24 * S + 1));
+    }
+
+    #[test]
+    fn a_function_that_starts_within_the_work() {
+        let mut m = Meter::new();
+        m.begin(S);
+        let t = Turn::start(&m, 3 * S);
+        assert!(!t.overdue(&m, 13 * S));
+        m.end(13 * S);
+        assert!(!t.overdue(&m, 18 * S));
+        assert!(t.overdue(&m, 18 * S + 1));
+    }
+
+    #[test]
+    fn many_short_stretches_add_up() {
+        let mut m = Meter::new();
+        let t = Turn::start(&m, 0);
+        // Half of the time, in milliseconds.
+        for ms in 0..9_998 {
+            let now = ms * 1000;
+            if ms % 2 == 0 {
+                m.begin(now)
+            } else {
+                m.end(now)
+            }
+            assert!(!t.overdue(&m, now), "{ms}");
+        }
+        assert!(t.overdue(&m, 10_002 * 1000));
+    }
+
+    #[test]
+    fn a_count_that_is_wrong_does_not_switch_the_limit_off() {
+        let mut m = Meter::new();
+        let t = Turn::start(&m, 0);
+        m.begin(0);
+        assert!(!t.overdue(&m, 60 * S));
+        assert!(t.overdue(&m, 60 * S + 1));
+    }
+}

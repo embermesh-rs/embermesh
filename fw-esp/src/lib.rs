@@ -558,8 +558,8 @@ pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> 
     unsafe {
         chip::sysmem::paint_stack();
     }
-    let p =
-        esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
+    // The chip's maximum; the T-Deck's own choice there (`CPU_CLOCK`, at the end of the file).
+    let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CPU_CLOCK));
     let reset = boot::take_reset_info();
     let ota_mode = retained::take_ota_request();
     let ota_key_seed = retained::take_ota_key();
@@ -1334,7 +1334,12 @@ where
     // Repeated unclean boots: the fault console instead of the mesh.
     if em_app::fault::should_enter_fault_console(reset.consecutive_panics()) {
         if let Some(hw) = wired_hw {
-            wired::start(spawner, hw, UsbMode::Console);
+            wired::start(
+                spawner,
+                hw,
+                UsbMode::Console,
+                Ro::KIND == RoleKind::Companion,
+            );
         }
         fault_console(wdt::start(timg1), layout_ok, false).await;
     }
@@ -1342,7 +1347,12 @@ where
     // (3) The wired link in the role's mode. The watchdog runs from here on: the boot steps feed
     // it until the board task takes it over, gated on the mesh loop.
     if let Some(hw) = wired_hw {
-        wired::start(spawner, hw, link_mode(kind));
+        wired::start(
+            spawner,
+            hw,
+            link_mode(kind),
+            Ro::KIND == RoleKind::Companion,
+        );
     }
     let mut dog = wdt::start(timg1);
     // `fault-test` (bench only): panic until the fault console runs, to test it on hardware.
@@ -2170,12 +2180,34 @@ macro_rules! __firmware {
                 Box::leak(Box::write(Box::new_uninit(), BLANK))
             };
             $crate::start_scheduler_for(&mut early.chip, $kind);
+            #[cfg(not(feature = "lua-apps"))]
             EXECUTOR
                 .init($crate::reexport::esp_rtos::embassy::Executor::new())
                 .run(|spawner| match main_task(spawner, early, role) {
                     Ok(token) => spawner.spawn(token),
                     Err(_) => $crate::chip::boot::reboot(),
-                })
+                });
+            // The same, counting how long the main thread is busy.
+            #[cfg(feature = "lua-apps")]
+            EXECUTOR
+                .init($crate::reexport::esp_rtos::embassy::Executor::new())
+                .run_with_callbacks(
+                    |spawner| match main_task(spawner, early, role) {
+                        Ok(token) => spawner.spawn(token),
+                        Err(_) => $crate::chip::boot::reboot(),
+                    },
+                    $crate::tdeck::main_load::Hooks,
+                );
         }
     };
 }
+
+/// The CPU clock `early_init` sets: the chip's maximum (240 MHz), except on the T-Deck, whose
+/// build picks it ([`tdeck::CPU_CLOCK`]). esp-hal sets the clock only at init. A constant, not a
+/// function, so the other images compile exactly as before.
+#[cfg(not(feature = "tdeck-ui"))]
+const CPU_CLOCK: esp_hal::clock::CpuClock = esp_hal::clock::CpuClock::max();
+
+/// The CPU clock `early_init` sets: the T-Deck build's choice ([`tdeck::CPU_CLOCK`]).
+#[cfg(feature = "tdeck-ui")]
+const CPU_CLOCK: esp_hal::clock::CpuClock = tdeck::CPU_CLOCK;

@@ -159,7 +159,21 @@ pub struct Options {
     /// Bench only: add the `ota-bench` feature and write `<stem>-ota-bench` files. Set only for
     /// the T-Deck companion (see `cli`); [`features`] never adds it.
     pub ota_bench: bool,
+    /// Bench only: add the `lua-bench` feature and write `<stem>-lua-bench` files. Set only for
+    /// the T-Deck companion (see `cli`); [`features`] never adds it.
+    pub lua_bench: bool,
 }
+
+/// The file-name suffix of the T-Deck Lua bench image.
+pub const LUA_BENCH_SUFFIX: &str = "-lua-bench";
+/// Printed whenever the Lua bench image is built or flashed.
+pub const LUA_BENCH_WARNING: &str = "BENCH IMAGE (lua-bench): its USB console opens hostile \
+     test apps; \
+     never flash it to a node in use";
+
+/// Set to `true` for an image that runs Lua apps, and only there, since it changes the image: esp-rtos
+/// then also looks at the guard word at the end of a thread's stack each time it switches threads.
+const STACK_CHECK_ENV: &str = "ESP_RTOS_CONFIG_SW_TASK_OVERFLOW_DETECTION";
 
 /// The file-name suffix of the T-Deck update bench image.
 pub const OTA_BENCH_SUFFIX: &str = "-ota-bench";
@@ -857,7 +871,8 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
     let mut stem = img.stem(false);
     // The update bench reads its log on the console: it keeps every record, as with VERBOSE=1
     // (a plain companion compiles them out with `quiet-logs`).
-    let mut feats = features(img, false, opts.verbose || opts.ota_bench).join(",");
+    let mut feats =
+        features(img, false, opts.verbose || opts.ota_bench || opts.lua_bench).join(",");
     if opts.settings_probe {
         if img.board != Board::LilygoTdeck || img.role != Role::Companion {
             return Err(Error::from(format!(
@@ -880,6 +895,21 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
         stem.push_str(OTA_BENCH_SUFFIX);
         println!("    {OTA_BENCH_WARNING}");
     }
+    if opts.lua_bench {
+        if img.board != Board::LilygoTdeck
+            || img.role != Role::Companion
+            || opts.settings_probe
+            || opts.ota_bench
+        {
+            return Err(Error::from(format!(
+                "--lua-bench only exists for the LilyGo T-Deck companion image, alone, not {}",
+                img.bin
+            )));
+        }
+        feats.push_str(",lua-bench");
+        stem.push_str(LUA_BENCH_SUFFIX);
+        println!("    {LUA_BENCH_WARNING}");
+    }
     println!("==> {stem} (ESP32-S3, base {:#x})", img.base);
     let mut cargo = tools.command("cargo");
     cargo.args([
@@ -891,6 +921,9 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
         "--features",
         &feats,
     ]);
+    if opts.lua_bench {
+        cargo.env(STACK_CHECK_ENV, "true");
+    }
     run(&mut cargo)?;
 
     let elf_path = esp_elf_path(&tools.fw, img);
@@ -1507,6 +1540,8 @@ mod tests {
                         "dmg-test",
                         "settings-probe",
                         "ota-bench",
+                        "lua-bench",
+                        "lua-apps",
                     ] {
                         assert!(
                             !f.contains(&bad),

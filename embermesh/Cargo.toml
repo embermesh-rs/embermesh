@@ -64,6 +64,11 @@ pa-fan = []
 # images) stays out. The `gps.fence` and `gps.guard` keys of `prefs.json` are read, kept and
 # written either way. The unit tests always build it.
 gps-guard = []
+# Two scans of a save that a backend can answer in one mount of its volume instead of one per 64
+# bytes or per contact chunk (`Storage::file_equals`, `Storage::contacts_chunk_count`). The answers
+# are the same without it; only the T-Deck image, whose screen stands still meanwhile, takes the
+# extra code (through em-app's `lfs-cache`).
+one-mount-scans = []
 
 [dev-dependencies]
 # The unit tests always build `ui_tap`, which needs hkdf without the feature.

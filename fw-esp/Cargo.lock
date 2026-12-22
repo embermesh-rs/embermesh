@@ -997,6 +997,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "em-lua"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "heapless 0.9.4",
+]
+
+[[package]]
 name = "em-radio"
 version = "0.1.0"
 dependencies = [
@@ -2047,6 +2055,7 @@ dependencies = [
  "ed25519-dalek",
  "em-age",
  "em-app",
+ "em-lua",
  "em-radio",
  "em-sdstore",
  "em-ui",

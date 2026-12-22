@@ -55,10 +55,9 @@ illegal where you are, so it listens but does not transmit.
   dropped 30 minutes after it was due, the node's own packets never are, and forwards leave some
   places of the packet pool free. The wait does not count as a busy channel: `ref` in
   `get lbt.stats` stays, and no `streak` begins (one that was running goes on). After more than
-  `cad.ceiling` of it, one packet can go out without a channel check and count as forced.
-  A live change (`tempradio`,
-  the app, the KISS `SET_RADIO`) works the same way, so the node does not go back to the old settings
-  unless you ask for them. A packet already handed to the radio chip when the change comes, its
+  `cad.ceiling` of it, one packet can go out without a channel check and count as forced. A live
+  change (`tempradio`, the app, the KISS `SET_RADIO`) works the same way, so the node does not go
+  back to the old settings unless you ask for them. A packet already handed to the radio chip when the change comes, its
   channel check included, finishes on the settings it started with; every later one goes out on the
   new settings. Meanwhile `get radio.active` shows `unknown` and
   `tx_enabled=0 (settings not applied)`, and after 8 s the node sets the error flag for a radio that
@@ -428,7 +427,8 @@ the default too. Its other settings are kept, except from an older binary compan
 rejected as a whole (it is then another format, or corrupt), as in ZephCore, apart from the 7.8 kHz
 case above and a frequency within 150-2500 MHz that only this radio lacks.
 
-A companion also keeps its off-grid repeat setting and the home frequency while no preset is set.
+A companion in off-grid mode keeps its off-grid frequency (to receive on), its repeat setting and
+its home frequency.
 The record that no preset is set is written before any settings file: if the flash refuses it,
 settings are not saved until it succeeds, unless you set a preset.
 
@@ -861,6 +861,33 @@ from it:
   named zone is in use. Times on the air, in the message store and on the card stay UTC.
 - When the screen times out, the panel is turned fully off (its sleep mode), not only its
   backlight.
+- **Power saving.** The T-Deck saves power while the screen is off and while the GPS is not in
+  use:
+  - *Touch.* The touch controller sleeps while the screen is off, so a touch no longer wakes the
+    screen; a key, the trackball or a new message (with `wake`) does, and touch works again as
+    soon as the screen is on. (An older firmware flashed while the controller sleeps does not wake
+    it: turn the T-Deck off and on once.)
+  - *Keyboard.* While the screen is off the keyboard is read every 100 ms instead of every 15 ms
+    (a key still wakes the screen), and its backlight is turned off. The keyboard's own firmware
+    does not report its backlight, so the light stays off when the screen comes back: Alt+B turns
+    it on again, as before.
+  - *GPS.* A u-blox module that answers the version query is put into its software standby when the
+    GPS is turned off, and between the fixes of its periodic mode (every 300 s unless `gps period`
+    says otherwise). Any other module keeps running then, as before. The u-blox wakes on the next
+    use, and the firmware then sets it to one fix a second with only the NMEA sentences the node
+    reads. The setting is not saved in the module, and nothing about the GPS commands or their
+    replies changes.
+  - *USB power.* A battery reading above 4.30 V means the T-Deck runs on USB power: the status bar,
+    the quick settings shade and Settings show "USB" instead of a percentage. For about 6 s after
+    the cable comes out, while the cell voltage settles, the status bar and the shade show "--" and
+    Settings shows "Settling". With the screen on the battery is read every 2 s, so a cable shows
+    about 2 s after it goes in or comes out; with the screen off it is read every 30 s, and again
+    within a second of the screen coming on. The voltage and percentage shown change at most every
+    30 s otherwise. The node now knows it is on USB power: `power` answers `ext:yes` (it said
+    `ext:no` before), and the low-battery alert (`v.contact on` with `v.batteryalert`) works on
+    battery. Before, the T-Deck could not tell and never sent the alert.
+  - *CPU clock.* The image runs at 240 MHz as before; a build with `EM_TDECK_CPU_MHZ=160` (or
+    `80`) runs the CPU slower, for less power at the cost of slower drawing.
 - **Firmware updates.** The T-Deck takes updates only through its own "Firmware update" app:
   the user turns on Web upload, which joins the saved WiFi and shows the upload page's address
   with a one-window code (`http://<address>/u#K7QM-2XPA`: eight letters and digits, easy to
@@ -1054,7 +1081,7 @@ An app that stops reading while it is the one that asked (a program that sends a
 and then holds the port open without reading) holds up every app, as in ZephCore: its reply waits
 for it, and no app's command is read until the reply goes out or that app disconnects. An app
 that stops reading without having asked holds up nobody: it only misses copies and pushes. A TCP
-client cannot do this: its link drops what does not fit and closes after 2 seconds full (see
+client cannot do this: its link drops what does not fit and closes after 10 seconds full (see
 [Companion WiFi](#companion-wifi)).
 
 What differs from ZephCore:
@@ -1085,6 +1112,16 @@ What differs from ZephCore:
   copies every reply, so a TCP client connected at the same time received the PIN), and never go
   to a TCP client (see [Companion WiFi](#companion-wifi), also for the one opt-in exception). If the asking app left, the reply is
   dropped. Every app gets its own `CMD_DEVICE_QUERY` reply when it asks; over TCP the PIN in it is 0.
+- **The wired port changes between an app and typed commands without a reboot.** The nRF52840's USB
+  port tells the node when a program closes it (DTR), and that ends the session, as in ZephCore. The
+  ESP32-S3's USB-Serial-JTAG port and the UART ports (Heltec V3, nRF54L15) do not. With ZephCore's
+  rule alone, typed text there is ignored after the first app message until a reboot, and an app that
+  connects after typed text is not treated as connected. On those ports EmberMesh starts a typed
+  line in an app's session if nothing came for more than 2 seconds before it, and Enter ends the
+  app's session; a complete app message ends a typed session. A line with a byte that nobody types
+  (0 or above 127) is dropped, so a damaged app message does not run as a command. A terminal that
+  is being opened can echo the node's own messages back, so a line that starts with `>`, or that is
+  complete within 50 ms, does not run in an app's session either.
 
 ## Companion WiFi
 
@@ -1132,8 +1169,9 @@ What differs from ZephCore:
   remote contact with the remote-CLI permission may run (upstream allows it); it gets
   `Unknown command`. This holds on every companion with WiFi.
 - **A slow TCP client does not hold up Bluetooth and USB.** Replies that find the TCP queue full
-  are dropped for TCP only, and a queue that stays full for 2 seconds closes the client. In
-  ZephCore a stuck send closes the client after 2 seconds as well.
+  are dropped for TCP only (the contact dump waits for room instead, so none of it is lost). A
+  queue that stays full, or a send that is stuck, for 10 seconds closes the client. ZephCore
+  closes it after 2 seconds, which a few lost WiFi packets can reach.
 - **One client at a time, with a keep-alive.** As in ZephCore, a second client is refused while one
   is connected. EmberMesh also sends a keep-alive every 10 seconds and drops a client silent for
   30 seconds. ZephCore has no keep-alive, so a client that vanished can hold its slot there.
@@ -1552,17 +1590,17 @@ differences:
     a power cycle, or an xtask flash or reset.
   - *Battery.* The XIAO has no battery divider, so the battery reads 0, as in ZephCore and upstream.
     The RAK3112 reads no battery either. The LilyGo T-Deck reads its battery (the divider on GPIO4)
-    at boot and every 30 s: the ADC that the random number generator uses as its entropy source is
-    borrowed for about 0.2 ms per reading and checked when it is handed back. Random numbers are
-    drawn again only after the generator has run undisturbed for at least 1 ms. If the ADC ever
-    does not come back exactly as it was, the node resets (an entropy fault, as for any failed
-    check of the random number generator) and leaves the battery reading off until the next
-    power-on reset: the power switch, a battery or USB connected to a board without power, or the
-    reset button. The firmware's own power-off (`poweroff`, the low-battery power-off) is a deep
-    sleep, and waking from it keeps the battery reading off. Upstream MeshCore
-    reads the same pin with a fixed 3.3 V scale; EmberMesh uses the chip's eFuse ADC calibration,
-    so the two can differ by a few percent. The T-Deck has no charge-status line, so the screen
-    never shows charging.
+    at boot, then every 2 s with the screen on and every 30 s with it off: the ADC that the random
+    number generator uses as its entropy source is borrowed for about 0.2 ms per reading and checked
+    when it is handed back. Random numbers are drawn again only after the generator has run
+    undisturbed for at least 1 ms. If the ADC ever does not come back exactly as it was, the node
+    resets (an entropy fault, as for any failed check of the random number generator) and leaves the
+    battery reading off until the next power-on reset: the power switch, a battery or USB connected
+    to a board without power, or the reset button. The firmware's own power-off (`poweroff`, the
+    low-battery power-off) is a deep sleep, and waking from it keeps the battery reading off.
+    Upstream MeshCore reads the same pin with a fixed 3.3 V scale; EmberMesh uses the chip's eFuse
+    ADC calibration, so the two can differ by a few percent. The T-Deck has no charge-status line,
+    so the screen never shows charging.
   - *BLE address.* The identity address is derived from the chip's MAC and differs from the one
     ZephCore uses, so re-pair the phone (this adds to the bond change above).
   - *RAK3112 images* are released, marked Untested (little hardware testing). Both boards have an

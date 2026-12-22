@@ -159,6 +159,47 @@ test("boards: the twenty-three boards with their windows and backup files", () =
   );
 });
 
+test("boards: every board has a page", () => {
+  const list = em.boards();
+  assert.equal(new Set(list.map((b) => b.page.title)).size, list.length);
+  for (const b of list) {
+    const p = b.page;
+    assert.ok(p.title && p.maker, b.name);
+    assert.equal(typeof p.aliases, "string");
+    assert.equal(typeof p.otafixTested, "boolean");
+    for (const k of ["check", "antenna", "connect", "downloadMode"]) {
+      assert.ok(p[k] === null || typeof p[k] === "string", `${b.name} ${k}`);
+    }
+    for (const k of ["app", "bootloader", "serialOnly", "maint"]) {
+      assert.ok(Array.isArray(p.ports[k]), `${b.name} ${k}`);
+    }
+    assert.equal(p.hints === null, b.chip !== "nRF52840", b.name);
+    if (b.chip === "ESP32-S3") {
+      assert.deepEqual(p.ports.app, b.usbIds, b.name);
+      assert.deepEqual(p.ports.bootloader, b.usbIds, b.name);
+    }
+  }
+  const by = (n) => list.find((b) => b.name === n).page;
+  assert.deepEqual(by("heltec-t1").ports.bootloader, [
+    { vid: 0x239a, pid: 0x0071 },
+    { vid: 0x239a, pid: null },
+  ]);
+  assert.deepEqual(by("xiao-nrf54l15").ports, { app: [], bootloader: [], serialOnly: [], maint: [] });
+  assert.deepEqual(by("elecrow-thinknode-m3").hints.reset, null);
+  assert.equal(by("elecrow-thinknode-m3").hints.stockDrive, "ELECROWBOOT");
+  assert.equal(by("heltec-t1").hints.unknownIdNote, null);
+});
+
+test("sharedBootloaderWarning: a text or null, hostile input throws", () => {
+  const info = { version: "UF2 Bootloader 0.9.2", model: "x", boardId: "nRF52840-SeeedXiao-v1" };
+  assert.match(em.sharedBootloaderWarning("xiao-nrf52840", info), /Solar Node/);
+  assert.equal(em.sharedBootloaderWarning("heltec-t1", info), null);
+  assert.equal(em.sharedBootloaderWarning("xiao-esp32s3", info), null);
+  throwsCode(() => em.sharedBootloaderWarning("xiao", info), "E_BOARD_UNKNOWN");
+  throwsCode(() => em.sharedBootloaderWarning("xiao-nrf52840", null), "E_INPUT");
+  throwsCode(() => em.sharedBootloaderWarning("xiao-nrf52840", { ...info, model: 1 }), "E_INPUT");
+});
+
 test("boards: the Heltec WiFi LoRa 32 V3, V4 and V4-R8", () => {
   const list = em.boards();
   const by = (n) => list.find((b) => b.name === n);
