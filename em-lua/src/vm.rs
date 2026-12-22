@@ -6,7 +6,7 @@ use crate::ffi::{self, Block, Outcome};
 use crate::gfx::Changed;
 use crate::heap::{CELL, Heap};
 use crate::host::Host;
-use crate::rt::Rt;
+use crate::rt::{Pages, Rt};
 use crate::timers::Timers;
 
 pub use crate::ffi::{Mailbox, Picture};
@@ -237,6 +237,9 @@ impl<'b> App<'b> {
             event_first: false,
             timers: Timers::new(),
             listens: false,
+            pages: Pages::default(),
+            news: false,
+            asking: false,
             random: u64::from(self.seed),
             error: heapless::String::new(),
         };
@@ -381,6 +384,9 @@ mod tests {
             event_first: false,
             timers: Timers::new(),
             listens: false,
+            pages: Pages::default(),
+            news: false,
+            asking: false,
             random: 0,
             error: heapless::String::new(),
         };

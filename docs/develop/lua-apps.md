@@ -23,7 +23,8 @@ apps). A build with either is a bench image: it cannot be signed for a release.
 ## What an app can do
 
 An app is one or more Lua source files. `main.lua` runs first. After that the app lives as long as it
-has an input handler or a timer. Its functions run one at a time.
+has an input handler, a timer, a page or dialog, a function for new messages, or a request to send
+that the user has not answered. Its functions run one at a time.
 
 It has the Lua libraries `string`, `table`, `math`, `utf8` and `coroutine`, and the basic functions
 except `load`, `loadfile` and `dofile`. There is no `io`, `os`, `debug` or `package`, no
@@ -64,8 +65,45 @@ end)
 draw()
 ```
 
-An app has no function for the radio, contacts, messages, settings, files or the network. It
-**cannot send anything**.
+### Asking the firmware
+
+These functions ask the firmware, which decides for each call whether the app may. **No firmware
+answers them yet**: they all return `nil, "unsupported"`.
+
+| Function | What it does |
+|---|---|
+| `API` | A number, 1 now. It grows by one with every function or permission that is added |
+| `ui.page{items=, back=}` | Shows a page of items made by the four functions below. `back` is called when the user goes back |
+| `ui.label{text=, style=}` | A text; `style` is `"normal"`, `"small"` or `"bold"` |
+| `ui.field{id=, text=, max=, on_enter=}` | A line to type in |
+| `ui.button{text=, on_click=}` | A button |
+| `ui.list{items=, on_pick=}` | A list of strings; `on_pick(i)` gets the row |
+| `ui.dialog{text=, buttons=, on_pick=}` | Asks something over the page or picture; `on_pick(i)` gets the button |
+| `ui.value(id)` | The text in a field |
+| `ui.close()` | Ends the app |
+| `store.get(key)`, `store.set(key, value)` | Reads and writes the app's saved data; the value nil removes it |
+| `store.keys()`, `store.saved()` | The keys; whether everything is on the card |
+| `assets.read(name [, offset [, len]])` | Part of a file in the app's folder |
+| `node.info()` | A table about the node, without keys, PIN or position |
+| `contacts.list([from])` | Some contacts, and the `from` for the next ones or nil |
+| `channels.list()` | The channels |
+| `messages.list(chat [, before])` | Some messages of a chat, the oldest first |
+| `messages.since([id])` | New messages, the `id` for the next call, and whether some are lost |
+| `messages.on(fn)` | Calls `fn()` when there are new messages; `messages.on(nil)` ends that |
+| `send.ask{chat=, text=, done=}` | Asks the user to send a message. `done` gets `"sent"`, `"failed"`, `"cancelled"` or `"timeout"` |
+
+- Without permission, or with a wrong argument, a call is an error. If it did not work for another
+  reason it returns nil and a word: `"not found"`, `"too big"`, `"full"`, `"busy"`, `"no card"`,
+  `"off"`, `"unsupported"`, `"failed"`, `"text"` (it cannot be sent as it is) or `"wait"`.
+- Arguments are nil, booleans, whole numbers, strings, and tables of these, up to 8 KiB together:
+  more is `nil, "too big"`. A table is a list without holes or has only strings as keys, and a
+  metatable has no effect on it.
+- The last of `ui.page` and `gfx.present` has the screen; `gfx.present` also ends a dialog. After a
+  page the first picture is sent whole. What the user did on an earlier page is not reported.
+- `ui.label` and the like change the table they get and return it. Give each its own.
+
+An app has no function for the radio, settings, other files or the network. It **cannot send
+anything**, only ask the user to.
 
 ## Limits
 
@@ -101,7 +139,11 @@ cargo run -p em-ui --features sim --example render_all -- /tmp/screens
 To see an app of yours, put it into that file for the time being. For a test, `em_ui::sim_app::play`
 takes a source and a list of input events, and returns the last picture and how the app ended.
 `em_lua::std_run` does the same without a picture and with every limit adjustable; the tests in
-`em-lua/tests` show how.
+`em-lua/tests` show how. Its `run_serving` answers the app's calls to the firmware from a list.
+
+A new function that asks the firmware needs its number in `em-appkit/src/call.rs` and a line in the
+table at the end of `em-lua/csrc/api.c`. What each request and reply holds is described at
+`em_lua::host::Host::call`, the bytes in `em-appkit/src/value.rs`.
 
 After a change to the C code run the fuzzer too, in both modes and widths
 (`em-lua/fuzz/run.sh` explains how).
@@ -140,6 +182,8 @@ A new test app is a file in `app_scripts` and its name in the list in `app_bench
 3. **Sending.** If apps are to send messages, the app may only ask. The user confirms each message
    outside the app, on a page of the device. `em_lua::host::Host` has no function that sends, on
    purpose; an operation of `Host::call` may only ask.
+4. **Answers.** `Device` in `fw-esp/src/tdeck/apps.rs` has no mailbox and answers no call. Its event
+   queue must keep `News` and `Answer` outside, as it does `Redraw`, so that a full one loses neither.
 
 Only when users can choose an app and what it may do can `lua-apps` go into the released image. Then
 it also leaves the list of bench features in `fw-esp/build.rs` and the test in `xtask/src/image.rs`.

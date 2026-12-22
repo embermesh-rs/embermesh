@@ -11,6 +11,10 @@ links = "emlua"
 [dependencies]
 heapless = "0.9"
 
+[dev-dependencies]
+# The firmware's side of the calls: the tests compare numbers, words and bytes with it.
+em-appkit = { path = "../em-appkit" }
+
 [build-dependencies]
 # Compiles `vendor/lua` and `csrc` (as littlefs2-sys does its C).
 cc = "1"

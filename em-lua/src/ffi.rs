@@ -416,16 +416,16 @@ extern "C" fn emlua_rt_next(p: *mut c_void, out: *mut [i32; 3]) -> c_int {
     // SAFETY: as in `emlua_rt_alloc`.
     let (kind, args) = match unsafe { rt(p) }.next() {
         Next::End => (0, [0; 3]),
-        Next::Stop
-        | Next::Input(Event::Redraw | Event::Ui { .. } | Event::News | Event::Answer { .. }) => {
-            (1, [0; 3])
-        }
+        Next::Stop | Next::Event(Event::Redraw) => (1, [0; 3]),
         // Ids are at most `i32::MAX`.
         Next::Timer { id, last } => (2, [id as i32, last.into(), 0]),
-        Next::Input(Event::Key(k)) => (3, [k.into(), 0, 0]),
-        Next::Input(Event::Ball { dx, dy }) => (4, [dx.into(), dy.into(), 0]),
-        Next::Input(Event::Click) => (5, [0; 3]),
-        Next::Input(Event::Touch { x, y, phase }) => (6, [x.into(), y.into(), phase_code(phase)]),
+        Next::Event(Event::Key(k)) => (3, [k.into(), 0, 0]),
+        Next::Event(Event::Ball { dx, dy }) => (4, [dx.into(), dy.into(), 0]),
+        Next::Event(Event::Click) => (5, [0; 3]),
+        Next::Event(Event::Touch { x, y, phase }) => (6, [x.into(), y.into(), phase_code(phase)]),
+        Next::Event(Event::Ui { item, arg, .. }) => (7, [item.into(), arg.into(), 0]),
+        Next::Event(Event::News) => (8, [0; 3]),
+        Next::Event(Event::Answer { code }) => (9, [code.into(), 0, 0]),
     };
     // SAFETY: a `struct emlua_next` (three `int32_t`) of the C caller.
     unsafe { *out = args };
@@ -522,6 +522,32 @@ extern "C" fn emlua_rt_call(p: *mut c_void, op: u16, len: usize, reply_len: *mut
         }
         Err(Stopped) => -1,
     }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn emlua_rt_ui_next(p: *mut c_void) -> c_int {
+    // SAFETY: as in `emlua_rt_alloc`.
+    unsafe { rt(p) }.pages.next_number().into()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn emlua_rt_ui_shown(p: *mut c_void, number: c_int, dialog: c_int) {
+    // SAFETY: as in `emlua_rt_alloc`.
+    let rt = unsafe { rt(p) };
+    // C hands back what `emlua_rt_ui_next` gave it; 0 would be "no page".
+    rt.page_shown(u8::try_from(number).unwrap_or(0), dialog != 0);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn emlua_rt_news(p: *mut c_void, on: c_int) {
+    // SAFETY: as in `emlua_rt_alloc`.
+    unsafe { rt(p) }.news = on != 0;
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn emlua_rt_asking(p: *mut c_void) {
+    // SAFETY: as in `emlua_rt_alloc`.
+    unsafe { rt(p) }.asking = true;
 }
 
 #[unsafe(no_mangle)]

@@ -29,11 +29,15 @@ pub enum Event {
     /// see this one. It must never be dropped, also when a queue of events is full: nothing else
     /// tells the runtime, and the app would go on sending only what changes.
     Redraw,
-    /// The user did something on the app's page of widgets.
+    /// The user did something on the app's page of widgets or in its dialog.
+    ///
+    /// A dialog is over with the choice of a button, and that must always arrive, also when the app
+    /// gave no function for it: until then the app counts as waiting for it.
     Ui {
-        /// The number of the page it belongs to: one meant for an earlier page is dropped.
+        /// The number of the page or dialog it belongs to, from the request that showed it: one meant
+        /// for an earlier one is dropped.
         page: u8,
-        /// The item, from 1; 254 is the page's `back`, 255 a dialog.
+        /// The item, from 1; 254 is the page's `back`, 255 the dialog.
         item: u8,
         /// The row of a list or the button of a dialog, from 1; else 0.
         arg: u16,
@@ -161,6 +165,31 @@ pub trait Host {
     /// - clamps both lengths on its own side too.
     ///
     /// Whether the app may do this is decided there, never here. The default has no operations.
+    ///
+    /// # What is in it
+    ///
+    /// The numbers of the operations are in `em-appkit`'s `call`, the encoding in its `value`. The
+    /// request is one array, and has always all the elements the function can have: one the app left
+    /// out is nil. Most are the function's arguments in order. The others:
+    ///
+    /// | operation | request |
+    /// |---|---|
+    /// | `ui.page` | the page's number, whether it has a `back`, the array of items |
+    /// | `ui.dialog` | the dialog's number, `text`, `buttons` |
+    /// | `messages.on` | whether there is a function |
+    /// | `send.ask` | `chat`, `text` |
+    ///
+    /// An item is a map: its `kind` (`label`, `field`, `button` or `list`), whichever of `id`,
+    /// `text`, `style`, `max` and `items` the app gave, and `on_enter`, `on_click` or `on_pick` =
+    /// true when there is a function for it. There are at most 253 items. Beyond that and the
+    /// encoding, nothing about these values was checked.
+    ///
+    /// The reply is the function's result. That of `contacts.list` is an array of its two results,
+    /// that of `messages.since` one of its three.
+    ///
+    /// A new page takes the place of the last one, its dialog and the picture; a dialog lies over
+    /// what is there; a picture that [`Host::present`] took ends both. When a dialog over a picture
+    /// ends, the runtime sends the whole picture again by itself.
     ///
     /// # Errors
     ///

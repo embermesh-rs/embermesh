@@ -14,7 +14,7 @@ use std::vec::Vec;
 
 use crate::gfx::{self, Changed, Region};
 use crate::heap::CELL;
-use crate::host::{Event, Host, LogRing, PresentErr, Reply, Stopped, Wait};
+use crate::host::{Event, Host, LogRing, PresentErr, Reply, Stopped, UNSUPPORTED, Wait};
 use crate::vm::{
     App, DEFAULT_BLOCK, End, LoadErr, Mailbox, Permissions, Picture, Source, StackLimits, StopFlag,
 };
@@ -238,6 +238,28 @@ fn picture_in(pixels: &mut Box<[u8]>) -> Picture {
 /// Bytes of the app's output a [`Script`] keeps.
 pub const LOG: usize = 64 * 1024;
 
+/// What a [`Script`] answers to one call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The status, and the length it claims.
+    pub reply: Reply,
+    /// What is written into the reply, as far as it fits.
+    pub bytes: Vec<u8>,
+}
+
+impl Answer {
+    /// One that tells the truth about its length.
+    pub fn new(status: u8, bytes: &[u8]) -> Self {
+        Self {
+            reply: Reply {
+                status,
+                len: bytes.len(),
+            },
+            bytes: bytes.into(),
+        }
+    }
+}
+
 /// A [`Host`] with a clock of its own that jumps to whatever the app waits for, and events at set
 /// times. When neither is left, the app is told to stop.
 #[derive(Debug)]
@@ -272,6 +294,13 @@ pub struct Script {
     pub callback_ms: u64,
     /// Calls the app made after its stop flag was set.
     pub calls_after_stop: u32,
+    /// The answers to the app's next calls, for [`run_serving`]. When there are no more, a call is
+    /// answered with [`UNSUPPORTED`].
+    pub answers: VecDeque<Answer>,
+    /// An answer that was given goes to the end of `answers`, so they never run out.
+    pub answers_again: bool,
+    /// The app's calls: the operation and the request. The first 1000.
+    pub asked: Vec<(u16, Vec<u8>)>,
 }
 
 impl Script {
@@ -293,6 +322,9 @@ impl Script {
             waits: 0,
             callback_ms: 0,
             calls_after_stop: 0,
+            answers: VecDeque::new(),
+            answers_again: false,
+            asked: Vec::new(),
         }
     }
 
@@ -389,6 +421,28 @@ impl Host for Script {
         } else {
             changed.rects().iter().map(Region::area).sum()
         })
+    }
+}
+
+impl Serve for Script {
+    fn serve(&mut self, op: u16, request: &[u8], reply: &mut [u8]) -> Reply {
+        self.called();
+        if self.asked.len() < 1000 {
+            self.asked.push((op, request.into()));
+        }
+        let Some(answer) = self.answers.pop_front() else {
+            return Reply {
+                status: UNSUPPORTED,
+                len: 0,
+            };
+        };
+        let n = answer.bytes.len().min(reply.len());
+        reply[..n].copy_from_slice(&answer.bytes[..n]);
+        let said = answer.reply;
+        if self.answers_again {
+            self.answers.push_back(answer);
+        }
+        said
     }
 }
 

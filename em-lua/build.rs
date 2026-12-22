@@ -24,6 +24,7 @@ fn main() {
     let mut c = cc::Build::new();
     c.files(files)
         .file("csrc/emlua.c")
+        .file("csrc/api.c")
         .file("csrc/value.c")
         .include("csrc")
         .include(LUA)

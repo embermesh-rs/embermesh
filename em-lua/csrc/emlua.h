@@ -89,6 +89,9 @@ static inline char *emlua_sp (void) {
 /* Runs an app in a new state until it ends. */
 extern int emlua_run (struct emlua_ctx *ctx);
 
+/* What an app finds in `API`: raised by one with every new function or permission. */
+#define EMLUA_API	1
+
 /* --- C, called from Lua ---------------------------------------------------------------------- */
 
 /* The conversions Lua uses: d i u o x X c s p e E f F g G a A. */
@@ -103,6 +106,15 @@ extern void emlua_write (struct lua_State *L, const char *s, size_t len);
 /* What a script sees of an address: a number that names the object within the app's block, or NULL
 ** for anything outside it. */
 extern const void *emlua_pointer (struct lua_State *L, const void *p);
+
+struct emlua_next;
+/* Sets up the modules that reach the firmware (api.c), and `API`. */
+extern void emlua_open_api (struct lua_State *L);
+/* For EMLUA_NEXT_UI, _NEWS and _ANSWER: pushes the handler, or something that is no function when
+** there is none, and then its arguments. How many of those. */
+extern int emlua_push_handler (struct lua_State *L, int kind, const struct emlua_next *n);
+/* The page and the dialog are gone. */
+extern void emlua_forget_page (struct lua_State *L);
 
 /* --- Rust, called from C (src/ffi.rs; none of these can raise or unwind) --------------------- */
 
@@ -144,6 +156,9 @@ extern void emlua_rt_listen (void *rt, int on);
 #define EMLUA_NEXT_BALL		4	/* a, b = steps */
 #define EMLUA_NEXT_CLICK	5
 #define EMLUA_NEXT_TOUCH	6	/* a, b = place, c = 0 down, 1 move, 2 up */
+#define EMLUA_NEXT_UI		7	/* a = item, b = row or button, or 0 */
+#define EMLUA_NEXT_NEWS		8
+#define EMLUA_NEXT_ANSWER	9	/* a = 0 sent, 1 failed, 2 cancelled, 3 no answer in time */
 struct emlua_next { int32_t a, b, c; };
 extern int emlua_rt_next (void *rt, struct emlua_next *n);
 /* Now code of the app runs: main, or a handler. */
@@ -175,5 +190,14 @@ extern int emlua_rt_mailbox (const void *rt, uint8_t **request, const uint8_t **
 /* Returns, when it is answered, the status (0: it worked) and the reply's length, or
 ** EMLUA_CALL_STOPPED. */
 extern int emlua_rt_call (void *rt, uint16_t op, size_t len, size_t *replylen);
+
+/* The number for the next page or dialog, 1 to 255. */
+extern int emlua_rt_ui_next (void *rt);
+/* The firmware shows the page, or the dialog, with this number. */
+extern void emlua_rt_ui_shown (void *rt, int number, int dialog);
+/* Whether the app wants to hear of new messages. */
+extern void emlua_rt_news (void *rt, int on);
+/* The user is being asked to send a message: there will be an EMLUA_NEXT_ANSWER. */
+extern void emlua_rt_asking (void *rt);
 
 #endif

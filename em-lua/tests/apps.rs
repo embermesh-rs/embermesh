@@ -25,9 +25,10 @@ fn the_libraries_are_there_and_nothing_else() {
     );
     assert_eq!(
         log,
-        "_G _VERSION assert collectgarbage coroutine error getmetatable gfx input ipairs log math \
-         next pairs pcall print rawequal rawget rawlen rawset require select setmetatable string \
-         table timer tonumber tostring type utf8 warn xpcall\nnil\ttrue\tä\ttrue\n"
+        "API _G _VERSION assert assets channels collectgarbage contacts coroutine error getmetatable \
+         gfx input ipairs log math messages next node pairs pcall print rawequal rawget rawlen \
+         rawset require select send setmetatable store string table timer tonumber tostring type ui \
+         utf8 warn xpcall\nnil\ttrue\tä\ttrue\n"
     );
     assert_eq!(
         output("print(1, 2.5, 'a', nil, true)"),
@@ -749,7 +750,7 @@ fn a_stop_is_for_one_app_only() {
     });
 }
 
-/// They have handlers of their own, which no function sets yet; the input handler never sees them.
+/// They have handlers of their own; the input handler never sees them.
 #[test]
 fn page_news_and_answer_events_are_no_input() {
     let mut ran = app(

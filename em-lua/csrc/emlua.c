@@ -398,6 +398,7 @@ static int gfx_present (lua_State *L) {
   if (n == EMLUA_GFX_STOPPED) emlua_abort(emlua_ctx_of(L), EMLUA_STOPPED);
   emlua_poll(L);
   if (n < 0) return drawn(L, n);
+  emlua_forget_page(L);  /* the picture has the screen now */
   lua_pushinteger(L, n);
   return 1;
 }
@@ -450,6 +451,7 @@ static int set_up (lua_State *L) {
     luaL_requiref(L, l->name, l->func, 1);
     lua_pop(L, 1);
   }
+  emlua_open_api(L);
   lua_register(L, "log", l_log);
   lua_newtable(L);
   lua_pushliteral(L, "main");
@@ -477,6 +479,13 @@ static int deliver (lua_State *L) {
   static const char *const phases[] = {"down", "move", "up"};
   const struct call *c = (const struct call *)lua_touserdata(L, 1);
   int nargs = 0;
+  if (c->kind >= EMLUA_NEXT_UI) {
+    nargs = emlua_push_handler(L, c->kind, &c->n);
+    if (!lua_isfunction(L, -1 - nargs)) return 0;
+    emlua_rt_callback(rt_of(L));
+    lua_call(L, nargs, 0);
+    return 0;
+  }
   if (c->kind == EMLUA_NEXT_TIMER) {
     lua_rawgetp(L, LUA_REGISTRYINDEX, &timers_key);
     lua_rawgeti(L, -1, (lua_Integer)(uint32_t)c->n.a);
