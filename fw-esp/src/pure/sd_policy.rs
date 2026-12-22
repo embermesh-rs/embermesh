@@ -208,12 +208,19 @@ pub fn step_pause_us(step_us: u64, since_display_ms: u32) -> u32 {
     }
 }
 
+/// Whether something waits for the free-space count to end: a command of the user, or journal
+/// records that cannot be written before it (`in_place` false: the next one needs new clusters,
+/// and an allocation starts the count over).
+pub fn count_awaited(command_waits: bool, records: usize, in_place: bool) -> bool {
+    command_waits || (records > 0 && !in_place)
+}
+
 /// How long the storage task sleeps after a step of the free-space count, us. Normally
-/// [`step_pause_us`]. While a command of the user waits for the count to end
-/// (`command_waits`), the count goes as fast as it can: [`COUNT_PACE_MS`] while the display
+/// [`step_pause_us`]. While something waits for the count to end (`awaited`, see
+/// [`count_awaited`]), the count goes as fast as it can: [`COUNT_PACE_MS`] while the display
 /// draws, else 0 (a yield).
-pub fn count_pause_us(step_us: u64, since_display_ms: u32, command_waits: bool) -> u32 {
-    if !command_waits {
+pub fn count_pause_us(step_us: u64, since_display_ms: u32, awaited: bool) -> u32 {
+    if !awaited {
         step_pause_us(step_us, since_display_ms)
     } else if since_display_ms < DISPLAY_QUIET_MS {
         COUNT_PACE_MS * 1000
@@ -256,7 +263,16 @@ mod tests {
     }
 
     #[test]
-    fn the_count_hurries_only_for_a_waiting_command() {
+    fn the_count_is_awaited_by_commands_and_by_records_that_need_clusters() {
+        assert!(!count_awaited(false, 0, true));
+        assert!(!count_awaited(false, 0, false), "nothing waits");
+        assert!(!count_awaited(false, 256, true), "written during the count");
+        assert!(count_awaited(false, 1, false));
+        assert!(count_awaited(true, 0, true));
+    }
+
+    #[test]
+    fn the_count_hurries_only_while_awaited() {
         for step in [0, 4_000, 169_000, u64::MAX] {
             for shown in [0, DISPLAY_QUIET_MS - 1, DISPLAY_QUIET_MS, u32::MAX] {
                 assert_eq!(

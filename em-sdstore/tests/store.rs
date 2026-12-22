@@ -720,3 +720,112 @@ fn newest_and_snapshot_reads_go_in_bounded_steps() {
     let none = s.snapshot_begin(SnapKind::Channels);
     assert!(!none.exists() && none.is_empty());
 }
+
+/// Counts the free space in steps of one FAT block, appending record `n` (the next one) after
+/// each step in `at`. Returns the steps taken.
+fn count_with_appends(s: &mut Store, at: &[u32], next: &mut u64) -> u32 {
+    let mut steps = 0;
+    loop {
+        if at.contains(&steps) {
+            s.append(&[rec(*next)]).unwrap();
+            *next += 1;
+        }
+        if s.usage_step(1).unwrap() {
+            return steps + 1;
+        }
+        steps += 1;
+    }
+}
+
+#[test]
+fn records_written_in_place_leave_the_count_alone() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 64).unwrap();
+    s.append(&[rec(0)]).unwrap();
+    drain(&mut s);
+    let c = s.checkpoint().unwrap();
+    drop(s);
+    let img = card.image();
+    let free = u64::from(Pc::mount(&img).free_clusters()) * 512;
+
+    let (mut s, _) = open(&Card::new(img.clone()), 1, 2, false, c, 64).unwrap();
+    let total = count_with_appends(&mut s, &[], &mut 1);
+    assert!(total > 100, "{total}");
+    drop(s);
+
+    // Before the first step, in the middle, before the last one, and all of them.
+    let every: Vec<u32> = (0..total).step_by(16).collect();
+    for at in [
+        &[0][..],
+        &[total / 2],
+        &[total - 1],
+        &[0, total / 2, total - 1],
+        &every,
+    ] {
+        let card = Card::new(img.clone());
+        let (mut s, _) = open(&card, 1, 2, false, c, 64).unwrap();
+        assert!(s.append_in_place());
+        let mut next = 1;
+        assert_eq!(
+            count_with_appends(&mut s, at, &mut next),
+            total,
+            "{at:?}: the count did not start over"
+        );
+        assert_eq!(next, 1 + at.len() as u64);
+        assert_eq!(s.usage().unwrap().free_bytes, free, "{at:?}");
+        // Power lost right after the count, with no commit: every record is there.
+        drop(s);
+        let after = card.image();
+        assert_eq!(u64::from(Pc::mount(&after).free_clusters()) * 512, free);
+        assert_eq!(fat_check(&after), FatCheck::default());
+        let (mut s, rep) = open(&card, 1, 3, false, c, 64).unwrap();
+        assert!(!rep.corrupt && !rep.rolled_back);
+        assert_eq!(all(&mut s).unwrap(), (0..next).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn an_append_that_allocates_is_announced_and_starts_the_count_over() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    assert!(!s.append_in_place(), "no segment yet");
+    s.append(&[rec(0)]).unwrap();
+    assert!(!s.append_in_place(), "the file ends at its last record");
+    s.step().unwrap();
+    assert!(s.append_in_place(), "partly preallocated");
+    // `append_in_place` is exactly "the FAT stays as it is" for every record of two segments.
+    let mut next = 1;
+    for _ in 1..40 {
+        let fat = |c: &Card| Pc::mount(&c.image()).free_clusters();
+        let (before, in_place) = (fat(&card), s.append_in_place());
+        s.append(&[rec(next)]).unwrap();
+        next += 1;
+        if in_place {
+            assert_eq!(fat(&card), before, "record {next}");
+        }
+        if next % 5 == 0 {
+            s.step().unwrap();
+        }
+    }
+    drain(&mut s);
+    while s.append_in_place() {
+        s.append(&[rec(next)]).unwrap();
+        next += 1;
+    }
+    let c = s.checkpoint().unwrap();
+    drop(s);
+
+    // The open segment is full: a record written in the middle rolls, and the count is right.
+    let (mut s, _) = open(&card, 1, 2, false, c, 16).unwrap();
+    assert!(!s.append_in_place());
+    let total = count_with_appends(&mut s, &[], &mut next.clone());
+    drop(s);
+    let (mut s, _) = open(&card, 1, 3, false, c, 16).unwrap();
+    let took = count_with_appends(&mut s, &[total / 2], &mut next);
+    assert!(took > total, "started over");
+    assert_eq!(
+        s.usage().unwrap().free_bytes,
+        u64::from(Pc::mount(&card.image()).free_clusters()) * 512
+    );
+    assert_eq!(all(&mut s).unwrap(), (0..next).collect::<Vec<_>>());
+}

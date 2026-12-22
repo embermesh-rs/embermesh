@@ -1425,6 +1425,16 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         Ok(())
     }
 
+    /// Whether the next record goes into a slot the open segment's file already has. Such an
+    /// [`append`](Self::append) of one record writes one data block and nothing else: no cluster
+    /// is allocated and neither the FAT nor a directory changes, so it may run between the steps
+    /// of a free-space count ([`usage_step`](Self::usage_step)), which goes on and stays right.
+    pub fn append_in_place(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| {
+            o.append < self.cfg.segment_slots && (u32::from(o.append) + 2) * BLOCK as u32 <= o.len
+        })
+    }
+
     /// Copies the open segment's append point and message count into its entry in `m` (the
     /// last one), for a commit.
     fn sync_last(&self, m: &mut Manifest) {
@@ -1846,8 +1856,9 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     /// One bounded part of the free-space count [`usage`](Self::usage) needs: reads up to
     /// `max_blocks` FAT blocks and returns whether the count is complete. Call it until it
     /// returns `true` before `usage` on a large card (a 32 GB card has about 8000 FAT blocks,
-    /// which `usage` would otherwise read in one call). A write or deletion in between starts
-    /// the count over, so do none until it is complete.
+    /// which `usage` would otherwise read in one call). A write that may allocate, a manifest
+    /// commit or a deletion in between starts the count over, so do none until it is complete;
+    /// only appends in place ([`append_in_place`](Self::append_in_place)) leave it alone.
     pub fn usage_step(&mut self, max_blocks: u32) -> Result<bool, SdError> {
         if self.io.free.is_some() {
             return Ok(true);
