@@ -803,7 +803,8 @@ impl Task {
         }
         self.status.backups = store.backup_count()?;
         self.status.last_backup = store.last_backup();
-        // The free space is counted in steps by the ready loop (nothing is written until then).
+        // The free space is counted in steps by the ready loop; until it is known only records
+        // that fit in place are written (see `flush`).
         self.counted = false;
         self.count_start = Some(Instant::now());
         self.refresh(store)?;
@@ -839,7 +840,8 @@ impl Task {
         if self.counted {
             return Ok(true);
         }
-        // First the message counts a folder may lack (no writes happen meanwhile).
+        // First the message counts a folder may lack. Records written in place between its steps
+        // are counted too: it reads the open segment up to its current append point.
         if store.message_count().is_none() {
             if store.recount_step(RECOUNT_STEP)? {
                 self.refresh(store)?;
@@ -880,28 +882,29 @@ impl Task {
         if !force && !sd_policy::flush_due(waiting, sd_policy::since(since, now), idle) {
             return Ok(false);
         }
-        let may_write = |t: &Self, s: &Store| force || t.counted || s.append_in_place();
-        if !may_write(self, store) {
+        let any = force || self.counted;
+        if !any && !store.append_in_place() {
             return Ok(false);
         }
         SD.take_records(&mut self.pending);
         // One record per append, dropped from the buffer once on the card: if a later one
         // fails, the reopened store recovers the slots already written, and they must not be
         // appended twice.
-        while may_write(self, store)
-            && let Some(r) = self.pending.first()
-        {
+        sd_policy::write_waiting(&mut self.pending, |r| {
+            if !any && !store.append_in_place() {
+                return Ok(false);
+            }
             store.append(core::slice::from_ref(r))?;
-            self.pending.remove(0);
             self.appended = true;
-        }
+            Ok(true)
+        })?;
         self.waiting_since = (self.records_waiting() > 0).then_some(now);
         let dropped = SD.take_dropped();
         if dropped > 0 {
             warn!("sd: {dropped} journal records were dropped while the card was away");
         }
-        // Only once the free space is counted (the store would otherwise start a full FAT scan,
-        // or rather does nothing: see `SdStore::prune`).
+        // Only once the free space is counted: `SdStore::prune` needs it to know how full the
+        // card is.
         if self.counted && store.prune(Retention::default())? > 0 {
             info!("sd: card over 90% full; oldest journal segments deleted");
         }
@@ -967,9 +970,14 @@ impl Task {
                     ),
                 ) {
                     0 => embassy_futures::yield_now().await,
-                    // A halt waits at most this long (it is checked at the top of the loop).
-                    us => Timer::after_micros(u64::from(us)).await,
+                    // A halt ends the sleep; the top of the loop takes it.
+                    us => {
+                        select(Timer::after_micros(u64::from(us)), WAKE.wait()).await;
+                    }
                 }
+                // The sleep may have used up the wake of a bench request: the first pass after
+                // the count looks at everything at once instead of sleeping until a wake.
+                busy = true;
                 continue;
             }
             let wait = if busy {

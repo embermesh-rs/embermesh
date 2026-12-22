@@ -229,9 +229,82 @@ pub fn count_pause_us(step_us: u64, since_display_ms: u32, awaited: bool) -> u32
     }
 }
 
+/// Writes the waiting records in order, dropping each from `pending` as soon as `write` reports
+/// it on the card (`true`). `write` returning `false` (not now) or an error ends it; that record
+/// and the ones behind it stay, in order. So after an error, when the reopened store recovers
+/// the slots already written, none of those is written a second time.
+pub fn write_waiting<T, E, const N: usize>(
+    pending: &mut Vec<T, N>,
+    mut write: impl FnMut(&T) -> Result<bool, E>,
+) -> Result<(), E> {
+    while let Some(r) = pending.first() {
+        if !write(r)? {
+            break;
+        }
+        pending.remove(0);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_records_are_written_once_and_in_order() {
+        // The card takes `room` records in place, then needs the count to end; it fails at the
+        // attempts in `fail_at`.
+        for room in 0..=12 {
+            for fail_at in 0..=12 {
+                let mut bridge = 0..12u32;
+                let mut pending: Vec<u32, 4> = Vec::new();
+                let mut card = std::vec::Vec::new();
+                let (mut tries, mut errors) = (0, 0);
+                let mut counted = false;
+                for round in 0..20 {
+                    while !pending.is_full()
+                        && let Some(r) = bridge.next()
+                    {
+                        pending.push(r).unwrap();
+                    }
+                    counted |= round == 10;
+                    let r = write_waiting(&mut pending, |&r| {
+                        if !counted && card.len() >= room {
+                            return Ok(false);
+                        }
+                        tries += 1;
+                        if tries == fail_at {
+                            return Err(());
+                        }
+                        card.push(r);
+                        Ok(true)
+                    });
+                    errors += u32::from(r.is_err());
+                    if round == 9 {
+                        assert_eq!(card.len(), room, "the rest waits for the count");
+                    }
+                }
+                assert_eq!(card, (0..12).collect::<std::vec::Vec<_>>());
+                assert_eq!(errors, u32::from(fail_at > 0));
+                assert!(pending.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_not_written_stays_with_the_ones_behind_it() {
+        let mut pending: Vec<u32, 4> = Vec::from_slice(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            write_waiting(&mut pending, |&r| if r < 3 { Ok(true) } else { Err(r) }),
+            Err(3)
+        );
+        assert_eq!(pending, [3, 4]);
+        assert_eq!(write_waiting(&mut pending, |_| Ok::<_, ()>(false)), Ok(()));
+        assert_eq!(pending, [3, 4]);
+        let mut none: Vec<u32, 4> = Vec::new();
+        let asked = write_waiting(&mut none, |_| -> Result<bool, ()> { panic!("no record") });
+        assert_eq!(asked, Ok(()));
+    }
 
     #[test]
     fn background_steps_pause_about_as_long_as_they_took() {
