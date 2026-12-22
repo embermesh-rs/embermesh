@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use embedded_sdmmc::{Block, BlockDevice};
 
 use crate::apps::{DIR_STEP, LINKS_STEP};
-use crate::fat::{self, END_MARK, Geom, Link};
+use crate::fat::{self, END_MARK, Geom, Link, Root};
 use crate::store::SdError;
 
 /// Bytes in a directory entry.
@@ -28,6 +28,8 @@ const ENTRY: usize = 32;
 /// Directory entries in a block.
 const ENTRIES: u8 = 16;
 
+const ATTR_HIDDEN: u8 = 0x02;
+const ATTR_SYSTEM: u8 = 0x04;
 const ATTR_VOLUME: u8 = 0x08;
 const ATTR_DIR: u8 = 0x10;
 const ATTR_ARCHIVE: u8 = 0x20;
@@ -80,6 +82,11 @@ impl Entry {
         self.raw[11] & (ATTR_DIR | ATTR_VOLUME) == 0
     }
 
+    /// Neither hidden nor a system entry.
+    pub(crate) fn is_shown(&self) -> bool {
+        self.raw[11] & (ATTR_HIDDEN | ATTR_SYSTEM) == 0
+    }
+
     /// The size, as the directory says.
     pub(crate) fn size(&self) -> u32 {
         u32::from_le_bytes([self.raw[28], self.raw[29], self.raw[30], self.raw[31]])
@@ -129,6 +136,14 @@ pub(crate) enum Next {
 }
 
 impl DirScan {
+    /// From the start of the root directory, over at most `blocks` blocks.
+    pub(crate) fn root(g: &Geom, blocks: u32) -> Self {
+        match g.root {
+            Root::Fixed { start, blocks: n } => Self::new(Some((start, n)), 0, blocks),
+            Root::Chain(c) => Self::new(None, c, blocks),
+        }
+    }
+
     /// From the start of the directory at `cluster`, over at most `blocks` blocks.
     pub(crate) fn dir(cluster: u32, blocks: u32) -> Self {
         Self::new(None, cluster, blocks)

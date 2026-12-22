@@ -31,6 +31,17 @@ pub(crate) struct Geom {
     fsinfo: Option<u32>,
     /// Absolute block of cluster 2.
     data_start: u32,
+    /// The root directory.
+    pub root: Root,
+}
+
+/// Where the root directory is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Root {
+    /// A run of blocks before the data area (FAT16).
+    Fixed { start: u32, blocks: u32 },
+    /// A cluster chain (FAT32).
+    Chain(u32),
 }
 
 /// What the FAT says about a cluster.
@@ -242,12 +253,20 @@ pub(crate) fn read_geom<D: BlockDevice>(dev: &D) -> Result<Geom, GeomError<D::Er
     } else {
         cluster_count >= 65525
     };
-    if fat32 {
+    // No overflow: both are sums of parts of `total`, and `start + total` fits.
+    let root_start = start + meta - root_blocks;
+    let root = if fat32 {
         let root = le32(&bpb, 44);
         if root < 2 || root - 2 >= cluster_count {
             return Err(GeomError::NotFat);
         }
-    }
+        Root::Chain(root)
+    } else {
+        Root::Fixed {
+            start: root_start,
+            blocks: root_blocks,
+        }
+    };
     // The FAT must hold an entry for every cluster.
     let entry = if fat32 { 4u64 } else { 2 };
     if (u64::from(cluster_count) + 2) * entry > u64::from(fat_size) * 512 {
@@ -271,8 +290,8 @@ pub(crate) fn read_geom<D: BlockDevice>(dev: &D) -> Result<Geom, GeomError<D::Er
         cluster_count,
         blocks_per_cluster: spc,
         fsinfo,
-        // No overflow: `meta` is part of `total`, and `start + total` fits.
         data_start: start + meta,
+        root,
     })
 }
 
