@@ -781,6 +781,11 @@ mod tests {
             (Board::Rak4631, "WisBlock RAK4631", "WisBlock-RAK4631-Board"),
             (Board::SeeedWioTrackerL1, "Seeed TRACKER L1", "TRACKER L1"),
             (Board::RakWismeshTag, "WisMesh Tag", "WisMesh-Tag"),
+            (
+                Board::ElecrowThinkNodeM3,
+                "ELECROW ThinkNode-M3",
+                "nRF52840-ThinkNode-M3-v1",
+            ),
             // A factory Tag has the RAK4631's bootloader.
             (
                 Board::RakWismeshTag,
@@ -821,6 +826,21 @@ mod tests {
             (Board::SeeedSensecapSolar, "Seeed TRACKER L1", "TRACKER L1"),
             (Board::Rak4631, "WisMesh Tag", "WisMesh-Tag"),
             (Board::Rak3401, "WisMesh Tag", "WisMesh-Tag"),
+            (
+                Board::Rak4631,
+                "ELECROW ThinkNode-M3",
+                "nRF52840-ThinkNode-M3-v1",
+            ),
+            (
+                Board::ElecrowThinkNodeM3,
+                "ELECROW ThinkNodeM1",
+                "nRF52840-ThinkNodeM1-v1",
+            ),
+            (
+                Board::ElecrowThinkNodeM3,
+                "ELECROW ThinkNodeM6",
+                "nRF52840-ThinkNodeM6-v1",
+            ),
             (
                 Board::SeeedWioTrackerL1,
                 "Seeed TRACKER L1",

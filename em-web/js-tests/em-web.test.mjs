@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the twenty boards with their windows and backup files", () => {
+test("boards: the twenty-three boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 22);
+  assert.equal(list.length, 23);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -132,6 +132,16 @@ test("boards: the twenty boards with their windows and backup files", () => {
     assert.deepEqual(b.backupFiles, like.backupFiles);
     assert.equal(b.status, "untested");
   }
+  // The Elecrow ThinkNode M3 has the RAK4631's windows and backup files.
+  const m3 = list.find((b) => b.name === "elecrow-thinknode-m3");
+  const m3Like = list.find((b) => b.name === "rak4631");
+  assert.equal(m3.alias, "m3");
+  assert.equal(m3.chip, "nRF52840");
+  assert.deepEqual(m3.app, m3Like.app);
+  assert.deepEqual(m3.data, m3Like.data);
+  assert.equal(m3.ext, null);
+  assert.deepEqual(m3.backupFiles, m3Like.backupFiles);
+  assert.equal(m3.status, "untested");
   const s3 = list.find((b) => b.name === "xiao-esp32s3");
   assert.equal(s3.chip, "ESP32-S3");
   assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");
@@ -631,6 +641,19 @@ test("checkBootInfo keeps the Wio Tracker L1 and WisMesh Tag ids to their own bo
   assert.equal(em.checkBootInfo("rak-wismesh-tag", rak), "match");
   throwsCode(() => em.checkBootInfo("seeed-wio-tracker-l1", rak), "E_BOOT_OTHER_BOARD");
   throwsCode(() => em.checkBootInfo("seeed-wio-tracker-l1", info("", "TRACKER L1 1W")), "E_BOOT_OTHER_BOARD");
+});
+
+test("checkBootInfo keeps the ThinkNode ids apart", () => {
+  const info = (model, boardId) => ({ version: "UF2 Bootloader 0.9.2", model, boardId });
+  const m3 = info("ELECROW ThinkNode-M3", "nRF52840-ThinkNode-M3-v1");
+  assert.equal(em.checkBootInfo("elecrow-thinknode-m3", m3), "match");
+  for (const board of ["rak4631", "heltec-t114", "seeed-t1000e", "rak-wismesh-tag"]) {
+    throwsCode(() => em.checkBootInfo(board, m3), "E_BOOT_OTHER_BOARD");
+  }
+  for (const n of ["1", "6"]) {
+    const other = info(`ELECROW ThinkNodeM${n}`, `nRF52840-ThinkNodeM${n}-v1`);
+    throwsCode(() => em.checkBootInfo("elecrow-thinknode-m3", other), "E_BOOT_OTHER_BOARD");
+  }
 });
 
 test("parseBootInfo and checkBootInfo", () => {

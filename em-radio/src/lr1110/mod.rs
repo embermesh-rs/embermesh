@@ -784,6 +784,10 @@ where
 {
     type Error = Error<SPI::Error>;
 
+    fn is_config_refused(e: &Self::Error) -> bool {
+        matches!(e, Error::InvalidConfig(_))
+    }
+
     /// Reset pulse (a GPIO, not a bus write), then GetVersion twice and
     /// GetStatus, reads only. Up to three such cycles, 10 ms apart, while
     /// nothing answers; a bootloader or another chip type ends it at once. [`Error::NotFound`] unless the answer reports
