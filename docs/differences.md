@@ -382,6 +382,14 @@ The LR1110 (Seeed T1000-E, Elecrow ThinkNode M3) has LoRa bandwidths from 10.4 t
   [invalid saved radio setting](#invalid-saved-radio-settings). From an older binary companion file
   the node's other settings are still read.
 
+## Refused calibration on an LR2021
+
+An LR2021 refuses the front-end calibration of a frequency, or reports it saturated, when a strong
+signal is on the air during it. ZephCore repeats a saturated one up to 10 times and a refused one not
+at all, then carries on with an uncalibrated receiver. EmberMesh repeats both until one passes (see
+[Transmit guard](#transmit-guard) for the timing), at boot, at a change of the settings, in a receive
+recovery and after a recalibration for temperature, and does not use the radio before that.
+
 ## Radio frequency ranges
 
 ZephCore accepts 150-2500 MHz on every board. EmberMesh accepts only what the board's radio can
