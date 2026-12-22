@@ -748,6 +748,7 @@ dependencies = [
 name = "em-ui"
 version = "0.1.0"
 dependencies = [
+ "em-lua",
  "embedded-graphics-core",
  "fontdue",
  "heapless",
