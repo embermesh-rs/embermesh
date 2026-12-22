@@ -615,6 +615,18 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             }
             return reply;
         }
+        // `wifi.keyexport` too, but for a remote contact and without companion WiFi it is unknown.
+        if source != CliSource::Remote && self.caps.get().companion_wifi {
+            let untrusted = self.untrusted_app(source);
+            let prefs = &mut self.h().prefs;
+            let before = prefs.wifi_key_export;
+            if key_export_cli(line, untrusted, prefs, &mut reply) {
+                if prefs.wifi_key_export != before {
+                    fx.save |= SaveMask::PREFS;
+                }
+                return reply;
+            }
+        }
         let gated = source != CliSource::Console;
         // The app's CLI over an untrusted link (TCP) never reaches the key or the WiFi password.
         let untrusted = self.untrusted_app(source);
@@ -630,7 +642,6 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 key_export: !gated || (self.key_export && !untrusted),
                 key_import: !gated || (self.key_import && !untrusted),
                 wifi_pwd_readable: source != CliSource::Remote && !untrusted,
-                wifi_key_settable: source != CliSource::Remote && !untrusted,
                 factory_reset_ok: !untrusted,
                 secret: false,
                 to_console: !gated,
@@ -642,6 +653,15 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             (cfx, host.save)
         };
         fx.save |= cfx.save | host_save;
+        // A caller that may not set `wifi.keyexport` changed a `wifi.*` setting: turn it off, so
+        // that it cannot choose the network the private key is exposed on. (A line that only
+        // mentions one turns it off too, which is the safe side.)
+        if (source == CliSource::Remote || untrusted)
+            && cfx.save.contains(SaveMask::PREFS)
+            && line.windows(5).any(|w| w == b"wifi.")
+        {
+            self.h().prefs.wifi_key_export = 0;
+        }
         fx.reboot = fx.reboot.or(cfx.reboot);
         fx.power_off |= cfx.power_off;
         fx.factory_reset |= cfx.factory_reset;
@@ -1273,6 +1293,47 @@ fn find_arg<'a>(cmd: &'a str, head: &str) -> Option<&'a str> {
     cmd.strip_prefix(head)
         .filter(|r| r.is_empty() || r.starts_with(' '))
         .map(str::trim)
+}
+
+/// Runs `get wifi.keyexport` or `set wifi.keyexport <0|1>` (the opt-in for the private key export
+/// over WiFi) into `r`. False, with `r` untouched,
+/// for any other line: the CLI then answers it. The caller handles where the line is unknown (a
+/// remote contact, an image without companion WiFi).
+#[inline(never)] // smaller than inlined into `run_cli`
+fn key_export_cli(line: &[u8], untrusted: bool, prefs: &mut NodePrefs, r: &mut CliReply) -> bool {
+    let (tag, cmd) = split_tag(cli_line(line));
+    let set = cmd.strip_prefix("set wifi.keyexport ");
+    if set.is_none() && cmd != "get wifi.keyexport" {
+        return false;
+    }
+    let mut name = "";
+    let text = match set {
+        None if prefs.wifi_key_export != 0 => "> 1",
+        None => "> 0",
+        // The TCP port has no authentication: it must not grant itself the key.
+        Some(_) if untrusted => cli::REFUSED_OVER_WIFI,
+        // Exactly 0 or 1: a typo never turns it on.
+        Some("0") => {
+            prefs.wifi_key_export = 0;
+            "> wifi.keyexport is now 0"
+        }
+        Some("1") => {
+            prefs.wifi_key_export = 1;
+            // The saved network is the one the node joins at the next boot: someone else may
+            // have changed it since this boot, so the owner sees it.
+            name = match cli_line(&prefs.wifi_ssid) {
+                "" => "(not set)",
+                ssid => ssid,
+            };
+            "> wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the \
+             private key. Saved network: "
+        }
+        Some(_) => "ERROR: use 0|1",
+    };
+    for part in [tag, text, name] {
+        let _ = r.0.push_str(part);
+    }
+    true
 }
 
 /// The find-me CLI (companion only).

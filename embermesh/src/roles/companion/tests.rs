@@ -1711,6 +1711,82 @@ fn wifi_keyexport_opens_the_key_export_only() {
     assert_eq!(n.one(&[CMD_EXPORT_PRIVATE_KEY]), [RESP_CODE_DISABLED]);
 }
 
+/// `wifi.keyexport`'s replies: exactly 0 or 1, and the saved network named when it goes on.
+#[test]
+fn wifi_keyexport_replies() {
+    let mut n = wifi_node(47);
+    let mut run = |line: &str| {
+        let mut sys = n.rig.sys();
+        let mut fx = Effects::NONE;
+        let source = CliSource::App;
+        let r = n
+            .role
+            .run_cli(line.as_bytes(), 0, source, &mut sys, &mut fx);
+        let on = n.role.prefs().wifi_key_export;
+        let text = std::string::String::from(r.as_str());
+        (text, fx.save.contains(SaveMask::PREFS), on)
+    };
+    for bad in [" ", " 10", " 1x", " -1", " on", " 2", " 1 1"] {
+        let (r, saved, on) = run(&std::format!("set wifi.keyexport{bad}"));
+        assert_eq!(
+            (r.as_str(), saved, on),
+            ("ERROR: use 0|1", false, 0),
+            "`{bad}`"
+        );
+    }
+    // Other spellings, and a second command on the line, are not the setting.
+    for c in [
+        "SET WIFI.KEYEXPORT 1",
+        "set WIFI.keyexport 1",
+        "set  wifi.keyexport 1",
+        "set wifi.keyexport",
+        "set wifi.keyexport1",
+        "set wifi.key 1",
+        "set wifi.enabled 1\nset wifi.keyexport 1",
+        "set wifi.ssid x\rset wifi.keyexport 1",
+    ] {
+        assert_eq!(run(c).2, 0, "`{c}`");
+    }
+    run("set wifi.clear");
+    let warning = "> wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can \
+                   copy the private key. Saved network: ";
+    let (r, saved, on) = run("set wifi.keyexport 1");
+    assert_eq!(
+        (r, saved, on),
+        (std::format!("{warning}(not set)"), true, 1)
+    );
+    assert_eq!(run("01|get wifi.keyexport").0, "01|> 1");
+    let ssid = "N".repeat(32);
+    run(&std::format!("set wifi.ssid {ssid}"));
+    let r = run("set wifi.keyexport 1").0;
+    assert_eq!(r, std::format!("{warning}{ssid}"));
+    assert!(r.len() <= 150, "one v-contact message");
+    let (r, saved, on) = run("set wifi.keyexport 0");
+    assert_eq!(
+        (r.as_str(), saved, on),
+        ("> wifi.keyexport is now 0", true, 0)
+    );
+    assert_eq!(run("get wifi.keyexport").0, "> 0");
+}
+
+/// An image without companion WiFi does not know the setting.
+#[test]
+fn wifi_keyexport_needs_companion_wifi() {
+    let mut n = Node::new(48);
+    for (line, want) in [
+        ("get wifi.keyexport", "??: wifi.keyexport"),
+        ("set wifi.keyexport 1", "unknown config: wifi.keyexport 1"),
+    ] {
+        let mut sys = n.rig.sys();
+        let mut fx = Effects::NONE;
+        let r = n
+            .role
+            .run_cli(line.as_bytes(), 0, CliSource::App, &mut sys, &mut fx);
+        assert_eq!(r.as_str(), want);
+        assert!(fx.save.is_empty());
+    }
+}
+
 /// The USB console turns `wifi.keyexport` on, and it survives a reboot; a prefs file without
 /// the key boots with it off.
 #[test]
@@ -2735,7 +2811,6 @@ fn cli_console_output_goes_to_the_console_only() {
             key_export: true,
             key_import: true,
             wifi_pwd_readable: true,
-            wifi_key_settable: true,
             factory_reset_ok: true,
             secret: false,
             to_console,
