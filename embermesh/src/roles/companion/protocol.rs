@@ -293,15 +293,23 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 self.h().reply(&b[..n]);
             }
             // Over an untrusted link (TCP) both key commands answer as if compiled out
-            // (`RESP_CODE_DISABLED`, upstream's reply without `ENABLE_PRIVATE_KEY_EXPORT`).
+            // (`RESP_CODE_DISABLED`, upstream's reply without `ENABLE_PRIVATE_KEY_EXPORT`); the
+            // owner can open the export alone (`set wifi.keyexport 1`, off by default).
             CMD_EXPORT_PRIVATE_KEY => {
-                if self.key_export && !self.rx_untrusted {
+                let untrusted = self.rx_untrusted;
+                if self.key_export && (!untrusted || self.h().prefs.wifi_key_export == 1) {
                     let blob = self.mesh.self_id().export();
                     let mut rsp = Zeroizing::new([0u8; 1 + PRV_KEY_SIZE]);
                     rsp[0] = RESP_CODE_PRIVATE_KEY;
                     rsp[1..].copy_from_slice(&blob[..PRV_KEY_SIZE]);
-                    // Never to a TCP client, also when the request came over Bluetooth or USB.
-                    self.h().reply_secret(&rsp[..]);
+                    if untrusted {
+                        // To the TCP client that asked, never a copy to another app.
+                        self.h().reply_private(&rsp[..]);
+                    } else {
+                        // Asked over Bluetooth or USB: never to a TCP client, whatever the
+                        // setting.
+                        self.h().reply_secret(&rsp[..]);
+                    }
                 } else {
                     self.h().reply(&[RESP_CODE_DISABLED]);
                 }
