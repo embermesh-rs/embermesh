@@ -793,6 +793,9 @@
 ** Local configuration. You can use this space to add your redefinitions
 ** without modifying the main part of the file.
 */
+#if defined(EMLUA)	/* EmberMesh */
+#include "emlua_conf.h"
+#endif
 
 
 

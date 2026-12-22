@@ -69,8 +69,8 @@ static int str_len (lua_State *L) {
 ** computing '-pos'.
 */
 static size_t posrelatI (lua_Integer pos, size_t len) {
-  if (pos > 0)
-    return (size_t)pos;
+  if (pos > 0)  /* EmberMesh: cast, 2^32 is 0 in 32 bits; 'len + 2' is as far out as any */
+    return ((lua_Unsigned)pos > (lua_Unsigned)len + 1) ? len + 2 : (size_t)pos;
   else if (pos == 0)
     return 1;
   else if (pos < -(lua_Integer)len)  /* inverted comparison */
@@ -161,6 +161,7 @@ static int str_rep (lua_State *L) {
     luaL_Buffer b;
     char *p = luaL_buffinitsize(L, &b, totallen);
     while (n-- > 1) {  /* first n-1 copies (followed by separator) */
+      emlua_poll(L);  /* EmberMesh */
       memcpy(p, s, l * sizeof(char)); p += l;
       if (lsep > 0) {  /* empty 'memcpy' is not that cheap */
         memcpy(p, sep, lsep * sizeof(char));
@@ -207,6 +208,7 @@ static int str_char (lua_State *L) {
 }
 
 
+#if !defined(EMLUA)	/* EmberMesh: no string.dump */
 /*
 ** Buffer to store the result of 'string.dump'. It must be initialized
 ** after the call to 'lua_dump', to ensure that the function is on the
@@ -241,6 +243,7 @@ static int str_dump (lua_State *L) {
   luaL_pushresult(&state.B);
   return 1;
 }
+#endif
 
 
 
@@ -410,6 +413,7 @@ static const char *classend (MatchState *ms, const char *p) {
     case '[': {
       if (*p == '^') p++;
       do {  /* look for a ']' */
+        emlua_poll_at(ms->L, p);  /* EmberMesh */
         if (l_unlikely(p == ms->p_end))
           luaL_error(ms->L, "malformed pattern (missing ']')");
         if (*(p++) == L_ESC && p < ms->p_end)
@@ -444,13 +448,15 @@ static int match_class (int c, int cl) {
 }
 
 
-static int matchbracketclass (int c, const char *p, const char *ec) {
+static int matchbracketclass (lua_State *L, int c, const char *p,  /* EmberMesh: L */
+                              const char *ec) {
   int sig = 1;
   if (*(p+1) == '^') {
     sig = 0;
     p++;  /* skip the '^' */
   }
   while (++p < ec) {
+    emlua_poll_at(L, p);  /* EmberMesh */
     if (*p == L_ESC) {
       p++;
       if (match_class(c, uchar(*p)))
@@ -476,7 +482,7 @@ static int singlematch (MatchState *ms, const char *s, const char *p,
     switch (*p) {
       case '.': return 1;  /* matches any char */
       case L_ESC: return match_class(c, uchar(*(p+1)));
-      case '[': return matchbracketclass(c, p, ep-1);
+      case '[': return matchbracketclass(ms->L, c, p, ep-1);
       default:  return (uchar(*p) == c);
     }
   }
@@ -493,6 +499,7 @@ static const char *matchbalance (MatchState *ms, const char *s,
     int e = *(p+1);
     int cont = 1;
     while (++s < ms->src_end) {
+      emlua_poll_at(ms->L, s);  /* EmberMesh */
       if (*s == e) {
         if (--cont == 0) return s+1;
       }
@@ -506,8 +513,10 @@ static const char *matchbalance (MatchState *ms, const char *s,
 static const char *max_expand (MatchState *ms, const char *s,
                                  const char *p, const char *ep) {
   ptrdiff_t i = 0;  /* counts maximum expand for item */
-  while (singlematch(ms, s + i, p, ep))
+  while (singlematch(ms, s + i, p, ep)) {
+    emlua_poll(ms->L);  /* EmberMesh */
     i++;
+  }
   /* keeps trying to match with the maximum repetitions */
   while (i>=0) {
     const char *res = match(ms, (s+i), ep+1);
@@ -568,9 +577,10 @@ static const char *match_capture (MatchState *ms, const char *s, int l) {
 
 
 static const char *match (MatchState *ms, const char *s, const char *p) {
-  if (l_unlikely(ms->matchdepth-- == 0))
+  if (l_unlikely(ms->matchdepth-- == 0 || emlua_stack_low(ms->L)))  /* EmberMesh */
     luaL_error(ms->L, "pattern too complex");
   init: /* using goto to optimize tail recursion */
+  emlua_poll(ms->L);  /* EmberMesh */
   if (p != ms->p_end) {  /* end of pattern? */
     switch (*p) {
       case '(': {  /* start capture */
@@ -606,8 +616,8 @@ static const char *match (MatchState *ms, const char *s, const char *p) {
               luaL_error(ms->L, "missing '[' after '%%f' in pattern");
             ep = classend(ms, p);  /* points to what is next */
             previous = (s == ms->src_init) ? '\0' : *(s - 1);
-            if (!matchbracketclass(uchar(previous), p, ep - 1) &&
-               matchbracketclass(uchar(*s), p, ep - 1)) {
+            if (!matchbracketclass(ms->L, uchar(previous), p, ep - 1) &&
+               matchbracketclass(ms->L, uchar(*s), p, ep - 1)) {
               p = ep; goto init;  /* return match(ms, s, ep); */
             }
             s = NULL;  /* match failed */
@@ -670,7 +680,7 @@ static const char *match (MatchState *ms, const char *s, const char *p) {
 
 
 
-static const char *lmemfind (const char *s1, size_t l1,
+static const char *lmemfind (lua_State *L, const char *s1, size_t l1,  /* EmberMesh: L */
                                const char *s2, size_t l2) {
   if (l2 == 0) return s1;  /* empty strings are everywhere */
   else if (l2 > l1) return NULL;  /* avoids a negative 'l1' */
@@ -679,6 +689,7 @@ static const char *lmemfind (const char *s1, size_t l1,
     l2--;  /* 1st char will be checked by 'memchr' */
     l1 = l1-l2;  /* 's2' cannot be found after that */
     while (l1 > 0 && (init = (const char *)memchr(s1, *s2, l1)) != NULL) {
+      emlua_poll(L);  /* EmberMesh */
       init++;   /* 1st char is already checked */
       if (memcmp(init, s2+1, l2) == 0)
         return init-1;
@@ -781,7 +792,7 @@ static int str_find_aux (lua_State *L, int find) {
   /* explicit request or no special characters? */
   if (find && (lua_toboolean(L, 4) || nospecials(p, lp))) {
     /* do a plain search */
-    const char *s2 = lmemfind(s + init, ls - init, p, lp);
+    const char *s2 = lmemfind(L, s + init, ls - init, p, lp);
     if (s2) {
       lua_pushinteger(L, (s2 - s) + 1);
       lua_pushinteger(L, (s2 - s) + lp);
@@ -874,6 +885,7 @@ static void add_s (MatchState *ms, luaL_Buffer *b, const char *s,
   const char *news = lua_tolstring(L, 3, &l);
   const char *p;
   while ((p = (char *)memchr(news, L_ESC, l)) != NULL) {
+    emlua_poll(L);  /* EmberMesh */
     luaL_addlstring(b, news, p - news);
     p++;  /* skip ESC */
     if (*p == L_ESC)  /* '%%' */
@@ -1121,6 +1133,7 @@ static int lua_number2strx (lua_State *L, char *buff, int sz,
 static void addquoted (luaL_Buffer *b, const char *s, size_t len) {
   luaL_addchar(b, '"');
   while (len--) {
+    emlua_poll(b->L);  /* EmberMesh */
     if (*s == '"' || *s == '\\' || *s == '\n') {
       luaL_addchar(b, '\\');
       luaL_addchar(b, *s);
@@ -1288,6 +1301,7 @@ static int str_format (lua_State *L) {
       int maxitem = MAX_ITEM;  /* maximum length for the result */
       char *buff = luaL_prepbuffsize(&b, maxitem);  /* to put result */
       int nb = 0;  /* number of bytes in result */
+      emlua_poll(L);  /* EmberMesh */
       if (++arg > top)
         return luaL_argerror(L, arg, "no value");
       strfrmt = getformat(L, strfrmt, form);
@@ -1330,7 +1344,7 @@ static int str_format (lua_State *L) {
           break;
         }
         case 'p': {
-          const void *p = lua_topointer(L, arg);
+          const void *p = emlua_pointer(L, lua_topointer(L, arg));  /* EmberMesh */
           checkformat(L, form, L_FMTFLAGSC, 0);
           if (p == NULL) {  /* avoid calling 'printf' with argument NULL */
             p = "(null)";  /* result */
@@ -1541,6 +1555,7 @@ static KOption getdetails (Header *h, size_t totalsize,
                            const char **fmt, int *psize, int *ntoalign) {
   KOption opt = getoption(h, fmt, psize);
   int align = *psize;  /* usually, alignment follows size */
+  emlua_poll(h->L);  /* EmberMesh */
   if (opt == Kpaddalign) {  /* 'X' gets alignment from following option */
     if (**fmt == '\0' || getoption(h, fmt, &align) == Kchar || align == 0)
       luaL_argerror(h->L, 1, "invalid next option for option 'X'");
@@ -1799,8 +1814,10 @@ static int str_unpack (lua_State *L) {
         break;
       }
       case Kstring: {
-        size_t len = (size_t)unpackint(L, data + pos, h.islittle, size, 0);
-        luaL_argcheck(L, len <= ld - pos - size, 2, "data string too short");
+        /* EmberMesh: compared before the cast, which cuts it in 32 bits */
+        lua_Unsigned ulen = (lua_Unsigned)unpackint(L, data + pos, h.islittle, size, 0);
+        size_t len = (size_t)ulen;
+        luaL_argcheck(L, ulen <= ld - pos - size, 2, "data string too short");
         lua_pushlstring(L, data + pos + size, len);
         pos += len;  /* skip string */
         break;
@@ -1829,7 +1846,7 @@ static int str_unpack (lua_State *L) {
 static const luaL_Reg strlib[] = {
   {"byte", str_byte},
   {"char", str_char},
-  {"dump", str_dump},
+  /* EmberMesh: no string.dump */
   {"find", str_find},
   {"format", str_format},
   {"gmatch", gmatch},

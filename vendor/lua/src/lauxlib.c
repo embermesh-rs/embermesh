@@ -54,6 +54,7 @@ static int findfield (lua_State *L, int objidx, int level) {
     return 0;  /* not found */
   lua_pushnil(L);  /* start 'next' loop */
   while (lua_next(L, -2)) {  /* for each pair in table */
+    emlua_poll(L);  /* EmberMesh */
     if (lua_type(L, -2) == LUA_TSTRING) {  /* ignore non-string keys */
       if (lua_rawequal(L, objidx, -1)) {  /* found object? */
         lua_pop(L, 1);  /* remove value (but keep name) */
@@ -243,6 +244,7 @@ LUALIB_API int luaL_error (lua_State *L, const char *fmt, ...) {
 }
 
 
+#if !defined(EMLUA)	/* EmberMesh: no files, no malloc */
 LUALIB_API int luaL_fileresult (lua_State *L, int stat, const char *fname) {
   int en = errno;  /* calls to Lua API may change this value */
   if (stat) {
@@ -301,6 +303,7 @@ LUALIB_API int luaL_execresult (lua_State *L, int stat) {
   }
 }
 
+#endif
 /* }====================================================== */
 
 
@@ -478,6 +481,12 @@ static void *resizebox (lua_State *L, int idx, size_t newsize) {
   lua_Alloc allocf = lua_getallocf(L, &ud);
   UBox *box = (UBox *)lua_touserdata(L, idx);
   void *temp = allocf(ud, box->box, box->bsize, newsize);
+#if defined(EMLUA)	/* EmberMesh: as for all other memory, collect and try again */
+  if (l_unlikely(temp == NULL && newsize > 0)) {
+    lua_gc(L, LUA_GCCOLLECT);
+    temp = allocf(ud, box->box, box->bsize, newsize);
+  }
+#endif
   if (l_unlikely(temp == NULL && newsize > 0)) {  /* allocation error? */
     lua_pushliteral(L, "not enough memory");
     lua_error(L);  /* raise a memory error */
@@ -722,6 +731,7 @@ LUALIB_API void luaL_unref (lua_State *L, int t, int ref) {
 ** =======================================================
 */
 
+#if !defined(EMLUA)	/* EmberMesh: no files, no malloc */
 typedef struct LoadF {
   int n;  /* number of pre-read characters */
   FILE *f;  /* file being read */
@@ -837,6 +847,7 @@ LUALIB_API int luaL_loadfilex (lua_State *L, const char *filename,
 }
 
 
+#endif
 typedef struct LoadS {
   const char *s;
   size_t size;
@@ -936,7 +947,15 @@ LUALIB_API const char *luaL_tolstring (lua_State *L, int idx, size_t *len) {
         int tt = luaL_getmetafield(L, idx, "__name");  /* try name */
         const char *kind = (tt == LUA_TSTRING) ? lua_tostring(L, -1) :
                                                  luaL_typename(L, idx);
+#if defined(EMLUA)	/* EmberMesh: no real addresses */
+        const void *p = emlua_pointer(L, lua_topointer(L, idx));
+        if (p == NULL)  /* not in the app's block? */
+          lua_pushfstring(L, "%s: builtin", kind);
+        else
+          lua_pushfstring(L, "%s: %p", kind, p);
+#else
         lua_pushfstring(L, "%s: %p", kind, lua_topointer(L, idx));
+#endif
         if (tt != LUA_TNIL)
           lua_remove(L, -2);  /* remove '__name' */
         break;
@@ -1036,6 +1055,7 @@ LUALIB_API const char *luaL_gsub (lua_State *L, const char *s,
 }
 
 
+#if !defined(EMLUA)	/* EmberMesh: no files, no malloc */
 static void *l_alloc (void *ud, void *ptr, size_t osize, size_t nsize) {
   (void)ud; (void)osize;  /* not used */
   if (nsize == 0) {
@@ -1128,6 +1148,7 @@ LUALIB_API lua_State *luaL_newstate (void) {
 }
 
 
+#endif
 LUALIB_API void luaL_checkversion_ (lua_State *L, lua_Number ver, size_t sz) {
   lua_Number v = lua_version(L);
   if (sz != LUAL_NUMSIZES)  /* check numeric types */

@@ -27,6 +27,7 @@ static int luaB_print (lua_State *L) {
   for (i = 1; i <= n; i++) {  /* for each argument */
     size_t l;
     const char *s = luaL_tolstring(L, i, &l);  /* convert it to string */
+    emlua_poll(L);  /* EmberMesh */
     if (i > 1)  /* not the first element? */
       lua_writestring("\t", 1);  /* add a tab before it */
     lua_writestring(s, l);  /* print it */
@@ -46,8 +47,10 @@ static int luaB_warn (lua_State *L) {
   int n = lua_gettop(L);  /* number of arguments */
   int i;
   luaL_checkstring(L, 1);  /* at least one argument */
-  for (i = 2; i <= n; i++)
+  for (i = 2; i <= n; i++) {
+    emlua_poll(L);  /* EmberMesh */
     luaL_checkstring(L, i);  /* make sure all arguments are strings */
+  }
   for (i = 1; i < n; i++)  /* compose warning */
     lua_warning(L, lua_tostring(L, i), 1);
   lua_warning(L, lua_tostring(L, n), 0);  /* close warning */
@@ -140,6 +143,13 @@ static int luaB_setmetatable (lua_State *L) {
   luaL_argexpected(L, t == LUA_TNIL || t == LUA_TTABLE, 2, "nil or table");
   if (l_unlikely(luaL_getmetafield(L, 1, "__metatable") != LUA_TNIL))
     return luaL_error(L, "cannot change a protected metatable");
+#if defined(EMLUA)	/* EmberMesh: no script finalizers */
+  if (t == LUA_TTABLE) {
+    lua_pushliteral(L, "__gc");
+    if (l_unlikely(lua_rawget(L, 2) != LUA_TNIL))
+      return luaL_error(L, "__gc is not supported");
+  }
+#endif
   lua_settop(L, 2);
   lua_setmetatable(L, 1);
   return 1;
@@ -320,6 +330,7 @@ static int luaB_ipairs (lua_State *L) {
 }
 
 
+#if !defined(EMLUA)	/* EmberMesh: no dofile, loadfile, load */
 static int load_aux (lua_State *L, int status, int envidx) {
   if (l_likely(status == LUA_OK)) {
     if (envidx != 0) {  /* 'env' parameter? */
@@ -420,6 +431,7 @@ static int luaB_dofile (lua_State *L) {
   lua_callk(L, 0, LUA_MULTRET, 0, dofilecont);
   return dofilecont(L, 0, 0);
 }
+#endif
 
 
 static int luaB_assert (lua_State *L) {
@@ -506,12 +518,10 @@ static int luaB_tostring (lua_State *L) {
 static const luaL_Reg base_funcs[] = {
   {"assert", luaB_assert},
   {"collectgarbage", luaB_collectgarbage},
-  {"dofile", luaB_dofile},
+  /* EmberMesh: no dofile, loadfile, load */
   {"error", luaB_error},
   {"getmetatable", luaB_getmetatable},
   {"ipairs", luaB_ipairs},
-  {"loadfile", luaB_loadfile},
-  {"load", luaB_load},
   {"next", luaB_next},
   {"pairs", luaB_pairs},
   {"pcall", luaB_pcall},

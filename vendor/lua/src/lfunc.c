@@ -169,6 +169,8 @@ void luaF_newtbcupval (lua_State *L, StkId level) {
   lua_assert(level > L->tbclist.p);
   if (l_isfalse(s2v(level)))
     return;  /* false doesn't need to be closed */
+  if (!ttisfulluserdata(s2v(level)))  /* EmberMesh: only the library's own buffers */
+    luaG_runerror(L, "to-be-closed values are not supported");
   checkclosemth(L, level);  /* value must have a close method */
   while (cast_uint(level - L->tbclist.p) > MAXDELTA) {
     L->tbclist.p += MAXDELTA;  /* create a dummy node at maximum delta */

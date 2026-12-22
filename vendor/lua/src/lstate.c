@@ -168,6 +168,10 @@ void luaE_shrinkCI (lua_State *L) {
 ** handling to work).
 */
 void luaE_checkcstack (lua_State *L) {
+  if (emlua_stack_out(L))  /* EmberMesh: no room left for a message handler */
+    luaD_errerr(L);
+  if (emlua_stack_low(L))  /* EmberMesh: the real stack, not only the count */
+    luaG_runerror(L, "C stack overflow");
   if (getCcalls(L) == LUAI_MAXCCALLS)
     luaG_runerror(L, "C stack overflow");
   else if (getCcalls(L) >= (LUAI_MAXCCALLS / 10 * 11))
@@ -177,7 +181,7 @@ void luaE_checkcstack (lua_State *L) {
 
 LUAI_FUNC void luaE_incCstack (lua_State *L) {
   L->nCcalls++;
-  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS))
+  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS || emlua_stack_low(L)))  /* EmberMesh */
     luaE_checkcstack(L);
 }
 
@@ -376,6 +380,7 @@ LUA_API lua_State *lua_newstate (lua_Alloc f, void *ud) {
   L->tt = LUA_VTHREAD;
   g->currentwhite = bitmask(WHITE0BIT);
   L->marked = luaC_white(g);
+  *(void **)lua_getextraspace(L) = ud;  /* EmberMesh: the context, for every poll */
   preinit_thread(L, g);
   g->allgc = obj2gco(L);  /* by now, only object is the main thread */
   L->next = NULL;

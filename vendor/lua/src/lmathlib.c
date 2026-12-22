@@ -209,6 +209,7 @@ static int math_min (lua_State *L) {
   int i;
   luaL_argcheck(L, n >= 1, 1, "value expected");
   for (i = 2; i <= n; i++) {
+    emlua_poll(L);  /* EmberMesh: strings are compared too */
     if (lua_compare(L, i, imin, LUA_OPLT))
       imin = i;
   }
@@ -223,6 +224,7 @@ static int math_max (lua_State *L) {
   int i;
   luaL_argcheck(L, n >= 1, 1, "value expected");
   for (i = 2; i <= n; i++) {
+    emlua_poll(L);  /* EmberMesh: strings are compared too */
     if (lua_compare(L, imax, i, LUA_OPLT))
       imax = i;
   }
@@ -626,8 +628,9 @@ static void setseed (lua_State *L, Rand64 *state,
 ** randomization).
 */
 static void randseed (lua_State *L, RanState *state) {
-  lua_Unsigned seed1 = (lua_Unsigned)time(NULL);
-  lua_Unsigned seed2 = (lua_Unsigned)(size_t)L;
+  /* EmberMesh: 'math.randomseed' returns these: never the address of 'L' */
+  lua_Unsigned seed1 = ((lua_Unsigned)emlua_seed(L) << 32) | emlua_seed(L);
+  lua_Unsigned seed2 = ((lua_Unsigned)emlua_seed(L) << 32) | emlua_seed(L);
   setseed(L, state->s, seed1, seed2);
 }
 

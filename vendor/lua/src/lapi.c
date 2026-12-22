@@ -27,7 +27,9 @@
 #include "lstring.h"
 #include "ltable.h"
 #include "ltm.h"
+#if !defined(EMLUA)	/* EmberMesh: no precompiled chunks */
 #include "lundump.h"
+#endif
 #include "lvm.h"
 
 
@@ -1108,6 +1110,7 @@ LUA_API int lua_load (lua_State *L, lua_Reader reader, void *data,
 }
 
 
+#if !defined(EMLUA)	/* EmberMesh: no precompiled chunks */
 LUA_API int lua_dump (lua_State *L, lua_Writer writer, void *data, int strip) {
   int status;
   TValue *o;
@@ -1121,6 +1124,7 @@ LUA_API int lua_dump (lua_State *L, lua_Writer writer, void *data, int strip) {
   lua_unlock(L);
   return status;
 }
+#endif
 
 
 LUA_API int lua_status (lua_State *L) {
@@ -1172,7 +1176,10 @@ LUA_API int lua_gc (lua_State *L, int what, ...) {
         luaC_step(L);
       }
       else {  /* add 'data' to total debt */
-        debt = cast(l_mem, data) * 1024 + g->GCdebt;
+        /* EmberMesh: no overflow, also not in what 'incstep' makes of it */
+        long long d = cast(long long, data) * 1024 + g->GCdebt;
+        const long long most = MAX_LMEM / 1024;
+        debt = cast(l_mem, (d > most) ? most : (d < -most) ? -most : d);
         luaE_setdebt(g, debt);
         luaC_checkGC(L);
       }

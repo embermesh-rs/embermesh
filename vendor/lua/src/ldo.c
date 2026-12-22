@@ -29,7 +29,9 @@
 #include "lstring.h"
 #include "ltable.h"
 #include "ltm.h"
+#if !defined(EMLUA)	/* EmberMesh: no precompiled chunks */
 #include "lundump.h"
+#endif
 #include "lvm.h"
 #include "lzio.h"
 
@@ -438,6 +440,7 @@ static void rethook (lua_State *L, CallInfo *ci, int nres) {
 static StkId tryfuncTM (lua_State *L, StkId func) {
   const TValue *tm;
   StkId p;
+  emlua_poll(L);  /* EmberMesh: a '__call' chain moves the arguments every time */
   checkstackGCp(L, 1, func);  /* space for metamethod */
   tm = luaT_gettmbyobj(L, s2v(func), TM_CALL);  /* (after previous GC) */
   if (l_unlikely(ttisnil(tm)))
@@ -544,6 +547,9 @@ l_sinline int precallC (lua_State *L, StkId func, int nresults,
   int n;  /* number of returns */
   CallInfo *ci;
   checkstackGCp(L, LUA_MINSTACK, func);  /* ensure minimum stack size */
+  emlua_poll(L);  /* EmberMesh */
+  if (emlua_stack_low(L))  /* EmberMesh: room for the C function itself */
+    luaE_checkcstack(L);
   L->ci = ci = prepCallInfo(L, func, nresults, CIST_C,
                                L->top.p + LUA_MINSTACK);
   lua_assert(ci->top.p <= L->stack_last.p);
@@ -654,7 +660,7 @@ CallInfo *luaD_precall (lua_State *L, StkId func, int nresults) {
 l_sinline void ccall (lua_State *L, StkId func, int nResults, l_uint32 inc) {
   CallInfo *ci;
   L->nCcalls += inc;
-  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS)) {
+  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS || emlua_stack_low(L))) {  /* EmberMesh */
     checkstackp(L, 0, func);  /* free any use of EXTRA_STACK */
     luaE_checkcstack(L);
   }
@@ -871,7 +877,7 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
   else if (L->status != LUA_YIELD)  /* ended with errors? */
     return resume_error(L, "cannot resume dead coroutine", nargs);
   L->nCcalls = (from) ? getCcalls(from) : 0;
-  if (getCcalls(L) >= LUAI_MAXCCALLS)
+  if (getCcalls(L) >= LUAI_MAXCCALLS || emlua_stack_low(L))  /* EmberMesh */
     return resume_error(L, "C stack overflow", nargs);
   L->nCcalls++;
   luai_userstateresume(L, nargs);
@@ -1021,7 +1027,12 @@ static void f_parser (lua_State *L, void *ud) {
   int c = zgetc(p->z);  /* read first character */
   if (c == LUA_SIGNATURE[0]) {
     checkmode(L, p->mode, "binary");
+#if defined(EMLUA)	/* EmberMesh: no precompiled chunks, whatever the mode */
+    checkmode(L, "t", "binary");
+    cl = NULL;  /* not reached */
+#else
     cl = luaU_undump(L, p->z, p->name);
+#endif
   }
   else {
     checkmode(L, p->mode, "text");

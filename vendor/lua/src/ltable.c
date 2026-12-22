@@ -85,7 +85,18 @@
 #define hashboolean(t,p)	hashpow2(t, p)
 
 
+#if defined(EMLUA)
+/*
+** EmberMesh: the order of 'pairs' must not depend on where the app's block or the program lies. An
+** object is hashed by its distance from the table (neither ever moves, and both are in the block),
+** anything else by its distance from a function of the program.
+*/
+#define hashobject(t,o)		hashmod(t, point2uint(o) - point2uint(t))
+#define hashpointer(t,p)	hashmod(t, point2uint(p) - point2uint(&luaH_new))
+#else
 #define hashpointer(t,p)	hashmod(t, point2uint(p))
+#define hashobject(t,o)		hashpointer(t, o)
+#endif
 
 
 #define dummynode		(&dummynode_)
@@ -180,7 +191,7 @@ static Node *mainpositionTV (const Table *t, const TValue *key) {
     }
     default: {
       GCObject *o = gcvalue(key);
-      return hashpointer(t, o);
+      return hashobject(t, o);  /* EmberMesh */
     }
   }
 }
@@ -510,6 +521,7 @@ static void reinsert (lua_State *L, Table *ot, Table *t) {
   int size = sizenode(ot);
   for (j = 0; j < size; j++) {
     Node *old = gnode(ot, j);
+    emlua_poll(L);  /* EmberMesh: colliding keys make this quadratic */
     if (!isempty(gval(old))) {
       /* doesn't need barrier/invalidate cache, as entry was
          already present in the table */
@@ -563,6 +575,7 @@ void luaH_resize (lua_State *L, Table *t, unsigned int newasize,
     exchangehashpart(t, &newt);  /* and new hash */
     /* re-insert into the new hash the elements from vanishing slice */
     for (i = newasize; i < oldasize; i++) {
+      emlua_poll(L);  /* EmberMesh */
       if (!isempty(&t->array[i]))
         luaH_setint(L, t, i + 1, &t->array[i]);
     }
