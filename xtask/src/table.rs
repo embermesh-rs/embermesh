@@ -732,7 +732,10 @@ const ESP_BASE: u32 = 0x10000;
 /// Raised from 1249 to 1250 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 1,279,696 bytes keyed against 1,278,704 before (+992), the RAK3112 companion.
-const ESP_COMPANION_TARGET: u32 = 1250;
+/// Raised from 1250 to 1251 KiB for the contact dump that waits for room in the TCP queue (the
+/// room check through the link fan-out, the wake when the queue drains): the XIAO's 1,280,032
+/// bytes keyed against 1,279,680 before (+352), the RAK3112's 1,280,128 against 1,279,760 (+368).
+const ESP_COMPANION_TARGET: u32 = 1251;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
 // larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
@@ -743,7 +746,9 @@ const ESP_COMPANION_TARGET: u32 = 1250;
 /// against 1,247,280 before (CI stand-in key; that was already 48 bytes over 1218 KiB).
 /// Raised from 1219 to 1220 KiB for the mesh time sync's vouch cutoff and the advert hold's end:
 /// 1,248,288 bytes keyed against 1,247,904 before both (+272, then +112).
-const HELTEC_V3_COMPANION_TARGET: u32 = 1220;
+/// Raised from 1220 to 1221 KiB for the contact dump's own room check through the link fan-out:
+/// 1,249,296 bytes keyed against 1,249,232 before (+64).
+const HELTEC_V3_COMPANION_TARGET: u32 = 1221;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
 /// with the transmit-start signal and the fan prefs keys every board now carries.
@@ -1072,7 +1077,9 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 884;
 /// Raised from 2099 to 2100 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 2,150,240 bytes keyed against 2,149,232 before (+1008).
-const ESP_TDECK_TARGET: u32 = 2100;
+/// Raised from 2100 to 2101 KiB for the contact dump's own room check through the link fan-out:
+/// 2,150,432 bytes keyed against 2,150,352 before (+80).
+const ESP_TDECK_TARGET: u32 = 2101;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration

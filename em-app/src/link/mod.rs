@@ -221,6 +221,15 @@ impl<A: CompanionLink, B: CompanionLink> CompanionLink for MultiLink<A, B> {
         (a || b) && (!a || self.a.is_write_busy()) && (!b || self.b.is_write_busy())
     }
 
+    /// The reply target's room; with no target connected, whether any link takes a frame.
+    fn has_dump_room(&self) -> bool {
+        match self.asker() {
+            Some(Side::A) => self.a.has_dump_room(),
+            Some(Side::B) => self.b.has_dump_room(),
+            None => !self.is_write_busy(),
+        }
+    }
+
     /// See the routing rules on [`MultiLink`]. `Ok` when nobody is connected.
     fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
         if is_reply(frame)
