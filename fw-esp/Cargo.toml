@@ -734,6 +734,8 @@ tdeck-ui = [
     "psram",
     "em-app/ui",
     "em-app/sd",
+    # A settings save reads the flash thousands of times without it; the cache is on the PSRAM.
+    "em-app/lfs-cache",
     "dep:em-ui",
     "dep:em-sdstore",
     "dep:em-age",

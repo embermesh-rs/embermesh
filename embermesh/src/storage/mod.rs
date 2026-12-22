@@ -298,6 +298,26 @@ pub trait Storage {
         Ok(None)
     }
 
+    /// Whether the file holds exactly `want` (false if it cannot be read), from a backend with a
+    /// cheaper way than a [`Storage::read`] per piece. `None` (the default): the caller reads it.
+    #[cfg(feature = "one-mount-scans")]
+    async fn file_equals(&mut self, path: &str, want: &[u8]) -> Option<bool> {
+        let _ = (path, want);
+        None
+    }
+
+    /// How many contact chunk files there are in a row from the first, from a backend with a
+    /// cheaper way than a [`Storage::len`] per chunk. `None` (the default): the caller asks for
+    /// each one.
+    ///
+    /// # Errors
+    ///
+    /// A device error while probing.
+    #[cfg(feature = "one-mount-scans")]
+    async fn contacts_chunk_count(&mut self) -> Result<Option<u32>, StoreError> {
+        Ok(None)
+    }
+
     /// Deletes the file.
     ///
     /// # Errors
@@ -371,6 +391,16 @@ impl<T: Storage> Storage for &mut T {
 
     async fn free_blocks(&mut self, path: &str) -> Result<Option<FreeBlocks>, StoreError> {
         (**self).free_blocks(path).await
+    }
+
+    #[cfg(feature = "one-mount-scans")]
+    async fn file_equals(&mut self, path: &str, want: &[u8]) -> Option<bool> {
+        (**self).file_equals(path, want).await
+    }
+
+    #[cfg(feature = "one-mount-scans")]
+    async fn contacts_chunk_count(&mut self) -> Result<Option<u32>, StoreError> {
+        (**self).contacts_chunk_count().await
     }
 
     async fn remove(&mut self, path: &str) -> Result<(), StoreError> {

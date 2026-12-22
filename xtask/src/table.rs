@@ -1147,7 +1147,10 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 886;
 /// 2,150,432 bytes keyed against 2,150,352 before (+80).
 /// Raised from 2,108 to 2,110 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tdeck_companion` 2,153,040 bytes keyed.
-const ESP_TDECK_TARGET: u32 = 2110;
+/// Raised from 2110 to 2113 KiB for the read cache under littlefs and the one-mount scans of a save
+/// (`em-app/lfs-cache`), which cut the main thread's stall from about 0.45 s to 0.1 s:
+/// 2,153,888 bytes keyed against 2,150,240 before (+3,648).
+const ESP_TDECK_TARGET: u32 = 2113;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration

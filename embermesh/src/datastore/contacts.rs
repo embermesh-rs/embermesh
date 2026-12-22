@@ -721,6 +721,10 @@ impl<S: Storage> CompanionStore<S> {
     ///
     /// A device error while probing.
     pub async fn contacts_chunk_count(&mut self) -> Result<u32, StoreError> {
+        #[cfg(feature = "one-mount-scans")]
+        if let Some(n) = self.storage.contacts_chunk_count().await? {
+            return Ok(n);
+        }
         let mut n = 0;
         while n < CONTACT_CHUNKS_MAX {
             match self.storage.len(&contacts_chunk_path(n)).await {
