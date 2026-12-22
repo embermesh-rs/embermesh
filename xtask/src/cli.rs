@@ -11,7 +11,7 @@ usage: cargo xtask <command>
             [--no-esp] [--target-kib N] [--fail-kib N]
   list [--json]
   menu
-  flash <board> <role> [--dev] [--serial <SERIAL>] [--port <PORT>]
+  flash <board> <role> [--build] [--dev] [--serial <SERIAL>] [--port <PORT>]
         [--erase-data --backup <dir> | --backup <dir>] [--allow-unknown-bootloader]
   flash <board> --image <elf> [--serial <SERIAL>] [--port <PORT>] [--erase-data] [--backup <dir>]
   flash <board> --foreign <file> --image-for <board> --serial <SERIAL> [--port <PORT>]
@@ -45,7 +45,7 @@ boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (te
         rak3112, rak4631, lilygo-tdeck (tdeck), heltec-t096 (t096), heltec-v3 (hv3), heltec-v4 (hv4),
         heltec-v4r8 (hv4r8), seeed-t1000e (t1000e), lilygo-tbeam-1w (tbeam1w),
         seeed-sensecap-solar (solar-p1), heltec-t114 (t114), seeed-wio-tracker-l1 (wio-l1),
-        rak-wismesh-tag (wismesh-tag)
+        rak-wismesh-tag (wismesh-tag), station-g2 (g2), lilygo-tbeam-supreme (tbeams3)
 roles:  companion repeater room-server repeater-uplink room-server-uplink repeater-bridge-rs232
         repeater-bridge-espnow sensor kiss observer maint wipe bringup p256-selftest
 (room-uplink is a short name of room-server-uplink)
@@ -53,8 +53,9 @@ roles:  companion repeater room-server repeater-uplink room-server-uplink repeat
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15), and
 fw-esp/out/<bin>.{elf,bin} and <bin>-merged.bin (ESP32-S3; needs the Espressif toolchain, see
 docs/building.md). The xiao54lr images are for development and test, not released; the rak3112,
-lilygo-tdeck, heltec-v3, heltec-v4, heltec-v4r8, seeed-t1000e, lilygo-tbeam-1w, seeed-sensecap-solar,
-heltec-t114, seeed-wio-tracker-l1 and rak-wismesh-tag images are released, marked untested.
+lilygo-tdeck, heltec-v3, heltec-v4, heltec-v4r8, seeed-sensecap-solar, heltec-t114,
+seeed-wio-tracker-l1, rak-wismesh-tag, station-g2 and lilygo-tbeam-supreme images are released,
+marked untested.
 ESP32-S3 companion, repeater, room-server, their -uplink images and observer builds also write fw-esp/out/<bin>.ota,
 an unsigned OTA package. EM_OTA_PUBKEY (64 hex digits) builds the OTA public key into the
 ESP32-S3 images (a release build); unset, they are dev builds that accept unsigned packages.
@@ -85,6 +86,10 @@ a node in use.
 `build all` also builds the ESP32-S3 images; --no-esp leaves them out (it says so).
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH,
 EMBERMESH_ALLOW_NO_GIT=1.
+flash <board> <role> builds the image first if there is none, and uses the one that is there
+otherwise (it prints its age); --build always builds it. An ESP32-S3 image is built without
+--build only when EM_OTA_PUBKEY is set. backup, restore and recover build a missing `maint` image
+(and the image of --app <role>) in the same way.
 flash: nRF52840 boards need --serial; for the nRF54L15 --serial is an optional probe selector
 VID:PID:SERIAL (required for xiao54lr: no default probe); for the ESP32-S3 boards --serial is required, the board's MAC. An ESP32-S3
 node that runs another image (no ESP-IDF partition table, or other bond and /lfs windows) is
@@ -114,8 +119,8 @@ Heltec V3 only. backup reads the whole
 flash twice; restore takes a safety backup, writes full.bin (--data-only: bond.bin, lfs.bin)
 and reads it back; `recover` erases the whole flash and writes full.bin back. --app, --image
 and --stock-hex are not for ESP32-S3.
-nRF52840: --serial is required. The tool flashes the `maint` image (build it with `cargo xtask
-build <board> maint`), reads or writes the bond store, /lfs and /ext over USB, and flashes the
+nRF52840: --serial is required. The tool flashes the `maint` image (built if it is
+missing), reads or writes the bond store, /lfs and /ext over USB, and flashes the
 app back. restore first takes a safety backup into <dir>.before-<UTC> (or --safety-backup),
 writes only the sectors that differ, compares SHA-256, then puts the app given by --app
 (default: the backup's app.bin; `none` leaves the board in the bootloader; --data-only keeps the
@@ -289,6 +294,8 @@ pub struct FlashArgs {
     pub ota_bench: bool,
     /// Accept a bootloader Model and Board-ID this tool does not know (nRF52840).
     pub allow_unknown_bootloader: bool,
+    /// Build the image even if there is one.
+    pub build: bool,
 }
 
 /// Arguments of `flash <board> --foreign <file>`.
@@ -692,6 +699,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     let (mut erase_data, mut backup) = (false, None);
     let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
     let (mut ota_bench, mut allow_unknown_bootloader) = (false, false);
+    let mut build = false;
     let (mut foreign, mut replace_bootloader, mut built_for) = (None, false, None);
     // Flags the --foreign path refuses to see twice (the other paths keep the last value).
     const ONCE: [&str; 6] = [
@@ -714,6 +722,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         match a.as_str() {
             "--foreign" => foreign = Some(it.next().ok_or("--foreign needs a file")?),
             "--replace-bootloader" => replace_bootloader = true,
+            "--build" => build = true,
             "--image-for" => built_for = Some(it.next().ok_or("--image-for needs a board")?),
             "--dev" => dev = true,
             "--dmg-test" => dmg_test = true,
@@ -744,6 +753,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         }
         let refused = [
             (file.is_some(), "--image"),
+            (build, "--build"),
             (dev, "--dev"),
             (dmg_test, "--dmg-test"),
             (crypto_v2, "--crypto-v2"),
@@ -783,6 +793,9 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         };
         if dev {
             return Err("--dev goes with <board> <role>, not with --image".into());
+        }
+        if build {
+            return Err("--build goes with <board> <role>, not with --image".into());
         }
         if dmg_test {
             return Err("--dmg-test goes with <board> <role>, not with --image".into());
@@ -853,6 +866,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         settings_probe,
         ota_bench,
         allow_unknown_bootloader,
+        build,
     }))
 }
 
@@ -893,7 +907,9 @@ fn parse_foreign(
         | Board::HeltecV3
         | Board::HeltecV4
         | Board::HeltecV4R8
-        | Board::LilygoTbeam1w => {
+        | Board::LilygoTbeam1w
+        | Board::StationG2
+        | Board::LilygoTbeamSupreme => {
             mac_arg(&serial).map_err(|e| e.to_string())?;
         }
         Board::Xiao54 | Board::Xiao54Lr2021 => {
@@ -1081,6 +1097,24 @@ mod tests {
         // Parsing does not supply a serial; the flash and backup commands refuse its absence.
         assert!(p("backup xiao54lr d").is_ok());
         assert!(p("backup xiao54lr --serial 2886:0066:0123ABCD d").is_ok());
+    }
+
+    #[test]
+    fn build_goes_with_a_board_and_a_role() {
+        for (line, want) in [
+            ("flash t1 companion", false),
+            ("flash t1 companion --build", true),
+        ] {
+            let Ok(Command::Flash(a)) = p(line) else {
+                panic!("{line}")
+            };
+            assert_eq!(a.build, want);
+        }
+        assert!(p("flash xiao54 --image a.elf --build").is_err());
+        assert!(
+            p("flash t1 --foreign a.uf2 --image-for t1 --serial ABC123 --backup d --build")
+                .is_err()
+        );
     }
 
     #[test]

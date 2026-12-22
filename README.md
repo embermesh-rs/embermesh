@@ -36,7 +36,7 @@ ESP32-S3; the RAK3112 ones too, marked Untested (see
 | RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
 | RAK4631 WisBlock core | nRF52840 | SX1262 | all five, with RAK1901 and RAK1906 sensor support | UF2 |
 | Heltec Mesh Node T096 | nRF52840 | SX1262 + KCT8103L PA/LNA | all five | UF2 |
-| Seeed T1000-E | nRF52840 | LR1110 (GPS: Airoha AG3335) | companion (no screen), repeater | UF2. Untested on hardware: released, marked Untested |
+| Seeed T1000-E | nRF52840 | LR1110 (GPS: Airoha AG3335) | companion (no screen), repeater | UF2 |
 | Seeed SenseCAP Solar Node P1 | nRF52840 | SX1262 (GPS: Quectel L76KB) | all five | UF2. Untested on hardware: released, marked Untested |
 | Heltec Mesh Node T114 | nRF52840 | SX1262 (GPS on the header) | all five, headless (the screen stays off) | UF2. Untested on hardware: released, marked Untested |
 | Seeed Wio Tracker L1 (and L1 Pro; not the L1 1W) | nRF52840 | SX1262 (GPS: Quectel L76KB) | all five, headless (the screen stays off), with RAK1901 and RAK1906 sensor support on the Grove port | UF2. Untested on hardware: released, marked Untested |
@@ -47,7 +47,9 @@ ESP32-S3; the RAK3112 ones too, marked Untested (see
 | Heltec WiFi LoRa 32 V3 | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested; its USB port is a CP2102 bridge: `cargo xtask` needs `--port` besides `--serial` |
 | Heltec WiFi LoRa 32 V4 | ESP32-S3 | SX1262 + PA/LNA | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
 | Heltec WiFi LoRa 32 V4-R8 | ESP32-S3 | SX1262 + KCT8103L PA/LNA | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
-| LilyGo T-Beam 1W | ESP32-S3 | SX1262 + 1 W PA, PA fan | companion, repeater, room server, sensor, KISS, observer, and repeater and room server with the MQTT uplink | Released, marked Untested (not tested on hardware yet; expect bugs) |
+| LilyGo T-Beam 1W | ESP32-S3 | SX1262 + 1 W PA, PA fan | companion, repeater, room server, sensor, KISS, observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB |
+| B&Q Station G2 | ESP32-S3 | SX1262 + PA | companion, repeater, room server, sensor, KISS, observer, and repeater and room server with the MQTT uplink | Released, marked Untested (not tested on hardware yet; expect bugs) |
+| LilyGo T-Beam Supreme (SX1262 only) | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (not tested on hardware yet; expect bugs) |
 
 The RAK4631 images read WisBlock environment sensors: a RAK1901 (SHTC3: temperature, humidity) and
 a RAK1906 (BME680: temperature, humidity, pressure, altitude, gas resistance), as telemetry for
@@ -56,7 +58,7 @@ RAK3401 report the same identity to the stock bootloader: use the full board nam
 is the RAK3401) and check `--serial`.
 
 The T1000-E has no screen and its radio is an LR1110, not an SX1262. Use the board name
-`seeed-t1000e` (alias `t1000e`); see [docs/flashing.md](docs/flashing.md#seeed-t1000-e-untested)
+`seeed-t1000e` (alias `t1000e`); see [docs/flashing.md](docs/flashing.md#seeed-t1000-e)
 and [docs/differences.md](docs/differences.md#boards).
 
 The SenseCAP Solar Node P1 (`seeed-sensecap-solar`, alias `solar-p1`) is a XIAO nRF52840 on a
@@ -84,11 +86,22 @@ at 22 dBm (about 28 dBm out). Do not put a V4 image on a V4-R8 or the reverse. S
 [docs/flashing.md](docs/flashing.md#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port) and
 [docs/differences.md](docs/differences.md#boards).
 
-The LilyGo T-Beam 1W runs headless, without the GPS. Its PA fan follows the PA's thermistor and runs
-for a transmission only when the PA is already warm (`get fan`, `set fan`). A new node starts at
+The LilyGo T-Beam 1W is tested on hardware as a companion; its other roles, running from a battery
+and the fan under a long, hot transmission are not confirmed. It runs headless, without the GPS. Its
+PA fan follows the PA's thermistor and runs for a transmission only when the PA is already warm
+(`get fan`, `set fan`). A new node starts at
 10 dBm and `set tx` stops at 22 dBm (about 32 dBm out). See
 [docs/flashing.md](docs/flashing.md#lilygo-t-beam-1w) and
 [docs/differences.md](docs/differences.md#boards).
+
+The B&Q Station G2 runs headless, without the GPS or a battery reading. Its PA runs only from a
+15 V USB-C PD source or a 9 to 19 V supply, according to resellers. A new node starts at 7 and
+`set tx` stops at 19; this is the radio's drive level, not the antenna power (about 27 and 35 dBm
+out). Always connect an antenna. See [docs/flashing.md](docs/flashing.md#bq-station-g2).
+
+The LilyGo T-Beam Supreme is supported with the SX1262 only, not the LR1121. It runs without its
+screen, GPS, SD card and sensors. It has no companion WiFi and no uplink images. See
+[docs/flashing.md](docs/flashing.md#lilygo-t-beam-supreme).
 
 The nRF54L15 and ESP32-S3 ports are the newest. Back up the node before you flash it, and read the
 status note in [docs/flashing.md](docs/flashing.md#xiao-nrf54l15-swd) and the
@@ -105,8 +118,8 @@ Espressif toolchain; `cargo xtask build all --no-esp` skips them
    cargo xtask build all
    ```
 
-   This works on Linux and Windows ([what Windows needs](docs/building.md#windows); flashing from
-   Windows is not tested on hardware yet). Images are written to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). `cargo xtask list` shows every board, role and image;
+   This works on Linux and Windows ([what Windows needs](docs/building.md#windows); on
+   Windows only a Heltec T1 has been tested so far). Images are written to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). `cargo xtask list` shows every board, role and image;
    `cargo xtask build <board> <role>` builds one, for example `cargo xtask build xiao repeater`.
 2. **Flash.** For an nRF52840 board, run
    `cargo xtask flash <board> <role> --serial <SERIAL>`. `--serial` is required: it is the board's

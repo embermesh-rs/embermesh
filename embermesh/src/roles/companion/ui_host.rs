@@ -351,6 +351,7 @@ impl<R: Radio, const C: usize, const CH: usize> UiRole for CompanionRole<R, C, C
         if !fits(ssid, p.wifi_ssid.len(), 1) || pwd.is_some_and(|w| !fits(w, p.wifi_pwd.len(), 0)) {
             return false;
         }
+        self.wifi_staged = true;
         let h = self.h();
         h.prefs.wifi_ssid.fill(0);
         h.prefs.wifi_ssid[..ssid.len()].copy_from_slice(ssid);
@@ -753,7 +754,9 @@ mod tests {
         assert_eq!(&p.wifi_pwd[..8], b"12345678");
         assert!(p.wifi_pwd[8..].iter().all(|&b| b == 0));
         // Keep the password, change the name.
+        n.role.wifi_staged = false;
         assert!(n.role.ui_set_wifi(b"Lab", None));
+        assert!(n.role.wifi_staged, "the new network waits for the reboot");
         assert_eq!(crate::prefs::cstr_bytes(&n.role.prefs().wifi_ssid), b"Lab");
         assert_eq!(
             crate::prefs::cstr_bytes(&n.role.prefs().wifi_pwd),

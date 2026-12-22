@@ -158,6 +158,9 @@ pub struct BuildDefaults {
     pub auto_shutdown_mv: u16,
     /// `POWERSAVING_DEFAULT`: 1 only for a light-sleep ESP32 repeater or room server.
     pub powersaving_default: u8,
+    /// `rxgain` (the radio's boosted RX gain) of a fresh node: on, except on a board whose
+    /// receive path must not have it (the B&Q Station G2). A stored setting always wins.
+    pub rx_boost_default: u8,
     /// `CONFIG_ZEPHCORE_GPS_POLL_INTERVAL_SEC`, the companion GPS duty.
     pub gps_poll_interval_sec: u32,
     /// `CONFIG_ZEPHCORE_REPEATER_GPS_INTERVAL_SEC`, the server GPS duty.
@@ -178,6 +181,7 @@ impl Default for BuildDefaults {
             guest_password: "",
             auto_shutdown_mv: 3200,
             powersaving_default: 0,
+            rx_boost_default: 1,
             gps_poll_interval_sec: 300,
             repeater_gps_interval_sec: 172_800,
             bw_max_khz: 500.0,
@@ -350,6 +354,9 @@ pub struct NodePrefs {
     /// failed, bit [`DMG_ALL`] also tries every known key. Other bits are cleared on load.
     /// This port's own key `zc.dmg`, written only while it is not 0.
     pub dmg: u8,
+    /// Companion WiFi: an app over TCP (no authentication) may export the private key. 0 off
+    /// (the default), 1 on. This port's own key `zc.wifi_kx`, written only while it is 1.
+    pub wifi_key_export: u8,
     /// Contact overflow (companion with a card, on-device UI builds): a full contact table
     /// moves its oldest contact to the card instead of dropping it, and an advert brings a card
     /// contact back. 0 off (the default), 1 on. This port's own key `zc.ovf`, written only
@@ -614,6 +621,7 @@ impl NodePrefs {
         bridge_channel: 0,
         bridge_secret: [0; 16],
         dmg: 0,
+        wifi_key_export: 0,
         #[cfg(any(test, feature = "ui-tap"))]
         contact_overflow: 0,
         #[cfg(any(test, feature = "ui-tap"))]
@@ -677,7 +685,7 @@ impl NodePrefs {
             discovery_mod_timestamp: 0,
             adc_multiplier: 0.0,
             owner_info: [0; 120],
-            rx_boost: 1,
+            rx_boost: build.rx_boost_default,
             fem_rxgain: 1,
             rx_duty_cycle: 0,
             meshtimesync: 0,
@@ -729,6 +737,7 @@ impl NodePrefs {
             bridge_channel: BRIDGE_DEFAULT_CHANNEL,
             bridge_secret: [0; 16],
             dmg: 0,
+            wifi_key_export: 0,
             #[cfg(any(test, feature = "ui-tap"))]
             contact_overflow: 0,
             #[cfg(any(test, feature = "ui-tap"))]
@@ -946,12 +955,13 @@ impl NodePrefs {
         self.powersaving_set = sane_bool(self.powersaving_set, 0);
         self.display_rotate = sane_bool(self.display_rotate, 0);
         self.input_rotate = sane_bool(self.input_rotate, 0);
-        self.rx_boost = sane_bool(self.rx_boost, 1);
+        self.rx_boost = sane_bool(self.rx_boost, build.rx_boost_default);
         self.fem_rxgain = sane_bool(self.fem_rxgain, 1);
         self.wake_on_msg = sane_bool(self.wake_on_msg, 1);
         self.msg_light = sane_bool(self.msg_light, 0);
         self.ota_ap = sane_bool(self.ota_ap, 0);
         self.dmg &= DMG_ON | DMG_ALL;
+        self.wifi_key_export = sane_bool(self.wifi_key_export, 0);
         if self.fan_mode > FAN_MODE_OFF {
             self.fan_mode = FAN_MODE_AUTO;
         }
@@ -1085,5 +1095,78 @@ mod bw_tests {
         assert!(!radio_out_of_range(869.5, 8, 62.5, &b));
         assert!(radio_out_of_range(869.5, 8, 100.0, &b));
         assert!(radio_out_of_range(869.5, 8, f32::NAN, &b));
+    }
+}
+
+/// Boards whose build defaults differ: the B&Q Station G2 starts with the boosted RX gain off, and
+/// its power cap (19 dBm) is below the 22 dBm another firmware may have stored.
+#[cfg(test)]
+mod board_default_tests {
+    use super::golden::{companion_text, server_text};
+    use super::*;
+
+    fn g2() -> BuildDefaults {
+        BuildDefaults {
+            tx_power_dbm: 7,
+            max_tx_power_dbm: Some(19),
+            rx_boost_default: 0,
+            ..BuildDefaults::default()
+        }
+    }
+
+    #[test]
+    fn the_rx_gain_of_a_fresh_node_follows_the_board() {
+        for (build, want) in [(BuildDefaults::default(), 1), (g2(), 0)] {
+            for p in [NodePrefs::companion(&build), NodePrefs::repeater(&build)] {
+                assert_eq!(p.rx_boost, want);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_rx_gain_wins_over_the_board_default() {
+        let b = g2();
+        for stored in [0, 1] {
+            let mut from = NodePrefs::companion(&b);
+            from.rx_boost = stored;
+            let mut p = NodePrefs::companion(&b);
+            json::companion_from_json(&mut p, companion_text(&from).as_bytes(), &b).unwrap();
+            assert_eq!(p.rx_boost, stored);
+            let mut p = NodePrefs::repeater(&b);
+            json::server_from_json(&mut p, server_text(&from).as_bytes(), &b).unwrap();
+            assert_eq!(p.rx_boost, stored);
+        }
+    }
+
+    #[test]
+    fn a_file_without_the_key_or_with_garbage_gets_the_board_default() {
+        for (b, want) in [(BuildDefaults::default(), 1), (g2(), 0)] {
+            let mut p = NodePrefs::repeater(&b);
+            json::server_from_json(&mut p, b"{}", &b).unwrap();
+            assert_eq!(p.rx_boost, want);
+            p.rx_boost = 7;
+            p.sanitize(&b);
+            assert_eq!(p.rx_boost, want);
+            // An old binary file without the ZephCore extensions never held a choice.
+            let mut p = NodePrefs::repeater(&b);
+            legacy::server_decode(&mut p, &[0; 200], &b);
+            assert_eq!(p.rx_boost, want);
+        }
+    }
+
+    #[test]
+    fn a_stored_power_above_the_cap_is_clamped() {
+        let b = g2();
+        assert_eq!(NodePrefs::companion(&b).tx_power_dbm, 7);
+        let mut from = NodePrefs::companion(&b);
+        for (stored, want) in [(22, 19), (20, 19), (19, 19), (7, 7), (-9, -9)] {
+            from.tx_power_dbm = stored;
+            let mut p = NodePrefs::companion(&b);
+            json::companion_from_json(&mut p, companion_text(&from).as_bytes(), &b).unwrap();
+            assert_eq!(p.tx_power_dbm, want);
+            let mut p = NodePrefs::repeater(&b);
+            json::server_from_json(&mut p, server_text(&from).as_bytes(), &b).unwrap();
+            assert_eq!(p.tx_power_dbm, want);
+        }
     }
 }

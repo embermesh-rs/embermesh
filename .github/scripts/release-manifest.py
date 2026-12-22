@@ -42,7 +42,7 @@ NRF52_BOARDS = {
     "lilygo_techo": "lilygo-techo",
     "rak3401_1w": "rak3401-1w",
     "rak4631": "rak4631",
-    "seeed_t1000e": "seeed-t1000e",  # untested; repeater and companion only, as the RAK3401
+    "seeed_t1000e": "seeed-t1000e",  # repeater and companion only, as the RAK3401
     "seeed_sensecap_solar": "seeed-sensecap-solar",  # untested
     "heltec_t114": "heltec-t114",  # untested
     "seeed_wio_tracker_l1": "seeed-wio-tracker-l1",  # untested
@@ -52,13 +52,16 @@ NRF52_BOARDS = {
 ESP_BOARDS = {
     "xiao_esp32s3": "xiao-esp32s3",
     "rak3112": "rak3112",  # untested
-    "lilygo_tbeam_1w": "lilygo-tbeam-1w",  # untested
+    "lilygo_tbeam_1w": "lilygo-tbeam-1w",
+    "station_g2": "station-g2",  # untested
 }
-# The Heltec WiFi LoRa 32 boards (all untested): the six node roles, without the uplink images.
+# The Heltec WiFi LoRa 32 boards and the LilyGo T-Beam Supreme (all untested): the six node roles,
+# without the uplink images.
 HELTEC_BOARDS = {
     "heltec_v3": "heltec-v3",
     "heltec_v4": "heltec-v4",
     "heltec_v4r8": "heltec-v4r8",
+    "lilygo_tbeam_supreme": "lilygo-tbeam-supreme",
 }
 HELTEC_MERGED = ["companion", "repeater", "room_server", "sensor", "kiss", "observer"]
 HELTEC_OTA = ["companion", "repeater", "room_server", "observer"]

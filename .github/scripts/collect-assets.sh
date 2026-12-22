@@ -6,8 +6,9 @@
 #   .github/scripts/collect-assets.sh <out dir> <tools dir> <tag> <dist dir> <esp dir> <maint dir> <em-web dir> \
 #       <otafix dir> <otafix.lock>
 #
-# <esp dir> holds the signed ESP32-S3 files (XIAO ESP32-S3, RAK3112, T-Beam 1W, T-Deck companion) the release
-# workflow's esp jobs built, signed and checked.
+# <esp dir> holds the signed ESP32-S3 files (XIAO ESP32-S3, RAK3112, T-Beam 1W, Station G2, T-Beam
+# Supreme, Heltec WiFi LoRa 32, T-Deck companion) the release workflow's esp jobs built, signed and
+# checked.
 # <maint dir> holds the nRF52840 tool images the build job packaged: per board the maint package
 # (*_maint-ota.zip), the wipe package (*_wipe-ota.zip) and the wipe UF2
 # (*_WIPE-identity-and-contacts.uf2). They are published only inside embermesh-tools-<tag>.tar.gz,
@@ -31,8 +32,7 @@ for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak4631 seeed_sens
     install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"
   done
 done
-# The RAK3401 and the Seeed T1000-E (an untested board, marked Untested) have repeater and
-# companion only.
+# The RAK3401 and the Seeed T1000-E have repeater and companion only.
 for board in rak3401_1w seeed_t1000e; do
   for role in repeater companion; do
     install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"
@@ -45,13 +45,13 @@ for role in "${roles[@]}"; do
 done
 
 # ESP32-S3: the merged flash image of every role, and the signed OTA package of the roles that
-# have one, for the XIAO ESP32-S3, the RAK3112 and the LilyGo T-Beam 1W (untested boards, marked
-# Untested), and the
-# LilyGo T-Deck companion (untested too; its only role), and the three Heltec WiFi LoRa 32
-# boards (untested, no uplink images). Not the bridge repeaters
+# have one, for the XIAO ESP32-S3, the RAK3112, the LilyGo T-Beam 1W and the B&Q Station G2, the
+# LilyGo T-Deck companion (its only role), and the three Heltec WiFi LoRa 32 boards and the LilyGo
+# T-Beam Supreme (no uplink images). All but the XIAO and the T-Beam 1W are untested
+# boards. Not the bridge repeaters
 # (*_repeater_bridge_*): BRIDGE_RELEASED in xtask/src/table.rs lets them be released, but this
 # list does not publish them yet.
-for board in xiao_esp32s3 rak3112 lilygo_tbeam_1w; do
+for board in xiao_esp32s3 rak3112 lilygo_tbeam_1w station_g2; do
   for role in companion repeater room_server repeater_uplink room_server_uplink sensor kiss observer; do
     install -m 644 "$esp/${board}_${role}-merged.bin" "$dist/"
   done
@@ -59,8 +59,9 @@ for board in xiao_esp32s3 rak3112 lilygo_tbeam_1w; do
     install -m 644 "$esp/${board}_${role}.ota" "$dist/"
   done
 done
-# The Heltec WiFi LoRa 32 V3, V4 and V4-R8 (untested): six roles, no uplink images.
-for board in heltec_v3 heltec_v4 heltec_v4r8; do
+# The Heltec WiFi LoRa 32 V3, V4 and V4-R8 and the LilyGo T-Beam Supreme (untested): six roles, no
+# uplink images.
+for board in heltec_v3 heltec_v4 heltec_v4r8 lilygo_tbeam_supreme; do
   for role in companion repeater room_server sensor kiss observer; do
     install -m 644 "$esp/${board}_${role}-merged.bin" "$dist/"
   done

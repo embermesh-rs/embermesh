@@ -307,7 +307,7 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
-# The Seeed T1000-E (nRF52840, LR1110, AG3335 GNSS; dev and test only). cargo xtask builds the
+# The Seeed T1000-E (nRF52840, LR1110, AG3335 GNSS). cargo xtask builds the
 # companion and the repeater with `lr1110` and `gps`.
 [[bin]]
 name = "seeed_t1000e_companion"

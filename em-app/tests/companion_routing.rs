@@ -1,7 +1,8 @@
 //! The companion role over the firmware's real fan-out, `MultiLink<MultiLink<USB, BLE>, TCP>`
 //! with the real `TcpLink`, as on the XIAO ESP32-S3 WiFi companion: replies that carry the
 //! Bluetooth PIN, signing replies and the contact dump go to the asking app only; a TCP client
-//! cannot abort another app's dump or sync; the dump ends when its app leaves.
+//! cannot abort another app's dump or sync; the dump ends when its app leaves. With
+//! `wifi.keyexport` on, a TCP app gets the private key it asks for, and nobody else does.
 
 use std::boxed::Box;
 use std::collections::VecDeque;
@@ -109,7 +110,10 @@ impl Node {
             build_date: "7 Dec 2026",
             manufacturer: "test",
             build: b,
-            cli_caps: CliCaps::repeater(),
+            cli_caps: CliCaps {
+                companion_wifi: true,
+                ..CliCaps::repeater()
+            },
             build_epoch: 0,
             adv_blob_slots: 20,
         };
@@ -362,4 +366,114 @@ impl Node {
         self.got(App::Tcp);
         self.got(App::Usb);
     }
+}
+
+/// How many frames are the private key.
+fn keys(frames: &[Vec<u8>]) -> usize {
+    codes(frames)
+        .iter()
+        .filter(|&&c| c == RESP_CODE_PRIVATE_KEY)
+        .count()
+}
+
+/// `n` with `wifi.keyexport` set over `app`, everything sent so far read.
+fn set_keyexport(n: &mut Node, app: App) {
+    n.send(app, b"\x42set wifi.keyexport 1");
+    assert_eq!(n.role.prefs().wifi_key_export, 1);
+    n.clear();
+}
+
+#[test]
+fn the_key_tcp_asks_for_reaches_tcp_only_and_only_with_the_setting_on() {
+    let mut n = Node::new();
+    n.clear();
+    // Off (the default): refused, and TCP cannot turn it on.
+    n.send(App::Tcp, &[CMD_EXPORT_PRIVATE_KEY]);
+    assert_eq!(n.got(App::Tcp), [vec![RESP_CODE_DISABLED]]);
+    n.send(App::Tcp, b"\x42set wifi.keyexport 1");
+    n.clear();
+    n.send(App::Tcp, &[CMD_EXPORT_PRIVATE_KEY]);
+    assert_eq!(n.got(App::Tcp), [vec![RESP_CODE_DISABLED]]);
+    // On, set over Bluetooth: the whole key, to TCP alone.
+    set_keyexport(&mut n, App::Ble);
+    n.send(App::Tcp, &[CMD_EXPORT_PRIVATE_KEY]);
+    let tcp = n.got(App::Tcp);
+    assert_eq!((keys(&tcp), tcp.len(), tcp[0].len()), (1, 1, 65));
+    assert!(n.got(App::Usb).is_empty() && n.got(App::Ble).is_empty());
+}
+
+#[test]
+fn a_key_asked_over_usb_or_bluetooth_never_reaches_tcp() {
+    for on in [false, true] {
+        let mut n = Node::new();
+        if on {
+            set_keyexport(&mut n, App::Usb);
+        }
+        n.clear();
+        for asker in [App::Usb, App::Ble] {
+            n.send(asker, &[CMD_EXPORT_PRIVATE_KEY]);
+            assert_eq!(keys(&n.got(asker)), 1);
+            for other in [App::Usb, App::Ble, App::Tcp] {
+                assert!(n.got(other).is_empty(), "no copy of the key");
+            }
+        }
+        // Bluetooth asks but is busy, so the key waits; a TCP command meanwhile does not
+        // draw it to TCP.
+        n.link.a.b.room = 0;
+        n.send(App::Ble, &[CMD_EXPORT_PRIVATE_KEY]);
+        n.send(App::Tcp, &[CMD_GET_BATT_AND_STORAGE]);
+        n.link.a.b.room = usize::MAX;
+        n.t += 20;
+        n.step();
+        assert_eq!(keys(&n.got(App::Ble)), 1);
+        assert_eq!(keys(&n.got(App::Tcp)), 0);
+        assert_eq!(keys(&n.got(App::Usb)), 0);
+        // Bluetooth asks, is busy, and leaves: the key goes to nobody.
+        n.link.a.b.room = 0;
+        n.send(App::Ble, &[CMD_EXPORT_PRIVATE_KEY]);
+        n.link.a.b.up = false;
+        n.link.a.b.events.push_back(LinkEvent::Disconnected);
+        n.t += 20;
+        n.step();
+        assert_eq!(keys(&n.got(App::Tcp)) + keys(&n.got(App::Usb)), 0);
+    }
+}
+
+#[test]
+fn a_key_whose_tcp_client_left_reaches_nobody() {
+    let ask = || Frame::from_slice(&[CMD_EXPORT_PRIVATE_KEY]).expect("fits");
+    let nobody = |n: &mut Node| {
+        n.t += 20;
+        n.step();
+        for app in [App::Usb, App::Ble, App::Tcp] {
+            assert_eq!(keys(&n.got(app)), 0);
+        }
+    };
+    let mut n = Node::new();
+    set_keyexport(&mut n, App::Usb);
+    // It left before the node read the command, with and without a new client.
+    n.tcp.rx.try_send(ask()).expect("room");
+    n.tcp.on_disconnect();
+    nobody(&mut n);
+    n.tcp.on_connect();
+    n.tcp.rx.try_send(ask()).expect("room");
+    n.tcp.on_disconnect();
+    n.tcp.on_connect();
+    nobody(&mut n);
+    // It left with the key still in its queue: the next client does not get it.
+    n.send(App::Tcp, &[CMD_EXPORT_PRIVATE_KEY]);
+    n.tcp.on_disconnect();
+    n.tcp.on_connect();
+    nobody(&mut n);
+    // The new client is served when it asks itself.
+    n.send(App::Tcp, &[CMD_EXPORT_PRIVATE_KEY]);
+    assert_eq!(keys(&n.got(App::Tcp)), 1);
+    // It leaves between the command and the reply: the link drops the key for everyone.
+    n.tcp.rx.try_send(ask()).expect("room");
+    assert!(n.link.try_recv().is_some());
+    n.tcp.on_disconnect();
+    assert!(n.link.try_send_private(&[RESP_CODE_PRIVATE_KEY, 1]).is_ok());
+    assert!(n.tcp.tx.is_empty());
+    n.tcp.on_connect();
+    nobody(&mut n);
 }

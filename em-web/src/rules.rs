@@ -97,7 +97,8 @@ pub fn parse_manifest_sig(text: &str) -> Result<Vec<u8>, WebError> {
 /// What a checked OTA package says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtaChecked {
-    /// The board field.
+    /// The canonical board name. The header may carry a shorter one
+    /// ([`ota_image::header_board`]).
     pub board: String,
     /// The role field (the header spelling).
     pub role: String,
@@ -201,12 +202,8 @@ fn check_ota(
     role: &str,
     key: Option<&[u8; 32]>,
 ) -> Result<(OtaChecked, OtaHeader), WebError> {
-    if !ota_image::ESP_BOARDS.contains(&board) {
-        return Err(WebError::new(
-            "E_OTA_BOARD",
-            "this board has no OTA package",
-        ));
-    }
+    let header_name = ota_image::header_board(board)
+        .ok_or_else(|| WebError::new("E_OTA_BOARD", "this board has no OTA package"))?;
     let role =
         header_role(role).ok_or_else(|| WebError::input("not a role of an OTA package image"))?;
     if pkg.len() > OTA_MAX {
@@ -222,7 +219,7 @@ fn check_ota(
     // The size was bounded above, so it fits.
     let body_len = u32::try_from(body.len())
         .map_err(|_| WebError::new("E_OTA_TOO_LARGE", "the package is too large"))?;
-    check_header(&header, board, role, body_len, u32::MAX).map_err(ota_err)?;
+    check_header(&header, header_name, role, body_len, u32::MAX).map_err(ota_err)?;
     if let Some(key) = key {
         check_signature(raw, &header, &KeyPolicy::Release(*key)).map_err(ota_err)?;
     }
@@ -242,7 +239,8 @@ fn check_ota(
             .ok_or_else(|| WebError::new("E_OTA_TEXT", "a header text field is not printable"))
     };
     let checked = OtaChecked {
-        board: text(header.board_str())?,
+        // `check_header` matched the header's board field against this board's header name.
+        board: board.to_owned(),
         role: text(header.role_str())?,
         version: text(header.version_str())?,
         body_len,
@@ -553,6 +551,35 @@ mod tests {
         let mut big = pkg.clone();
         big.resize(OTA_MAX + 1, 0);
         assert_eq!(code(&big, "lilygo-tdeck", "companion"), "E_OTA_TOO_LARGE");
+    }
+
+    #[test]
+    fn the_supreme_takes_the_short_header_name_and_reports_the_canonical_one() {
+        const SUPREME: &str = "lilygo-tbeam-supreme";
+        let k = key(7);
+        let pk = k.verifying_key().to_bytes();
+        let pkg = package(&k, "tbeam-supreme", "repeater", &app());
+        assert_eq!(
+            verify_ota(&pkg, SUPREME, "repeater", &pk).unwrap().board,
+            SUPREME
+        );
+        assert_eq!(
+            inspect_ota(&pkg, SUPREME, "repeater")
+                .unwrap()
+                .checked
+                .board,
+            SUPREME
+        );
+        let code = |p: &[u8], b: &str| verify_ota(p, b, "repeater", &pk).unwrap_err().code;
+        // Not for another board, and not under the header name: boards are canonical names.
+        assert_eq!(code(&pkg, "heltec-v3"), "E_OTA_BOARD");
+        assert_eq!(code(&pkg, "tbeam-supreme"), "E_OTA_BOARD");
+        let other = package(&k, "heltec-v3", "repeater", &app());
+        assert_eq!(code(&other, SUPREME), "E_OTA_BOARD");
+        assert_eq!(
+            inspect_ota(&other, SUPREME, "repeater").unwrap_err().code,
+            "E_OTA_BOARD"
+        );
     }
 
     #[test]

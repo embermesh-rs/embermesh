@@ -259,6 +259,7 @@ pub fn args_for(plan: &Plan) -> (BuildArgs, FlashArgs) {
             settings_probe: false,
             ota_bench: false,
             allow_unknown_bootloader: false,
+            build: false,
         },
     )
 }

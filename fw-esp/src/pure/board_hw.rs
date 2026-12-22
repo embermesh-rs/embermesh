@@ -171,6 +171,11 @@ pub const HELTEC_V4R8_NAMES: ProjectNames = project_names!("hv4r8");
 /// `embermesh-tbeam1w-room-server-uplink`, would not fit the descriptor's 31 bytes); the marker
 /// still names the board, and the OTA package names the node role, which is the same.
 pub const TBEAM_1W_NAMES: ProjectNames = project_names!("tbeam1w");
+/// The B&Q Station G2. Its uplink and bridge images carry the plain role's name, as the T-Beam
+/// 1W's do.
+pub const STATION_G2_NAMES: ProjectNames = project_names!("g2");
+/// The LilyGo T-Beam Supreme.
+pub const TBEAM_SUPREME_NAMES: ProjectNames = project_names!("tbeams3");
 
 /// The LilyGo T-Beam 1W's pins, shared with the host tests (`tbeam_pins`), which check the board
 /// module against them.
@@ -236,6 +241,67 @@ pub mod tbeam_1w {
         channel: CHANNEL_GPIO4,
         scale: AdcScale::Meshcore12Bit,
     };
+}
+
+/// The B&Q Station G2's pins and power limits, shared with the host tests (`g2_pins`), which
+/// check the board module against them.
+pub mod station_g2 {
+    /// The SX1262's NRESET.
+    pub const LORA_NRESET_GPIO: u8 = 21;
+    /// The user button, active low. Not an RTC GPIO, so it cannot wake the chip from deep sleep.
+    pub const BUTTON_GPIO: u8 = 38;
+    /// Every GPIO the firmware drives: the SX1262 (NSS 11, SCK 12, MOSI 13, NRESET 21).
+    pub const DRIVEN: &[u8] = &[11, 12, 13, LORA_NRESET_GPIO];
+    /// GPIOs taken as inputs: MISO 14, the user button, BUSY 47 and DIO1 48.
+    pub const INPUTS: &[u8] = &[14, BUTTON_GPIO, 47, 48];
+    /// GPIOs never touched: the OLED's I2C (5, 6), the GPS connector (MCU TX 7, MCU RX 15) and
+    /// the octal PSRAM 33 to 37 (MeshCore's variant has a commented-out TX LED on 35).
+    pub const NEVER_DRIVEN: &[u8] = &[5, 6, 7, 15, 33, 34, 35, 36, 37];
+    /// The SX126x setting cap, dBm. Above it the PA behind the radio is damaged (MeshCore's
+    /// `MAX_LORA_TX_POWER=19`, "max output without burning out the PA"; Meshtastic's
+    /// `SX126X_MAX_POWER 19`).
+    pub const MAX_TX_DBM: i8 = 19;
+    /// The SX126x setting a fresh node starts with, dBm (about 27 dBm out of the PA, MeshCore's
+    /// `LORA_TX_POWER=7`).
+    pub const DEFAULT_TX_DBM: i8 = 7;
+}
+
+/// The LilyGo T-Beam Supreme's pins, shared with the host tests (`tbeam_supreme_pins`), which
+/// check the board module against them.
+pub mod tbeam_supreme {
+    /// The SX1262's chip select.
+    pub const LORA_NSS_GPIO: u8 = 10;
+    /// The SX1262's MOSI.
+    pub const LORA_MOSI_GPIO: u8 = 11;
+    /// The SX1262's SPI clock.
+    pub const LORA_SCK_GPIO: u8 = 12;
+    /// The SX1262's NRESET.
+    pub const LORA_NRESET_GPIO: u8 = 5;
+    /// The PMU's I2C lines (open drain; the clock chip is on them too).
+    pub const PMU_SDA_GPIO: u8 = 42;
+    /// See [`PMU_SDA_GPIO`].
+    pub const PMU_SCL_GPIO: u8 = 41;
+    /// Every GPIO the firmware drives: the SX1262 (NRESET 5, NSS 10, MOSI 11, SCK 12) and the
+    /// PMU's bus.
+    pub const DRIVEN: &[u8] = &[
+        LORA_NRESET_GPIO,
+        LORA_NSS_GPIO,
+        LORA_MOSI_GPIO,
+        LORA_SCK_GPIO,
+        PMU_SCL_GPIO,
+        PMU_SDA_GPIO,
+    ];
+    /// GPIOs taken as inputs: the BOOT button 0 (the deep-sleep wake), DIO1 1, BUSY 4, MISO 13.
+    pub const INPUTS: &[u8] = &[0, 1, 4, 13];
+    /// GPIOs never touched: the GPS (PPS 6, WAKE 7, MCU TX 8, MCU RX 9), the clock chip's
+    /// interrupt 14, the OLED's I2C (17, 18), the IMU (interrupt 33, chip select 34), the SD
+    /// card's and IMU's SPI (35, 36, 37), the PMU's interrupt 40 and the SD card's chip select 47.
+    pub const NEVER_DRIVEN: &[u8] = &[6, 7, 8, 9, 14, 17, 18, 33, 34, 35, 36, 37, 40, 47];
+    /// How long the radio's rail (ALDO3) gets before the radio is touched, ms. Neither MeshCore
+    /// nor Meshtastic states a time for it; twice the 10 ms of the T-Beam 1W's radio supply.
+    pub const RADIO_POWER_SETTLE_MS: u32 = 20;
+    /// The SX1262's own maximum, dBm: no PA behind it.
+    pub const MAX_TX_DBM: i8 = 22;
 }
 
 /// The front-end module on a Heltec V4 board.
@@ -567,6 +633,9 @@ mod tests {
             ("hv3", HELTEC_V3_NAMES),
             ("hv4", HELTEC_V4_NAMES),
             ("hv4r8", HELTEC_V4R8_NAMES),
+            ("tbeam1w", TBEAM_1W_NAMES),
+            ("g2", STATION_G2_NAMES),
+            ("tbeams3", TBEAM_SUPREME_NAMES),
         ];
         let mut every = std::vec::Vec::new();
         for (alias, n) in all {

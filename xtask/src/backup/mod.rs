@@ -12,7 +12,7 @@ pub mod esp32s3;
 pub(crate) mod hash;
 pub mod layout;
 mod manifest;
-mod nrf52;
+pub mod nrf52;
 mod nrf54;
 pub(crate) mod probe;
 pub(crate) mod safety;

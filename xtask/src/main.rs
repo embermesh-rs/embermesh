@@ -4,6 +4,7 @@
 //! `rust-toolchain.toml` selects the pinned nightly, or inside `fw-esp` (the Espressif toolchain). The board and role table is in [`table`].
 
 mod appdesc;
+mod autobuild;
 mod backup;
 mod cli;
 mod dfu_pkg;
@@ -378,6 +379,9 @@ fn dispatch() -> Result<()> {
                 );
                 pick_serial(args.image.board, &what, &mut args.serial)?;
             }
+            // The key as the build reads it, so the two cannot disagree on whether there is one.
+            let key_set = || Ok(ota::pubkey_from_env()?.is_some());
+            autobuild::for_flash(&root(), &args, &key_set, &mut build)?;
             flash::flash(&root(), &args)?
         }
         cli::Command::FlashImage(mut a) => {
@@ -390,9 +394,15 @@ fn dispatch() -> Result<()> {
             };
             backup::flash_elf(&root(), a.board, &a.elf, a.serial.as_deref(), &esp)?;
         }
-        cli::Command::FlashForeign(a) => flash::flash_foreign(&root(), &a)?,
+        cli::Command::FlashForeign(a) => {
+            flash::precheck_foreign(&a)?;
+            // The current firmware is read through the maint image.
+            autobuild::for_maint(&root(), a.board, &mut build)?;
+            flash::flash_foreign(&root(), &a)?
+        }
         cli::Command::Backup(mut cmd) => {
             pick_backup(&mut cmd)?;
+            autobuild::for_backup(&root(), &cmd, &mut build)?;
             backup::run(&root(), &cmd)?
         }
         cli::Command::BackupSeal(a) => backup::sealed::run_seal(&a.dir, &a.file, a.pass)?,
@@ -474,12 +484,35 @@ mod tests {
     }
 
     #[test]
-    fn list_json_shows_the_tbeam_1w_untested_with_ten_released_images() {
+    fn list_json_shows_the_tbeam_1w_released_with_ten_released_images() {
         let j = list_json();
         assert!(j.contains(
-            r#"{"name":"lilygo-tbeam-1w","alias":"tbeam1w","title":"LilyGo T-Beam 1W","chip":"esp32s3","status":"untested"}"#
+            r#"{"name":"lilygo-tbeam-1w","alias":"tbeam1w","title":"LilyGo T-Beam 1W","chip":"esp32s3","status":"released"}"#
         ));
         assert_eq!(j.matches(r#"{"board":"lilygo-tbeam-1w","#).count(), 10);
+    }
+
+    #[test]
+    fn list_json_shows_the_station_g2_and_the_supreme_untested() {
+        let j = list_json();
+        for (name, alias, title, images) in [
+            ("station-g2", "g2", "B&Q Station G2", 9),
+            (
+                "lilygo-tbeam-supreme",
+                "tbeams3",
+                "LilyGo T-Beam Supreme",
+                6,
+            ),
+        ] {
+            assert!(j.contains(&format!(
+                r#"{{"name":"{name}","alias":"{alias}","title":"{title}","chip":"esp32s3","status":"untested"}}"#
+            )));
+            // With the Station G2's ESP-NOW bridge image (released, though no release collects it yet).
+            assert_eq!(
+                j.matches(&format!(r#"{{"board":"{name}","#)).count(),
+                images
+            );
+        }
     }
 
     #[test]
@@ -512,10 +545,10 @@ mod tests {
     }
 
     #[test]
-    fn list_json_shows_the_t1000e_untested_with_its_node_images_released() {
+    fn list_json_shows_the_t1000e_released_with_its_node_images_released() {
         let j = list_json();
         assert!(j.contains(
-            r#"{"name":"seeed-t1000e","alias":"t1000e","title":"Seeed T1000-E","chip":"nrf52840","status":"untested"}"#
+            r#"{"name":"seeed-t1000e","alias":"t1000e","title":"Seeed T1000-E","chip":"nrf52840","status":"released"}"#
         ));
         for role in ["companion", "repeater"] {
             assert!(j.contains(&format!(
@@ -624,7 +657,7 @@ mod tests {
     #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
-        assert_eq!(steps.len(), 51 + 22 + 7 + 7 + 21 + 18 + 10);
+        assert_eq!(steps.len(), 51 + 22 + 7 + 7 + 21 + 18 + 10 + 9 + 6);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
             steps[..51]
@@ -641,7 +674,7 @@ mod tests {
         assert_eq!(steps[24].0.bin, "heltec_t096_companion");
         assert_eq!(steps[28].0.bin, "heltec_t096_kiss");
         assert!(steps[24..29].iter().all(|(i, _)| i.shipped && i.release));
-        // The Seeed T1000-E images (released, marked untested) come after them.
+        // The Seeed T1000-E images (released) come after them.
         assert_eq!(steps[29].0.bin, "seeed_t1000e_companion");
         assert_eq!(steps[30].0.bin, "seeed_t1000e_repeater");
         assert!(steps[29..31].iter().all(|(i, _)| i.shipped && i.release));
@@ -697,7 +730,12 @@ mod tests {
         // The T-Beam 1W follows with the RAK3112's ten images, then the T-Deck.
         assert_eq!(steps[125].0.bin, "lilygo_tbeam_1w_companion");
         assert_eq!(steps[134].0.bin, "lilygo_tbeam_1w_repeater_bridge_espnow");
-        assert_eq!(steps[135].0.bin, "lilygo_tdeck_companion");
+        // The Station G2's nine images and the T-Beam Supreme's six.
+        assert_eq!(steps[135].0.bin, "station_g2_companion");
+        assert_eq!(steps[143].0.bin, "station_g2_repeater_bridge_espnow");
+        assert_eq!(steps[144].0.bin, "lilygo_tbeam_supreme_companion");
+        assert_eq!(steps[149].0.bin, "lilygo_tbeam_supreme_observer");
+        assert_eq!(steps[150].0.bin, "lilygo_tdeck_companion");
     }
 
     #[test]
@@ -708,7 +746,7 @@ mod tests {
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
         let steps = plan(&extras, &[]).unwrap();
-        assert_eq!(steps.len(), 51 + 22 + 1 + 7 + 7 + 2 + 21 + 18 + 10);
+        assert_eq!(steps.len(), 51 + 22 + 1 + 7 + 7 + 2 + 21 + 18 + 10 + 9 + 6);
         assert_eq!(steps[73].0.bin, "p256_selftest");
         assert_eq!(steps[73].0.chip, Chip::Nrf52840);
         let tail: Vec<_> = steps[88..90].iter().map(|(i, d)| (i.bin, *d)).collect();

@@ -273,7 +273,7 @@ pub fn server_decode(prefs: &mut NodePrefs, buf: &[u8], build: &BuildDefaults) {
 
     // Old files never saved the ZephCore extensions and stored these as zero padding.
     if buf.len() < 294 {
-        p.rx_boost = 1;
+        p.rx_boost = build.rx_boost_default;
         p.path_hash_mode = 1;
         p.loop_detect = LOOP_DETECT_MODERATE;
     }

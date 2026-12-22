@@ -78,6 +78,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     // The keyboard, trackball and bus devices lose power, and the backlight goes dark.
     off_pins: &[(POWER_GPIO, Level::Low), (BACKLIGHT_GPIO, Level::Low)],
     default_tx_dbm: None,
+    rx_boost_default: true,
     // 8 MB octal PSRAM.
     psram: PsramKind::Octal8M,
     wired: WiredKind::UsbJtag,

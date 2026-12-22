@@ -30,10 +30,11 @@ The link carries raw mesh packets only. It does not carry the CLI or any other t
 
 | Image | Link | Boards |
 |---|---|---|
-| `repeater-bridge-rs232` | A 3.3 V serial (UART) cable between two nodes | XIAO nRF52840, RAK3401 + RAK13302, XIAO ESP32-S3, RAK3112 |
-| `repeater-bridge-espnow` | ESP-NOW broadcast on one WiFi channel | XIAO ESP32-S3, RAK3112 |
+| `repeater-bridge-rs232` | A 3.3 V serial (UART) cable between two nodes | XIAO nRF52840, RAK3401 + RAK13302, XIAO ESP32-S3, RAK3112, LilyGo T-Beam 1W |
+| `repeater-bridge-espnow` | ESP-NOW broadcast on one WiFi channel | XIAO ESP32-S3, RAK3112, LilyGo T-Beam 1W, B&Q Station G2 |
 
-The RAK3112 is an untested board: its images are released, marked Untested.
+The RAK3112 and Station G2 are untested boards: their images are marked Untested. The LilyGo T-Beam
+1W is released, tested as a companion only: its bridge images are not confirmed on hardware.
 
 `get bridge.type` tells you which image a node runs: `rs232` or `espnow`.
 

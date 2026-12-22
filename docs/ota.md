@@ -16,6 +16,7 @@ make this safe. The first half is for node owners. The second half,
 | XIAO ESP32-S3: sensor, KISS modem | None. Flash over USB | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | XIAO nRF54L15 | None. Flash over SWD | [flashing.md](flashing.md#xiao-nrf54l15-swd) |
 | RAK3112 | Released, marked Untested | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| B&Q Station G2, LilyGo T-Beam Supreme | Released, marked Untested. The same ways as the XIAO ESP32-S3, for the roles each board has | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
 | LilyGo T-Deck | Released, marked Untested. Four ways, all from the device's Firmware update app: web upload, a URL, Bluetooth, or a live hotspot | [LilyGo T-Deck](#lilygo-t-deck) |
 
 On a node with no OTA path, `start ota` replies `Err: no OTA in this build - flash over USB`.
@@ -29,6 +30,7 @@ Each release publishes these files. Take the one named for your board and role.
 | nRF52840 | `<board>_<role>-ota.zip` | For example `xiao_nrf52840_repeater-ota.zip`. A DFU package for the bootloader |
 | XIAO ESP32-S3 (companion, repeater, room server) | `xiao_esp32s3_<role>.ota` | Signed. The role in the name is `companion`, `repeater`, `room_server`, `repeater_uplink` or `room_server_uplink` |
 | XIAO ESP32-S3 (any role) | `xiao_esp32s3_<role>-merged.bin` | Whole-flash image for a USB flash, not for OTA |
+| Other ESP32-S3 boards | `<board>_<role>.ota` | For example `station_g2_repeater.ota` or `lilygo_tbeam_supreme_repeater.ota`. The Heltec boards and the T-Beam Supreme have no uplink files. A node refuses a package made for another board |
 
 Check the file against `SHA256SUMS` from the same release before you use it.
 
@@ -224,6 +226,10 @@ You need:
      ```sh
      curl --data-binary @xiao_esp32s3_repeater.ota http://192.168.100.1/upload
      ```
+
+     On another ESP32-S3 board, send its own `<board>_<role>.ota`, for example
+     `station_g2_repeater.ota` or `lilygo_tbeam_supreme_repeater.ota`. The node refuses a package
+     made for another board.
 
      A good upload answers `OK` with status 200.
 

@@ -12,7 +12,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | LilyGo T-Echo | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
 | RAK4631 WisBlock core | nRF52840 | UF2 drive | [RAK4631](#rak4631) |
 | Heltec Mesh Node T096 | nRF52840 | UF2 drive | [Heltec T096](#heltec-t096) |
-| Seeed T1000-E | nRF52840 | UF2 drive (label `T1000-E`). Untested on hardware: released, marked Untested | [Seeed T1000-E](#seeed-t1000-e-untested) |
+| Seeed T1000-E | nRF52840 | UF2 drive (label `T1000-E`) | [Seeed T1000-E](#seeed-t1000-e) |
 | Seeed SenseCAP Solar Node P1 | nRF52840 | UF2 drive (the OTAFIX Solar bootloader, or the XIAO's). Untested on hardware: released, marked Untested | [Solar Node P1 and T114](#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) |
 | Heltec Mesh Node T114 | nRF52840 | UF2 drive (label `HT-n5262`). Untested on hardware: released, marked Untested | [Solar Node P1 and T114](#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) |
 | Seeed Wio Tracker L1 (not the L1 1W) | nRF52840 | UF2 drive (label `TRACKER L1`). Untested on hardware: released, marked Untested | [Wio Tracker L1 and WisMesh Tag](#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested) |
@@ -24,7 +24,9 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Heltec WiFi LoRa 32 V3 | ESP32-S3 | `cargo xtask flash` over USB with `--serial` and `--port` (its USB port is a CP2102 bridge). Released, marked Untested | [Heltec V3](#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port) |
 | Heltec WiFi LoRa 32 V4 (V4.2 and V4.3) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
 | Heltec WiFi LoRa 32 V4-R8 | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
-| LilyGo T-Beam 1W | ESP32-S3 | `cargo xtask flash` over USB (the first time from another firmware: BOOT + RST into the ROM loader). Released, marked Untested | [T-Beam 1W](#lilygo-t-beam-1w) |
+| LilyGo T-Beam 1W | ESP32-S3 | `cargo xtask flash` over USB (the first time from another firmware: BOOT + RST into the ROM loader) | [T-Beam 1W](#lilygo-t-beam-1w) |
+| B&Q Station G2 | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Station G2](#bq-station-g2) |
+| LilyGo T-Beam Supreme (SX1262 version only) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [T-Beam Supreme](#lilygo-t-beam-supreme) |
 
 ## Web flasher
 
@@ -102,16 +104,21 @@ It checks the UF2 file, does the 1200-baud touch if needed, waits for the drive,
 reports the same serial, mounts it with `udisksctl` if needed (it needs `lsblk`, `stty` and
 `udisksctl`), checks the bootloader's `INFO_UF2.TXT` as `backup` does (a Model or Board-ID of
 another board is refused; one it does not know needs `--allow-unknown-bootloader`), copies the file and waits for the board to restart. If no EmberMesh USB port comes
-back within 60 seconds it only warns, since bring-up images may not enumerate. It needs the `.uf2`
-in `fw-nrf/out/` first. For the nRF54L15 the same command runs `elf-guard.py` and
+back within 60 seconds it only warns, since bring-up images may not enumerate. If the
+image is not built yet, `flash` builds it first; a failed build stops before the board is touched. An
+image that is already in the output folder is used as it is, and `flash` prints its age: after a
+`git pull` add `--build` to rebuild it. A missing ESP32-S3 image is only built by itself when
+`EM_OTA_PUBKEY` is set, because without a key it accepts unsigned updates from anyone in range;
+`--build` builds it anyway. For the nRF54L15 the same command runs `elf-guard.py` and
 `tools/nrf54-flash.sh` (see [XIAO nRF54L15](#xiao-nrf54l15-swd)); back up first.
 
 To do it by hand, follow the steps below.
 
 ### Windows
 
-`cargo xtask` runs on Windows with the same commands and the same checks. **It has not been tested with
-a board on Windows yet**: back up first, and use Linux or the [web flasher](#web-flasher) if you
+`cargo xtask` runs on Windows with the same commands and the same checks. **On Windows it
+has only been tested with a Heltec T1 so far**, not with the other boards, the nRF54L15 or the ESP32-S3,
+and not `restore` or `recover`: back up first, and use Linux or the [web flasher](#web-flasher) if you
 cannot risk the node. What to install: [building.md](building.md#windows).
 
 - Boards are still chosen by `--serial` only, never by a COM port or drive letter. Windows has no
@@ -189,7 +196,7 @@ as the release or the DEV variant (flagged). An ESP32-S3 build is signed or not 
 without it the summary says `DEV, UNSIGNED` and warns that it accepts unsigned updates; with it, it
 says the image is signed with that key, and a stand-in or throwaway key is not for a node in use. The
 summary also reminds you that an ESP32-S3 node running another image needs `cargo xtask backup`
-and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, T1000-E, SenseCAP Solar Node P1, T114, Wio Tracker L1, WisMesh Tag) say so, and the LR2021 carrier's, which
+and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, SenseCAP Solar Node P1, T114, Wio Tracker L1, WisMesh Tag) say so, and the LR2021 carrier's, which
 are built but not released, say that.
 
 ```
@@ -288,7 +295,8 @@ The commands need `git` and, on Linux, `lsblk`, `stty` and `udisksctl` (the same
 data back by copying a UF2 file. The identity and settings are data, and on the XIAO, SenseCAP Solar Node P1, Wio Tracker L1 and T-Echo
 the contacts live in the external flash, which a UF2 cannot reach at all. `maint` is a small app
 that reads and writes these areas over USB. The tool flashes it for you, then puts an app back.
-Build it once per board before you use the commands (`cargo xtask build all` builds it too):
+If it is not built yet, the commands build it first (`--app <role>` builds that role's image too). One
+that is there is used, and its age is printed. To rebuild it, for example after a `git pull`:
 
 ```sh
 cargo xtask build xiao maint
@@ -504,10 +512,12 @@ cargo xtask flash rak4631 sensor --serial <SERIAL>
 - **Sensors.** RAK1901 and RAK1906 modules in the WisBlock sensor slots are found at boot; see
   [differences.md](differences.md#boards).
 
-## Seeed T1000-E (untested)
+## Seeed T1000-E
 
-No one has run the T1000-E images on hardware. The companion and repeater are released, marked
-Untested, so expect bugs and please report what you find; `cargo xtask build` makes them too. The
+Tested on hardware (companion): it sends and receives on a real mesh, the LR1110 (firmware
+`0x0307`) probes and configures cleanly, the battery reading works and the GPS sends NMEA data. The
+repeater has no separate report, and a GPS position fix and a soak are not confirmed; please report
+what you find. The companion and repeater are released, and `cargo xtask build` makes them too. The
 `bringup_t1000e` image is dev only and never released. The board has an nRF52840, an LR1110 radio and an
 AG3335 GPS, and no screen. Its bootloader is the Adafruit UF2 bootloader with SoftDevice S140
 7.3.0, so the app base is `0x27000`, as on the XIAO. Flash with the full board name or the alias
@@ -524,7 +534,8 @@ battery output before you flash a node image.
 - **Enter the bootloader by serial, not by the button.** Try the 1200-baud touch first, or send
   `start dfu` from the repeater CLI (see [Enter the bootloader](#1-enter-the-bootloader)).
   Holding the button while you plug the cable in rarely works: the bootloader expects the
-  opposite button polarity to the one the board has. The UF2 drive is labelled `T1000-E`.
+  opposite button polarity to the one the board has. On the tested unit, button entry failed and
+  the 1200-baud touch worked. The UF2 drive is labelled `T1000-E`.
 - **From Meshtastic or another non-ZephCore firmware: flash the wipe image once, first.** Meshtastic's app
   code still sits where EmberMesh keeps its internal `/lfs` volume, so the volume cannot be
   mounted. EmberMesh never formats data it does not recognise, so nothing is saved: the node gets
@@ -571,7 +582,7 @@ cargo xtask flash t114 repeater --serial <SERIAL>
   the T1 even with `--allow-unknown-bootloader`. The T114 runs headless: the TFT stays
   off.
 - **From Meshtastic or another incompatible firmware: flash the wipe image once, first**, as on
-  the [T1000-E](#seeed-t1000-e-untested). This is only for a node migrating from foreign firmware
+  the [T1000-E](#seeed-t1000-e). This is only for a node migrating from foreign firmware
   whose data EmberMesh cannot mount (the boot console says `WARNING: storage cannot be mounted:
   ...`). Never for an EmberMesh update, and not when coming from ZephCore, whose files EmberMesh
   reads in place: the wipe erases the node's identity, contacts, channels and settings
@@ -618,7 +629,7 @@ cargo xtask flash wismesh-tag repeater --serial <SERIAL>
     bootloader, and the radio's oscillator voltage and the GPS power differ. The Tag's debug pins are
     inside the sealed case, so a damaged bootloader is very hard to recover.
 - **From Meshtastic or another incompatible firmware: flash the wipe image once, first**, as on
-  the [T1000-E](#seeed-t1000-e-untested), only if the boot console says
+  the [T1000-E](#seeed-t1000-e), only if the boot console says
   `WARNING: storage cannot be mounted: ...`. Never for an EmberMesh update or coming from ZephCore.
   Back up first: `seeed_wio_tracker_l1_WIPE-identity-and-contacts.uf2` or
   `rak_wismesh_tag_WIPE-identity-and-contacts.uf2` erases the identity, contacts, channels,
@@ -870,14 +881,23 @@ Nothing needs a debug probe or a bootloader drive.
 - **LilyGo T-Beam 1W** (`lilygo-tbeam-1w`, alias `tbeam1w`; 16 MB flash, 8 MB octal PSRAM, the
   RAK3112's partition table) has the RAK3112's images: `companion` (BLE and the companion's WiFi),
   `repeater`, `room_server`, `sensor`, `kiss`, the two uplink images, the two bridge images and
-  `observer`. The repeater, room server and sensor have light sleep. Released, marked Untested. It
+  `observer`. The repeater, room server and sensor have light sleep. Released. It
   runs headless, without the GPS. See [its section](#lilygo-t-beam-1w).
+- **B&Q Station G2** (`station-g2`, alias `g2`; 16 MB flash, 8 MB octal PSRAM, the RAK3112's
+  partition table) has `companion` (BLE and the companion's WiFi), `repeater`, `room_server`,
+  `sensor`, `kiss`, `observer`, the two uplink images and the ESP-NOW bridge image (not in the
+  releases: build it locally). There is no RS232 bridge image. The repeater, room server and sensor
+  have light sleep. Released, marked Untested. See [its section](#bq-station-g2).
+- **LilyGo T-Beam Supreme** (`lilygo-tbeam-supreme`, alias `tbeams3`; SX1262 version only; 8 MB
+  flash, the Heltec V3's partition table) has `companion` (BLE only), `repeater`, `room_server`,
+  `sensor`, `kiss` and `observer`. The repeater, room server and sensor have light sleep. Released,
+  marked Untested. See [its section](#lilygo-t-beam-supreme).
 
 A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
-room server, their `_uplink` images, the bridge images and the observer (for [OTA updates](ota.md)). The
-RAK3112 images are released too, marked Untested. To flash
-with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
+room server, their `_uplink` images and the observer (for [OTA updates](ota.md)). The bridge images
+are not in the releases: build them locally. The other ESP32-S3 boards' images are released too,
+all but the LilyGo T-Beam 1W's marked Untested. To flash with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
 in `fw-esp/out/`.
 
 ### What you need
@@ -886,7 +906,7 @@ in `fw-esp/out/`.
   `esptool` 5 or newer. `esptool` clears the chip's download-mode flag before every reset that xtask
   makes, so a flashed or backed-up board starts its firmware instead of the ROM loader. The commands
   stop early with an install hint if either tool is missing or too old.
-- Linux, or [Windows](#windows) (not tested with a board yet), with the board plugged in over USB.
+- Linux, or [Windows](#windows) (not tested with an ESP32-S3 board yet), with the board plugged in over USB.
 - The board's MAC address, for `--serial`.
 
 ### Find the board
@@ -967,6 +987,10 @@ cargo xtask flash hv4 repeater --serial AA:BB:CC:DD:EE:FF
 
 #### LilyGo T-Beam 1W
 
+Tested on hardware as a companion. The other roles (repeater, room server, sensor, KISS modem,
+observer and the uplink images), running from a battery and the fan under a long, hot transmission
+are not confirmed; please report what you find.
+
 EmberMesh runs the chip's USB-Serial-JTAG port, so a T-Beam 1W that runs EmberMesh is found by
 `--serial <MAC>` alone. Do not give `--port`.
 
@@ -993,6 +1017,69 @@ cargo xtask flash tbeam1w repeater --serial AA:BB:CC:DD:EE:FF --backup ~/em-back
 - **Fan.** The PA fan runs at boot until the first temperature reading, then follows `set fan`
   (see [cli.md](cli.md#power-and-battery)).
 
+#### B&Q Station G2
+
+The G2 uses the chip's USB-Serial-JTAG port, so a G2 that runs EmberMesh is found by
+`--serial <MAC>` alone. Do not give `--port`.
+
+```sh
+cargo xtask build g2 repeater
+cargo xtask flash g2 repeater --serial AA:BB:CC:DD:EE:FF --backup ~/em-backup/g2
+```
+
+Nobody has tested these images on a G2 yet. Back the node up first
+(`cargo xtask backup g2 <dir> --serial <MAC>`).
+
+- **Power.** According to resellers, the PA runs only from a 15 V USB-C PD source or a 9 to 19 V
+  supply.
+- **Antenna.** Always connect an antenna before you power the board.
+- **Download mode.** If the board does not enter download mode, hold BOOT, press RESET, then
+  release BOOT, and run the command again. If it does not start after a flash, press RESET. These
+  are the usual ESP32-S3 steps, untested on a G2.
+- **Transmit power.** `set tx` is the SX1262's drive level, not the power at the antenna. A new node
+  starts at 7 (about 27 dBm out). `set tx` stops at 19 (about 35 dBm out). Above 19 the PA can burn
+  out.
+- **Receive gain.** `radio.rxgain` starts off, as the vendor and MeshCore advise. ZephCore starts it
+  on.
+- **Not used.** There is no battery reading. The screen and the GPS stay off.
+- **Power-off.** After `poweroff`, only a reset or a power cycle wakes the board.
+- **Moving from ZephCore.** EmberMesh keeps the bond store and `/lfs` where ZephCore's Station G2
+  keeps them. This has not been run on a board, so back up first.
+- **Only the G2's images.** Its images carry a board marker. The RAK3112, the T-Deck, the Heltec V4
+  and V4-R8 and the T-Beam 1W have the same flash size and partition table. An image for one of
+  them could drive the G2's PA too hard. Give `g2` as the board name every time.
+
+#### LilyGo T-Beam Supreme
+
+Only the SX1262 version is supported. The LR1121 version is not: do not flash it.
+
+The board uses the chip's USB-Serial-JTAG port, so one that runs EmberMesh is found by
+`--serial <MAC>` alone. Do not give `--port`.
+
+```sh
+cargo xtask build tbeams3 repeater
+cargo xtask flash tbeams3 repeater --serial AA:BB:CC:DD:EE:FF --backup ~/em-backup/tbeams3
+```
+
+Nobody has tested these images on a T-Beam Supreme yet. Back the node up first
+(`cargo xtask backup tbeams3 <dir> --serial <MAC>`).
+
+- **Download mode.** If the board does not enter download mode, hold BOOT, press RESET, then
+  release BOOT, and run the command again. If it does not start after a flash, press RESET. These
+  are the usual ESP32-S3 steps, untested on a T-Beam Supreme.
+- **Power chip.** The AXP2101 is set up at boot. The radio and sensor supplies are on, and so is
+  the M.2 slot's (DC3, 3.3 V), as with MeshCore and Meshtastic. The GPS, SD card, header and other
+  expansion supplies are off. The battery voltage comes from this chip. It charges at 500 mA to
+  4.2 V.
+- **Not used.** The screen, GPS, SD card and sensors.
+- **Power-off.** BOOT wakes the board.
+- **The name in an OTA package.** A `.ota` file names this board `tbeam-supreme`, because the full
+  name does not fit the package header.
+- **No companion WiFi and no uplink images.** The firmware does not use the board's external PSRAM.
+- **Only the Supreme's images.** The Heltec V3 has the same flash size, partition table and eFuse
+  PSRAM reading. The board marker in the image tells them apart. A node that runs no marked image
+  cannot be told from a V3 by these, so give the board name you really have.
+
 ### Flash
 
 ```sh
@@ -1005,7 +1092,8 @@ cargo xtask flash xiaos3 repeater --serial AA:BB:CC:DD:EE:FF
 `cargo xtask flash xiaos3 --image <elf> --serial <MAC>`. Before it writes, xtask checks that:
 
 - the file is an Xtensa ELF and its name starts with the board's prefix (`xiao_esp32s3_`,
-  `rak3112_`, `lilygo_tdeck_`, `heltec_v3_`, `heltec_v4_`, `heltec_v4r8_` or `lilygo_tbeam_1w_`), so an image for another board is refused;
+  `rak3112_`, `lilygo_tdeck_`, `heltec_v3_`, `heltec_v4_`, `heltec_v4r8_`, `lilygo_tbeam_1w_`,
+  `station_g2_` or `lilygo_tbeam_supreme_`), so an image for another board is refused;
 - the partition CSV puts the bond store and `/lfs` where the board's backup layout has them;
 - the board is the one `--serial` names (see above);
 - the node already runs an image of this layout, or you gave `--backup`;
