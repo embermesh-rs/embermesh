@@ -841,7 +841,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         use handler::contact_frame;
         use meshcore::advert::ADV_TYPE_NONE;
         use meshcore::companion::{ContactFrame, EndOfContacts, RESP_CODE_CONTACT};
-        while self.iter.active && link.is_connected() && !link.is_write_busy() {
+        while self.iter.active && link.is_connected() && link.has_dump_room() {
             let it = self.iter;
             if it.idx < it.num {
                 let frame = self

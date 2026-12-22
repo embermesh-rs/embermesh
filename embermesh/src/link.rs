@@ -65,6 +65,13 @@ pub trait CompanionLink {
     fn is_connected(&self) -> bool;
     /// Whether the next [`try_send`](Self::try_send) would be refused.
     fn is_write_busy(&self) -> bool;
+    /// Whether the client that asked takes the next frame of a long reply (the contact dump)
+    /// without losing any. A link that is never write-busy because it drops what does not fit
+    /// must override it, or most of the dump is lost. Default: not
+    /// [write-busy](Self::is_write_busy).
+    fn has_dump_room(&self) -> bool {
+        !self.is_write_busy()
+    }
     /// Queues a whole frame or nothing.
     ///
     /// # Errors
