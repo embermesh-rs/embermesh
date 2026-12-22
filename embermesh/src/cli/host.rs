@@ -893,6 +893,14 @@ pub trait CliHost {
     fn wifi_password_readable(&self) -> bool {
         true
     }
+    /// Companion WiFi: whether `set wifi.keyexport` may run. False for the app's CLI over TCP,
+    /// which has no authentication and must not grant itself the private key, and for a remote
+    /// contact; the command then replies [`REFUSED_OVER_WIFI`].
+    ///
+    /// [`REFUSED_OVER_WIFI`]: crate::cli::REFUSED_OVER_WIFI
+    fn wifi_key_export_settable(&self) -> bool {
+        true
+    }
     /// Whether `erase` (factory reset) may run. False for the app's CLI over TCP, which has no
     /// authentication; the command then replies [`REFUSED_OVER_WIFI`].
     ///

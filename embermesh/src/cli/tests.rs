@@ -2909,6 +2909,50 @@ fn companion_local() {
         "set wifi.enabled 0",
         "> wifi.enabled is now 0 (reboot to apply)",
     );
+    // The key export over WiFi: off by default, exactly 0 or 1, saved.
+    eq(&mut m, "get wifi.keyexport", "> 0");
+    for bad in ["10", "1x", "-1", "on", "2", ""] {
+        let (r, fx) = run(&mut m, &std::format!("set wifi.keyexport {bad}"), 0);
+        assert_eq!(r, "ERROR: use 0|1", "`{bad}`");
+        assert!(fx.is_none());
+    }
+    // Other spellings, and a second command on the line, are not the setting.
+    for c in [
+        "set wifi.keyexport",
+        "SET WIFI.KEYEXPORT 1",
+        "set WIFI.keyexport 1",
+        "set  wifi.keyexport 1",
+        "set wifi.key 1",
+        "set wifi.enabled 1\nset wifi.keyexport 1",
+        "set wifi.ssid x\rset wifi.keyexport 1",
+    ] {
+        run(&mut m, c, 0);
+        assert_eq!(m.prefs.wifi_key_export, 0, "`{c}`");
+    }
+    let (r, fx) = run(&mut m, "set wifi.keyexport 1", 0);
+    assert_eq!(
+        r,
+        "> wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the \
+         private key"
+    );
+    assert!(r.len() <= 150, "one v-contact message");
+    assert!(saved(&fx) && fx.reboot.is_none());
+    eq(&mut m, "get wifi.keyexport", "> 1");
+    // A remote contact can neither set nor read it, on or off, tagged or not.
+    for c in [
+        "set wifi.keyexport 0",
+        "  set wifi.keyexport 0",
+        "get wifi.keyexport",
+    ] {
+        eq_remote(&mut m, c, "Unknown command");
+    }
+    eq_remote(&mut m, "01|set wifi.keyexport 0", "01|Unknown command");
+    assert_eq!(m.prefs.wifi_key_export, 1);
+    eq(&mut m, "set wifi.keyexport 0", "> wifi.keyexport is now 0");
+    eq(&mut m, "get wifi.keyexport", "> 0");
+    eq_remote(&mut m, "set wifi.keyexport 1", "Unknown command");
+    eq_remote(&mut m, "01|set wifi.keyexport 1", "01|Unknown command");
+    assert_eq!(m.prefs.wifi_key_export, 0);
     eq(&mut m, "get wifi.status", "> disconnected");
     eq(&mut m, "get wifi.ip", "> (not connected)");
     m.wifi_ip = Some("192.168.1.9");
@@ -2943,6 +2987,13 @@ fn companion_wifi_compiled_out() {
     let mut m = Mock::companion();
     eq(&mut m, "get wifi.ssid", "??: wifi.ssid");
     eq(&mut m, "set wifi.ssid x", "unknown config: wifi.ssid x");
+    eq(&mut m, "get wifi.keyexport", "??: wifi.keyexport");
+    eq(
+        &mut m,
+        "set wifi.keyexport 1",
+        "unknown config: wifi.keyexport 1",
+    );
+    assert_eq!(m.prefs.wifi_key_export, 0);
 }
 
 #[test]

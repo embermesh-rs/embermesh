@@ -28,7 +28,8 @@ listed here.
 
 Defaults that are the same as in ZephCore and MeshCore, and worth knowing: the BLE PIN is `123456`;
 private-key export and import are on, so with the default PIN anyone who can pair can export the
-identity key. Change the PIN.
+identity key. Change the PIN. (Over WiFi the export is off by default: see
+[Companion WiFi](#companion-wifi).)
 
 ## Transmit guard
 
@@ -1001,7 +1002,7 @@ What differs from ZephCore:
   `get wifi.pwd`, `CMD_DEVICE_QUERY`'s reply with the Bluetooth PIN, and the signing replies
   (`CMD_SIGN_START`, `CMD_SIGN_DATA`, `CMD_SIGN_FINISH`) are never copied to another app (ZephCore
   copies every reply, so a TCP client connected at the same time received the PIN), and never go
-  to a TCP client (see [Companion WiFi](#companion-wifi)). If the asking app left, the reply is
+  to a TCP client (see [Companion WiFi](#companion-wifi), also for the one opt-in exception). If the asking app left, the reply is
   dropped. Every app gets its own `CMD_DEVICE_QUERY` reply when it asks; over TCP the PIN in it is 0.
 
 ## Companion WiFi
@@ -1010,17 +1011,28 @@ The XIAO ESP32-S3 companion (and the RAK3112's, which is the same image on the o
 the same time as Bluetooth and USB. Setup and security: [companion-wifi.md](companion-wifi.md).
 What differs from ZephCore:
 
-- **Key export and import are refused over TCP.** `CMD_EXPORT_PRIVATE_KEY` and
-  `CMD_IMPORT_PRIVATE_KEY` reply `RESP_CODE_DISABLED` (upstream's reply without key export), and the
-  app CLI's `get prv.key` and `set prv.key` answer as if compiled out. The TCP port has no
-  authentication, as in ZephCore, so EmberMesh does not let it reach the identity key. Bluetooth and
-  USB are unchanged.
+- **Key export and import are refused over TCP**, the export unless you allow it (next item).
+  `CMD_EXPORT_PRIVATE_KEY` and `CMD_IMPORT_PRIVATE_KEY` reply `RESP_CODE_DISABLED` (upstream's reply
+  without key export), and the app CLI's `get prv.key` and `set prv.key` answer as if compiled out.
+  The TCP port has no authentication, as in ZephCore, so by default EmberMesh does not let it reach
+  the identity key. Bluetooth and USB are unchanged.
+- **`wifi.keyexport`, an opt-in for the key export over TCP.** `get wifi.keyexport` and
+  `set wifi.keyexport <0|1>` do not exist in ZephCore, which always exports the key over TCP. With
+  it on, `CMD_EXPORT_PRIVATE_KEY` over TCP returns the key, to the TCP client that asked and to
+  no other app; everything else refused over TCP stays refused. Default off. It takes effect at
+  once. It can be set on the USB console and in the app's CLI over USB or Bluetooth; over TCP it
+  replies `Err - not available over WiFi`, and a remote contact gets `Unknown command`. A remote contact or a TCP
+  client that sets `wifi.ssid`, `wifi.pwd` or `wifi.enabled` turns it off. It is
+  saved as `zc.wifi_kx:1` in `prefs.json`, written only while on, so a file with it off is
+  byte-identical to ZephCore's. ZephCore ignores the key and drops it on its next save. A file
+  without it, or with another number, reads as off. The risk and its use:
+  [companion-wifi.md](companion-wifi.md#apps-that-need-the-private-key).
 - **`get wifi.pwd` is refused over TCP.** The app CLI replies `> Err - not available over WiFi`
   instead of the password. Over Bluetooth, and on the USB console, it replies the password as in
   ZephCore. `set wifi.pwd` and the other `wifi.*` commands work over TCP.
-- **Secret replies never go to TCP.** The private key export, `get prv.key`, `get wifi.pwd`, the
-  Bluetooth PIN in `CMD_DEVICE_QUERY`'s reply and the signing replies, answered over Bluetooth or
-  USB, go only to the app that asked, never as a copy to another app (see
+- **Secrets asked for over Bluetooth or USB never go to TCP**, whatever `wifi.keyexport`
+  says. The private key export, `get prv.key`, `get wifi.pwd`, the Bluetooth PIN in
+  `CMD_DEVICE_QUERY`'s reply and the signing replies, answered over Bluetooth or USB, go only to the app that asked, never as a copy to another app (see
   [Companion links](#companion-links)), and never to a TCP client. With the TCP port in the image,
   a v-contact CLI command whose reply would carry the key or the WiFi password replies
   `Err - not available over WiFi`, because the reply becomes a message any app can sync.

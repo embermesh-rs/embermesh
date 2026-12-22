@@ -25,9 +25,10 @@ pub enum LinkTrust {
     #[default]
     Trusted,
     /// TCP over WiFi, which has no authentication (as upstream): the companion refuses from it
-    /// the private key export and import, `get wifi.pwd`, signing, the Bluetooth PIN read and
-    /// set, granting the remote-CLI permission on a contact, `set find.allow`, and factory
-    /// reset (`CMD_FACTORY_RESET` and the CLI `erase`).
+    /// the private key import, `get wifi.pwd`, signing, the Bluetooth PIN read and set, granting
+    /// the remote-CLI permission on a contact, `set find.allow`, `set wifi.keyexport`, and
+    /// factory reset (`CMD_FACTORY_RESET` and the CLI `erase`). It also refuses the private key
+    /// export, unless the owner turned `wifi.keyexport` on (off by default).
     Untrusted,
 }
 
@@ -83,7 +84,7 @@ pub trait CompanionLink {
         self.try_send(frame)
     }
     /// Like [`try_send`](Self::try_send), for a reply meant for the asking client alone (the
-    /// contact dump): a fan-out sends it to the [reply target](Self::reply_target) only, never
+    /// contact dump, the private key a TCP app may export): a fan-out sends it to the [reply target](Self::reply_target) only, never
     /// a copy to another client, and drops it when no target is connected. Unlike
     /// [`try_send_trusted`](Self::try_send_trusted) an untrusted target gets it. Default:
     /// [`try_send`](Self::try_send) (a plain link has one client).

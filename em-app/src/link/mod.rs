@@ -23,7 +23,8 @@ pub enum LinkKind {
     Usb,
     /// Bluetooth LE.
     Ble,
-    /// TCP over WiFi (no authentication: the companion refuses key export/import there).
+    /// TCP over WiFi (no authentication: the companion refuses key import there, and key export unless
+    /// `wifi.keyexport` is on).
     Tcp,
 }
 
