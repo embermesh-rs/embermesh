@@ -46,6 +46,17 @@ illegal where you are, so it listens but does not transmit.
   the saved preset, which can differ until you reboot.
 - A node upgraded in place from ZephCore already has a preset, so it keeps transmitting, unless
   that preset is [invalid](#invalid-saved-radio-settings).
+- The radio is on the air only on the settings last asked for: frequency, bandwidth, spreading
+  factor, coding rate, sync word and power. At boot it waits for the saved ones and never runs the
+  build default first. If the radio fails to take a setting, the node neither receives nor transmits
+  and keeps trying for 3 s, then again after a pause of 250 ms that doubles each time, up to 32 s;
+  after three rounds each one also starts with a reset of the radio chip. Queued packets wait and
+  expire as they do on a busy channel. A live change (`tempradio`, the app, the KISS `SET_RADIO`)
+  works the same way, so the node does not go back to the old settings unless you ask for them, and
+  a packet not yet started when the change comes goes out on the new settings. Meanwhile
+  `get radio.active` shows `unknown` and `tx_enabled=0 (settings not applied)`, and after 8 s the
+  node sets the error flag for a radio that is not receiving. ZephCore logs a failed setting, goes on with whatever the radio holds, and
+  tries again only at the next change or receive recovery.
 - A KISS modem has no stored preset. The host must send `SET_RADIO` after every boot, or `DATA`
   frames get `TX_DONE 0`.
 
@@ -383,7 +394,9 @@ radio would stay on another preset than the one asked for.
   lacks: they then name the true range (`150-960`, or `150-960 or 1900-2500` on an LR2021).
 - On 2.4 GHz an LR2021 sends with at most 12 dBm. A higher TX power setting is kept and applies
   again below 1 GHz.
-- If the radio driver still refuses a preset, transmit stops until one is applied.
+- If the radio driver still refuses a preset, transmit stops until one is applied. The node keeps
+  receiving on the last preset that ran (if none ran since boot, it receives nothing), and
+  `get radio.active` shows that one with `tx_enabled=0 (settings not applied)`.
 - A remembered off-grid home frequency that the radio lacks is forgotten.
 
 ## Invalid saved radio settings

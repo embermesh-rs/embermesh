@@ -64,6 +64,10 @@ struct State {
     dio1_broken: bool,
     probe_ok: bool,
     configure_ok: bool,
+    /// The next N configures fail like a chip fault.
+    configure_faults: u32,
+    /// `agc_reset` succeeds.
+    agc_ok: bool,
     /// `configure` refuses this spreading factor as a bad parameter.
     refused_sf: Option<u8>,
     start_rx_ok: bool,
@@ -76,7 +80,12 @@ struct State {
     configured: Option<ModemConfig>,
     calls: Vec<&'static str>,
     tx_log: Vec<Vec<u8>>,
+    /// The configuration of every transmit and every RX entry.
+    tx_cfgs: Vec<ModemConfig>,
+    rx_cfgs: Vec<ModemConfig>,
     cad_log: Vec<CadParams>,
+    /// A configuration asked for while the next CAD runs.
+    request_in_cad: Option<(crate::RadioControl, ModemConfig)>,
     cleared: Irq,
     boosts: Vec<bool>,
     /// Chip caps: CAD base peak, driver clamps, duty-cycle wake time.
@@ -118,6 +127,8 @@ impl Default for State {
             dio1_broken: false,
             probe_ok: true,
             configure_ok: true,
+            configure_faults: 0,
+            agc_ok: true,
             refused_sf: None,
             start_rx_ok: true,
             start_tx_ok: true,
@@ -128,7 +139,10 @@ impl Default for State {
             configured: None,
             calls: Vec::new(),
             tx_log: Vec::new(),
+            tx_cfgs: Vec::new(),
+            rx_cfgs: Vec::new(),
             cad_log: Vec::new(),
+            request_in_cad: None,
             cleared: Irq::empty(),
             boosts: Vec::new(),
             base: 22,
@@ -192,6 +206,7 @@ impl LoRaChip for Fake {
             return Err(FakeErr::Bus);
         }
         st.mode = Mode::Standby;
+        st.configured = None;
         Ok(ChipInfo {
             kind: LoraChipKind::Sx1262,
             version: 0x0001,
@@ -208,7 +223,10 @@ impl LoRaChip for Fake {
         if st.refused_sf == Some(cfg.sf) {
             return Err(FakeErr::Refused);
         }
-        if !st.configure_ok {
+        // As the drivers: from here on a failure leaves the chip unconfigured.
+        st.configured = None;
+        if !st.configure_ok || st.configure_faults > 0 {
+            st.configure_faults = st.configure_faults.saturating_sub(1);
             return Err(FakeErr::Bus);
         }
         st.configured = Some(*cfg);
@@ -223,6 +241,8 @@ impl LoRaChip for Fake {
         if !st.start_rx_ok || st.configured.is_none() {
             return Err(FakeErr::Bus);
         }
+        let on = st.configured.unwrap();
+        st.rx_cfgs.push(on);
         st.irq = Irq::empty();
         st.polled = st.polled_after_rx;
         st.mode = Mode::Rx;
@@ -334,6 +354,9 @@ impl LoRaChip for Fake {
         let mut st = self.st();
         st.calls.push("cad");
         st.cad_log.push(*p);
+        if let Some((ctl, cfg)) = st.request_in_cad.take() {
+            ctl.set_modem_config(cfg);
+        }
         st.mode = Mode::Standby;
         st.cad.pop_front().unwrap_or(Ok(false))
     }
@@ -347,6 +370,8 @@ impl LoRaChip for Fake {
         match r {
             Ok(CadTx::Started) => {
                 st.tx_log.push(data.to_vec());
+                let on = st.configured.unwrap();
+                st.tx_cfgs.push(on);
                 st.irq = Irq::empty();
                 st.mode = Mode::Tx;
             }
@@ -360,6 +385,8 @@ impl LoRaChip for Fake {
         if !st.start_tx_ok {
             return Err(FakeErr::Bus);
         }
+        let on = st.configured.unwrap();
+        st.tx_cfgs.push(on);
         st.tx_log.push(data.to_vec());
         st.irq = Irq::empty();
         st.mode = Mode::Tx;
@@ -384,7 +411,7 @@ impl LoRaChip for Fake {
         let mut st = self.st();
         st.calls.push("agc_reset");
         st.mode = Mode::Standby;
-        Ok(())
+        if st.agc_ok { Ok(()) } else { Err(FakeErr::Bus) }
     }
     async fn set_rx_boosted(&mut self, on: bool) -> Result<(), FakeErr> {
         let mut st = self.st();
@@ -475,6 +502,8 @@ fn rig_with(f: impl FnOnce(&mut State)) -> Rig {
     let (service, port) = radio_split(fake.clone(), HW, modem(8), shared);
     // The tests transmit; the gate itself is tested in port.rs.
     port.control().set_tx_open(true);
+    // The role's settings, asked for before the service starts.
+    port.control().set_modem_config(modem(8));
     Rig {
         shared,
         fake,
@@ -1493,7 +1522,7 @@ fn recover_clears_a_held_gate_for_the_forced_send() {
 }
 
 #[test]
-fn reconfigure_applies_and_rejection_keeps_old() {
+fn reconfigure_applies_and_a_failure_stays_off_the_air() {
     let _c = clock();
     let Rig {
         fake,
@@ -1510,12 +1539,11 @@ fn reconfigure_applies_and_rejection_keeps_old() {
         until("rx", || port.is_in_recv_mode()).await;
         assert!(port.est_airtime_ms(20) > before);
 
-        // A configuration the chip rejects: the old one is restored.
+        // A configuration the chip fails to take: the old one is not restored.
         fake.st().configure_ok = false;
         ctl.set_modem_config(modem(11));
-        until("attempted", || fake.count("configure") == 4).await;
+        until("attempted", || fake.count("configure") == 3).await;
         fake.st().configure_ok = true;
-        // Restoring failed too (the fake rejects everything): not ready.
         settle().await;
         assert!(!port.is_radio_ready());
         ctl.set_modem_config(modem(10));
@@ -1552,7 +1580,7 @@ fn reconfigure_waits_for_tx_in_flight() {
 }
 
 #[test]
-fn accepted_frame_goes_out_before_a_pending_reconfigure() {
+fn accepted_frame_goes_out_on_the_configuration_last_asked_for() {
     let _c = clock();
     let Rig {
         fake,
@@ -1571,11 +1599,9 @@ fn accepted_frame_goes_out_before_a_pending_reconfigure() {
             Request::TX | Request::RECONFIGURE
         );
         until("tx", || fake.mode() == Mode::Tx).await;
-        // Sent on the configuration it was accepted under.
-        assert_eq!(fake.st().configured, Some(modem(8)));
-        assert_eq!(fake.count("configure"), 1);
+        assert_eq!(fake.st().tx_cfgs, [modem(9)]);
+        assert_eq!(fake.count("configure"), 2);
         fake.raise(Irq::TX_DONE);
-        until("applied", || ctl.modem_config() == Some(modem(9))).await;
         until("rx", || port.is_in_recv_mode()).await;
         assert!(matches!(
             port.take_send_outcome(),
@@ -3617,9 +3643,10 @@ fn a_refused_configuration_blocks_transmit_until_one_is_applied() {
     });
 }
 
-/// A bus or chip fault is not a refusal: the old configuration stays and transmits.
+/// A bus or chip fault is not a refusal: frames wait (they are not dropped) and go out once the
+/// configuration asked for is applied, not on the old one.
 #[test]
-fn a_failed_configuration_does_not_block_transmit() {
+fn a_failed_configuration_holds_transmit_until_it_is_applied() {
     let _c = clock();
     let Rig {
         fake,
@@ -3631,10 +3658,383 @@ fn a_failed_configuration_does_not_block_transmit() {
         until("ready", || port.is_radio_ready()).await;
         fake.st().configure_ok = false;
         port.control().set_modem_config(modem(9));
-        until("tried", || fake.count("configure") == 3).await;
+        until("tried", || fake.count("configure") == 2).await;
+        settle().await;
+        assert!(!port.is_in_recv_mode());
+        assert_eq!(port.start_send_raw(&[1]), Err(TxStartError::NotReady));
+        assert_eq!(port.control().tx_blocked(), 0);
         fake.st().configure_ok = true;
+        // The retry is due already; a recovery does not jump it.
         port.recover_rx_state();
-        until("ready again", || port.is_radio_ready()).await;
+        settle().await;
+        assert_eq!(fake.count("configure"), 2);
+        until_advancing("ready again", || port.is_radio_ready()).await;
         assert_eq!(port.start_send_raw(&[1]), Ok(()));
+        until("tx", || fake.mode() == Mode::Tx).await;
     });
+    assert_eq!(fake.st().tx_cfgs, [modem(9)]);
+}
+
+// --- on the air only on the settings asked for ------------------------------
+
+/// `ms` milliseconds of a mesh task that wants to send all the time and now and then asks for a
+/// recovery, as the dispatcher does with a radio that is not ready.
+async fn hammer(fake: &Fake, port: &mut RadioPort, ms: u32) {
+    for i in 0..ms {
+        let _ = port.start_send_raw(&[1, 2, 3]);
+        if i % 97 == 0 {
+            port.recover_rx_state();
+        }
+        for _ in 0..4 {
+            yield_now().await;
+        }
+        if fake.mode() == Mode::Tx {
+            fake.raise(Irq::TX_DONE);
+        }
+        advance_ms(1);
+        yield_now().await;
+    }
+}
+
+/// Chip faults to survive: one, three, the most tries a refused calibration took on the bench,
+/// and for as long as it lasts.
+const FAULTS: [u32; 4] = [1, 3, 50, u32::MAX];
+
+/// Sends for a while with a chip that was set to fail `faults` configures, then with a sound one.
+/// Everything on the air from the start of this call must be on `want`.
+async fn survive(fake: &Fake, port: &mut RadioPort, faults: u32, want: ModemConfig) {
+    let (tx, rx, tried) = {
+        let st = fake.st();
+        (st.tx_cfgs.len(), st.rx_cfgs.len(), st.calls.len())
+    };
+    if faults == u32::MAX {
+        hammer(fake, port, 120_000).await;
+        {
+            let mut st = fake.st();
+            assert_eq!(st.tx_cfgs.len(), tx, "nothing sent");
+            assert_eq!(st.rx_cfgs.len(), rx, "nothing received on");
+            // Bursts of 3 s, 20 ms between attempts, with pauses from 250 ms doubling to 32 s: the
+            // attempts are bounded, whatever the dispatcher asks for.
+            let n = st.calls[tried..]
+                .iter()
+                .filter(|c| **c == "configure")
+                .count();
+            assert!((800..=1500).contains(&n), "{n} attempts");
+            st.configure_faults = 0;
+        }
+        assert!(!port.control().in_force());
+        assert_eq!(port.control().running_config(), None);
+        // The CPU may sleep between two attempts.
+        assert!(!port.control().is_busy());
+        hammer(fake, port, 65_000).await;
+    } else {
+        hammer(fake, port, 5_000).await;
+    }
+    assert!(port.control().in_force(), "{faults} faults");
+    assert_eq!(port.control().running_config(), Some(want));
+    let st = fake.st();
+    assert!(st.tx_cfgs.len() > tx, "{faults} faults: sends again");
+    assert!(st.tx_cfgs[tx..].iter().all(|c| *c == want));
+    assert!(st.rx_cfgs[rx..].iter().all(|c| *c == want));
+}
+
+#[test]
+fn nothing_is_on_the_air_before_the_first_request() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    // A role that has not asked for anything yet.
+    shared.pending_modem.lock(|p| p.set(None));
+    drive(service, async {
+        hammer(&fake, &mut port, 1_000).await;
+        assert_eq!(fake.count("configure"), 0);
+        assert_eq!(fake.count("start_rx"), 0);
+        assert!(!port.control().in_force());
+        assert_eq!(port.control().running_config(), None);
+        assert!(!port.control().is_busy(), "the CPU may sleep");
+        port.control().set_modem_config(modem(9));
+        until("ready", || port.is_radio_ready()).await;
+        hammer(&fake, &mut port, 100).await;
+    });
+    let st = fake.st();
+    assert!(!st.tx_cfgs.is_empty());
+    assert!(st.tx_cfgs.iter().chain(&st.rx_cfgs).all(|c| *c == modem(9)));
+}
+
+#[test]
+fn faults_at_boot_never_put_the_radio_on_other_settings() {
+    for faults in FAULTS {
+        let _c = clock();
+        let Rig {
+            fake,
+            service,
+            mut port,
+            ..
+        } = rig();
+        // The stored settings differ from the initial configuration in every field that counts.
+        let want = ModemConfig {
+            freq_hz: 907_000_000,
+            bw_hz: 250_000,
+            sf: 10,
+            cr: 7,
+            tx_power_dbm: 5,
+            ..modem(10)
+        };
+        port.control().set_modem_config(want);
+        // Before the service starts: it configures the chip at once.
+        fake.st().configure_faults = faults;
+        drive(service, survive(&fake, &mut port, faults, want));
+        assert!(fake.st().tx_cfgs.iter().all(|c| *c == want));
+        assert!(fake.st().rx_cfgs.iter().all(|c| *c == want));
+    }
+}
+
+#[test]
+fn faults_at_a_live_change_never_leave_the_radio_on_the_old_settings() {
+    for faults in FAULTS {
+        let _c = clock();
+        let Rig {
+            fake,
+            service,
+            mut port,
+            ..
+        } = rig();
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            hammer(&fake, &mut port, 50).await;
+            assert!(fake.st().tx_cfgs.contains(&modem(8)));
+            // Only the power changes: that is a setting too.
+            let want = ModemConfig {
+                tx_power_dbm: 3,
+                ..modem(8)
+            };
+            fake.st().configure_faults = faults;
+            port.control().set_modem_config(want);
+            assert!(!port.control().in_force());
+            survive(&fake, &mut port, faults, want).await;
+        });
+    }
+}
+
+#[test]
+fn faults_in_recovery_are_retried_on_the_settings_asked_for() {
+    for faults in FAULTS {
+        let _c = clock();
+        let Rig {
+            fake,
+            service,
+            mut port,
+            ..
+        } = rig();
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            fake.st().configure_faults = faults;
+            port.recover_rx_state();
+            survive(&fake, &mut port, faults, modem(8)).await;
+        });
+    }
+}
+
+#[test]
+fn a_failed_recalibration_is_retried_on_the_settings_asked_for() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| {
+        s.image_cal = true;
+        s.recal_ok = false;
+    });
+    drive(service, async {
+        until("rx", || port.is_in_recv_mode()).await;
+        fake.st().configure_faults = 1;
+        port.control().recalibrate();
+        until("failed", || fake.count("configure") == 2).await;
+        assert!(!port.is_radio_ready());
+        survive(&fake, &mut port, 1, modem(8)).await;
+    });
+}
+
+/// After [`RESET_AFTER`] failed bursts the next one starts with a chip reset, also when the reset itself
+/// fails, and the RX gain asked for is set again.
+#[test]
+fn repeated_faults_reset_the_chip_and_keep_the_rx_gain() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    port.control().set_rx_boosted_gain(false);
+    fake.st().configure_ok = false;
+    drive(service, async {
+        // Three bursts and their pauses: 3.25 s, 3.5 s, 3 s.
+        until_advancing("three bursts", || Instant::now().as_millis() > 9_000).await;
+        assert_eq!(fake.count("probe"), 1);
+        fake.st().probe_ok = false;
+        until_advancing("reset", || fake.count("probe") == 3).await;
+        let tried = fake.count("configure");
+        fake.st().probe_ok = true;
+        fake.st().configure_ok = true;
+        until_advancing("ready", || port.is_radio_ready()).await;
+        assert_eq!(fake.count("configure"), tried + 1);
+    });
+    assert_eq!(fake.count("probe"), 4);
+    assert_eq!(fake.st().boosts, [false, false]);
+    assert_eq!(fake.st().rx_cfgs, [modem(8)]);
+}
+
+/// Put to sleep for power-off while an attempt is due: at once, and no attempt follows.
+#[test]
+fn sleep_ends_the_retries() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    fake.st().configure_ok = false;
+    drive(service, async {
+        hammer(&fake, &mut port, 100).await;
+        port.control().sleep();
+        until("asleep", || port.control().is_slept()).await;
+        let calls = fake.st().calls.len();
+        hammer(&fake, &mut port, 10_000).await;
+        assert_eq!(fake.st().calls.len(), calls);
+    });
+}
+
+/// An AGC reset recalibrates the chip: one that fails is followed by a full configuration.
+#[test]
+fn a_failed_agc_reset_configures_the_chip_afresh() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.agc_ok = false);
+    drive(service, async {
+        until("rx", || port.is_in_recv_mode()).await;
+        fake.st().configure_faults = 2;
+        port.control().reset_agc();
+        until("failed", || fake.count("configure") == 2).await;
+        assert!(!port.is_radio_ready());
+        survive(&fake, &mut port, 1, modem(8)).await;
+    });
+}
+
+/// A new request restarts the quick retries, and the one it replaces is never applied.
+#[test]
+fn a_new_request_replaces_one_that_is_being_retried() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    fake.st().configure_ok = false;
+    drive(service, async {
+        for _ in 0..20_000 {
+            advance_ms(1);
+            yield_now().await;
+        }
+        fake.st().configure_ok = true;
+        assert!(!port.control().in_force());
+        port.control().set_modem_config(modem(11));
+        until("applied at once", || port.control().in_force()).await;
+        hammer(&fake, &mut port, 100).await;
+    });
+    let st = fake.st();
+    assert!(
+        st.tx_cfgs
+            .iter()
+            .chain(&st.rx_cfgs)
+            .all(|c| *c == modem(11))
+    );
+}
+
+/// Stored parameters the chip cannot do: there is no older configuration to receive on.
+#[test]
+fn refused_parameters_at_boot_keep_the_radio_off_the_air() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.refused_sf = Some(8));
+    drive(service, async {
+        hammer(&fake, &mut port, 2_000).await;
+        assert_eq!(port.start_send_raw(&[1]), Err(TxStartError::Blocked));
+        assert!(!port.control().is_busy());
+        assert_eq!(port.control().running_config(), None);
+    });
+    // Not retried: no attempt can succeed.
+    assert_eq!(fake.count("configure"), 1);
+    assert_eq!(fake.count("start_rx"), 0);
+    assert!(fake.st().tx_cfgs.is_empty());
+}
+
+/// A frame accepted just before a change the chip fails to take, or refuses, goes back to the
+/// queue; no channel check runs either.
+#[test]
+fn an_accepted_frame_is_not_sent_when_the_change_fails() {
+    for refuse in [false, true] {
+        let _c = clock();
+        let Rig {
+            fake,
+            service,
+            mut port,
+            ..
+        } = rig();
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            port.start_send_raw(&[1]).unwrap();
+            if refuse {
+                fake.st().refused_sf = Some(9);
+            } else {
+                fake.st().configure_ok = false;
+            }
+            port.control().set_modem_config(modem(9));
+            until("ended", || !port.is_tx_active()).await;
+            assert_eq!(port.take_send_outcome(), Some(TxOutcome::LbtRefused));
+        });
+        assert_eq!(fake.count("cad") + fake.count("cad_then_tx"), 0);
+        assert!(fake.st().tx_cfgs.is_empty());
+    }
+}
+
+/// A configuration asked for while the listen-before-talk CAD runs: the frame goes back to the
+/// queue instead of out on the old one.
+#[test]
+fn a_request_during_the_cad_stops_the_transmit() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.st().request_in_cad = Some((port.control(), modem(9)));
+        port.start_send_raw(&[1]).unwrap();
+        until("ended", || !port.is_tx_active()).await;
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::LbtRefused));
+        until("applied", || port.control().in_force()).await;
+        port.start_send_raw(&[1]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+    });
+    assert_eq!(fake.st().tx_cfgs, [modem(9)]);
 }

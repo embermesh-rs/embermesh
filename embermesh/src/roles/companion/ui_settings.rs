@@ -172,7 +172,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
 
     pub(super) fn pref_get(&mut self, pref: UiPref, sys: &mut Sys<'_>) -> Option<UiPrefRead> {
         let gps = sys.board.gps().is_some_and(|g| g.available());
-        let modem = sys.radio.modem();
+        let (modem, _) = sys.radio.active();
         let rx_boost_ok = sys.radio.rx_boosted_gain_supported();
         let p = self.prefs();
         let mut applied = None;
