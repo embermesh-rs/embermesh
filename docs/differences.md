@@ -1011,7 +1011,9 @@ What differs from ZephCore:
   connects after typed text is not treated as connected. On those ports EmberMesh starts a typed
   line in an app's session if nothing came for more than 2 seconds before it, and Enter ends the
   app's session; a complete app message ends a typed session. A line with a byte that nobody types
-  (0 or above 127) is dropped, so a damaged app message does not run as a command.
+  (0 or above 127) is dropped, so a damaged app message does not run as a command. A terminal that
+  is being opened can echo the node's own messages back, so a line that starts with `>`, or that is
+  complete within 50 ms, does not run in an app's session either.
 
 ## Companion WiFi
 
