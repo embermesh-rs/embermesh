@@ -34,10 +34,12 @@ use js_sys::{Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
+pub mod board_page;
 mod error;
 mod js;
 mod rules;
 
+use board_page::{BoardPage, BoardPorts, BootloaderHints, UsbFilter};
 pub use error::WebError;
 use js::{
     array, bytes, get_bytes, get_number, get_string, number, obj, region, set, take_bytes, to_bytes,
@@ -65,6 +67,53 @@ export interface BackupFile {
 }
 export type BoardReleaseStatus = "released" | "untested" | "unreleased";
 
+/** A USB id the browser's port chooser filters on; `pid` null: any product of that vendor. */
+export interface UsbFilter { vid: number; pid: number | null }
+export interface BoardPorts {
+  /** The running app's port. */
+  app: UsbFilter[];
+  /** The port in the bootloader. */
+  bootloader: UsbFilter[];
+  /** Ids that only ever mean the bootloader's serial-only DFU mode. */
+  serialOnly: UsbFilter[];
+  /** The maint tool's port. */
+  maint: UsbFilter[];
+}
+/** How to bring an nRF52840 board's bootloader up by hand. */
+export interface BootloaderHints {
+  /** The reset control as a noun phrase; null: the board has none. */
+  reset: string | null;
+  /** No reset button: how to open the bootloader, imperative phrase, no full stop. */
+  enter: string | null;
+  /** No reset button: how to force a restart, imperative phrase, no parentheses, no full stop. */
+  restart: string | null;
+  /** OTAFIX Bluetooth DFU name. */
+  bleName: string | null;
+  /** OTAFIX drive label. */
+  drive: string | null;
+  /** The vendor bootloader's drive label where it differs. */
+  stockDrive: string | null;
+  /** Extra sentences when the drive's Board-ID is unknown. */
+  unknownIdNote: string | null;
+}
+export interface BoardPage {
+  /** The name a person knows the board by. */
+  title: string;
+  maker: string;
+  /** Other search words, space separated, "" for none. */
+  aliases: string;
+  check: string | null;
+  antenna: string | null;
+  connect: string | null;
+  downloadMode: string | null;
+  /** All empty for nRF54L15 (WebUSB probe). */
+  ports: BoardPorts;
+  /** nRF52840 only, null elsewhere. */
+  hints: BootloaderHints | null;
+  /** The OTAFIX update passed on the bench on this board. */
+  otafixTested: boolean;
+}
+
 export interface BoardInfo {
   name: string;
   alias: string;
@@ -83,6 +132,8 @@ export interface BoardInfo {
   embeddedPsram: number | null;
   /** The start of the project name in the app descriptor of this board's images; null for a board whose images carry no marker. */
   appMarker: string | null;
+  /** What the flasher shows for the board. */
+  page: BoardPage;
 }
 
 export type Format = "EspMerged" | "EspApp" | "Uf2" | "IntelHex" | "Elf" | "RawBin";
@@ -246,12 +297,16 @@ pub struct BoardUsb {
     pub embedded_psram: Option<u32>,
 }
 
+/// The ESP32-S3's own USB-Serial-JTAG, the same id in ROM download mode and in the app.
+/// Source: Espressif; fw-nrf/tools/tests/test_tools.py "303a:1001".
+const JTAG: &[(u16, u16)] = &[(0x303A, 0x1001)];
+/// The CP2102 USB-UART bridge on the Heltec V3 (many other devices have it too).
+/// Source: Silicon Labs CP210x default id.
+const CP210X: &[(u16, u16)] = &[(0x10C4, 0xEA60)];
+
 /// The USB facts of the board `name` (canonical name). An unknown name and the nRF boards have
 /// none.
 pub fn board_usb(name: &str) -> BoardUsb {
-    const JTAG: &[(u16, u16)] = &[(0x303A, 0x1001)];
-    /// The CP2102 on the Heltec V3.
-    const CP210X: &[(u16, u16)] = &[(0x10C4, 0xEA60)];
     const MIB: u32 = 1024 * 1024;
     let (kind, ids, embedded_psram) = match name {
         // ESP32-S3FN8: no PSRAM.
@@ -287,8 +342,64 @@ pub fn board_status(name: &str) -> Option<&'static str> {
         .find_map(|&(n, status)| (n == name).then_some(status))
 }
 
-/// Every board: name, alias, chip, flash size, app window, data windows, external flash and the
-/// files a backup of it holds. The single source of the site's board layouts.
+fn usb_filters(ids: &[UsbFilter]) -> js_sys::Array {
+    array(ids.iter().map(|f| {
+        let o = obj();
+        set(&o, "vid", f.vid);
+        set(&o, "pid", f.pid.map_or(JsValue::NULL, JsValue::from));
+        o
+    }))
+}
+
+fn board_ports(p: &BoardPorts) -> Object {
+    let o = obj();
+    set(&o, "app", usb_filters(p.app));
+    set(&o, "bootloader", usb_filters(p.bootloader));
+    set(&o, "serialOnly", usb_filters(p.serial_only));
+    set(&o, "maint", usb_filters(p.maint));
+    o
+}
+
+/// A string, or `null`.
+fn text_or_null(t: Option<&str>) -> JsValue {
+    t.map_or(JsValue::NULL, JsValue::from_str)
+}
+
+fn bootloader_hints(h: &BootloaderHints) -> Object {
+    let o = obj();
+    set(&o, "reset", text_or_null(h.reset));
+    set(&o, "enter", text_or_null(h.enter));
+    set(&o, "restart", text_or_null(h.restart));
+    set(&o, "bleName", text_or_null(h.ble_name));
+    set(&o, "drive", text_or_null(h.drive));
+    set(&o, "stockDrive", text_or_null(h.stock_drive));
+    set(&o, "unknownIdNote", text_or_null(h.unknown_id_note));
+    o
+}
+
+fn board_page_value(p: &BoardPage) -> Object {
+    let o = obj();
+    set(&o, "title", p.title);
+    set(&o, "maker", p.maker);
+    set(&o, "aliases", p.aliases);
+    set(&o, "check", text_or_null(p.check));
+    set(&o, "antenna", text_or_null(p.antenna));
+    set(&o, "connect", text_or_null(p.connect));
+    set(&o, "downloadMode", text_or_null(p.download_mode));
+    set(&o, "ports", board_ports(&p.ports));
+    set(
+        &o,
+        "hints",
+        p.hints
+            .map_or(JsValue::NULL, |h| bootloader_hints(&h).into()),
+    );
+    set(&o, "otafixTested", p.otafix_tested);
+    o
+}
+
+/// Every board: name, alias, chip, flash size, app window, data windows, external flash, the
+/// files a backup of it holds and what the flasher shows for it. The single source of the site's
+/// boards.
 #[wasm_bindgen(unchecked_return_type = "BoardInfo[]")]
 pub fn boards() -> JsValue {
     let list = em_flashrules::BOARDS.iter().map(|b| {
@@ -344,6 +455,10 @@ pub fn boards() -> JsValue {
             "appMarker",
             b.marker_prefix.map_or(JsValue::NULL, JsValue::from_str),
         );
+        // Every board has a page (a test checks it), so there is no generic one to fall back to.
+        if let Some(p) = board_page::page(b.name) {
+            set(&o, "page", board_page_value(p));
+        }
         // A board missing from the table is withheld, never shown as released.
         set(&o, "status", board_status(b.name).unwrap_or("unreleased"));
         o
@@ -727,6 +842,26 @@ pub fn check_boot_info_js(
         "unknown"
     }
     .to_owned())
+}
+
+/// What to check before going on with `board` when the bootloader drive `info` describes may be
+/// another board's too; `null` when it is not. A warning only: [`check_boot_info_js`] makes the
+/// refusals. Throws `E_BOARD_UNKNOWN` for an unknown board.
+#[wasm_bindgen(js_name = sharedBootloaderWarning, unchecked_return_type = "string | null")]
+pub fn shared_bootloader_warning_js(
+    board: &str,
+    #[wasm_bindgen(unchecked_param_type = "BootInfo")] info: &JsValue,
+) -> Out<JsValue> {
+    let spec = canonical_board(board)?;
+    let info = BootInfo {
+        version: get_string(info, "version")?,
+        model: get_string(info, "model")?,
+        board_id: get_string(info, "boardId")?,
+        softdevice: None,
+    };
+    Ok(text_or_null(board_page::shared_bootloader_warning(
+        spec.name, &info,
+    )))
 }
 
 /// The board's `app.bin` (exact size) out of the bootloader's `CURRENT.UF2`.

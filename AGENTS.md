@@ -85,7 +85,7 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
   `bringup_nrf54_lr2021` dev image) is `unreleased`: its images are built, never released, until soaked.
   A new board gets a status in `Board::status` and in `em_web::BOARD_STATUS` (a test keeps the two
-  equal). The LR2021 carrier's Semtech PRAM patch (`em-radio/src/lr2021/pram.rs`) is under the Clear BSD licence, which grants no patent licence; that is accepted as a known limitation. Roles: `companion`, `repeater`, `room-server`, `sensor`,
+  equal), and a page in `em-web/src/board_page.rs`, which is all the web flasher needs. The LR2021 carrier's Semtech PRAM patch (`em-radio/src/lr2021/pram.rs`) is under the Clear BSD licence, which grants no patent licence; that is accepted as a known limitation. Roles: `companion`, `repeater`, `room-server`, `sensor`,
   `kiss`, the uplink images `repeater-uplink` and `room-server-uplink` (ESP32-S3 boards only,
   feature `wifi`, about 1.1 MB; the same node role as `repeater` and `room-server`, so an OTA moves
   a node between them; released on the XIAO ESP32-S3 (`UPLINK_RELEASED` in
