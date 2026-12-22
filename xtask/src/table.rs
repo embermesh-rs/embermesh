@@ -796,7 +796,9 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1221;
 /// transmit kept off after a refused preset): `heltec_v4r8_companion` 1,287,744 bytes keyed.
 /// Raised from 1258 to 1262 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
 /// forwards and the radio settings retry: `heltec_v4r8_companion` 1,292,384 bytes keyed.
-const HELTEC_V4R8_COMPANION_TARGET: u32 = 1262;
+/// Raised from 1262 to 1263 KiB for the merge with the contact dump and typed-command changes above:
+/// `heltec_v4r8_companion` 1,292,384 bytes keyed.
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1263;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
 /// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
 /// server 870,592 bytes (850.2 KiB).
@@ -1208,7 +1210,10 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 890;
 /// Raised from 2110 to 2113 KiB for the read cache under littlefs and the one-mount scans of a save
 /// (`em-app/lfs-cache`), which cut the main thread's stall from about 0.45 s to 0.1 s:
 /// 2,153,888 bytes keyed against 2,150,240 before (+3,648).
-const ESP_TDECK_TARGET: u32 = 2113;
+/// Raised from 2113 to 2117 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
+/// forwards and the radio settings retry: `lilygo_tdeck_companion` 2,166,688 bytes keyed. 2116 KiB
+/// would leave 96 bytes.
+const ESP_TDECK_TARGET: u32 = 2117;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration
