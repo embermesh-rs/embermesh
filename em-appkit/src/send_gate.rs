@@ -22,7 +22,10 @@ pub enum GateErr {
 /// The count for one run of an app.
 #[derive(Debug, Default)]
 pub struct SendGate {
-    _private: (),
+    /// Prompts in a row without "Send", up to [`REFUSALS_MAX`].
+    refusals: u8,
+    /// When the last of them ended.
+    ended_ms: u32,
 }
 
 impl SendGate {
@@ -37,12 +40,67 @@ impl SendGate {
     ///
     /// See [`GateErr`].
     pub fn ask(&self, now_ms: u32) -> Result<(), GateErr> {
-        let _ = now_ms;
-        Err(GateErr::Off)
+        if self.refusals >= REFUSALS_MAX {
+            Err(GateErr::Off)
+        } else if self.refusals > 0 && now_ms.wrapping_sub(self.ended_ms) < WAIT_MS {
+            Err(GateErr::Wait)
+        } else {
+            Ok(())
+        }
     }
 
     /// A prompt has ended; `sent`: the user pressed "Send", whatever became of the message.
     pub fn ended(&mut self, sent: bool, now_ms: u32) {
-        let _ = (sent, now_ms);
+        if self.refusals >= REFUSALS_MAX {
+            // Off for the rest of the run, whatever ends now.
+        } else if sent {
+            self.refusals = 0;
+        } else {
+            self.refusals += 1;
+            self.ended_ms = now_ms;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_app_waits_after_a_refusal() {
+        for start in [0, 1000, u32::MAX - 100] {
+            let mut g = SendGate::new();
+            assert_eq!(g.ask(start), Ok(()));
+            g.ended(false, start);
+            let at = |ms: u32| start.wrapping_add(ms);
+            assert_eq!(g.ask(at(0)), Err(GateErr::Wait));
+            assert_eq!(g.ask(at(WAIT_MS - 1)), Err(GateErr::Wait));
+            assert_eq!(g.ask(at(WAIT_MS)), Ok(()));
+        }
+    }
+
+    #[test]
+    fn three_refusals_in_a_row_end_the_asking() {
+        let mut g = SendGate::new();
+        for i in 0..3 {
+            assert_eq!(g.ask(i * 10_000), Ok(()));
+            g.ended(false, i * 10_000);
+        }
+        assert_eq!(g.ask(1_000_000), Err(GateErr::Off));
+        g.ended(true, 1_000_000);
+        assert_eq!(g.ask(2_000_000), Err(GateErr::Off), "off stays off");
+    }
+
+    #[test]
+    fn send_starts_the_count_over_and_needs_no_wait() {
+        let mut g = SendGate::new();
+        for i in 0..20 {
+            let now = i * 20_000;
+            g.ended(false, now);
+            g.ended(false, now + 6000);
+            assert_eq!(g.ask(now + 12_000), Ok(()));
+            g.ended(true, now + 12_000);
+            assert_eq!(g.ask(now + 12_000), Ok(()));
+        }
     }
 }

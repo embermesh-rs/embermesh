@@ -12,18 +12,13 @@
 //!
 //! Everything that comes from the card or from an app is untrusted: a function that takes it returns
 //! an error or `None` for bad input and never panics.
-//!
-//! # State
-//!
-//! The types and signatures are complete. What has no logic yet refuses, so nothing can be opened
-//! by accident: [`cfg::parse`], [`package::Package::build`], [`approval::Approvals`] (nothing is
-//! ever allowed), [`shelf::Shelf`], [`kv::Kv::parse`] and [`kv::Kv::set`], [`value`] and
-//! [`send_gate::SendGate`].
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod approval;
 pub mod call;
@@ -32,4 +27,6 @@ pub mod kv;
 pub mod package;
 pub mod send_gate;
 pub mod shelf;
+#[cfg(test)]
+mod test_rng;
 pub mod value;
