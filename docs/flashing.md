@@ -643,8 +643,9 @@ cargo xtask flash wismesh-tag repeater --serial <SERIAL>
 No one has run these images on hardware. The board is released, marked Untested, so expect bugs and
 please report what you find. It has an nRF52840, an LR1110 radio, a GPS, one button and no screen,
 and charges and talks USB over a magnetic cable. Its bootloader layout is SoftDevice S140 6.1.1,
-app base `0x26000`. It has the five node roles plus `maint` and `wipe`; GPS is on every role but
-KISS.
+app base `0x26000`. It has the five node roles plus `maint` and `wipe`; every role but KISS
+supports the GPS. A repeater and a room server start with it on. A companion and a sensor start
+with it off: turn it on with `gps on` (or in the app).
 
 ```sh
 cargo xtask build m3 repeater
@@ -657,7 +658,8 @@ cargo xtask flash m3 repeater --serial <SERIAL>
   hold it for 20 s (holding it for 10 s leaves the bootloader again). We have not verified this.
 - **Stock bootloader.** Its drive is labelled `ELECROWBOOT`. The board id it reports is not known,
   so `flash` and `backup` refuse it until you add `--allow-unknown-bootloader`. Check the board and
-  `--serial` first. Please send us its `INFO_UF2.TXT` (from the drive) in your test report.
+  `--serial` first. `flash --foreign` does not take that option: install the OTAFIX bootloader
+  (below) before you use it. Please send us its `INFO_UF2.TXT` (from the drive) in your test report.
   Its USB name is not known either, so `flash` may not find its drive (it looks for
   `/dev/disk/by-id/usb-Adafruit_nRF_UF2_*`). Then stop, and report the name the drive does have.
 - **Waking from power-off.** The OTAFIX source says its button pins are reversed from the stock
