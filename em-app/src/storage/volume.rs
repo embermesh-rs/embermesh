@@ -296,7 +296,24 @@ impl<D: BlockDevice> Volume<D> {
         {
             cfg.disk_version = v;
         }
-        Filesystem::mount_and_then_with_config(&mut ad, cfg, f)
+        #[cfg(not(feature = "lfs-cache"))]
+        return Filesystem::mount_and_then_with_config(&mut ad, cfg, f);
+        #[cfg(feature = "lfs-cache")]
+        {
+            let mut mounted = false;
+            let r = Filesystem::mount_and_then_with_config(&mut ad, cfg, |fs| {
+                mounted = true;
+                f(fs)
+            });
+            // A block misread once must not stay: the next mount reads the flash again. Other
+            // errors of `f` (a missing file, no space) say nothing about the blocks held.
+            if let Err(e) = &r
+                && (!mounted || *e == LfsError::CORRUPTION)
+            {
+                self.cache.clear();
+            }
+            r
+        }
     }
 
     /// The on-disk version of the volume, if its superblock can be read.
