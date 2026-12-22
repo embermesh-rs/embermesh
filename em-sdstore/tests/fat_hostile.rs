@@ -69,6 +69,11 @@ fn set_fat(img: &mut Image, cluster: u32, value: u32) {
     }
 }
 
+fn get_fat(img: &Image, cluster: u32) -> u32 {
+    let b = img.get(layout(img).fat_start + cluster * 4 / 512);
+    le32(&b, (cluster * 4 % 512) as usize) & 0x0FFF_FFFF
+}
+
 fn patch(img: &mut Image, blk: u32, at: usize, bytes: &[u8]) {
     let mut b = img.get(blk);
     b[at..at + bytes.len()].copy_from_slice(bytes);
@@ -225,6 +230,57 @@ fn a_fat_link_outside_the_volume_ends_in_an_error() {
     unterminated_dir(&mut img, ember, 0x0FFF_FFF0);
     assert!(open(&Card::new(img.clone()), 1, 2, false, 0, 16).is_err());
     assert!(mount_and_walk(img).unwrap_err().contains("BadCluster"));
+}
+
+#[test]
+fn a_segment_chain_shorter_than_its_size_keeps_the_free_count_right() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    s.append(&(0..4).map(rec).collect::<Vec<_>>()).unwrap();
+    drain(&mut s);
+    let c = s.checkpoint().unwrap();
+    drop(s);
+    let good = card.image();
+    let path = emb_files(&good)[0].path.clone();
+    let name = &path[path.len() - 12..];
+    // The chain (one block a cluster) is cut after `keep` clusters; the size stays.
+    for keep in 5..=17u32 {
+        let mut img = good.clone();
+        let mut raw = [b' '; 11];
+        raw[..8].copy_from_slice(&name.as_bytes()[..8]);
+        raw[8..].copy_from_slice(b"EMB");
+        let mut last = entry_cluster(&img, entries(&img, &raw)[0]);
+        for _ in 1..keep {
+            last = get_fat(&img, last);
+        }
+        set_fat(&mut img, last, 0x0FFF_FFFF);
+        let card = Card::new(img);
+        let (mut s, rep) = open(&card, 1, 2, false, c, 16).unwrap();
+        assert!(!rep.corrupt, "{keep}: every record is still there");
+        let mut next = 4;
+        // Before the first step, and one more in the middle of the count.
+        for _ in 0..2 {
+            for _ in 0..3 {
+                assert_eq!(
+                    s.append_in_place(),
+                    next + 2 <= u64::from(keep),
+                    "{keep} {next}"
+                );
+                s.append(&[rec(next)]).unwrap();
+                next += 1;
+                assert!(!s.usage_step(1).unwrap());
+            }
+            assert!(!s.usage_step(50).unwrap());
+        }
+        while !s.usage_step(50).unwrap() {}
+        let free = |c: &Card| u64::from(Pc::mount(&c.image()).free_clusters()) * 512;
+        assert_eq!(s.usage().unwrap().free_bytes, free(&card), "{keep}");
+        // And once the count is known.
+        s.append(&[rec(next), rec(next + 1)]).unwrap();
+        drain(&mut s);
+        assert_eq!(s.usage().unwrap().free_bytes, free(&card), "{keep}");
+        assert_eq!(all(&mut s).unwrap(), (0..next + 2).collect::<Vec<_>>());
+    }
 }
 
 #[test]

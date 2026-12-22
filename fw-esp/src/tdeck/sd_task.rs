@@ -11,8 +11,17 @@
 //!   (once per boot) and reports `Ready`. Both reads go in steps of 8 blocks with a yield between
 //!   them, so the UI and the mesh loop keep running while a large card is read.
 //! - **Free space**: after an open the card's FAT is counted in steps of a few blocks, before
-//!   anything is written. While the display draws, one step at most every 25 ms
-//!   (`pure::sd_policy::count_pause_ms`), so the UI stays at its normal frame time.
+//!   anything is written that may allocate clusters or change a directory (that would start the
+//!   count over). Journal records whose slots are already in the open segment's file change
+//!   neither, so they are written between the steps; the manifest is committed after the count
+//!   (a reopen finds the records past the last commit).
+//! - **Pacing**: work nobody waits for (the count, the snapshots, the preallocation of journal
+//!   segments) sleeps after each step for about as long as the step took, and longer while the
+//!   display draws (`pure::sd_policy::step_pause_us`), so the UI stays at its normal frame time
+//!   and the threads below the main executor get to run. Work the user waits for goes on with
+//!   only a yield between steps: the reads of the start, a backup, the deletion of old folders,
+//!   the halt, and the count itself while a command, or a record that needs new clusters, waits for
+//!   its end.
 //! - **Journal**: takes the bridge's records 8 at a time and appends them, when 8 wait, when the
 //!   oldest has waited 2 s, or when the UI has been idle 300 ms. Each record leaves the task's
 //!   buffer as soon as its slot is written: after a card error the store is reopened, and the
@@ -46,7 +55,8 @@
 //!   meanwhile (up to 256).
 //!
 //! Every store call is blocking and bounded (a command and a few blocks, or one unit of
-//! background work); the task yields between them, and the radio's interrupt executor preempts it.
+//! background work); the task yields or sleeps between them, and the radio's interrupt executor
+//! preempts it.
 //! A block write also waits out the card's programming time inside the call (see em-sdstore's
 //! `sdspi` module: usually under a millisecond, at most 500 ms on a failing card).
 //! Keys come from the role through the mesh task ([`serve_keys`]) and are never logged; a key
@@ -793,7 +803,8 @@ impl Task {
         }
         self.status.backups = store.backup_count()?;
         self.status.last_backup = store.last_backup();
-        // The free space is counted in steps by the ready loop (nothing is written until then).
+        // The free space is counted in steps by the ready loop; until it is known only records
+        // that fit in place are written (see `flush`).
         self.counted = false;
         self.count_start = Some(Instant::now());
         self.refresh(store)?;
@@ -829,7 +840,8 @@ impl Task {
         if self.counted {
             return Ok(true);
         }
-        // First the message counts a folder may lack (no writes happen meanwhile).
+        // First the message counts a folder may lack. Records written in place between its steps
+        // are counted too: it reads the open segment up to its current append point.
         if store.message_count().is_none() {
             if store.recount_step(RECOUNT_STEP)? {
                 self.refresh(store)?;
@@ -851,10 +863,16 @@ impl Task {
         Ok(false)
     }
 
-    /// Appends waiting records when due (`force`: all of them now).
+    /// Journal records waiting: in the bridge, or taken from it and not yet on the card.
+    fn records_waiting(&self) -> usize {
+        self.pending.len() + SD.records_waiting()
+    }
+
+    /// Appends waiting records when due (`force`: all of them now). While the free space is being
+    /// counted only records that need no new clusters are written, unless forced.
     fn flush(&mut self, store: &mut Store, force: bool) -> Result<bool, SdError> {
         let now = now_ms();
-        let waiting = self.pending.len() + SD.records_waiting();
+        let waiting = self.records_waiting();
         if waiting == 0 {
             self.waiting_since = None;
             return Ok(false);
@@ -864,22 +882,29 @@ impl Task {
         if !force && !sd_policy::flush_due(waiting, sd_policy::since(since, now), idle) {
             return Ok(false);
         }
+        let any = force || self.counted;
+        if !any && !store.append_in_place() {
+            return Ok(false);
+        }
         SD.take_records(&mut self.pending);
         // One record per append, dropped from the buffer once on the card: if a later one
         // fails, the reopened store recovers the slots already written, and they must not be
         // appended twice.
-        while let Some(r) = self.pending.first() {
+        sd_policy::write_waiting(&mut self.pending, |r| {
+            if !any && !store.append_in_place() {
+                return Ok(false);
+            }
             store.append(core::slice::from_ref(r))?;
-            self.pending.remove(0);
             self.appended = true;
-        }
-        self.waiting_since = (SD.records_waiting() > 0).then_some(now);
+            Ok(true)
+        })?;
+        self.waiting_since = (self.records_waiting() > 0).then_some(now);
         let dropped = SD.take_dropped();
         if dropped > 0 {
             warn!("sd: {dropped} journal records were dropped while the card was away");
         }
-        // Only once the free space is counted (the store would otherwise start a full FAT scan,
-        // or rather does nothing: see `SdStore::prune`).
+        // Only once the free space is counted: `SdStore::prune` needs it to know how full the
+        // card is.
         if self.counted && store.prune(Retention::default())? > 0 {
             info!("sd: card over 90% full; oldest journal segments deleted");
         }
@@ -920,24 +945,46 @@ impl Task {
         store: &mut Store,
     ) -> Result<core::convert::Infallible, SdError> {
         let mut busy = false;
+        // How long the last pass worked, for the pause after it.
+        let mut worked = Duration::from_ticks(0);
         loop {
             // A halt beats everything, checked at the top of every pass (busy or not).
             if HALT.try_take().is_some() {
                 return self.halt(store).await;
             }
-            // Nothing is written until the free space is known (a write starts the count over).
-            // While the display draws, the count is paced, so the strips of a frame do not each
-            // wait for a step (`sd_policy::count_pause_ms`).
+            // Until the free space is known only records that fit in place are written (anything
+            // else starts the count over). Commands and other records wait for it, so it hurries
+            // while one does.
+            let t0 = Instant::now();
             if !self.count_step(store)? {
-                match sd_policy::count_pause_ms(crate::chip::shared_spi::display_idle_ms()) {
-                    0 => embassy_futures::yield_now().await,
-                    // A halt waits at most this long (it is checked at the top of the loop).
-                    ms => Timer::after_millis(u64::from(ms)).await,
+                if self.flush(store, false)? {
+                    self.refresh(store)?;
                 }
+                match sd_policy::count_pause_us(
+                    t0.elapsed().as_micros(),
+                    crate::chip::shared_spi::display_idle_ms(),
+                    sd_policy::count_awaited(
+                        SD.command_waiting(),
+                        self.records_waiting(),
+                        store.append_in_place(),
+                    ),
+                ) {
+                    0 => embassy_futures::yield_now().await,
+                    // A halt ends the sleep; the top of the loop takes it.
+                    us => {
+                        select(Timer::after_micros(u64::from(us)), WAKE.wait()).await;
+                    }
+                }
+                // The sleep may have used up the wake of a bench request: the first pass after
+                // the count looks at everything at once instead of sleeping until a wake.
+                busy = true;
                 continue;
             }
-            if busy {
-                embassy_futures::yield_now().await;
+            let wait = if busy {
+                Duration::from_micros(u64::from(sd_policy::step_pause_us(
+                    worked.as_micros(),
+                    crate::chip::shared_spi::display_idle_ms(),
+                )))
             } else {
                 let ckpt = if self.appended {
                     sd_policy::CHECKPOINT_MS
@@ -945,16 +992,12 @@ impl Task {
                 } else {
                     60_000
                 };
-                let ms = self.flush_wait().min(ckpt).max(10);
-                select3(
-                    SD.changed(),
-                    Timer::after_millis(u64::from(ms)),
-                    WAKE.wait(),
-                )
-                .await;
-                if HALT.signaled() {
-                    continue;
-                }
+                Duration::from_millis(u64::from(self.flush_wait().min(ckpt).max(10)))
+            };
+            // Records, a command, a halt or a bench request end the pause early.
+            select3(SD.changed(), Timer::after(wait), WAKE.wait()).await;
+            if HALT.signaled() {
+                continue;
             }
             while let Some(c) = SD.take_command() {
                 self.command(store, c).await?;
@@ -966,6 +1009,7 @@ impl Task {
             while let Some(b) = BENCH.lock(|q| q.borrow_mut().pop_front()) {
                 self.bench(store, b).await?;
             }
+            let t0 = Instant::now();
             let mut did = self.flush(store, false)?;
             if let Some(snap) = SD.take_snapshot() {
                 self.put_snapshot(store, snap)?;
@@ -985,6 +1029,7 @@ impl Task {
             if did || !busy {
                 self.refresh(store)?;
             }
+            worked = t0.elapsed();
         }
     }
 

@@ -601,6 +601,50 @@ fn a_rebuilt_manifest_recounts_messages_in_bounded_steps() {
 }
 
 #[test]
+fn records_written_during_a_recount_are_counted_once() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    // One full segment and six slots of the next: 11 messages, 11 others.
+    for i in 0..11 {
+        s.append(&[rec(i), not_msg(i, i % 2 == 0)]).unwrap();
+    }
+    drain(&mut s);
+    drop(s);
+    let mut img = card.image();
+    for name in ["MANIFA.BIN", "MANIFB.BIN"] {
+        let p = in_folder(&img, name);
+        remove_file(&mut img, &p);
+    }
+    // Before every step of the recount in turn, and before all of them. The step that finds the
+    // end is the last one, so the last rounds append after it.
+    let steps_max = 12u64;
+    for at in (0..steps_max).map(Some).chain([None]) {
+        let card = Card::new(img.clone());
+        let (mut s, rep) = open(&card, 1, 2, false, 0, 16).unwrap();
+        assert!(rep.rebuilt);
+        assert_eq!(s.message_count(), None);
+        let (mut msgs, mut done) = (11, false);
+        for step in 0..steps_max {
+            if at.is_none_or(|a| a == step) && s.append_in_place() {
+                s.append(&[rec(100 + step)]).unwrap();
+                msgs += 1;
+                if s.append_in_place() {
+                    s.append(&[not_msg(1, true)]).unwrap();
+                }
+            }
+            done = done || s.recount_step(3).unwrap();
+        }
+        assert!(done, "the recount must end");
+        assert!(msgs > 11, "{at:?}: nothing was written");
+        assert_eq!(s.message_count(), Some(msgs), "{at:?}");
+        let c = s.checkpoint().unwrap();
+        drop(s);
+        let (s, _) = open(&card, 1, 3, false, c, 16).unwrap();
+        assert_eq!(s.message_count(), Some(msgs), "{at:?}");
+    }
+}
+
+#[test]
 fn last_backup_survives_a_reopen_and_commits_pending_records() {
     let card = Card::new(fat32_image(40));
     let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
@@ -719,4 +763,128 @@ fn newest_and_snapshot_reads_go_in_bounded_steps() {
     assert_eq!(back, snap);
     let none = s.snapshot_begin(SnapKind::Channels);
     assert!(!none.exists() && none.is_empty());
+}
+
+/// Counts the free space in steps of one FAT block, appending the next record with `append`
+/// before each step in `at`. Returns the steps taken.
+fn count_with_appends(
+    s: &mut Store,
+    at: &[u32],
+    next: &mut u64,
+    append: impl Fn(&mut Store, u64),
+) -> u32 {
+    let mut steps = 0;
+    loop {
+        if at.contains(&steps) {
+            append(s, *next);
+            *next += 1;
+        }
+        if s.usage_step(1).unwrap() {
+            return steps + 1;
+        }
+        steps += 1;
+    }
+}
+
+#[test]
+fn records_written_in_place_leave_the_count_alone() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 64).unwrap();
+    s.append(&[rec(0)]).unwrap();
+    drain(&mut s);
+    let c = s.checkpoint().unwrap();
+    drop(s);
+    let img = card.image();
+    let free = u64::from(Pc::mount(&img).free_clusters()) * 512;
+
+    let (mut s, _) = open(&Card::new(img.clone()), 1, 2, false, c, 64).unwrap();
+    let total = count_with_appends(&mut s, &[], &mut 1, |_, _| ());
+    assert!(total > 100, "{total}");
+    drop(s);
+
+    // Before the first step, in the middle, before the last one, and all of them.
+    let every: Vec<u32> = (0..total).step_by(16).collect();
+    for at in [
+        &[0][..],
+        &[total / 2],
+        &[total - 1],
+        &[0, total / 2, total - 1],
+        &every,
+    ] {
+        let card = Card::new(img.clone());
+        let (mut s, _) = open(&card, 1, 2, false, c, 64).unwrap();
+        assert!(s.append_in_place());
+        let mut next = 1;
+        let one_block = |s: &mut Store, n: u64| {
+            let writes = card.faults.writes.get();
+            s.append(&[rec(n)]).unwrap();
+            assert_eq!(card.faults.writes.get(), writes + 1, "{at:?}: record {n}");
+        };
+        assert_eq!(
+            count_with_appends(&mut s, at, &mut next, one_block),
+            total,
+            "{at:?}: the count did not start over"
+        );
+        assert_eq!(next, 1 + at.len() as u64);
+        assert_eq!(s.usage().unwrap().free_bytes, free, "{at:?}");
+        // Power lost right after the count, with no commit: every record is there.
+        drop(s);
+        let after = card.image();
+        assert_eq!(u64::from(Pc::mount(&after).free_clusters()) * 512, free);
+        assert_eq!(fat_check(&after), FatCheck::default());
+        let (mut s, rep) = open(&card, 1, 3, false, c, 64).unwrap();
+        assert!(!rep.corrupt && !rep.rolled_back);
+        assert_eq!(all(&mut s).unwrap(), (0..next).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn an_append_that_allocates_is_announced_and_starts_the_count_over() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    assert!(!s.append_in_place(), "no segment yet");
+    s.append(&[rec(0)]).unwrap();
+    assert!(!s.append_in_place(), "the file ends at its last record");
+    s.step().unwrap();
+    assert!(s.append_in_place(), "partly preallocated");
+    // `append_in_place` is exactly "the FAT stays as it is" for every record of two segments.
+    let mut next = 1;
+    let mut both = [0; 2];
+    for _ in 1..40 {
+        let in_place = s.append_in_place();
+        let writes = card.faults.writes.get();
+        s.append(&[rec(next)]).unwrap();
+        // One data block; more as soon as the FAT, a directory or a manifest changes too.
+        let writes = card.faults.writes.get() - writes;
+        assert_eq!(in_place, writes == 1, "record {next}: {writes} writes");
+        both[usize::from(in_place)] += 1;
+        next += 1;
+        if next % 5 == 0 {
+            s.step().unwrap();
+        }
+    }
+    assert!(both[0] > 2 && both[1] > 10, "{both:?}");
+    drain(&mut s);
+    while s.append_in_place() {
+        s.append(&[rec(next)]).unwrap();
+        next += 1;
+    }
+    let c = s.checkpoint().unwrap();
+    drop(s);
+
+    // The open segment is full: a record written in the middle rolls, and the count is right.
+    let (mut s, _) = open(&card, 1, 2, false, c, 16).unwrap();
+    assert!(!s.append_in_place());
+    let total = count_with_appends(&mut s, &[], &mut next, |_, _| ());
+    drop(s);
+    let (mut s, _) = open(&card, 1, 3, false, c, 16).unwrap();
+    let took = count_with_appends(&mut s, &[total / 2], &mut next, |s, n| {
+        s.append(&[rec(n)]).unwrap();
+    });
+    assert!(took > total, "started over");
+    assert_eq!(
+        s.usage().unwrap().free_bytes,
+        u64::from(Pc::mount(&card.image()).free_clusters()) * 512
+    );
+    assert_eq!(all(&mut s).unwrap(), (0..next).collect::<Vec<_>>());
 }

@@ -480,6 +480,21 @@ impl<D: BlockDevice> Io<D> {
             .map_err(|_| SdError::Card)
     }
 
+    /// The bytes of the open file `raw` (the entry `name` in the folder) that have clusters: its
+    /// size, or less if the card is damaged and the cluster chain ends early. A write past them
+    /// allocates, whatever the size in the directory says.
+    fn backed_len(&self, raw: RawFile, name: &[u8]) -> Result<u32, SdError> {
+        let len = self.len(raw)?;
+        let g = self.geom;
+        let first = self.first_cluster(self.dir, name)?;
+        let clusters = self
+            .vm
+            .device(|d| fat::chain_len(d, &g, first))
+            .map_err(|_| SdError::Card)?;
+        let backed = u64::from(clusters) * g.cluster_bytes();
+        Ok(u32::try_from(backed).map_or(len, |b| b.min(len)))
+    }
+
     /// Runs `f`, which may add an entry to the directory starting at `dir_first`, and charges
     /// any clusters the directory grew by to the free count.
     fn tracking_dir<T>(
@@ -1001,7 +1016,9 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             seg_no: last.seg_no,
             file_id: last.file_id,
             key: keys::file_key(&self.dek, last.file_id, last.seg_no),
-            len: self.io.len(raw)?,
+            // Not the size alone: on a damaged card a slot past the chain's end counts as growth,
+            // so the free count sees the cluster it takes.
+            len: self.io.backed_len(raw, &emb_name(last.file_id))?,
             append: last.committed,
             msgs: last.msgs,
         };
@@ -1425,6 +1442,18 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         Ok(())
     }
 
+    /// Whether the next record goes into a slot the open segment's file already has, with a
+    /// cluster behind it (a file whose chain is shorter than its size, on a damaged card, counts
+    /// only as long as the chain was when the store opened it). Such an
+    /// [`append`](Self::append) of one record writes one data block and nothing else: no cluster
+    /// is allocated and neither the FAT nor a directory changes, so it may run between the steps
+    /// of a free-space count ([`usage_step`](Self::usage_step)), which goes on and stays right.
+    pub fn append_in_place(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| {
+            o.append < self.cfg.segment_slots && (u32::from(o.append) + 2) * BLOCK as u32 <= o.len
+        })
+    }
+
     /// Copies the open segment's append point and message count into its entry in `m` (the
     /// last one), for a commit.
     fn sync_last(&self, m: &mut Manifest) {
@@ -1846,8 +1875,9 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     /// One bounded part of the free-space count [`usage`](Self::usage) needs: reads up to
     /// `max_blocks` FAT blocks and returns whether the count is complete. Call it until it
     /// returns `true` before `usage` on a large card (a 32 GB card has about 8000 FAT blocks,
-    /// which `usage` would otherwise read in one call). A write or deletion in between starts
-    /// the count over, so do none until it is complete.
+    /// which `usage` would otherwise read in one call). A write that may allocate, a manifest
+    /// commit or a deletion in between starts the count over, so do none until it is complete;
+    /// only appends in place ([`append_in_place`](Self::append_in_place)) leave it alone.
     pub fn usage_step(&mut self, max_blocks: u32) -> Result<bool, SdError> {
         if self.io.free.is_some() {
             return Ok(true);

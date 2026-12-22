@@ -837,6 +837,11 @@ impl SdShared {
         self.0.with_sd(|d| d.commands.pop_front()).flatten()
     }
 
+    /// Whether a command of the UI waits ([`take_command`](Self::take_command) would return one).
+    pub fn command_waiting(&self) -> bool {
+        self.0.with_sd(|d| !d.commands.is_empty()).unwrap_or(false)
+    }
+
     /// Hands a backup passphrase to the UI, which takes it once
     /// ([`UiNode::take_backup_passphrase`](em_ui::model::UiNode::take_backup_passphrase)); a
     /// passphrase not yet taken is wiped and replaced. Moves the storage revision and queues

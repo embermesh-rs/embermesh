@@ -3941,16 +3941,20 @@ mod tests {
             let backup = StorageCommand::Backup {
                 include_identity: false,
             };
+            assert!(!s.command_waiting());
             for _ in 0..4 {
                 assert_eq!(t.ui.storage_command(backup), Ok(()));
+                assert!(s.command_waiting());
             }
             assert_eq!(
                 t.ui.storage_command(StorageCommand::UseCard),
                 Err(StorageError::Busy)
             );
             for _ in 0..4 {
+                assert!(s.command_waiting());
                 assert_eq!(s.take_command(), Some(backup));
             }
+            assert!(!s.command_waiting());
             assert_eq!(s.take_command(), None);
             s.set_status(status(StorageState::Working {
                 what: StorageJob::Backup,
