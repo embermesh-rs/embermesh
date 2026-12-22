@@ -5,17 +5,27 @@
 //! The duty cycle, the fix validation and everything the roles and the UI see are em-app's
 //! (`em_app::gps`, the same code the nRF boards run); this module is only its [`GpsPort`]:
 //!
-//! - **No enable pin.** The T-Deck has no GPS supply switch or reset line, so the module runs
-//!   whenever the board is on (it loses power with the peripheral rail at a power-off when it
-//!   hangs off that rail). "Off" and the standby of the duty cycle only close the UART; the module
-//!   keeps its almanac and time, so a wake is a hot start ([`CAPS`]).
-//! - **Speed.** The first time the receiver is switched on, the UART listens at each speed of
-//!   [`BAUDS`] in turn (38400 first, upstream MeshCore's speed, then 115200 and 9600) until a
-//!   line with a good checksum comes in, and keeps that speed for the rest of the run. No answer
-//!   at any speed leaves it at 38400: em-app's probe then finds no sentences and reports the GPS
-//!   as not found. Only the first [`PROBE_SWITCH_ONS`] switch-ons of a boot probe ([`Detection`]),
-//!   so a board without a module does not spend 4.5 s at every wake of the duty cycle; the
-//!   warning is logged once, when the last probe missed.
+//! - **No enable pin.** The T-Deck has no GPS supply switch or reset line, so the module is
+//!   powered whenever the board is on (it loses power with the peripheral rail at a power-off
+//!   when it hangs off that rail). A u-blox module (one that answered `MON-VER`) is put into
+//!   software standby with `UBX-RXM-PMREQ` whenever the duty cycle switches the GPS off ("off",
+//!   and between fixes); the port then listens that it falls silent, and asks again if not
+//!   ([`Link::standby`]). It is woken by an edge on its RX line at the next switch-on, which then
+//!   sets it to one solution a second with only `GGA` and `RMC` (RAM layer only, lost at every
+//!   standby, so sent after every wake: [`crate::pure::tdeck_power`]). Other modules keep
+//!   running; for them "off" only closes the UART. Either way the module keeps its time and
+//!   orbits, so a wake is a hot start ([`CAPS`]).
+//! - **Boot.** The task probes the module before the duty cycle starts (with a wake edge first, in
+//!   case the previous run left it in standby), so a GPS that is off from boot is put into standby
+//!   too. Meanwhile the receiver counts as present and a switch is kept: it applies when the probe
+//!   is done (about 4 s with a module, 9 s without).
+//! - **Speed.** The probe listens at each speed of [`BAUDS`] in turn (38400 first, upstream
+//!   MeshCore's speed, then 115200 and 9600) until a line with a good checksum comes in, and keeps
+//!   that speed for the rest of the run. It probes at most [`BOOT_PROBES`] times at boot, and
+//!   again at a switch-on while the speed is unknown ([`Detection`]), so a module that answers
+//!   late is still found. No answer at any speed leaves it at 38400: em-app then hears no sentence
+//!   in the 10 s after the switch-on, reports the GPS as not found and does not switch it on again
+//!   until a restart. The warning is logged once, when the last probe at boot missed.
 //! - **Module type.** Once the speed is known, it sends the version queries of
 //!   [`QUERIES`](crate::pure::gps_probe::QUERIES) and the u-blox `MON-VER` poll once and logs the
 //!   module family and the identification replies (none of the queries changes a setting):
@@ -33,19 +43,26 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use em_app::gps::{GpsCaps, GpsPort, GpsRx};
+use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_time::{Duration, Instant, with_timeout};
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embermesh::gps::nmea::Nmea;
 use esp_hal::Async;
-use esp_hal::gpio::{AnyPin, Input, InputConfig, Pull};
+use esp_hal::gpio::{AnyPin, Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::peripherals::UART1;
 use esp_hal::uart::{Config, RxConfig, RxError, Uart};
 use log::{info, warn};
 
 use crate::pure::gps_probe::{
-    BAUDS, Detection, Lines, PROBE_SWITCH_ONS, QUERIES, UBX_MON_VER, UbxVersion, banner,
-    checked_body, identify, nmea_command,
+    BAUDS, BOOT_PROBES, Detection, Lines, QUERIES, UBX_MON_VER, UbxVersion, banner, checked_body,
+    identify, nmea_command,
+};
+#[cfg(feature = "verbose-logs")]
+use crate::pure::tdeck_power::AckScan;
+use crate::pure::tdeck_power::{
+    GPS_WAKE, GpsPower, UBX_PMREQ_STANDBY, WakeStep, standby_settle_ms, ubx_valset_nmea,
 };
 
 /// The receive FIFO level (of 128 bytes) that wakes the task, as the bridge's UART.
@@ -59,6 +76,22 @@ const DETECT_MS: u64 = 1_500;
 const IDENTIFY_MS: u64 = 1_500;
 /// Banner lines logged at most during the identification.
 const BANNERS_MAX: u32 = 8;
+/// How long a woken module has to send its first sentence (the bench builds wait for it).
+#[cfg(feature = "verbose-logs")]
+const WAKE_MS: u64 = 2_000;
+/// How long the images for use give a woken module before they configure it.
+#[cfg(not(feature = "verbose-logs"))]
+const WAKE_SETTLE_MS: u64 = 1_000;
+/// How long the module has to answer the configuration (each of two tries; bench builds).
+#[cfg(feature = "verbose-logs")]
+const ACK_MS: u64 = 1_000;
+/// The longest a frame, or the version queries together, may take to go out (69 bytes take 72 ms
+/// at 9600 baud).
+const FLUSH_MS: u64 = 200;
+/// How often a u-blox module is asked to go into standby before the port gives up on it.
+const STANDBY_TRIES: u8 = 3;
+/// How long nothing may come from a module in standby. An awake one sends every second.
+const QUIET_MS: u64 = 1_200;
 /// How often the bench builds log the sky summary.
 pub const TALLY_MS: u64 = 10_000;
 
@@ -112,7 +145,9 @@ pub fn ui_status() -> Option<em_ui::model::GpsStatus> {
     })
 }
 
-/// Opens UART1 at `baud`; with `tx`, GPIO43 drives the module's RX (idle high).
+/// Opens UART1 at `baud`; with `tx`, GPIO43 drives the module's RX (idle high). Not inlined:
+/// one copy serves the probe, the switch-on and the standby.
+#[inline(never)]
 fn open(hw: &mut GpsHw, baud: u32, tx: bool) -> Option<Uart<'_, Async>> {
     let cfg = Config::default()
         .with_baudrate(baud)
@@ -135,9 +170,58 @@ fn open(hw: &mut GpsHw, baud: u32, tx: bool) -> Option<Uart<'_, Async>> {
     Some(uart.into_async())
 }
 
+/// Drives the chip's TX line (the module's RX) high after the UART let go of it, so the line
+/// makes no edge that would wake a module in standby. esp-hal's GPIO drivers do not reset the
+/// pin when dropped (only the UART's pin guard disconnects it), so the level stays.
+fn park_tx(hw: &mut GpsHw) {
+    let _ = Output::new(hw.tx.reborrow(), Level::High, OutputConfig::default());
+}
+
+/// Writes `bytes` (at most the 128 bytes of the empty transmit FIFO) and waits until they are out,
+/// so that closing the UART cannot cut the frame short. The wait does not hold the executor, which
+/// it shares with the radio: a 69-byte frame takes 6 ms at 115200 baud and 72 ms at 9600.
+/// False when they did not all go: a transmitter that was cut off in the middle of a frame has
+/// been seen to stay stuck through the next opening, and its flush then never ends.
+async fn write_out(uart: &mut Uart<'_, Async>, bytes: &[u8]) -> bool {
+    uart.write(bytes) == Ok(bytes.len())
+        && with_timeout(Duration::from_millis(FLUSH_MS), uart.flush_async())
+            .await
+            .is_ok()
+}
+
+/// Opens the UART at `baud`, sends `bytes` ([`write_out`]) and parks the TX line. True when all
+/// went.
+async fn send(hw: &mut GpsHw, baud: u32, bytes: &[u8]) -> bool {
+    let ok = match open(hw, baud, true) {
+        Some(mut uart) => write_out(&mut uart, bytes).await,
+        None => false,
+    };
+    park_tx(hw);
+    ok
+}
+
+/// Listens for [`QUIET_MS`] without driving the module's RX line (an edge there would wake it):
+/// true when nothing came. A line error alone is not a byte from the module.
+async fn quiet(hw: &mut GpsHw, baud: u32) -> bool {
+    let Some(mut uart) = open(hw, baud, false) else {
+        return true;
+    };
+    let heard = async {
+        let mut buf = [0u8; 64];
+        while !matches!(uart.read_async(&mut buf).await, Ok(n) if n > 0) {
+            Timer::after_millis(50).await;
+        }
+    };
+    with_timeout(Duration::from_millis(QUIET_MS), heard)
+        .await
+        .is_err()
+}
+
 /// Listens at each speed of [`BAUDS`] for [`DETECT_MS`]; the first that brings a line with a
 /// good checksum.
 async fn detect(hw: &mut GpsHw) -> Option<u32> {
+    // Wakes a module that a previous run left in standby; harmless to one that is awake.
+    send(hw, BAUDS[0], &GPS_WAKE).await;
     for baud in BAUDS {
         let Some(mut uart) = open(hw, baud, false) else {
             continue;
@@ -179,19 +263,25 @@ async fn detect(hw: &mut GpsHw) -> Option<u32> {
     None
 }
 
-/// Sends the version queries at `baud` and logs what the module says about itself.
-async fn identify_module(hw: &mut GpsHw, baud: u32) {
+/// Sends the version queries at `baud` and logs what the module says about itself. True when it
+/// answered `MON-VER` (a u-blox, whose power the port manages).
+async fn identify_module(hw: &mut GpsHw, baud: u32) -> bool {
     let Some(mut uart) = open(hw, baud, true) else {
-        return;
+        return false;
     };
-    let mut cmd: heapless::Vec<u8, 24> = heapless::Vec::new();
-    for q in QUERIES {
-        if nmea_command(q, &mut cmd) {
-            let _ = uart.write_async(&cmd).await;
+    // Limited as in [`write_out`]: a stuck transmitter must not hold up the probe for ever. The
+    // module then stays unnamed, and is listened to all the same.
+    let _ = with_timeout(Duration::from_millis(FLUSH_MS), async {
+        let mut cmd: heapless::Vec<u8, 24> = heapless::Vec::new();
+        for q in QUERIES {
+            if nmea_command(q, &mut cmd) {
+                let _ = uart.write_async(&cmd).await;
+            }
         }
-    }
-    let _ = uart.write_async(&UBX_MON_VER).await;
-    let _ = uart.flush_async().await;
+        let _ = uart.write_async(&UBX_MON_VER).await;
+        let _ = uart.flush_async().await;
+    })
+    .await;
     let (mut lines, mut ubx) = (Lines::new(), UbxVersion::default());
     let (mut named, mut banners) = (None, 0u32);
     let mut buf = [0u8; 64];
@@ -222,6 +312,7 @@ async fn identify_module(hw: &mut GpsHw, baud: u32) {
             }
         }
     }
+    let ublox = ubx.version().is_some();
     if let Some(v) = ubx.version() {
         info!(
             "gps: u-blox MON-VER: {}",
@@ -233,13 +324,175 @@ async fn identify_module(hw: &mut GpsHw, baud: u32) {
         Some(m) => info!("gps: module: {m}"),
         None => info!("gps: module did not name itself (no reply to PMTK, PCAS, PQTM or UBX)"),
     }
+    ublox
 }
 
-/// [`GpsHw`] as a [`GpsPort`].
-struct Port {
+/// Reads from `uart` until `done` says so for a byte, or `ms` pass. True when `done` did. Only
+/// the bench builds listen after a wake or a configuration.
+#[cfg(feature = "verbose-logs")]
+async fn listen(uart: &mut Uart<'_, Async>, ms: u64, done: &mut dyn FnMut(u8) -> bool) -> bool {
+    let mut buf = [0u8; 64];
+    let end = Instant::now() + Duration::from_millis(ms);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left == Duration::from_ticks(0) {
+            return false;
+        }
+        let Ok(r) = with_timeout(left, uart.read_async(&mut buf)).await else {
+            return false;
+        };
+        if buf[..r.unwrap_or(0)].iter().any(|&b| done(b)) {
+            return true;
+        }
+    }
+}
+
+/// Wakes a u-blox module from standby (with `step`) and sets it to 1 Hz with only `GGA` and
+/// `RMC` in its RAM layer. The bench builds check the answer (two tries) and log it.
+async fn configure(uart: &mut Uart<'_, Async>, step: WakeStep) {
+    if step == WakeStep::WakeThenConfigure {
+        write_out(uart, &GPS_WAKE).await;
+        // The bench builds time the wake by the module's first sentence; the others give it time.
+        #[cfg(feature = "verbose-logs")]
+        {
+            let t0 = Instant::now();
+            let mut lines = Lines::new();
+            let up = listen(uart, WAKE_MS, &mut |b| {
+                lines.feed(b).and_then(checked_body).is_some()
+            })
+            .await;
+            if up {
+                info!(
+                    "gps: awake, first sentence after {} ms",
+                    t0.elapsed().as_millis()
+                );
+            } else {
+                warn!("gps: no sentence {WAKE_MS} ms after the wake");
+            }
+        }
+        #[cfg(not(feature = "verbose-logs"))]
+        Timer::after_millis(WAKE_SETTLE_MS).await;
+    }
+    // The bench builds keep `GSV` for their sky summary.
+    let cfg = ubx_valset_nmea(cfg!(feature = "verbose-logs"));
+    // The module is up (it answered the probe, or had time to wake): the frame goes once. Only
+    // the bench builds wait for its answer, with a second try, to log it; the images for use stay
+    // smaller without the wait.
+    #[cfg(not(feature = "verbose-logs"))]
+    write_out(uart, &cfg).await;
+    #[cfg(feature = "verbose-logs")]
+    {
+        for _ in 0..2 {
+            write_out(uart, &cfg).await;
+            let mut scan = AckScan::default();
+            let mut answer = None;
+            listen(uart, ACK_MS, &mut |b| {
+                answer = scan.feed(b);
+                answer.is_some()
+            })
+            .await;
+            match answer {
+                Some(true) => {
+                    info!("gps: set to 1 Hz, GGA and RMC only (RAM)");
+                    return;
+                }
+                Some(false) => {
+                    warn!("gps: the module refused the 1 Hz configuration (NAK)");
+                    return;
+                }
+                None => {}
+            }
+        }
+        warn!("gps: no answer to the 1 Hz configuration");
+    }
+}
+
+/// The module and what is known of it.
+struct Link {
     hw: GpsHw,
-    /// The speed found by [`detect`], or the probes missed this boot.
+    /// The speed found by [`detect`], or the probes missed so far.
     detection: Detection,
+    /// The u-blox module's standby.
+    power: GpsPower,
+}
+
+impl Link {
+    /// Finds the module's speed and make ([`detect`], [`identify_module`]); logs once when the
+    /// last probe at boot missed.
+    async fn probe(&mut self) {
+        let found = detect(&mut self.hw).await;
+        if let Some(b) = found {
+            let ublox = identify_module(&mut self.hw, b).await;
+            self.power.found(ublox);
+        }
+        if self.detection.record(found) {
+            warn!(
+                "gps: no NMEA on GPIO44 at {:?} baud after {} probes; probing again when the \
+                 GPS is switched on",
+                BAUDS, BOOT_PROBES
+            );
+        }
+    }
+
+    /// Puts the u-blox module into software standby and listens that it falls silent; asks again,
+    /// up to [`STANDBY_TRIES`] times, if it does not. `wanted` (the GPS is switched on again) ends
+    /// the listening, never a frame. The module then counts as asleep, so it gets the wake bytes
+    /// and the time to start, which an awake one takes as well.
+    async fn standby(&mut self, wanted: &Handover<()>) {
+        let baud = self.detection.baud();
+        for _ in 0..STANDBY_TRIES {
+            let sent = send(&mut self.hw, baud, &UBX_PMREQ_STANDBY).await;
+            self.power.standby_sent(sent);
+            if !sent {
+                info!("gps: standby command not sent");
+                continue;
+            }
+            Timer::after_millis(standby_settle_ms(baud)).await;
+            match select(quiet(&mut self.hw, baud), wanted.wait()).await {
+                Either::First(true) => {
+                    info!("gps: standby, silent");
+                    return;
+                }
+                Either::First(false) => {
+                    self.power.still_sending();
+                    info!("gps: still sending after the standby command");
+                }
+                Either::Second(()) => return,
+            }
+        }
+    }
+}
+
+/// Hands a value from one part of the GPS task to the other.
+type Handover<T> = Signal<CriticalSectionRawMutex, T>;
+
+/// What the duty cycle ([`Port`]) and the standby ([`Handovers::standbys`]) pass each other. em-app's
+/// `power_off` is not async, so the standby, which waits for the module, runs beside the duty
+/// cycle and has the [`Link`] meanwhile.
+struct Handovers {
+    /// From the duty cycle: put this module into standby.
+    off: Handover<Link>,
+    /// Back from the standby.
+    back: Handover<Link>,
+    /// The duty cycle waits for the module: cut the listening short.
+    wanted: Handover<()>,
+}
+
+impl Handovers {
+    /// Runs the standbys that [`Port`] asks for.
+    async fn standbys(&self) -> ! {
+        loop {
+            let mut link = self.off.wait().await;
+            link.standby(&self.wanted).await;
+            self.back.signal(link);
+        }
+    }
+}
+
+/// The [`Link`] as a [`GpsPort`]; `None` while the standby has it.
+struct Port<'h> {
+    link: Option<Link>,
+    hand: &'h Handovers,
 }
 
 /// The open UART.
@@ -279,53 +532,88 @@ impl GpsRx for Rx<'_> {
     }
 }
 
-impl GpsPort for Port {
-    type Rx<'a> = Rx<'a>;
+impl GpsPort for Port<'_> {
+    type Rx<'a>
+        = Rx<'a>
+    where
+        Self: 'a;
 
     async fn power_on(&mut self) -> Rx<'_> {
-        // Only the first switch-ons of a boot probe: with no module fitted, a probe costs
-        // about 4.5 s at every wake of the duty cycle.
-        if self.detection.should_probe() {
-            let found = detect(&mut self.hw).await;
-            if let Some(b) = found {
-                identify_module(&mut self.hw, b).await;
+        let link = match self.link.take() {
+            Some(l) => l,
+            None => {
+                self.hand.wanted.signal(());
+                self.hand.back.wait().await
             }
-            if self.detection.record(found) {
-                warn!(
-                    "gps: no NMEA on GPIO44 at {:?} baud after {} switch-ons; not probing again \
-                     until a restart, listening at {}",
-                    BAUDS, PROBE_SWITCH_ONS, BAUDS[0]
-                );
-            }
+        };
+        let link = self.link.insert(link);
+        // Nothing heard at boot: a module that answers late is found here (within em-app's 10 s).
+        if link.detection.probe_at_switch_on() {
+            link.probe().await;
         }
-        let baud = self.detection.baud();
-        match open(&mut self.hw, baud, true) {
-            Some(uart) => Rx {
-                uart,
-                #[cfg(feature = "verbose-logs")]
-                log: bench::Tally::new(),
-            },
+        let step = link.power.switch_on();
+        match open(&mut link.hw, link.detection.baud(), true) {
+            Some(mut uart) => {
+                if step != WakeStep::Nothing {
+                    configure(&mut uart, step).await;
+                }
+                Rx {
+                    uart,
+                    #[cfg(feature = "verbose-logs")]
+                    log: bench::Tally::new(),
+                }
+            }
             // esp-hal refused a speed of `BAUDS` (logged by `open`): that does not get better,
             // and nothing else uses UART1. The GPS task stops here; the node runs on without it.
             None => core::future::pending().await,
         }
     }
 
-    /// No supply switch: the UART closes with the [`Rx`]; the module keeps running.
-    fn power_off(&mut self) {}
+    /// No supply switch: the UART closed with the [`Rx`]. A u-blox module goes into software
+    /// standby ([`Link::standby`], beside the duty cycle); any other keeps running.
+    fn power_off(&mut self) {
+        if let Some(link) = self.link.take_if(|l| l.power.switch_off()) {
+            // A `wanted` left over from the last standby must not cut this one short.
+            self.hand.wanted.reset();
+            self.hand.off.signal(link);
+        }
+    }
 }
 
 /// Runs em-app's GPS duty cycle over the T-Deck's UART1. Spawn it on the radio executor.
 #[embassy_executor::task]
 pub async fn gps_task(hw: GpsHw) -> ! {
-    em_app::gps::run(
-        Port {
-            hw,
-            detection: Detection::new(),
-        },
-        CAPS,
-    )
-    .await
+    // Present from the start, as a module counts until em-app's own check has heard none: the
+    // switches on the device ask for that, and must not be lost while the probe runs.
+    em_app::gps::mark_present();
+    let mut link = Link {
+        hw,
+        detection: Detection::new(),
+        power: GpsPower::new(),
+    };
+    // Before the duty cycle, at most [`BOOT_PROBES`] times (about 4.5 s each without a
+    // module): a GPS that is off from boot can only be put into standby once the port knows that
+    // it is a u-blox.
+    while link.detection.probe_at_boot() {
+        link.probe().await;
+    }
+    let hand = Handovers {
+        off: Signal::new(),
+        back: Signal::new(),
+        wanted: Signal::new(),
+    };
+    let mut port = Port {
+        link: Some(link),
+        hand: &hand,
+    };
+    // The duty cycle starts from "off" and calls `power_off` only at a change, so a GPS that is
+    // off from boot goes into standby here.
+    if !em_app::gps::state().on {
+        port.power_off();
+    }
+    match select(em_app::gps::run(port, CAPS), hand.standbys()).await {
+        Either::First(never) | Either::Second(never) => never,
+    }
 }
 
 /// The bench builds' NMEA summary.

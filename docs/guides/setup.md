@@ -108,8 +108,9 @@ get radio.active
 ```
 
 `<freq>` is in MHz and `<bw>` in kHz, with no spaces. After the reboot the reply to
-`get radio.active` must show `tx_enabled=1 (open)`. If it shows `tx_enabled=0`, either no preset is
-set (`not configured`) or a change waits for a reboot (`pending reboot`). The app's radio settings
+`get radio.active` must show `tx_enabled=1 (open)`. If it shows `tx_enabled=0`, no preset is
+set (`not configured`), a change waits for a reboot (`pending reboot`), or
+the radio has not taken the settings (`settings not applied`). The app's radio settings
 do the same thing. See [After flashing](../flashing.md#after-flashing) and
 [differences.md](../differences.md#transmit-guard).
 

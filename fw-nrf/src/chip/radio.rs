@@ -54,11 +54,11 @@ pub static RADIO_SHARED: RadioShared = RadioShared::new(&MESH, &RADIO_BUFS);
 /// The RX queue and TX frame: all zero, so `.bss`, not the flash initialiser image.
 static RADIO_BUFS: RadioBufs = RadioBufs::new();
 
-/// The configuration the radio comes up with before the role applies its prefs: upstream
-/// MeshCore's defaults (869.618 MHz, BW 62.5 kHz, SF8, CR 4/5, private sync word 0x12) at the
+/// What the port estimates airtimes with before the role's settings are applied, and the
+/// configuration the bring-up images ask for: upstream MeshCore's defaults (869.618 MHz,
+/// BW 62.5 kHz, SF8, CR 4/5, private sync word 0x12) at the
 /// board's default power ([`default_tx_power_dbm`]: 22 dBm unless the board sets less, never above
-/// its cap). The role boots before the radio service starts, so this is only ever applied if the
-/// role's own settings are refused.
+/// its cap). The radio service never applies it by itself.
 pub fn default_modem(spec: &BoardSpec) -> ModemConfig {
     let hw = &spec.lora;
     ModemConfig {

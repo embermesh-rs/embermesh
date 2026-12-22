@@ -95,9 +95,8 @@ pub(crate) async fn boot_tx_guard<S: Storage, J: ServerJsonOpts>(
     guard: &mut TxGuard,
     console: &mut dyn Console,
 ) {
-    let configured = store.radio_configured(load).await;
-    guard.boot(configured);
-    if !configured {
+    guard.boot(store.radio_preset(load).await);
+    if !guard.is_configured() {
         console.write(TxGate::BOOT_WARNING.as_bytes());
     }
 }

@@ -436,9 +436,18 @@ pub fn server_to_json<W: ConfigWrite + ?Sized>(
 /// The [`ConfigError`] from the parser for malformed input.
 pub fn companion_from_json(
     p: &mut NodePrefs,
-    mut data: &[u8],
+    data: &[u8],
     build: &BuildDefaults,
 ) -> Result<(), ConfigError> {
+    companion_load_json(p, data, build).map(|_| ())
+}
+
+/// [`companion_from_json`], returning what [`NodePrefs::fix_radio`] does.
+pub(crate) fn companion_load_json(
+    p: &mut NodePrefs,
+    mut data: &[u8],
+    build: &BuildDefaults,
+) -> Result<bool, ConfigError> {
     let mut t = p.clone();
     // Clear the markers first so a file from before they existed is recognised.
     t.auto_shutdown_set = 0;
@@ -455,10 +464,10 @@ pub fn companion_from_json(
     t.settle_gps_period();
     t.auto_shutdown_upgrade(build);
     t.powersaving_upgrade(build);
-    t.fix_radio(build);
+    let refused = t.fix_radio(build);
     t.sanitize(build);
     *p = t;
-    Ok(())
+    Ok(refused)
 }
 
 /// Loads a server `prefs.json` over `p` (`serverPrefsFromJson`).
@@ -471,9 +480,18 @@ pub fn companion_from_json(
 /// The [`ConfigError`] from the parser for malformed input.
 pub fn server_from_json(
     p: &mut NodePrefs,
-    mut data: &[u8],
+    data: &[u8],
     build: &BuildDefaults,
 ) -> Result<(), ConfigError> {
+    server_load_json(p, data, build).map(|_| ())
+}
+
+/// [`server_from_json`], returning what [`NodePrefs::fix_radio`] does.
+pub(crate) fn server_load_json(
+    p: &mut NodePrefs,
+    mut data: &[u8],
+    build: &BuildDefaults,
+) -> Result<bool, ConfigError> {
     let mut t = p.clone();
     t.gps_enabled_set = 0;
     t.powersaving_set = 0;
@@ -492,10 +510,10 @@ pub fn server_from_json(
     }
     t.settle_gps_period();
     t.powersaving_upgrade(build);
-    t.fix_radio(build);
+    let refused = t.fix_radio(build);
     t.sanitize(build);
     *p = t;
-    Ok(())
+    Ok(refused)
 }
 
 #[cfg(test)]
@@ -1220,8 +1238,6 @@ mod tests {
             916.575,
             918.25,
             923.2,
-            2400.0,
-            2450.12,
         ];
         let bws = [
             7.8_f32, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125.0, 250.0, 500.0,
@@ -1240,6 +1256,18 @@ mod tests {
                     q.bw
                 );
             }
+        }
+        // The 2.4 GHz ones, on the radio that has them.
+        let b = BuildDefaults {
+            radio_kind: crate::prefs::RadioKind::Lr2021,
+            ..build()
+        };
+        for f in [2400.0_f32, 2450.12] {
+            let mut p = sample();
+            (p.freq, p.bw) = (f, 62.5);
+            let mut q = companion_defaults();
+            companion_from_json(&mut q, companion_text(&p).as_bytes(), &b).unwrap();
+            assert_eq!((q.freq, q.bw), (f, 62.5));
         }
     }
 

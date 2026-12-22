@@ -49,7 +49,9 @@ struct Fake {
     xosc_fail_always: bool,
     tcxo_set: bool,
     fe_errors: VecDeque<u16>,
-    fe_reject: bool,
+    /// CalibFE commands to refuse (status CMD_FAIL), and the error bits they raise.
+    fe_rejects: usize,
+    fe_reject_word: u16,
     last_status: u8,
     mode: u8,
     reset_mode: u8,
@@ -131,7 +133,9 @@ impl Fake {
             }
             CALIBRATE_FRONT_END => {
                 self.errors |= self.fe_errors.pop_front().unwrap_or(0);
-                if self.fe_reject {
+                if self.fe_rejects > 0 {
+                    self.fe_rejects -= 1;
+                    self.errors |= self.fe_reject_word;
                     self.last_status = 0;
                 }
             }
@@ -853,26 +857,50 @@ fn configure_retries_saturated_front_end_calibration() {
 
     let f = Fake::lr2021();
     let mut d = initialised(&f);
-    f.borrow_mut().fe_errors = std::iter::repeat_n(ERR_SRC_SATURATION_CALIB, 10).collect();
+    f.borrow_mut().fe_errors =
+        std::iter::repeat_n(ERR_SRC_SATURATION_CALIB, FE_CAL_ATTEMPTS).collect();
     assert_eq!(
         block_on(d.configure(&modem())),
         Err(Error::FrontEndCalibration(ERR_SRC_SATURATION_CALIB))
     );
-    assert_eq!(f.borrow().count(CALIBRATE_FRONT_END), 10);
+    assert_eq!(f.borrow().count(CALIBRATE_FRONT_END), FE_CAL_ATTEMPTS);
     assert_eq!(d.config(), None);
     assert_eq!(block_on(d.start_rx_continuous()), Err(Error::NotConfigured));
 }
 
 #[test]
+fn configure_retries_a_refused_front_end_calibration() {
+    // The error word varies: with and without the saturation bit.
+    for (refusals, word) in [
+        (1, 0x8000),
+        (2, 0x4000),
+        (2, ERR_SRC_SATURATION_CALIB),
+        (2, 0),
+    ] {
+        let f = Fake::lr2021();
+        let mut d = initialised(&f);
+        f.borrow_mut().fe_rejects = refusals;
+        f.borrow_mut().fe_reject_word = word;
+        block_on(d.configure(&modem())).unwrap();
+        assert_eq!(f.borrow().count(CALIBRATE_FRONT_END), refusals + 1);
+        assert_eq!(d.config(), Some(&modem()));
+    }
+}
+
+/// Refused every time: bounded, and the driver neither receives nor transmits afterwards.
+#[test]
 fn configure_front_end_calibration_refused() {
     let f = Fake::lr2021();
     let mut d = initialised(&f);
-    f.borrow_mut().fe_reject = true;
+    f.borrow_mut().fe_rejects = usize::MAX;
     assert_eq!(
         block_on(d.configure(&modem())),
         Err(Error::FrontEndCalibrationRejected(0))
     );
-    assert_eq!(f.borrow().count(CALIBRATE_FRONT_END), 1, "not retried");
+    assert_eq!(f.borrow().count(CALIBRATE_FRONT_END), FE_CAL_ATTEMPTS);
+    assert_eq!(block_on(d.start_rx_continuous()), Err(Error::NotConfigured));
+    assert_eq!(block_on(d.start_tx(&[1])), Err(Error::NotConfigured));
+    assert_eq!(f.borrow().count(SET_RX) + f.borrow().count(SET_TX), 0);
 }
 
 #[test]

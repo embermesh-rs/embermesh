@@ -181,6 +181,7 @@ impl FakeNode {
                 mv: 4012,
                 percent: 87,
                 charging: Some(false),
+                source: BatterySource::Cell,
             }),
             gps: None,
             radio: RadioInfo {
@@ -283,6 +284,7 @@ impl FakeNode {
             mv: 4012,
             percent: 87,
             charging: Some(false),
+            source: BatterySource::Cell,
         });
         n.status.last_heard = Some(Heard {
             name: name("Hopper-rpt"),
@@ -1949,16 +1951,44 @@ pub fn scenarios() -> Vec<(&'static str, Ui)> {
     open_bjorn(&mut ui, &mut nd, t);
     out.push(("chat-day-dividers-no-clock", ui));
 
-    // The battery field at 100 % (charging) and at a low value.
-    for (name, mv, percent, charging) in [
-        ("home-battery-full", 4_180, 100, Some(true)),
-        ("home-battery-low", 3_420, 7, Some(false)),
+    // The battery field at 100 % (charging), at a low value, on USB (external power, no charge
+    // shown) and settling after USB went away.
+    for (name, mv, percent, charging, source) in [
+        (
+            "home-battery-full",
+            4_180,
+            100,
+            Some(true),
+            BatterySource::Cell,
+        ),
+        (
+            "home-battery-low",
+            3_420,
+            7,
+            Some(false),
+            BatterySource::Cell,
+        ),
+        (
+            "home-battery-usb",
+            4_480,
+            100,
+            None,
+            BatterySource::External,
+        ),
+        (
+            "home-battery-settling",
+            4_110,
+            92,
+            None,
+            BatterySource::Settling,
+        ),
     ] {
         let mut nb = FakeNode::sample();
         nb.status.battery = Some(Battery {
             mv,
             percent,
             charging,
+            source,
         });
         out.push((name, booted(&mut nb)));
     }

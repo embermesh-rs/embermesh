@@ -232,6 +232,7 @@ mod normal {
     use embassy_time::Timer;
 
     use super::*;
+    use crate::pure::tdeck_power::is_dark_touch;
 
     /// The longest wait without a deadline.
     const IDLE_MS: u32 = 60_000;
@@ -252,6 +253,15 @@ mod normal {
         } else {
             None
         };
+
+    /// Hands one input event to the UI, except a touch from before the screen went dark.
+    fn take_input(ui: &mut Ui, node: &mut Node, ev: em_ui::InputEvent) {
+        if is_dark_touch(&ev, ui.screen_on()) {
+            return;
+        }
+        super::super::note_input();
+        ui.input(ev, node, now_ms());
+    }
 
     pub(super) async fn run(
         lcd: &mut St7789,
@@ -336,10 +346,7 @@ mod normal {
             )
             .await
             {
-                Either3::First(ev) => {
-                    super::super::note_input();
-                    ui.input(ev, node, now_ms());
-                }
+                Either3::First(ev) => take_input(ui, node, ev),
                 Either3::Second(()) => sync_or_tick(ui, node, &UI_BRIDGE, now_ms()),
                 Either3::Third(()) => {
                     ui.tick(node, now_ms());
@@ -350,8 +357,7 @@ mod normal {
                 }
             }
             while let Ok(ev) = INPUT.try_receive() {
-                super::super::note_input();
-                ui.input(ev, node, now_ms());
+                take_input(ui, node, ev);
             }
             let dirty = ui.take_dirty();
             if ui.screen_on() {
@@ -396,6 +402,9 @@ mod normal {
                 }
                 backlight.set_pct(UI_BRIDGE.backlight_pct());
             } else {
+                // Before the panel's sleep, which waits: the input task then stops reading touches
+                // for a screen that is dark already.
+                super::super::set_screen_on(false);
                 backlight.off();
                 // Fully off: the panel's own drivers too, not only the backlight.
                 if !lcd.is_asleep() {
@@ -408,6 +417,9 @@ mod normal {
                     }
                 }
             }
+            // The input task follows the screen (touch sleep, slower polls, keyboard light); a
+            // screen that comes on counts once it is drawn.
+            super::super::set_screen_on(ui.screen_on());
             // The passphrase page just closed (and the screen behind it was drawn, if on): no
             // passphrase pixels may stay in the strip buffer.
             let open = ui.passphrase_open();
