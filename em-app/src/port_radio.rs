@@ -110,6 +110,8 @@ pub(crate) mod testchip {
     #[derive(Debug, Default)]
     pub struct State {
         pub configs: Vec<ModemConfig>,
+        /// How `configure` fails; [`FakeErr::Refused`] once.
+        pub fault: Option<FakeErr>,
         pub boosts: Vec<bool>,
         pub slept: bool,
         /// The fake board wires an FEM receive-path select.
@@ -119,7 +121,11 @@ pub(crate) mod testchip {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct FakeErr;
+    pub enum FakeErr {
+        Fault,
+        /// The parameters themselves were refused.
+        Refused,
+    }
 
     /// A chip that accepts everything and never raises DIO1.
     #[derive(Debug, Clone, Default)]
@@ -155,8 +161,16 @@ pub(crate) mod testchip {
             Ok(())
         }
         async fn configure(&mut self, cfg: &ModemConfig) -> Result<(), FakeErr> {
-            self.st().configs.push(*cfg);
-            Ok(())
+            let mut st = self.st();
+            st.configs.push(*cfg);
+            if st.fault == Some(FakeErr::Refused) {
+                st.fault = None;
+                return Err(FakeErr::Refused);
+            }
+            st.fault.map_or(Ok(()), Err)
+        }
+        fn is_config_refused(e: &FakeErr) -> bool {
+            *e == FakeErr::Refused
         }
         async fn start_rx_continuous(&mut self) -> Result<(), FakeErr> {
             Ok(())
@@ -174,7 +188,7 @@ pub(crate) mod testchip {
             Ok(())
         }
         async fn read_rx(&mut self, _buf: &mut [u8; 255]) -> Result<RxMeta, FakeErr> {
-            Err(FakeErr)
+            Err(FakeErr::Fault)
         }
         async fn cad(&mut self, _p: &CadParams) -> Result<bool, FakeErr> {
             Ok(false)
@@ -289,7 +303,7 @@ pub(crate) mod testchip {
 
 #[cfg(test)]
 mod tests {
-    use super::testchip::{Rig, drive, rig};
+    use super::testchip::{Rig, drive, initial, rig};
     use super::*;
     use crate::signals::CLOCK_LOCK;
 
@@ -323,6 +337,7 @@ mod tests {
         r.maintenance(0);
         r.trigger_noise_floor_calibrate(3);
 
+        port.control().set_modem_config(initial());
         install_port(port);
         drive(service, async {
             fake.until("configured", |s| !s.configs.is_empty()).await;

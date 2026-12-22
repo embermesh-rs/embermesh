@@ -596,6 +596,43 @@ mod cad_duty {
     }
     per_role!(cli_cad, cli_reaches_the_radio);
 
+    // ---- `get radio.active` while the radio is off its settings ----
+
+    fn active_is_truthful<Ro>(kind: Kind, make: impl Fn() -> Ro)
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        let mut n = Booted::boot(make(), kind.upgraded_store());
+        let sound = n.say("get radio.active");
+        assert!(sound.contains(" tx_enabled=1 (open) "), "{kind:?}: {sound}");
+        // Off the air, being retried.
+        n.rig.radio.off_settings = Some(None);
+        assert_eq!(
+            n.say("get radio.active"),
+            "> unknown tx_enabled=0 (settings not applied) tx_blocked=0 pkt_status_retries=0 \
+             rssi_zero=0 dc:off",
+            "{kind:?}"
+        );
+        // Receiving on older settings (the radio refused the ones asked for).
+        let run = ModemConfig {
+            freq_mhz: 869.618,
+            bw_khz: 62.5,
+            sf: 8,
+            cr: 5,
+        };
+        n.rig.radio.off_settings = Some(Some((run, 14)));
+        assert_eq!(
+            n.say("get radio.active"),
+            "> 869.618,62.5,8,5 tx=14 tx_enabled=0 (settings not applied) tx_blocked=0 \
+             pkt_status_retries=0 rssi_zero=0 dc:off",
+            "{kind:?}"
+        );
+        // The settings in force again: the reply is what it was.
+        n.rig.radio.off_settings = None;
+        assert_eq!(n.say("get radio.active"), sound, "{kind:?}");
+    }
+    per_role!(radio_active_truthful, active_is_truthful);
+
     // ---- RX duty cycle policy (A1) and `get radio.active` ----
 
     fn duty_cycle_policy<Ro>(kind: Kind, make: impl Fn() -> Ro)

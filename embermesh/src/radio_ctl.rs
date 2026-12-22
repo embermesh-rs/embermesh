@@ -50,15 +50,22 @@ pub enum CadVisit {
     End,
 }
 
-/// Non-blocking radio settings. A change is applied by the implementation after any accepted
-/// frame, never in the middle of one.
+/// Non-blocking radio settings. A change is applied by the implementation after a frame in the
+/// air, never in the middle of one; frames not started yet go out on the new settings.
 pub trait RadioCtl {
     /// Sets the modem parameters.
     fn set_modem(&mut self, cfg: ModemConfig);
     /// Sets the TX power in dBm.
     fn set_tx_power(&mut self, dbm: i8);
-    /// The parameters in force, if known.
+    /// The parameters last set, if any: what the radio runs or is working towards.
     fn modem(&self) -> Option<(ModemConfig, i8)>;
+    /// What the radio really runs, for `get radio.active`: its parameters (`None` while it is off
+    /// the air) and the gate, which is [`TxGate::NotApplied`] while an open gate is overruled
+    /// because those are not the parameters last set. The default is a radio that takes every
+    /// setting at once.
+    fn active(&self) -> (Option<(ModemConfig, i8)>, TxGate) {
+        (self.modem(), self.tx_gate())
+    }
     /// Turns RX boosted gain on or off; returns whether the radio supports it.
     fn set_rx_boosted_gain(&mut self, _on: bool) -> bool {
         false

@@ -20,6 +20,12 @@
 //!   10 s) is only a hardware backstop that returns the chip to standby if
 //!   the host never stops it, and for short frames never fires first.
 //! - **recover_rx_state:** standby, full reconfigure, fresh RX.
+//! - **Configuration:** the radio is on the air only on a configuration that was asked for
+//!   ([`RadioControl::set_modem_config`](crate::RadioControl::set_modem_config)); before the
+//!   first request it neither receives nor transmits. One the chip fails to take is retried off
+//!   the air, in bursts of 3 s with growing pauses, and after three bursts with a chip reset and
+//!   a full bring-up each. Parameters the chip refuses are not retried: the last configuration
+//!   that ran receives, without transmit. `transmit` checks this once more right before the chip.
 //! - **RX lost** (an RX start, DIO1 or IRQ-read error): the service stops
 //!   servicing DIO1 rather than spin on it. RX is re-entered by the next
 //!   transmit, reconfigure or recovery, or when the mesh task drains an empty
@@ -84,6 +90,21 @@ const _: () = assert!(matches!(CAD_SYMBOLS, 1 | 2 | 4 | 8 | 16));
 /// Attempts at one recalibration request before it is dropped.
 const RECAL_MAX_TRIES: u8 = 3;
 
+/// Pause after the first failed burst of attempts at a configuration, ms; doubled per burst up to
+/// `RETRY_MIN_MS << RETRY_MAX_SHIFT` (32 s).
+const RETRY_MIN_MS: u64 = 250;
+const RETRY_MAX_SHIFT: u8 = 7;
+
+/// How long a configuration the chip fails to take is tried again [`RETRY_PAUSE_MS`] after each
+/// failure, ms, before a pause. An LR2021 refuses its front-end calibration while a strong signal
+/// is on the air; measured on a busy channel, that cleared within 952 ms every time.
+const BURST_MS: u64 = 3_000;
+const RETRY_PAUSE_MS: u64 = 20;
+
+/// Bursts of attempts that failed before each further one starts with a chip reset and a full
+/// bring-up.
+const RESET_AFTER: u8 = 3;
+
 /// CAD detMin used with the chip's base detPeak.
 pub const CAD_DET_MIN: u8 = 10;
 
@@ -105,10 +126,11 @@ pub fn tx_wait_budget_ms(cfg: &ModemConfig, len: usize) -> u32 {
 
 /// Split a chip into the radio task and the mesh task's port.
 ///
-/// `hw` is the board wiring for [`LoRaChip::init`]; `cfg` the initial modem
-/// configuration, which [`RadioPort`] reports at once (airtime estimates)
-/// and the service applies on start. `shared` must not be used by another
-/// radio.
+/// `hw` is the board wiring for [`LoRaChip::init`]. `cfg` is what [`RadioPort`]
+/// estimates airtimes with until a configuration is applied; the chip is never
+/// tuned to it: the radio stays off the air until
+/// [`RadioControl::set_modem_config`](crate::RadioControl::set_modem_config).
+/// `shared` must not be used by another radio.
 pub fn radio_split<C: LoRaChip>(
     chip: C,
     hw: LoraHwCaps,
@@ -123,6 +145,13 @@ pub fn radio_split<C: LoRaChip>(
         chip,
         hw,
         cfg,
+        target: None,
+        ran: false,
+        bursts: 0,
+        burst_until: None,
+        retry_at: None,
+        reset: false,
+        boost: None,
         shared,
         stage: Stage::Down,
         gate: RxBusyGate::new(),
@@ -181,7 +210,23 @@ struct AgcWatch {
 pub struct RadioService<C: LoRaChip> {
     chip: C,
     hw: LoraHwCaps,
+    /// The configuration last applied.
     cfg: ModemConfig,
+    /// The configuration to run: the last one asked for or, if the chip refused that, the last
+    /// one that ran. `None` keeps the radio off the air.
+    target: Option<ModemConfig>,
+    /// `cfg` has run on the chip.
+    ran: bool,
+    /// Bursts of attempts to apply `target` that failed in a row.
+    bursts: u8,
+    /// End of the burst of attempts under way.
+    burst_until: Option<Instant>,
+    /// When to try `target` again.
+    retry_at: Option<Instant>,
+    /// The next attempt resets the chip and brings it up first.
+    reset: bool,
+    /// The RX gain last asked for: a new bring-up forgets it.
+    boost: Option<bool>,
     shared: &'static RadioShared,
     stage: Stage,
     gate: RxBusyGate,
@@ -269,32 +314,30 @@ fn now_ms() -> u32 {
 }
 
 impl<C: LoRaChip> RadioService<C> {
-    /// Probe, init, configure and enter RX, then serve DIO1 and the port's
-    /// requests forever.
+    /// Probe and init, then serve DIO1 and the port's requests forever. The
+    /// first configuration asked for is applied and received on.
     ///
     /// If probe or init fails, nothing more is sent to the chip and the
-    /// port stays not ready. If only the configuration fails, a
-    /// [`RadioControl::set_modem_config`](crate::RadioControl::set_modem_config)
-    /// can still bring the radio up.
+    /// port stays not ready.
     pub async fn run(mut self) -> ! {
-        self.bring_up().await;
+        if self.bring_up().await {
+            self.stage = Stage::Initialised;
+            self.shared.resting.store(true, Ordering::Release);
+        }
         loop {
             self.step().await;
         }
     }
 
-    async fn bring_up(&mut self) {
-        if self.chip.probe().await.is_err() {
-            return;
+    /// Chip reset, probe and init; the chip is then unconfigured. False if it failed.
+    async fn bring_up(&mut self) -> bool {
+        if self.chip.probe().await.is_err() || self.chip.init(&self.hw).await.is_err() {
+            return false;
         }
-        if self.chip.init(&self.hw).await.is_err() {
-            return;
+        if let Some(on) = self.boost {
+            let _ = self.chip.set_rx_boosted(on).await;
         }
-        self.stage = Stage::Initialised;
-        let cfg = self.cfg;
-        if self.apply(&cfg).await == Applied::Yes {
-            self.enter_rx().await;
-        }
+        true
     }
 
     /// One wait for DIO1 or a request, and its handling.
@@ -318,24 +361,22 @@ impl<C: LoRaChip> RadioService<C> {
                 Either3::Third(Tick::Watchdog) => self.watchdog().await,
                 Either3::Third(Tick::ProbeDeadline) => self.probe_deadline_hit().await,
             }
-        } else {
-            shared.wake.wait().await;
+        } else if let Either::Second(_) =
+            select(shared.wake.wait(), tick(self.retry_at, None)).await
+        {
+            self.pursue().await;
         }
         self.handle(shared.take_requests()).await;
     }
 
-    /// Recovery first (the dispatcher forces a send right after it), then a
-    /// frame already accepted, which goes out on the configuration it was
-    /// accepted under, then a new configuration.
+    /// Recovery or a new configuration first, so that a frame already accepted
+    /// goes out on the configuration last asked for.
     async fn handle(&mut self, req: Request) {
-        if req.contains(Request::RECOVER) {
-            self.recover().await;
+        if req.intersects(Request::RECOVER | Request::RECONFIGURE) {
+            self.reconfigure(req.contains(Request::RECOVER)).await;
         }
         if req.contains(Request::TX) {
             self.transmit().await;
-        }
-        if req.contains(Request::RECONFIGURE) {
-            self.reconfigure().await;
         }
         if req.contains(Request::RX_GAIN) {
             self.apply_rx_gain().await;
@@ -390,18 +431,15 @@ impl<C: LoRaChip> RadioService<C> {
         }
         self.leave_rx();
         let ok = self.chip.recalibrate().await.is_ok();
-        if !ok {
-            // The chip may be asleep or half calibrated: configure it afresh (the next command
-            // wakes it).
-            let cfg = self.cfg;
-            let _ = self.apply(&cfg).await;
-        }
-        self.enter_rx().await;
         if ok {
+            self.enter_rx().await;
             self.recal_pending = false;
             self.recal_tries = 0;
             self.shared.recals.fetch_add(1, Ordering::Relaxed);
         } else {
+            // The chip may be asleep or half calibrated: configure it afresh (the next command
+            // wakes it).
+            self.pursue().await;
             self.shared.recal_failures.fetch_add(1, Ordering::Relaxed);
             // Keep the request for the next one, a bounded number of times: the driver has
             // already moved its baseline, so a dropped request would not come again.
@@ -419,6 +457,7 @@ impl<C: LoRaChip> RadioService<C> {
         let Some(on) = self.shared.pending_boost.lock(Cell::take) else {
             return;
         };
+        self.boost = Some(on);
         if self.stage != Stage::Down {
             let _ = self.chip.set_rx_boosted(on).await;
         }
@@ -437,7 +476,9 @@ impl<C: LoRaChip> RadioService<C> {
         let was_up = self.stage != Stage::Down;
         self.leave_rx();
         self.stage = Stage::Down;
+        self.retry_at = None;
         self.shared.ready.store(false, Ordering::Release);
+        self.shared.resting.store(false, Ordering::Release);
         if was_up {
             let _ = self.chip.sleep().await;
         }
@@ -782,16 +823,17 @@ impl<C: LoRaChip> RadioService<C> {
             data[..t.len].copy_from_slice(&t.data[..t.len]);
             t.len
         });
-        // The flag again: a frame accepted while the refused configuration was being applied.
-        if self.stage != Stage::Configured
-            || len == 0
-            || self.shared.cfg_refused.load(Ordering::Acquire)
-        {
+        if len == 0 || self.stage == Stage::Down {
             return self.finish(TxOutcome::Failed, false).await;
         }
 
         // Final gate before leaving RX (startSendRaw's isReceiving()).
         if self.rx_armed && self.receiving_now().await {
+            return self.finish(TxOutcome::LbtRefused, false).await;
+        }
+        // The last word before the chip, whatever the port accepted: back to the queue unless the
+        // chip runs what was last asked for (the port drops frames once that was refused).
+        if !self.on_request() {
             return self.finish(TxOutcome::LbtRefused, false).await;
         }
 
@@ -808,7 +850,8 @@ impl<C: LoRaChip> RadioService<C> {
             Ok(CadTx::Unsupported) => {
                 let cad = self.chip.cad(&params).await;
                 self.record_cad(params, &cad);
-                if !matches!(cad, Ok(false)) {
+                // Asked again: a new configuration may have come during the CAD.
+                if !matches!(cad, Ok(false)) || !self.on_request() {
                     return self.finish(TxOutcome::LbtRefused, true).await;
                 }
                 if self.chip.start_tx(&data[..len]).await.is_err() {
@@ -906,6 +949,13 @@ impl<C: LoRaChip> RadioService<C> {
 
     // --- configuration ------------------------------------------------------
 
+    /// Whether the chip runs the configuration last asked for: the condition of every transmit.
+    fn on_request(&self) -> bool {
+        self.stage == Stage::Configured
+            && self.target == Some(self.cfg)
+            && !self.shared.off_request()
+    }
+
     /// Configure the chip; on success the configuration is published and the
     /// radio is ready. Leaves the chip in standby, out of RX.
     async fn apply(&mut self, cfg: &ModemConfig) -> Applied {
@@ -960,45 +1010,79 @@ impl<C: LoRaChip> RadioService<C> {
         });
     }
 
-    async fn reconfigure(&mut self) {
-        let Some(new) = self.shared.pending_modem.lock(Cell::take) else {
-            return;
-        };
-        if self.stage == Stage::Down {
+    /// A configuration asked for, or (`recover`) ZephCore `recoverRxState`: out of RX, full
+    /// reconfigure, fresh RX. A recovery while a retry is due leaves it to the retry.
+    async fn reconfigure(&mut self, recover: bool) {
+        let s = self.shared;
+        let new = s.pending_modem.lock(Cell::take);
+        if self.stage == Stage::Down || (new.is_none() && (!recover || self.retry_at.is_some())) {
             return;
         }
-        self.shared.ready.store(false, Ordering::Release);
-        self.leave_rx();
-        let old = self.cfg;
-        // A rejected or half-applied configuration falls back to the old. If the parameters
-        // were refused, the old one is not what was asked for: no transmit on it.
-        for (cfg, asked) in [(new, true), (old, false)] {
-            let applied = self.apply(&cfg).await;
-            if asked && applied != Applied::Failed {
-                let refused = applied == Applied::Refused;
-                self.shared.cfg_refused.store(refused, Ordering::Release);
-                if refused {
-                    log::warn!("radio settings refused, transmit off");
-                }
-            }
-            if applied == Applied::Yes {
-                self.enter_rx().await;
-                return;
-            }
+        if new.is_some() {
+            self.target = new;
+            self.bursts = 0;
+            self.burst_until = None;
+            // Not ready first: the port must not accept a frame between the two.
+            s.ready.store(false, Ordering::Release);
+            s.cfg_refused.store(false, Ordering::Release);
         }
+        // `configure` begins with a standby, so a recovery needs none of its own.
+        self.pursue().await;
     }
 
-    /// ZephCore `recoverRxState`: out of RX, full reconfigure, fresh RX.
-    async fn recover(&mut self) {
-        if self.stage == Stage::Down {
-            return;
-        }
+    /// Applies `target` and enters RX. After a bus or chip fault the radio stays off the air
+    /// until the next try; it never falls back to another configuration to transmit on.
+    async fn pursue(&mut self) {
+        let s = self.shared;
+        s.ready.store(false, Ordering::Release);
+        s.resting.store(false, Ordering::Release);
+        self.retry_at = None;
         self.leave_rx();
-        let _ = self.chip.standby().await;
-        let cfg = self.cfg;
-        if self.apply(&cfg).await == Applied::Yes {
-            self.enter_rx().await;
+        while let Some(cfg) = self.target {
+            let end = *self
+                .burst_until
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(BURST_MS));
+            if self.reset {
+                self.reset = !self.bring_up().await;
+            }
+            let applied = if self.reset {
+                Applied::Failed
+            } else {
+                self.apply(&cfg).await
+            };
+            match applied {
+                Applied::Yes => {
+                    self.ran = true;
+                    self.bursts = 0;
+                    self.burst_until = None;
+                    self.enter_rx().await;
+                    return;
+                }
+                Applied::Refused => {
+                    // Receive on the last configuration that ran, if any; `cfg_refused` keeps
+                    // transmit off, as it is not what was asked for.
+                    s.cfg_refused.store(true, Ordering::Release);
+                    self.target = (self.ran && self.cfg != cfg).then_some(self.cfg);
+                    log::warn!("radio settings refused, transmit off");
+                }
+                Applied::Failed => {
+                    let now = Instant::now();
+                    let mut ms = RETRY_PAUSE_MS;
+                    if now >= end {
+                        if self.bursts == 0 {
+                            log::warn!("radio settings not applied, retrying");
+                        }
+                        ms = RETRY_MIN_MS << self.bursts.min(RETRY_MAX_SHIFT);
+                        self.bursts = self.bursts.saturating_add(1);
+                        self.reset |= self.bursts >= RESET_AFTER;
+                        self.burst_until = None;
+                    }
+                    self.retry_at = Some(now + Duration::from_millis(ms));
+                    break;
+                }
+            }
         }
+        s.resting.store(true, Ordering::Release);
     }
 
     // --- noise floor and maintenance ---------------------------------------
@@ -1257,9 +1341,13 @@ impl<C: LoRaChip> RadioService<C> {
     #[inline(never)]
     async fn reset_agc_and_rearm(&mut self, now: Instant) {
         self.leave_rx();
-        // Leaves the chip out of RX by contract; re-entered whatever the result.
-        let _ = self.chip.agc_reset().await;
-        self.enter_rx().await;
+        // Leaves the chip out of RX by contract.
+        if self.chip.agc_reset().await.is_ok() {
+            self.enter_rx().await;
+        } else {
+            // Perhaps half calibrated: configure it afresh.
+            self.pursue().await;
+        }
         self.agc.last_activity = Some(now);
     }
 

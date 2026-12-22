@@ -165,6 +165,7 @@ fn rig() -> (Chip, RadioService<Chip>, RadioPort) {
     let shared: &'static RadioShared =
         Box::leak(Box::new(RadioShared::new(wake, Box::leak(Box::default()))));
     let (svc, port) = radio_split(chip.clone(), HW, modem(), shared);
+    port.control().set_modem_config(modem());
     (chip, svc, port)
 }
 

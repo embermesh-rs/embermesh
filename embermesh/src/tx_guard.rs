@@ -33,6 +33,9 @@ pub enum TxGate {
     Unconfigured,
     /// The saved preset differs from the one the radio runs (a change waiting for a reboot).
     PendingReboot,
+    /// The radio has not taken the settings asked for (yet). Reported by
+    /// [`RadioCtl::active`](crate::radio_ctl::RadioCtl::active), never published by a role.
+    NotApplied,
 }
 
 impl TxGate {
@@ -47,7 +50,8 @@ impl TxGate {
     /// The CLI error for a command that would transmit, `None` while the gate is open.
     pub const fn cli_error(self) -> Option<&'static str> {
         match self {
-            Self::Open => None,
+            // While the radio is still retrying its settings, frames wait in the queue.
+            Self::Open | Self::NotApplied => None,
             Self::Unconfigured => Some("Err - radio not configured"),
             Self::PendingReboot => Some("Err - radio change pending, reboot to apply"),
         }
@@ -59,6 +63,7 @@ impl TxGate {
             Self::Open => "open",
             Self::Unconfigured => "not configured",
             Self::PendingReboot => "pending reboot",
+            Self::NotApplied => "settings not applied",
         }
     }
 }
@@ -216,6 +221,8 @@ mod tests {
             Some("Err - radio not configured")
         );
         assert!(TxGate::PendingReboot.cli_error().is_some());
+        assert_eq!(TxGate::NotApplied.label(), "settings not applied");
+        assert!(!TxGate::NotApplied.is_open());
         assert!(TxGate::BOOT_WARNING.contains("radio not configured: transmit disabled"));
     }
 }
