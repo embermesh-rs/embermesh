@@ -51,7 +51,8 @@ For an nRF52840 board with the name `my_board`, you touch these places. Search t
 | 7 | `xtask/src/cli.rs`, `xtask/src/image.rs` | Help text, `--serial` check, tool image names |
 | 8 | `xtask/src/backup/`, `em-backup/`, `em-flashrules/` | Backup layout and flash rules |
 | 9 | `.github/scripts/`, `.github/workflows/` | Release asset lists (when the board is released) |
-| 10 | `docs/`, `README.md` | Board table, flashing notes, differences |
+| 10 | `em-web/src/board_page.rs`, `em-web/src/lib.rs` | The web flasher's page for the board, and its status in `BOARD_STATUS` |
+| 11 | `docs/`, `README.md` | Board table, flashing notes, differences |
 
 Steps 7 and 8 are easy to forget. The tests in `xtask/src/table.rs` fail when a row is missing, and
 that is the cue. The exact files for the T096 are listed by `git grep -n heltec_t096`.
@@ -231,8 +232,12 @@ To make a board development and test only, add it to that exclusion. To release 
    `.github/scripts/check_release_consistency.py`, `.github/scripts/release-manifest.py` and the
    board lists in `.github/workflows/release.yml` and `.github/workflows/build.yml`. Search for
    `heltec_t096` in `.github/` to find each one.
-4. Add it to the web flasher, which lives in the separate `embermesh-rs/flasher` repository and
-   keeps its own board list. `em-web` here provides the flash rules and the backup format it uses.
+4. Check the board's page in `em-web/src/board_page.rs` and its status in `em_web::BOARD_STATUS`.
+   An ESP32-S3 board also needs its USB and PSRAM entry in `board_usb` (`em-web/src/lib.rs`). That is
+   all the web flasher needs: it lives in the separate `embermesh-rs/flasher` repository and reads
+   every board from `em-web`. The `em-web` tests require a marker and a
+   declared PSRAM for a new ESP32-S3 board, a `check` text when another one has its flash size and
+   PSRAM, and a bootloader USB id that is not serial-only for an nRF52840 board.
 5. Update [flashing.md](../flashing.md), the board table in the README and
    [differences.md](../differences.md#boards).
 
