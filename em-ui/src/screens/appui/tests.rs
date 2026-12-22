@@ -2384,3 +2384,66 @@ fn captures() {
     shown(&mut u, vec![]);
     captured(&u, dir, "page-empty");
 }
+
+#[test]
+fn typed_text_stays_in_a_field_the_new_page_gives_no_text() {
+    let bare = |id: &str, max: i64| {
+        V::Map(vec![
+            ("kind", s("field")),
+            ("id", s(id)),
+            ("max", V::Int(max)),
+        ])
+    };
+    let mut u = ui();
+    shown(
+        &mut u,
+        vec![
+            field("a", "init", 20, false),
+            field("b", "", 20, false),
+            field("c", "", 20, false),
+        ],
+    );
+    typed(&mut u, "XY");
+    down(&mut u);
+    typed(&mut u, "hello");
+    assert_eq!(
+        (u.value(b"a"), u.value(b"b")),
+        (Some("initXY"), Some("hello"))
+    );
+    // No text: kept. Text given (also empty): replaces. Smaller max: cut. New id: empty.
+    u.set_page(&page(
+        2,
+        false,
+        vec![
+            bare("a", 4),
+            field("b", "", 20, false),
+            bare("c", 20),
+            bare("d", 9),
+        ],
+    ))
+    .expect("a page");
+    assert_eq!(u.value(b"a"), Some("init"));
+    assert_eq!(u.value(b"b"), Some(""));
+    assert_eq!(u.value(b"c"), Some(""));
+    assert_eq!(u.value(b"d"), Some(""));
+    // Typing goes on at the end; the focus stayed on b.
+    assert_eq!(focus(&u), Some((1, 0)));
+    typed(&mut u, "z");
+    assert_eq!(u.value(b"b"), Some("z"));
+    // Kept again on the next page, and a nil text counts as none.
+    let nil = V::Map(vec![("kind", s("field")), ("id", s("b")), ("text", V::Nil)]);
+    u.set_page(&page(3, false, vec![nil])).expect("a page");
+    assert_eq!(u.value(b"b"), Some("z"));
+    typed(&mut u, "y");
+    assert_eq!(u.value(b"b"), Some("zy"));
+    // An id that is a label's or has no field before it carries nothing.
+    u.set_page(&page(
+        4,
+        false,
+        vec![with_id(label("x"), "b"), bare("e", 5)],
+    ))
+    .expect("a page");
+    assert_eq!(u.value(b"e"), Some(""));
+    // A refused page keeps the typing too.
+    assert!(u.set_page(&[0]).is_err());
+}

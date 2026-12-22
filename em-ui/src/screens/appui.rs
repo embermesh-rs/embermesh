@@ -62,9 +62,11 @@
 //! is gone; the runtime would drop them too, by their page number). It is atomic: when the request
 //! is refused the old page stays. The focus stays on the item with the same `id`, on the same row of
 //! a list, with the scroll position; otherwise it goes to the first field, button or row, with the
-//! page at the top, and if that one is not in view there, to none until the user presses Down. Text
-//! the user typed is not kept: the page's own `text` is shown, so an app that wants to keep it asks
-//! [`AppUi::value`] first and passes it back.
+//! page at the top, and if that one is not in view there, to none until the user presses Down. What
+//! the user typed is kept: a field with the same `id` as one on the old page, whose request gives
+//! no `text` (absent or nil), keeps the text that field holds now (the cursor is always at its
+//! end), cut to the new `max` if that is smaller. When the request gives `text`, even the empty
+//! one, that replaces it.
 //!
 //! # The wire form this module assumes
 //!
@@ -305,6 +307,8 @@ enum Body {
         max: usize,
         /// `on_enter` was given.
         enter: bool,
+        /// The request gave a `text`: it replaces what the user typed under the same `id`.
+        given: bool,
     },
     Button {
         text: String,
@@ -533,6 +537,25 @@ impl Page {
     /// The focus of a page that replaces this one: on the item with the same id, else the first
     /// unit that is in view at the top.
     fn carry_over_from(&mut self, old: &Page) {
+        // Typed text stays in a field that the app did not give a text.
+        for it in &mut self.items {
+            let Body::Field {
+                text,
+                max,
+                given: false,
+                ..
+            } = &mut it.body
+            else {
+                continue;
+            };
+            let typed = old.items.iter().find_map(|o| match &o.body {
+                Body::Field { text, .. } if o.id.is_some() && o.id == it.id => Some(text),
+                _ => None,
+            });
+            if let Some(typed) = typed {
+                *text = typed.chars().take(*max).collect();
+            }
+        }
         let kept = old.focus.and_then(|u| {
             let id = old.items.get(u.item)?.id.as_deref()?;
             let (i, new) = self
@@ -701,6 +724,7 @@ fn read_item(r: &mut Reader<'_>) -> Result<Item, Refused> {
                 text: bounded(text, "", max)?,
                 max,
                 enter: raw.on_enter == Some(true),
+                given: raw.text.is_some(),
             }
         }
         b"button" => Body::Button {
