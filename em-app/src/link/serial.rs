@@ -3,8 +3,9 @@
 //! [`UsbShared::tx`] and the log ring to the stream.
 //!
 //! There is no DTR: nothing says that the host closed the port, so the traffic itself
-//! changes the session between an app's frames and typed text ([`UsbDemux::without_dtr`]). There is no NAK either: Companion and Raw modes stop reading while the
-//! queues lack room, and the driver's own ring then takes the bytes (and loses any beyond it).
+//! changes the session between an app's frames and typed text ([`UsbDemux::without_dtr`]).
+//! There is no NAK either: Companion and Raw modes stop reading while the queues lack room, and the
+//! driver's own ring then takes the bytes (and loses any beyond it).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -55,7 +56,10 @@ fn now_ms() -> u32 {
 /// An `R::read` error counts and drops the chunk; the demux's frame timeout resynchronises. A
 /// `W::write` error drops that chunk. Companion and Raw modes stop reading while the queue they
 /// feed lacks room for a full chunk.
-pub async fn serial_run<R, W>(
+///
+/// `APPS`: the image has a Companion mode. An image that never passes it says `false` and carries
+/// no frame decoder; Companion mode then acts as Console mode.
+pub async fn serial_run<const APPS: bool, R, W>(
     rx: R,
     tx: W,
     mode: UsbMode,
@@ -67,15 +71,19 @@ where
     W: Write,
 {
     let (never, _) = join(
-        read_task(rx, mode, shared),
+        read_task::<APPS, _>(rx, mode, shared),
         write_task(tx, mode, shared, log),
     )
     .await;
     never
 }
 
-async fn read_task<R: Read>(mut rx: R, mode: UsbMode, shared: &'static UsbShared) -> ! {
-    let mut demux = UsbDemux::new(mode).without_dtr();
+async fn read_task<const APPS: bool, R: Read>(
+    mut rx: R,
+    mode: UsbMode,
+    shared: &'static UsbShared,
+) -> ! {
+    let mut demux = UsbDemux::without_dtr(mode);
     let mut sink = UsbSink(shared);
     // The session is open from boot; Console mode's quiet window applies only now.
     demux.on_dtr_rise(now_ms());
@@ -87,15 +95,16 @@ async fn read_task<R: Read>(mut rx: R, mode: UsbMode, shared: &'static UsbShared
                     shared.rx_drained.wait().await;
                 }
             }
-            UsbMode::Companion => {
+            UsbMode::Companion if APPS => {
                 while !rx_frames_have_room(shared) {
                     shared.rx_drained.wait().await;
                 }
             }
-            UsbMode::Console => {}
+            UsbMode::Console | UsbMode::Companion => {}
         }
         match rx.read(&mut buf).await {
-            Ok(n) => demux.push(now_ms(), &buf[..n.min(CHUNK)], &mut sink),
+            Ok(n) if APPS => demux.push(now_ms(), &buf[..n.min(CHUNK)], &mut sink),
+            Ok(n) => demux.push_console(now_ms(), &buf[..n.min(CHUNK)], &mut sink),
             Err(_) => {
                 READ_ERRORS.fetch_add(1, Ordering::Relaxed);
             }
@@ -263,7 +272,7 @@ mod tests {
         }
 
         fn run<T>(&self, mode: UsbMode, scenario: impl Future<Output = T>) -> T {
-            let run = serial_run(
+            let run = serial_run::<true, _, _>(
                 MockRx {
                     script: self.script.clone(),
                     consumed: self.consumed.clone(),

@@ -265,15 +265,25 @@ mod hw {
     /// The link task. Never returns.
     #[embassy_executor::task]
     async fn jtag_task(rx: JtagRx, tx: JtagTx, mode: UsbMode) -> ! {
-        serial_run(rx, tx, mode, &USB, &LOG).await
+        serial_run::<true, _, _>(rx, tx, mode, &USB, &LOG).await
     }
 
-    /// The UART link task: opens UART0 at `baud` on `pins` and runs the link. Never returns; a
+    /// [`jtag_task`] for a role without apps, whose image then carries no frame decoder.
+    #[embassy_executor::task]
+    async fn jtag_console_task(rx: JtagRx, tx: JtagTx, mode: UsbMode) -> ! {
+        serial_run::<false, _, _>(rx, tx, mode, &USB, &LOG).await
+    }
+
+    /// The UART link: opens UART0 at `baud` on `pins` and runs the link. Never returns; a
     /// UART that cannot be set up leaves the node without a wired link (logged; BLE and the mesh
     /// run on). The driver is made here, on the executor that runs it: esp-hal's async UART
     /// halves cannot be sent to another executor.
-    #[embassy_executor::task]
-    async fn uart_task(uart: UART0<'static>, pins: Uart0Pins, baud: u32, mode: UsbMode) -> ! {
+    async fn uart_link<const APPS: bool>(
+        uart: UART0<'static>,
+        pins: Uart0Pins,
+        baud: u32,
+        mode: UsbMode,
+    ) -> ! {
         let cfg = Config::default()
             .with_baudrate(baud)
             .with_rx(RxConfig::default().with_fifo_full_threshold(UART_RX_WAKE_LEVEL));
@@ -289,16 +299,34 @@ mod hw {
         // The bridge drives RX; the pull-up keeps an unpowered bridge from reading as noise.
         let rx = Input::new(pins.rx, InputConfig::default().with_pull(Pull::Up));
         let (rx, tx) = uart.with_tx(pins.tx).with_rx(rx).into_async().split();
-        serial_run(rx, tx, mode, &USB, &LOG).await
+        serial_run::<APPS, _, _>(rx, tx, mode, &USB, &LOG).await
+    }
+
+    /// The UART link task.
+    #[embassy_executor::task]
+    async fn uart_task(uart: UART0<'static>, pins: Uart0Pins, baud: u32, mode: UsbMode) -> ! {
+        uart_link::<true>(uart, pins, baud, mode).await
+    }
+
+    /// [`uart_task`] for a role without apps, as [`jtag_console_task`].
+    #[embassy_executor::task]
+    async fn uart_console_task(
+        uart: UART0<'static>,
+        pins: Uart0Pins,
+        baud: u32,
+        mode: UsbMode,
+    ) -> ! {
+        uart_link::<false>(uart, pins, baud, mode).await
     }
 
     /// Takes the link's peripheral and spawns the link in `mode`: the USB-Serial-JTAG on
-    /// `spawner`, UART0 on an interrupt executor of its own. Call once. Inlined, so that an image
-    /// whose board's link is known at its call site carries only that link's code.
+    /// `spawner`, UART0 on an interrupt executor of its own. `apps`: the role has a Companion mode,
+    /// whatever `mode` is now. Call once. Inlined, so that an image whose board's link and role are
+    /// known at its call site carries only that link's code.
     #[inline(always)]
-    pub fn start(spawner: Spawner, hw: WiredHw, mode: UsbMode) {
+    pub fn start(spawner: Spawner, hw: WiredHw, mode: UsbMode, apps: bool) {
         match hw {
-            WiredHw::UsbJtag(usb) => start_jtag(spawner, usb, mode),
+            WiredHw::UsbJtag(usb) => start_jtag(spawner, usb, mode, apps),
             WiredHw::Uart0 {
                 uart,
                 pins,
@@ -309,16 +337,21 @@ mod hw {
                 let spawner = EXECUTOR
                     .init(InterruptExecutor::new(sw))
                     .start(Priority::Priority1);
-                match uart_task(uart, pins, baud, mode) {
-                    Ok(token) => spawner.spawn(token),
-                    Err(e) => error!("cannot spawn the UART link: {e:?}"),
+                let spawned = if apps {
+                    uart_task(uart, pins, baud, mode).map(|t| spawner.spawn(t))
+                } else {
+                    uart_console_task(uart, pins, baud, mode).map(|t| spawner.spawn(t))
+                };
+                if let Err(e) = spawned {
+                    error!("cannot spawn the UART link: {e:?}");
                 }
             }
         }
     }
 
     /// Takes the USB-Serial-JTAG and spawns the link in `mode`.
-    fn start_jtag(spawner: Spawner, usb: USB_DEVICE<'static>, mode: UsbMode) {
+    #[inline(always)]
+    fn start_jtag(spawner: Spawner, usb: USB_DEVICE<'static>, mode: UsbMode, apps: bool) {
         let (rx, tx) = UsbSerialJtag::new(usb).into_async().split();
         // The driver holds two wake locks for its whole life, which would forbid light sleep.
         #[cfg(feature = "light-sleep")]
@@ -327,9 +360,13 @@ mod hw {
             tx,
             gate: HostGate::new(),
         };
-        match jtag_task(JtagRx(rx), tx, mode) {
-            Ok(token) => spawner.spawn(token),
-            Err(e) => error!("cannot spawn the USB link: {e:?}"),
+        let spawned = if apps {
+            jtag_task(JtagRx(rx), tx, mode).map(|t| spawner.spawn(t))
+        } else {
+            jtag_console_task(JtagRx(rx), tx, mode).map(|t| spawner.spawn(t))
+        };
+        if let Err(e) = spawned {
+            error!("cannot spawn the USB link: {e:?}");
         }
     }
 }
