@@ -114,6 +114,26 @@ impl From<SdError> for AppReadErr {
     }
 }
 
+/// Whether `b` is `[A-Z0-9][A-Z0-9_-]{0,7}`.
+fn is_base(b: &[u8]) -> bool {
+    (1..=8).contains(&b.len()) && b[0] != b'_' && b[0] != b'-' && b.iter().all(|&c| is_char(c))
+}
+
+fn is_char(c: u8) -> bool {
+    c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_' || c == b'-'
+}
+
+/// A NUL padded id as the base of a short name (space padded); `None` if it is none.
+pub(crate) fn id_base(id: &[u8; 8]) -> Option<[u8; 8]> {
+    let len = id.iter().position(|&c| c == 0).unwrap_or(8);
+    if !is_base(&id[..len]) || id[len..].iter().any(|&c| c != 0) {
+        return None;
+    }
+    let mut b = [b' '; 8];
+    b[..len].copy_from_slice(&id[..len]);
+    Some(b)
+}
+
 /// A walk over the app folders ([`SdStore::apps_begin`]).
 #[derive(Debug)]
 pub struct AppsCursor {

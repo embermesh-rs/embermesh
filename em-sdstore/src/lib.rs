@@ -54,6 +54,7 @@ mod record;
 pub mod sdspi;
 mod small_sort;
 mod store;
+mod walk;
 
 pub use export::{CHANNEL_ENTRY_LEN, CONTACT_RECORD_LEN, Export, ExportMeta};
 pub use passphrase::{

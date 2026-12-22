@@ -29,7 +29,25 @@ pub(crate) struct Geom {
     pub blocks_per_cluster: u32,
     /// Absolute block of the FSInfo sector (FAT32).
     fsinfo: Option<u32>,
+    /// Absolute block of cluster 2.
+    data_start: u32,
 }
+
+/// What the FAT says about a cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Link {
+    /// The chain goes on with this cluster, which is in the volume.
+    Next(u32),
+    /// The chain ends.
+    End,
+    /// The cluster is free.
+    Free,
+    /// Marked bad, or a link outside the volume.
+    Bad,
+}
+
+/// The FAT entry of the last cluster of a chain (cut to 16 bits on FAT16).
+pub(crate) const END_MARK: u32 = 0x0FFF_FFFF;
 
 /// Why the geometry could not be read.
 #[derive(Debug)]
@@ -47,14 +65,14 @@ fn le32(b: &[u8; 512], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-fn read<D: BlockDevice>(dev: &D, idx: u32) -> Result<Block, D::Error> {
+pub(crate) fn read<D: BlockDevice>(dev: &D, idx: u32) -> Result<Block, D::Error> {
     let mut b = [Block::new()];
     dev.read(&mut b, BlockIdx(idx))?;
     let [b] = b;
     Ok(b)
 }
 
-fn write<D: BlockDevice>(dev: &D, idx: u32, b: &Block) -> Result<(), D::Error> {
+pub(crate) fn write<D: BlockDevice>(dev: &D, idx: u32, b: &Block) -> Result<(), D::Error> {
     dev.write(core::slice::from_ref(b), BlockIdx(idx))
 }
 
@@ -81,7 +99,7 @@ impl Geom {
     }
 
     /// The FAT block of the entry of `cluster` if it is inside the FAT, and the byte offset.
-    fn locate_in_fat(&self, cluster: u32) -> Option<(u32, usize)> {
+    pub(crate) fn locate_in_fat(&self, cluster: u32) -> Option<(u32, usize)> {
         let (blk, at) = self.locate(cluster);
         u32::try_from(blk)
             .ok()
@@ -89,7 +107,7 @@ impl Geom {
             .map(|b| (b, at))
     }
 
-    fn get(&self, b: &Block, at: usize) -> u32 {
+    pub(crate) fn get(&self, b: &Block, at: usize) -> u32 {
         if self.fat32 {
             le32(b, at) & 0x0FFF_FFFF
         } else {
@@ -97,18 +115,73 @@ impl Geom {
         }
     }
 
-    fn clear(&self, b: &mut Block, at: usize) {
+    pub(crate) fn set(&self, b: &mut Block, at: usize, v: u32) {
+        let v = v.to_le_bytes();
         if self.fat32 {
             // The top 4 bits are reserved and kept.
-            b[at + 3] &= 0xF0;
-            b[at..at + 3].fill(0);
+            b[at + 3] = (b[at + 3] & 0xF0) | (v[3] & 0x0F);
+            b[at..at + 3].copy_from_slice(&v[..3]);
         } else {
-            b[at..at + 2].fill(0);
+            b[at..at + 2].copy_from_slice(&v[..2]);
         }
     }
 
-    fn valid_cluster(&self, c: u32) -> bool {
+    pub(crate) fn valid_cluster(&self, c: u32) -> bool {
         c >= 2 && c - 2 < self.cluster_count
+    }
+
+    /// The meaning of the FAT entry `v`.
+    pub(crate) fn link(&self, v: u32) -> Link {
+        let end = if self.fat32 { 0x0FFF_FFF8 } else { 0xFFF8 };
+        match v {
+            0 => Link::Free,
+            // Entry 1 ends a chain, as in embedded-sdmmc.
+            1 => Link::End,
+            v if v >= end => Link::End,
+            v if self.valid_cluster(v) => Link::Next(v),
+            _ => Link::Bad,
+        }
+    }
+
+    /// The absolute block where cluster `c` starts; `None` for one outside the volume.
+    pub(crate) fn cluster_block(&self, c: u32) -> Option<u32> {
+        if !self.valid_cluster(c) {
+            return None;
+        }
+        (c - 2)
+            .checked_mul(self.blocks_per_cluster)?
+            .checked_add(self.data_start)
+    }
+
+    /// Entries in one FAT block.
+    pub(crate) fn per_fat_block(&self) -> u32 {
+        512 / self.entry_bytes()
+    }
+
+    /// The FAT blocks that hold the entries of the volume's clusters.
+    pub(crate) fn fat_blocks(&self) -> u32 {
+        (self.cluster_count + 2).div_ceil(self.per_fat_block())
+    }
+
+    /// The absolute block of block `blk` of the first FAT.
+    pub(crate) fn fat_block(&self, blk: u32) -> u32 {
+        self.fat_start + blk
+    }
+
+    /// The first cluster in the 32-byte directory entry `e`.
+    pub(crate) fn entry_cluster(&self, e: &[u8; 32]) -> u32 {
+        let lo = u32::from(u16::from_le_bytes([e[26], e[27]]));
+        let hi = u32::from(u16::from_le_bytes([e[20], e[21]]));
+        if self.fat32 { (hi << 16) | lo } else { lo }
+    }
+
+    /// Puts the first cluster `c` into the 32-byte directory entry `e`.
+    pub(crate) fn set_entry_cluster(&self, e: &mut [u8; 32], c: u32) {
+        let c = c.to_le_bytes();
+        e[26..28].copy_from_slice(&c[..2]);
+        if self.fat32 {
+            e[20..22].copy_from_slice(&c[2..]);
+        }
     }
 }
 
@@ -198,19 +271,31 @@ pub(crate) fn read_geom<D: BlockDevice>(dev: &D) -> Result<Geom, GeomError<D::Er
         cluster_count,
         blocks_per_cluster: spc,
         fsinfo,
+        // No overflow: `meta` is part of `total`, and `start + total` fits.
+        data_start: start + meta,
     })
 }
 
-/// Sets the FSInfo free-cluster count to "unknown" (0xFFFFFFFF) if it is not already.
-pub(crate) fn invalidate_fsinfo_count<D: BlockDevice>(dev: &D, g: &Geom) -> Result<(), D::Error> {
-    let Some(at) = g.fsinfo else { return Ok(()) };
+/// Sets the FSInfo free-cluster count to "unknown" (0xFFFFFFFF) if it is not already. Returns the
+/// block of the FAT where the sector says the next free cluster is (0 without a usable hint): only
+/// a place to start searching from.
+pub(crate) fn invalidate_fsinfo_count<D: BlockDevice>(dev: &D, g: &Geom) -> Result<u32, D::Error> {
+    let Some(at) = g.fsinfo else { return Ok(0) };
     let mut b = read(dev, at)?;
-    let valid = le32(&b, 0) == 0x4161_5252 && le32(&b, 484) == 0x6141_7272;
-    if !valid || le32(&b, 488) == 0xFFFF_FFFF {
-        return Ok(());
+    if le32(&b, 0) != 0x4161_5252 || le32(&b, 484) != 0x6141_7272 {
+        return Ok(0);
     }
-    b[488..492].fill(0xFF);
-    write(dev, at, &b)
+    let hint = le32(&b, 492);
+    let hint = if g.valid_cluster(hint) {
+        g.locate_in_fat(hint).map_or(0, |(blk, _)| blk)
+    } else {
+        0
+    };
+    if le32(&b, 488) != 0xFFFF_FFFF {
+        b[488..492].fill(0xFF);
+        write(dev, at, &b)?;
+    }
+    Ok(hint)
 }
 
 /// Counts free clusters by reading the whole first FAT.
@@ -294,8 +379,8 @@ pub(crate) fn chain_len<D: BlockDevice>(dev: &D, g: &Geom, first: u32) -> Result
     Ok(n)
 }
 
-/// Frees the cluster chain that starts at `first` (in every FAT copy) and returns how many
-/// clusters it freed. Stops at the end mark, an out-of-range link, or after `cluster_count`
+/// Frees the cluster chain that starts at `first` (see [`flush_fat`] for the FAT copies) and
+/// returns how many clusters it freed. Stops at the end mark, an out-of-range link, or after `cluster_count`
 /// steps (a looped chain).
 pub(crate) fn free_chain<D: BlockDevice>(dev: &D, g: &Geom, first: u32) -> Result<u32, D::Error> {
     let mut freed = 0u32;
@@ -317,7 +402,7 @@ pub(crate) fn free_chain<D: BlockDevice>(dev: &D, g: &Geom, first: u32) -> Resul
             // Already free: the chain was broken; stop rather than free someone else's.
             break;
         }
-        g.clear(b, at);
+        g.set(b, at, 0);
         freed += 1;
         c = next;
     }
@@ -327,8 +412,15 @@ pub(crate) fn free_chain<D: BlockDevice>(dev: &D, g: &Geom, first: u32) -> Resul
     Ok(freed)
 }
 
-fn flush_fat<D: BlockDevice>(dev: &D, g: &Geom, blk: u32, b: &Block) -> Result<(), D::Error> {
-    for copy in 0..g.num_fats {
+/// Writes block `blk` of the FAT to the first two copies. embedded-sdmmc keeps no more than two in
+/// step either, and the number comes from the card: 255 copies would make every change 255 writes.
+pub(crate) fn flush_fat<D: BlockDevice>(
+    dev: &D,
+    g: &Geom,
+    blk: u32,
+    b: &Block,
+) -> Result<(), D::Error> {
+    for copy in 0..g.num_fats.min(2) {
         write(dev, g.fat_start + copy * g.fat_size + blk, b)?;
     }
     Ok(())

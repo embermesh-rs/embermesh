@@ -79,13 +79,18 @@ impl Image {
 
 /// A FAT32 card image of `mib` MiB (512-byte clusters), MBR partitioned.
 pub fn fat32_image(mib: u32) -> Image {
+    fat_image(mib, fatfs::FatType::Fat32, 512)
+}
+
+/// A card image with any kind of FAT and cluster size.
+pub fn fat_image(mib: u32, kind: fatfs::FatType, cluster: u32) -> Image {
     let total = mib * 2048;
     let mut part = vec![0u8; ((total - PART_START) * 512) as usize];
     fatfs::format_volume(
         Cursor::new(&mut part[..]),
         fatfs::FormatVolumeOptions::new()
-            .fat_type(fatfs::FatType::Fat32)
-            .bytes_per_cluster(512),
+            .fat_type(kind)
+            .bytes_per_cluster(cluster),
     )
     .unwrap();
     let mut img = Image::from_bytes(&part);
@@ -98,7 +103,10 @@ pub fn fat32_image(mib: u32) -> Image {
         shifted.blocks.insert(i + PART_START, b.clone());
     }
     let mut mbr = [0u8; 512];
-    mbr[446 + 4] = 0x0C;
+    mbr[446 + 4] = match kind {
+        fatfs::FatType::Fat32 => 0x0C,
+        _ => 0x0E,
+    };
     mbr[446 + 8..446 + 12].copy_from_slice(&PART_START.to_le_bytes());
     mbr[446 + 12..446 + 16].copy_from_slice(&(total - PART_START).to_le_bytes());
     mbr[510] = 0x55;
@@ -157,6 +165,8 @@ pub struct Faults {
     pub dead: Rc<Cell<bool>>,
     /// Blocks read so far.
     pub reads: Rc<Cell<u64>>,
+    /// The card stops answering at this read.
+    pub fail_read: Rc<Cell<Option<u64>>>,
 }
 
 /// The in-memory card.
@@ -195,6 +205,10 @@ impl BlockDevice for Card {
 
     fn read(&self, blocks: &mut [Block], start: BlockIdx) -> Result<(), CardError> {
         if self.faults.dead.get() {
+            return Err(CardError);
+        }
+        if self.faults.fail_read.get() == Some(self.faults.reads.get()) {
+            self.faults.dead.set(true);
             return Err(CardError);
         }
         let img = self.img.borrow();
@@ -531,4 +545,161 @@ pub fn in_folder(img: &Image, name: &str) -> String {
 
 pub fn read_path(img: &Image, path: &str) -> Vec<u8> {
     Pc::mount(img).read(path)
+}
+
+pub fn le32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+/// The FAT32 layout of a FAT32 image.
+pub struct Layout {
+    pub fat_start: u32,
+    pub fat_size: u32,
+    pub num_fats: u32,
+    pub data_start: u32,
+    pub spc: u32,
+}
+
+pub fn layout(img: &Image) -> Layout {
+    let bpb = img.get(PART_START);
+    let reserved = u32::from(u16::from_le_bytes([bpb[14], bpb[15]]));
+    let num_fats = u32::from(bpb[16]);
+    let fat_size = le32(&bpb, 36);
+    let fat_start = PART_START + reserved;
+    Layout {
+        fat_start,
+        fat_size,
+        num_fats,
+        data_start: fat_start + num_fats * fat_size,
+        spc: u32::from(bpb[13]),
+    }
+}
+
+/// Every directory entry (block, byte offset) whose 11-byte name is `name`.
+pub fn entries(img: &Image, name: &[u8; 11]) -> Vec<(u32, usize)> {
+    let data = layout(img).data_start;
+    let mut v = Vec::new();
+    for (&i, b) in img.blocks.range(data..) {
+        for at in (0..512).step_by(32) {
+            if &b[at..at + 11] == name && b[at + 11] != 0x0F {
+                v.push((i, at));
+            }
+        }
+    }
+    v
+}
+
+pub fn entry_cluster(img: &Image, (blk, at): (u32, usize)) -> u32 {
+    let b = img.get(blk);
+    (u32::from(u16::from_le_bytes([b[at + 20], b[at + 21]])) << 16)
+        | u32::from(u16::from_le_bytes([b[at + 26], b[at + 27]]))
+}
+
+pub fn set_fat(img: &mut Image, cluster: u32, value: u32) {
+    let l = layout(img);
+    for copy in 0..l.num_fats {
+        let blk = l.fat_start + copy * l.fat_size + cluster * 4 / 512;
+        let mut b = img.get(blk);
+        let at = (cluster * 4 % 512) as usize;
+        b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        img.put(blk, &b);
+    }
+}
+
+pub fn get_fat(img: &Image, cluster: u32) -> u32 {
+    let b = img.get(layout(img).fat_start + cluster * 4 / 512);
+    le32(&b, (cluster * 4 % 512) as usize) & 0x0FFF_FFFF
+}
+
+pub fn patch(img: &mut Image, blk: u32, at: usize, bytes: &[u8]) {
+    let mut b = img.get(blk);
+    b[at..at + bytes.len()].copy_from_slice(bytes);
+    img.put(blk, &b);
+}
+
+/// Puts files into the image (through fatfs), with the folders they need.
+pub fn put_files<P: AsRef<str>, B: AsRef<[u8]>>(img: &mut Image, files: &[(P, B)]) {
+    let mut part = img.partition_bytes();
+    {
+        let fs =
+            fatfs::FileSystem::new(Cursor::new(&mut part[..]), fatfs::FsOptions::new()).unwrap();
+        for (path, data) in files {
+            let mut dir = fs.root_dir();
+            let mut names: Vec<&str> = path.as_ref().split('/').collect();
+            let name = names.pop().unwrap();
+            for n in names {
+                dir = dir.create_dir(n).unwrap();
+            }
+            if name.is_empty() {
+                continue;
+            }
+            let mut f = dir.create_file(name).unwrap();
+            f.truncate().unwrap();
+            f.write_all(data.as_ref()).unwrap();
+            f.flush().unwrap();
+        }
+    }
+    img.set_partition_bytes(&part);
+}
+
+/// A raw directory entry.
+pub fn raw_entry(name: &[u8; 11], attr: u8, cluster: u32, size: u32) -> [u8; 32] {
+    let mut e = [0; 32];
+    e[..11].copy_from_slice(name);
+    e[11] = attr;
+    e[20..22].copy_from_slice(&cluster.to_le_bytes()[2..]);
+    e[26..28].copy_from_slice(&cluster.to_le_bytes()[..2]);
+    e[28..].copy_from_slice(&size.to_le_bytes());
+    e
+}
+
+/// Writes `data` into these clusters of an image and links them in this order.
+pub fn put_chain(img: &mut Image, clusters: &[u32], data: &[u8]) {
+    let l = layout(img);
+    let mut blocks = data.chunks(512);
+    for (i, &c) in clusters.iter().enumerate() {
+        for b in 0..l.spc {
+            let mut out = [0; 512];
+            if let Some(d) = blocks.next() {
+                out[..d.len()].copy_from_slice(d);
+            }
+            img.put(l.data_start + (c - 2) * l.spc + b, &out);
+        }
+        set_fat(img, c, clusters.get(i + 1).copied().unwrap_or(0x0FFF_FFFF));
+    }
+    assert!(blocks.next().is_none(), "the clusters hold all of it");
+}
+
+/// Points a directory entry at another cluster.
+pub fn set_entry_cluster(img: &mut Image, (blk, at): (u32, usize), cluster: u32) {
+    let c = cluster.to_le_bytes();
+    patch(img, blk, at + 20, &c[2..]);
+    patch(img, blk, at + 26, &c[..2]);
+}
+
+/// The most card blocks read and written in one call of [`Meter::step`].
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Meter {
+    pub reads: u64,
+    pub writes: u64,
+    pub steps: u64,
+}
+
+/// What no step may exceed.
+pub const STEP_READS: u64 = 17;
+pub const STEP_WRITES: u64 = 16;
+
+impl Meter {
+    /// Runs one step and fails when it reads or writes more than a step may.
+    pub fn step<T>(&mut self, card: &Card, f: impl FnOnce() -> T) -> T {
+        let (r, w) = (card.faults.reads.get(), card.faults.writes.get());
+        let v = f();
+        let (r, w) = (card.faults.reads.get() - r, card.faults.writes.get() - w);
+        assert!(r <= STEP_READS && w <= STEP_WRITES, "{r} reads, {w} writes");
+        self.reads = self.reads.max(r);
+        self.writes = self.writes.max(w);
+        self.steps += 1;
+        assert!(self.steps < 200_000, "the steps never end");
+        v
+    }
 }

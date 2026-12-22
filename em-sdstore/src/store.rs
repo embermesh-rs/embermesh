@@ -22,6 +22,7 @@ use crate::header::{self, HEADER_LEN};
 use crate::keys;
 use crate::manifest::{self, KIND_SEGMENT, MAX_SEGMENTS, Manifest, SegEntry, SnapEntry};
 use crate::record::{LogRecord, RecordKind};
+use crate::walk::Walk;
 
 const MAX_DIRS: usize = 4;
 const MAX_FILES: usize = 8;
@@ -361,18 +362,20 @@ fn chunks_for(len: u32) -> u32 {
 }
 
 /// The filesystem side: the volume manager, handles and free-space tracking.
-struct Io<D: BlockDevice> {
+pub(crate) struct Io<D: BlockDevice> {
     vm: Vm<D>,
     vol: RawVolume,
     root: RawDirectory,
     dir: RawDirectory,
-    geom: Geom,
-    free: Option<u64>,
+    pub(crate) geom: Geom,
+    pub(crate) free: Option<u64>,
     /// The free-cluster count in progress ([`SdStore::usage_step`]): the next FAT block and the
     /// free clusters counted before it. Any allocation or deletion starts it over.
     scan: Option<(u32, u64)>,
     /// First cluster of the identity folder (its growth is charged to `free`).
-    dir_first: u32,
+    pub(crate) dir_first: u32,
+    /// The FAT block where [`Walk::claim`] looks for free clusters first.
+    pub(crate) alloc_at: u32,
 }
 
 impl<D: BlockDevice> Io<D> {
@@ -575,6 +578,28 @@ impl<D: BlockDevice> Io<D> {
         Ok(())
     }
 
+    /// Runs one bounded step (see [`Walk`]) and charges the clusters it took or freed to the free
+    /// count, also when it fails after that. The access to the device empties the block cache of
+    /// embedded-sdmmc, so nothing there is out of date afterwards.
+    pub(crate) fn walk<T>(
+        &mut self,
+        f: impl FnOnce(&mut Walk<'_, D>) -> Result<T, SdError>,
+    ) -> Result<T, SdError> {
+        let g = self.geom;
+        let (r, taken, freed) = self.vm.device(|d| {
+            let mut w = Walk::new(d, g);
+            let r = f(&mut w);
+            (r, w.taken, w.freed)
+        });
+        if taken != 0 || freed != 0 {
+            self.restart_scan();
+            if let Some(f) = self.free.as_mut() {
+                *f = f.saturating_sub(u64::from(taken)) + u64::from(freed);
+            }
+        }
+        r
+    }
+
     /// The FAT changed while the free count is not known yet: count again from the start.
     fn restart_scan(&mut self) {
         if self.free.is_none() {
@@ -704,9 +729,9 @@ impl SnapCursor {
 /// Created by [`SdStore::open`]. Card errors leave it in an unknown state: drop it (or
 /// [`close`](SdStore::close) it), re-probe the card and open again.
 pub struct SdStore<D: BlockDevice, R: CryptoRng> {
-    io: Io<D>,
-    rng: R,
-    dek: Key,
+    pub(crate) io: Io<D>,
+    pub(crate) rng: R,
+    pub(crate) dek: Key,
     man_key: Key,
     card_id: [u8; 16],
     /// This identity's folder name in `EMBER/` (8 hex digits).
@@ -776,7 +801,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             Err(GeomError::Device(_)) => return Err(OpenError::Card),
             Err(GeomError::NotFat) => return Err(OpenError::NotFat),
         };
-        fat::invalidate_fsinfo_count(&dev, &geom).map_err(|_| OpenError::Card)?;
+        let alloc_at = fat::invalidate_fsinfo_count(&dev, &geom).map_err(|_| OpenError::Card)?;
         let vm: Vm<D> = VolumeManager::new_with_limits(dev, FixedTime, 5000);
         let vol = vm.open_raw_volume(VolumeIdx(0)).map_err(|e| match e {
             embedded_sdmmc::Error::DeviceError(_) => OpenError::Card,
@@ -837,6 +862,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             free: None,
             scan: None,
             dir_first: 0,
+            alloc_at,
         };
         io.dir_first = io.first_cluster(ember, &did).map_err(open_err)?;
         if create && !has_readme {
@@ -881,7 +907,8 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
                 let mut has_data = false;
                 io.vm
                     .iterate_dir(io.dir, |e| {
-                        if e.name.extension() == b"EMB" || e.name.base_name().starts_with(b"MANIF")
+                        if [&b"EMB"[..], b"AP0", b"AP1"].contains(&e.name.extension())
+                            || e.name.base_name().starts_with(b"MANIF")
                         {
                             has_data = true;
                         }
@@ -1309,7 +1336,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         Ok(())
     }
 
-    fn writable(&self) -> Result<(), SdError> {
+    pub(crate) fn writable(&self) -> Result<(), SdError> {
         if self.held {
             Err(SdError::RollbackPending)
         } else {
