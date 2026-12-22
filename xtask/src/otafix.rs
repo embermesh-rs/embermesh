@@ -45,12 +45,12 @@ const MAX_BLOCKS: usize = 1024;
 
 /// A SoftDevice a bootloader build can run on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SoftDevice {
+pub(crate) struct SoftDevice {
     /// The name the lock and the manifest use (`S140 6.1.1`); the bootloader image spells it in
     /// lower case after its version.
-    text: &'static str,
+    pub(crate) text: &'static str,
     /// The firmware id the DFU package requires.
-    fwid: u16,
+    pub(crate) fwid: u16,
 }
 
 const S140_V6: SoftDevice = SoftDevice {
@@ -90,7 +90,7 @@ fn le32(b: &[u8], at: usize) -> u32 {
 }
 
 /// Whether `text` is in the image, followed by a byte that ends a text field.
-fn has_field(image: &[u8], text: &str, ends: &[u8]) -> bool {
+pub(crate) fn has_field(image: &[u8], text: &str, ends: &[u8]) -> bool {
     let n = text.as_bytes();
     image
         .windows(n.len() + 1)
@@ -183,6 +183,34 @@ pub fn bootloader_image(uf2: &[u8]) -> Result<Vec<u8>> {
 /// version, Board-ID or SoftDevice are not plain text or are not in the bootloader image; `stem`
 /// is not a plain name; or `uf2` is not a well formed updater (see [`bootloader_image`]).
 pub fn pack(uf2: &[u8], expect: &Expect<'_>, stem: &str) -> Result<Vec<u8>> {
+    let (sd, image) = checked_image(uf2, expect, stem)?;
+    // The SoftDevice version line of the bootloader.
+    require_field(
+        &image,
+        &format!("{} {}", expect.version, sd.text.to_ascii_lowercase()),
+        b"\0\r\n ",
+    )?;
+    dfu_pkg::genpkg_for(Kind::Bootloader, stem, sd.fwid, &image)
+}
+
+/// Refuses an image that does not carry `text` followed by one of `ends`.
+pub(crate) fn require_field(image: &[u8], text: &str, ends: &[u8]) -> Result<()> {
+    if has_field(image, text, ends) {
+        return Ok(());
+    }
+    Err(Error::from(format!(
+        "updater UF2: the bootloader image does not say `{text}`"
+    )))
+}
+
+/// What every bootloader updater must pass, whatever the bootloader: a plain `stem`, the board's
+/// own SoftDevice, a well formed UF2 and an image that says the Board-ID and version. Returns
+/// the SoftDevice and the image.
+pub(crate) fn checked_image(
+    uf2: &[u8],
+    expect: &Expect<'_>,
+    stem: &str,
+) -> Result<(SoftDevice, Vec<u8>)> {
     if stem.is_empty()
         || stem.len() > 96
         || !stem
@@ -211,23 +239,14 @@ pub fn pack(uf2: &[u8], expect: &Expect<'_>, stem: &str) -> Result<Vec<u8>> {
         }
     }
     let image = bootloader_image(uf2)?;
-    // The strings INFO_UF2.TXT and the bootloader's version line are built from.
-    let checks = [
-        (format!("Board-ID: {}", expect.board_id), &b"\r\n\0"[..]),
-        (format!("UF2 Bootloader {}", expect.version), b" \0"),
-        (
-            format!("{} {}", expect.version, sd.text.to_ascii_lowercase()),
-            b"\0\r\n ",
-        ),
-    ];
-    for (text, ends) in &checks {
-        if !has_field(&image, text, ends) {
-            return Err(Error::from(format!(
-                "updater UF2: the bootloader image does not say `{text}`"
-            )));
-        }
-    }
-    dfu_pkg::genpkg_for(Kind::Bootloader, stem, sd.fwid, &image)
+    // The strings INFO_UF2.TXT is built from.
+    require_field(&image, &format!("Board-ID: {}", expect.board_id), b"\r\n\0")?;
+    require_field(
+        &image,
+        &format!("UF2 Bootloader {}", expect.version),
+        b" \0",
+    )?;
+    Ok((sd, image))
 }
 
 /// Reads `uf2_path`, builds the package and writes it to `out` (which must not exist).
@@ -236,6 +255,19 @@ pub fn pack(uf2: &[u8], expect: &Expect<'_>, stem: &str) -> Result<Vec<u8>> {
 ///
 /// Any error of [`pack`], an unreadable input or an existing or unwritable output.
 pub fn pack_file(uf2_path: &Path, expect: &Expect<'_>, out: &Path) -> Result<()> {
+    write_package(uf2_path, expect.board, out, |uf2, stem| {
+        pack(uf2, expect, stem)
+    })
+}
+
+/// Reads `uf2_path`, makes the package with `pack` (given the file and the member stem) and
+/// writes it to `out`, which must be a new `*.zip`.
+pub(crate) fn write_package(
+    uf2_path: &Path,
+    board: Board,
+    out: &Path,
+    pack: impl FnOnce(&[u8], &str) -> Result<Vec<u8>>,
+) -> Result<()> {
     let stem = out
         .file_name()
         .and_then(|n| n.to_str())
@@ -243,7 +275,7 @@ pub fn pack_file(uf2_path: &Path, expect: &Expect<'_>, out: &Path) -> Result<()>
         .ok_or_else(|| Error::from("the output must be a *.zip file name"))?;
     let uf2 =
         std::fs::read(uf2_path).map_err(|e| Error::from(format!("{}: {e}", uf2_path.display())))?;
-    let zip = pack(&uf2, expect, stem)?;
+    let zip = pack(&uf2, stem)?;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -255,13 +287,13 @@ pub fn pack_file(uf2_path: &Path, expect: &Expect<'_>, out: &Path) -> Result<()>
         out.display(),
         zip.len(),
         bootloader_image(&uf2)?.len(),
-        board_softdevice(expect.board).map_or(0, |s| s.fwid)
+        board_softdevice(board).map_or(0, |s| s.fwid)
     );
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -269,7 +301,7 @@ mod tests {
     }
 
     /// One UF2 block.
-    fn block(n: usize, of: usize, addr: u32, data: &[u8]) -> Vec<u8> {
+    pub(crate) fn block(n: usize, of: usize, addr: u32, data: &[u8]) -> Vec<u8> {
         let mut b = vec![0u8; BLOCK];
         let words = [
             MAGIC0,
@@ -294,7 +326,12 @@ mod tests {
 
     /// A small updater: MBR, bootloader text at 0xF4000, a gap, config at 0xFD800, UICR.
     fn updater() -> Vec<u8> {
-        let mut text = TEXT.to_vec();
+        updater_with(TEXT)
+    }
+
+    /// The same updater with `TEXT` replaced by `strings`.
+    pub(crate) fn updater_with(strings: &[u8]) -> Vec<u8> {
+        let mut text = strings.to_vec();
         text.resize(256, 0x11);
         let mut uicr = vec![0xFFu8; 256];
         uicr[0x14..0x18].copy_from_slice(&BL_START.to_le_bytes());

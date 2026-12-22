@@ -231,6 +231,11 @@ cargo build --locked --release
 - Work on `dev`. `main` holds releases.
 - Pre-releases run from `dev`: Actions, Prerelease, Run workflow. It tags `v<version>-rc.<n>`; the
   Release workflow then builds and publishes a GitHub pre-release. Do not create release tags by hand.
+- A release holds the firmware images, the nRF54 tools, `SHA256SUMS`, the signed manifest and the
+  tools bundle `embermesh-tools-<tag>.tar.gz`: the nRF52840 `maint` and `wipe` tools, `em-web`, and
+  the bootloader updaters pinned in `.github/otafix.lock` and `.github/gdfu.lock` (with
+  `.github/gdfu-LICENSE.txt`). A wrong bootloader pin can leave a board that only an SWD probe
+  recovers: change a lock only from the released files, and have it reviewed.
 - Firmware version: `<upstream MeshCore version>.<EmberMesh revision>`, for example `1.19.0.1`,
   defined once in `embermesh/src/version.rs`. Bump it there only. The tag must match it.
 - The Release workflow builds the XIAO ESP32-S3 images with the repository variable

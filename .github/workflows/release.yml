@@ -4,7 +4,8 @@ name: Release
 # the nRF52840 UF2 images and OTA packages (*-ota.zip), the nRF54L15 hex and ELF images, the
 # ESP32-S3 signed OTA packages (.ota) and merged images (-merged.bin), the nRF54 flashing tools,
 # the tools bundle (embermesh-tools-<tag>.tar.gz: the nRF52 maint and wipe tools, the pinned
-# OTAFIX bootloader updaters (.github/otafix.lock) and em-web.tar.gz, the web flasher's wasm package),
+# OTAFIX bootloader updaters (.github/otafix.lock), the pinned GDFU bootloader updaters
+# (.github/gdfu.lock) with GDFU's licence, and em-web.tar.gz, the web flasher's wasm package),
 # SHA256SUMS and the signed
 # manifest.json (+ manifest.json.sig), with notes generated from the commits since the previous tag. The Prerelease
 # workflow starts it by hand on the tag it makes (Run workflow, on a tag, does the same as pushing
@@ -26,9 +27,10 @@ name: Release
 # Trust boundary. Code that runs third-party build code (cargo build scripts and proc-macros, the
 # ember-meshcore checkout) never runs in a job that has a secret or the `release` environment, and
 # the jobs that have one run no repository code but a few scripts and no cargo:
-#   - build jobs (build, esp-build, em-web, signer, scripts, otafix): no environment, no secret,
-#     read-only token. They upload artifacts. otafix downloads the pinned OTAFIX updaters (data
-#     only, sha256 checked against the lock) and repackages them with the signer's xtask.
+#   - build jobs (build, esp-build, em-web, signer, scripts, otafix, gdfu): no environment, no
+#     secret, read-only token. They upload artifacts. otafix and gdfu download the pinned OTAFIX and
+#     GDFU updaters (data only, sha256 checked against the lock) and repackage them with the
+#     signer's xtask.
 #   - signing jobs (esp-sign, manifest-sign): environment `release`, token {contents: read,
 #     actions: read}, no checkout, no cargo, no composite action. They download artifacts (the
 #     signer binary built by `signer`, and two scripts uploaded by `scripts` from a checkout of
@@ -153,6 +155,7 @@ jobs:
           path: |
             .github/scripts/release-manifest.py
             .github/scripts/otafix_lock.py
+            .github/scripts/gdfu_lock.py
             .github/scripts/verify-esp-key.py
           if-no-files-found: error
           retention-days: 1
@@ -161,6 +164,13 @@ jobs:
         with:
           name: release-otafix-lock
           path: .github/otafix.lock
+          if-no-files-found: error
+          retention-days: 1
+      # The GDFU pin, likewise.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-gdfu-lock
+          path: .github/gdfu.lock
           if-no-files-found: error
           retention-days: 1
 
@@ -467,12 +477,45 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The pinned GDFU bootloader updaters (.github/gdfu.lock), as the otafix job does the OTAFIX ones:
+  # downloaded, checked against their pinned size and sha256, validated (the radio marker names the
+  # board and band) and repackaged by `xtask gdfu-pack`. No environment, no secret. The manifest
+  # lists them as kind "gdfu-dfu".
+  gdfu:
+    name: GDFU bootloader updaters
+    needs: [check, signer]
+    if: ${{ github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the xtask
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
+          chmod 0755 signer/xtask
+      - name: Fetch, verify and repackage the updaters
+        run: .github/scripts/gdfu.sh .github/gdfu.lock "$RUNNER_TEMP/gdfu" signer/xtask
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gdfu-tools
+          path: ${{ runner.temp }}/gdfu/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
   # Collect and check the files to publish. No environment, no key, no write access: it uploads
   # dist/ (every published file) and the notes as artifacts, which the manifest is made from and
   # the publish job publishes.
   assemble:
     name: Collect the release files
-    needs: [build, esp-sign, em-web, otafix, signer]
+    needs: [build, esp-sign, em-web, otafix, gdfu, signer]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -492,7 +535,7 @@ jobs:
       # come from build; firmware-images-esp-release (signed and checked by esp-sign, not
       # firmware-images-esp) from esp-sign; em-web-tools (the web flasher's wasm package, for the
       # tools bundle) from em-web; otafix-tools (the OTAFIX bootloader updater packages, for the
-      # tools bundle) from otafix; xtask-signer (only for `xtask list --json`, the board table:
+      # tools bundle) from otafix; gdfu-tools (the GDFU ones) from gdfu; xtask-signer (only for `xtask list --json`, the board table:
       # this job has no key) from signer.
       - name: Download the build artifacts
         env:
@@ -504,6 +547,7 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images-esp-release --dir images-esp
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name em-web-tools --dir images-em-web
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name otafix-tools --dir images-otafix
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name gdfu-tools --dir images-gdfu
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
           chmod 0755 signer/xtask
 
@@ -513,21 +557,22 @@ jobs:
         run: signer/xtask list --json > "$RUNNER_TEMP/boards.json"
 
       - name: Collect the files to publish
-        run: .github/scripts/collect-assets.sh images fw-nrf/tools "$TAG" dist images-esp images-tools images-em-web images-otafix .github/otafix.lock
+        run: .github/scripts/collect-assets.sh images fw-nrf/tools "$TAG" dist images-esp images-tools images-em-web images-otafix .github/otafix.lock images-gdfu .github/gdfu.lock
 
-      # Tool images (*_maint*, *_wipe*, *_WIPE*) and the OTAFIX updaters (*update-otafix*) are published
-      # only inside embermesh-tools-<tag>.tar.gz. The collect script lists the release files by name;
-      # this refuses one that slips into dist or SHA256SUMS on its own, and checks that the bundle holds
-      # exactly the maint and wipe packages, the wipe UF2s, the updaters the lock names and em-web.tar.gz.
+      # Tool images (*_maint*, *_wipe*, *_WIPE*) and the bootloader updaters (*update-otafix*,
+      # *update-gdfu*, with gdfu-LICENSE.txt) are published only inside embermesh-tools-<tag>.tar.gz.
+      # The collect script lists the release files by name; this refuses one that slips into dist or
+      # SHA256SUMS on its own, and checks that the bundle holds exactly the maint and wipe packages,
+      # the wipe UF2s, the updaters the locks name, GDFU's licence and em-web.tar.gz.
       - name: Tool images only inside the tools bundle
         run: |
           set -euo pipefail
-          if find dist \( -name '*_maint*' -o -name '*_wipe*' -o -name '*_WIPE*' -o -name '*update-otafix*' \) | grep -q .; then
-            echo "::error::maint, wipe and OTAFIX tool files must not be published on their own (found in dist)"
+          if find dist \( -name '*_maint*' -o -name '*_wipe*' -o -name '*_WIPE*' -o -name '*update-otafix*' -o -name '*update-gdfu*' -o -name 'gdfu-LICENSE.txt' \) | grep -q .; then
+            echo "::error::maint, wipe and bootloader updater files must not be published on their own (found in dist)"
             exit 1
           fi
-          if grep -q -e '_maint' -e '_wipe' -e '_WIPE' -e 'update-otafix' dist/SHA256SUMS; then
-            echo "::error::maint, wipe and OTAFIX tool files must not be in SHA256SUMS"
+          if grep -q -e '_maint' -e '_wipe' -e '_WIPE' -e 'update-otafix' -e 'update-gdfu' -e 'gdfu-LICENSE' dist/SHA256SUMS; then
+            echo "::error::maint, wipe and bootloader updater files must not be in SHA256SUMS"
             exit 1
           fi
           expected="$({
@@ -535,11 +580,13 @@ jobs:
             printf 'tools/%s_wipe-ota.zip\n' heltec_t1 heltec_t096 heltec_t114 lilygo_techo rak3401_1w rak4631 seeed_sensecap_solar seeed_t1000e xiao_nrf52840 seeed_wio_tracker_l1 rak_wismesh_tag elecrow_thinknode_m3
             printf 'tools/%s_WIPE-identity-and-contacts.uf2\n' heltec_t1 heltec_t096 heltec_t114 lilygo_techo rak3401_1w rak4631 seeed_sensecap_solar seeed_t1000e xiao_nrf52840 seeed_wio_tracker_l1 rak_wismesh_tag elecrow_thinknode_m3
             python3 -I .github/scripts/otafix_lock.py --names .github/otafix.lock | sed 's|^|tools/|'
+            python3 -I .github/scripts/gdfu_lock.py --names .github/gdfu.lock | sed 's|^|tools/|'
+            echo tools/gdfu-LICENSE.txt
             echo tools/em-web.tar.gz
           } | LC_ALL=C sort)"
           actual="$(tar -tzf "dist/embermesh-tools-$TAG.tar.gz" | LC_ALL=C sort)"
           if [ "$actual" != "$expected" ]; then
-            echo "::error::embermesh-tools-$TAG.tar.gz must hold exactly the maint and wipe packages, the wipe UF2s, the OTAFIX updaters and em-web.tar.gz, has: $actual"
+            echo "::error::embermesh-tools-$TAG.tar.gz must hold exactly the maint and wipe packages, the wipe UF2s, the OTAFIX and GDFU updaters, gdfu-LICENSE.txt and em-web.tar.gz, has: $actual"
             exit 1
           fi
 
@@ -609,6 +656,7 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-scripts --dir scripts
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-otafix-lock --dir otafix-lock
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-gdfu-lock --dir gdfu-lock
           chmod 0755 signer/xtask
       - name: Make manifest.json
         env:
@@ -616,7 +664,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir manifest
-          python3 -I scripts/release-manifest.py dist "$TAG" otafix-lock/otafix.lock > manifest/manifest.json
+          python3 -I scripts/release-manifest.py dist "$TAG" otafix-lock/otafix.lock gdfu-lock/gdfu.lock > manifest/manifest.json
       # The only step with the signing key: on stdin, out of the environment of the xtask, and no core dump.
       - name: Sign the manifest
         env:

@@ -167,6 +167,7 @@ test("boards: every board has a page", () => {
     assert.ok(p.title && p.maker, b.name);
     assert.equal(typeof p.aliases, "string");
     assert.equal(typeof p.otafixTested, "boolean");
+    assert.equal(p.gdfuTested, false, b.name);
     for (const k of ["check", "antenna", "connect", "downloadMode"]) {
       assert.ok(p[k] === null || typeof p[k] === "string", `${b.name} ${k}`);
     }
@@ -900,6 +901,81 @@ test("otafixCheck: the stock T1 and the refusals", () => {
   throwsCode(() => em.otafixCheck("heltec-t1", T1_STOCK, "x".repeat(20000)), "E_INPUT");
 });
 
+// ---- GDFU ----
+const GDFU_VERSION = "gdfu-2026.12.3-em1";
+// The boards of .github/gdfu.lock, as the manifest's `bootloader` object has them.
+const GDFU_LOCK = [
+  ["xiao-nrf52840", "nRF52840-SeeedXiao-v1", [], "S140 7.3.0"],
+  ["xiao-nrf52840", "nRF52840-SeeedXiaoSense-v1", ["Seeed_XIAO_nRF52840_Sense"], "S140 7.3.0"],
+  ["rak3401-1w", "WisBlock-RAK3401-Board", ["WisBlock-RAK4631-Board"], "S140 6.1.1"],
+  ["rak4631", "WisBlock-RAK4631-Board", [], "S140 6.1.1"],
+  ["heltec-t114", "HT-n5262", [], "S140 6.1.1"],
+  ["seeed-sensecap-solar", "nRF52840-SeeedSenseCAPSolarP1-v1", [], "S140 7.3.0"],
+].map(([board, boardId, replacesBoardIds, softdevice]) => ({
+  board,
+  pinned: { name: "GDFU", version: GDFU_VERSION, boardId, softdevice, replacesBoardIds, band: "915" },
+}));
+
+test("gdfuCheck and gdfuAfterCheck: every board", () => {
+  for (const { board, pinned } of GDFU_LOCK) {
+    const json = JSON.stringify(pinned);
+    const sd = pinned.softdevice;
+    const appBase = sd === "S140 7.3.0" ? 0x27000 : 0x26000;
+    const stock = info("0.6.1", pinned.replacesBoardIds[0] ?? pinned.boardId, sd);
+    assert.deepEqual(em.gdfuCheck(board, stock, json, false), {
+      from: "UF2 Bootloader 0.6.1",
+      to: GDFU_VERSION,
+      appBase,
+      switching: true,
+      reinstall: false,
+    });
+    const after = info(GDFU_VERSION, pinned.boardId, sd);
+    em.gdfuAfterCheck(after, json);
+    throwsCode(() => em.gdfuCheck(board, after, json, false), "E_GDFU_NOT_NEWER");
+    const again = em.gdfuCheck(board, after, json, true);
+    assert.equal(again.reinstall, true);
+    assert.equal(again.switching, false);
+    throwsCode(() => em.gdfuAfterCheck(stock, json), "E_GDFU_NOT_APPLIED");
+    throwsCode(() => em.gdfuCheck(board, info("gdfu-2027.1.1", pinned.boardId, sd), json, true), "E_GDFU_NOT_NEWER");
+    throwsCode(() => em.gdfuCheck(board, info("gdfu-x", pinned.boardId, sd), json, true), "E_GDFU_VERSION");
+    throwsCode(() => em.gdfuCheck(board, info("0.6.1", pinned.boardId, ""), json, false), "E_GDFU_SD");
+    throwsCode(() => em.gdfuCheck(board, info("0.6.1", "nope", sd), json, false), "E_GDFU_BOARD");
+  }
+});
+
+test("gdfuCheck and otafixCheck: a stock id under GDFU is another board", () => {
+  const rak = GDFU_LOCK[2];
+  const drive = info("gdfu-2026.12.2", "WisBlock-RAK4631-Board", "S140 6.1.1");
+  throwsCode(() => em.gdfuCheck(rak.board, drive, JSON.stringify(rak.pinned), false), "E_GDFU_BOARD");
+  const otafix = { ...rak.pinned, name: "OTAFIX", version: "0.9.2-OTAFIX2.3-BP1.4" };
+  throwsCode(() => em.otafixCheck(rak.board, drive, JSON.stringify(otafix)), "E_OTAFIX_BOARD");
+});
+
+test("gdfuCheck: hostile pins, boards and text", () => {
+  const { pinned } = GDFU_LOCK[0];
+  const json = JSON.stringify(pinned);
+  const stock = info("0.6.1", pinned.boardId, pinned.softdevice);
+  throwsCode(() => em.gdfuCheck("xiao-esp32s3", stock, json, false), "E_LAYOUT");
+  throwsCode(() => em.gdfuCheck("nope", stock, json, false), "E_BOARD_UNKNOWN");
+  throwsCode(() => em.gdfuCheck("xiao-nrf52840", "", json, false), "E_BOOT_INFO");
+  throwsCode(() => em.gdfuCheck("xiao-nrf52840", stock, JSON.stringify({ ...pinned, name: "OTAFIX" }), false), "E_GDFU_INPUT");
+  throwsCode(() => em.gdfuCheck("xiao-nrf52840", stock, JSON.stringify({ ...pinned, version: "latest" }), false), "E_GDFU_INPUT");
+  throwsCode(() => em.gdfuCheck("xiao-nrf52840", stock, "x".repeat(20000), false), "E_INPUT");
+  for (const bad of ["", "{", "null", "[]", "{}"]) {
+    throwsEm(() => em.gdfuCheck("xiao-nrf52840", stock, bad, false), bad);
+    throwsEm(() => em.gdfuAfterCheck(stock, bad), bad);
+  }
+});
+
+test("otafixCheck: the way back from GDFU needs the SoftDevice line", () => {
+  for (const { board, pinned } of LOCK) {
+    const json = JSON.stringify(pinned);
+    const plan = em.otafixCheck(board, info(GDFU_VERSION, pinned.boardId, pinned.softdevice), json);
+    assert.equal(plan.to, OTAFIX_VERSION);
+    throwsCode(() => em.otafixCheck(board, info(GDFU_VERSION, pinned.boardId, ""), json), "E_OTAFIX_SD");
+  }
+});
+
 // ---- maint ----
 function response(status, seq, payload) {
   const head = Buffer.from([0x5a, status, seq, payload.length & 0xff, payload.length >> 8]);
@@ -1163,6 +1239,8 @@ test("no export panics on random or mutated input (a panic is a RuntimeError, no
     (b) => em.bondFromCurrentUf2("xiao-nrf52840", b),
     (b) => em.otafixCheck("heltec-t1", Buffer.from(b).toString("latin1"), Buffer.from(b).toString("latin1")),
     (b) => em.otafixAfterCheck(Buffer.from(b).toString("latin1"), Buffer.from(b).toString("latin1")),
+    (b) => em.gdfuCheck("heltec-t114", Buffer.from(b).toString("latin1"), Buffer.from(b).toString("latin1"), true),
+    (b) => em.gdfuAfterCheck(Buffer.from(b).toString("latin1"), Buffer.from(b).toString("latin1")),
     (b) => em.classifyApp("xiao-nrf52840", b),
     (b) => em.maintCheckInfo("xiao-nrf52840", b, null),
     (b) => em.unpackArchive("xiao-nrf52840", b),
