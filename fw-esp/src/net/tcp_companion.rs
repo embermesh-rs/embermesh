@@ -18,8 +18,12 @@
 
 /// The socket's receive buffer.
 pub const TCP_RX_BUF: usize = 1024;
-/// The socket's transmit buffer (a few whole frames).
-pub const TCP_TX_BUF: usize = 2048;
+/// The socket's transmit buffer: also the most data that can wait for the client's
+/// acknowledgement, so it sets how fast the contact dump goes. With modem sleep an acknowledgement
+/// can take until a later beacon, a few hundred milliseconds. A full dump (350 contacts) is
+/// 53 KB, and a common client library gives up 10 seconds after it asked: 2 KB, less than two
+/// segments, was too slow for that.
+pub const TCP_TX_BUF: usize = 8192;
 /// Seconds between keep-alive probes on an idle connection.
 pub const KEEPALIVE_S: u64 = 10;
 /// Seconds without anything from the client (keep-alive answers count) before the connection
