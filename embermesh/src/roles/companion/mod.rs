@@ -1569,10 +1569,8 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
         if !configured {
             sys.console.write(TxGate::BOOT_WARNING.as_bytes());
         }
-        // A repeat flag stored on a non-off-grid frequency is dropped. Not while the radio is
-        // unconfigured: the frequency may then be the receive-only fallback for a refused preset,
-        // which says nothing about the flag or the home frequency.
-        if configured && offgrid_normalize(prefs) {
+        // A repeat flag stored on a non-off-grid frequency is dropped.
+        if offgrid_normalize(prefs) {
             store.save_prefs(prefs).await?;
         }
 

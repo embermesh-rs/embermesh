@@ -400,7 +400,8 @@ the default too. Its other settings are kept, except from an older binary compan
 rejected as a whole (it is then another format, or corrupt), as in ZephCore, apart from the 7.8 kHz
 case above and a frequency within 150-2500 MHz that only this radio lacks.
 
-A companion also keeps its off-grid repeat setting and the home frequency while no preset is set.
+A companion in off-grid mode keeps its off-grid frequency (to receive on), its repeat setting and
+its home frequency.
 The record that no preset is set is written before any settings file: if the flash refuses it,
 settings are not saved until it succeeds, unless you set a preset.
 
