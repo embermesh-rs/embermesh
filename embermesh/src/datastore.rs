@@ -663,6 +663,10 @@ async fn load_prefs_legacy<S: Storage>(
 
 /// True if the file holds exactly `want` (so a save that would not change it can be skipped).
 async fn file_equals<S: Storage>(s: &mut S, path: &str, want: &[u8]) -> bool {
+    #[cfg(feature = "one-mount-scans")]
+    if let Some(same) = s.file_equals(path, want).await {
+        return same;
+    }
     if s.len(path).await.ok().and_then(|n| usize::try_from(n).ok()) != Some(want.len()) {
         return false;
     }
