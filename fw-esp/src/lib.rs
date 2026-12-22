@@ -1479,9 +1479,7 @@ where
     let mut wall = WallClock::with_sink(
         EmbassyMillis,
         RetainedSink {
-            store: |t| {
-                retained::store(t);
-            },
+            store: retained::set,
         },
         0,
     );
