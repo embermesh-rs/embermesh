@@ -44,10 +44,10 @@ use crate::role::{
     Slot, Sys,
 };
 use crate::roles::radio_glue::apply_duty_cycle;
+use crate::roles::server::boot::clear_stale_marker;
 use crate::roles::server::{boot_server_identity, is_due};
 use crate::storage::{Storage, StoreError};
-use crate::tx_guard::RadioPreset;
-use crate::tx_guard::TxGate;
+use crate::tx_guard::{TxGate, TxGuard};
 use crate::uplink::addon::{Profile, StatusFacts, UplinkAddon, UplinkHook};
 pub use crate::uplink::addon::{Publish, RETRY_MS, STATUS_PERIOD_MS};
 use crate::uplink::{
@@ -168,9 +168,9 @@ pub struct ObserverRole<R: Radio, U: UplinkPort> {
     out_save: SaveMask,
     out_reboot: Slot<RebootKind>,
     out_factory_reset: bool,
-    /// No preset was ever set (see [`crate::tx_guard`]): a prefs save keeps the marker, so a
-    /// role that transmits does not take these prefs for configured ones.
-    radio_unset: bool,
+    /// Whether a preset was set. The observer never transmits, but it shares its prefs and the
+    /// `radio_unset` marker with the roles that do.
+    tx: TxGuard,
 }
 
 impl<R: Radio, U: UplinkPort> fmt::Debug for ObserverRole<R, U> {
@@ -257,7 +257,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             out_save: SaveMask::NONE,
             out_reboot: Slot::Empty,
             out_factory_reset: false,
-            radio_unset: false,
+            tx: TxGuard::new(),
         }
     }
 
@@ -471,8 +471,8 @@ impl<R: Radio, U: UplinkPort, S: Storage> BootInPlace<S> for ObserverRole<R, U> 
         *prefs = NodePrefs::repeater(&cfg.build);
         prefs.tx_power_dbm = 0;
         let load = store.load_prefs(prefs).await?;
-        self.radio_unset = store.radio_preset(&load).await == RadioPreset::Unset;
-        let mut store = store.with_radio_unset(self.radio_unset);
+        self.tx.boot(store.radio_preset(&load).await);
+        let mut store = store.with_radio_unset(self.tx.is_unset());
         // "Repeater" was the shared store's first-boot name; a bare "Observer" is a name the
         // user chose and stays.
         let name = cstr_bytes(&prefs.node_name);
@@ -610,11 +610,12 @@ impl<R: Radio, U: UplinkPort, S: Storage> Persist<S> for ObserverRole<R, U> {
         };
         if mask.contains(SaveMask::PREFS) {
             let build = self.facts.build.as_ref().copied().unwrap_or_default();
-            let r = ServerStore::new(&mut *storage, build)
-                .with_radio_unset(self.radio_unset)
-                .save_prefs(&self.core.prefs)
-                .await
-                .map(|_| ());
+            let mut store =
+                ServerStore::new(&mut *storage, build).with_radio_unset(self.tx.is_unset());
+            let r = store.save_prefs(&self.core.prefs).await.map(|_| ());
+            if r.is_ok() {
+                clear_stale_marker(&mut store, &mut self.tx).await;
+            }
             note(SaveMask::PREFS, r);
         }
         if mask.contains(SaveMask::UPLINK) {
