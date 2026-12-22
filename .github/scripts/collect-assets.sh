@@ -47,7 +47,8 @@ done
 # ESP32-S3: the merged flash image of every role, and the signed OTA package of the roles that
 # have one, for the XIAO ESP32-S3, the RAK3112, the LilyGo T-Beam 1W and the B&Q Station G2, the
 # LilyGo T-Deck companion (its only role), and the three Heltec WiFi LoRa 32 boards and the LilyGo
-# T-Beam Supreme (no uplink images). All but the XIAO are untested boards. Not the bridge repeaters
+# T-Beam Supreme (no uplink images). All but the XIAO and the T-Beam 1W are untested
+# boards. Not the bridge repeaters
 # (*_repeater_bridge_*): BRIDGE_RELEASED in xtask/src/table.rs lets them be released, but this
 # list does not publish them yet.
 for board in xiao_esp32s3 rak3112 lilygo_tbeam_1w station_g2; do

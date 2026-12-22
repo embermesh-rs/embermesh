@@ -484,10 +484,10 @@ mod tests {
     }
 
     #[test]
-    fn list_json_shows_the_tbeam_1w_untested_with_ten_released_images() {
+    fn list_json_shows_the_tbeam_1w_released_with_ten_released_images() {
         let j = list_json();
         assert!(j.contains(
-            r#"{"name":"lilygo-tbeam-1w","alias":"tbeam1w","title":"LilyGo T-Beam 1W","chip":"esp32s3","status":"untested"}"#
+            r#"{"name":"lilygo-tbeam-1w","alias":"tbeam1w","title":"LilyGo T-Beam 1W","chip":"esp32s3","status":"released"}"#
         ));
         assert_eq!(j.matches(r#"{"board":"lilygo-tbeam-1w","#).count(), 10);
     }

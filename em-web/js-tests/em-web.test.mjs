@@ -239,7 +239,7 @@ test("boards: the LilyGo T-Beam 1W", () => {
   const tbeam = by("lilygo-tbeam-1w");
   assert.equal(tbeam.alias, "tbeam1w");
   assert.equal(tbeam.chip, "ESP32-S3");
-  assert.equal(tbeam.status, "untested");
+  assert.equal(tbeam.status, "released");
   // The RAK3112's 16 MB table, with a marker of its own.
   assert.equal(tbeam.flashSize, 16 * 1024 * 1024);
   assert.deepEqual(tbeam.data, rak.data);

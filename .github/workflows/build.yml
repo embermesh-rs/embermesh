@@ -130,7 +130,7 @@ jobs:
             done
           done
       # Per board: the app image (.bin), the merged flash image (-merged.bin) and the ELF. The
-      # RAK3112, T-Beam, Station G2 and Heltec images are checked here too (released, marked untested; Release builds
+      # RAK3112, T-Beam, Station G2 and Heltec images are checked here too (released; Release builds
       # and signs its own ESP32-S3 images).
       - name: Check the ESP32-S3 images exist
         if: ${{ inputs.esp }}
@@ -142,8 +142,8 @@ jobs:
             done
             test -s "fw-esp/out/xiao_esp32s3_${role}-merged.bin" || { echo "::error::missing xiao_esp32s3_${role}-merged.bin"; exit 1; }
           done
-          # The RAK3112 and the LilyGo T-Beam 1W: the XIAO's ten images each (released, marked
-          # untested).
+          # The RAK3112 (released, marked untested) and the LilyGo T-Beam 1W (released): the XIAO's
+          # ten images each.
           for board in rak3112 lilygo_tbeam_1w; do
             for role in repeater companion room_server repeater_uplink room_server_uplink repeater_bridge_rs232 repeater_bridge_espnow sensor kiss observer; do
               for ext in bin elf; do
