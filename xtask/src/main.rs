@@ -10,6 +10,7 @@ mod cli;
 mod dfu_pkg;
 mod elf;
 mod flash;
+mod gdfu;
 mod image;
 mod menu;
 mod ota;
@@ -429,6 +430,19 @@ fn dispatch() -> Result<()> {
                 softdevice: &a.softdevice,
             };
             otafix::pack_file(&a.uf2, &expect, &a.out)?;
+        }
+        cli::Command::GdfuPack(a) => {
+            let expect = gdfu::Expect {
+                bootloader: otafix::Expect {
+                    board: a.package.board,
+                    version: &a.package.version,
+                    board_id: &a.package.board_id,
+                    softdevice: &a.package.softdevice,
+                },
+                gdfu_board: a.gdfu_board,
+                band: a.band,
+            };
+            gdfu::pack_file(&a.package.uf2, &expect, &a.package.out)?;
         }
         cli::Command::OtaKeygen(dir) => {
             let (path, public) = ota::keygen(&dir)?;

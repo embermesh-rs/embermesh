@@ -79,6 +79,9 @@ pub struct BoardPage {
     /// wipe, data restore, app install). Only these are offered the update; set it only after
     /// that run passes on the board.
     pub otafix_tested: bool,
+    /// The GDFU install passed on the bench on this board (updater, radio update, double-press
+    /// back to USB, data restore, app install). `false` for every board until that run is done.
+    pub gdfu_tested: bool,
     /// The web flasher's words for [`shared_bootloader_warning`], for a board whose bootloader
     /// identity another board has too. When the warning shows is em-backup's rule.
     pub shared_warning: Option<&'static str>,
@@ -252,6 +255,7 @@ const fn plain(title: &'static str, maker: &'static str, ports: BoardPorts) -> B
         ports,
         hints: None,
         otafix_tested: false,
+        gdfu_tested: false,
         shared_warning: None,
     }
 }
@@ -629,6 +633,11 @@ mod tests {
             board_id: board_id.into(),
             softdevice: None,
         }
+    }
+
+    #[test]
+    fn gdfu_is_not_tested_on_any_board_yet() {
+        assert!(PAGES.iter().all(|(_, p)| !p.gdfu_tested));
     }
 
     #[test]

@@ -103,14 +103,62 @@ Notes:
 
 ## nRF52840 with the GDFU bootloader
 
-**Tested on one board.** A XIAO nRF52840 (Sense build) with GDFU 2026.12.3 and its 915 MHz profile,
-and an ESP32-S3 running the `gdfu-proxy` sender: `get bootloader.ver` replied `> gdfu-2026.12.3`,
-and `start ota` replied `OK: 0x<id>` with the ID the bootloader beacons. Other boards, other GDFU
-versions, the backup and flash tools, and the OTAFIX refusal below have not been tested.
+[GDFU](https://github.com/embermesh-rs/gdfu-bootloader) is a bootloader that updates over the LoRa
+chip's GFSK radio instead of Bluetooth. It is a fork of the OTAFIX bootloader. Its USB side is the
+same: the UF2 drive on a double reset, and serial DFU.
 
-[GDFU](https://github.com/jbrazio/gdfu-bootloader) is a bootloader that updates over the LoRa
-chip's GFSK radio instead of Bluetooth. EmberMesh does not install it and does not build packages
-for it; putting GDFU on a board is a bootloader change you make yourself.
+**Installing it takes Bluetooth DFU away.** A board with GDFU cannot be updated over Bluetooth
+until you put another bootloader back.
+
+### The updaters EmberMesh ships
+
+EmberMesh releases carry fixed GDFU updaters, version `gdfu-2026.12.3-em1`. They feed a running
+watchdog during a radio update. They are DFU bootloader packages in the release's tools bundle
+(`embermesh-tools-<tag>.tar.gz`), with GDFU's licence as `tools/gdfu-LICENSE.txt`. The files are
+pinned by SHA-256 in `.github/gdfu.lock`.
+
+| Board | Package prefix | SoftDevice |
+|---|---|---|
+| XIAO nRF52840 | `xiao_nrf52840` | S140 7.3.0 |
+| XIAO nRF52840 Sense | `xiao_nrf52840_sense` | S140 7.3.0 |
+| RAK3401 1 W | `rak3401_1w` | S140 6.1.1 |
+| RAK4631 | `rak4631` | S140 6.1.1 |
+| Heltec T114 | `heltec_t114` | S140 6.1.1 |
+| Seeed SenseCAP Solar Node P1 | `seeed_sensecap_solar` | S140 7.3.0 |
+
+Each board has one package per radio band: 433, 868 and 915 MHz. The file is
+`<prefix>_<band>_update-gdfu-2026.12.3-em1.zip`. Pick the band your radio hardware is built for and
+your region allows. `INFO_UF2.TXT` does not show the band. To change it, install the same version
+again.
+
+**These builds are not tested on hardware**, with one exception: the watchdog fix on one XIAO
+nRF52840 Sense at 915 MHz. Expect bugs. A bootloader that fails to install can need an SWD probe to
+recover.
+
+The GDFU package replaces the bootloader the board has: the maker's stock bootloader, OTAFIX, or an
+older GDFU. It keeps the SoftDevice. The install rules refuse a board when:
+
+- the Board-ID is not one the package is for (with GDFU or OTAFIX installed, it must be exactly the
+  package's own);
+- `INFO_UF2.TXT` has no `SoftDevice:` line, or names another SoftDevice;
+- the installed GDFU is newer, or the same and you did not ask to reinstall.
+
+A Solar Node P1 that shipped with the XIAO bootloader is refused. So is any board whose bootloader
+does not report its SoftDevice. Back up before you install
+([flashing.md](flashing.md#nrf52840-backup-restore-and-recover)), and check the data afterwards.
+
+A RAK3401 and a RAK4631 with the stock bootloader report the same Board-ID. The tools cannot tell
+them apart: pick the board you really have.
+
+### How to go back
+
+- **XIAO nRF52840, Sense and RAK3401.** The release's OTAFIX package can replace GDFU. The
+  Board-ID must match, and `INFO_UF2.TXT` must show the same SoftDevice.
+- **RAK4631, Heltec T114 and SenseCAP Solar Node P1.** EmberMesh ships no OTAFIX package for them.
+  Double-tap reset and copy the maker's or OTAFIX's bootloader `update-*.uf2` for your exact board
+  to the UF2 drive. This has not been tested from GDFU.
+
+### Starting a radio update
 
 On a node whose bootloader version starts with `gdfu-` (`get bootloader.ver` shows `> gdfu-...`),
 `start ota` replies with the target ID the bootloader announces on the radio, then reboots into it:
@@ -120,29 +168,31 @@ start ota
 OK: 0x<8 hex digits>
 ```
 
-- **GDFU 2026.12.3 does not feed the watchdog**, and EmberMesh's 30 s watchdog keeps running
-  across the reset. With that release, start the sender within about 20 s of `start ota`: with
-  no sender, the node reboots back into EmberMesh after about 25 s, and a transfer is cut by the
+- **Tested on one board.** A XIAO nRF52840 (Sense build) with GDFU 2026.12.3 and its 915 MHz
+  profile, and an ESP32-S3 running the `gdfu-proxy` sender: `get bootloader.ver` replied
+  `> gdfu-2026.12.3`, and `start ota` replied `OK: 0x<id>` with the ID the bootloader beacons.
+- **The upstream GDFU 2026.12.3 does not feed the watchdog**, and EmberMesh's 30 s watchdog keeps
+  running across the reset. EmberMesh's `-em1` build feeds it. With the upstream release, start the
+  sender within about 20 s of `start ota`: with no sender, the node reboots back into EmberMesh after about 25 s, and a transfer is cut by the
   watchdog partway. The app is already erased by then, so the node comes back in GDFU with the
   watchdog stopped; send the image again and it completes (about 4.5 minutes for a 300 KB
-  repeater image at 10 dBm). The `feat/feed-wdt` branch of
-  [embermesh-rs/gdfu-bootloader](https://github.com/embermesh-rs/gdfu-bootloader/tree/feat/feed-wdt)
-  feeds a running watchdog in the radio update: with it, one transfer completes (about 2 minutes
-  for the same image), and with no sender GDFU waits its own 10 minutes before booting
-  EmberMesh again.
+  repeater image at 10 dBm). With the watchdog fed, one transfer completes (about 2 minutes for the
+  same image), and with no sender GDFU waits its own 10 minutes before booting EmberMesh again.
 - **Your data is untouched** by an app update: identity, settings, `/lfs` and bonds stay.
 - **The image is sent with GDFU's own tool.** EmberMesh's `-ota.zip` is for the Adafruit
   bootloader and may not be what GDFU takes: check GDFU's documentation.
 - **EmberMesh signing does not cover it.** The signed `.ota` format is for the ESP32-S3. On an
-  nRF52840 the bootloader receives the image and the node's firmware never sees it. Whether GDFU
-  checks images is not known here: treat a node in GDFU mode like one in BLE DFU mode, open to
-  anyone in range, and for much longer range. Start it only when you are ready to send.
+  nRF52840 the bootloader receives the image and the node's firmware never sees it.
+- **GDFU does not check who made an image.** The radio link has checksums but no signature and no
+  password. While a node waits in GDFU, anyone in radio range with a sender can install firmware on
+  it, and that firmware could read the node's identity key. A node with no app waits like that until
+  it gets one. Start it only when you are ready to send, and do not leave a node waiting.
 - **The buttonless DFU request and the display's "enter DFU" action also enter GDFU** on such a
   board, as they write the same request for the bootloader. A phone app waiting for Bluetooth DFU
   will not find the node.
-- **A remote admin can start it**, as in ZephCore.
-- **The OTAFIX installer refuses to replace it.** The web flasher's OTAFIX install cannot compare a
-  `gdfu-` version with OTAFIX's, so it stops (not tested): see [flashing.md](flashing.md#limits).
+- **A remote admin can start it**, as in ZephCore. Installing GDFU does not change who can.
+- **OTAFIX can replace it** where EmberMesh ships an OTAFIX package: see
+  [How to go back](#how-to-go-back).
 - Keep the radio rules of your region in mind: the GFSK transmissions of the bootloader are not
   under EmberMesh's control.
 
@@ -696,12 +746,13 @@ in the protected `release` environment, and they run no repository code and no c
 | Job | Environment | What it does |
 |---|---|---|
 | `signer` | none | Builds `xtask`, which the signing jobs run. |
-| `scripts` | none | Uploads the release scripts and `.github/otafix.lock` for the signing jobs. |
+| `scripts` | none | Uploads the release scripts, `.github/otafix.lock` and `.github/gdfu.lock` for the signing jobs. |
 | `build` | none | Builds the nRF images and the maint and wipe tools. |
 | `esp-build` | none | Builds the XIAO ESP32-S3 images with `EM_OTA_PUBKEY`. The `.ota` files leave it unsigned. It fails if the variable is not 64 hex digits. |
 | `esp-sign` | `release` | Signs the `.ota` files with `EM_OTA_SIGNING_KEY` (one step, on standard input) and checks that each published ESP32-S3 file carries the release key (`.github/scripts/verify-esp-key.py`). |
 | `em-web` | none | Builds the web flasher's wasm package, `em-web.tar.gz`. |
 | `otafix` | none | Fetches the OTAFIX bootloader updaters pinned in `.github/otafix.lock`, checks their SHA-256 and repackages them as DFU packages. |
+| `gdfu` | none | The same for the GDFU updaters pinned in `.github/gdfu.lock`, and checks that each image is built for its board and band. |
 | `assemble` | none | Collects the files to publish, checks them, writes the tools bundle `embermesh-tools-<tag>.tar.gz`. |
 | `manifest-sign` | `release` | Makes `manifest.json` and signs it with `EM_MANIFEST_SIGNING_KEY`. It checks the signature against `EM_MANIFEST_PUBKEY`. |
 | `publish` | none | Creates a draft release with every file and the signed manifest, then publishes it. |

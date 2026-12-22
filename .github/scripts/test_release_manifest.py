@@ -18,6 +18,7 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "release-manifest.py")
 LOCK = os.path.join(HERE, "..", "otafix.lock")
+GDFU_LOCK = os.path.join(HERE, "..", "gdfu.lock")
 
 spec = importlib.util.spec_from_file_location("release_manifest", SCRIPT)
 rm = importlib.util.module_from_spec(spec)
@@ -51,6 +52,9 @@ def tool_members(lock=None):
         members[name] = dfu_bytes() if kind == "wipe-dfu" else name.encode()
     for e in lock["entries"]:
         members[f"tools/{e['package']}"] = dfu_bytes("bootloader", e["sd_req"])
+    for e in rm.load_lock(GDFU_LOCK, "gdfu_lock")["entries"]:
+        members[f"tools/{e['package']}"] = dfu_bytes("bootloader", e["sd_req"])
+    members[rm.GDFU_LICENSE] = b"MIT License"
     members[rm.EM_WEB] = rm.EM_WEB.encode()
     return members
 
@@ -75,10 +79,10 @@ def make_dist(dist, tag=TAG):
     write_bundle(dist, tool_members(), tag)
 
 
-def run(dist, tag=TAG, lock=LOCK, **env):
+def run(dist, tag=TAG, lock=LOCK, gdfu_lock=GDFU_LOCK, **env):
     e = {"PATH": os.environ.get("PATH", ""), "GITHUB_SHA": COMMIT, "EM_OTA_PUBKEY": KEY}
     e.update(env)
-    return subprocess.run([sys.executable, "-I", SCRIPT, dist, tag, lock], env=e,
+    return subprocess.run([sys.executable, "-I", SCRIPT, dist, tag, lock, gdfu_lock], env=e,
                           capture_output=True, text=True, check=False)
 
 
@@ -122,7 +126,9 @@ class Entry(unittest.TestCase):
 class Table(unittest.TestCase):
     def test_paths_unique_and_valid(self):
         paths = ([t[0] for t in rm.table()] + [p for p, _, _ in rm.tool_table()] + [rm.EM_WEB]
-                 + [f"tools/{e['package']}" for e in rm.load_lock(LOCK)["entries"]])
+                 + [f"tools/{e['package']}" for e in rm.load_lock(LOCK)["entries"]]
+                 + [f"tools/{e['package']}" for e in rm.load_lock(GDFU_LOCK, "gdfu_lock")["entries"]]
+                 + [rm.GDFU_LICENSE])
         self.assertEqual(len(paths), len(set(paths)))
         for p in paths:
             self.assertRegex(p, r"^(tools/)?[A-Za-z0-9._-]+$")
@@ -194,7 +200,9 @@ class Main(unittest.TestCase):
         listed = sorted(f["path"] for f in m["files"])
         lock = rm.load_lock(LOCK)
         want = sorted([t[0] for t in rm.table()] + [p for p, _, _ in rm.tool_table()] + [rm.EM_WEB]
-                      + [f"tools/{e['package']}" for e in lock["entries"]])
+                      + [f"tools/{e['package']}" for e in lock["entries"]]
+                      + [f"tools/{e['package']}" for e in rm.load_lock(GDFU_LOCK, "gdfu_lock")["entries"]]
+                      + [rm.GDFU_LICENSE])
         self.assertEqual(listed, want)
         kinds = {f["kind"] for f in m["files"]}
         self.assertTrue({"maint-dfu", "wipe-dfu", "wipe-uf2", "otafix-dfu", "em-web"} <= kinds)
@@ -220,6 +228,53 @@ class Main(unittest.TestCase):
             if f["kind"] == "em-web":
                 self.assertIsNone(f["board"])
                 self.assertIsNone(f["role"])
+
+    def test_gdfu_entries_have_their_own_kind_and_a_band(self):
+        m = json.loads(run(self.dist).stdout)
+        lock = rm.load_lock(GDFU_LOCK, "gdfu_lock")
+        by_path = {f["path"]: f for f in m["files"]}
+        for pin in lock["entries"]:
+            f = by_path[f"tools/{pin['package']}"]
+            self.assertEqual((f["kind"], f["board"], f["role"]), ("gdfu-dfu", pin["board"], None))
+            self.assertEqual(f["dfu"], {"sdReq": [pin["sd_req"]]})
+            self.assertEqual(f["bootloader"], {
+                "name": "GDFU", "version": lock["version"], "boardId": pin["board_id"],
+                "softdevice": pin["softdevice"], "upstreamUrl": pin["url"],
+                "upstreamSha256": pin["sha256"], "replacesBoardIds": pin["replaces_board_ids"],
+                "band": pin["band"]})
+        # Nothing of GDFU is listed as OTAFIX, which a flasher without GDFU would offer.
+        for f in m["files"]:
+            if "gdfu" in f["path"]:
+                self.assertIn(f["kind"], ("gdfu-dfu", "license"))
+        lic = by_path[rm.GDFU_LICENSE]
+        self.assertEqual((lic["kind"], lic["board"], lic["role"]), ("license", None, None))
+        self.assertNotIn("bootloader", lic)
+
+    def test_bundle_missing_gdfu_files_fails(self):
+        for part in ("update-gdfu", "gdfu-LICENSE"):
+            members = tool_members()
+            del members[next(n for n in members if part in n)]
+            write_bundle(self.dist, members)
+            r = run(self.dist)
+            self.assertNotEqual(r.returncode, 0, part)
+            self.assertIn("must hold exactly", r.stderr)
+
+    def test_gdfu_package_for_another_softdevice_fails(self):
+        members = tool_members()
+        name = next(n for n in members if "heltec_t114_915_update-gdfu" in n)
+        members[name] = dfu_bytes("bootloader", 0x0123)  # the lock pins S140 6.1.1 (0xB6)
+        write_bundle(self.dist, members)
+        r = run(self.dist)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("lock pins", r.stderr)
+
+    def test_a_bad_gdfu_lock_fails(self):
+        bad = os.path.join(self.dist, "bad.lock")
+        with open(bad, "w", encoding="utf-8") as f:
+            f.write("{}")
+        r = run(self.dist, gdfu_lock=bad)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("gdfu.lock:", r.stderr)
 
     def test_output_is_deterministic(self):
         a = run(self.dist, SOURCE_DATE_EPOCH="1")
@@ -347,6 +402,68 @@ class Lock(unittest.TestCase):
             f.write("not json")
         with self.assertRaises(SystemExit):
             rm.load_lock(path)
+
+
+class GdfuLock(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        with open(GDFU_LOCK, encoding="utf-8") as f:
+            self.good = json.load(f)
+
+    def load(self, lock):
+        path = os.path.join(self.tmp.name, "gdfu.lock")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(lock, f)
+        return rm.load_lock(path, "gdfu_lock")
+
+    def test_the_checked_in_lock_has_every_board_and_band(self):
+        lock = rm.load_lock(GDFU_LOCK, "gdfu_lock")
+        builds = {(e["file"], e["band"]) for e in lock["entries"]}
+        files = ("xiao_nrf52840", "xiao_nrf52840_sense", "rak3401_1w", "rak4631", "heltec_t114",
+                 "seeed_sensecap_solar")
+        self.assertEqual(builds, {(f, b) for f in files for b in ("433", "868", "915")})
+        self.assertEqual(len(lock["entries"]), 18)
+        self.assertIn("xiao_nrf52840_915_update-gdfu-2026.12.3-em1.zip",
+                      [e["package"] for e in lock["entries"]])
+
+    def refused(self, mutate):
+        lock = json.loads(json.dumps(self.good))
+        mutate(lock)
+        with self.assertRaises(SystemExit) as cm:
+            self.load(lock)
+        self.assertIn("gdfu.lock:", str(cm.exception.code))
+
+    def test_bad_locks_are_refused(self):
+        self.refused(lambda l: l.update(format=2))
+        self.refused(lambda l: l.update(extra=1))
+        self.refused(lambda l: l.update(name="OTAFIX"))
+        self.refused(lambda l: l.update(upstream="https://github.com/someone/gdfu-bootloader"))
+        self.refused(lambda l: l.update(entries=[]))
+        self.refused(lambda l: l.update(entries=l["entries"] * 2))
+        for version in ("2026.12.3", "gdfu-2026.12", "gdfu-2026.12.3-dirty", "gdfu-2026.12.3-em2"):
+            self.refused(lambda l, v=version: l.update(version=v))  # the last: not the URLs'
+        first = lambda **kw: self.refused(lambda l: l["entries"][0].update(**kw))
+        first(file="xiao_nrf52840_ble")
+        first(file=["xiao_nrf52840"])
+        first(board="rak4631")
+        first(board_id="nRF52840-SeeedXiaoSense-v1")
+        first(replaces_board_ids=["WisBlock-RAK4631-Board"])
+        first(softdevice="S140 6.1.1")
+        first(band="900")
+        first(band=433)
+        first(band="868")  # the URL is the 433 one
+        first(gdfu_board=7)
+        first(gdfu_board="6")
+        first(sha256="A" * 64)
+        first(sha256=self.good["entries"][1]["sha256"])
+        first(size=1000)
+        first(size=True)
+        first(extra=1)
+        first(url=self.good["entries"][1]["url"])
+        first(url=self.good["entries"][0]["url"].replace("https://", "http://"))
+        self.refused(lambda l: l["entries"][0].pop("band"))
+        self.refused(lambda l: l["entries"].append(dict(l["entries"][0], sha256="0" * 64)) or l["entries"].pop(1))
 
 
 if __name__ == "__main__":

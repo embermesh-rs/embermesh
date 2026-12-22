@@ -32,6 +32,8 @@ usage: cargo xtask <command>
   verify-manifest --pubkey <64 hex> <file>
   otafix-pack --board <board> --uf2 <update.uf2> --out <package.zip> --version <v>
               --board-id <id> --softdevice <text>
+  gdfu-pack --board <board> --uf2 <update.uf2> --out <package.zip> --version <v>
+            --board-id <id> --softdevice <text> --gdfu-board <n> --band <433|868|915>
 
 menu (also: no command at all, in a terminal) lists the connected boards and asks for the board,
 the role and release or dev, then builds and flashes it. Without --serial, flash, backup, restore
@@ -74,6 +76,8 @@ made with ota-keygen) and writes <file>.sig; verify-manifest checks <file>.sig a
 otafix-pack turns an OTAFIX bootloader updater (`update-*_nosd.uf2`, pinned in .github/otafix.lock)
 into a legacy DFU bootloader package for the web flasher. It checks the UF2, that the image says the
 given version, Board-ID and SoftDevice (which must be the board's), and does not overwrite <package.zip>.
+gdfu-pack does the same for a GDFU updater (pinned in .github/gdfu.lock). In place of the SoftDevice
+string, the image must carry exactly the radio marker of --gdfu-board and --band.
 --dev builds the nRF54L15 `-dev` variant (uart-companion, debug-awake, rtt,
 hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 --target-kib and --fail-kib replace the warn and fail size gates of every image built.
@@ -166,6 +170,8 @@ pub enum Command {
     VerifyManifest(VerifyManifestArgs),
     /// Package an OTAFIX bootloader updater as a DFU zip.
     OtafixPack(OtafixPackArgs),
+    /// Package a GDFU bootloader updater as a DFU zip.
+    GdfuPack(GdfuPackArgs),
     /// Print usage.
     Help,
 }
@@ -216,6 +222,17 @@ pub struct OtafixPackArgs {
     pub board_id: String,
     /// The SoftDevice the build is for (`S140 6.1.1`).
     pub softdevice: String,
+}
+
+/// Arguments of `gdfu-pack`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GdfuPackArgs {
+    /// What `otafix-pack` takes too.
+    pub package: OtafixPackArgs,
+    /// The GDFU board number in the radio marker.
+    pub gdfu_board: u8,
+    /// The radio band of the build.
+    pub band: crate::gdfu::Band,
 }
 
 /// Arguments of `verify-manifest`.
@@ -412,6 +429,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         "sign-manifest" => parse_sign_manifest(it),
         "verify-manifest" => parse_verify_manifest(it),
         "otafix-pack" => parse_otafix_pack(it),
+        "gdfu-pack" => parse_gdfu_pack(it),
         other => Err(format!("unknown command `{other}`")),
     }
 }
@@ -500,6 +518,48 @@ fn parse_verify_manifest(mut it: impl Iterator<Item = String>) -> Result<Command
     match (file, pubkey) {
         (Some(file), Some(pubkey)) => {
             Ok(Command::VerifyManifest(VerifyManifestArgs { file, pubkey }))
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn parse_gdfu_pack(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
+    const USAGE: &str = "usage: gdfu-pack --board <board> --uf2 <file> --out <zip> --version <v> \
+                         --board-id <id> --softdevice <text> --gdfu-board <n> --band <433|868|915>";
+    let (mut gdfu_board, mut band) = (None, None);
+    let mut rest = Vec::new();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--gdfu-board" => {
+                let v = it.next().ok_or("--gdfu-board needs a value")?;
+                let n = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("`{v}` is not a GDFU board number"))?;
+                if gdfu_board.replace(n).is_some() {
+                    return Err("--gdfu-board given twice".into());
+                }
+            }
+            "--band" => {
+                let v = it.next().ok_or("--band needs a value")?;
+                let b = crate::gdfu::Band::parse(&v).ok_or(format!("unknown band `{v}`"))?;
+                if band.replace(b).is_some() {
+                    return Err("--band given twice".into());
+                }
+            }
+            // An option of `otafix-pack`, with its value.
+            _ => {
+                rest.push(a);
+                rest.extend(it.next());
+            }
+        }
+    }
+    match (gdfu_board, band, parse_otafix_pack(rest.into_iter())) {
+        (Some(gdfu_board), Some(band), Ok(Command::OtafixPack(package))) => {
+            Ok(Command::GdfuPack(GdfuPackArgs {
+                package,
+                gdfu_board,
+                band,
+            }))
         }
         _ => Err(USAGE.into()),
     }
@@ -2011,6 +2071,41 @@ mod tests {
             "otafix-pack --board t1 --uf2 u --out o --version v --board-id i --softdevice s extra",
         ] {
             assert!(p(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn gdfu_pack_command() {
+        let base = "gdfu-pack --board t114 --uf2 u.uf2 --out o.zip --version gdfu-1.2.3 \
+                    --board-id X --softdevice s140";
+        assert_eq!(
+            p(&format!("{base} --gdfu-board 1 --band 915")),
+            Ok(Command::GdfuPack(GdfuPackArgs {
+                package: OtafixPackArgs {
+                    board: Board::HeltecT114,
+                    uf2: "u.uf2".into(),
+                    out: "o.zip".into(),
+                    version: "gdfu-1.2.3".into(),
+                    board_id: "X".into(),
+                    softdevice: "s140".into(),
+                },
+                gdfu_board: 1,
+                band: crate::gdfu::Band::B915,
+            }))
+        );
+        for tail in [
+            "",
+            "--gdfu-board 1",
+            "--band 915",
+            "--gdfu-board 1 --band 900",
+            "--gdfu-board 256 --band 915",
+            "--gdfu-board x --band 915",
+            "--gdfu-board 1 --gdfu-board 1 --band 915",
+            "--gdfu-board 1 --band 915 --band 915",
+            "--gdfu-board 1 --band 915 extra",
+            "--gdfu-board 1 --band",
+        ] {
+            assert!(p(&format!("{base} {tail}")).is_err(), "{tail}");
         }
     }
 

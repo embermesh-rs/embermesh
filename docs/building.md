@@ -347,7 +347,10 @@ stops before the bootloader and no drive appears: it did not finish. `build <boa
 `<board>_WIPE-identity-and-contacts.uf2`. `cargo xtask flash` refuses it: the web flasher puts it on
 a node after a backup. Both tool images, and the OTAFIX bootloader updaters pinned in
 `.github/otafix.lock` (fetched, sha256-checked and repackaged by `.github/scripts/otafix.sh` with
-`cargo xtask otafix-pack`), are published only inside `embermesh-tools-<tag>.tar.gz`.
+`cargo xtask otafix-pack`), are published only inside `embermesh-tools-<tag>.tar.gz`. So are the
+GDFU updaters pinned in `.github/gdfu.lock` (`.github/scripts/gdfu.sh` and `cargo xtask gdfu-pack`,
+which also checks the radio marker of the board and band) and GDFU's licence,
+`.github/gdfu-LICENSE.txt`.
 
 `flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
 1200-baud touch, waits for its UF2 drive (`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`), checks
