@@ -181,7 +181,8 @@ impl<A> ZcConfigSource for RoomMesh<A> {
     fn zc_config(&self) -> ZcPolicyConfig {
         ZcPolicyConfig::from_prefs(&self.prefs, None)
     }
-    // Half the pool: a room pushes posts to every client, and repeating is off by default.
+    // Half the pool: a room pushes posts to every client, and repeats nothing for others. Its only
+    // forwards are the `flood.retry` resends of its own packets.
     fn forward_reserve(&self, pool: usize) -> usize {
         pool / 2
     }
@@ -582,7 +583,9 @@ impl<A: UplinkHook> RoomMesh<A> {
 
     /// Whether a text from this node to `to` is still in the send queue. Pushes are encrypted, so
     /// a CLI reply to that client, or a text to one with the same first key byte, counts too: the
-    /// push then only waits for that packet to leave as well.
+    /// push then only waits for that packet to leave as well. So does a `flood.retry` resend, which
+    /// is queued as a forward but is a copy of the push. Texts of others are never in the queue: a
+    /// room does not repeat them (`allow_packet_forward`).
     fn text_queued_for(ctx: &MeshCtx<'_>, to: &Identity) -> bool {
         let addr = [to.pub_key[0], ctx.self_id().identity().pub_key[0]];
         (0..ctx.outbound_total())
