@@ -1661,7 +1661,7 @@ fn wifi_keyexport_opens_the_key_export_only() {
     let r = n.one(b"\x42set wifi.keyexport 1");
     assert!(
         r[1..].starts_with(b"> wifi.keyexport is now 1. Warning: ")
-            && r.ends_with(b"Saved network: (not set)"),
+            && r.ends_with(b"Network: (not set)"),
         "the whole warning fits the frame"
     );
     let want = n.one(&[CMD_EXPORT_PRIVATE_KEY]);
@@ -1711,7 +1711,7 @@ fn wifi_keyexport_opens_the_key_export_only() {
     assert_eq!(n.one(&[CMD_EXPORT_PRIVATE_KEY]), [RESP_CODE_DISABLED]);
 }
 
-/// `wifi.keyexport`'s replies: exactly 0 or 1, and the saved network named when it goes on.
+/// `wifi.keyexport`'s replies: exactly 0 or 1, and the network named when it goes on.
 #[test]
 fn wifi_keyexport_replies() {
     let mut n = wifi_node(47);
@@ -1747,26 +1747,93 @@ fn wifi_keyexport_replies() {
     ] {
         assert_eq!(run(c).2, 0, "`{c}`");
     }
-    run("set wifi.clear");
+    let _ = run;
+    // As after a reboot, each time the network differs.
+    let mut n = wifi_node(47);
+    let mut run = |line: &str, ssid: &[u8]| {
+        n.role.wifi_staged = false;
+        let p = &mut n.role.h().prefs.wifi_ssid;
+        p.fill(0);
+        p[..ssid.len()].copy_from_slice(ssid);
+        let mut sys = n.rig.sys();
+        let mut fx = Effects::NONE;
+        let source = CliSource::App;
+        let r = n
+            .role
+            .run_cli(line.as_bytes(), 0, source, &mut sys, &mut fx);
+        let on = n.role.prefs().wifi_key_export;
+        let text = std::string::String::from(r.as_str());
+        (text, fx.save.contains(SaveMask::PREFS), on)
+    };
     let warning = "> wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can \
-                   copy the private key. Saved network: ";
-    let (r, saved, on) = run("set wifi.keyexport 1");
+                   copy the private key. Network: ";
+    let (r, saved, on) = run("set wifi.keyexport 1", b"");
     assert_eq!(
         (r, saved, on),
         (std::format!("{warning}(not set)"), true, 1)
     );
-    assert_eq!(run("01|get wifi.keyexport").0, "01|> 1");
+    assert_eq!(run("01|get wifi.keyexport", b"").0, "01|> 1");
     let ssid = "N".repeat(32);
-    run(&std::format!("set wifi.ssid {ssid}"));
-    let r = run("set wifi.keyexport 1").0;
+    let r = run("set wifi.keyexport 1", ssid.as_bytes()).0;
     assert_eq!(r, std::format!("{warning}{ssid}"));
     assert!(r.len() <= 150, "one v-contact message");
-    let (r, saved, on) = run("set wifi.keyexport 0");
+    let (r, saved, on) = run("set wifi.keyexport 0", b"");
     assert_eq!(
         (r.as_str(), saved, on),
         ("> wifi.keyexport is now 0", true, 0)
     );
-    assert_eq!(run("get wifi.keyexport").0, "> 0");
+    assert_eq!(run("get wifi.keyexport", b"").0, "> 0");
+}
+
+/// After any `wifi.*` change, whoever made it, `wifi.keyexport` cannot go on until the reboot:
+/// the node is still on its old network, where the key would open at once. Off always works.
+#[test]
+fn wifi_keyexport_waits_for_the_reboot_after_a_network_change() {
+    const REFUSED: &str = "Err - WiFi settings changed, reboot first";
+    let run = |n: &mut Node, line: &str, source, untrusted| {
+        n.role.rx_untrusted = untrusted;
+        let mut sys = n.rig.sys();
+        let mut fx = Effects::NONE;
+        let r = n
+            .role
+            .run_cli(line.as_bytes(), T0_RTC, source, &mut sys, &mut fx);
+        n.role.rx_untrusted = false;
+        std::string::String::from(r.as_str())
+    };
+    for line in [
+        "set wifi.ssid Home",
+        "set wifi.pwd 12345678",
+        "set wifi.enabled 1",
+        "set wifi.clear",
+    ] {
+        for (source, untrusted) in [
+            (CliSource::Console, false),
+            (CliSource::App, false),
+            (CliSource::App, true),
+            (CliSource::Remote, false),
+        ] {
+            let mut n = wifi_node(48);
+            // Reading a setting, or changing another one, does not count.
+            run(&mut n, "get wifi.ssid", source, untrusted);
+            run(&mut n, "set wifi.keyexport 1", CliSource::App, false);
+            assert_eq!(n.role.prefs().wifi_key_export, 1, "`{line}`");
+            run(&mut n, "set wifi.keyexport 0", CliSource::App, false);
+            assert_eq!(n.role.prefs().wifi_key_export, 0, "`{line}`");
+
+            run(&mut n, line, source, untrusted);
+            for by in [CliSource::App, CliSource::Console] {
+                let r = run(&mut n, "set wifi.keyexport 1", by, false);
+                assert_eq!(r, REFUSED, "`{line}`");
+                assert_eq!(n.role.prefs().wifi_key_export, 0, "`{line}`");
+            }
+            n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+            assert_eq!(n.one(&[CMD_EXPORT_PRIVATE_KEY]), [RESP_CODE_DISABLED]);
+            n.rig.link.trust = crate::link::LinkTrust::Trusted;
+            n.role.h().prefs.wifi_key_export = 1;
+            run(&mut n, "set wifi.keyexport 0", CliSource::App, false);
+            assert_eq!(n.role.prefs().wifi_key_export, 0, "`{line}`");
+        }
+    }
 }
 
 /// An image without companion WiFi does not know the setting.

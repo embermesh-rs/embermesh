@@ -68,7 +68,7 @@ Then, in the app, add a connection by network address: the IP address from `get 
 | `get wifi.enabled` | `> 1` or `> 0` |
 | `set wifi.enabled 0` | WiFi stays off at the next boot, even with an SSID set |
 | `get wifi.keyexport` | `> 1` or `> 0` (the default): whether an app connected over WiFi may export the node's private key |
-| `set wifi.keyexport 1` | Allows it, at once, with no reboot. Read [Apps that need the private key](#apps-that-need-the-private-key) first. Works from the USB console and from the app's CLI over USB or Bluetooth. Over WiFi: `Err - not available over WiFi`. Never from a remote contact |
+| `set wifi.keyexport 1` | Allows it, at once, with no reboot. After a WiFi setting changed: `Err - WiFi settings changed, reboot first`. Read [Apps that need the private key](#apps-that-need-the-private-key) first. Works from the USB console and from the app's CLI over USB or Bluetooth. Over WiFi: `Err - not available over WiFi`. Never from a remote contact |
 | `set wifi.keyexport 0` | Refuses it again, at once |
 | `set wifi.clear` | Clears the SSID and the password (`> wifi config cleared (reboot to apply)`) |
 | `get wifi.pwd` | The password, over USB and Bluetooth only. Over WiFi: `> Err - not available over WiFi`. Never to a remote contact |
@@ -90,11 +90,15 @@ To allow it over WiFi, type this in the USB console, or in the app's CLI over US
 
 ```
 set wifi.keyexport 1
-  -> > wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the private key. Saved network: <your network name>
+  -> > wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the private key. Network: <your network name>
 ```
 
-"Saved network" is the network the node joins at its next reboot. If it is not yours, someone changed
-it: turn the setting off, and set `wifi.ssid` and `wifi.pwd` again.
+"Network" is the network the node is set to use since its last reboot. If it is not yours, turn the
+setting off at once.
+
+If a WiFi setting changed since the last reboot, by you or by anyone else, the node refuses with
+`Err - WiFi settings changed, reboot first`. It is still on its old network until the reboot, and the
+key would open there. Check `get wifi.ssid`, reboot, then turn the setting on.
 
 It works at once, with no reboot. Then connect the app again, or have it ask for the key again.
 
