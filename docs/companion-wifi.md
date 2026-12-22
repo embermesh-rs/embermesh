@@ -90,8 +90,11 @@ To allow it over WiFi, type this in the USB console, or in the app's CLI over US
 
 ```
 set wifi.keyexport 1
-  -> > wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the private key
+  -> > wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the private key. Saved network: <your network name>
 ```
+
+"Saved network" is the network the node joins at its next reboot. If it is not yours, someone changed
+it: turn the setting off, and set `wifi.ssid` and `wifi.pwd` again.
 
 It works at once, with no reboot. Then connect the app again, or have it ask for the key again.
 
@@ -103,7 +106,9 @@ Know the risk before you turn it on:
   servers. Turning the setting off does not take back a key that was copied.
 - The key crosses the network unencrypted, so someone who can watch the traffic can copy it too.
 
-Turn it off when you do not need it any more: `set wifi.keyexport 0`.
+Turn it off when you do not need it any more: `set wifi.keyexport 0`. The node refuses the export at
+once and then saves the setting, as it does every setting. If it loses power before the save succeeds,
+the setting is on again after the restart: check with `get wifi.keyexport`.
 
 If you think someone copied the key, a new identity alone is not enough, because it protects only
 what comes after it:
@@ -115,7 +120,7 @@ what comes after it:
 4. Tell your contacts to delete the old contact.
 
 The node turns the setting off by itself when a remote contact, or an app connected over WiFi, changes
-`wifi.ssid`, `wifi.pwd` or `wifi.enabled`. Otherwise they could move the node to a network of their
+`wifi.ssid`, `wifi.pwd` or `wifi.enabled`, or runs `set wifi.clear`. Otherwise they could move the node to a network of their
 choice and copy the key there. The reply does not mention it. Your own changes over USB or Bluetooth
 keep the setting as it is.
 
