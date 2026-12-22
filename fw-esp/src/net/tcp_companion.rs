@@ -18,16 +18,23 @@
 
 /// The socket's receive buffer.
 pub const TCP_RX_BUF: usize = 1024;
-/// The socket's transmit buffer (a few whole frames).
-pub const TCP_TX_BUF: usize = 2048;
+/// The socket's transmit buffer: also the most data that can wait for the client's
+/// acknowledgement, so it sets how fast the contact dump goes. With modem sleep an acknowledgement
+/// can take until a later beacon, a few hundred milliseconds. A full dump (350 contacts) is
+/// 53 KB, and a common client library gives up 10 seconds after it asked: 2 KB, less than two
+/// segments, was too slow for that.
+pub const TCP_TX_BUF: usize = 8192;
 /// Seconds between keep-alive probes on an idle connection.
 pub const KEEPALIVE_S: u64 = 10;
 /// Seconds without anything from the client (keep-alive answers count) before the connection
 /// is dropped.
 pub const IDLE_TIMEOUT_S: u64 = 30;
 /// The longest a frame may wait for room in the socket, and the longest the frame queue to the
-/// client may stay full, before the client is closed (ZephCore's `TX_SEND_TIMEOUT`).
-pub const SEND_STALL_MS: u64 = 2000;
+/// client may stay full, before the client is closed. ZephCore's `TX_SEND_TIMEOUT` is 2 seconds.
+/// Here lost packets alone can take longer: the TCP stack sends again after 1, 2 and then 4
+/// seconds, and 2 seconds closed clients that were reading. Only this client waits: Bluetooth and
+/// USB go on.
+pub const SEND_STALL_MS: u64 = 10_000;
 /// How often the queue to the client is looked at for [`SEND_STALL_MS`].
 pub const STALL_POLL_MS: u64 = 250;
 
