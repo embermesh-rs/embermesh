@@ -69,7 +69,7 @@ pub const LOCAL_REPLY_MAX: usize = 255;
 pub const WIFI_PWD_REFUSED: &str = "> Err - not available over WiFi";
 
 /// The companion's reply to a CLI command it refuses from the app over TCP (WiFi), which has no
-/// authentication (`set find.allow`).
+/// authentication (`set find.allow`, `set wifi.keyexport`, `erase`).
 pub const REFUSED_OVER_WIFI: &str = "Err - not available over WiFi";
 
 /// One command in flight.

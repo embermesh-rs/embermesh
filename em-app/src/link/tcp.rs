@@ -216,7 +216,9 @@ impl TcpShared {
 /// when it is the one that asked. When [`TcpShared::tx`] is full the frame is dropped for this
 /// link only and counted; the socket task closes a client whose queue stays full.
 /// It is untrusted: frames from it are [`LinkTrust::Untrusted`], and frames that carry a secret
-/// ([`CompanionLink::try_send_trusted`]) never go to it.
+/// ([`CompanionLink::try_send_trusted`]) never go to it. The one exception is the private key,
+/// which the companion sends as a private reply ([`CompanionLink::try_send_private`]) when this
+/// client asks for it and the owner turned `wifi.keyexport` on.
 #[derive(Clone, Copy)]
 pub struct TcpLink(pub &'static TcpShared);
 
@@ -247,7 +249,7 @@ impl CompanionLink for TcpLink {
         Ok(())
     }
 
-    /// A frame with a secret never goes to a TCP client: dropped.
+    /// A frame for trusted links only never goes to a TCP client: dropped.
     fn try_send_trusted(&mut self, _frame: &[u8]) -> Result<(), LinkBusy> {
         Ok(())
     }
