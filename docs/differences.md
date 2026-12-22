@@ -1061,7 +1061,7 @@ What differs from ZephCore:
   remote contact with the remote-CLI permission may run (upstream allows it); it gets
   `Unknown command`. This holds on every companion with WiFi.
 - **A slow TCP client does not hold up Bluetooth and USB.** Replies that find the TCP queue full
-  are dropped for TCP only, and a queue that stays full for 2 seconds closes the client. In
+  are dropped for TCP only (the contact dump waits for room instead, so none of it is lost), and a queue that stays full for 2 seconds closes the client. In
   ZephCore a stuck send closes the client after 2 seconds as well.
 - **One client at a time, with a keep-alive.** As in ZephCore, a second client is refused while one
   is connected. EmberMesh also sends a keep-alive every 10 seconds and drops a client silent for
