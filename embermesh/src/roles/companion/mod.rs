@@ -841,7 +841,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         use handler::contact_frame;
         use meshcore::advert::ADV_TYPE_NONE;
         use meshcore::companion::{ContactFrame, EndOfContacts, RESP_CODE_CONTACT};
-        while self.iter.active && link.is_connected() && !link.is_write_busy() {
+        while self.iter.active && link.is_connected() && link.has_dump_room() {
             let it = self.iter;
             if it.idx < it.num {
                 let frame = self
@@ -1564,8 +1564,8 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
         let prefs = &mut self.zc.inner_mut().handler_mut().prefs;
         *prefs = NodePrefs::companion(&cfg.build);
         let prefs_load = store.load_prefs(prefs).await?;
-        let configured = store.radio_configured(&prefs_load).await;
-        self.tx.boot(configured);
+        self.tx.boot(store.radio_preset(&prefs_load).await);
+        let configured = self.tx.is_configured();
         if !configured {
             sys.console.write(TxGate::BOOT_WARNING.as_bytes());
         }
@@ -2105,7 +2105,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
 
 impl<R: Radio, const C: usize, const CH: usize, S: Storage> Persist<S> for CompanionRole<R, C, CH> {
     async fn save(&mut self, mask: SaveMask, storage: &mut S) -> Result<(), SaveFailed> {
-        let mut store = CompanionStore::new(&mut *storage, self.cfg.get().build);
+        let mut store = CompanionStore::new(&mut *storage, self.cfg.get().build)
+            .with_radio_unset(self.tx.is_unset());
         let mut failed = SaveMask::NONE;
         let mut first: Option<StoreError> = None;
         let mut note = |bit: SaveMask, r: Result<(), StoreError>| {

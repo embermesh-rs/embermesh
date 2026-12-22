@@ -1334,7 +1334,12 @@ where
     // Repeated unclean boots: the fault console instead of the mesh.
     if em_app::fault::should_enter_fault_console(reset.consecutive_panics()) {
         if let Some(hw) = wired_hw {
-            wired::start(spawner, hw, UsbMode::Console);
+            wired::start(
+                spawner,
+                hw,
+                UsbMode::Console,
+                Ro::KIND == RoleKind::Companion,
+            );
         }
         fault_console(wdt::start(timg1), layout_ok, false).await;
     }
@@ -1342,7 +1347,12 @@ where
     // (3) The wired link in the role's mode. The watchdog runs from here on: the boot steps feed
     // it until the board task takes it over, gated on the mesh loop.
     if let Some(hw) = wired_hw {
-        wired::start(spawner, hw, link_mode(kind));
+        wired::start(
+            spawner,
+            hw,
+            link_mode(kind),
+            Ro::KIND == RoleKind::Companion,
+        );
     }
     let mut dog = wdt::start(timg1);
     // `fault-test` (bench only): panic until the fault console runs, to test it on hardware.

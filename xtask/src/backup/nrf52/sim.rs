@@ -148,6 +148,7 @@ impl Sim {
             // The OTAFIX builds' UF2 product name and Board-ID. Not seen on hardware.
             Board::SeeedWioTrackerL1 => ("Seeed TRACKER L1", "TRACKER L1"),
             Board::RakWismeshTag => ("WisMesh Tag", "WisMesh-Tag"),
+            Board::ElecrowThinkNodeM3 => ("ELECROW ThinkNode-M3", "nRF52840-ThinkNode-M3-v1"),
             Board::Xiao54
             | Board::Xiao54Lr2021
             | Board::XiaoEsp32s3

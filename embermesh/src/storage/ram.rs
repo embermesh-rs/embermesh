@@ -40,6 +40,10 @@ pub struct RamStorage<const FILES: usize = 12, const CAP: usize = 6144> {
     staging: [u8; CAP],
     /// Fail the next `n` calls of [`Storage::write_atomic`] with [`StoreError::Io`].
     pub fail_writes: u32,
+    /// Fail every [`Storage::write_atomic`] to this path with [`StoreError::Io`].
+    pub fail_path: Option<&'static str>,
+    /// Asking for this file's length fails.
+    pub fail_len: Option<&'static str>,
     /// Fail every [`Storage::read`] with [`StoreError::Io`] while set.
     pub fail_reads: bool,
     /// Make the next [`Storage::write_in_place`] fail with [`StoreError::Io`] after this many
@@ -88,6 +92,8 @@ impl<const FILES: usize, const CAP: usize> RamStorage<FILES, CAP> {
             slots: [Slot::<CAP>::EMPTY; FILES],
             staging: [0; CAP],
             fail_writes: 0,
+            fail_path: None,
+            fail_len: None,
             fail_reads: false,
             fail_in_place_after: None,
             writes: 0,
@@ -165,6 +171,9 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
     }
 
     async fn len(&mut self, path: &str) -> Result<u32, StoreError> {
+        if self.fail_len == Some(path) {
+            return Err(StoreError::Io);
+        }
         let idx = self.find(path).ok_or(StoreError::NotFound)?;
         u32::try_from(self.slots[idx].len).map_err(|_| StoreError::Io)
     }
@@ -179,6 +188,9 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
         }
         if self.fail_writes > 0 {
             self.fail_writes -= 1;
+            return Err(StoreError::Io);
+        }
+        if self.fail_path == Some(path) {
             return Err(StoreError::Io);
         }
         if path.is_empty() || path.len() > RAM_PATH_MAX {

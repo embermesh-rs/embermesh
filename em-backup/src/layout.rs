@@ -137,6 +137,8 @@ pub const T114_FILES: &[FileSpec] = T1_FILES;
 pub const WIO_TRACKER_L1_FILES: &[FileSpec] = XIAO52_FILES;
 /// Files of the RAK WisMesh Tag: the RAK4631's (S140 v6 base 0x26000, no external flash).
 pub const WISMESH_TAG_FILES: &[FileSpec] = RAK4631_FILES;
+/// Files of the Elecrow ThinkNode M3: the RAK4631's (S140 v6 base 0x26000, no external flash).
+pub const THINKNODE_M3_FILES: &[FileSpec] = RAK4631_FILES;
 /// Files of the LilyGo T-Echo.
 pub const TECHO_FILES: &[FileSpec] = &[
     spec("lfs.bin", Space::Flash, LFS52, LFS52_LEN),
@@ -182,7 +184,7 @@ pub const STATION_G2_FILES: &[FileSpec] = RAK3112_FILES;
 pub const LILYGO_TBEAM_SUPREME_FILES: &[FileSpec] = HELTEC_V3_FILES;
 
 /// Every board, in the order of `xtask`'s `Board::ALL`.
-pub static LAYOUTS: [Layout; 22] = [
+pub static LAYOUTS: [Layout; 23] = [
     Layout {
         board: "xiao-nrf52840",
         chip: NRF52840,
@@ -293,6 +295,11 @@ pub static LAYOUTS: [Layout; 22] = [
         chip: ESP32S3,
         files: LILYGO_TBEAM_SUPREME_FILES,
     },
+    Layout {
+        board: "elecrow-thinknode-m3",
+        chip: NRF52840,
+        files: THINKNODE_M3_FILES,
+    },
 ];
 
 /// The layout of the board called `name`, if there is one.
@@ -376,6 +383,13 @@ mod tests {
         assert!(layout("rak-wismesh-tag").unwrap().file("ext.bin").is_none());
         assert!(layout("wio-l1").is_none());
         assert!(layout("wismesh-tag").is_none());
+        // The ThinkNode M3 has the RAK4631's layout.
+        assert_eq!(
+            layout("elecrow-thinknode-m3").unwrap().files,
+            layout("rak4631").unwrap().files
+        );
+        assert_eq!(app_window("elecrow-thinknode-m3").unwrap().addr, 0x26000);
+        assert!(layout("m3").is_none());
         // The Heltec V3 has its own windows (ZephCore's V3 map), the V4 and V4-R8 the RAK3112's
         // partition table.
         let v3 = layout("heltec-v3").unwrap();

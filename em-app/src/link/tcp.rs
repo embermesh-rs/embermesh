@@ -25,6 +25,9 @@ pub const SYNC_TO_APP: u8 = b'>';
 pub const HEADER_LEN: usize = 3;
 /// Frames queued towards the app (ZephCore `TCP_QUEUE_SIZE`).
 pub const TX_FRAMES: usize = 8;
+/// Queue slots towards the app that the contact dump leaves free, for the pushes and replies
+/// sent meanwhile. It also keeps the queue from staying full, which closes the client.
+const DUMP_SPARE: usize = 2;
 /// Frames queued from the app.
 pub const RX_FRAMES: usize = 4;
 
@@ -188,6 +191,16 @@ impl TcpShared {
         }
     }
 
+    /// Socket side: the next frame for the client. Wakes the mesh loop when half of the queue is
+    /// free again, so that a waiting contact dump goes on.
+    pub async fn next_tx(&self) -> Frame {
+        let f = self.tx.receive().await;
+        if self.tx.len() == TX_FRAMES / 2 {
+            crate::MESH.raise(embermesh::role::MeshEvent::LINK_RX);
+        }
+        f
+    }
+
     /// Whether a client is connected.
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
@@ -214,7 +227,8 @@ impl TcpShared {
 ///
 /// It is never write-busy: a client that stops reading must not hold up Bluetooth and USB, even
 /// when it is the one that asked. When [`TcpShared::tx`] is full the frame is dropped for this
-/// link only and counted; the socket task closes a client whose queue stays full.
+/// link only and counted; the socket task closes a client whose queue stays full. The contact
+/// dump waits for room instead ([`CompanionLink::has_dump_room`]), which holds up nothing else.
 /// It is untrusted: frames from it are [`LinkTrust::Untrusted`], and frames that carry a secret
 /// ([`CompanionLink::try_send_trusted`]) never go to it. The one exception is the private key,
 /// which the companion sends as a private reply ([`CompanionLink::try_send_private`]) when this
@@ -229,6 +243,11 @@ impl CompanionLink for TcpLink {
 
     fn is_write_busy(&self) -> bool {
         false
+    }
+
+    /// Room in the queue beyond [`DUMP_SPARE`].
+    fn has_dump_room(&self) -> bool {
+        self.0.tx.free_capacity() > DUMP_SPARE
     }
 
     /// Not connected: `Ok`, the frame is dropped. Queue full: `Ok`, the frame is dropped and
@@ -469,6 +488,28 @@ mod tests {
         // An empty frame writes nothing.
         assert_eq!(l.try_send(&[]), Ok(()));
         assert!(s.tx.is_empty());
+    }
+
+    #[test]
+    fn the_contact_dump_leaves_room_for_other_frames() {
+        let s = shared();
+        s.on_connect();
+        // Through a nested fan-out, as on the board, once the TCP app asked.
+        let other = TcpLink(shared());
+        let mut m = MultiLink::new(other, TcpLink(s));
+        s.rx.try_send(fr(4)).unwrap();
+        assert!(m.try_recv().is_some());
+        let mut n = 0;
+        while m.has_dump_room() {
+            m.try_send_private(&[3]).unwrap();
+            n += 1;
+        }
+        assert_eq!(n, TX_FRAMES - DUMP_SPARE);
+        assert!(!m.is_write_busy(), "other replies and pushes still go");
+        for _ in 0..DUMP_SPARE {
+            m.try_send(&[0x83]).unwrap();
+        }
+        assert_eq!(s.dropped(), 0);
     }
 
     #[test]

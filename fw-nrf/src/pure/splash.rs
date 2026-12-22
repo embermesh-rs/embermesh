@@ -116,7 +116,13 @@ mod tests {
     use super::*;
 
     /// The bounding box (x0, y0, x1, y1 exclusive) of lit pixels in the rectangle, if any.
-    fn bbox(fb: &FrameBuf, x0: usize, y0: usize, x1: usize, y1: usize) -> Option<(usize, usize, usize, usize)> {
+    fn bbox(
+        fb: &FrameBuf,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+    ) -> Option<(usize, usize, usize, usize)> {
         let mut b: Option<(usize, usize, usize, usize)> = None;
         for y in y0..y1.min(HEIGHT) {
             for x in x0..x1.min(WIDTH) {
@@ -176,9 +182,17 @@ mod tests {
         // Draw each forbidden string where the old layout put it and check none of them is there.
         let fb = drawn("Ember");
         let old: &[(usize, usize, &str, usize)] = if BISTABLE {
-            &[(6, 156, "Role: ", 2), (6 + 72, 156, "Companion", 2), (6, 190, "LilyGo T-Echo", 1)]
+            &[
+                (6, 156, "Role: ", 2),
+                (6 + 72, 156, "Companion", 2),
+                (6, 190, "LilyGo T-Echo", 1),
+            ]
         } else {
-            &[(TX, 38, "Role: ", 1), (TX + 36, 38, "Companion", 1), (2, 68, "Heltec Mesh Node T1", 1)]
+            &[
+                (TX, 38, "Role: ", 1),
+                (TX + 36, 38, "Companion", 1),
+                (2, 68, "Heltec Mesh Node T1", 1),
+            ]
         };
         for &(x, y, s, sc) in old {
             let probe = only_text(x, y, s, sc);
@@ -292,8 +306,16 @@ mod tests {
     }
 
     fn unpack565(p: u16) -> [u8; 3] {
-        let (r, g, b) = (u32::from(p >> 11), u32::from(p >> 5 & 63), u32::from(p & 31));
-        [(r * 255 / 31) as u8, (g * 255 / 63) as u8, (b * 255 / 31) as u8]
+        let (r, g, b) = (
+            u32::from(p >> 11),
+            u32::from(p >> 5 & 63),
+            u32::from(p & 31),
+        );
+        [
+            (r * 255 / 31) as u8,
+            (g * 255 / 63) as u8,
+            (b * 255 / 31) as u8,
+        ]
     }
 
     /// A minimal 8-bit RGB PNG (stored deflate blocks), enlarged 4x for viewing.
@@ -341,7 +363,11 @@ mod tests {
         for &b in &out[start..] {
             crc ^= u32::from(b);
             for _ in 0..8 {
-                crc = if crc & 1 != 0 { crc >> 1 ^ 0xEDB8_8320 } else { crc >> 1 };
+                crc = if crc & 1 != 0 {
+                    crc >> 1 ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
             }
         }
         out.extend_from_slice(&(!crc).to_be_bytes());

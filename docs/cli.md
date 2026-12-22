@@ -16,6 +16,7 @@ Markers used on this page:
 | Path | Roles | Notes |
 |---|---|---|
 | USB serial console | repeater, room server, sensor, observer (its own commands: see [Observer](#observer)) | Open the port and press Enter. Printable text before a companion session starts goes to the CLI. nRF54L15: UART console on the board's USB-serial bridge, 115200 8N1. ESP32-S3: the chip's USB-Serial-JTAG port; output is dropped while no program reads it. |
+| USB serial console of a companion | companion (nRF54L15: `-dev` images only) | The port carries the app's messages too. Type a command and press Enter: there is no prompt, and an empty line shows nothing. A pause of more than 2 seconds in a line drops what you typed. After an app used the port: nRF52840, close the app and open the port again; ESP32-S3 and nRF54L15, close the app and wait 2 seconds before you type **(EM)** (a first command pasted with its line end is ignored: press Enter yourself). Only one program can use the port at a time. |
 | Companion app, "CLI" | companion | Also over USB or the nRF54L15 UART in `-dev` images. |
 | Remote, over the mesh | repeater, room server, sensor: admins only. Companion: contacts with the remote-CLI permission, and only the commands upstream MeshCore's companion has. | See [Local and remote](#local-and-remote). |
 | KISS | KISS | No text CLI. The port carries raw KISS frames. |
@@ -124,10 +125,10 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | Command | Reply or effect |
 |---|---|
 | `get radio` | `> <freq>,<bw>,<sf>,<cr>` (the saved preset, in the form `set radio` takes) |
-| `get radio.active` | **(EM)** `> <freq>,<bw>,<sf>,<cr> tx=<dBm> tx_enabled=<0\|1> (<open\|not configured\|pending reboot>) tx_blocked=<n> pkt_status_retries=<n> rssi_zero=<n> dc:<on\|off\|fallback\|forced-off>`. `tx_blocked` counts frames refused by the transmit guard. `dc:` is the RX duty-cycle state |
-| `set radio <freq>,<bw>,<sf>,<cr>` | Comma-separated, no spaces. freq 150-2500 MHz, bw a LoRa bandwidth (7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250, 500 kHz; an LR2021 has 31.25 and up, plus 203, 406, 812 and 1000), sf 5-12, cr 5-8, or `default`. `OK - reboot to apply`, or `OK - reboot to apply (CAD reset)` when freq, bw or sf changed. On error: `Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default`. **(EM: the first set of a preset on a fresh node also opens transmit, after the reboot)** |
-| `tempradio <freq>,<bw>,<sf>,<cr>,<mins>` | Run a preset for `<mins>` minutes, then go back. Does not change saved prefs. `<mins>` is 1 to 35000. `OK - temp params for <mins> mins`, or `Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000` (`7-1000` on an LR2021) |
-| `get freq`, `set freq <mhz>` | Frequency alone. `set freq` is local only, 150-2500, reboot to apply |
+| `get radio.active` | **(EM)** `> <freq>,<bw>,<sf>,<cr> tx=<dBm> tx_enabled=<0\|1> (<open\|not configured\|pending reboot\|settings not applied>) tx_blocked=<n> pkt_status_retries=<n> rssi_zero=<n> dc:<on\|off\|fallback\|forced-off>`. `settings not applied`: the radio did not take the settings asked for; the preset shown is the one it receives on, or `unknown` while it is off the air and being retried. `tx_blocked` counts frames refused by the transmit guard. `dc:` is the RX duty-cycle state |
+| `set radio <freq>,<bw>,<sf>,<cr>` | Comma-separated, no spaces. freq in the radio's range (150-960 MHz; an LR2021 also 1900-2500), bw a LoRa bandwidth (7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250, 500 kHz; an LR2021 has 31.25 and up, plus 203, 406, 812 and 1000; an LR1110, on the T1000-E and ThinkNode M3, has 10.4 and up), sf 5-12, cr 5-8, or `default`. `OK - reboot to apply`, or `OK - reboot to apply (CAD reset)` when freq, bw or sf changed. On error: `Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default` (`10-500` on an LR1110). For a frequency within 150-2500 that the radio lacks, the reply names the radio's range instead (`150-960`, or `150-960 or 1900-2500`). **(EM: the first set of a preset on a fresh node also opens transmit, after the reboot)** |
+| `tempradio <freq>,<bw>,<sf>,<cr>,<mins>` | Run a preset for `<mins>` minutes, then go back. Does not change saved prefs. Takes the same frequencies as `set radio`. `<mins>` is 1 to 35000. `OK - temp params for <mins> mins`, or `Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000` (`7-1000` on an LR2021, `10-500` on an LR1110; the radio's own range is named as for `set radio`) |
+| `get freq`, `set freq <mhz>` | Frequency alone. `set freq` is local only, takes the same frequencies as `set radio`, reboot to apply. On error: `Error: range 150-2500 MHz, or default`, or with the radio's range for a frequency it lacks |
 | `get tx`, `set tx <dbm>` | TX power. Range -9 to the board's ceiling **(EM: the ceiling is per board: 22 dBm, except 19 on the B&Q Station G2; `set tx 30` on a 22 dBm board replies `Error: range -9 to 22 dBm, or default`)**. Replies `OK - tx power=<n> dBm` |
 | `get dutycycle`, `set dutycycle <pct>` | `> 10.0%`. 10-100. `OK - <pct>%` |
 | `get af`, `set af <0-9>` | Raw airtime factor. Default 9 (10% duty cycle) |
@@ -437,7 +438,7 @@ approximates)**
 | `gps advert [none\|share\|prefs]`, `get advert.loc`, `set advert.loc <none\|share\|prefs>` | What position adverts carry. `OK`, `Error, invalid policy` |
 | `gps diag`, `get gps diag`, `set gps diag <0\|1\|on\|off>` | Receiver diagnostics. `set` is not saved |
 | `get gps duty`, `set gps duty <sec\|default>` | Seconds between fixes. 0 is always on; 10 to 604800 otherwise |
-| `get gps standby`, `set gps standby <sec\|default>` | Duty intervals up to this keep the module's state; longer ones power it off. Default 3600 **(EM: standby is always a full rail power-off on the T1 and T-Echo; the Wio Tracker L1 has no GPS power switch and only enters standby)** |
+| `get gps standby`, `set gps standby <sec\|default>` | Duty intervals up to this keep the module's state; longer ones power it off. Default 3600 **(EM: standby is always a full rail power-off on the T1 and T-Echo; the Wio Tracker L1 and ThinkNode M3 have no GPS power switch that is used and only enter standby)** |
 | `sensor list [<n>]`, `sensor get <key>`, `sensor set <key> <value>` | Custom sensor settings. The one setting is `gps` |
 
 ## LEDs, buzzer and display
@@ -825,7 +826,7 @@ reconnect to the broker.
 | `set name <name>` | `name=<name>` |
 | `set lat <-90..90>`, `set lon <-180..180>` | `lat=<deg>` or `lon=<deg>`, to 6 places. Out of range, or `nan`: `ERR lat must be -90..90`, `ERR lon must be -180..180` |
 | `set meshtimesync <on\|off>` | `meshtimesync=<on\|off>`, or `ERR must be on or off` |
-| `set freq <MHz or Hz>` | 300-1000: `freq=<MHz> MHz`, else `ERR freq must be 300-1000 MHz`. Applies at once |
+| `set freq <MHz or Hz>` | 300-960: `freq=<MHz> MHz`, else `ERR freq must be 300-1000 MHz` (above 960 and up to 1000: `300-960 MHz`, the radio's limit). Applies at once |
 | `set sf <7-12>`, `set cr <5-8>` | `sf=<n>`, `cr=<n>`, or `ERR sf must be 7-12`, `ERR cr must be 5-8` |
 | `set bw <index or kHz>` | Index 0-5 means 125, 250, 500, 62.5, 41.7, 31.25 kHz. `bw=<kHz> kHz`, or `ERR bw must be 7-500 kHz (or index 0-5)` |
 | `get role` | `observer` |

@@ -17,6 +17,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Heltec Mesh Node T114 | nRF52840 | UF2 drive (label `HT-n5262`). Untested on hardware: released, marked Untested | [Solar Node P1 and T114](#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) |
 | Seeed Wio Tracker L1 (not the L1 1W) | nRF52840 | UF2 drive (label `TRACKER L1`). Untested on hardware: released, marked Untested | [Wio Tracker L1 and WisMesh Tag](#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested) |
 | RAK WisMesh Tag | nRF52840 | UF2 drive (label `RAK4631`, though it is not a RAK4631). Untested on hardware: released, marked Untested | [Wio Tracker L1 and WisMesh Tag](#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested) |
+| Elecrow ThinkNode M3 | nRF52840 | UF2 drive (label `ELECROWBOOT` stock, `ThinkNodeM3` OTAFIX). Untested on hardware: released, marked Untested | [ThinkNode M3](#elecrow-thinknode-m3-untested) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
@@ -47,7 +48,7 @@ it), `docs/security.md` and `docs/maintaining.md` (for maintainers).
   `observer` (hears the mesh and publishes to MQTT over WiFi; see [observer.md](observer.md)),
   `repeater-uplink` and `room-server-uplink` (the repeater and room server with the MQTT broker
   uplink; the plain `repeater` and `room_server` have none). The
-  RAK3401 has only `companion` and `repeater`; the RAK4631, the Heltec T096, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1 and the WisMesh Tag have the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
+  RAK3401 has only `companion` and `repeater`; the RAK4631, the Heltec T096, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag and the ThinkNode M3 have the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
   nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow` (ESP32-S3 boards) join two
   repeaters over a wire or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
   ESP32-S3; the RAK3112 ones too, marked Untested ([bridges.md](bridges.md)). The three Heltec
@@ -196,7 +197,7 @@ as the release or the DEV variant (flagged). An ESP32-S3 build is signed or not 
 without it the summary says `DEV, UNSIGNED` and warns that it accepts unsigned updates; with it, it
 says the image is signed with that key, and a stand-in or throwaway key is not for a node in use. The
 summary also reminds you that an ESP32-S3 node running another image needs `cargo xtask backup`
-and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, SenseCAP Solar Node P1, T114, Wio Tracker L1, WisMesh Tag) say so, and the LR2021 carrier's, which
+and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, SenseCAP Solar Node P1, T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3) say so, and the LR2021 carrier's, which
 are built but not released, say that.
 
 ```
@@ -636,6 +637,48 @@ cargo xtask flash wismesh-tag repeater --serial <SERIAL>
   settings and BLE bonds and, on the L1, the external flash.
 - **Never write UICR.** The firmware does not, and you must not. As on the RAK4631, the Tag's
   button (an NFC pin) works only if the bootloader or an earlier firmware left the pin a GPIO.
+
+## Elecrow ThinkNode M3 (untested)
+
+No one has run these images on hardware. The board is released, marked Untested, so expect bugs and
+please report what you find. It has an nRF52840, an LR1110 radio, a GPS, one button and no screen,
+and charges and talks USB over a magnetic cable. Its bootloader layout is SoftDevice S140 6.1.1,
+app base `0x26000`. It has the five node roles plus `maint` and `wipe`; every role but KISS
+supports the GPS. A repeater and a room server start with it on. A companion and a sensor start
+with it off: turn it on with `gps on` (or in the app).
+
+```sh
+cargo xtask build m3 repeater
+cargo xtask flash m3 repeater --serial <SERIAL>
+```
+
+- **Enter the bootloader.** On a node running EmberMesh, `flash` does the 1200-baud touch itself.
+  On any other firmware, do the touch by hand
+  ([1. Enter the bootloader](#1-enter-the-bootloader)) or use the button: Elecrow's wiki says to
+  hold it for 20 s (holding it for 10 s leaves the bootloader again). We have not verified this.
+- **Stock bootloader.** Its drive is labelled `ELECROWBOOT`. The board id it reports is not known,
+  so `flash` and `backup` refuse it until you add `--allow-unknown-bootloader`. Check the board and
+  `--serial` first. `flash --foreign` does not take that option: install the OTAFIX bootloader
+  (below) before you use it. Take a backup first and restore the data afterwards, as in
+  [ota.md](ota.md#nrf52840-boards-ble-dfu): the install can damage the node's data. Please send us its `INFO_UF2.TXT` (from the drive) in your test report.
+  Its USB name is not known either, so `flash` may not find its drive (it looks for
+  `/dev/disk/by-id/usb-Adafruit_nRF_UF2_*`). Then stop, and report the name the drive does have.
+- **Waking from power-off.** The OTAFIX source says its button pins are reversed from the stock
+  bootloader's, so on a stock unit, waking with the button may land in the bootloader instead. Leave
+  it by holding the button for 10 s (Elecrow's wiki) or by unplugging, and report it.
+- **OTAFIX bootloader.** It reports `ELECROW ThinkNode-M3`, board id `nRF52840-ThinkNode-M3-v1`,
+  drive `ThinkNodeM3`. The tools accept that for this board only. The ids of the ThinkNode M1 and
+  M6 are refused.
+- **From Meshtastic: flash the wipe image once, first.** Its app code sits where EmberMesh keeps
+  `/lfs`, so the volume cannot be mounted: the node then gets a new identity at every boot (the boot
+  console says `WARNING: storage cannot be mounted: ...`). Flash
+  `elecrow_thinknode_m3_WIPE-identity-and-contacts.uf2` once, then the node image. The wipe erases
+  the identity, contacts, channels, settings and BLE bonds, so back up what you want to keep first.
+  Do not wipe for an EmberMesh update or when coming from ZephCore.
+- **Radio firmware.** The LR1110 has its own firmware. Below version `0x0303` it cannot use the
+  MeshCore sync word, so it will not hear the mesh. EmberMesh does not update it.
+- **If the radio does not start**, suspect the oscillator voltage (3.3 V here) and report it.
+- **Never write UICR.** The firmware does not, and you must not.
 
 ## Heltec T096
 
