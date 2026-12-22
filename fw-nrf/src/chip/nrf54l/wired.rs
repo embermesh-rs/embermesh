@@ -60,7 +60,7 @@ async fn uart_task(
     tx: BufferedUarteTx<'static, SERIAL20>,
     mode: UsbMode,
 ) -> ! {
-    serial_run(rx, tx, mode, &USB, &LOG).await
+    serial_run::<true, _, _>(rx, tx, mode, &USB, &LOG).await
 }
 
 /// Configures UARTE20 and spawns the link in `mode`. Call once.
