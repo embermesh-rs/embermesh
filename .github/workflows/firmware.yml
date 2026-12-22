@@ -151,6 +151,24 @@ jobs:
         run: cargo clippy --locked --release --bins --features pa-fan,ota-ap,rs232-bridge -- -D warnings
       - name: clippy (T-Beam 1W, ESP-NOW bridge image)
         run: cargo clippy --locked --release --bins --features pa-fan,espnow-bridge -- -D warnings
+      # The B&Q Station G2 bins need `external-pa` (required-features: its board module), with each
+      # image's feature set.
+      - name: clippy (Station G2, repeater, room-server and sensor images)
+        run: cargo clippy --locked --release --bins --features external-pa,ota-ap,light-sleep -- -D warnings
+      - name: clippy (Station G2, companion image)
+        run: cargo clippy --locked --release --bins --features external-pa,ota-ap,companion-wifi -- -D warnings
+      - name: clippy (Station G2, observer and uplink images)
+        run: cargo clippy --locked --release --bins --features external-pa,wifi -- -D warnings
+      - name: clippy (Station G2, ESP-NOW bridge image)
+        run: cargo clippy --locked --release --bins --features external-pa,espnow-bridge -- -D warnings
+      # The LilyGo T-Beam Supreme bins need `axp2101` (required-features: its board module and the
+      # power chip's driver), with each image's feature set.
+      - name: clippy (T-Beam Supreme, repeater, room-server and sensor images)
+        run: cargo clippy --locked --release --bins --features axp2101,ota-ap,light-sleep -- -D warnings
+      - name: clippy (T-Beam Supreme, companion image)
+        run: cargo clippy --locked --release --bins --features axp2101,ota-ap -- -D warnings
+      - name: clippy (T-Beam Supreme, observer image)
+        run: cargo clippy --locked --release --bins --features axp2101,wifi -- -D warnings
       # The T-Deck companion bin needs `tdeck-ui` (required-features): the display, keyboard and
       # trackball, and the SPI bus the display shares with the radio. Only the T-Deck's bins build
       # with it (the feature puts the T-Deck's name in the image, so another board's bin refuses

@@ -1036,6 +1036,46 @@ mod board_tests {
         }
     }
 
+    /// The boards that share their flash and partition table with another board refuse each
+    /// other's images by the marker: the Station G2 against the 16 MB boards, the T-Beam Supreme
+    /// against the Heltec V3.
+    #[test]
+    fn the_station_g2_and_the_supreme_are_told_apart_by_their_markers() {
+        for (name, others) in [
+            ("g2", &["rak3112", "tdeck", "tbeam1w", "hv4", "hv4r8"][..]),
+            ("tbeams3", &["hv3", "xiaos3"][..]),
+        ] {
+            let b = spec(name);
+            let project = alloc::format!("embermesh-{name}-repeater");
+            let project = head(project.as_bytes());
+            let node = esp_app_board(&project);
+            assert_eq!(node, AppBoard::Marked(name));
+            assert_eq!(esp_board_gate(b, node), Ok(BoardGate::Pass));
+            for o in others {
+                let o = spec(o);
+                assert_eq!(
+                    esp_board_gate(o, node),
+                    Err(Code::EspOtherBoard),
+                    "{name} node, {} image",
+                    o.name
+                );
+                if o.marker_prefix.is_some() {
+                    assert_eq!(
+                        esp_board_gate(b, AppBoard::Marked(o.alias)),
+                        Err(Code::EspOtherBoard),
+                        "{} node, {name} image",
+                        o.name
+                    );
+                }
+            }
+            // A node of ours without a marker needs a backup first.
+            assert_eq!(
+                esp_board_gate(b, AppBoard::Unmarked),
+                Ok(BoardGate::NeedsBackup)
+            );
+        }
+    }
+
     #[test]
     fn the_gate_follows_the_rules() {
         let (tdeck, rak, xiao) = (spec("tdeck"), spec("rak3112"), spec("xiaos3"));

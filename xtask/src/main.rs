@@ -493,6 +493,29 @@ mod tests {
     }
 
     #[test]
+    fn list_json_shows_the_station_g2_and_the_supreme_untested() {
+        let j = list_json();
+        for (name, alias, title, images) in [
+            ("station-g2", "g2", "B&Q Station G2", 9),
+            (
+                "lilygo-tbeam-supreme",
+                "tbeams3",
+                "LilyGo T-Beam Supreme",
+                6,
+            ),
+        ] {
+            assert!(j.contains(&format!(
+                r#"{{"name":"{name}","alias":"{alias}","title":"{title}","chip":"esp32s3","status":"untested"}}"#
+            )));
+            // With the Station G2's ESP-NOW bridge image (released, though no release collects it yet).
+            assert_eq!(
+                j.matches(&format!(r#"{{"board":"{name}","#)).count(),
+                images
+            );
+        }
+    }
+
+    #[test]
     fn list_json_shows_the_heltec_boards_untested_with_six_released_images() {
         let j = list_json();
         for (name, alias, title) in [
@@ -634,7 +657,7 @@ mod tests {
     #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
-        assert_eq!(steps.len(), 51 + 22 + 7 + 7 + 21 + 18 + 10);
+        assert_eq!(steps.len(), 51 + 22 + 7 + 7 + 21 + 18 + 10 + 9 + 6);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
             steps[..51]
@@ -707,7 +730,12 @@ mod tests {
         // The T-Beam 1W follows with the RAK3112's ten images, then the T-Deck.
         assert_eq!(steps[125].0.bin, "lilygo_tbeam_1w_companion");
         assert_eq!(steps[134].0.bin, "lilygo_tbeam_1w_repeater_bridge_espnow");
-        assert_eq!(steps[135].0.bin, "lilygo_tdeck_companion");
+        // The Station G2's nine images and the T-Beam Supreme's six.
+        assert_eq!(steps[135].0.bin, "station_g2_companion");
+        assert_eq!(steps[143].0.bin, "station_g2_repeater_bridge_espnow");
+        assert_eq!(steps[144].0.bin, "lilygo_tbeam_supreme_companion");
+        assert_eq!(steps[149].0.bin, "lilygo_tbeam_supreme_observer");
+        assert_eq!(steps[150].0.bin, "lilygo_tdeck_companion");
     }
 
     #[test]
@@ -718,7 +746,7 @@ mod tests {
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
         let steps = plan(&extras, &[]).unwrap();
-        assert_eq!(steps.len(), 51 + 22 + 1 + 7 + 7 + 2 + 21 + 18 + 10);
+        assert_eq!(steps.len(), 51 + 22 + 1 + 7 + 7 + 2 + 21 + 18 + 10 + 9 + 6);
         assert_eq!(steps[73].0.bin, "p256_selftest");
         assert_eq!(steps[73].0.chip, Chip::Nrf52840);
         let tail: Vec<_> = steps[88..90].iter().map(|(i, d)| (i.bin, *d)).collect();

@@ -52,7 +52,7 @@ function keyPair(seedByte) {
 // ---- boards ----
 test("boards: the twenty boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 20);
+  assert.equal(list.length, 22);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -209,6 +209,29 @@ test("boards: the Heltec WiFi LoRa 32 V3, V4 and V4-R8", () => {
   assert.equal(rak.embeddedPsram, null);
 });
 
+test("boards: the Station G2 and the T-Beam Supreme", () => {
+  const list = em.boards();
+  const by = (name) => list.find((b) => b.name === name);
+  for (const [name, alias, flash] of [
+    ["station-g2", "g2", 0x1000000],
+    ["lilygo-tbeam-supreme", "tbeams3", 0x800000],
+  ]) {
+    const b = by(name);
+    assert.equal(b.alias, alias);
+    assert.equal(b.flashSize, flash);
+    assert.equal(b.appMarker, `embermesh-${alias}-`);
+    assert.equal(em.espBoardGate(name, appHead(`embermesh-${alias}-repeater`)), "pass");
+    assert.equal(em.espBoardGate(name, appHead("embermesh-repeater")), "needs-backup");
+  }
+  assert.equal(em.espBoardGate("heltec-v3", appHead("embermesh-tbeams3-repeater")), "E_ESP_OTHER_BOARD");
+  assert.equal(em.espBoardGate("lilygo-tbeam-supreme", appHead("embermesh-hv3-repeater")), "E_ESP_OTHER_BOARD");
+  assert.equal(em.espBoardGate("rak3112", appHead("embermesh-g2-repeater")), "E_ESP_OTHER_BOARD");
+  assert.equal(em.espPsramCheck("station-g2", 0x108, 0).kind, "match");
+  assert.equal(em.espPsramCheck("station-g2", 0, 0).kind, "contradiction");
+  assert.equal(em.espPsramCheck("lilygo-tbeam-supreme", 0, 0).kind, "match");
+  assert.equal(em.espPsramCheck("lilygo-tbeam-supreme", 0x108, 0).kind, "contradiction");
+});
+
 test("boards: the LilyGo T-Beam 1W", () => {
   const list = em.boards();
   const by = (n) => list.find((b) => b.name === n);
@@ -312,8 +335,10 @@ test("espPsramCheck: a missing word 5 only warns; a definite wrong chip refuses"
       expected: "8 MB octal PSRAM",
       found: "no embedded PSRAM",
       looksLike: "heltec-v3",
+      alsoLooksLike: "lilygo-tbeam-supreme",
     });
     assert.equal(em.espPsramCheck(board, QUAD2, 0).looksLike, "heltec-v4");
+    assert.equal(em.espPsramCheck(board, QUAD2, 0).alsoLooksLike, null);
     // The 4 MB part (word 5 bit 19): not octal, refused.
     assert.equal(em.espPsramCheck(board, 0, 1 << 19).kind, "contradiction");
   }
@@ -549,6 +574,25 @@ test("verifyOta: a signed package, and every refusal", () => {
   const text = Buffer.from(pkg);
   text[12 + 13] = 0x01; // a control character in the board field
   throwsEm(() => em.verifyOta(text, "xiao-esp32s3", "repeater", kp.pub));
+});
+
+test("inspectOta and verifyOta: the T-Beam Supreme's short header name", () => {
+  const kp = keyPair(7);
+  const supreme = "lilygo-tbeam-supreme";
+  const pkg = otaPackage(kp, { board: "tbeam-supreme" });
+  // The result names the board canonically, as boards() does.
+  assert.equal(em.inspectOta(pkg, supreme, "repeater").board, supreme);
+  assert.equal(em.verifyOta(pkg, supreme, "repeater", kp.pub).board, supreme);
+  // Refused for another board, and another board's package is refused for the Supreme.
+  const other = otaPackage(kp, { board: "heltec-v3" });
+  for (const [p, board] of [
+    [pkg, "heltec-v3"],
+    [pkg, "tbeam-supreme"],
+    [other, supreme],
+  ]) {
+    throwsCode(() => em.inspectOta(p, board, "repeater"), "E_OTA_BOARD");
+    throwsCode(() => em.verifyOta(p, board, "repeater", kp.pub), "E_OTA_BOARD");
+  }
 });
 
 test("verifyManifest: one key per call, domain separated, strict lengths", () => {

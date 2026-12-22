@@ -154,10 +154,12 @@ class Table(unittest.TestCase):
         self.assertEqual(by_board["rak3112"], by_board["xiao-esp32s3"])
         # The LilyGo T-Beam 1W has the RAK3112's files.
         self.assertEqual(by_board["lilygo-tbeam-1w"], by_board["rak3112"])
-        # The Heltec WiFi LoRa 32 boards have the six node roles and no uplink images.
+        self.assertEqual(by_board["station-g2"], by_board["rak3112"])
+        # The Heltec WiFi LoRa 32 boards and the T-Beam Supreme have the six node roles and no
+        # uplink images.
         heltec = ({("esp-merged", r) for r in ("companion", "repeater", "room-server", "sensor", "kiss", "observer")}
                   | {("esp-ota", r) for r in ("companion", "repeater", "room-server", "observer")})
-        for b in ("heltec-v3", "heltec-v4", "heltec-v4r8"):
+        for b in ("heltec-v3", "heltec-v4", "heltec-v4r8", "lilygo-tbeam-supreme"):
             self.assertEqual(by_board[b], heltec, b)
         self.assertEqual(by_board["lilygo-tdeck"], {("esp-merged", "companion"), ("esp-ota", "companion")})
         tools = {(kind, board) for _, kind, board in rm.tool_table()}

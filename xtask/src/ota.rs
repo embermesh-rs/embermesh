@@ -65,16 +65,7 @@ pub fn gets_ota(img: &Image) -> bool {
 /// each other over the air.
 pub fn package_names(img: &Image) -> Option<(&'static str, &'static str)> {
     use embermesh::role::RoleKind;
-    let board = match img.board {
-        table::Board::XiaoEsp32s3 => ota_image::BOARD_XIAO_ESP32S3,
-        table::Board::Rak3112 => ota_image::BOARD_RAK3112,
-        table::Board::LilygoTdeck => ota_image::BOARD_LILYGO_TDECK,
-        table::Board::HeltecV3 => ota_image::BOARD_HELTEC_V3,
-        table::Board::HeltecV4 => ota_image::BOARD_HELTEC_V4,
-        table::Board::HeltecV4R8 => ota_image::BOARD_HELTEC_V4R8,
-        table::Board::LilygoTbeam1w => ota_image::BOARD_LILYGO_TBEAM_1W,
-        _ => return None,
-    };
+    let board = ota_image::header_board(img.board.name())?;
     let kind = match img.role.base() {
         Role::Companion => RoleKind::Companion,
         Role::Repeater => RoleKind::Repeater,
@@ -663,7 +654,8 @@ mod tests {
     }
 
     /// Every ESP32-S3 image's board and role, as `cargo xtask` names them, are the names the
-    /// firmware compares a package against (`embermesh::ota_image`).
+    /// firmware compares a package against (`embermesh::ota_image`). The one exception is the
+    /// T-Beam Supreme, whose xtask name is too long for the package field.
     #[test]
     fn package_names_are_the_table_names() {
         let mut boards = std::collections::HashSet::new();
@@ -671,13 +663,21 @@ mod tests {
             .iter()
             .filter(|i| i.chip == Chip::Esp32s3 && i.shipped)
         {
+            let board = match i.board {
+                table::Board::LilygoTbeamSupreme => {
+                    assert!(ota_image::text_field(i.board.name()).is_none());
+                    "tbeam-supreme"
+                }
+                b => b.name(),
+            };
             assert_eq!(
                 package_names(i),
-                Some((i.board.name(), i.role.base().name())),
+                Some((board, i.role.base().name())),
                 "{}",
                 i.bin
             );
-            boards.insert(i.board.name());
+            assert!(ota_image::text_field(board).is_some(), "{board}");
+            boards.insert(board);
         }
         let mut want: Vec<_> = ota_image::ESP_BOARDS.to_vec();
         let mut got: Vec<_> = boards.into_iter().collect();
