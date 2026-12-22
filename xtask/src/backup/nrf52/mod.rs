@@ -407,7 +407,8 @@ impl<'a> Job<'a> {
             if !self.allow_unknown {
                 let next = if self.foreign {
                     "flash --foreign takes only a known one: install the board's OTAFIX \
-                     bootloader (docs/ota.md), then retry"
+                     bootloader with a backup before and a data restore after (docs/ota.md), \
+                     then retry"
                         .to_owned()
                 } else {
                     format!(
