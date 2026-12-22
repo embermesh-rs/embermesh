@@ -640,7 +640,7 @@ impl<R: Radio> RoleInfo for SensorRole<R> {
 impl<R: Radio, S: Storage> Persist<S> for SensorRole<R> {
     async fn save(&mut self, mask: SaveMask, storage: &mut S) -> Result<(), SaveFailed> {
         let mut store = ServerStore::new(&mut *storage, self.zc.inner().caps().build)
-            .with_radio_unset(!self.tx.is_configured());
+            .with_radio_unset(self.tx.is_unset());
         let mut failed = SaveMask::NONE;
         let mut first: Option<StoreError> = None;
         let h = self.zc.inner();

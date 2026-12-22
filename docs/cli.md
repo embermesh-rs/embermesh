@@ -825,7 +825,7 @@ reconnect to the broker.
 | `set name <name>` | `name=<name>` |
 | `set lat <-90..90>`, `set lon <-180..180>` | `lat=<deg>` or `lon=<deg>`, to 6 places. Out of range, or `nan`: `ERR lat must be -90..90`, `ERR lon must be -180..180` |
 | `set meshtimesync <on\|off>` | `meshtimesync=<on\|off>`, or `ERR must be on or off` |
-| `set freq <MHz or Hz>` | 300-1000: `freq=<MHz> MHz`, else `ERR freq must be 300-1000 MHz`. Applies at once |
+| `set freq <MHz or Hz>` | 300-960: `freq=<MHz> MHz`, else `ERR freq must be 300-1000 MHz` (above 960 and up to 1000: `300-960 MHz`, the radio's limit). Applies at once |
 | `set sf <7-12>`, `set cr <5-8>` | `sf=<n>`, `cr=<n>`, or `ERR sf must be 7-12`, `ERR cr must be 5-8` |
 | `set bw <index or kHz>` | Index 0-5 means 125, 250, 500, 62.5, 41.7, 31.25 kHz. `bw=<kHz> kHz`, or `ERR bw must be 7-500 kHz (or index 0-5)` |
 | `get role` | `observer` |

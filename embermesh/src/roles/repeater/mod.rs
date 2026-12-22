@@ -961,7 +961,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
 impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> Persist<S> for RepeaterRole<R, A, B> {
     async fn save(&mut self, mask: SaveMask, storage: &mut S) -> Result<(), SaveFailed> {
         let mut store = ServerStore::new(&mut *storage, self.zc.inner().caps().build)
-            .with_radio_unset(!self.tx.is_configured())
+            .with_radio_unset(self.tx.is_unset())
             .with_json::<bridge::BridgeJson<B>>();
         let mut failed = SaveMask::NONE;
         let mut first: Option<StoreError> = None;

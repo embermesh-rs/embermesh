@@ -1237,6 +1237,7 @@ mod marker_write_fails {
         Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
     {
         saves_wait_for_the_marker(kind, &make);
+        an_unreadable_marker_closes_one_boot(kind, &make);
         a_preset_saves_without_it(kind, &make);
     }
 
@@ -1266,6 +1267,31 @@ mod marker_write_fails {
         let mut n = n.reboot(make());
         assert_eq!(n.gate(), TxGate::Unconfigured, "{kind:?}");
         assert_eq!(n.say("get name"), "> Fourth", "{kind:?}");
+    }
+
+    /// A configured node whose marker cannot be looked up is off for that boot only: a save in
+    /// between must not write the marker.
+    fn an_unreadable_marker_closes_one_boot<Ro>(kind: Kind, make: &impl Fn() -> Ro)
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        // A volume from ZephCore: prefs with a preset, no marker.
+        let b = BuildDefaults::default();
+        let mut s = Store::new();
+        if kind == Kind::Companion {
+            block_on(CompanionStore::new(&mut s, b).save_prefs(&NodePrefs::companion(&b))).unwrap();
+        } else {
+            block_on(ServerStore::new(&mut s, b).save_prefs(&NodePrefs::repeater(&b))).unwrap();
+        }
+        s.fail_len = Some(kind.marker());
+        let mut n = Booted::boot(make(), s);
+        assert_eq!(n.gate(), TxGate::Unconfigured, "{kind:?}");
+        n.say("set name Other");
+        assert!(!n.save_failed && !n.file(kind.marker()), "{kind:?}");
+        n.store.fail_len = None;
+        let mut n = n.reboot(make());
+        assert_eq!(n.gate(), TxGate::Open, "{kind:?}");
+        assert_eq!(n.say("get name"), "> Other", "{kind:?}");
     }
 
     /// Setting a preset saves normally even if the marker never could be written.

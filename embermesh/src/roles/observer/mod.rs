@@ -46,6 +46,7 @@ use crate::role::{
 use crate::roles::radio_glue::apply_duty_cycle;
 use crate::roles::server::{boot_server_identity, is_due};
 use crate::storage::{Storage, StoreError};
+use crate::tx_guard::RadioPreset;
 use crate::tx_guard::TxGate;
 use crate::uplink::addon::{Profile, StatusFacts, UplinkAddon, UplinkHook};
 pub use crate::uplink::addon::{Publish, RETRY_MS, STATUS_PERIOD_MS};
@@ -470,7 +471,7 @@ impl<R: Radio, U: UplinkPort, S: Storage> BootInPlace<S> for ObserverRole<R, U> 
         *prefs = NodePrefs::repeater(&cfg.build);
         prefs.tx_power_dbm = 0;
         let load = store.load_prefs(prefs).await?;
-        self.radio_unset = !store.radio_configured(&load).await;
+        self.radio_unset = store.radio_preset(&load).await == RadioPreset::Unset;
         let mut store = store.with_radio_unset(self.radio_unset);
         // "Repeater" was the shared store's first-boot name; a bare "Observer" is a name the
         // user chose and stays.

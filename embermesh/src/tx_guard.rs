@@ -63,11 +63,24 @@ impl TxGate {
     }
 }
 
+/// What a boot found out about the saved radio preset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RadioPreset {
+    /// Nobody set one, or the saved one was refused.
+    #[default]
+    Unset,
+    /// One was set.
+    Set,
+    /// One was loaded, but reading the marker failed. Transmit stays off for this boot; the
+    /// prefs are saved without a marker, or one read error would close the node for good.
+    Unknown,
+}
+
 /// A role's transmit-guard state. All-zero is "unconfigured, no marker", so a role's blank stays
 /// all-zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TxGuard {
-    configured: bool,
+    preset: RadioPreset,
     /// The `radio_unset` marker is on flash.
     marker: bool,
 }
@@ -76,32 +89,37 @@ impl TxGuard {
     /// Unconfigured, no marker (the blank state).
     pub const fn new() -> Self {
         Self {
-            configured: false,
+            preset: RadioPreset::Unset,
             marker: false,
         }
     }
 
-    /// State after a boot: `configured` as the store resolved it. A boot that is not configured
-    /// has (just) written the marker.
-    pub fn boot(&mut self, configured: bool) {
-        self.configured = configured;
-        self.marker = !configured;
+    /// State after a boot: `preset` as the store resolved it. Unless one is set, the marker is
+    /// (or may be) on flash.
+    pub fn boot(&mut self, preset: RadioPreset) {
+        self.preset = preset;
+        self.marker = preset != RadioPreset::Set;
     }
 
     /// A preset was set explicitly.
     pub fn mark_configured(&mut self) {
-        self.configured = true;
+        self.preset = RadioPreset::Set;
     }
 
     /// Whether a preset was set (or an existing config was loaded).
     pub const fn is_configured(&self) -> bool {
-        self.configured
+        matches!(self.preset, RadioPreset::Set)
+    }
+
+    /// Whether the prefs hold a preset nobody chose, so a save must put the marker first.
+    pub const fn is_unset(&self) -> bool {
+        matches!(self.preset, RadioPreset::Unset)
     }
 
     /// The marker on flash is stale: configured, yet the file is still there. The persister
     /// removes it after the prefs are written, then calls [`marker_removed`](Self::marker_removed).
     pub const fn marker_stale(&self) -> bool {
-        self.configured && self.marker
+        self.is_configured() && self.marker
     }
 
     /// The marker was removed from flash.
@@ -122,7 +140,7 @@ impl TxGuard {
     ) -> TxGate {
         if temporary {
             TxGate::Open
-        } else if !self.configured {
+        } else if !self.is_configured() {
             TxGate::Unconfigured
         } else if active.as_ref() != Some(saved) {
             TxGate::PendingReboot
@@ -160,7 +178,7 @@ mod tests {
     #[test]
     fn configured_is_open_only_when_active_equals_saved() {
         let mut g = TxGuard::new();
-        g.boot(true);
+        g.boot(RadioPreset::Set);
         assert_eq!(g.gate(&A, Some(A), false), TxGate::Open);
         assert_eq!(g.gate(&B, Some(A), false), TxGate::PendingReboot);
         assert_eq!(g.gate(&A, None, false), TxGate::PendingReboot);
@@ -171,7 +189,7 @@ mod tests {
     #[test]
     fn a_running_tempradio_opens_the_gate_even_unconfigured() {
         let mut g = TxGuard::new();
-        g.boot(false);
+        g.boot(RadioPreset::Unset);
         assert_eq!(g.gate(&A, Some(B), true), TxGate::Open);
         assert_eq!(g.gate(&A, Some(A), false), TxGate::Unconfigured);
     }
@@ -179,14 +197,14 @@ mod tests {
     #[test]
     fn marker_lifecycle() {
         let mut g = TxGuard::new();
-        g.boot(false);
+        g.boot(RadioPreset::Unset);
         assert!(!g.marker_stale());
         g.mark_configured();
         assert!(g.marker_stale());
         g.marker_removed();
         assert!(!g.marker_stale());
         assert!(g.is_configured());
-        g.boot(true);
+        g.boot(RadioPreset::Set);
         assert!(!g.marker_stale());
     }
 

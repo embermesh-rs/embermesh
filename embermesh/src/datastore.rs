@@ -33,6 +33,7 @@ use crate::prefs::json::{
 use crate::prefs::legacy::{self, LegacyError};
 use crate::prefs::{BuildDefaults, NodePrefs, RadioKind};
 use crate::storage::{RecordSource, SliceSource, Storage, StoreError};
+use crate::tx_guard::RadioPreset;
 
 mod contacts;
 
@@ -724,15 +725,22 @@ async fn save_prefs<S: Storage, J: ServerJsonOpts>(
 /// Whether the radio preset counts as configured after a prefs load (see [`crate::tx_guard`]):
 /// prefs found (any source but `Defaults`) are configured unless the `radio_unset` marker says no
 /// preset was ever set. A boot on defaults is not, and neither is one that refused the stored
-/// preset ([`PrefsLoad::radio_refused`]): the load wrote the marker for the next boot. A read
-/// error is "unconfigured": the safe side.
-async fn resolve_radio_configured<S: Storage>(s: &mut S, marker: &str, load: &PrefsLoad) -> bool {
+/// preset ([`PrefsLoad::radio_refused`]): the load wrote the marker for the next boot.
+async fn resolve_radio_preset<S: Storage>(
+    s: &mut S,
+    marker: &str,
+    load: &PrefsLoad,
+) -> RadioPreset {
     if load.source == PrefsSource::Defaults || load.radio_refused {
         // If the load could not write the marker, every later prefs save tries again first (see
         // `with_radio_unset`).
-        return false;
+        return RadioPreset::Unset;
     }
-    matches!(exists(s, marker).await, Ok(false))
+    match exists(s, marker).await {
+        Ok(true) => RadioPreset::Unset,
+        Ok(false) => RadioPreset::Set,
+        Err(_) => RadioPreset::Unknown,
+    }
 }
 
 /// Writes the marker if it is not there.
@@ -896,8 +904,8 @@ impl<S: Storage> CompanionStore<S> {
 
     /// Whether a radio preset was set: see [`crate::tx_guard`]. Call after
     /// [`load_prefs`](Self::load_prefs) with its result.
-    pub async fn radio_configured(&mut self, load: &PrefsLoad) -> bool {
-        resolve_radio_configured(&mut self.storage, paths::COMPANION_RADIO_UNSET, load).await
+    pub async fn radio_preset(&mut self, load: &PrefsLoad) -> RadioPreset {
+        resolve_radio_preset(&mut self.storage, paths::COMPANION_RADIO_UNSET, load).await
     }
 
     /// Removes the `radio_unset` marker once a preset has been saved with the prefs.
@@ -1226,8 +1234,8 @@ impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
 
     /// Whether a radio preset was set: see [`crate::tx_guard`]. Call after
     /// [`load_prefs`](Self::load_prefs) with its result.
-    pub async fn radio_configured(&mut self, load: &PrefsLoad) -> bool {
-        resolve_radio_configured(&mut self.storage, paths::SERVER_RADIO_UNSET, load).await
+    pub async fn radio_preset(&mut self, load: &PrefsLoad) -> RadioPreset {
+        resolve_radio_preset(&mut self.storage, paths::SERVER_RADIO_UNSET, load).await
     }
 
     /// Removes the `radio_unset` marker once a preset has been saved with the prefs.
