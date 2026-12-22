@@ -128,6 +128,13 @@ impl ConfigSchema for Zc<'_> {
                 if !saving || p.dmg != 0 {
                     v.def_u8("dmg", &mut p.dmg);
                 }
+                // Private key export over WiFi (this port's key): written only while on, always
+                // read. Read wider than a byte, so that a damaged 257 does not wrap to 1 (on).
+                if !saving || p.wifi_key_export != 0 {
+                    let mut on = u32::from(p.wifi_key_export);
+                    v.def_u32("wifi_kx", &mut on);
+                    p.wifi_key_export = u8::from(on == 1);
+                }
                 // Contact overflow onto the card (this port's key): written only while on,
                 // always read; a file without it reads as off.
                 #[cfg(any(test, feature = "ui-tap"))]
@@ -933,6 +940,69 @@ mod tests {
         let mut q = companion_defaults();
         load_companion(&mut q, "{zc:{ovf:7}}").unwrap();
         assert_eq!(q.contact_overflow, 0, "not a boolean: off");
+    }
+
+    #[test]
+    fn wifi_key_export_is_written_only_while_on_and_always_read() {
+        let mut p = sample();
+        assert_eq!(p.wifi_key_export, 0, "off by default");
+        assert_eq!(NodePrefs::BLANK.wifi_key_export, 0);
+        assert_eq!(companion_defaults().wifi_key_export, 0);
+        assert!(
+            !companion_text(&p).contains("wifi_kx"),
+            "off: ZephCore's bytes"
+        );
+        p.wifi_key_export = 1;
+        let text = companion_text(&p);
+        assert!(text.ends_with(",wifi_kx:1}}"), "{text}");
+        let mut q = companion_defaults();
+        load_companion(&mut q, &text).unwrap();
+        assert_eq!(q.wifi_key_export, 1);
+        assert_eq!(companion_text(&q), text);
+        q.wifi_key_export = 0;
+        assert!(!companion_text(&q).contains("wifi_kx"));
+        // Servers never carry it.
+        assert!(!server_text(&p).contains("wifi_kx"));
+    }
+
+    #[test]
+    fn wifi_key_export_is_off_for_a_missing_or_damaged_value() {
+        for text in [
+            golden::COMPANION_DEFAULT,
+            golden::COMPANION_SAMPLE,
+            "{zc:{wifi_kx:0}}",
+            "{zc:{wifi_kx:7}}",
+            "{zc:{wifi_kx:257}}",
+            "{zc:{wifi_kx:-1}}",
+            "{zc:{wifi_kx:-255}}",
+            "{zc:{wifi_kx:x1}}",
+            "{zc:{wifi_kx:\"\"}}",
+            // Only the key in its place counts.
+            "{wifi_kx:1}",
+            "{wifi:{wifi_kx:1}}",
+        ] {
+            let mut q = companion_defaults();
+            load_companion(&mut q, text).unwrap();
+            assert_eq!(q.wifi_key_export, 0, "{text}");
+        }
+        let mut q = companion_defaults();
+        q.wifi_key_export = 9;
+        q.sanitize(&BuildDefaults::default());
+        assert_eq!(q.wifi_key_export, 0);
+    }
+
+    /// The strings a TCP client may set cannot smuggle the key into the file.
+    #[test]
+    fn a_string_pref_cannot_turn_wifi_key_export_on() {
+        let evil = "\"},zc:{wifi_kx:1},x:{";
+        let mut p = companion_defaults();
+        set_cstr(&mut p.node_name, evil);
+        set_cstr(&mut p.wifi_ssid, evil);
+        set_cstr(&mut p.wifi_pwd, evil);
+        let mut q = companion_defaults();
+        load_companion(&mut q, &companion_text(&p)).unwrap();
+        assert_eq!(cstr_bytes(&q.wifi_pwd), evil.as_bytes());
+        assert_eq!(q.wifi_key_export, 0);
     }
 
     #[test]

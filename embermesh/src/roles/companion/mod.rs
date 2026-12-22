@@ -203,8 +203,9 @@ pub struct CompanionRole<
     key_export: bool,
     key_import: bool,
     /// The frame being handled came over an untrusted link (TCP, no authentication): the
-    /// private key export and import and `get wifi.pwd` are refused for it, whatever the
-    /// switches above say. Set only while that frame is handled.
+    /// private key import and `get wifi.pwd` are refused for it, whatever the switches above
+    /// say, and so is the private key export unless the owner set `wifi.keyexport`. Set only
+    /// while that frame is handled.
     rx_untrusted: bool,
     /// The last [`run_cli`](Self::run_cli) reply carries a secret (`get prv.key`,
     /// `get wifi.pwd`): it goes to trusted links only.
@@ -629,6 +630,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 key_export: !gated || (self.key_export && !untrusted),
                 key_import: !gated || (self.key_import && !untrusted),
                 wifi_pwd_readable: source != CliSource::Remote && !untrusted,
+                wifi_key_settable: source != CliSource::Remote && !untrusted,
                 factory_reset_ok: !untrusted,
                 secret: false,
                 to_console: !gated,

@@ -1634,6 +1634,191 @@ fn tcp_refuses_key_export_and_import() {
     assert_eq!(r.len(), 1 + 64);
 }
 
+/// With `wifi.keyexport` on, a TCP app exports the key; everything else stays refused over TCP.
+/// It takes effect at once, both ways.
+#[test]
+fn wifi_keyexport_opens_the_key_export_only() {
+    use crate::link::LinkTrust::{Trusted, Untrusted};
+    let mut n = wifi_node(41);
+    assert_eq!(&n.one(b"\x42get wifi.keyexport")[1..], b"> 0");
+    let r = n.one(b"\x42set wifi.keyexport 1");
+    assert!(
+        r[1..].starts_with(b"> wifi.keyexport is now 1. Warning: ") && r.ends_with(b"private key"),
+        "the whole warning fits the frame"
+    );
+    let want = n.one(&[CMD_EXPORT_PRIVATE_KEY]);
+
+    n.rig.link.trust = Untrusted;
+    assert_eq!(&n.one(b"\x42get wifi.keyexport")[1..], b"> 1");
+    let r = n.one(&[CMD_EXPORT_PRIVATE_KEY]);
+    assert_eq!((r[0], r.len()), (RESP_CODE_PRIVATE_KEY, 1 + 64));
+    assert!(r == want, "the node's own key");
+    let before = n.pub_key();
+    let mut imp = vec![CMD_IMPORT_PRIVATE_KEY];
+    imp.extend_from_slice(
+        &LocalIdentity::generate(&mut TestCrypto(XorShiftRng(42))).export()[..64],
+    );
+    for cmd in [
+        imp,
+        vec![CMD_SIGN_START],
+        vec![CMD_SIGN_DATA, 1],
+        vec![CMD_SIGN_FINISH],
+        vec![CMD_SET_DEVICE_PIN, 0xA0, 0x86, 0x01, 0x00],
+        b"\x33reset".to_vec(),
+    ] {
+        assert_eq!(n.one(&cmd), [RESP_CODE_DISABLED], "cmd {}", cmd[0]);
+    }
+    assert_eq!(n.pub_key(), before);
+    let refused = crate::cli::REFUSED_OVER_WIFI.as_bytes();
+    assert_eq!(&n.one(b"\x42get prv.key")[1..], b"??: prv.key");
+    assert!(n.one(b"\x42set prv.key 00")[1..].starts_with(b"unknown config: prv.key"));
+    assert_eq!(
+        &n.one(b"\x42get wifi.pwd")[1..],
+        crate::cli::WIFI_PWD_REFUSED.as_bytes()
+    );
+    assert_eq!(&n.one(b"\x42set find.allow 0011223344556677")[1..], refused);
+    assert_eq!(&n.one(b"\x42erase")[1..], refused);
+
+    // The build's own switch still wins.
+    n.role.key_export = false;
+    assert_eq!(n.one(&[CMD_EXPORT_PRIVATE_KEY]), [RESP_CODE_DISABLED]);
+    n.role.key_export = true;
+
+    n.rig.link.trust = Trusted;
+    assert_eq!(
+        &n.one(b"\x42set wifi.keyexport 0")[1..],
+        b"> wifi.keyexport is now 0"
+    );
+    n.rig.link.trust = Untrusted;
+    assert_eq!(n.one(&[CMD_EXPORT_PRIVATE_KEY]), [RESP_CODE_DISABLED]);
+}
+
+/// The USB console turns `wifi.keyexport` on, and it survives a reboot; a prefs file without
+/// the key boots with it off.
+#[test]
+fn wifi_keyexport_from_the_console_is_saved() {
+    let mut n = wifi_node(43);
+    n.rig.console.push_input(b"set wifi.keyexport 1\r");
+    let fx = n.step();
+    assert!(fx.save.contains(SaveMask::PREFS) && fx.reboot.is_none());
+    assert_eq!(n.role.prefs().wifi_key_export, 1);
+    let mut build = cfg();
+    build.cli_caps.companion_wifi = true;
+    for (stored, want) in [
+        (n.role.prefs().clone(), RESP_CODE_PRIVATE_KEY),
+        (
+            NodePrefs::companion(&BuildDefaults::default()),
+            RESP_CODE_DISABLED,
+        ),
+    ] {
+        let mut m = Node::boot_with(43, store_with(&stored), 0, &build).0;
+        m.rig.link.connect();
+        m.step();
+        m.rig.link.trust = crate::link::LinkTrust::Untrusted;
+        assert_eq!(m.one(&[CMD_EXPORT_PRIVATE_KEY])[0], want);
+    }
+}
+
+/// A TCP client cannot turn `wifi.keyexport` on (or off): not by its CLI in any spelling, and
+/// not by a message to the node's own contact.
+#[test]
+fn tcp_cannot_set_wifi_keyexport() {
+    let refused = crate::cli::REFUSED_OVER_WIFI;
+    let mut build = cfg();
+    build.cli_caps.companion_wifi = true;
+    let mut n = Node::boot_with(44, vc_store(), 0, &build).0;
+    n.rig.link.connect();
+    n.step();
+    vc_session(&mut n);
+    n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    for on in [0, 1] {
+        n.role.h().prefs.wifi_key_export = on;
+        let line = std::format!("set wifi.keyexport {}", 1 - on);
+        for (cli, want) in [
+            (line.clone(), std::string::String::from(refused)),
+            (std::format!("  {line}"), std::string::String::from(refused)),
+            (std::format!("01|{line}"), std::format!("01|{refused}")),
+        ] {
+            let r = n.one(std::format!("\x42{cli}").as_bytes());
+            assert_eq!(&r[1..], want.as_bytes(), "`{cli}`");
+        }
+        // The v-contact lowers the first letter, as a phone keyboard capitalises it.
+        for (i, text) in [line.clone(), line.replacen('s', "S", 1)]
+            .iter()
+            .enumerate()
+        {
+            let ts = T0_RTC + 5 + u32::from(on) * 10 + i as u32;
+            n.cmd(&vc_chat(&n, 0, ts, text.as_bytes()));
+            assert_eq!(vc_messages(&mut n), [refused], "`{text}`");
+        }
+        assert_eq!(n.role.prefs().wifi_key_export, on);
+    }
+    // The same message over Bluetooth is served, in one message.
+    n.role.h().prefs.wifi_key_export = 0;
+    n.rig.link.trust = crate::link::LinkTrust::Trusted;
+    n.cmd(&vc_chat(&n, 0, T0_RTC + 50, b"set wifi.keyexport 1"));
+    assert_eq!(vc_messages(&mut n).len(), 1);
+    assert_eq!(n.role.prefs().wifi_key_export, 1);
+    // With it on, the v-contact still withholds the key.
+    n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    n.cmd(&vc_chat(&n, 0, T0_RTC + 60, b"get prv.key"));
+    let got = vc_messages(&mut n);
+    assert!(got.len() == 1 && got[0].len() < 64, "no key in {got:?}");
+}
+
+/// A contact with the remote-CLI permission can neither set nor read `wifi.keyexport`.
+#[test]
+fn a_remote_contact_cannot_set_wifi_keyexport() {
+    let mut n = wifi_node(45);
+    for ts in [1, T0_RTC] {
+        for line in [
+            "set wifi.keyexport 1",
+            " 01|set wifi.keyexport 1",
+            "get wifi.keyexport",
+        ] {
+            let mut sys = n.rig.sys();
+            let mut fx = Effects::NONE;
+            let r = n
+                .role
+                .run_cli(line.as_bytes(), ts, CliSource::Remote, &mut sys, &mut fx);
+            assert!(r.as_str().ends_with("Unknown command"), "{}", r.as_str());
+            assert!(!fx.save.contains(SaveMask::PREFS));
+        }
+    }
+    assert_eq!(n.role.prefs().wifi_key_export, 0);
+}
+
+/// A remote contact or a TCP client that changes the network turns `wifi.keyexport` off, so it
+/// cannot choose where the key is exposed; the owner's own change over a trusted path keeps it.
+#[test]
+fn an_untrusted_network_change_turns_wifi_keyexport_off() {
+    let mut n = wifi_node(46);
+    for line in [
+        "set wifi.ssid evil",
+        "set wifi.pwd evil",
+        "set wifi.enabled 1",
+    ] {
+        for (source, untrusted, want) in [
+            (CliSource::Remote, false, 0),
+            (CliSource::App, true, 0),
+            (CliSource::App, false, 1),
+            (CliSource::Console, false, 1),
+        ] {
+            n.role.h().prefs.wifi_key_export = 1;
+            n.role.rx_untrusted = untrusted;
+            let mut sys = n.rig.sys();
+            let mut fx = Effects::NONE;
+            let r = n
+                .role
+                .run_cli(line.as_bytes(), T0_RTC, source, &mut sys, &mut fx);
+            assert!(r.as_str().starts_with("> wifi."), "{}", r.as_str());
+            assert!(fx.save.contains(SaveMask::PREFS));
+            assert_eq!(n.role.prefs().wifi_key_export, want, "`{line}`");
+        }
+    }
+    n.role.rx_untrusted = false;
+}
+
 /// Over TCP the app's CLI refuses `get wifi.pwd`; `set wifi.pwd` and the other WiFi commands
 /// still work, and over a trusted link `get wifi.pwd` answers as upstream.
 #[test]
@@ -2531,6 +2716,7 @@ fn cli_console_output_goes_to_the_console_only() {
             key_export: true,
             key_import: true,
             wifi_pwd_readable: true,
+            wifi_key_settable: true,
             factory_reset_ok: true,
             secret: false,
             to_console,

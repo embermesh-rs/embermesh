@@ -350,6 +350,9 @@ pub struct NodePrefs {
     /// failed, bit [`DMG_ALL`] also tries every known key. Other bits are cleared on load.
     /// This port's own key `zc.dmg`, written only while it is not 0.
     pub dmg: u8,
+    /// Companion WiFi: an app over TCP (no authentication) may export the private key. 0 off
+    /// (the default), 1 on. This port's own key `zc.wifi_kx`, written only while it is 1.
+    pub wifi_key_export: u8,
     /// Contact overflow (companion with a card, on-device UI builds): a full contact table
     /// moves its oldest contact to the card instead of dropping it, and an advert brings a card
     /// contact back. 0 off (the default), 1 on. This port's own key `zc.ovf`, written only
@@ -614,6 +617,7 @@ impl NodePrefs {
         bridge_channel: 0,
         bridge_secret: [0; 16],
         dmg: 0,
+        wifi_key_export: 0,
         #[cfg(any(test, feature = "ui-tap"))]
         contact_overflow: 0,
         #[cfg(any(test, feature = "ui-tap"))]
@@ -729,6 +733,7 @@ impl NodePrefs {
             bridge_channel: BRIDGE_DEFAULT_CHANNEL,
             bridge_secret: [0; 16],
             dmg: 0,
+            wifi_key_export: 0,
             #[cfg(any(test, feature = "ui-tap"))]
             contact_overflow: 0,
             #[cfg(any(test, feature = "ui-tap"))]
@@ -952,6 +957,7 @@ impl NodePrefs {
         self.msg_light = sane_bool(self.msg_light, 0);
         self.ota_ap = sane_bool(self.ota_ap, 0);
         self.dmg &= DMG_ON | DMG_ALL;
+        self.wifi_key_export = sane_bool(self.wifi_key_export, 0);
         if self.fan_mode > FAN_MODE_OFF {
             self.fan_mode = FAN_MODE_AUTO;
         }
