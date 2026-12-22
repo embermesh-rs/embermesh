@@ -331,6 +331,43 @@ fn a_dump_tcp_asked_for_goes_to_tcp_only() {
     assert!(n.got(App::Ble).is_empty() && n.got(App::Usb).is_empty());
 }
 
+/// A dump longer than the TCP queue reaches the client whole and in order, with a push sent
+/// meanwhile, however slowly the client reads.
+#[test]
+fn a_long_dump_over_tcp_loses_nothing() {
+    const N: usize = 15; // the test node holds 16
+    for per_step in [1, 3, 100] {
+        let mut n = Node::new();
+        with_contacts(&mut n, N as u64);
+        let dropped = n.tcp.dropped();
+        n.send(App::Tcp, &[CMD_GET_CONTACTS]);
+        let mut got = Vec::new();
+        for i in 0..200 {
+            if i == 1 {
+                use embermesh::link::CompanionLink as _;
+                n.link.try_send(&[0x83]).unwrap();
+            }
+            got.extend(core::iter::from_fn(|| n.tcp.tx.try_receive().ok()).take(per_step));
+            n.t += 20;
+            n.step();
+        }
+        let codes: Vec<u8> = got.iter().map(|f| f[0]).filter(|c| *c < 0x80).collect();
+        assert_eq!(codes[0], RESP_CODE_CONTACTS_START);
+        assert_eq!(codes[1..=N], [RESP_CODE_CONTACT; N]);
+        assert_eq!(codes[N + 1..], [RESP_CODE_END_OF_CONTACTS]);
+        let mut keys: Vec<_> = got
+            .iter()
+            .filter(|f| f[0] == RESP_CODE_CONTACT)
+            .map(|f| f[1..33].to_vec())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), N, "each contact once");
+        assert!(got.iter().any(|f| f[0] == 0x83), "the push was not lost");
+        assert_eq!(n.tcp.dropped(), dropped);
+    }
+}
+
 #[test]
 fn the_dump_ends_when_its_app_leaves_while_another_stays() {
     let mut n = Node::new();
