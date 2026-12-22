@@ -339,10 +339,10 @@ mod hw {
                 entropy_fault("entropy source lost");
             };
             let rct = &mut self.rct;
-            // A board with a battery reading lends ADC1 to it: after a lend the draw waits (with
-            // interrupts on) until the source has run undisturbed for as long as it was lent,
-            // then throws one raw block away; the check is repeated inside the critical section,
-            // so a lend that slips in during the wait is waited out too.
+            // A board with a battery reading lends ADC1 to it: after a lend the draw waits until
+            // the source has run undisturbed for as long as it was lent (at least 1 ms), then
+            // throws one raw block away. `em_app::rng::RngCell` calls this inside a critical
+            // section: interrupts are off for the wait too, about 1 ms, at most once per lend.
             let drawn = condition(dest, |raw| {
                 loop {
                     let step = CriticalSectionMutex::new(()).lock(|_| {

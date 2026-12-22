@@ -36,11 +36,11 @@ use crate::format::{self, fmt};
 use crate::geom::Rect;
 use crate::input::{InputEvent, Key};
 use crate::model::{
-    AdvertKind, ChannelKind, ConfirmClass, ContactSummary, ConvId, DisplayPrefs, IntSpec, Message,
-    MsgId, Name, NodeEvent, NodeStatus, NotReadable, PacketInfo, RadioState, Reason, Revisions,
-    SendError, SetError, SetOutcome, SettingId, SettingKind, SettingState, SettingValue,
-    SettingsCommand, SettingsError, SettingsLimits, SettingsOutcome, StorageCommand, StorageError,
-    StorageJob, StorageState, StorageStatus, UiNode,
+    AdvertKind, BatterySource, ChannelKind, ConfirmClass, ContactSummary, ConvId, DisplayPrefs,
+    IntSpec, Message, MsgId, Name, NodeEvent, NodeStatus, NotReadable, PacketInfo, RadioState,
+    Reason, Revisions, SendError, SetError, SetOutcome, SettingId, SettingKind, SettingState,
+    SettingValue, SettingsCommand, SettingsError, SettingsLimits, SettingsOutcome, StorageCommand,
+    StorageError, StorageJob, StorageState, StorageStatus, UiNode,
 };
 use crate::paint::{self, Cell, Paint};
 use crate::screens::apps::{self, Open};
@@ -3417,7 +3417,11 @@ impl Ui {
             r,
             |h| {
                 match batt {
-                    Some(b) => h.u8(1).u8(b.percent).u8(b.charging.map_or(2, |c| c as u8)),
+                    Some(b) => h
+                        .u8(1)
+                        .u8(b.percent)
+                        .u8(b.charging.map_or(2, |c| c as u8))
+                        .u8(b.source as u8),
                     None => h.u8(0),
                 };
             },
@@ -3425,16 +3429,35 @@ impl Ui {
                 c.fill_rect(r, SURFACE);
                 match batt {
                     Some(b) => {
-                        let fill = if b.charging == Some(true) {
-                            theme::CHANNELS
-                        } else if b.percent <= 15 {
-                            ERROR
-                        } else {
-                            TEXT
+                        // On USB the reading is not a charge: a full icon in the charging colour
+                        // and "USB". Just after USB went away: an empty icon and no figure yet.
+                        let (percent, fill, text, colour) = match b.source {
+                            BatterySource::External => {
+                                (100, theme::CHANNELS, fmt!(8, "USB"), TEXT2)
+                            }
+                            BatterySource::Settling => (0, TEXT, fmt!(8, "--"), DIM),
+                            BatterySource::Cell => {
+                                let fill = if b.charging == Some(true) {
+                                    theme::CHANNELS
+                                } else if b.percent <= 15 {
+                                    ERROR
+                                } else {
+                                    TEXT
+                                };
+                                (b.percent, fill, fmt!(8, "{}%", b.percent), TEXT2)
+                            }
                         };
-                        widgets::battery_icon(c, 262, 5, b.percent, fill);
-                        let t = fmt!(8, "{}%", b.percent);
-                        widgets::label_right(c, Face::Small, 318, 0, 20, BATT_LABEL_W, &t, TEXT2);
+                        widgets::battery_icon(c, 262, 5, percent, fill);
+                        widgets::label_right(
+                            c,
+                            Face::Small,
+                            318,
+                            0,
+                            20,
+                            BATT_LABEL_W,
+                            &text,
+                            colour,
+                        );
                     }
                     None => {
                         widgets::label_right(c, Face::Small, 318, 0, 20, BATT_LABEL_W, "--", DIM)

@@ -1,7 +1,10 @@
 //! The T-Deck keyboard and trackball.
 //!
 //! The keyboard is an ESP32-C3 on I2C0 at address 0x55 (100 kHz): each read returns one byte, the
-//! code of the last key pressed, or 0 when there was none. It is polled every [`POLL_MS`]. The
+//! code of the last key pressed, or 0 when there was none. It is polled every [`POLL_MS`] while
+//! the screen is on and every [`POLL_OFF_MS`] while it is off (the keyboard keeps the key until
+//! it is read). When the screen goes off the touch controller is put to sleep and the keyboard's
+//! backlight is turned off ([`KB_LIGHT_OFF`], retried); when it comes on the controller is woken. The
 //! trackball's four direction lines pulse low as the ball rolls: falling edges are counted per
 //! direction and every [`BALL_EDGES_PER_STEP`] of them make one step. The click (GPIO0) is
 //! debounced for [`CLICK_DEBOUNCE_MS`].
@@ -18,7 +21,7 @@ use em_ui::{InputEvent, Key};
 use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
-use embassy_time::{Duration, Ticker, Timer};
+use embassy_time::Timer;
 use esp_hal::Blocking;
 use esp_hal::gpio::{AnyPin, Input, InputConfig, Pull};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
@@ -27,11 +30,14 @@ use esp_hal::time::Rate;
 use log::{debug, error, info, warn};
 
 use super::touch::{self, Touch};
+use crate::pure::tdeck_power::{
+    KB_LIGHT_OFF, KbLightOff, POLL_OFF_MS, ScreenEdge, ScreenEdges, poll_ms,
+};
 
 /// The keyboard's I2C address.
 pub const KEYBOARD_ADDR: u8 = 0x55;
-/// How often the keyboard is read.
-pub const POLL_MS: u64 = 15;
+/// How often the keyboard is read while the screen is on.
+pub const POLL_MS: u64 = crate::pure::tdeck_power::POLL_ON_MS;
 /// Falling edges on one direction line that make one trackball step.
 pub const BALL_EDGES_PER_STEP: u32 = 3;
 /// How long the click must stay low to count.
@@ -184,19 +190,42 @@ async fn click_task(mut pin: Input<'static>) -> ! {
     }
 }
 
-/// Polls the keyboard every [`POLL_MS`] and turns the trackball edges into steps.
+/// Polls the keyboard every [`POLL_MS`] (screen off: [`POLL_OFF_MS`]) and turns the trackball
+/// edges into steps; sleeps and wakes the touch controller and turns the keyboard light off with
+/// the screen.
 #[embassy_executor::task]
 async fn keyboard_task(mut bus: I2c<'static, Blocking>, touch_int: Input<'static>) -> ! {
     info!(
-        "input: polling the keyboard at 0x{KEYBOARD_ADDR:02x} every {POLL_MS} ms, trackball {BALL_EDGES_PER_STEP} edges per step"
+        "input: polling the keyboard at 0x{KEYBOARD_ADDR:02x} every {POLL_MS} ms ({POLL_OFF_MS} ms with the screen off), trackball {BALL_EDGES_PER_STEP} edges per step"
     );
     // The touch controller shares the bus: looked for (and re-probed while absent), then read on the same tick.
     let mut touch = Touch::new(touch_int, embassy_time::Instant::now().as_millis());
-    let mut ticker = Ticker::every(Duration::from_millis(POLL_MS));
+    let mut screen = ScreenEdges::new();
+    let mut light = KbLightOff::default();
     let mut ball = BallSteps::default();
     let (mut ok, mut errors) = (false, 0u32);
     loop {
-        ticker.next().await;
+        let on = super::screen_on();
+        let now_ms = embassy_time::Instant::now().as_millis();
+        let edge = screen.update(on);
+        if edge == ScreenEdge::Off {
+            debug!("input: screen off, polling every {POLL_OFF_MS} ms");
+        }
+        light.screen(edge, now_ms);
+        if light.due(now_ms) {
+            match bus.write(KEYBOARD_ADDR, &KB_LIGHT_OFF) {
+                Ok(()) => light.done(),
+                Err(e) => debug!("input: keyboard light off failed: {e:?}"),
+            }
+        }
+        if on {
+            touch.wake(now_ms);
+        } else {
+            touch.sleep(&mut bus, now_ms);
+        }
+        // A screen that comes on is seen at the next slow tick at the latest (the key that woke
+        // it was read already).
+        Timer::after_millis(poll_ms(on)).await;
         let mut byte = [0u8; 1];
         match bus.read(KEYBOARD_ADDR, &mut byte) {
             Ok(()) => {

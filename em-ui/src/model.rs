@@ -224,6 +224,21 @@ pub struct Battery {
     pub percent: u8,
     /// Charging, when known.
     pub charging: Option<bool>,
+    /// What the reading is: the cell's charge, external power, or a cell still settling.
+    pub source: BatterySource,
+}
+
+/// What a [`Battery`] reading stands for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BatterySource {
+    /// The cell's voltage: `percent` is its charge.
+    #[default]
+    Cell,
+    /// External power (USB) holds the line above any cell voltage: `percent` means nothing. The
+    /// UI shows "USB".
+    External,
+    /// External power just went away and the cell is still recovering: no charge is shown yet.
+    Settling,
 }
 
 /// The GPS receiver, on a node that has one.

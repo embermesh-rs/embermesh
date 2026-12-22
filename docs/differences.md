@@ -858,6 +858,33 @@ from it:
   named zone is in use. Times on the air, in the message store and on the card stay UTC.
 - When the screen times out, the panel is turned fully off (its sleep mode), not only its
   backlight.
+- **Power saving.** The T-Deck saves power while the screen is off and while the GPS is not in
+  use:
+  - *Touch.* The touch controller sleeps while the screen is off, so a touch no longer wakes the
+    screen; a key, the trackball or a new message (with `wake`) does, and touch works again as
+    soon as the screen is on. (An older firmware flashed while the controller sleeps does not wake
+    it: turn the T-Deck off and on once.)
+  - *Keyboard.* While the screen is off the keyboard is read every 100 ms instead of every 15 ms
+    (a key still wakes the screen), and its backlight is turned off. The keyboard's own firmware
+    does not report its backlight, so the light stays off when the screen comes back: Alt+B turns
+    it on again, as before.
+  - *GPS.* A u-blox module that answers the version query is put into its software standby when the
+    GPS is turned off, and between the fixes of its periodic mode (every 300 s unless `gps period`
+    says otherwise). Any other module keeps running then, as before. The u-blox wakes on the next
+    use, and the firmware then sets it to one fix a second with only the NMEA sentences the node
+    reads. The setting is not saved in the module, and nothing about the GPS commands or their
+    replies changes.
+  - *USB power.* A battery reading above 4.30 V means the T-Deck runs on USB power: the status bar,
+    the quick settings shade and Settings show "USB" instead of a percentage. For about 6 s after
+    the cable comes out, while the cell voltage settles, the status bar and the shade show "--" and
+    Settings shows "Settling". With the screen on the battery is read every 2 s, so a cable shows
+    about 2 s after it goes in or comes out; with the screen off it is read every 30 s, and again
+    within a second of the screen coming on. The voltage and percentage shown change at most every
+    30 s otherwise. The node now knows it is on USB power: `power` answers `ext:yes` (it said
+    `ext:no` before), and the low-battery alert (`v.contact on` with `v.batteryalert`) works on
+    battery. Before, the T-Deck could not tell and never sent the alert.
+  - *CPU clock.* The image runs at 240 MHz as before; a build with `EM_TDECK_CPU_MHZ=160` (or
+    `80`) runs the CPU slower, for less power at the cost of slower drawing.
 - **Firmware updates.** The T-Deck takes updates only through its own "Firmware update" app:
   the user turns on Web upload, which joins the saved WiFi and shows the upload page's address
   with a one-window code (`http://<address>/u#K7QM-2XPA`: eight letters and digits, easy to
@@ -1559,17 +1586,17 @@ differences:
     a power cycle, or an xtask flash or reset.
   - *Battery.* The XIAO has no battery divider, so the battery reads 0, as in ZephCore and upstream.
     The RAK3112 reads no battery either. The LilyGo T-Deck reads its battery (the divider on GPIO4)
-    at boot and every 30 s: the ADC that the random number generator uses as its entropy source is
-    borrowed for about 0.2 ms per reading and checked when it is handed back. Random numbers are
-    drawn again only after the generator has run undisturbed for at least 1 ms. If the ADC ever
-    does not come back exactly as it was, the node resets (an entropy fault, as for any failed
-    check of the random number generator) and leaves the battery reading off until the next
-    power-on reset: the power switch, a battery or USB connected to a board without power, or the
-    reset button. The firmware's own power-off (`poweroff`, the low-battery power-off) is a deep
-    sleep, and waking from it keeps the battery reading off. Upstream MeshCore
-    reads the same pin with a fixed 3.3 V scale; EmberMesh uses the chip's eFuse ADC calibration,
-    so the two can differ by a few percent. The T-Deck has no charge-status line, so the screen
-    never shows charging.
+    at boot, then every 2 s with the screen on and every 30 s with it off: the ADC that the random
+    number generator uses as its entropy source is borrowed for about 0.2 ms per reading and checked
+    when it is handed back. Random numbers are drawn again only after the generator has run
+    undisturbed for at least 1 ms. If the ADC ever does not come back exactly as it was, the node
+    resets (an entropy fault, as for any failed check of the random number generator) and leaves the
+    battery reading off until the next power-on reset: the power switch, a battery or USB connected
+    to a board without power, or the reset button. The firmware's own power-off (`poweroff`, the
+    low-battery power-off) is a deep sleep, and waking from it keeps the battery reading off.
+    Upstream MeshCore reads the same pin with a fixed 3.3 V scale; EmberMesh uses the chip's eFuse
+    ADC calibration, so the two can differ by a few percent. The T-Deck has no charge-status line,
+    so the screen never shows charging.
   - *BLE address.* The identity address is derived from the chip's MAC and differs from the one
     ZephCore uses, so re-pair the phone (this adds to the bond change above).
   - *RAK3112 images* are released, marked Untested (little hardware testing). Both boards have an

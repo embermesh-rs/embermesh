@@ -1131,14 +1131,23 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 886;
 /// bytes against 2,146,848 after the port, 1,200 bytes, rounded up to the next KiB.
 /// Raised from 2098 to 2099 KiB for the retained clock marking a GPS time not vouched for across a warm reset: 2,148,496 bytes keyed
 /// against 2,148,144 before (+352).
-/// Raised from 2099 to 2100 KiB for `wifi.keyexport` (the opt-in for the key
+/// Raised from 2099 to 2105 KiB for the power saving (GPS standby, checked for silence and sent
+/// again if needed; touch controller sleep with a checked wake; slower keyboard reads with the
+/// screen off; the USB power display): 2,154,848 bytes keyed against 2,149,904 before, built at the
+/// same path (+4,944; the image was already over the old target). The size depends on the path of
+/// the checkout: the same source gave 2,154,336 to 2,154,848 bytes at three paths.
+/// Raised from 2105 to 2106 KiB for the battery display following a USB plug within about 2 s
+/// (faster readings with the screen on, timed settling, a hold on what is published), retried
+/// keyboard light and touch sleep commands and a GPS probe at the switch-on: 2,155,408 bytes
+/// keyed against 2,154,336 before, built at the same path (+1,072); 2,155,824 at another path.
+/// Raised from 2106 to 2107 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 2,150,240 bytes keyed against 2,149,232 before (+1008).
-/// Raised from 2100 to 2101 KiB for the contact dump's own room check through the link fan-out:
+/// Raised from 2107 to 2108 KiB for the contact dump's own room check through the link fan-out:
 /// 2,150,432 bytes keyed against 2,150,352 before (+80).
-/// Raised from 2,101 to 2,103 KiB for the radio preset checks (each radio's own frequency range,
+/// Raised from 2,108 to 2,110 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tdeck_companion` 2,153,040 bytes keyed.
-const ESP_TDECK_TARGET: u32 = 2103;
+const ESP_TDECK_TARGET: u32 = 2110;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration
