@@ -8,7 +8,13 @@ not obvious.
 
 - Check out `ember-meshcore` beside this repo: `<workspace>/embermesh` and `<workspace>/ember-meshcore`.
   The crates depend on `../../ember-meshcore`. CI uses the ref in `.github/ember-meshcore-ref`.
-- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `em-sensors`, `xtask`.
+- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `em-sensors`, `em-lua`, `xtask`.
+  `em-lua` (the runtime for untrusted Lua apps: patched Lua in C from `vendor/lua`, with its
+  `unsafe` kept in `src/ffi.rs`) must also build for the ESP32-S3 (below). On the T-Deck,
+  `fw-esp/src/tdeck/apps.rs` runs it (feature `lua-apps`), so far only in the bench image. Its fuzzer
+  is `em-lua/fuzz/run.sh`; run it after a change to the C code, also in 32 bits as on the chip
+  (`EM_FUZZ_TARGET=i686-unknown-linux-gnu`), and then the crate's tests too: `cargo +nightly test
+  -Zbuild-std --target i686-unknown-linux-gnu -p em-lua` (needs the nightly's `rust-src`).
   `em-flashrules` (the rules for flashing foreign images) must stay `no_std` and do no I/O, so it
   can build for the web flasher (`wasm32-unknown-unknown`, built in CI).
 - `fw-nrf/` is a separate workspace on the nightly pinned in `fw-nrf/rust-toolchain.toml`. Run
@@ -203,6 +209,9 @@ cargo clippy --locked --release --bin lilygo_tdeck_companion --features tdeck-ui
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-ota -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features ota-bench -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-apps -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-bench -- -D warnings
+cargo clippy --locked --release --manifest-path ../em-lua/Cargo.toml --target xtensa-esp32s3-none-elf -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
 cargo build --locked --release
 ```
@@ -322,7 +331,7 @@ A mistake here can brick a board or flash someone else's.
   board can still be backed up, check the by-id serial is that board's, and once EmberMesh runs,
   use `cargo xtask restore --data-only` if its data needs putting back. Only EmberMesh packages
   go this way; foreign images still go through `flash --foreign`.
-- Bench features `dev-stats`, `fault-test`, `dmg-test`, `sd-bench`, `settings-probe` and `ota-bench`
+- Bench features `dev-stats`, `fault-test`, `dmg-test`, `sd-bench`, `settings-probe`, `ota-bench` and `lua-bench`
   of `fw-esp` never go into an image you flash to a node the user uses (`sd-bench` logs every T-Deck backup
   passphrase; it compiles only together with `ui-stress`; `settings-probe` changes the node's
   settings on a script, and only `cargo xtask build lilygo-tdeck companion --settings-probe` builds
@@ -331,7 +340,11 @@ A mistake here can brick a board or flash someone else's.
   upload window's code, and only `cargo xtask build lilygo-tdeck companion --ota-bench` builds it,
   as an `-ota-bench` image, never in `build all`, a release or a signed image; its hardware test is
   `fw-esp/tools/hil/tdeck-ota/tdeck-ota.sh`, which follows the WiFi env-file rules of "Observer
-  hardware tests" and uses throwaway OTA keys only). The same goes for `dmg-test` on nRF52840: only
+  hardware tests" and uses throwaway OTA keys only; `lua-bench` is the Lua bench:
+  its USB console opens built-in test apps, hostile ones among them, and only `cargo xtask build
+  lilygo-tdeck companion --lua-bench` builds it, as a `-lua-bench` image, never in `build all`, a
+  release or a signed image. The feature `lua-apps` itself stays out of the shipped image until users
+  can choose an app and its permissions; permissions come from the user, never from an app's files). The same goes for `dmg-test` on nRF52840: only
   `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
   `build all`), for the bench. The experimental `crypto-v2` companion is kept out the same way:
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
@@ -370,7 +383,7 @@ reflash every node in the field.
   repo), built into the test image with `EM_OTA_PUBKEY=<its public key>`. Never test with the
   release key, and never put the release key on a bench.
 - `cargo xtask sign` refuses dev images (no key built in), bench images (`fault-test`,
-  `dev-stats`, `dmg-test`, `settings-probe`, `ota-bench`) and images built for another key. Do not work around this. A dev image accepts
+  `dev-stats`, `dmg-test`, `settings-probe`, `ota-bench`, `lua-bench`) and images built for another key. Do not work around this. A dev image accepts
   unsigned updates from anyone in range: never flash one to a node the user uses.
 - Release signing happens only in the Release workflow, in the protected `release` environment (the
   variable `EM_OTA_PUBKEY`, the secret `EM_OTA_SIGNING_KEY`). Do not move the secret elsewhere, add

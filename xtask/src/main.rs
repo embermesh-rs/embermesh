@@ -151,6 +151,7 @@ fn build(args: &BuildArgs) -> Result<()> {
         crypto_v2: args.crypto_v2,
         settings_probe: args.settings_probe,
         ota_bench: args.ota_bench,
+        lua_bench: args.lua_bench,
     };
     let steps = match &args.selection {
         Selection::All => {
