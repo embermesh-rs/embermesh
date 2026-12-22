@@ -217,7 +217,6 @@ fn lua(text: &str) -> String {
 
 /// `em_appkit::value` is the firmware's side of the same bytes.
 #[test]
-#[ignore = "em_appkit::value has no bodies yet; take this line out with them"]
 fn the_firmware_side_agrees_about_the_bytes() {
     fn write(w: &mut value::Writer<'_>, v: &V) {
         let head = match v {

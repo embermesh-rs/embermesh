@@ -14,7 +14,7 @@ use std::vec::Vec;
 
 use crate::gfx::{self, Changed, Region};
 use crate::heap::CELL;
-use crate::host::{Event, Host, LogRing, PresentErr, Reply, Stopped, UNSUPPORTED, Wait};
+use crate::host::{Event, Host, LogRing, PresentErr, REPLY_MAX, Reply, Stopped, UNSUPPORTED, Wait};
 use crate::vm::{
     App, DEFAULT_BLOCK, End, LoadErr, Mailbox, Permissions, Picture, Source, StackLimits, StopFlag,
 };
@@ -256,6 +256,67 @@ impl Answer {
                 len: bytes.len(),
             },
             bytes: bytes.into(),
+        }
+    }
+
+    /// A random one, as a firmware full of errors would give: often a value or nearly one, now and
+    /// then with a wrong count, a changed byte, an end that is missing or a length that is a lie.
+    /// `below(n)` draws a number from 0 to `n - 1`.
+    pub fn random(below: &mut dyn FnMut(usize) -> usize) -> Self {
+        let mut bytes = Vec::new();
+        random_value(below, 0, &mut bytes);
+        if below(8) == 0 {
+            let at = below(bytes.len());
+            bytes[at] = below(256) as u8;
+        }
+        if below(16) == 0 {
+            bytes.truncate(below(bytes.len()));
+        }
+        let status = if below(4) == 0 { below(256) } else { 0 };
+        let status = if below(2) == 0 { status % 16 } else { status };
+        let mut answer = Self::new(status as u8, &bytes);
+        answer.reply.len = match below(32) {
+            0 => usize::MAX,
+            1 => below(REPLY_MAX + 9),
+            _ => answer.reply.len,
+        };
+        answer
+    }
+}
+
+/// Writes a value that is at most one level deeper than allowed.
+fn random_value(below: &mut dyn FnMut(usize) -> usize, depth: usize, out: &mut Vec<u8>) {
+    let count = match below(16) {
+        0 => below(300),
+        n => n % 5,
+    };
+    let claim = if below(64) == 0 { below(65_536) } else { count };
+    // Arrays come twice as often as the rest: the results of some functions are arrays.
+    let tag = [0, 1, 2, 3, 4, 5, 5, 6][below(if depth > 4 { 5 } else { 8 })];
+    out.push(tag);
+    let claim = &(claim as u16).to_le_bytes();
+    match tag {
+        0..=2 => {}
+        3 => out.extend((0..8).map(|_| below(256) as u8)),
+        4 => {
+            out.extend(claim);
+            out.extend((0..count).map(|_| below(256) as u8));
+        }
+        5 => {
+            out.extend(claim);
+            // No tree of hundreds with hundreds each.
+            for _ in 0..count {
+                random_value(below, if count > 4 { 5 } else { depth + 1 }, out);
+            }
+        }
+        _ => {
+            out.push(claim[0]);
+            for _ in 0..count & 0xff {
+                let key = below(4);
+                out.push(key as u8);
+                out.extend((0..key).map(|_| b'a' + below(3) as u8));
+                random_value(below, if count > 4 { 5 } else { depth + 1 }, out);
+            }
         }
     }
 }
