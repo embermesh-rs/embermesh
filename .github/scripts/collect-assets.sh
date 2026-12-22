@@ -6,8 +6,9 @@
 #   .github/scripts/collect-assets.sh <out dir> <tools dir> <tag> <dist dir> <esp dir> <maint dir> <em-web dir> \
 #       <otafix dir> <otafix.lock>
 #
-# <esp dir> holds the signed ESP32-S3 files (XIAO ESP32-S3, RAK3112, T-Beam 1W, T-Deck companion) the release
-# workflow's esp jobs built, signed and checked.
+# <esp dir> holds the signed ESP32-S3 files (XIAO ESP32-S3, RAK3112, T-Beam 1W, Station G2, T-Beam
+# Supreme, Heltec WiFi LoRa 32, T-Deck companion) the release workflow's esp jobs built, signed and
+# checked.
 # <maint dir> holds the nRF52840 tool images the build job packaged: per board the maint package
 # (*_maint-ota.zip), the wipe package (*_wipe-ota.zip) and the wipe UF2
 # (*_WIPE-identity-and-contacts.uf2). They are published only inside embermesh-tools-<tag>.tar.gz,
@@ -23,10 +24,10 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$dist"
 
 roles=(repeater companion room_server sensor kiss)
-# The SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1 and the WisMesh Tag are untested
-# boards, marked Untested.
+# The SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag and the
+# ThinkNode M3 are untested boards, marked Untested.
 for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak4631 seeed_sensecap_solar heltec_t114 \
-  seeed_wio_tracker_l1 rak_wismesh_tag; do
+  seeed_wio_tracker_l1 rak_wismesh_tag elecrow_thinknode_m3; do
   for role in "${roles[@]}"; do
     install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"
   done
@@ -44,13 +45,13 @@ for role in "${roles[@]}"; do
 done
 
 # ESP32-S3: the merged flash image of every role, and the signed OTA package of the roles that
-# have one, for the XIAO ESP32-S3, the RAK3112 and the LilyGo T-Beam 1W (untested boards, marked
-# Untested), and the
-# LilyGo T-Deck companion (untested too; its only role), and the three Heltec WiFi LoRa 32
-# boards (untested, no uplink images). Not the bridge repeaters
+# have one, for the XIAO ESP32-S3, the RAK3112, the LilyGo T-Beam 1W and the B&Q Station G2, the
+# LilyGo T-Deck companion (its only role), and the three Heltec WiFi LoRa 32 boards and the LilyGo
+# T-Beam Supreme (no uplink images). All but the XIAO and the T-Beam 1W are untested
+# boards. Not the bridge repeaters
 # (*_repeater_bridge_*): BRIDGE_RELEASED in xtask/src/table.rs lets them be released, but this
 # list does not publish them yet.
-for board in xiao_esp32s3 rak3112 lilygo_tbeam_1w; do
+for board in xiao_esp32s3 rak3112 lilygo_tbeam_1w station_g2; do
   for role in companion repeater room_server repeater_uplink room_server_uplink sensor kiss observer; do
     install -m 644 "$esp/${board}_${role}-merged.bin" "$dist/"
   done
@@ -58,8 +59,9 @@ for board in xiao_esp32s3 rak3112 lilygo_tbeam_1w; do
     install -m 644 "$esp/${board}_${role}.ota" "$dist/"
   done
 done
-# The Heltec WiFi LoRa 32 V3, V4 and V4-R8 (untested): six roles, no uplink images.
-for board in heltec_v3 heltec_v4 heltec_v4r8; do
+# The Heltec WiFi LoRa 32 V3, V4 and V4-R8 and the LilyGo T-Beam Supreme (untested): six roles, no
+# uplink images.
+for board in heltec_v3 heltec_v4 heltec_v4r8 lilygo_tbeam_supreme; do
   for role in companion repeater room_server sensor kiss observer; do
     install -m 644 "$esp/${board}_${role}-merged.bin" "$dist/"
   done
@@ -82,11 +84,10 @@ stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/tools"
 maint_files=()
-# The RAK4631's, the T1000-E's, the SenseCAP Solar Node's, the T114's, the Wio Tracker L1's and the
-# WisMesh Tag's too: the web flasher's
-# nRF52 backup runs the maint image.
+# The RAK4631's, the T1000-E's, the SenseCAP Solar Node's, the T114's, the Wio Tracker L1's, the
+# WisMesh Tag's and the ThinkNode M3's too: the web flasher's nRF52 backup runs the maint image.
 for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak3401_1w rak4631 seeed_t1000e \
-  seeed_sensecap_solar heltec_t114 seeed_wio_tracker_l1 rak_wismesh_tag; do
+  seeed_sensecap_solar heltec_t114 seeed_wio_tracker_l1 rak_wismesh_tag elecrow_thinknode_m3; do
   for f in "${board}_maint-ota.zip" "${board}_wipe-ota.zip" "${board}_WIPE-identity-and-contacts.uf2"; do
     install -m 644 "$maint/$f" "$stage/tools/"
     maint_files+=("tools/$f")

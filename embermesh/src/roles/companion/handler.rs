@@ -729,6 +729,8 @@ impl CompanionHandler {
     /// Queues a reply that carries a secret (the private key, the WiFi password, the Bluetooth
     /// PIN, a signature): it goes to the asking app only, and only over a trusted link
     /// ([`CompanionLink::try_send_trusted`]); never a copy to another app, never to a TCP client.
+    /// (The key a TCP app may export with `wifi.keyexport` on goes by
+    /// [`reply_private`](Self::reply_private).)
     ///
     /// [`CompanionLink::try_send_trusted`]: crate::link::CompanionLink::try_send_trusted
     pub(crate) fn reply_secret(&mut self, frame: &[u8]) -> bool {
@@ -736,7 +738,8 @@ impl CompanionHandler {
     }
 
     /// Queues a reply for the asking app alone, whatever its trust (the start of the contact
-    /// dump): never a copy to another app ([`CompanionLink::try_send_private`]).
+    /// dump, and the private key a TCP app asked for with `wifi.keyexport` on): never a copy to
+    /// another app ([`CompanionLink::try_send_private`]).
     ///
     /// [`CompanionLink::try_send_private`]: crate::link::CompanionLink::try_send_private
     pub(crate) fn reply_private(&mut self, frame: &[u8]) -> bool {

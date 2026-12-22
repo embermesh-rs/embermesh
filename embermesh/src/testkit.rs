@@ -569,6 +569,8 @@ pub struct RecordingRadioCtl {
     pub boosted: bool,
     /// The last transmit gate published ([`TxGate::Unconfigured`] until a role publishes one).
     pub gate: TxGate,
+    /// What the radio runs when it did not take the settings set (`Some(None)`: off the air).
+    pub off_settings: Option<Option<(ModemConfig, i8)>>,
     /// The CAD prefs of every `apply_cad` call, oldest first.
     pub cad_applied: Vec<CadPrefs, 8>,
     /// What `apply_cad` reports back as `(offset, base)`; `None` echoes the prefs.
@@ -648,6 +650,13 @@ impl RadioCtl for RecordingRadioCtl {
     /// `Some` once a modem config was set; the power is 0 until one is set.
     fn modem(&self) -> Option<(ModemConfig, i8)> {
         self.modem_cfg.map(|c| (c, self.tx_dbm.unwrap_or(0)))
+    }
+    fn active(&self) -> (Option<(ModemConfig, i8)>, TxGate) {
+        match self.off_settings {
+            None => (self.modem(), self.gate),
+            Some(run) if self.gate.is_open() => (run, TxGate::NotApplied),
+            Some(run) => (run, self.gate),
+        }
     }
     fn set_rx_boosted_gain(&mut self, on: bool) -> bool {
         if self.supports_boost {

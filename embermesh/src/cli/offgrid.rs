@@ -93,6 +93,9 @@ pub fn offgrid_freq_edited(p: &mut NodePrefs) {
 /// `offgridSet`: on moves to the nearest off-grid frequency and remembers the one left; off
 /// returns to it. A node already on an off-grid frequency stays there both ways. BW, SF, CR and
 /// TX power are never touched.
+///
+/// A repeat flag can be set off an off-grid frequency only while a refused preset is replaced by
+/// the fallback (the boot keeps it then): the home frequency remembered with it still counts.
 pub fn offgrid_set(p: &mut NodePrefs, on: bool) -> OffgridResult {
     if on {
         if offgrid_active(p) {
@@ -107,17 +110,15 @@ pub fn offgrid_set(p: &mut NodePrefs, on: bool) -> OffgridResult {
         if khz == 0 {
             return OffgridResult::NoBand;
         }
-        p.offgrid_home_freq = p.freq;
+        if p.client_repeat == 0 {
+            p.offgrid_home_freq = p.freq;
+        }
         p.freq = khz as f32 / 1000.0;
         p.client_repeat = 1;
         return OffgridResult::Retuned;
     }
     let was_set = p.client_repeat != 0;
-    let home = if offgrid_active(p) {
-        p.offgrid_home_freq
-    } else {
-        0.0
-    };
+    let home = if was_set { p.offgrid_home_freq } else { 0.0 };
     p.client_repeat = 0;
     p.offgrid_home_freq = 0.0;
     if home != 0.0 {
@@ -212,5 +213,16 @@ mod tests {
         let mut p = prefs(868.0, 1, 869.618);
         offgrid_freq_edited(&mut p);
         assert!(p.client_repeat == 0 && p.offgrid_home_freq == 0.0 && p.freq == 868.0);
+    }
+
+    /// A flag kept beside a fallback frequency keeps its home, on and off.
+    #[test]
+    fn a_kept_flag_keeps_its_home() {
+        let mut p = prefs(869.618, 1, 915.0);
+        assert_eq!(offgrid_set(&mut p, true), OffgridResult::Retuned);
+        assert!(p.freq == 869.495 && p.offgrid_home_freq == 915.0);
+        let mut p = prefs(869.618, 1, 915.0);
+        assert_eq!(offgrid_set(&mut p, false), OffgridResult::Retuned);
+        assert!(p.freq == 915.0 && p.offgrid_home_freq == 0.0 && p.client_repeat == 0);
     }
 }

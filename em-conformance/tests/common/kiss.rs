@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use embermesh::effects::ModemConfig;
 use embermesh::link::Console;
-use embermesh::prefs::{BuildDefaults, NodePrefs};
+use embermesh::prefs::{BuildDefaults, NodePrefs, RadioKind};
 use embermesh::radio_ctl::RadioCtl;
 use embermesh::roles::kiss::{KissIo, KissModem};
 use embermesh::testkit::FakeBoard;
@@ -249,7 +249,7 @@ pub fn replay(input: &Value, opts: Opts) -> Vec<Value> {
     let id = LocalIdentity::import(&prv).expect("self identity");
     let mut prefs = NodePrefs::new(&BuildDefaults::default());
     let mut modem = KissModem::new();
-    modem.init_defaults(500.0, false);
+    modem.init_defaults(500.0, RadioKind::Sx126x);
 
     let flush = |host: &mut Host, t: u32| {
         if !host.out.is_empty() {

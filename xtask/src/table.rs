@@ -148,7 +148,8 @@ pub enum Board {
     /// by the word `t1000` (`em-backup`'s family words).
     SeeedT1000e,
     /// LilyGo T-Beam 1W (ESP32-S3-WROOM-1 N16R8: 16 MB flash, 8 MB octal PSRAM; an SX1262 behind
-    /// a 1 W PA, a PA fan and thermistor; native USB-Serial-JTAG). Released, marked untested.
+    /// a 1 W PA, a PA fan and thermistor; native USB-Serial-JTAG). Released (tested on hardware as a
+    /// companion).
     LilygoTbeam1w,
     /// Seeed SenseCAP Solar Node P1 (nRF52840, SX1262 with an RXEN line, L76KB GNSS, 2 MB QSPI
     /// flash; S140 7.3.0 and a UF2 bootloader with the app at 0x27000, like the XIAO nRF52840's).
@@ -164,6 +165,16 @@ pub enum Board {
     /// RAK WisMesh Tag (nRF52840, SX1262, AT6558R GNSS; S140 6.1.1, app at 0x26000). Released,
     /// marked untested. Its bootloader's Board-ID is `WisMesh-Tag`, its drive label `RAK4631`.
     RakWismeshTag,
+    /// B&Q Station G2 (ESP32-S3-WROOM-1 N16R8: 16 MB flash, 8 MB octal PSRAM; an SX1262 behind a
+    /// PA of up to about 35 dBm; native USB-Serial-JTAG). Released, marked untested.
+    StationG2,
+    /// LilyGo T-Beam Supreme with the SX1262 (ESP32-S3FN8: 8 MB flash, no embedded PSRAM; an
+    /// AXP2101 power chip; native USB-Serial-JTAG). Released, marked untested. The LR1121 version
+    /// is not supported.
+    LilygoTbeamSupreme,
+    /// Elecrow ThinkNode M3 (nRF52840, LR1110 radio, NMEA GNSS, no screen; S140 6.1.1, app at
+    /// 0x26000). Released, marked untested. Its stock bootloader's Board-ID is not known.
+    ElecrowThinkNodeM3,
 }
 
 impl Board {
@@ -180,7 +191,7 @@ impl Board {
     }
 
     /// Every board, in table order.
-    pub const ALL: [Board; 20] = [
+    pub const ALL: [Board; 23] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -201,6 +212,9 @@ impl Board {
         Board::HeltecT114,
         Board::SeeedWioTrackerL1,
         Board::RakWismeshTag,
+        Board::StationG2,
+        Board::LilygoTbeamSupreme,
+        Board::ElecrowThinkNodeM3,
     ];
 
     /// Canonical command-line name.
@@ -226,6 +240,9 @@ impl Board {
             Board::HeltecT114 => "heltec-t114",
             Board::SeeedWioTrackerL1 => "seeed-wio-tracker-l1",
             Board::RakWismeshTag => "rak-wismesh-tag",
+            Board::StationG2 => "station-g2",
+            Board::LilygoTbeamSupreme => "lilygo-tbeam-supreme",
+            Board::ElecrowThinkNodeM3 => "elecrow-thinknode-m3",
         }
     }
 
@@ -240,17 +257,20 @@ impl Board {
             | Board::XiaoEsp32s3
             | Board::HeltecT096
             | Board::Rak4631
-            | Board::SeeedT1000e => BoardStatus::Released,
+            | Board::SeeedT1000e
+            | Board::LilygoTbeam1w => BoardStatus::Released,
             Board::Rak3112
             | Board::LilygoTdeck
             | Board::HeltecV3
             | Board::HeltecV4
             | Board::HeltecV4R8
-            | Board::LilygoTbeam1w
             | Board::SeeedSensecapSolar
             | Board::HeltecT114
             | Board::SeeedWioTrackerL1
-            | Board::RakWismeshTag => BoardStatus::Untested,
+            | Board::RakWismeshTag
+            | Board::StationG2
+            | Board::LilygoTbeamSupreme
+            | Board::ElecrowThinkNodeM3 => BoardStatus::Untested,
             Board::Xiao54Lr2021 => BoardStatus::Unreleased,
         }
     }
@@ -278,6 +298,9 @@ impl Board {
             Board::HeltecT114 => "Heltec Mesh Node T114",
             Board::SeeedWioTrackerL1 => "Seeed Wio Tracker L1",
             Board::RakWismeshTag => "RAK WisMesh Tag",
+            Board::StationG2 => "B&Q Station G2",
+            Board::LilygoTbeamSupreme => "LilyGo T-Beam Supreme",
+            Board::ElecrowThinkNodeM3 => "Elecrow ThinkNode M3",
         }
     }
 
@@ -292,6 +315,7 @@ impl Board {
             | Board::HeltecT096
             | Board::HeltecT114
             | Board::RakWismeshTag
+            | Board::ElecrowThinkNodeM3
             | Board::Techo => Some(0x00B6),
             // s140 7.3.0
             Board::Xiao
@@ -306,7 +330,9 @@ impl Board {
             | Board::HeltecV3
             | Board::HeltecV4
             | Board::HeltecV4R8
-            | Board::LilygoTbeam1w => None,
+            | Board::LilygoTbeam1w
+            | Board::StationG2
+            | Board::LilygoTbeamSupreme => None,
         }
     }
 
@@ -334,6 +360,9 @@ impl Board {
             Board::HeltecT114 => "t114",
             Board::SeeedWioTrackerL1 => "wio-l1",
             Board::RakWismeshTag => "wismesh-tag",
+            Board::StationG2 => "g2",
+            Board::LilygoTbeamSupreme => "tbeams3",
+            Board::ElecrowThinkNodeM3 => "m3",
         }
     }
 
@@ -357,7 +386,9 @@ impl Board {
             | Board::HeltecV3
             | Board::HeltecV4
             | Board::HeltecV4R8
-            | Board::LilygoTbeam1w => Chip::Esp32s3,
+            | Board::LilygoTbeam1w
+            | Board::StationG2
+            | Board::LilygoTbeamSupreme => Chip::Esp32s3,
             _ => Chip::Nrf52840,
         }
     }
@@ -541,7 +572,7 @@ pub enum Feature {
     /// The environment sensors (`fw-nrf`, `env-sensors`: the RAK4631 and Wio Tracker L1 images).
     EnvSensors,
     /// The LR1110 radio driver in place of the SX126x one (`fw-nrf`, nRF52840: the Seeed
-    /// T1000-E).
+    /// T1000-E and the Elecrow ThinkNode M3).
     Lr1110,
     /// The companion's WiFi station and TCP companion port next to BLE (`fw-esp`
     /// `companion-wifi`; the XIAO ESP32-S3 companion).
@@ -564,6 +595,12 @@ pub enum Feature {
     /// The PA fan control and its commands (`fw-esp` `pa-fan`; every LilyGo T-Beam 1W image, and
     /// no other).
     PaFan,
+    /// The drive setting of an SX1262 with a PA behind it (`fw-esp` `external-pa`; every B&Q
+    /// Station G2 image. The T-Beam 1W's get it through `pa-fan`).
+    ExternalPa,
+    /// The AXP2101 power chip (`fw-esp` `axp2101`; every LilyGo T-Beam Supreme image, and no
+    /// other: without it the radio has no supply).
+    Axp2101,
 }
 
 impl Feature {
@@ -589,6 +626,8 @@ impl Feature {
             Feature::HandheldOta => "handheld-hotspot",
             Feature::LightSleep => "light-sleep",
             Feature::PaFan => "pa-fan",
+            Feature::ExternalPa => "external-pa",
+            Feature::Axp2101 => "axp2101",
         }
     }
 }
@@ -699,10 +738,16 @@ const ESP_BASE: u32 = 0x10000;
 /// (1236 KiB) with the CI stand-in key, 1,277,088 bytes with the battery reading's shared code.
 /// Raised from 1248 to 1249 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the XIAO ESP32-S3 companion 1,278,128 bytes keyed
 /// against 1,277,840 before (+288), the RAK3112's 1,278,208 against 1,277,920.
-/// Raised from 1249 to 1254 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `rak3112_companion` 1,283,696 bytes keyed against 1,278,656 (+5,040).
-const ESP_COMPANION_TARGET: u32 = 1254;
+/// Raised from 1249 to 1250 KiB for `wifi.keyexport` (the opt-in for the key
+/// export over WiFi: its command, replies and prefs key):
+/// 1,279,696 bytes keyed against 1,278,704 before (+992), the RAK3112 companion.
+/// Raised from 1,250 to 1,252 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `rak3112_companion` 1,281,296 bytes keyed
+/// against 1,279,760.
+/// Raised from 1252 to 1257 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `rak3112_companion` 1,285,840 bytes keyed
+/// against 1,280,640.
+const ESP_COMPANION_TARGET: u32 = 1257;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
 // larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
@@ -713,17 +758,26 @@ const ESP_COMPANION_TARGET: u32 = 1254;
 /// against 1,247,280 before (CI stand-in key; that was already 48 bytes over 1218 KiB).
 /// Raised from 1219 to 1220 KiB for the mesh time sync's vouch cutoff and the advert hold's end:
 /// 1,248,288 bytes keyed against 1,247,904 before both (+272, then +112).
-/// Raised from 1220 to 1224 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `heltec_v3_companion` 1,253,136 bytes keyed against 1,248,144 (+4,992).
-const HELTEC_V3_COMPANION_TARGET: u32 = 1224;
+/// Raised from 1,220 to 1,222 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `heltec_v3_companion` 1,250,528 bytes keyed
+/// against 1,249,232.
+/// Raised from 1222 to 1226 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `heltec_v3_companion` 1,255,984 bytes keyed
+/// against 1,250,800.
+const HELTEC_V3_COMPANION_TARGET: u32 = 1226;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
 /// with the transmit-start signal and the fan prefs keys every board now carries.
-/// Raised from 1213 to 1218 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `heltec_v4_companion` 1,246,896 bytes keyed against 1,241,840 (+5,056).
-const HELTEC_V4_COMPANION_TARGET: u32 = 1218;
+/// Raised from 1213 to 1214 KiB for `wifi.keyexport` (the opt-in for the key
+/// export over WiFi: its command, replies and prefs key):
+/// 1,242,848 bytes keyed against 1,241,888 before (+960).
+/// Raised from 1,214 to 1,216 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `heltec_v4_companion` 1,244,512 bytes keyed
+/// against 1,242,928.
+/// Raised from 1216 to 1221 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `heltec_v4_companion` 1,249,792 bytes keyed
+/// against 1,244,592.
+const HELTEC_V4_COMPANION_TARGET: u32 = 1221;
 /// Warn target (KiB) of the Heltec V4-R8 companion: the XIAO's companion (BLE, the OTA hotspot and
 /// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
 /// switching, the eFuse PSRAM guard, the battery reading). Measured 1,282,528 bytes (1252.5 KiB),
@@ -732,10 +786,16 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1218;
 /// against 1,283,088 before (CI stand-in key; that was already 16 bytes over 1253 KiB).
 /// Raised from 1254 to 1255 KiB for the mesh time sync's vouch cutoff and the advert hold's end:
 /// 1,284,208 bytes keyed against 1,283,808 before both (+272, then +128).
-/// Raised from 1255 to 1260 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `heltec_v4r8_companion` 1,289,264 bytes keyed against 1,284,240 (+5,024).
-const HELTEC_V4R8_COMPANION_TARGET: u32 = 1260;
+/// Raised from 1255 to 1256 KiB for `wifi.keyexport` (the opt-in for the key
+/// export over WiFi: its command, replies and prefs key):
+/// 1,285,296 bytes keyed against 1,284,288 before (+1008).
+/// Raised from 1,256 to 1,257 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `heltec_v4r8_companion` 1,286,848 bytes keyed
+/// against 1,285,392.
+/// Raised from 1257 to 1262 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `heltec_v4r8_companion` 1,291,392 bytes keyed
+/// against 1,286,176.
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1262;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
 /// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
 /// server 870,592 bytes (850.2 KiB).
@@ -743,12 +803,13 @@ const HELTEC_V4R8_COMPANION_TARGET: u32 = 1260;
 /// against 890,848 before (CI stand-in key).
 /// Raised from 871 to 872 KiB for the mesh time sync's admission cap and vouch cutoff: the V3
 /// repeater 892,160 bytes keyed against 891,776 (+384).
-/// Raised from 872 to 875 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `heltec_v3_repeater` 895,344 bytes keyed against 892,384 (+2,960).
-/// Raised from 875 to 876 KiB for forwarding later copies of a refused packet and keeping the plain ACK:
-/// `heltec_v3_repeater` 895,984 bytes keyed against 895,632 (+352).
-const HELTEC_V3_OTA_TARGET: u32 = 876;
+/// Raised from 872 to 874 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `heltec_v3_repeater` 894,320 bytes keyed
+/// against 892,496.
+/// Raised from 874 to 878 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `heltec_v3_repeater` 898,896 bytes keyed
+/// against 894,384.
+const HELTEC_V3_OTA_TARGET: u32 = 878;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 repeater and room server (WiFi OTA, as
 /// the plain OTA target, plus the FEM code). Measured: the repeaters 883,904 bytes (V4, 863.2 KiB,
 /// which sets it) and 883,520 bytes (V4-R8), the room servers 864,464 and 864,064 bytes.
@@ -756,12 +817,13 @@ const HELTEC_V3_OTA_TARGET: u32 = 876;
 /// against 884,528 before (CI stand-in key).
 /// Raised from 865 to 866 KiB for the mesh time sync's vouch cutoff and the advert hold's end: the
 /// V4 repeater 885,856 bytes keyed against 885,392 before both (+368, then +96).
-/// Raised from 866 to 869 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `heltec_v4_repeater` 889,040 bytes keyed against 885,952 (+3,088).
-/// Raised from 869 to 870 KiB for forwarding later copies of a refused packet and keeping the plain ACK:
-/// `heltec_v4_repeater` 889,760 bytes keyed against 889,344 (+416).
-const HELTEC_V4_OTA_TARGET: u32 = 870;
+/// Raised from 866 to 868 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `heltec_v4_repeater` 888,208 bytes keyed
+/// against 886,096.
+/// Raised from 868 to 872 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `heltec_v4_repeater` 892,784 bytes keyed
+/// against 888,160.
+const HELTEC_V4_OTA_TARGET: u32 = 872;
 /// Warn target (KiB) of the Heltec V3 sensor and KISS modem (no WiFi, as [`ESP_TARGET`]).
 /// Measured: the sensor 455,088 bytes (444.4 KiB), which sets it, the KISS modem 308,944 bytes
 /// (301.7 KiB).
@@ -769,12 +831,13 @@ const HELTEC_V4_OTA_TARGET: u32 = 870;
 /// against 455,680 before (CI stand-in key).
 /// Raised from 446 to 447 KiB for the mesh time sync's admission cap and vouch cutoff: the V3
 /// sensor 457,072 bytes keyed against 456,512 (+560).
-/// Raised from 447 to 450 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `heltec_v3_sensor` 460,176 bytes keyed against 457,328 (+2,848).
-/// Raised from 450 to 451 KiB for the limit on the answers to node discovery and the second round of forward limits:
-/// `heltec_v3_sensor` 461,200 bytes keyed against 460,640 (+560).
-const HELTEC_V3_TARGET: u32 = 451;
+/// Raised from 447 to 449 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `heltec_v3_sensor` 459,200 bytes keyed
+/// against 457,504.
+/// Raised from 449 to 453 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `heltec_v3_sensor` 463,840 bytes keyed
+/// against 458,896.
+const HELTEC_V3_TARGET: u32 = 453;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 sensor and KISS modem (no WiFi, as
 /// [`ESP_TARGET`]). Measured: the sensors 449,296 bytes (V4, 438.8 KiB, which sets it) and
 /// 448,960 bytes (V4-R8), the KISS modems 303,760 and 303,504 bytes.
@@ -785,29 +848,35 @@ const HELTEC_V3_TARGET: u32 = 451;
 /// Raised from 441 to 442 KiB for keeping a held advert until it is queued and ending the advert
 /// hold only on a mesh step the clock took: the V4 sensor 451,472 bytes keyed (112 bytes under
 /// 441 KiB, less than local keyed builds come out under CI's).
-/// Raised from 442 to 444 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `heltec_v4_sensor` 454,192 bytes keyed against 451,408 (+2,784).
-/// Raised from 444 to 445 KiB for the limits on what forwards take of the packet pool and of a
-/// spent duty budget: `heltec_v4_sensor` 454,592 bytes keyed against 454,192 (+400), which left
-/// too little for the slightly larger CI builds.
-const HELTEC_V4_TARGET: u32 = 445;
+/// Raised from 442 to 443 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `heltec_v4_sensor` 453,376 bytes keyed
+/// against 451,568.
+/// Raised from 443 to 446 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `heltec_v4_sensor` 457,792 bytes keyed
+/// against 452,944.
+const HELTEC_V4_TARGET: u32 = 446;
 /// Warn target (KiB) of the Heltec V3 observer (as [`ESP_OBSERVER_TARGET`]). Measured 1,027,424
 /// bytes (1003.3 KiB).
 /// Raised from 1004 to 1005 KiB for the retained clock marking a GPS time not vouched for across a warm reset: 1,028,224 bytes keyed
 /// against 1,028,016 before (+208).
-/// Raised from 1005 to 1008 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `heltec_v3_observer` 1,031,024 bytes keyed against 1,028,928 (+2,096).
-const HELTEC_V3_OBSERVER_TARGET: u32 = 1008;
+/// Raised from 1,005 to 1,007 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `heltec_v3_observer` 1,030,784 bytes keyed
+/// against 1,029,056.
+/// Raised from 1007 to 1010 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `heltec_v3_observer` 1,032,960 bytes keyed
+/// against 1,030,352.
+const HELTEC_V3_OBSERVER_TARGET: u32 = 1010;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 observers (as [`ESP_OBSERVER_TARGET`]). Measured
 /// 1,025,248 bytes (V4, 1001.2 KiB, which sets it) and 1,024,752 bytes (V4-R8).
 /// Raised from 1002 to 1003 KiB for the mesh time sync's admission cap and vouch cutoff: the V4
 /// observer 1,026,256 bytes keyed against 1,025,968 (+288).
-/// Raised from 1003 to 1005 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `heltec_v4_observer` 1,028,144 bytes keyed against 1,026,432 (+1,712).
-const HELTEC_V4_OBSERVER_TARGET: u32 = 1005;
+/// Raised from 1,003 to 1,005 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `heltec_v4_observer` 1,028,176 bytes keyed
+/// against 1,026,576.
+/// Raised from 1005 to 1007 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `heltec_v4_observer` 1,030,400 bytes keyed
+/// against 1,027,696.
+const HELTEC_V4_OBSERVER_TARGET: u32 = 1007;
 /// History of the plain OTA target (`ESP_OTA_TARGET`, 857 KiB at the end; no image has it now that
 /// every ESP32-S3 repeater and room server that has the OTA hotspot also sleeps, so
 /// [`ESP_OTA_SLEEP_TARGET`] below is that target plus 5 KiB):
@@ -864,12 +933,13 @@ const HELTEC_V4_OBSERVER_TARGET: u32 = 1005;
 /// Raised from 863 to 864 KiB for the mesh time sync's admission cap and the vouch cutoff (senders
 /// heard after a GPS time do not vouch for it): the XIAO ESP32-S3 repeater 883,824 bytes keyed
 /// against 883,504 (+320), the RAK3112's 883,888 against 883,584.
-/// Raised from 864 to 867 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `rak3112_repeater` 887,264 bytes keyed against 884,128 (+3,136).
-/// Raised from 867 to 868 KiB for forwarding later copies of a refused packet and keeping the plain ACK:
-/// `rak3112_repeater` 887,920 bytes keyed against 887,520 (+400).
-const ESP_OTA_SLEEP_TARGET: u32 = 868;
+/// Raised from 864 to 866 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `rak3112_repeater` 886,480 bytes keyed
+/// against 884,240.
+/// Raised from 866 to 870 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `rak3112_repeater` 891,120 bytes keyed
+/// against 886,464.
+const ESP_OTA_SLEEP_TARGET: u32 = 870;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -904,13 +974,13 @@ const ESP_OTA_SLEEP_TARGET: u32 = 868;
 /// Raised from 1123 to 1124 KiB for the mesh time sync's admission cap and vouch cutoff: the XIAO
 /// ESP32-S3 uplink repeater 1,150,000 bytes keyed against 1,149,648 (+352), the RAK3112's
 /// 1,150,176 against 1,149,840.
-/// Raised from 1124 to 1127 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `rak3112_repeater_uplink` 1,153,744 bytes keyed against 1,150,560 (+3,184).
-/// Raised from 1127 to 1128 KiB for the limits on what forwards take of the packet pool and of a
-/// spent duty budget: `rak3112_repeater_uplink` 1,153,952 bytes keyed against 1,153,696 (+256), which left
-/// too little for the slightly larger CI builds.
-const ESP_UPLINK_TARGET: u32 = 1128;
+/// Raised from 1,124 to 1,127 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `rak3112_repeater_uplink` 1,153,168 bytes keyed
+/// against 1,150,704.
+/// Raised from 1127 to 1131 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `rak3112_repeater_uplink` 1,157,376 bytes keyed
+/// against 1,152,768.
+const ESP_UPLINK_TARGET: u32 = 1131;
 /// Raised again from 1119 to 1121 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 repeater uplink 1,147,232 bytes (1120.3 KiB) keyed.
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
@@ -942,12 +1012,13 @@ const ESP_TARGET: u32 = 431;
 /// RAK3112 sensor 446,640 bytes against 446,304 before.
 /// Raised from 437 to 438 KiB for the mesh time sync's admission cap and vouch cutoff: the RAK3112
 /// sensor 447,728 bytes keyed against 447,360 (+368), the XIAO ESP32-S3's 447,472 against 447,104.
-/// Raised from 438 to 441 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `rak3112_sensor` 450,944 bytes keyed against 448,000 (+2,944).
-/// Raised from 441 to 442 KiB for the limit on the answers to node discovery and the second round of forward limits:
-/// `rak3112_sensor` 452,048 bytes keyed against 451,376 (+672).
-const ESP_SENSOR_SLEEP_TARGET: u32 = 442;
+/// Raised from 438 to 440 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `rak3112_sensor` 450,016 bytes keyed
+/// against 448,112.
+/// Raised from 440 to 444 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `rak3112_sensor` 454,448 bytes keyed
+/// against 449,520.
+const ESP_SENSOR_SLEEP_TARGET: u32 = 444;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
@@ -958,10 +1029,13 @@ const ESP_SENSOR_SLEEP_TARGET: u32 = 442;
 /// Lowered from 994 to 986 KiB with the WARN log level (`warn-logs`): measured 982 KiB. Raised
 /// from 986 to 997 KiB for SHA-1 and RSA-PSS certificates in MbedTLS (as the uplink images):
 /// measured 993 KiB.
-/// Raised from 997 to 998 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `rak3112_observer` 1,021,392 bytes keyed against 1,019,376 (+2,016).
-const ESP_OBSERVER_TARGET: u32 = 998;
+/// Raised from 997 to 998 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `rak3112_observer` 1,021,184 bytes keyed
+/// against 1,019,552.
+/// Raised from 998 to 999 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `rak3112_observer` 1,023,600 bytes keyed
+/// against 1,020,992.
+const ESP_OBSERVER_TARGET: u32 = 999;
 /// Whether the observer images go into the release assets. They passed the hardware tests and a
 /// 24 h soak (the XIAO one; the RAK3112 observer is released with it, marked untested).
 const OBSERVER_RELEASED: bool = true;
@@ -998,13 +1072,13 @@ const BRIDGE_RELEASED: bool = true;
 /// Raised from 878 to 879 KiB for keeping a held advert until it is queued and ending the advert
 /// hold only on a mesh step the clock took: the RAK3112 repeater-bridge-rs232 899,072 bytes keyed
 /// (at 878 KiB exactly; local keyed builds come out about 100 bytes under CI's).
-/// Raised from 879 to 881 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `rak3112_repeater_bridge_rs232` 901,824 bytes keyed against 899,072 (+2,752).
-/// Raised from 881 to 882 KiB for the limits on what forwards take of the packet pool and of a
-/// spent duty budget: `rak3112_repeater_bridge_rs232` 902,128 bytes keyed against 901,824 (+304), which left
-/// too little for the slightly larger CI builds.
-const ESP_BRIDGE_RS232_TARGET: u32 = 882;
+/// Raised from 879 to 881 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `rak3112_repeater_bridge_rs232` 901,456 bytes keyed
+/// against 899,184.
+/// Raised from 881 to 884 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `rak3112_repeater_bridge_rs232` 906,016 bytes keyed
+/// against 901,472.
+const ESP_BRIDGE_RS232_TARGET: u32 = 884;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
@@ -1028,13 +1102,13 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 882;
 /// Raised from 883 to 884 KiB for keeping a held advert until it is queued and ending the advert
 /// hold only on a mesh step the clock took: the RAK3112 ESP-NOW bridge 904,112 bytes keyed (80
 /// bytes under 883 KiB, less than local keyed builds come out under CI's).
-/// Raised from 884 to 886 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `rak3112_repeater_bridge_espnow` 906,912 bytes keyed against 904,096 (+2,816).
-/// Raised from 886 to 887 KiB for the limits on what forwards take of the packet pool and of a
-/// spent duty budget: `rak3112_repeater_bridge_espnow` 907,232 bytes keyed against 907,008 (+224), which left
-/// too little for the slightly larger CI builds.
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 887;
+/// Raised from 884 to 886 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `rak3112_repeater_bridge_espnow` 906,544 bytes keyed
+/// against 904,224.
+/// Raised from 886 to 889 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `rak3112_repeater_bridge_espnow` 911,056 bytes keyed
+/// against 906,608.
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 889;
 /// Raised again from 879 to 881 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 ESP-NOW bridge 901,200 bytes (880.1 KiB) keyed.
 /// Warn target (KiB) of the T-Deck companion (feature `tdeck-ui`, no OTA hotspot, no WiFi): the
 /// first build measured 863.6 KiB (884,352 bytes): the companion without the WiFi driver blobs
@@ -1100,11 +1174,16 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 887;
 /// bytes against 2,146,848 after the port, 1,200 bytes, rounded up to the next KiB.
 /// Raised from 2098 to 2099 KiB for the retained clock marking a GPS time not vouched for across a warm reset: 2,148,496 bytes keyed
 /// against 2,148,144 before (+352).
-/// Raised from 2099 to 2104 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `lilygo_tdeck_companion` 2,153,824 bytes keyed against 2,150,176 (+3,648). It was already 800
-/// bytes over 2099 KiB before.
-const ESP_TDECK_TARGET: u32 = 2104;
+/// Raised from 2099 to 2100 KiB for `wifi.keyexport` (the opt-in for the key
+/// export over WiFi: its command, replies and prefs key):
+/// 2,150,240 bytes keyed against 2,149,232 before (+1008).
+/// Raised from 2,100 to 2,103 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `lilygo_tdeck_companion` 2,152,528 bytes keyed
+/// against 2,150,352.
+/// Raised from 2103 to 2108 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `lilygo_tdeck_companion` 2,157,584 bytes keyed
+/// against 2,152,192.
+const ESP_TDECK_TARGET: u32 = 2108;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration
@@ -1115,78 +1194,124 @@ const ESP_TDECK_TARGET: u32 = 2104;
 /// measured 1,290,464 bytes (1260.2 KiB), with the external-PA drive setting.
 /// Raised from 1261 to 1262 KiB for the mesh time sync's admission cap and vouch cutoff:
 /// 1,291,360 bytes keyed against 1,291,088 (+272).
-/// Raised from 1262 to 1267 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `lilygo_tbeam_1w_companion` 1,296,624 bytes keyed against 1,291,600 (+5,024).
-const TBEAM_1W_COMPANION_TARGET: u32 = 1267;
+/// Raised from 1262 to 1263 KiB for `wifi.keyexport` (the opt-in for the key
+/// export over WiFi: its command, replies and prefs key):
+/// 1,292,608 bytes keyed against 1,291,600 before (+1008).
+/// Raised from 1,263 to 1,265 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `lilygo_tbeam_1w_companion` 1,294,432 bytes keyed
+/// against 1,292,672.
+/// Raised from 1265 to 1270 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `lilygo_tbeam_1w_companion` 1,299,280 bytes keyed
+/// against 1,293,936.
+const TBEAM_1W_COMPANION_TARGET: u32 = 1270;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.
 /// Raised from 877 to 878 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the repeater 898,112 bytes keyed against 897,920 (+192).
-/// Raised from 878 to 881 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `lilygo_tbeam_1w_repeater` 901,808 bytes keyed against 898,656 (+3,152).
-/// Raised from 881 to 882 KiB for the limits on what forwards take of the packet pool and of a
-/// spent duty budget: `lilygo_tbeam_1w_repeater` 902,096 bytes keyed against 901,808 (+288), which left
-/// too little for the slightly larger CI builds.
-const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 882;
+/// Raised from 878 to 881 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `lilygo_tbeam_1w_repeater` 900,992 bytes keyed
+/// against 898,784.
+/// Raised from 881 to 885 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `lilygo_tbeam_1w_repeater` 905,648 bytes keyed
+/// against 901,056.
+const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 885;
 /// Warn target (KiB) of the T-Beam 1W sensor (light sleep): measured 461,952 bytes (451.1 KiB).
 /// Raised from 452 to 453 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): 463,024 bytes keyed against 462,832 (+192).
-/// Raised from 453 to 457 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `lilygo_tbeam_1w_sensor` 466,896 bytes keyed against 463,488 (+3,408).
-/// Raised from 457 to 458 KiB for the limit on the answers to node discovery and the second round of forward limits:
-/// `lilygo_tbeam_1w_sensor` 467,968 bytes keyed against 467,232 (+736).
-const TBEAM_1W_SENSOR_SLEEP_TARGET: u32 = 458;
+/// Raised from 453 to 456 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `lilygo_tbeam_1w_sensor` 466,128 bytes keyed
+/// against 463,552.
+/// Raised from 456 to 461 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `lilygo_tbeam_1w_sensor` 470,912 bytes keyed
+/// against 466,160.
+const TBEAM_1W_SENSOR_SLEEP_TARGET: u32 = 461;
 /// Warn target (KiB) of the T-Beam 1W KISS modem: measured 308,320 bytes (301.1 KiB).
-/// Raised from 302 to 304 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `lilygo_tbeam_1w_kiss` 310,240 bytes keyed against 309,168 (+1,072).
-const TBEAM_1W_TARGET: u32 = 304;
+/// Raised from 302 to 303 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `lilygo_tbeam_1w_kiss` 309,680 bytes keyed
+/// against 309,184.
+/// Raised from 303 to 305 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `lilygo_tbeam_1w_kiss` 311,328 bytes keyed
+/// against 309,360.
+const TBEAM_1W_TARGET: u32 = 305;
 /// Warn target (KiB) of the T-Beam 1W observer: measured 1,029,216 bytes (1005.1 KiB).
 /// Raised from 1006 to 1007 KiB for the retained clock's unvouched GPS time marking in the shared
 /// clock code: CI measured 1,030,240 bytes at the warm-reset marking (96 bytes over), and keeping
 /// the mark through boot adds 192 (1,030,320 against 1,030,128 locally, keyed).
-/// Raised from 1007 to 1009 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `lilygo_tbeam_1w_observer` 1,032,912 bytes keyed against 1,031,008 (+1,904).
-const TBEAM_1W_OBSERVER_TARGET: u32 = 1009;
+/// Raised from 1,007 to 1,009 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `lilygo_tbeam_1w_observer` 1,032,800 bytes keyed
+/// against 1,030,928.
+/// Raised from 1009 to 1011 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `lilygo_tbeam_1w_observer` 1,034,880 bytes keyed
+/// against 1,032,224.
+const TBEAM_1W_OBSERVER_TARGET: u32 = 1011;
 /// Warn target (KiB) of the T-Beam 1W uplink repeater and room server: measured the repeater
 /// 1,162,592 bytes (1135.3 KiB), which sets it, the room server 1,143,376. Raised 1 KiB for the
 /// GPS vouch's majority and tenure checks and the GPS signing ceiling (+32 bytes, the keyed
 /// repeater 1,163,280 bytes, 1136.02 KiB). Raised from 1137 to 1138 KiB for keeping a restored GPS
 /// time unvouched through boot and the time-sync slot cap: CI measured the keyed repeater at
 /// 1,164,352 bytes (64 bytes over).
-/// Raised from 1138 to 1141 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `lilygo_tbeam_1w_repeater_uplink` 1,167,792 bytes keyed against 1,164,720 (+3,072).
-/// Raised from 1141 to 1142 KiB for forwarding later copies of a refused packet and keeping the plain ACK:
-/// `lilygo_tbeam_1w_repeater_uplink` 1,168,544 bytes keyed against 1,168,160 (+384).
-const TBEAM_1W_UPLINK_TARGET: u32 = 1142;
+/// Raised from 1,138 to 1,141 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `lilygo_tbeam_1w_repeater_uplink` 1,167,264 bytes keyed
+/// against 1,164,832.
+/// Raised from 1141 to 1145 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `lilygo_tbeam_1w_repeater_uplink` 1,172,096 bytes keyed
+/// against 1,167,376.
+const TBEAM_1W_UPLINK_TARGET: u32 = 1145;
 /// Warn target (KiB) of the T-Beam 1W RS-232 bridge repeater: measured 911,616 bytes (890.3 KiB).
 /// Raised from 891 to 892 KiB for the retained clock marking a GPS time not vouched for across a warm reset (with the advert hold before it):
 /// 912,992 bytes keyed against 912,352 before (+640).
 /// Raised from 892 to 893 KiB for the mesh time sync's admission cap and vouch cutoff: 913,664
 /// bytes keyed against 913,200 (+464).
-/// Raised from 893 to 896 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `lilygo_tbeam_1w_repeater_bridge_rs232` 916,864 bytes keyed against 913,952 (+2,912).
-/// Raised from 896 to 897 KiB for forwarding later copies of a refused packet and keeping the plain ACK:
-/// `lilygo_tbeam_1w_repeater_bridge_rs232` 917,648 bytes keyed against 917,280 (+368).
-const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 897;
+/// Raised from 893 to 895 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `lilygo_tbeam_1w_repeater_bridge_rs232` 915,760 bytes keyed
+/// against 914,080.
+/// Raised from 895 to 899 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `lilygo_tbeam_1w_repeater_bridge_rs232` 920,256 bytes keyed
+/// against 915,824.
+const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 899;
 /// Warn target (KiB) of the T-Beam 1W ESP-NOW bridge repeater: measured 916,752 bytes
 /// (895.3 KiB). Raised 1 KiB for the advert hold while a GPS time is not vouched for and the
 /// GPS window on an unset clock (+128 bytes, keyed 917,568 bytes, 896.06 KiB).
 /// Raised from 897 to 898 KiB for the mesh time sync's vouch cutoff and the advert hold's end:
 /// 918,736 bytes keyed against 918,064 before both (+448, then +224).
-/// Raised from 898 to 901 KiB for ZephCore 1.19.1's listen-before-talk rework (retries in slots
-/// from a reception's end, `cad.ceiling`, the radio's counters in `get lbt.stats`):
-/// `lilygo_tbeam_1w_repeater_bridge_espnow` 921,664 bytes keyed against 918,800 (+2,864).
-const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 901;
+/// Raised from 898 to 900 KiB for the radio preset checks (each radio's own frequency range,
+/// transmit kept off after a refused preset): `lilygo_tbeam_1w_repeater_bridge_espnow` 920,912 bytes keyed
+/// against 918,928.
+/// Raised from 900 to 903 KiB, the raises for ZephCore 1.19.1's listen-before-talk rework and
+/// the limits on forwards added up: `lilygo_tbeam_1w_repeater_bridge_espnow` 925,616 bytes keyed
+/// against 921,088.
+const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 903;
+
+// The Station G2 and T-Beam Supreme targets (KiB) are those of the closest older image. The first
+// keyed builds measured 3 to 32 KiB below them.
+/// Station G2 companion: the T-Beam 1W's.
+const STATION_G2_COMPANION_TARGET: u32 = TBEAM_1W_COMPANION_TARGET;
+/// Station G2 repeater and room server (the OTA hotspot, light sleep): the T-Beam 1W's.
+const STATION_G2_OTA_SLEEP_TARGET: u32 = TBEAM_1W_OTA_SLEEP_TARGET;
+/// Station G2 sensor (light sleep): the T-Beam 1W's.
+const STATION_G2_SENSOR_SLEEP_TARGET: u32 = TBEAM_1W_SENSOR_SLEEP_TARGET;
+/// Station G2 KISS modem: the T-Beam 1W's.
+const STATION_G2_TARGET: u32 = TBEAM_1W_TARGET;
+/// Station G2 observer: the T-Beam 1W's.
+const STATION_G2_OBSERVER_TARGET: u32 = TBEAM_1W_OBSERVER_TARGET;
+/// Station G2 uplink repeater and room server: the T-Beam 1W's.
+const STATION_G2_UPLINK_TARGET: u32 = TBEAM_1W_UPLINK_TARGET;
+/// Station G2 ESP-NOW bridge repeater: the T-Beam 1W's.
+const STATION_G2_BRIDGE_ESPNOW_TARGET: u32 = TBEAM_1W_BRIDGE_ESPNOW_TARGET;
+/// T-Beam Supreme companion (BLE and the OTA hotspot): the Heltec V3's.
+const TBEAM_SUPREME_COMPANION_TARGET: u32 = HELTEC_V3_COMPANION_TARGET;
+/// T-Beam Supreme repeater and room server (the OTA hotspot, light sleep): the T-Beam 1W's.
+const TBEAM_SUPREME_OTA_SLEEP_TARGET: u32 = TBEAM_1W_OTA_SLEEP_TARGET;
+/// T-Beam Supreme sensor (light sleep): the T-Beam 1W's.
+const TBEAM_SUPREME_SENSOR_SLEEP_TARGET: u32 = TBEAM_1W_SENSOR_SLEEP_TARGET;
+/// T-Beam Supreme KISS modem: the T-Beam 1W's.
+const TBEAM_SUPREME_TARGET: u32 = TBEAM_1W_TARGET;
+/// T-Beam Supreme observer: the Heltec V3's.
+const TBEAM_SUPREME_OBSERVER_TARGET: u32 = HELTEC_V3_OBSERVER_TARGET;
 
 use Board::{
-    HeltecT1, HeltecT096, HeltecT114, HeltecV3, HeltecV4, HeltecV4R8, LilygoTbeam1w, LilygoTdeck,
-    Rak3112, Rak3401, Rak4631, RakWismeshTag, SeeedSensecapSolar, SeeedT1000e, SeeedWioTrackerL1,
-    Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3,
+    ElecrowThinkNodeM3, HeltecT1, HeltecT096, HeltecT114, HeltecV3, HeltecV4, HeltecV4R8,
+    LilygoTbeam1w, LilygoTbeamSupreme, LilygoTdeck, Rak3112, Rak3401, Rak4631, RakWismeshTag,
+    SeeedSensecapSolar, SeeedT1000e, SeeedWioTrackerL1, StationG2, Techo, Xiao, Xiao54,
+    Xiao54Lr2021, XiaoEsp32s3,
 };
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
@@ -1202,7 +1327,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 136] = [
+pub const IMAGES: [Image; 158] = [
     img(
         Xiao,
         Repeater,
@@ -1620,6 +1745,48 @@ pub const IMAGES: [Image; 136] = [
         S140V6_BASE,
         240,
     ),
+    // The Elecrow ThinkNode M3 (LR1110): released, marked untested. No screen or external flash;
+    // GPS on every node role but KISS; the role size targets of a board without a screen.
+    img(
+        ElecrowThinkNodeM3,
+        Companion,
+        "elecrow_thinknode_m3_companion",
+        &[Feature::Lr1110, Feature::Gps],
+        S140V6_BASE,
+        560,
+    ),
+    img(
+        ElecrowThinkNodeM3,
+        Repeater,
+        "elecrow_thinknode_m3_repeater",
+        &[Feature::Lr1110, Feature::Gps],
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        ElecrowThinkNodeM3,
+        RoomServer,
+        "elecrow_thinknode_m3_room_server",
+        &[Feature::Lr1110, Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        ElecrowThinkNodeM3,
+        Sensor,
+        "elecrow_thinknode_m3_sensor",
+        &[Feature::Lr1110, Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        ElecrowThinkNodeM3,
+        Kiss,
+        "elecrow_thinknode_m3_kiss",
+        &[Feature::Lr1110],
+        S140V6_BASE,
+        240,
+    ),
     // Tool images: the backup and restore server, one per nRF52840 board. Warn-only size gate.
     img(
         Xiao,
@@ -1655,6 +1822,14 @@ pub const IMAGES: [Image; 136] = [
         RakWismeshTag,
         Maint,
         "rak_wismesh_tag_maint",
+        &[],
+        S140V6_BASE,
+        48,
+    ),
+    img(
+        ElecrowThinkNodeM3,
+        Maint,
+        "elecrow_thinknode_m3_maint",
         &[],
         S140V6_BASE,
         48,
@@ -1703,6 +1878,14 @@ pub const IMAGES: [Image; 136] = [
         RakWismeshTag,
         Wipe,
         "rak_wismesh_tag_wipe",
+        &[],
+        S140V6_BASE,
+        48,
+    ),
+    img(
+        ElecrowThinkNodeM3,
+        Wipe,
+        "elecrow_thinknode_m3_wipe",
         &[],
         S140V6_BASE,
         48,
@@ -2072,8 +2255,8 @@ pub const IMAGES: [Image; 136] = [
     ),
     // The LilyGo T-Beam 1W: the RAK3112's image set (the companion with BLE and its WiFi, light
     // sleep on the repeater, room server and sensor, the observer, uplink and bridge images);
-    // released, marked untested. Its own targets: the board adds the PA fan task, the thermistor's
-    // ADC2 reading and the battery reading to the RAK3112's images.
+    // released (tested on hardware as a companion). Its own targets: the board adds the PA fan task,
+    // the thermistor's ADC2 reading and the battery reading to the RAK3112's images.
     img(
         LilygoTbeam1w,
         Companion,
@@ -2153,6 +2336,131 @@ pub const IMAGES: [Image; 136] = [
         &[Feature::PaFan, Feature::EspnowBridge],
         ESP_BASE,
         TBEAM_1W_BRIDGE_ESPNOW_TARGET,
+    ),
+    // The B&Q Station G2: the T-Beam 1W's image set without the fan and the RS-232 bridge;
+    // released, marked untested.
+    img(
+        StationG2,
+        Companion,
+        "station_g2_companion",
+        &[Feature::ExternalPa, Feature::Ota, Feature::CompanionWifi],
+        ESP_BASE,
+        STATION_G2_COMPANION_TARGET,
+    ),
+    img(
+        StationG2,
+        Repeater,
+        "station_g2_repeater",
+        &[Feature::ExternalPa, Feature::Ota, Feature::LightSleep],
+        ESP_BASE,
+        STATION_G2_OTA_SLEEP_TARGET,
+    ),
+    img(
+        StationG2,
+        RoomServer,
+        "station_g2_room_server",
+        &[Feature::ExternalPa, Feature::Ota, Feature::LightSleep],
+        ESP_BASE,
+        STATION_G2_OTA_SLEEP_TARGET,
+    ),
+    img(
+        StationG2,
+        Sensor,
+        "station_g2_sensor",
+        &[Feature::ExternalPa, Feature::LightSleep],
+        ESP_BASE,
+        STATION_G2_SENSOR_SLEEP_TARGET,
+    ),
+    img(
+        StationG2,
+        Kiss,
+        "station_g2_kiss",
+        &[Feature::ExternalPa],
+        ESP_BASE,
+        STATION_G2_TARGET,
+    ),
+    img(
+        StationG2,
+        Observer,
+        "station_g2_observer",
+        &[Feature::ExternalPa, Feature::Wifi],
+        ESP_BASE,
+        STATION_G2_OBSERVER_TARGET,
+    ),
+    img(
+        StationG2,
+        RepeaterUplink,
+        "station_g2_repeater_uplink",
+        &[Feature::ExternalPa, Feature::Wifi],
+        ESP_BASE,
+        STATION_G2_UPLINK_TARGET,
+    ),
+    img(
+        StationG2,
+        RoomServerUplink,
+        "station_g2_room_server_uplink",
+        &[Feature::ExternalPa, Feature::Wifi],
+        ESP_BASE,
+        STATION_G2_UPLINK_TARGET,
+    ),
+    img(
+        StationG2,
+        RepeaterBridgeEspnow,
+        "station_g2_repeater_bridge_espnow",
+        &[Feature::ExternalPa, Feature::EspnowBridge],
+        ESP_BASE,
+        STATION_G2_BRIDGE_ESPNOW_TARGET,
+    ),
+    // The LilyGo T-Beam Supreme: six images, light sleep on the repeater, room server and sensor.
+    // The firmware does not use its external PSRAM, so there is no companion WiFi and no uplink
+    // image. Released, marked untested.
+    img(
+        LilygoTbeamSupreme,
+        Companion,
+        "lilygo_tbeam_supreme_companion",
+        &[Feature::Axp2101, Feature::Ota],
+        ESP_BASE,
+        TBEAM_SUPREME_COMPANION_TARGET,
+    ),
+    img(
+        LilygoTbeamSupreme,
+        Repeater,
+        "lilygo_tbeam_supreme_repeater",
+        &[Feature::Axp2101, Feature::Ota, Feature::LightSleep],
+        ESP_BASE,
+        TBEAM_SUPREME_OTA_SLEEP_TARGET,
+    ),
+    img(
+        LilygoTbeamSupreme,
+        RoomServer,
+        "lilygo_tbeam_supreme_room_server",
+        &[Feature::Axp2101, Feature::Ota, Feature::LightSleep],
+        ESP_BASE,
+        TBEAM_SUPREME_OTA_SLEEP_TARGET,
+    ),
+    img(
+        LilygoTbeamSupreme,
+        Sensor,
+        "lilygo_tbeam_supreme_sensor",
+        &[Feature::Axp2101, Feature::LightSleep],
+        ESP_BASE,
+        TBEAM_SUPREME_SENSOR_SLEEP_TARGET,
+    ),
+    img(
+        LilygoTbeamSupreme,
+        Kiss,
+        "lilygo_tbeam_supreme_kiss",
+        &[Feature::Axp2101],
+        ESP_BASE,
+        TBEAM_SUPREME_TARGET,
+    ),
+    img(
+        LilygoTbeamSupreme,
+        Observer,
+        "lilygo_tbeam_supreme_observer",
+        &[Feature::Axp2101, Feature::Wifi],
+        ESP_BASE,
+        TBEAM_SUPREME_OBSERVER_TARGET,
     ),
     // The T-Deck: the companion only, with the display; released, marked untested.
     img(
@@ -2260,7 +2568,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (51, 7, 49)
+            (56, 7, 64)
         );
     }
 
@@ -2295,7 +2603,9 @@ mod tests {
                 | Board::HeltecV3
                 | Board::HeltecV4
                 | Board::HeltecV4R8
-                | Board::LilygoTbeam1w => 0x10000,
+                | Board::LilygoTbeam1w
+                | Board::StationG2
+                | Board::LilygoTbeamSupreme => 0x10000,
                 _ => 0x26000,
             };
             assert_eq!(i.base, want, "{}", i.bin);
@@ -2327,6 +2637,9 @@ mod tests {
                 Board::HeltecT114 => "heltec_t114",
                 Board::SeeedWioTrackerL1 => "seeed_wio_tracker_l1",
                 Board::RakWismeshTag => "rak_wismesh_tag",
+                Board::StationG2 => "station_g2",
+                Board::LilygoTbeamSupreme => "lilygo_tbeam_supreme",
+                Board::ElecrowThinkNodeM3 => "elecrow_thinknode_m3",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
@@ -2443,6 +2756,45 @@ mod tests {
     }
 
     #[test]
+    fn thinknode_m3_rows_are_released_as_untested() {
+        let both: &[Feature] = &[Feature::Lr1110, Feature::Gps];
+        let radio: &[Feature] = &[Feature::Lr1110];
+        let board = Board::ElecrowThinkNodeM3;
+        let want: [(Role, &str, u32, &[Feature]); 7] = [
+            (Role::Companion, "elecrow_thinknode_m3_companion", 560, both),
+            (Role::Repeater, "elecrow_thinknode_m3_repeater", 450, both),
+            (
+                Role::RoomServer,
+                "elecrow_thinknode_m3_room_server",
+                360,
+                both,
+            ),
+            (Role::Sensor, "elecrow_thinknode_m3_sensor", 360, both),
+            (Role::Kiss, "elecrow_thinknode_m3_kiss", 240, radio),
+            (Role::Maint, "elecrow_thinknode_m3_maint", 48, &[]),
+            (Role::Wipe, "elecrow_thinknode_m3_wipe", 48, &[]),
+        ];
+        assert_eq!(
+            IMAGES.iter().filter(|i| i.board == board).count(),
+            want.len()
+        );
+        for (role, bin, kib, features) in want {
+            let i = find(board, role).unwrap();
+            assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, 0x26000));
+            assert_eq!(i.features, features, "{bin}");
+            let node = !role.is_tool();
+            assert_eq!((i.shipped, i.release), (node, node), "{bin}");
+        }
+        assert_eq!(board.status(), BoardStatus::Untested);
+        assert_eq!(board.sd_fwid(), Some(0x00B6));
+        assert_eq!(board.chip(), Chip::Nrf52840);
+        assert!(!board.requires_probe_serial());
+        for near in ["thinknode", "thinknode-m3", "M3", "elecrow_thinknode_m3"] {
+            assert_eq!(Board::parse(near), None, "{near}");
+        }
+    }
+
+    #[test]
     fn heltec_t096_rows_are_released_as_the_t1s() {
         let gps: &[Feature] = &[Feature::Gps];
         let want: [(Role, &str, u32, &[Feature]); 7] = [
@@ -2532,8 +2884,11 @@ mod tests {
         for near in ["t1000", "seeed", "t1000-e", "seeed_t1000e", "T1000E"] {
             assert_eq!(Board::parse(near), None, "{near}");
         }
-        // The LR1110 driver is on the T1000-E's node images and nowhere else.
-        for i in IMAGES.iter().filter(|i| i.board != Board::SeeedT1000e) {
+        // The LR1110 driver is on the T1000-E's and the ThinkNode M3's images only.
+        for i in IMAGES
+            .iter()
+            .filter(|i| !matches!(i.board, Board::SeeedT1000e | Board::ElecrowThinkNodeM3))
+        {
             assert!(!i.features.contains(&Feature::Lr1110), "{}", i.bin);
         }
     }
@@ -2689,6 +3044,8 @@ mod tests {
                                 | Feature::HandheldOta
                                 | Feature::LightSleep
                                 | Feature::PaFan
+                                | Feature::ExternalPa
+                                | Feature::Axp2101
                         ),
                         "{} has {f}",
                         i.bin
@@ -2747,19 +3104,23 @@ mod tests {
                 "{}",
                 i.bin
             );
-            // The companion's WiFi exactly on the XIAO ESP32-S3, RAK3112, Heltec V4-R8 and T-Beam 1W
-            // companions (they have the 8 MB PSRAM it needs; the Heltec V3 and V4 do not; the
+            // The companion's WiFi exactly on the XIAO ESP32-S3, RAK3112, Heltec V4-R8, T-Beam 1W
+            // and Station G2 companions (they have the 8 MB PSRAM it needs; the Heltec V3 and V4 do not; the
             // T-Deck's has no WiFi).
             assert_eq!(
                 i.features.contains(&Feature::CompanionWifi),
                 matches!(
                     i.board,
-                    Board::XiaoEsp32s3 | Board::Rak3112 | Board::HeltecV4R8 | Board::LilygoTbeam1w
+                    Board::XiaoEsp32s3
+                        | Board::Rak3112
+                        | Board::HeltecV4R8
+                        | Board::LilygoTbeam1w
+                        | Board::StationG2
                 ) && i.role == Role::Companion,
                 "{}",
                 i.bin
             );
-            // Light sleep exactly on the XIAO ESP32-S3 and RAK3112 repeater, room-server and
+            // Light sleep exactly on the XIAO ESP32-S3, RAK3112, T-Beam, Station G2 repeater, room-server and
             // sensor images. The Heltec boards (they hold the radio's lines across a sleep in
             // ZephCore, which EmberMesh does not do yet), the uplink, observer, bridge,
             // companion and KISS images never sleep: esp-radio holds a wake lock while it runs,
@@ -2769,7 +3130,11 @@ mod tests {
                 i.chip == Chip::Esp32s3
                     && matches!(
                         i.board,
-                        Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTbeam1w
+                        Board::XiaoEsp32s3
+                            | Board::Rak3112
+                            | Board::LilygoTbeam1w
+                            | Board::StationG2
+                            | Board::LilygoTbeamSupreme
                     )
                     && matches!(i.role, Role::Repeater | Role::RoomServer | Role::Sensor),
                 "{}",
@@ -2859,6 +3224,7 @@ mod tests {
             Board::HeltecT114,
             Board::SeeedWioTrackerL1,
             Board::RakWismeshTag,
+            Board::ElecrowThinkNodeM3,
         ] {
             let i = find(b, Role::Wipe).unwrap_or_else(|| panic!("{b} has no wipe image"));
             let m = find(b, Role::Maint).unwrap();
@@ -2886,6 +3252,7 @@ mod tests {
             Board::HeltecT114,
             Board::SeeedWioTrackerL1,
             Board::RakWismeshTag,
+            Board::ElecrowThinkNodeM3,
         ] {
             let i = find(b, Role::Maint).unwrap_or_else(|| panic!("{b} has no maint image"));
             assert!(!i.shipped && i.chip == Chip::Nrf52840, "{}", i.bin);
@@ -3024,6 +3391,12 @@ mod tests {
             ("wio-l1", Board::SeeedWioTrackerL1),
             ("rak-wismesh-tag", Board::RakWismeshTag),
             ("wismesh-tag", Board::RakWismeshTag),
+            ("elecrow-thinknode-m3", Board::ElecrowThinkNodeM3),
+            ("m3", Board::ElecrowThinkNodeM3),
+            ("station-g2", Board::StationG2),
+            ("g2", Board::StationG2),
+            ("lilygo-tbeam-supreme", Board::LilygoTbeamSupreme),
+            ("tbeams3", Board::LilygoTbeamSupreme),
         ] {
             assert_eq!(Board::parse(s), Some(b), "{s}");
         }
@@ -3037,7 +3410,7 @@ mod tests {
             .iter()
             .filter(|i| i.chip == Chip::Esp32s3 && i.shipped)
             .collect();
-        assert_eq!(esp.len(), 49);
+        assert_eq!(esp.len(), 64);
         // The one debug-only ESP32-S3 row: the T-Deck UI stress bench image.
         let bench: Vec<_> = IMAGES
             .iter()
@@ -3064,7 +3437,12 @@ mod tests {
                 // The station images: the upload page runs on the station, no hotspot.
                 Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
                 // The Heltec V3 and V4 have too little PSRAM for the companion's WiFi.
-                Role::Companion if matches!(i.board, Board::HeltecV3 | Board::HeltecV4) => {
+                Role::Companion
+                    if matches!(
+                        i.board,
+                        Board::HeltecV3 | Board::HeltecV4 | Board::LilygoTbeamSupreme
+                    ) =>
+                {
                     &[Feature::Ota]
                 }
                 Role::Companion => &[Feature::Ota, Feature::CompanionWifi],
@@ -3073,7 +3451,11 @@ mod tests {
                 Role::Repeater | Role::RoomServer
                     if matches!(
                         i.board,
-                        Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTbeam1w
+                        Board::XiaoEsp32s3
+                            | Board::Rak3112
+                            | Board::LilygoTbeam1w
+                            | Board::StationG2
+                            | Board::LilygoTbeamSupreme
                     ) =>
                 {
                     &[Feature::Ota, Feature::LightSleep]
@@ -3082,7 +3464,11 @@ mod tests {
                 Role::Sensor
                     if matches!(
                         i.board,
-                        Board::XiaoEsp32s3 | Board::Rak3112 | Board::LilygoTbeam1w
+                        Board::XiaoEsp32s3
+                            | Board::Rak3112
+                            | Board::LilygoTbeam1w
+                            | Board::StationG2
+                            | Board::LilygoTbeamSupreme
                     ) =>
                 {
                     &[Feature::LightSleep]
@@ -3091,14 +3477,24 @@ mod tests {
                 Role::RepeaterBridgeEspnow => &[Feature::EspnowBridge],
                 _ => &[],
             };
-            // The T-Beam 1W's images carry the PA fan control first, then the RAK3112's features.
-            let (fan, rest) = match i.features.split_first() {
-                Some((Feature::PaFan, rest)) => (true, rest),
-                _ => (false, i.features),
+            // A board's own hardware feature comes first, on every image of the board.
+            let own = match i.board {
+                Board::LilygoTbeam1w => Some(Feature::PaFan),
+                Board::StationG2 => Some(Feature::ExternalPa),
+                Board::LilygoTbeamSupreme => Some(Feature::Axp2101),
+                _ => None,
             };
-            assert_eq!(fan, i.board == Board::LilygoTbeam1w, "{}", i.bin);
+            let rest = match own {
+                Some(f) => {
+                    assert_eq!(i.features.first(), Some(&f), "{}", i.bin);
+                    &i.features[1..]
+                }
+                None => i.features,
+            };
             assert_eq!(rest, want, "{}", i.bin);
-            assert!(!rest.contains(&Feature::PaFan), "{}", i.bin);
+            for f in [Feature::PaFan, Feature::ExternalPa, Feature::Axp2101] {
+                assert!(!rest.contains(&f), "{}", i.bin);
+            }
             assert_eq!(i.stem(false), i.bin);
             assert!(!i.dev_only());
         }
@@ -3115,6 +3511,12 @@ mod tests {
         assert_eq!(released(Board::Rak3112), per_board);
         // The T-Beam 1W has the RAK3112's image set.
         assert_eq!(released(Board::LilygoTbeam1w), per_board);
+        // The Station G2 has no RS-232 bridge; the T-Beam Supreme has the Heltec V3's six.
+        assert_eq!(
+            released(Board::StationG2),
+            per_board - usize::from(BRIDGE_RELEASED)
+        );
+        assert_eq!(released(Board::LilygoTbeamSupreme), 6);
         assert_eq!(released(Board::LilygoTdeck), 1);
         // The three Heltec boards: the six node images each, all released.
         for b in [Board::HeltecV3, Board::HeltecV4, Board::HeltecV4R8] {
@@ -3122,7 +3524,7 @@ mod tests {
         }
         assert_eq!(
             esp.iter().filter(|i| i.release).count(),
-            3 * per_board + 1 + 18
+            4 * per_board - usize::from(BRIDGE_RELEASED) + 1 + 24
         );
         // The RAK3112 companion is the XIAO's companion on the other board: same features, same
         // target, released as untested too.
@@ -3186,6 +3588,7 @@ mod tests {
             Board::HeltecT114,
             Board::SeeedWioTrackerL1,
             Board::RakWismeshTag,
+            Board::ElecrowThinkNodeM3,
         ] {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
@@ -3547,6 +3950,11 @@ mod tests {
                     Board::LilygoTbeam1w,
                     Role::RepeaterBridgeEspnow,
                     "lilygo_tbeam_1w_repeater_bridge_espnow"
+                ),
+                (
+                    Board::StationG2,
+                    Role::RepeaterBridgeEspnow,
+                    "station_g2_repeater_bridge_espnow"
                 ),
             ]
         );

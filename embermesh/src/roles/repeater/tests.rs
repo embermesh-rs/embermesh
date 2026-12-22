@@ -437,6 +437,21 @@ fn boot_generates_identity_saves_it_and_reloads_the_same_one() {
     assert_eq!(n2.pub_key(), key);
 }
 
+/// The 22 dBm an earlier firmware stored never reaches the radio of a board whose PA is damaged
+/// above 19 dBm (the B&Q Station G2).
+#[test]
+fn a_stored_power_above_the_board_cap_never_reaches_the_radio() {
+    let mut c = cfg();
+    c.build.tx_power_dbm = 7;
+    c.build.max_tx_power_dbm = Some(19);
+    // `configured_store` holds 22 dBm.
+    let (n, _) = Node::boot_cfg(5, configured_store(), 0, 0, &c);
+    assert_eq!(n.rig.radio.tx_dbm, Some(19));
+    // A fresh node starts at the board's own default.
+    let (n, _) = Node::boot_cfg(5, Store::new(), 0, 0, &c);
+    assert_eq!(n.rig.radio.tx_dbm, Some(7));
+}
+
 #[test]
 fn boot_names_the_node_applies_radio_and_arms_timers() {
     let n = Node::new(5);

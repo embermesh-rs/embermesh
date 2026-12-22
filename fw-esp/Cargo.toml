@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112, LilyGo T-Deck, LilyGo T-Beam 1W, Heltec WiFi LoRa 32 V3, V4 and V4-R8)"
+description = "EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112, LilyGo T-Deck, LilyGo T-Beam 1W and T-Beam Supreme, Heltec WiFi LoRa 32 V3, V4 and V4-R8, B&Q Station G2)"
 autobins = false
 
 # Separate firmware workspace: not a member of the embermesh workspace.
@@ -382,6 +382,115 @@ test = false
 bench = false
 required-features = ["esp32s3", "pa-fan", "espnow-bridge"]
 
+# The B&Q Station G2: the RAK3112's image set without the RS-232 bridge, each with the drive setting
+# for its PA (`external-pa`).
+[[bin]]
+name = "station_g2_companion"
+path = "src/bin/station_g2_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "external-pa"]
+
+[[bin]]
+name = "station_g2_repeater"
+path = "src/bin/station_g2_repeater.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "external-pa"]
+
+[[bin]]
+name = "station_g2_room_server"
+path = "src/bin/station_g2_room_server.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "external-pa"]
+
+[[bin]]
+name = "station_g2_sensor"
+path = "src/bin/station_g2_sensor.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "external-pa"]
+
+[[bin]]
+name = "station_g2_kiss"
+path = "src/bin/station_g2_kiss.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "external-pa"]
+
+[[bin]]
+name = "station_g2_observer"
+path = "src/bin/station_g2_observer.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "external-pa", "wifi"]
+
+[[bin]]
+name = "station_g2_repeater_uplink"
+path = "src/bin/station_g2_repeater_uplink.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "external-pa", "wifi"]
+
+[[bin]]
+name = "station_g2_room_server_uplink"
+path = "src/bin/station_g2_room_server_uplink.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "external-pa", "wifi"]
+
+[[bin]]
+name = "station_g2_repeater_bridge_espnow"
+path = "src/bin/station_g2_repeater_bridge_espnow.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "external-pa", "espnow-bridge"]
+
+# The LilyGo T-Beam Supreme (SX1262): the Heltec V3's image set, each with the driver of the power
+# chip that feeds its radio (`axp2101`).
+[[bin]]
+name = "lilygo_tbeam_supreme_companion"
+path = "src/bin/lilygo_tbeam_supreme_companion.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "axp2101"]
+
+[[bin]]
+name = "lilygo_tbeam_supreme_repeater"
+path = "src/bin/lilygo_tbeam_supreme_repeater.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "axp2101"]
+
+[[bin]]
+name = "lilygo_tbeam_supreme_room_server"
+path = "src/bin/lilygo_tbeam_supreme_room_server.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "axp2101"]
+
+[[bin]]
+name = "lilygo_tbeam_supreme_sensor"
+path = "src/bin/lilygo_tbeam_supreme_sensor.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "axp2101"]
+
+[[bin]]
+name = "lilygo_tbeam_supreme_kiss"
+path = "src/bin/lilygo_tbeam_supreme_kiss.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "axp2101"]
+
+[[bin]]
+name = "lilygo_tbeam_supreme_observer"
+path = "src/bin/lilygo_tbeam_supreme_observer.rs"
+test = false
+bench = false
+required-features = ["esp32s3", "axp2101", "wifi"]
+
 # Dev only, not shipped: hardware bring-up (reset reason, heap, USB-Serial-JTAG log; with feature
 # `bringup-rak3112` it also blinks the RAK3112 TX LED).
 [[bin]]
@@ -497,8 +606,8 @@ ota = ["net"]
 # companion, repeater and room-server images. The observer and the uplink images have none (their
 # upload page runs on their station), which saves about 19 KiB in each.
 ota-ap = ["ota"]
-# Automatic light sleep between events (the XIAO ESP32-S3, RAK3112 and T-Beam 1W repeater, room server and sensor images; the
-# images that run the WiFi or Bluetooth radio never sleep, as esp-radio holds a wake lock for as
+# Automatic light sleep between events (the repeater, room server and sensor images of the XIAO
+# ESP32-S3, RAK3112, T-Beam 1W, Station G2 and T-Beam Supreme; the images that run the WiFi or Bluetooth radio never sleep, as esp-radio holds a wake lock for as
 # long as it runs). esp-rtos sleeps from its idle hook when no wake lock is held; `power` holds
 # one while `powersaving` is off, in the awake window after boot and each user action, while a
 # USB host is on the bus, and while the radio is busy. Gated by the stored `powersaving` setting.
@@ -508,9 +617,10 @@ ota-ap = ["ota"]
 # sensor driver added later would keep the node awake.
 light-sleep = ["dep:xtensa-lx"]
 # The PSRAM as the first heap region, in the mode the board's spec names (`BoardSpec::psram`:
-# octal on the XIAO ESP32-S3, the RAK3112, the T-Deck and the Heltec V4-R8, quad on the Heltec V4),
+# octal on the XIAO ESP32-S3, the RAK3112, the T-Deck, the T-Beam 1W, the Station G2 and the
+# Heltec V4-R8, quad on the Heltec V4),
 # so the broker sessions' TLS state and buffers go there; internal RAM stays for the WiFi driver.
-# A board without PSRAM (the Heltec V3, never probed) boots without it (fewer broker slots, see
+# A board without PSRAM (the Heltec V3, never probed; the T-Beam Supreme's is not set up) boots without it (fewer broker slots, see
 # `net::broker_limit`). Part of `wifi`: the images without the uplink have no use for it.
 psram = []
 # The WiFi station, SNTP and TLS on top of `net`, plus `ota`: the images with the broker uplink.
@@ -589,7 +699,7 @@ rs232-bridge = ["em-app/bridge"]
 # With the OTA hotspot (`ota-ap`): the OTA mode's boot gives the WiFi to the hotspot and starts no
 # ESP-NOW, a normal boot the other way round.
 espnow-bridge = ["ota-ap", "em-app/bridge", "esp-radio/esp-now"]
-# The companion's WiFi, in the XIAO ESP32-S3 companion image: a WiFi station (`wifi.ssid`,
+# The companion's WiFi, in the companion images of the boards with octal PSRAM (not the T-Deck): a WiFi station (`wifi.ssid`,
 # `wifi.pwd`, `wifi.enabled`) next to BLE through esp-radio's coexistence, serving the companion
 # app on TCP port 5000 (upstream's `SerialWifiInterface` framing). No TLS. The companion role is
 # built on the PSRAM (internal RAM cannot hold it next to BLE and WiFi), so the board needs it.
@@ -635,8 +745,16 @@ tdeck-ui = [
 # The PA fan control of the LilyGo T-Beam 1W (`fan`: the thermistor on ADC2, the fan task, the fan
 # commands of `embermesh/pa-fan`). Every T-Beam 1W image needs it (its board module is built only
 # with it); no other board has it, so their images carry none of the fan code. It also turns on
-# `em-radio/external-pa`, the drive setting for the 1 W PA behind the SX1262.
-pa-fan = ["embermesh/pa-fan", "em-radio/external-pa"]
+# `external-pa`, the drive setting for the 1 W PA behind the SX1262.
+pa-fan = ["embermesh/pa-fan", "external-pa"]
+# The drive setting of an SX1262 with a PA behind it (`PaMode::External`; without the feature such a
+# board would silently get the bare chip's table). Every image of the B&Q Station G2 needs it (its
+# board module is built only with it), and the T-Beam 1W's get it through `pa-fan`.
+external-pa = ["em-radio/external-pa"]
+# The AXP2101 power chip of the LilyGo T-Beam Supreme (`chip::pmu`: the radio's supply, the charger,
+# the battery reading). Every T-Beam Supreme image needs it (its board module is built only with it:
+# without the driver the radio has no supply); no other board has the chip.
+axp2101 = []
 # The handheld's on-demand WiFi and OTA groundwork, on the T-Deck companion (`tdeck-ui`): a WiFi
 # manager (`handheld::wifi`) that brings the station up next to BLE through esp-radio's
 # coexistence when something asks for it and turns it off again, on a network thread of its own,

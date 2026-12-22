@@ -637,6 +637,21 @@ fn bootloader_ids_of_other_boards_are_refused_and_unknown_ones_recorded() {
 }
 
 #[test]
+fn flash_foreign_does_not_advise_the_flag_it_refuses() {
+    let rig = Rig::new("foreignunknown", Board::ElecrowThinkNodeM3);
+    lock(&rig.sim).info_uf2 = info_text("Mystery Board", "Mystery_Board_v9");
+    let dir = rig.backup_with("b", true).unwrap();
+    let (r, announced) = rig.foreign(&image_uf2(rig.base(), &noise(77, 0x1100)), &dir);
+    let e = err(r);
+    assert!(
+        e.contains("OTAFIX") && e.contains("nothing was written"),
+        "{e}"
+    );
+    assert!(!e.contains("--allow-unknown-bootloader"), "{e}");
+    assert_eq!(announced, 0);
+}
+
+#[test]
 fn a_board_running_maint_or_without_an_app_cannot_be_backed_up() {
     let rig = Rig::new("nomaint", Board::Rak3401);
     let base = rig.base() as usize;

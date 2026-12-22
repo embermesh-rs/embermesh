@@ -17,6 +17,7 @@
 //! | Heltec T114     | S140 v6.1.1 | 0x26000   | 0xD0000 |
 //! | Wio Tracker L1  | S140 v7     | 0x27000   | 0xD0000 |
 //! | WisMesh Tag     | S140 v6.1.1 | 0x26000   | 0xD0000 |
+//! | ThinkNode M3    | S140 v6.1.1 | 0x26000   | 0xD0000 |
 //!
 //! RAM starts at 0x20000008: the MBR keeps 8 bytes at the bottom of RAM.
 //!
@@ -88,7 +89,7 @@ const RETAINED_BYTES: u32 = 32;
 
 /// Binary name, chip and application start address. Only the bins of the chip feature that is on
 /// get a `memory.x`.
-const BINS: [(&str, Chip, u32); 86] = [
+const BINS: [(&str, Chip, u32); 93] = [
     ("xiao_nrf52840_repeater", Chip::Nrf52, 0x0002_7000),
     ("xiao_nrf52840_companion", Chip::Nrf52, 0x0002_7000),
     ("heltec_t1_repeater", Chip::Nrf52, 0x0002_6000),
@@ -169,6 +170,13 @@ const BINS: [(&str, Chip, u32); 86] = [
     ("rak_wismesh_tag_kiss", Chip::Nrf52, 0x0002_6000),
     ("rak_wismesh_tag_maint", Chip::Nrf52, 0x0002_6000),
     ("rak_wismesh_tag_wipe", Chip::Nrf52, 0x0002_6000),
+    ("elecrow_thinknode_m3_companion", Chip::Nrf52, 0x0002_6000),
+    ("elecrow_thinknode_m3_repeater", Chip::Nrf52, 0x0002_6000),
+    ("elecrow_thinknode_m3_room_server", Chip::Nrf52, 0x0002_6000),
+    ("elecrow_thinknode_m3_sensor", Chip::Nrf52, 0x0002_6000),
+    ("elecrow_thinknode_m3_kiss", Chip::Nrf52, 0x0002_6000),
+    ("elecrow_thinknode_m3_maint", Chip::Nrf52, 0x0002_6000),
+    ("elecrow_thinknode_m3_wipe", Chip::Nrf52, 0x0002_6000),
     ("bringup", Chip::Nrf52, 0x0002_7000),
     // Dev only, never shipped: the on-target P-256 self-test (Heltec T1 layout).
     ("p256_selftest", Chip::Nrf52, 0x0002_6000),

@@ -28,7 +28,8 @@ listed here.
 
 Defaults that are the same as in ZephCore and MeshCore, and worth knowing: the BLE PIN is `123456`;
 private-key export and import are on, so with the default PIN anyone who can pair can export the
-identity key. Change the PIN.
+identity key. Change the PIN. (Over WiFi the export is off by default: see
+[Companion WiFi](#companion-wifi).)
 
 ## Transmit guard
 
@@ -43,7 +44,26 @@ illegal where you are, so it listens but does not transmit.
   warns, and the T1 screen shows "TX off". Receiving stays on.
 - `get radio.active` shows what the radio runs, `tx_enabled` and `tx_blocked`. `get radio` shows
   the saved preset, which can differ until you reboot.
-- A node upgraded in place from ZephCore already has a preset, so it keeps transmitting.
+- A node upgraded in place from ZephCore already has a preset, so it keeps transmitting, unless
+  that preset is [invalid](#invalid-saved-radio-settings).
+- The radio is on the air only on the settings last asked for: frequency, bandwidth, spreading
+  factor, coding rate, sync word and power. At boot it waits for the saved ones and never runs the
+  build default first. If the radio fails to take a setting, the node neither receives nor transmits
+  and keeps trying for 3 s, then again after a pause of 250 ms that doubles each time, up to 32 s;
+  after three rounds each one also starts with a reset of the radio chip. Packets to send wait
+  meanwhile and may go out late. The [limits on forwards](#send-queue) hold as usual: a forward is
+  dropped 30 minutes after it was due, the node's own packets never are, and forwards leave some
+  places of the packet pool free. The wait does not count as a busy channel: `ref` in
+  `get lbt.stats` stays, and no `streak` begins (one that was running goes on). After more than
+  `cad.ceiling` of it, one packet can go out without a channel check and count as forced.
+  A live change (`tempradio`,
+  the app, the KISS `SET_RADIO`) works the same way, so the node does not go back to the old settings
+  unless you ask for them. A packet already handed to the radio chip when the change comes, its
+  channel check included, finishes on the settings it started with; every later one goes out on the
+  new settings. Meanwhile `get radio.active` shows `unknown` and
+  `tx_enabled=0 (settings not applied)`, and after 8 s the node sets the error flag for a radio that
+  is not receiving. ZephCore logs a failed setting, goes on with whatever the radio holds, and tries
+  again only at the next change or receive recovery.
 - A KISS modem has no stored preset. The host must send `SET_RADIO` after every boot, or `DATA`
   frames get `TX_DONE 0`.
 
@@ -345,14 +365,78 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   ZephCore's 100-30000 and trailing text. `set adc.multiplier target|full` stay, on the local
   console only: a remote contact gets `Unknown command` for them. The pref is
   written as `zc.adc_mult` as before and also read from `comp.adc_mult`. No board here applies
-  a multiplier, so the answer today is `Error: unsupported`.
+  a multiplier, so the answer today is `Error: unsupported`. The repeater, room server and
+  sensor answer `Error: unsupported by this board`, to `target` and `full` too (`Error: no ADC
+  reading on this board` or the target range error come first where they apply).
 - `get/set ble.name` on the companion is MeshCore 1.19's: the Bluetooth name is advertised as
   set, with no `MeshCore-` prefix; without it, `MeshCore-` and the node name. Names are cut to
   28 characters, as the default name is, and `:` and `;` become `-`. A change applies at the next
   advertising restart, not only after a reboot.
 - `tempradio` takes 1 to 35000 minutes and, as `set radio`, the app and the prefs loader, only a
   LoRa bandwidth of the radio (ZephCore 1.18.3); a typed `7.8`, `10.4`, `15.6`, `20.8`, `31.25`,
-  `41.7` or `62.5` runs as the chip's bandwidth, as in ZephCore.
+  `41.7` or `62.5` runs as the chip's bandwidth, as in ZephCore. An LR1110 (Seeed T1000-E, Elecrow
+  ThinkNode M3) has no 7.8 kHz: see [7.8 kHz on an LR1110](#78-khz-on-an-lr1110).
+
+## 7.8 kHz on an LR1110
+
+The LR1110 (Seeed T1000-E, Elecrow ThinkNode M3) has LoRa bandwidths from 10.4 to 500 kHz, with no
+7.8 kHz. EmberMesh refuses it, so the radio never stays on another preset than the one asked for:
+
+- `set radio` and `tempradio` reply with their usual error, which says `bw 10-500` on these boards
+  (`7-500` elsewhere).
+- The app's radio setting gets the illegal-argument error, and the KISS modem refuses `SET_RADIO`.
+- A saved preset with 7.8 kHz (for example from a node that ran other firmware) is an
+  [invalid saved radio setting](#invalid-saved-radio-settings). From an older binary companion file
+  the node's other settings are still read.
+
+## Refused calibration on an LR2021
+
+An LR2021 refuses the front-end calibration of a frequency, or reports it saturated, when a strong
+signal is on the air during it. ZephCore repeats a saturated one up to 10 times and a refused one not
+at all, then carries on with an uncalibrated receiver. EmberMesh repeats both until one passes (see
+[Transmit guard](#transmit-guard) for the timing), at boot, at a change of the settings, in a receive
+recovery and after a recalibration for temperature, and does not use the radio before that.
+
+## Radio frequency ranges
+
+ZephCore accepts 150-2500 MHz on every board. EmberMesh accepts only what the board's radio can
+tune to: 150-960 MHz on an SX126x or LR1110, and also 1900-2500 MHz on an LR2021. Without that, the
+radio would stay on another preset than the one asked for.
+
+- Every setter and the prefs loader check this: `set radio`, `set freq`, `tempradio`, the app's
+  radio setting, the KISS `SET_RADIO` and the observer's `set freq` (300-960 MHz here).
+- The error replies are unchanged, except for a frequency within 150-2500 MHz that the radio
+  lacks: they then name the true range (`150-960`, or `150-960 or 1900-2500` on an LR2021).
+- On 2.4 GHz an LR2021 sends with at most 12 dBm. A higher TX power setting is kept and applies
+  again below 1 GHz.
+- If the radio driver still refuses a preset, transmit stops until one is applied. The node keeps
+  receiving on the last preset that ran (if none ran since boot, it receives nothing), and
+  `get radio.active` shows that one with `tx_enabled=0 (settings not applied)`.
+- A remembered off-grid home frequency that the radio lacks is forgotten.
+
+## Invalid saved radio settings
+
+A saved preset is invalid when its frequency is outside the [radio's range](#radio-frequency-ranges)
+or is not a finite number, its spreading factor is outside 5-12, or its bandwidth is not a LoRa
+bandwidth of the board's radio.
+ZephCore replaces such a preset with the default one and transmits on it (and lets a NaN frequency
+pass). EmberMesh replaces it too, a NaN frequency included, but **transmit stays off**, as on a
+fresh node, until you set a preset (`set radio`, `set freq`, or the app). This applies on every
+board and role, to `prefs.json` and to older binary prefs files. The node receives on the default
+preset meanwhile, and stays off across reboots and other settings changes. Its TX power goes back to
+the default too. Its other settings are kept, except from an older binary companion file: that one is
+rejected as a whole (it is then another format, or corrupt), as in ZephCore, apart from the 7.8 kHz
+case above and a frequency within 150-2500 MHz that only this radio lacks.
+
+A companion also keeps its off-grid repeat setting and the home frequency while no preset is set.
+The record that no preset is set is written before any settings file: if the flash refuses it,
+settings are not saved until it succeeds, unless you set a preset.
+
+The coding rate is not part of this: as in ZephCore, one outside 5-8 is clamped to the nearest end
+on load, and the node transmits.
+
+`set radio` and `tempradio` also refuse a spreading factor or coding rate too large for a byte
+(`264`), which ZephCore reads as the value modulo 256.
 
 ## Over-the-air updates
 
@@ -529,7 +613,7 @@ for rule: the commands and replies are in the [CLI reference](cli.md#gps), check
 against ZephCore built with the guard. Stock MeshCore has nothing like it.
 
 - **On by default, on every image with a GPS** (Heltec T1 and T096, LilyGo T-Echo and T-Deck,
-  SenseCAP Solar P1, Heltec T114, Wio Tracker L1, WisMesh Tag, Seeed T1000-E). ZephCore's release builds leave the guard out
+  SenseCAP Solar P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3, Seeed T1000-E). ZephCore's release builds leave the guard out
   (`CONFIG_ZEPHCORE_GPS_GUARD` is off), so on ZephCore the commands answer `Unknown command` and
   every fix is taken as it comes. `gps guard off` turns it off here. On an image without a GPS the
   commands answer `Unknown command`, as on ZephCore; with a GPS that did not answer at boot,
@@ -999,7 +1083,7 @@ What differs from ZephCore:
   `get wifi.pwd`, `CMD_DEVICE_QUERY`'s reply with the Bluetooth PIN, and the signing replies
   (`CMD_SIGN_START`, `CMD_SIGN_DATA`, `CMD_SIGN_FINISH`) are never copied to another app (ZephCore
   copies every reply, so a TCP client connected at the same time received the PIN), and never go
-  to a TCP client (see [Companion WiFi](#companion-wifi)). If the asking app left, the reply is
+  to a TCP client (see [Companion WiFi](#companion-wifi), also for the one opt-in exception). If the asking app left, the reply is
   dropped. Every app gets its own `CMD_DEVICE_QUERY` reply when it asks; over TCP the PIN in it is 0.
 
 ## Companion WiFi
@@ -1008,17 +1092,29 @@ The XIAO ESP32-S3 companion (and the RAK3112's, which is the same image on the o
 the same time as Bluetooth and USB. Setup and security: [companion-wifi.md](companion-wifi.md).
 What differs from ZephCore:
 
-- **Key export and import are refused over TCP.** `CMD_EXPORT_PRIVATE_KEY` and
-  `CMD_IMPORT_PRIVATE_KEY` reply `RESP_CODE_DISABLED` (upstream's reply without key export), and the
-  app CLI's `get prv.key` and `set prv.key` answer as if compiled out. The TCP port has no
-  authentication, as in ZephCore, so EmberMesh does not let it reach the identity key. Bluetooth and
-  USB are unchanged.
+- **Key export and import are refused over TCP**, the export unless you allow it (next item).
+  `CMD_EXPORT_PRIVATE_KEY` and `CMD_IMPORT_PRIVATE_KEY` reply `RESP_CODE_DISABLED` (upstream's reply
+  without key export), and the app CLI's `get prv.key` and `set prv.key` answer as if compiled out.
+  The TCP port has no authentication, as in ZephCore, so by default EmberMesh does not let it reach
+  the identity key. Bluetooth and USB are unchanged.
+- **`wifi.keyexport`, an opt-in for the key export over TCP.** `get wifi.keyexport` and
+  `set wifi.keyexport <0|1>` do not exist in ZephCore, which always exports the key over TCP. With
+  it on, `CMD_EXPORT_PRIVATE_KEY` over TCP returns the key, to the TCP client that asked and to
+  no other app; everything else refused over TCP stays refused. Default off. It takes effect at
+  once. While a changed `wifi.*` setting waits for the reboot, it cannot be turned on
+  (`Err - WiFi settings changed, reboot first`), because the node is still on its old network. It can be set on the USB console and in the app's CLI over USB or Bluetooth; over TCP it
+  replies `Err - not available over WiFi`, and a remote contact gets `Unknown command`. A remote contact or a TCP
+  client that sets `wifi.ssid`, `wifi.pwd` or `wifi.enabled`, or runs `set wifi.clear`, turns it off. It is
+  saved as `zc.wifi_kx:1` in `prefs.json`, written only while on, so it adds
+  nothing to the file while off. ZephCore ignores the key and drops it on its next save. A file
+  without it, or with any value but `1`, reads as off. The risk and its use:
+  [companion-wifi.md](companion-wifi.md#apps-that-need-the-private-key).
 - **`get wifi.pwd` is refused over TCP.** The app CLI replies `> Err - not available over WiFi`
   instead of the password. Over Bluetooth, and on the USB console, it replies the password as in
   ZephCore. `set wifi.pwd` and the other `wifi.*` commands work over TCP.
-- **Secret replies never go to TCP.** The private key export, `get prv.key`, `get wifi.pwd`, the
-  Bluetooth PIN in `CMD_DEVICE_QUERY`'s reply and the signing replies, answered over Bluetooth or
-  USB, go only to the app that asked, never as a copy to another app (see
+- **Secrets asked for over Bluetooth or USB never go to TCP**, whatever `wifi.keyexport`
+  says. The private key export, `get prv.key`, `get wifi.pwd`, the Bluetooth PIN in
+  `CMD_DEVICE_QUERY`'s reply and the signing replies, answered over Bluetooth or USB, go only to the app that asked, never as a copy to another app (see
   [Companion links](#companion-links)), and never to a TCP client. With the TCP port in the image,
   a v-contact CLI command whose reply would carry the key or the WiFi password replies
   `Err - not available over WiFi`, because the reply becomes a message any app can sync.
@@ -1298,8 +1394,7 @@ differences:
   on hardware (companion; the repeater has no separate report, and a GPS position fix and a soak
   are not confirmed). Board name `seeed-t1000e` (alias
   `t1000e`). Differences from MeshCore and ZephCore:
-  - **7.8 kHz bandwidth.** The LR1110 driver refuses it. `set radio` is accepted by the CLI, but
-    the radio keeps its previous settings.
+  - **7.8 kHz bandwidth.** Refused: see [7.8 kHz on an LR1110](#78-khz-on-an-lr1110).
   - **No RX duty cycle.** The LR1110 driver has none, so the receiver stays on.
   - **GPS sleep.** The GPS UART is receive-only, so the GPS gets no backup-sleep command. It is
     switched off by cutting its power rail.
@@ -1403,6 +1498,27 @@ differences:
   - **Bootloader.** The board id `WisMesh-Tag` is accepted for this board only; a RAK4631 board id,
     which a factory Tag reports, is accepted with a warning
     ([flashing.md](flashing.md#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested)).
+- **Elecrow ThinkNode M3** (nRF52840, Semtech LR1110 radio, NMEA GPS, no screen): untested on
+  hardware, released and marked Untested. Board name `elecrow-thinknode-m3` (alias `m3`); all five
+  roles. Differences from ZephCore and MeshCore:
+  - **TCXO 3.3 V.** MeshCore, Meshtastic and ZephCore's comments say 3.3 V; ZephCore's devicetree
+    value is 1.8 V.
+  - **Power-off levels.** The LED supply (P0.29), the GPS supply (P0.14) and the EEPROM supply
+    (P0.07) are switched off, with the LEDs, the GPS standby and TX lines and the buzzer lines.
+    ZephCore sets those three high at boot and declares nothing that switches them off. P0.16 and
+    P0.17 stay high, as in ZephCore and MeshCore.
+  - **Buzzer.** Held off, with both of its enables.
+  - **Sensors and clock.** The PCF8563 RTC and the temperature-humidity sensor are not read, and
+    the sensor and accelerometer supplies stay off. ZephCore reads the clock and probes sensors.
+  - **LEDs.** The green LED is the heartbeat and there is no radio LED, as in ZephCore; MeshCore
+    blinks the blue one on transmit.
+  - **GPS.** P0.21 is the standby line: off and between fixes the module stays powered. The reset
+    line (P0.25) is never configured, as in ZephCore.
+  - **Battery.** ZephCore's multiplier 7236 and the generic battery curve.
+  - **7.8 kHz bandwidth.** Refused: see [7.8 kHz on an LR1110](#78-khz-on-an-lr1110).
+  - **No RX duty cycle.** The LR1110 driver has none, so the receiver stays on.
+  - **LR1110 firmware.** Below `0x0303` the radio cannot use the MeshCore sync word. EmberMesh does
+    not update it.
 - **Heltec T1**: wake from power-off with the bottom button (ZephCore's top button is read by the
   bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen
   only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode. A first long press on the Advert page sends zero-hop, and a second
@@ -1508,7 +1624,9 @@ differences:
     `Error: no light sleep on this build`. ZephCore holds the radio's lines across light sleep on
     these boards.
 - **LilyGo T-Beam 1W** (ESP32-S3-WROOM-1 N16R8, SX1262 behind a 1 W PA, a PA fan and thermistor):
-  released, marked Untested. It has the RAK3112's image set: the companion (BLE and the companion's
+  released, tested on hardware (companion; the repeater, room server, sensor, KISS modem, observer
+  and uplink images, running from a battery and the fan under a long, hot transmission are not
+  confirmed). It has the RAK3112's image set: the companion (BLE and the companion's
   WiFi), repeater, room server, sensor, KISS modem, observer, the two `_uplink` images and the two
   bridge images, on the RAK3112's 16 MB partition table. Headless: the OLED and the GPS are not
   driven. Compared with upstream MeshCore's T-Beam 1W variant:
@@ -1517,7 +1635,7 @@ differences:
   - **Radio power and LNA.** As MeshCore: the radio's supply (GPIO40) comes up 10 ms before the
     radio is touched and goes off at power-off; the LNA line (GPIO21) is high only while receiving.
     The TCXO is driven at MeshCore's 3.0 V; Meshtastic uses 1.8 V on this board, and the module's
-    datasheet does not say. Not checked on a board yet.
+    datasheet does not say. A T-Beam 1W runs as a companion on 3.0 V.
   - **Fan while transmitting.** MeshCore's `auto` mode runs the fan during every transmission and
     for 15 s after it. EmberMesh runs it for a transmission only when the PA thermistor reads
     `fan.lo` or more (or has no plausible reading), then for the same 15 s; a cool PA stays quiet.
@@ -1546,8 +1664,8 @@ differences:
     Arduino's arbiter and treats a refused conversion as no reading.
   - **Battery.** As MeshCore: GPIO4 with a ×3 divider, MeshCore's 12-bit formula, a 2S pack. The
     node reports millivolts (about 6000 to 8400); the phone app turns them into a percentage, as it
-    does for MeshCore. `set adc.multiplier target` takes 3000 to 4400 mV and so cannot calibrate a
-    2S pack; use `set adc.multiplier <value>` or `full` on a full charge.
+    does for MeshCore. The reading cannot be calibrated yet (see `set adc.multiplier` under
+    [CLI](#cli)).
   - **Light sleep.** The repeater, room server and sensor have it (see
     [ESP32-S3 light sleep](#esp32-s3-light-sleep)). The fan task wakes the chip about once a second
     to read the thermistor. MeshCore's variant has no light sleep.
@@ -1559,15 +1677,42 @@ differences:
     gave an uneven output (on the bench, 2, 6, 10 and 14 dBm were heard at -24, -31, -24 and
     -11 dBm). The T-Beam 1W uses RadioLib's classic setting instead (`LoraHwCaps::pa_mode` =
     `PaMode::External`): paDutyCycle 0x04, hpMax 0x07, OCP 140 mA, and the SetTxParams power byte
-    equal to the requested dBm, clamped to the chip range and the board's 22 dBm cap. Every other
-    board keeps the table.
+    equal to the requested dBm, clamped to the chip range and the board's 22 dBm cap. The B&Q
+    Station G2 uses the same setting, clamped to its 19 dBm cap. Every other board keeps the
+    table.
+- **B&Q Station G2** (ESP32-S3-WROOM-1 N16R8, SX1262 behind a PA): released, marked Untested, not
+  tested on hardware. It has `companion` (BLE and WiFi), repeater, room server, sensor, KISS modem,
+  observer, the two `_uplink` images and the ESP-NOW bridge image (not in the releases: build it locally), on the RAK3112's 16 MB partition
+  table. No RS232 bridge image. Headless: the screen and the GPS are not used. No battery reading.
+  - **Transmit power.** `set tx` is the SX1262's drive level. A new node starts at 7 (about 27 dBm
+    out), and `set tx` stops at 19 (about 35 dBm out), as MeshCore does. Above 19 the PA can burn
+    out. According to resellers, the PA runs only from a 15 V USB-C PD source or a 9 to 19 V supply.
+    The limit also applies to a higher value already stored on the node. ZephCore does not limit
+    it.
+  - **Receive gain.** `radio.rxgain` starts off, as MeshCore and the vendor advise. ZephCore starts
+    it on.
+  - **Power-off.** Only a reset or a power cycle wakes it.
+- **LilyGo T-Beam Supreme** (ESP32-S3FN8, SX1262, AXP2101 power chip): released, marked Untested, not
+  tested on hardware. Only the SX1262 version is supported, not the LR1121 one. It has `companion`
+  (BLE only), repeater, room server, sensor, KISS modem and observer, on the Heltec V3's 8 MB
+  partition table. No uplink or bridge image and no companion WiFi: the firmware does not use the
+  board's external PSRAM.
+  - **Power chip.** Set up at boot: the radio and sensor supplies on; the GPS, SD card and expansion
+    supplies off. The M.2 slot's supply (DC3) is on at 3.3 V, as MeshCore and Meshtastic set it.
+    The battery voltage comes from this chip. It charges at 500 mA to 4.2 V.
+  - **GPS supply off.** EmberMesh does not use the GPS, so its supply stays off, as do the SD card,
+    header and other expansion supplies. The screen and sensors are not used either.
+  - **Battery calibration.** The voltage is the power chip's own reading. `set adc.multiplier` has
+    no effect (see [CLI](#cli)).
+  - **Power-off.** BOOT (GPIO0) wakes it.
 
 ## Tools
 
 ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
 and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
-`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, Heltec T114, RAK3401, RAK4631, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3,
-RAK3112, the Heltec WiFi LoRa 32 V3, V4 and V4-R8 and the LilyGo T-Beam 1W. How they differ from a plain flash:
+`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, Heltec T114, RAK3401, RAK4631, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag, ThinkNode M3, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3,
+RAK3112, the Heltec WiFi LoRa 32 V3, V4 and V4-R8, the LilyGo T-Beam 1W, the B&Q Station G2 and the
+LilyGo T-Beam Supreme. How they differ from a plain flash:
 
 - **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
   (XIAO nRF52840, SenseCAP Solar Node P1, Wio Tracker L1, T-Echo) the contacts, read twice and checked with SHA-256.
@@ -1656,7 +1801,9 @@ that comes in needs a free place in the same pool.
   verdict its radio task published, so the first fresh read is the radio task's. A hit there holds
   the packet as ZephCore's first read does: `ref` and `streak` in `get lbt.stats` do not move, and
   60 s of it do not make the adaptive CAD one step less sensitive. The same holds for a packet handed
-  over just as a recovery left the radio unconfigured, which ZephCore counts as a failed start. A
+  over while the radio does not run the settings last asked for (see
+  [Transmit guard](#transmit-guard)), also when they change during a channel check the node's
+  processor runs. ZephCore counts a radio that is not configured as a failed start. A
   busy or failed channel check counts as in ZephCore.
 - **LR2021 image recalibration** (LR2021 radios only). The baseline temperature is set when the
   recalibration is requested, not after it runs. The radio service runs it only when the radio is
@@ -1678,7 +1825,8 @@ that comes in needs a free place in the same pool.
 
 ## ESP32-S3 light sleep
 
-The XIAO ESP32-S3, RAK3112 and LilyGo T-Beam 1W repeater, room server and sensor images sleep between events, as
+The XIAO ESP32-S3, RAK3112, LilyGo T-Beam 1W, LilyGo T-Beam Supreme and B&Q Station G2 repeater, room
+server and sensor images sleep between events, as
 ZephCore's light-sleep repeater builds do. The RAK3112 sleep passed a hardware soak of about 26 h
 on a power-only cable, answering the radio while asleep. The XIAO images share its code and differ
 only in the board's pins: they have the user button, which the RAK3112 lacks, and the radio's
@@ -1805,15 +1953,15 @@ you move a node.
 
 | Feature | Status |
 |---|---|
-| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release), the RAK3112, T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8 and LilyGo T-Beam 1W (untested) have images |
-| ESP32-S3: battery reading | Only on the Heltec V3, V4 and V4-R8, the T-Deck and the T-Beam 1W. Not on the XIAO ESP32-S3 (no divider) or the RAK3112 |
+| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 and LilyGo T-Beam 1W (released) and the RAK3112, T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, B&Q Station G2 and LilyGo T-Beam Supreme (untested) have images |
+| ESP32-S3: battery reading | Only on the Heltec V3, V4 and V4-R8, the T-Deck, the T-Beam 1W and the T-Beam Supreme. Not on the XIAO ESP32-S3 (no divider), the RAK3112 or the Station G2 |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
-| Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3, and the RAK3112, Heltec V4-R8 and T-Beam 1W companions (marked Untested). See [Companion WiFi](#companion-wifi) |
+| Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3 and T-Beam 1W companions, and the RAK3112, Heltec V4-R8 and Station G2 companions (marked Untested). See [Companion WiFi](#companion-wifi) |
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
-| LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E (see [Boards](#boards)) |
+| LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E and the Elecrow ThinkNode M3 (untested; see [Boards](#boards)) |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1 and WisMesh Tag (the last four not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8 and LilyGo T-Beam 1W | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag and ThinkNode M3 (the last five not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, LilyGo T-Beam 1W, B&Q Station G2 and LilyGo T-Beam Supreme | Not supported |
 | Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
 

@@ -135,6 +135,14 @@ const WISMESH_TAG: Layout = Layout {
     implemented: true,
 };
 
+/// The Elecrow ThinkNode M3: the RAK4631's layout (S140 v6 base 0x26000, no external flash).
+const THINKNODE_M3: Layout = Layout {
+    board: Board::ElecrowThinkNodeM3,
+    chip: NRF52840,
+    files: em_backup::layout::THINKNODE_M3_FILES,
+    implemented: true,
+};
+
 /// The XIAO ESP32-S3 (8 MB flash). The bond store and `/lfs` sit where ZephCore keeps its
 /// settings partition and `/lfs`, so an in-place upgrade keeps `/lfs`.
 pub const XIAO_S3: Layout = Layout {
@@ -195,6 +203,22 @@ pub const LILYGO_TBEAM_1W: Layout = Layout {
     implemented: true,
 };
 
+/// The B&Q Station G2 (16 MB flash): the RAK3112's partition table.
+pub const STATION_G2: Layout = Layout {
+    board: Board::StationG2,
+    chip: ESP32S3,
+    files: em_backup::layout::STATION_G2_FILES,
+    implemented: true,
+};
+
+/// The LilyGo T-Beam Supreme (8 MB flash): the Heltec V3's partition table.
+pub const LILYGO_TBEAM_SUPREME: Layout = Layout {
+    board: Board::LilygoTbeamSupreme,
+    chip: ESP32S3,
+    files: em_backup::layout::LILYGO_TBEAM_SUPREME_FILES,
+    implemented: true,
+};
+
 /// The layout of `board`.
 pub const fn layout(board: Board) -> &'static Layout {
     match board {
@@ -216,8 +240,11 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::HeltecT114 => &T114,
         Board::SeeedWioTrackerL1 => &WIO_TRACKER_L1,
         Board::RakWismeshTag => &WISMESH_TAG,
+        Board::ElecrowThinkNodeM3 => &THINKNODE_M3,
         Board::SeeedT1000e => &T1000E,
         Board::LilygoTbeam1w => &LILYGO_TBEAM_1W,
+        Board::StationG2 => &STATION_G2,
+        Board::LilygoTbeamSupreme => &LILYGO_TBEAM_SUPREME,
     }
 }
 
@@ -484,6 +511,8 @@ mod tests {
             (&HELTEC_V4, "rak3112.csv"),
             (&HELTEC_V4R8, "rak3112.csv"),
             (&LILYGO_TBEAM_1W, "rak3112.csv"),
+            (&STATION_G2, "rak3112.csv"),
+            (&LILYGO_TBEAM_SUPREME, "heltec_v3.csv"),
         ] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();
             check(l, &text);

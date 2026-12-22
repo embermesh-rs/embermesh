@@ -40,6 +40,13 @@ pub trait LoRaChip {
     /// Apply modem parameters. Leaves the chip in standby.
     async fn configure(&mut self, cfg: &ModemConfig) -> Result<(), Self::Error>;
 
+    /// Whether a [`configure`](Self::configure) error says the parameters themselves were
+    /// refused (no retry can apply them), as opposed to a bus or chip fault. The radio service
+    /// then blocks transmit until a configuration asked for is applied.
+    fn is_config_refused(_e: &Self::Error) -> bool {
+        false
+    }
+
     /// Enter continuous receive.
     async fn start_rx_continuous(&mut self) -> Result<(), Self::Error>;
 

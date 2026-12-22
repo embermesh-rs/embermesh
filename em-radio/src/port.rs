@@ -334,6 +334,9 @@ pub struct RadioShared {
     /// [`DcFallback`] as a `u8`.
     pub(crate) dc_fallback: AtomicU8,
     pub(crate) ready: AtomicBool,
+    /// The service has nothing on the air and nothing to do until its next retry or request, so
+    /// the CPU may sleep although the radio is not ready.
+    pub(crate) resting: AtomicBool,
     /// The chip was put to sleep for power-off ([`RadioControl::sleep`] has completed).
     pub(crate) slept: AtomicBool,
     pub(crate) tx_active: AtomicBool,
@@ -353,6 +356,9 @@ pub struct RadioShared {
     /// The transmit gate: frames are accepted only while true. False until a role opens it
     /// ("no preset = no transmit"); receive is never gated.
     pub(crate) tx_open: AtomicBool,
+    /// The chip refused the last configuration asked for and runs an older one: nothing is
+    /// transmitted until a configuration asked for is applied. Counted with the gate's refusals.
+    pub(crate) cfg_refused: AtomicBool,
     /// Frames refused by the gate.
     pub(crate) tx_blocked: AtomicU32,
     /// Chip diagnostics, see `LoRaChip::rx_diag`.
@@ -426,6 +432,7 @@ impl RadioShared {
             dc_off_pct: AtomicU8::new(0),
             dc_fallback: AtomicU8::new(0),
             ready: AtomicBool::new(false),
+            resting: AtomicBool::new(false),
             slept: AtomicBool::new(false),
             tx_active: AtomicBool::new(false),
             in_recv: AtomicBool::new(false),
@@ -440,6 +447,7 @@ impl RadioShared {
             recv_errors: AtomicU32::new(0),
             sent: AtomicU32::new(0),
             tx_open: AtomicBool::new(false),
+            cfg_refused: AtomicBool::new(false),
             tx_blocked: AtomicU32::new(0),
             pkt_status_retries: AtomicU32::new(0),
             rssi_zero: AtomicU32::new(0),
@@ -524,6 +532,12 @@ impl RadioShared {
         })
     }
 
+    /// Whether a configuration was asked for that is not the one applied: refused, or not taken
+    /// up yet.
+    pub(crate) fn off_request(&self) -> bool {
+        self.cfg_refused.load(Ordering::Acquire) || self.pending_modem.lock(|p| p.get().is_some())
+    }
+
     /// The measurement interval in force: `measure_interval_ms`, or
     /// [`NOISE_FLOOR_INTERVAL_MS`] when it is 0.
     pub(crate) fn measure_interval(&self) -> u32 {
@@ -595,7 +609,7 @@ impl RadioPort {
         }
         // The single choke point of every transmission (adverts, floods, repeats, replies, KISS
         // data): a closed gate drops the frame. It is counted, never queued for later.
-        if !s.tx_open.load(Ordering::Acquire) {
+        if !s.tx_open.load(Ordering::Acquire) || s.cfg_refused.load(Ordering::Acquire) {
             s.tx_blocked.fetch_add(1, Ordering::Relaxed);
             return Err(TxStartError::Blocked);
         }
@@ -837,11 +851,20 @@ pub struct RadioControl {
 }
 
 impl RadioControl {
-    /// Reconfigure the modem. Applied by the service after any frame already
-    /// accepted by `start_send_raw` has been sent on the old configuration;
-    /// RX is re-entered afterwards. If the chip
-    /// rejects `cfg`, the previous configuration stays, which
-    /// [`modem_config`](Self::modem_config) then shows.
+    /// Reconfigure the modem. Applied by the service after a frame the chip already has; RX is
+    /// re-entered afterwards. From this call on no frame is handed to the chip on any other
+    /// configuration: one accepted but not handed over yet goes out on `cfg`. A frame that was
+    /// handed over, for the chip's own CAD and transmit ([`LoRaChip::cad_then_tx`]) or by
+    /// [`LoRaChip::start_tx`], finishes on the configuration it started with.
+    ///
+    /// [`LoRaChip::cad_then_tx`]: crate::LoRaChip::cad_then_tx
+    /// [`LoRaChip::start_tx`]: crate::LoRaChip::start_tx
+    ///
+    /// If the chip fails to take `cfg`, the radio stays off the air and the service keeps trying;
+    /// `start_send_raw` answers [`TxStartError::NotReady`] meanwhile. If the chip refused the
+    /// parameters themselves, the last configuration that ran receives and `start_send_raw`
+    /// answers [`TxStartError::Blocked`] until a later configuration is applied. Either way
+    /// [`in_force`](Self::in_force) is false.
     pub fn set_modem_config(&self, cfg: ModemConfig) {
         self.shared.pending_modem.lock(|p| p.set(Some(cfg)));
         self.shared.request(Request::RECONFIGURE);
@@ -860,11 +883,11 @@ impl RadioControl {
     }
 
     /// Whether the radio is not at rest: the service has not brought the chip up yet (or has put
-    /// it to sleep), a frame is being sent, or the receive gate has seen a frame or a busy channel
-    /// in progress. A platform that sleeps its CPU between events keeps awake while this is true.
+    /// it to sleep) or is applying a configuration, a frame is being sent, or the receive gate has
+    /// seen a frame or a busy channel in progress. A platform that sleeps its CPU between events keeps awake while this is true.
     pub fn is_busy(&self) -> bool {
         let s = self.shared;
-        !s.ready.load(Ordering::Acquire)
+        !(s.ready.load(Ordering::Acquire) || s.resting.load(Ordering::Acquire))
             || s.tx_active.load(Ordering::Acquire)
             || s.rx_busy.load(Ordering::Acquire)
     }
@@ -882,10 +905,23 @@ impl RadioControl {
         )
     }
 
-    /// The modem configuration in effect (the one given to
-    /// [`radio_split`](crate::radio_split) until the service applies another).
+    /// The modem configuration last applied (the one given to
+    /// [`radio_split`](crate::radio_split) before the first), for estimates. See
+    /// [`running_config`](Self::running_config) for what the chip runs now.
     pub fn modem_config(&self) -> Option<ModemConfig> {
         self.shared.modem()
+    }
+
+    /// The modem configuration the chip runs, `None` while it runs none.
+    pub fn running_config(&self) -> Option<ModemConfig> {
+        let ready = self.shared.ready.load(Ordering::Acquire);
+        self.shared.modem().filter(|_| ready)
+    }
+
+    /// Whether the chip runs the configuration last asked for. While false, nothing is
+    /// transmitted.
+    pub fn in_force(&self) -> bool {
+        self.shared.ready.load(Ordering::Acquire) && !self.shared.off_request()
     }
 
     /// Override the pre-TX CAD parameters; `None` returns to the chip's

@@ -65,7 +65,7 @@ with one; `target` and `full` excepted), the [`gps`](#gps) commands except `gps 
 `gps advert` (of the GPS guard, only `gps guard`, `gps fence` and `gps ref`, which read); `reboot`, `poweroff`, `shutdown`, `board`, `ver`, and **(EM)** the
 [find me](#find-me) commands. Anything else replies `Unknown command`. (Upstream's list also names `set pin` and the
 `wifi.*` commands. EmberMesh passes them through. `set pin` replies `unknown config: ...`: change
-the BLE PIN from the app. The `wifi.*` commands exist on the XIAO ESP32-S3 companion only.)
+the BLE PIN from the app. The `wifi.*` commands exist on companions with WiFi only.)
 
 ## System
 
@@ -75,7 +75,7 @@ the BLE PIN from the app. The `wifi.*` commands exist on the XIAO ESP32-S3 compa
 | `board` | Board name |
 | `power` | `batt:<mV> mV usb:<yes\|no\|n/a> solar_chg:<..> ext:<yes\|no> charger:<yes\|no>` |
 | `reboot` | `OK - rebooting` |
-| `poweroff`, `shutdown` | `OK - powering off`. Wake with the board's wake button; see [flashing.md](flashing.md#heltec-t1-and-t-echo-notes). ESP32-S3: deep sleep. The XIAO wakes on its user button; the RAK3112 has none and needs EN/RESET or a power cycle |
+| `poweroff`, `shutdown` | `OK - powering off`. Wake with the board's wake button; see [flashing.md](flashing.md#heltec-t1-and-t-echo-notes). ESP32-S3: deep sleep. The XIAO wakes on its user button, the T-Beam Supreme on BOOT; the RAK3112 and the Station G2 need EN/RESET or a power cycle |
 | `clkreboot` | Set the clock to 15 May 2024 and reboot: `OK - clock reset, rebooting` |
 | `start dfu` | nRF52840: `OK - rebooting to UF2 DFU`. nRF54L15: `Err: no DFU bootloader on this chip - flash over SWD`, no reboot. ESP32-S3: `OK - rebooting to ESP32 download mode`; the chip then stays in its ROM loader until EN/RESET, a power cycle, or an xtask flash or reset (see [flashing.md](flashing.md#download-mode-and-power-off)) |
 | `start ota` | **(EM)** Starts an over-the-air update; steps in [ota.md](ota.md). nRF52840: `OK - rebooting to BLE OTA DFU`, then the bootloader waits for a DFU package over BLE. With the GDFU bootloader (version starting `gdfu-`; tested on one board) the reply is `OK: 0x<8 hex digits>`, the node's target ID, and the bootloader waits for a radio update (see [ota.md](ota.md#nrf52840-with-the-gdfu-bootloader)). ESP32-S3 companion and plain repeater and room server: `Started: http://192.168.100.1/update`, then the node reboots into OTA mode (hotspot `EmberMesh-OTA`). With `ota.ap password` the reply ends ` (WPA2 key <16 characters>)`; on a dev build with an open hotspot it ends ` (WARNING: dev build, unsigned updates accepted)`. In OTA mode: `OTA already active`. ESP32-S3 observer: `Started: http://<its network address>/update`, no reboot (its console shows `-> ` before the reply). ESP32-S3 `repeater_uplink` and `room_server_uplink` (no hotspot): the same on their WiFi station, no reboot; with the uplink off this boot `Error starting OTA: WiFi is off - set uplink.wifi.ssid, uplink.wifi.psk, uplink.enable on, then reboot`, without a network address yet `Error starting OTA: WiFi not connected - check uplink.wifi.ssid, uplink.wifi.psk and get uplink.status` (see [ota.md](ota.md#uplink-images)). `Error starting OTA: <n>` if the hotspot or page is not running or the observer has no address yet. ESP32-S3 sensor and KISS, and the nRF54L15: `Err: no OTA in this build - flash over USB` |
@@ -124,11 +124,11 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | Command | Reply or effect |
 |---|---|
 | `get radio` | `> <freq>,<bw>,<sf>,<cr>` (the saved preset, in the form `set radio` takes) |
-| `get radio.active` | **(EM)** `> <freq>,<bw>,<sf>,<cr> tx=<dBm> tx_enabled=<0\|1> (<open\|not configured\|pending reboot>) tx_blocked=<n> pkt_status_retries=<n> rssi_zero=<n> dc:<on\|off\|fallback\|forced-off>`. `tx_blocked` counts frames refused by the transmit guard. `dc:` is the RX duty-cycle state |
-| `set radio <freq>,<bw>,<sf>,<cr>` | Comma-separated, no spaces. freq 150-2500 MHz, bw a LoRa bandwidth (7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250, 500 kHz; an LR2021 has 31.25 and up, plus 203, 406, 812 and 1000), sf 5-12, cr 5-8, or `default`. `OK - reboot to apply`, or `OK - reboot to apply (CAD reset)` when freq, bw or sf changed. On error: `Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default`. **(EM: the first set of a preset on a fresh node also opens transmit, after the reboot)** |
-| `tempradio <freq>,<bw>,<sf>,<cr>,<mins>` | Run a preset for `<mins>` minutes, then go back. Does not change saved prefs. `<mins>` is 1 to 35000. `OK - temp params for <mins> mins`, or `Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000` (`7-1000` on an LR2021) |
-| `get freq`, `set freq <mhz>` | Frequency alone. `set freq` is local only, 150-2500, reboot to apply |
-| `get tx`, `set tx <dbm>` | TX power. Range -9 to the board's ceiling **(EM: the ceiling is per board, 22 dBm today; `set tx 30` on a 22 dBm board replies `Error: range -9 to 22 dBm, or default`)**. Replies `OK - tx power=<n> dBm` |
+| `get radio.active` | **(EM)** `> <freq>,<bw>,<sf>,<cr> tx=<dBm> tx_enabled=<0\|1> (<open\|not configured\|pending reboot\|settings not applied>) tx_blocked=<n> pkt_status_retries=<n> rssi_zero=<n> dc:<on\|off\|fallback\|forced-off>`. `settings not applied`: the radio did not take the settings asked for; the preset shown is the one it receives on, or `unknown` while it is off the air and being retried. `tx_blocked` counts frames refused by the transmit guard. `dc:` is the RX duty-cycle state |
+| `set radio <freq>,<bw>,<sf>,<cr>` | Comma-separated, no spaces. freq in the radio's range (150-960 MHz; an LR2021 also 1900-2500), bw a LoRa bandwidth (7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250, 500 kHz; an LR2021 has 31.25 and up, plus 203, 406, 812 and 1000; an LR1110, on the T1000-E and ThinkNode M3, has 10.4 and up), sf 5-12, cr 5-8, or `default`. `OK - reboot to apply`, or `OK - reboot to apply (CAD reset)` when freq, bw or sf changed. On error: `Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default` (`10-500` on an LR1110). For a frequency within 150-2500 that the radio lacks, the reply names the radio's range instead (`150-960`, or `150-960 or 1900-2500`). **(EM: the first set of a preset on a fresh node also opens transmit, after the reboot)** |
+| `tempradio <freq>,<bw>,<sf>,<cr>,<mins>` | Run a preset for `<mins>` minutes, then go back. Does not change saved prefs. Takes the same frequencies as `set radio`. `<mins>` is 1 to 35000. `OK - temp params for <mins> mins`, or `Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000` (`7-1000` on an LR2021, `10-500` on an LR1110; the radio's own range is named as for `set radio`) |
+| `get freq`, `set freq <mhz>` | Frequency alone. `set freq` is local only, takes the same frequencies as `set radio`, reboot to apply. On error: `Error: range 150-2500 MHz, or default`, or with the radio's range for a frequency it lacks |
+| `get tx`, `set tx <dbm>` | TX power. Range -9 to the board's ceiling **(EM: the ceiling is per board: 22 dBm, except 19 on the B&Q Station G2; `set tx 30` on a 22 dBm board replies `Error: range -9 to 22 dBm, or default`)**. Replies `OK - tx power=<n> dBm` |
 | `get dutycycle`, `set dutycycle <pct>` | `> 10.0%`. 10-100. `OK - <pct>%` |
 | `get af`, `set af <0-9>` | Raw airtime factor. Default 9 (10% duty cycle) |
 | `get int.thresh`, `set int.thresh <n>` | Interference threshold. `Error: not supported on companion` there |
@@ -388,7 +388,7 @@ Repeater, room server and sensor roles with a region table.
 | `get pwrmgt.source` | `> external` or `> battery` |
 | `get pwrmgt.bootmv` | `> <mV> mV` |
 | `get pwrmgt.bootreason` | `> Reset: <cause>; Shutdown: <reason>`. A release panic shows as `SOFTWARE (panic: fault)`; the MPSL assert, SDC fault, bond erase and entropy failure have their own labels **(EM)** |
-| `get adc.multiplier`, `set adc.multiplier <0\|100-30000>` | Battery ADC multiplier. `0` uses the board default. **Companion** (MeshCore 1.19): `> <x.xxx>`, `set adc.multiplier <0-10>` replies `OK - multiplier set to <x.xxx>`, `OK - using default board multiplier`, `Error, must be from 0 to 10` or `Error: unsupported` |
+| `get adc.multiplier`, `set adc.multiplier <0\|100-30000>` | Battery ADC multiplier. `0` uses the board default. **Companion** (MeshCore 1.19): `> <x.xxx>`, `set adc.multiplier <0-10>` replies `OK - multiplier set to <x.xxx>`, `OK - using default board multiplier`, `Error, must be from 0 to 10` or `Error: unsupported`. **No board applies a multiplier yet:** these commands, `target` and `full` included, answer with an error and change no reading |
 | `set adc.multiplier target <mV>` | Calibrate against a voltage you measured, 3000-4400 mV |
 | `set adc.multiplier full` | Calibrate against the 100% point on a full charge |
 | `get fan` | LilyGo T-Beam 1W only: `> <mode> <temp>C fan=<on\|off> cd=<s>s`, for example `> auto 31.4C fan=off cd=0s`. `<temp>` is the PA thermistor's reading, `n/a` while there is no plausible one; `cd` is the seconds of fan run left after a transmission. Other boards answer as for an unknown setting |
@@ -439,7 +439,7 @@ approximates)**
 | `gps advert [none\|share\|prefs]`, `get advert.loc`, `set advert.loc <none\|share\|prefs>` | What position adverts carry. `OK`, `Error, invalid policy` |
 | `gps diag`, `get gps diag`, `set gps diag <0\|1\|on\|off>` | Receiver diagnostics. `set` is not saved |
 | `get gps duty`, `set gps duty <sec\|default>` | Seconds between fixes. 0 is always on; 10 to 604800 otherwise |
-| `get gps standby`, `set gps standby <sec\|default>` | Duty intervals up to this keep the module's state; longer ones power it off. Default 3600 **(EM: standby is always a full rail power-off on the T1 and T-Echo; the Wio Tracker L1 has no GPS power switch and only enters standby)** |
+| `get gps standby`, `set gps standby <sec\|default>` | Duty intervals up to this keep the module's state; longer ones power it off. Default 3600 **(EM: standby is always a full rail power-off on the T1 and T-Echo; the Wio Tracker L1 and ThinkNode M3 have no GPS power switch that is used and only enter standby)** |
 | `sensor list [<n>]`, `sensor get <key>`, `sensor set <key> <value>` | Custom sensor settings. The one setting is `gps` |
 
 ## LEDs, buzzer and display
@@ -467,7 +467,7 @@ Local only, from USB or the app's CLI. Each `set` is saved.
 | `get contacts.overflow`, `set contacts.overflow <on\|off\|1\|0>` | **(EM)** T-Deck on-device UI image only: keep the contacts that do not fit the table on the microSD card (see [differences.md](differences.md#keeping-extra-contacts-on-the-card-opt-in-off-by-default)). `contacts.overflow: on` or `contacts.overflow: off`; `OK - contacts.overflow on` or `OK - contacts.overflow off`; any other value: `ERROR: use on\|off\|1\|0`. Default off. Applies at once. Other companion images accept and save it but have no card store, so it does nothing there |
 | `get v.batteryalert`, `set v.batteryalert <mV\|0\|default>` | Low-battery alert threshold. `v.batteryalert: off`, `v.batteryalert: <mV> mV` or `v.batteryalert: default (<mV> mV)`; `set` replies `OK - v.batteryalert off`, `OK - v.batteryalert <mV> mV` or `OK - v.batteryalert default (<mV> mV)`. 1-5000 mV, 0 off; anything else: `ERROR: use 0 (off), 1-5000 mV, or default` |
 | `get autoshutdown`, `set autoshutdown <mV>` | Low-battery power-off threshold. 0 is off. Default 3200 mV on nRF52 boards. Absent on a build without auto-shutdown |
-| `get wifi.*`, `set wifi.*` | XIAO ESP32-S3 companion only (see [companion-wifi.md](companion-wifi.md)): `set wifi.ssid`, `set wifi.pwd`, `get wifi.pwd`, `set wifi.clear`, `get`/`set wifi.enabled`, `get wifi.ssid`, `get wifi.status`, `get wifi.ip`. Changes apply at the next reboot. In the app CLI over WiFi (TCP), `get wifi.pwd` replies `> Err - not available over WiFi`. Elsewhere: replies as an unknown config |
+| `get wifi.*`, `set wifi.*` | Companions with WiFi only (the boards are in [companion-wifi.md](companion-wifi.md)): `set wifi.ssid`, `set wifi.pwd`, `get wifi.pwd`, `set wifi.clear`, `get`/`set wifi.enabled`, `get wifi.ssid`, `get wifi.status`, `get wifi.ip`. Changes apply at the next reboot. In the app CLI over WiFi (TCP), `get wifi.pwd` replies `> Err - not available over WiFi`. **(EM)** `get wifi.keyexport` (`> 0` or `> 1`) and `set wifi.keyexport <0\|1>`: whether an app over WiFi may export the private key ([the risk](companion-wifi.md#apps-that-need-the-private-key)). Default 0. Applies at once. Cannot be turned on while a WiFi change waits for a reboot (`Err - WiFi settings changed, reboot first`). Turns itself off when a remote contact or a WiFi app changes the network. `> wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the private key. Network: <name>` or `> wifi.keyexport is now 0`; any other value: `ERROR: use 0\|1`; over WiFi: `Err - not available over WiFi`. Elsewhere: replies as an unknown config |
 
 ### The v-contact
 
@@ -827,7 +827,7 @@ reconnect to the broker.
 | `set name <name>` | `name=<name>` |
 | `set lat <-90..90>`, `set lon <-180..180>` | `lat=<deg>` or `lon=<deg>`, to 6 places. Out of range, or `nan`: `ERR lat must be -90..90`, `ERR lon must be -180..180` |
 | `set meshtimesync <on\|off>` | `meshtimesync=<on\|off>`, or `ERR must be on or off` |
-| `set freq <MHz or Hz>` | 300-1000: `freq=<MHz> MHz`, else `ERR freq must be 300-1000 MHz`. Applies at once |
+| `set freq <MHz or Hz>` | 300-960: `freq=<MHz> MHz`, else `ERR freq must be 300-1000 MHz` (above 960 and up to 1000: `300-960 MHz`, the radio's limit). Applies at once |
 | `set sf <7-12>`, `set cr <5-8>` | `sf=<n>`, `cr=<n>`, or `ERR sf must be 7-12`, `ERR cr must be 5-8` |
 | `set bw <index or kHz>` | Index 0-5 means 125, 250, 500, 62.5, 41.7, 31.25 kHz. `bw=<kHz> kHz`, or `ERR bw must be 7-500 kHz (or index 0-5)` |
 | `get role` | `observer` |
@@ -870,7 +870,7 @@ replies `unknown config: bridge.delay 5` **(EM)**. `set` commands save at once.
 
 - `uplink.*` on every image but the ESP32-S3 `repeater_uplink` and `room_server_uplink`. (The observer role and its WiFi and MQTT commands exist: see [Observer](#observer).)
 - `get loop.wakes` and `get mem` (debug builds of ZephCore).
-- `get`/`set wifi.*` (companion WiFi) on every board but the XIAO ESP32-S3 companion.
+- `get`/`set wifi.*` (companion WiFi) on every board but the companions with WiFi (see [companion-wifi.md](companion-wifi.md)).
 - `get freqerr`, `set extra.sf` and the 2.4 GHz and wide-bandwidth settings do exist as commands,
   but only an LR2021 radio acts on them. No shipped board has one.
 

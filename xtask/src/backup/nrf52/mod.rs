@@ -346,6 +346,8 @@ struct Job<'a> {
     base: u32,
     /// Accept a bootloader whose Board-ID is not known.
     allow_unknown: bool,
+    /// This is `flash --foreign`, which does not take `--allow-unknown-bootloader`.
+    foreign: bool,
 }
 
 impl<'a> Job<'a> {
@@ -365,6 +367,7 @@ impl<'a> Job<'a> {
             maint: load_maint(root, board)?,
             base: app_base(layout),
             allow_unknown,
+            foreign: false,
         })
     }
 
@@ -402,10 +405,19 @@ impl<'a> Job<'a> {
         }
         if !known {
             if !self.allow_unknown {
+                let next = if self.foreign {
+                    "flash --foreign takes only a known one: install the board's OTAFIX \
+                     bootloader (docs/ota.md), then retry"
+                        .to_owned()
+                } else {
+                    format!(
+                        "If this really is a {}, run again with --allow-unknown-bootloader",
+                        self.board
+                    )
+                };
                 return Err(Error::from(format!(
-                    "Board-ID `{}` is not one this tool knows for a {}; nothing was written. If \
-                     this really is a {}, run again with --allow-unknown-bootloader",
-                    info.board_id, self.board, self.board
+                    "Board-ID `{}` is not one this tool knows for a {}; nothing was written. {next}",
+                    info.board_id, self.board
                 )));
             }
             eprintln!(
@@ -935,6 +947,7 @@ pub fn flash_foreign(
         ))
     })?;
     let mut job = Job::new(st, root, board, serial, false)?;
+    job.foreign = true;
     let stale = |what: &str| {
         Error::from(format!(
             "the backup is older than the node ({what}); run cargo xtask backup again. Nothing \
@@ -1217,6 +1230,7 @@ mod tests {
             (Board::Techo, "LilyGo-T-Echo-v1"),
             (Board::SeeedWioTrackerL1, "TRACKER L1"),
             (Board::RakWismeshTag, "WisMesh-Tag"),
+            (Board::ElecrowThinkNodeM3, "nRF52840-ThinkNode-M3-v1"),
         ];
         for (own, id) in ids {
             let info = BootInfo {

@@ -238,9 +238,10 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     }
 
     fn radio_active(&mut self) -> Option<RadioActive> {
+        let (modem, gate) = self.sys.radio.active();
         Some(RadioActive {
-            modem: self.sys.radio.modem(),
-            gate: self.sys.radio.tx_gate(),
+            modem,
+            gate,
             blocked: self.sys.radio.tx_blocked(),
             diag: self.sys.radio.rx_diag(),
             dc: dc_state(&self.inner().prefs, RoleKind::RoomServer, &*self.sys.radio),

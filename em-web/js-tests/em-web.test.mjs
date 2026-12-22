@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the twenty boards with their windows and backup files", () => {
+test("boards: the twenty-three boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 20);
+  assert.equal(list.length, 23);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -132,6 +132,16 @@ test("boards: the twenty boards with their windows and backup files", () => {
     assert.deepEqual(b.backupFiles, like.backupFiles);
     assert.equal(b.status, "untested");
   }
+  // The Elecrow ThinkNode M3 has the RAK4631's windows and backup files.
+  const m3 = list.find((b) => b.name === "elecrow-thinknode-m3");
+  const m3Like = list.find((b) => b.name === "rak4631");
+  assert.equal(m3.alias, "m3");
+  assert.equal(m3.chip, "nRF52840");
+  assert.deepEqual(m3.app, m3Like.app);
+  assert.deepEqual(m3.data, m3Like.data);
+  assert.equal(m3.ext, null);
+  assert.deepEqual(m3.backupFiles, m3Like.backupFiles);
+  assert.equal(m3.status, "untested");
   const s3 = list.find((b) => b.name === "xiao-esp32s3");
   assert.equal(s3.chip, "ESP32-S3");
   assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");
@@ -209,6 +219,29 @@ test("boards: the Heltec WiFi LoRa 32 V3, V4 and V4-R8", () => {
   assert.equal(rak.embeddedPsram, null);
 });
 
+test("boards: the Station G2 and the T-Beam Supreme", () => {
+  const list = em.boards();
+  const by = (name) => list.find((b) => b.name === name);
+  for (const [name, alias, flash] of [
+    ["station-g2", "g2", 0x1000000],
+    ["lilygo-tbeam-supreme", "tbeams3", 0x800000],
+  ]) {
+    const b = by(name);
+    assert.equal(b.alias, alias);
+    assert.equal(b.flashSize, flash);
+    assert.equal(b.appMarker, `embermesh-${alias}-`);
+    assert.equal(em.espBoardGate(name, appHead(`embermesh-${alias}-repeater`)), "pass");
+    assert.equal(em.espBoardGate(name, appHead("embermesh-repeater")), "needs-backup");
+  }
+  assert.equal(em.espBoardGate("heltec-v3", appHead("embermesh-tbeams3-repeater")), "E_ESP_OTHER_BOARD");
+  assert.equal(em.espBoardGate("lilygo-tbeam-supreme", appHead("embermesh-hv3-repeater")), "E_ESP_OTHER_BOARD");
+  assert.equal(em.espBoardGate("rak3112", appHead("embermesh-g2-repeater")), "E_ESP_OTHER_BOARD");
+  assert.equal(em.espPsramCheck("station-g2", 0x108, 0).kind, "match");
+  assert.equal(em.espPsramCheck("station-g2", 0, 0).kind, "contradiction");
+  assert.equal(em.espPsramCheck("lilygo-tbeam-supreme", 0, 0).kind, "match");
+  assert.equal(em.espPsramCheck("lilygo-tbeam-supreme", 0x108, 0).kind, "contradiction");
+});
+
 test("boards: the LilyGo T-Beam 1W", () => {
   const list = em.boards();
   const by = (n) => list.find((b) => b.name === n);
@@ -216,7 +249,7 @@ test("boards: the LilyGo T-Beam 1W", () => {
   const tbeam = by("lilygo-tbeam-1w");
   assert.equal(tbeam.alias, "tbeam1w");
   assert.equal(tbeam.chip, "ESP32-S3");
-  assert.equal(tbeam.status, "untested");
+  assert.equal(tbeam.status, "released");
   // The RAK3112's 16 MB table, with a marker of its own.
   assert.equal(tbeam.flashSize, 16 * 1024 * 1024);
   assert.deepEqual(tbeam.data, rak.data);
@@ -312,8 +345,10 @@ test("espPsramCheck: a missing word 5 only warns; a definite wrong chip refuses"
       expected: "8 MB octal PSRAM",
       found: "no embedded PSRAM",
       looksLike: "heltec-v3",
+      alsoLooksLike: "lilygo-tbeam-supreme",
     });
     assert.equal(em.espPsramCheck(board, QUAD2, 0).looksLike, "heltec-v4");
+    assert.equal(em.espPsramCheck(board, QUAD2, 0).alsoLooksLike, null);
     // The 4 MB part (word 5 bit 19): not octal, refused.
     assert.equal(em.espPsramCheck(board, 0, 1 << 19).kind, "contradiction");
   }
@@ -551,6 +586,25 @@ test("verifyOta: a signed package, and every refusal", () => {
   throwsEm(() => em.verifyOta(text, "xiao-esp32s3", "repeater", kp.pub));
 });
 
+test("inspectOta and verifyOta: the T-Beam Supreme's short header name", () => {
+  const kp = keyPair(7);
+  const supreme = "lilygo-tbeam-supreme";
+  const pkg = otaPackage(kp, { board: "tbeam-supreme" });
+  // The result names the board canonically, as boards() does.
+  assert.equal(em.inspectOta(pkg, supreme, "repeater").board, supreme);
+  assert.equal(em.verifyOta(pkg, supreme, "repeater", kp.pub).board, supreme);
+  // Refused for another board, and another board's package is refused for the Supreme.
+  const other = otaPackage(kp, { board: "heltec-v3" });
+  for (const [p, board] of [
+    [pkg, "heltec-v3"],
+    [pkg, "tbeam-supreme"],
+    [other, supreme],
+  ]) {
+    throwsCode(() => em.inspectOta(p, board, "repeater"), "E_OTA_BOARD");
+    throwsCode(() => em.verifyOta(p, board, "repeater", kp.pub), "E_OTA_BOARD");
+  }
+});
+
 test("verifyManifest: one key per call, domain separated, strict lengths", () => {
   const kp = keyPair(3);
   const manifest = new TextEncoder().encode('{"format":1}');
@@ -587,6 +641,19 @@ test("checkBootInfo keeps the Wio Tracker L1 and WisMesh Tag ids to their own bo
   assert.equal(em.checkBootInfo("rak-wismesh-tag", rak), "match");
   throwsCode(() => em.checkBootInfo("seeed-wio-tracker-l1", rak), "E_BOOT_OTHER_BOARD");
   throwsCode(() => em.checkBootInfo("seeed-wio-tracker-l1", info("", "TRACKER L1 1W")), "E_BOOT_OTHER_BOARD");
+});
+
+test("checkBootInfo keeps the ThinkNode ids apart", () => {
+  const info = (model, boardId) => ({ version: "UF2 Bootloader 0.9.2", model, boardId });
+  const m3 = info("ELECROW ThinkNode-M3", "nRF52840-ThinkNode-M3-v1");
+  assert.equal(em.checkBootInfo("elecrow-thinknode-m3", m3), "match");
+  for (const board of ["rak4631", "heltec-t114", "seeed-t1000e", "rak-wismesh-tag"]) {
+    throwsCode(() => em.checkBootInfo(board, m3), "E_BOOT_OTHER_BOARD");
+  }
+  for (const n of ["1", "6"]) {
+    const other = info(`ELECROW ThinkNodeM${n}`, `nRF52840-ThinkNodeM${n}-v1`);
+    throwsCode(() => em.checkBootInfo("elecrow-thinknode-m3", other), "E_BOOT_OTHER_BOARD");
+  }
 });
 
 test("parseBootInfo and checkBootInfo", () => {

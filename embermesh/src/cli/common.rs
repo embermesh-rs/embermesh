@@ -26,8 +26,8 @@ use crate::prefs::{
     CAD_CEILING_MIN_S, CAD_OFFSET_MAX, CAD_OFFSET_MIN, EXTRA_SF_MAX, FLOOD_ADVERT_GAP_MAX_MIN,
     FLOOD_RETRY_COMPANION, FLOOD_RETRY_MAX, FLOOD_RETRY_WAIT_MAX_MS, FLOOD_RETRY_WAIT_MIN_MS,
     GPS_INTERVAL_MAX_SEC, GPS_STANDBY_MAX_DEFAULT_SEC, LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE,
-    LOOP_DETECT_STRICT, NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, clamp_gps_interval,
-    radio_bw_valid, tz_offset_minutes, tz_offset_sanitize,
+    LOOP_DETECT_STRICT, NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, RadioKind,
+    clamp_gps_interval, radio_bw_valid, radio_freq_valid, tz_offset_minutes, tz_offset_sanitize,
 };
 use meshcore::txt::{strip_trailing_zeros, strncpy, strzcpy};
 
@@ -100,15 +100,27 @@ fn bw_max(cx: &Cx<'_>) -> f32 {
     cx.host.caps().build.bw_max_khz
 }
 
+/// The build's radio.
+fn radio_kind(cx: &Cx<'_>) -> RadioKind {
+    cx.host.caps().build.radio_kind
+}
+
 /// [`radio_bw_valid`] for this build's radio.
 fn bw_valid(cx: &Cx<'_>, khz: f32) -> bool {
     let b = &cx.host.caps().build;
-    radio_bw_valid(khz, b.bw_max_khz, b.radio_lr2021)
+    radio_bw_valid(khz, b.bw_max_khz, b.radio_kind)
+}
+
+/// An LR1110 has no 7.8 kHz, so a range starting at 7 would not be true for it.
+fn is_lr1110(cx: &Cx<'_>) -> bool {
+    radio_kind(cx) == RadioKind::Lr1110
 }
 
 fn bw_range_str(cx: &Cx<'_>) -> &'static str {
     if bw_max(cx) > 500.0 {
         "7-1000"
+    } else if is_lr1110(cx) {
+        "10-500"
     } else {
         "7-500"
     }
@@ -538,21 +550,28 @@ fn neighbors(cx: &mut Cx<'_>) {
     }
 }
 
+/// A typed spreading factor or coding rate. A number that does not fit is 0, which the range
+/// checks refuse; a plain cast (as ZephCore) would read 264 as SF8.
+fn radio_field(text: &[u8]) -> u8 {
+    u8::try_from(atoi(text)).unwrap_or(0)
+}
+
 fn tempradio(cx: &mut Cx<'_>, args: &[u8]) {
     let args = &args[..args.len().min(TMP_TEXT)];
     let (parts, num) = parse_text_parts::<5>(args, b',');
     let freq = if num > 0 { strtof(parts[0]).0 } else { 0.0 };
     let bw = if num > 1 { strtof(parts[1]).0 } else { 0.0 };
-    let sf = if num > 2 { atoi(parts[2]) as u8 } else { 0 };
-    let cr = if num > 3 { atoi(parts[3]) as u8 } else { 0 };
+    let sf = if num > 2 { radio_field(parts[2]) } else { 0 };
+    let cr = if num > 3 { radio_field(parts[3]) } else { 0 };
     // A negative count is no count: 0, refused below.
     let mins = u32::try_from(if num > 4 { atoi(parts[4]) } else { 0 }).unwrap_or(0);
-    if (RADIO_FREQ_MIN_MHZ..=RADIO_FREQ_MAX_MHZ).contains(&freq)
+    let plausible = (RADIO_FREQ_MIN_MHZ..=RADIO_FREQ_MAX_MHZ).contains(&freq)
         && (5..=12).contains(&sf)
         && (5..=8).contains(&cr)
         && bw_valid(cx, bw)
-        && (1..=TEMPRADIO_MAX_MINS).contains(&mins)
-    {
+        && (1..=TEMPRADIO_MAX_MINS).contains(&mins);
+    let radio = radio_kind(cx);
+    if plausible && radio_freq_valid(freq, radio) {
         cx.fx.radio_reconfigure = Some(RadioChange::Temporary {
             config: ModemConfig {
                 freq_mhz: freq,
@@ -565,9 +584,15 @@ fn tempradio(cx: &mut Cx<'_>, args: &[u8]) {
         reply!(cx, "OK - temp params for {mins} mins");
     } else {
         let r = bw_range_str(cx);
+        // A preset refused only for what this radio lacks names the radio's own range.
+        let f = if plausible {
+            radio.freq_range_str()
+        } else {
+            "150-2500"
+        };
         reply!(
             cx,
-            "Error: freq 150-2500, bw {r} (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-{TEMPRADIO_MAX_MINS}"
+            "Error: freq {f}, bw {r} (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-{TEMPRADIO_MAX_MINS}"
         );
     }
 }
@@ -1382,22 +1407,23 @@ fn set_radio(cx: &mut Cx<'_>, arg: &[u8]) {
     let sf = if want_def {
         d.sf
     } else if num > 2 {
-        atoi(parts[2]) as u8
+        radio_field(parts[2])
     } else {
         0
     };
     let cr = if want_def {
         d.cr
     } else if num > 3 {
-        atoi(parts[3]) as u8
+        radio_field(parts[3])
     } else {
         0
     };
-    if (RADIO_FREQ_MIN_MHZ..=RADIO_FREQ_MAX_MHZ).contains(&freq)
+    let plausible = (RADIO_FREQ_MIN_MHZ..=RADIO_FREQ_MAX_MHZ).contains(&freq)
         && (5..=12).contains(&sf)
         && (5..=8).contains(&cr)
-        && bw_valid(cx, bw)
-    {
+        && bw_valid(cx, bw);
+    let radio = radio_kind(cx);
+    if plausible && radio_freq_valid(freq, radio) {
         let p = cx.host.prefs_mut();
         let old = ModemConfig {
             freq_mhz: p.freq,
@@ -1422,17 +1448,25 @@ fn set_radio(cx: &mut Cx<'_>, arg: &[u8]) {
             say!(cx, "OK - reboot to apply");
         }
     } else {
-        say!(
+        // ZephCore names `7-500` here on an LR2021 too.
+        let bw = if is_lr1110(cx) { "10-500" } else { "7-500" };
+        let f = if plausible {
+            radio.freq_range_str()
+        } else {
+            "150-2500"
+        };
+        reply!(
             cx,
-            "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default"
+            "Error: freq {f}, bw {bw} (a LoRa bandwidth), sf 5-12, cr 5-8, or default"
         );
     }
 }
 
 fn set_freq(cx: &mut Cx<'_>, arg: &[u8]) {
     let d = defaults(cx);
+    let radio = radio_kind(cx);
     match cli_float(arg, d.freq) {
-        Some(f) if (150.0..=2500.0).contains(&f) => {
+        Some(f) if radio_freq_valid(f, radio) => {
             let p = cx.host.prefs_mut();
             let old = ModemConfig {
                 freq_mhz: p.freq,
@@ -1450,6 +1484,10 @@ fn set_freq(cx: &mut Cx<'_>, arg: &[u8]) {
             } else {
                 say!(cx, "OK - reboot to apply");
             }
+        }
+        Some(f) if (RADIO_FREQ_MIN_MHZ..=RADIO_FREQ_MAX_MHZ).contains(&f) => {
+            let range = radio.freq_range_str();
+            reply!(cx, "Error: range {range} MHz, or default");
         }
         _ => say!(cx, "Error: range 150-2500 MHz, or default"),
     }

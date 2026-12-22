@@ -2684,3 +2684,50 @@ fn release_returns_the_fem_line() {
     let (_, pins, _) = d.release();
     assert!(pins.lna_bypass.is_some() && pins.tx_en.is_none());
 }
+
+/// A reset loses everything the chip was told. The service's recovery (probe, init, configure)
+/// sends all of it again, whatever the driver remembers from before: the same commands as on a
+/// driver that has just been made, through a listen-before-talk send and duty-cycled RX.
+#[test]
+fn a_chip_reset_sets_everything_again() {
+    let sends = |f: &Shared, d: &mut Dut| {
+        f.borrow_mut().cad_result = Some(false);
+        f.borrow_mut().log.clear();
+        block_on(async {
+            d.probe().await.unwrap();
+            d.init(&HW).await.unwrap();
+            d.set_rx_boosted(false).await.unwrap();
+            d.configure(&modem()).await.unwrap();
+            d.start_rx_continuous().await.unwrap();
+            let p = cad_params_for(&modem());
+            assert_eq!(d.cad_then_tx(&p, &[1, 2, 3]).await, Ok(CadTx::Started));
+            f.borrow_mut().irq = IRQ_TX_DONE;
+            assert_eq!(d.take_irq().await, Ok(Irq::TX_DONE));
+            assert_eq!(d.start_rx_duty_cycle(&WIN).await, Ok(true));
+        });
+        f.borrow().log.clone()
+    };
+    let fresh = Fake::sx1262();
+    let want = sends(&fresh, &mut dut(&fresh));
+
+    let p = cad_params_for(&modem());
+    for busy_timeout in [false, true] {
+        let old = Fake::sx1262();
+        let mut d = ready(&old);
+        // Left cycling, or in the middle of a failed listen-before-talk send.
+        block_on(d.set_rx_boosted(false)).unwrap();
+        if busy_timeout {
+            old.borrow_mut().cad_result = Some(false);
+            old.borrow_mut().stall_after = std::vec![SET_CAD, SET_STANDBY];
+            assert_eq!(
+                block_on(d.cad_then_tx(&p, &[1, 2, 3, 4])),
+                Err(Error::BusyTimeout)
+            );
+        } else {
+            assert_eq!(block_on(d.start_rx_duty_cycle(&WIN)), Ok(true));
+        }
+        // The chip after its reset, with only the driver carried over.
+        *old.borrow_mut() = Fake::sx1262().take();
+        assert_eq!(sends(&old, &mut d), want, "busy timeout: {busy_timeout}");
+    }
+}

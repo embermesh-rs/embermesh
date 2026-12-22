@@ -131,7 +131,9 @@ pub fn companion_decode(
     r.take_u8(&mut p.client_repeat);
     r.take_u8(&mut p.manual_add_contacts);
     r.take_f32(&mut p.bw);
-    if p.radio_implausible(build) {
+    // A frequency only this radio lacks does not make the file another format: the caller's
+    // `fix_radio` replaces the preset and keeps the other settings.
+    if radio_out_of_range(p.freq, p.sf, p.bw, build) {
         return Err(LegacyError::RadioOutOfRange);
     }
     r.take_i8(&mut p.tx_power_dbm);
@@ -201,8 +203,9 @@ pub fn companion_upgrade(p: &mut NodePrefs, build: &BuildDefaults) {
 ///
 /// Fields past the end of a short file keep the caller's value (fill `prefs` with
 /// [`NodePrefs::repeater`] or [`NodePrefs::room`] first). Never fails: an implausible radio
-/// preset is replaced by the defaults, as ZephCore does.
-pub fn server_decode(prefs: &mut NodePrefs, buf: &[u8], build: &BuildDefaults) {
+/// preset is replaced by the defaults, as ZephCore does. Returns what [`NodePrefs::fix_radio`]
+/// does.
+pub fn server_decode(prefs: &mut NodePrefs, buf: &[u8], build: &BuildDefaults) -> bool {
     let p = prefs;
     let mut r = Rd { b: buf, off: 0 };
 
@@ -268,12 +271,12 @@ pub fn server_decode(prefs: &mut NodePrefs, buf: &[u8], build: &BuildDefaults) {
     r.get_u8(&mut p.leds_hb_mode);
 
     p.leds_disabled = u8::from(leds_byte == LEDS_PREF_OFF);
-    p.fix_radio(build);
+    let refused = p.fix_radio(build);
     p.sanitize(build);
 
     // Old files never saved the ZephCore extensions and stored these as zero padding.
     if buf.len() < 294 {
-        p.rx_boost = 1;
+        p.rx_boost = build.rx_boost_default;
         p.path_hash_mode = 1;
         p.loop_detect = LOOP_DETECT_MODERATE;
     }
@@ -287,6 +290,7 @@ pub fn server_decode(prefs: &mut NodePrefs, buf: &[u8], build: &BuildDefaults) {
     p.gps_enabled_set = 1;
     p.powersaving_set = 0;
     p.powersaving_upgrade(build);
+    refused
 }
 
 /// True when the companion file's radio preset (freq/sf/bw at our offsets) is outside the

@@ -6,7 +6,8 @@
 //! SPI2 and its interrupt executor; with feature `tdeck-ui`, `shared_spi`: SPI2 shared with the
 //! T-Deck's display), `retained` (RTC RAM clock, marker and OTA request), `rng` (the TRNG
 //! entropy source), `battery` (the Heltec and T-Beam 1W battery dividers on ADC1), `adc2_oneshot`
-//! (the T-Beam 1W's PA thermistor on ADC2), `temp` (MCU temperature), `wdt` (TIMG1 watchdog), `wired` (the wired link on
+//! (the T-Beam 1W's PA thermistor on ADC2), `temp` (MCU temperature), `pmu` (the T-Beam Supreme's power
+//! chip, feature `axp2101`), `wdt` (TIMG1 watchdog), `wired` (the wired link on
 //! the USB-Serial-JTAG or UART0) and `efuse` (the embedded PSRAM guard).
 //!
 //! `unsafe` stays confined to the places that need it, each with a `SAFETY` comment: the BLE
@@ -28,6 +29,9 @@ pub mod efuse;
 pub mod entropy_probe;
 pub mod flash;
 pub mod ota;
+// The T-Beam Supreme's power chip.
+#[cfg(feature = "axp2101")]
+pub mod pmu;
 pub mod psram;
 pub mod radio;
 pub mod retained;

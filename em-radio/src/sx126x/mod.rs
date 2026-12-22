@@ -1058,6 +1058,10 @@ where
 
     const HOST_LBT: bool = false;
 
+    fn is_config_refused(e: &Self::Error) -> bool {
+        matches!(e, Error::InvalidConfig(_))
+    }
+
     /// Reset pulse (a GPIO, not a bus write), then GetStatus and the version
     /// string register only. Fails with [`Error::NotFound`] unless the string
     /// names an SX126x and the status reports a defined chip mode.

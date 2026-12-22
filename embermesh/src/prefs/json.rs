@@ -128,6 +128,18 @@ impl ConfigSchema for Zc<'_> {
                 if !saving || p.dmg != 0 {
                     v.def_u8("dmg", &mut p.dmg);
                 }
+                // Private key export over WiFi (this port's key): written only while on, always
+                // read. Read as text, because the number reader takes a damaged 257, 1.5 or 1x as
+                // 1 (on): only the whole value `1` is on.
+                if !saving {
+                    let mut text = [0u8; 3];
+                    v.def_str("wifi_kx", &mut text);
+                    if text[0] != 0 {
+                        p.wifi_key_export = u8::from(text == *b"1\0\0");
+                    }
+                } else if p.wifi_key_export != 0 {
+                    v.def_u8("wifi_kx", &mut p.wifi_key_export);
+                }
                 // Contact overflow onto the card (this port's key): written only while on,
                 // always read; a file without it reads as off.
                 #[cfg(any(test, feature = "ui-tap"))]
@@ -424,9 +436,18 @@ pub fn server_to_json<W: ConfigWrite + ?Sized>(
 /// The [`ConfigError`] from the parser for malformed input.
 pub fn companion_from_json(
     p: &mut NodePrefs,
-    mut data: &[u8],
+    data: &[u8],
     build: &BuildDefaults,
 ) -> Result<(), ConfigError> {
+    companion_load_json(p, data, build).map(|_| ())
+}
+
+/// [`companion_from_json`], returning what [`NodePrefs::fix_radio`] does.
+pub(crate) fn companion_load_json(
+    p: &mut NodePrefs,
+    mut data: &[u8],
+    build: &BuildDefaults,
+) -> Result<bool, ConfigError> {
     let mut t = p.clone();
     // Clear the markers first so a file from before they existed is recognised.
     t.auto_shutdown_set = 0;
@@ -443,10 +464,10 @@ pub fn companion_from_json(
     t.settle_gps_period();
     t.auto_shutdown_upgrade(build);
     t.powersaving_upgrade(build);
-    t.fix_radio(build);
+    let refused = t.fix_radio(build);
     t.sanitize(build);
     *p = t;
-    Ok(())
+    Ok(refused)
 }
 
 /// Loads a server `prefs.json` over `p` (`serverPrefsFromJson`).
@@ -459,9 +480,18 @@ pub fn companion_from_json(
 /// The [`ConfigError`] from the parser for malformed input.
 pub fn server_from_json(
     p: &mut NodePrefs,
-    mut data: &[u8],
+    data: &[u8],
     build: &BuildDefaults,
 ) -> Result<(), ConfigError> {
+    server_load_json(p, data, build).map(|_| ())
+}
+
+/// [`server_from_json`], returning what [`NodePrefs::fix_radio`] does.
+pub(crate) fn server_load_json(
+    p: &mut NodePrefs,
+    mut data: &[u8],
+    build: &BuildDefaults,
+) -> Result<bool, ConfigError> {
     let mut t = p.clone();
     t.gps_enabled_set = 0;
     t.powersaving_set = 0;
@@ -480,10 +510,10 @@ pub fn server_from_json(
     }
     t.settle_gps_period();
     t.powersaving_upgrade(build);
-    t.fix_radio(build);
+    let refused = t.fix_radio(build);
     t.sanitize(build);
     *p = t;
-    Ok(())
+    Ok(refused)
 }
 
 #[cfg(test)]
@@ -936,6 +966,73 @@ mod tests {
     }
 
     #[test]
+    fn wifi_key_export_is_written_only_while_on_and_always_read() {
+        let mut p = sample();
+        assert_eq!(p.wifi_key_export, 0, "off by default");
+        assert_eq!(NodePrefs::BLANK.wifi_key_export, 0);
+        assert_eq!(companion_defaults().wifi_key_export, 0);
+        assert!(
+            !companion_text(&p).contains("wifi_kx"),
+            "off: ZephCore's bytes"
+        );
+        p.wifi_key_export = 1;
+        let text = companion_text(&p);
+        assert!(text.ends_with(",wifi_kx:1}}"), "{text}");
+        let mut q = companion_defaults();
+        load_companion(&mut q, &text).unwrap();
+        assert_eq!(q.wifi_key_export, 1);
+        assert_eq!(companion_text(&q), text);
+        q.wifi_key_export = 0;
+        assert!(!companion_text(&q).contains("wifi_kx"));
+        // Servers never carry it.
+        assert!(!server_text(&p).contains("wifi_kx"));
+    }
+
+    #[test]
+    fn wifi_key_export_is_off_for_a_missing_or_damaged_value() {
+        for text in [
+            golden::COMPANION_DEFAULT,
+            golden::COMPANION_SAMPLE,
+            "{zc:{wifi_kx:0}}",
+            "{zc:{wifi_kx:7}}",
+            "{zc:{wifi_kx:257}}",
+            "{zc:{wifi_kx:-1}}",
+            "{zc:{wifi_kx:-255}}",
+            "{zc:{wifi_kx:x1}}",
+            "{zc:{wifi_kx:1.5}}",
+            "{zc:{wifi_kx:1x}}",
+            "{zc:{wifi_kx:10}}",
+            "{zc:{wifi_kx:4294967297}}",
+            "{zc:{wifi_kx:\"\"}}",
+            // Only the key in its place counts.
+            "{wifi_kx:1}",
+            "{wifi:{wifi_kx:1}}",
+        ] {
+            let mut q = companion_defaults();
+            load_companion(&mut q, text).unwrap();
+            assert_eq!(q.wifi_key_export, 0, "{text}");
+        }
+        let mut q = companion_defaults();
+        q.wifi_key_export = 9;
+        q.sanitize(&BuildDefaults::default());
+        assert_eq!(q.wifi_key_export, 0);
+    }
+
+    /// The strings a TCP client may set cannot smuggle the key into the file.
+    #[test]
+    fn a_string_pref_cannot_turn_wifi_key_export_on() {
+        let evil = "\"},zc:{wifi_kx:1},x:{";
+        let mut p = companion_defaults();
+        set_cstr(&mut p.node_name, evil);
+        set_cstr(&mut p.wifi_ssid, evil);
+        set_cstr(&mut p.wifi_pwd, evil);
+        let mut q = companion_defaults();
+        load_companion(&mut q, &companion_text(&p)).unwrap();
+        assert_eq!(cstr_bytes(&q.wifi_pwd), evil.as_bytes());
+        assert_eq!(q.wifi_key_export, 0);
+    }
+
+    #[test]
     fn dmg_is_written_only_while_on_and_always_read() {
         // Off: the companion file is ZephCore's bytes.
         let p = sample();
@@ -1141,8 +1238,6 @@ mod tests {
             916.575,
             918.25,
             923.2,
-            2400.0,
-            2450.12,
         ];
         let bws = [
             7.8_f32, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125.0, 250.0, 500.0,
@@ -1161,6 +1256,18 @@ mod tests {
                     q.bw
                 );
             }
+        }
+        // The 2.4 GHz ones, on the radio that has them.
+        let b = BuildDefaults {
+            radio_kind: crate::prefs::RadioKind::Lr2021,
+            ..build()
+        };
+        for f in [2400.0_f32, 2450.12] {
+            let mut p = sample();
+            (p.freq, p.bw) = (f, 62.5);
+            let mut q = companion_defaults();
+            companion_from_json(&mut q, companion_text(&p).as_bytes(), &b).unwrap();
+            assert_eq!((q.freq, q.bw), (f, 62.5));
         }
     }
 

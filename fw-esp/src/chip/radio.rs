@@ -58,10 +58,9 @@ pub static RADIO_SHARED: RadioShared = RadioShared::new(&MESH, &RADIO_BUFS);
 /// The RX queue and TX frame.
 static RADIO_BUFS: RadioBufs = RadioBufs::new();
 
-/// The configuration the radio comes up with before the role applies its prefs: upstream
-/// MeshCore's defaults at the board's default power (`hw`'s cap applies). The role boots before
-/// the radio service starts, so this is only ever applied if the role's own settings are
-/// refused.
+/// What the port estimates airtimes with before the role's settings are applied: upstream
+/// MeshCore's defaults at the board's default power (`hw`'s cap applies). The radio service never
+/// applies it by itself.
 pub fn default_modem(tx_power_dbm: i8) -> ModemConfig {
     ModemConfig {
         freq_hz: 869_618_000,

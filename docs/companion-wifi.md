@@ -7,9 +7,11 @@ when they have room, as with Bluetooth and USB together, except replies that car
 [Security](#security)).
 
 WiFi is part of the normal `xiao_esp32s3_companion` image. There is no separate image. It stays off
-until you set a network name (SSID). Only these ESP32-S3 companions have it: the XIAO ESP32-S3, and,
-marked Untested, the RAK3112 (`rak3112_companion`), the Heltec V4-R8 (`heltec_v4r8_companion`) and
-the LilyGo T-Beam 1W (`lilygo_tbeam_1w_companion`). No other board has a companion WiFi.
+until you set a network name (SSID). Only these ESP32-S3 companions have it: the XIAO ESP32-S3, the
+LilyGo T-Beam 1W (`lilygo_tbeam_1w_companion`), and, marked Untested, the RAK3112
+(`rak3112_companion`), the Heltec V4-R8 (`heltec_v4r8_companion`) and the B&Q Station G2
+(`station_g2_companion`).
+No other board has a companion WiFi.
 
 Read [Security](#security) before you turn it on.
 
@@ -65,11 +67,70 @@ Then, in the app, add a connection by network address: the IP address from `get 
 | `get wifi.ssid` | The network name, or `> (not set)` |
 | `get wifi.enabled` | `> 1` or `> 0` |
 | `set wifi.enabled 0` | WiFi stays off at the next boot, even with an SSID set |
+| `get wifi.keyexport` | `> 1` or `> 0` (the default): whether an app connected over WiFi may export the node's private key |
+| `set wifi.keyexport 1` | Allows it, at once, with no reboot. After a WiFi setting changed: `Err - WiFi settings changed, reboot first`. Read [Apps that need the private key](#apps-that-need-the-private-key) first. Works from the USB console and from the app's CLI over USB or Bluetooth. Over WiFi: `Err - not available over WiFi`. Never from a remote contact |
+| `set wifi.keyexport 0` | Refuses it again, at once |
 | `set wifi.clear` | Clears the SSID and the password (`> wifi config cleared (reboot to apply)`) |
 | `get wifi.pwd` | The password, over USB and Bluetooth only. Over WiFi: `> Err - not available over WiFi`. Never to a remote contact |
 
 An empty SSID or `wifi.enabled 0` leaves the WiFi radio off. If the WiFi cannot start or join,
 Bluetooth and USB carry on as before.
+
+## Apps that need the private key
+
+Some apps, for example RemoteTerm, sign their login to a community MQTT broker with the node's
+private key. They read the key from the node with the app command `CMD_EXPORT_PRIVATE_KEY`. Over
+WiFi the node refuses that command by default, so such an app cannot upload while it is connected
+over WiFi.
+
+**Over USB or Bluetooth you need no setting.** The node gives the key to an app connected that way.
+If your app can use USB or Bluetooth, prefer that and leave this setting off.
+
+To allow it over WiFi, type this in the USB console, or in the app's CLI over USB or Bluetooth:
+
+```
+set wifi.keyexport 1
+  -> > wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the private key. Network: <your network name>
+```
+
+"Network" is the network the node is set to use since its last reboot. If it is not yours, turn the
+setting off at once.
+
+If a WiFi setting changed since the last reboot, by you or by anyone else, the node refuses with
+`Err - WiFi settings changed, reboot first`. It is still on its old network until the reboot, and the
+key would open there. Check `get wifi.ssid`, reboot, then turn the setting on.
+
+It works at once, with no reboot. Then connect the app again, or have it ask for the key again.
+
+Know the risk before you turn it on:
+
+- The port has no password. Anyone who can reach port 5000 can copy the key, not only your app.
+- Whoever has the key can act as your node. They can also read what they captured from the mesh:
+  direct messages to and from the node, and the passwords it used to log in to repeaters and room
+  servers. Turning the setting off does not take back a key that was copied.
+- The key crosses the network unencrypted, so someone who can watch the traffic can copy it too.
+
+Turn it off when you do not need it any more: `set wifi.keyexport 0`. The node refuses the export at
+once and then saves the setting, as it does every setting. If it loses power before the save succeeds,
+the setting is on again after the restart: check with `get wifi.keyexport`.
+
+If you think someone copied the key, a new identity alone is not enough, because it protects only
+what comes after it:
+
+1. Turn `wifi.keyexport` off.
+2. Give the node a new identity.
+3. Remove the old key from the access list of every repeater and room server that has it, and change
+   the passwords you used from this node.
+4. Tell your contacts to delete the old contact.
+
+The node turns the setting off by itself when a remote contact, or an app connected over WiFi, changes
+`wifi.ssid`, `wifi.pwd` or `wifi.enabled`, or runs `set wifi.clear`. Otherwise they could move the node to a network of their
+choice and copy the key there. The reply does not mention it. Your own changes over USB or Bluetooth
+keep the setting as it is.
+
+The setting opens the key export only. Everything else in the table under
+[What a TCP client cannot do](#what-a-tcp-client-cannot-do) stays refused. The setting is kept
+across reboots, and a node that never had it set has it off.
 
 ## How it behaves
 
@@ -88,7 +149,7 @@ Bluetooth and USB carry on as before.
   even if another app sends a command meanwhile, and stops if that app disconnects. Pushes (new
   messages, adverts) go to every connected app. Replies that hold secrets (keys, the WiFi
   password, the Bluetooth PIN, signatures) go only to the app that asked, and never to TCP (see
-  Security).
+  Security). The one exception is the private key a TCP app asks for with `wifi.keyexport` on.
 - **An app that asks and then stops reading holds up the others.** As in ZephCore, its reply waits
   for it, and no app's commands are answered until it reads or disconnects. This can happen with
   a program that keeps the USB port open without reading; close it or unplug USB. A TCP client
@@ -111,7 +172,7 @@ Bluetooth PIN, or grant someone powers over the node:
 
 | Over TCP | Reply |
 |---|---|
-| App command `CMD_EXPORT_PRIVATE_KEY` | `RESP_CODE_DISABLED`, as on a build without key export |
+| App command `CMD_EXPORT_PRIVATE_KEY` | `RESP_CODE_DISABLED`, as on a build without key export. With [`wifi.keyexport`](#apps-that-need-the-private-key) on: the private key |
 | App command `CMD_IMPORT_PRIVATE_KEY` | `RESP_CODE_DISABLED` |
 | App commands `CMD_SIGN_START`, `CMD_SIGN_DATA`, `CMD_SIGN_FINISH` (signing with the node's key) | `RESP_CODE_DISABLED` |
 | App command `CMD_SET_DEVICE_PIN` | `RESP_CODE_DISABLED` |
@@ -120,17 +181,20 @@ Bluetooth PIN, or grant someone powers over the node:
 | The app CLI's `get prv.key` and `set prv.key` | Answered as if not built in (`??: prv.key`, `unknown config: prv.key`) |
 | The app CLI's `get wifi.pwd` | `> Err - not available over WiFi` |
 | The app CLI's `set find.allow` | `Err - not available over WiFi` |
+| The app CLI's `set wifi.keyexport` | `Err - not available over WiFi`, also as a message to the v-contact |
 | App command `CMD_FACTORY_RESET` | `RESP_CODE_DISABLED` (a reset brings back the default Bluetooth PIN and erases the bonds) |
 | The app CLI's `erase` | `Err - not available over WiFi` |
 
-Replies that carry a secret never go to a TCP client, even when you ask over Bluetooth or USB
-while a TCP client is connected: the private key export, `get prv.key` and `get wifi.pwd` go only
-to Bluetooth and USB. A CLI command sent to the node's own contact in the app (the v-contact) that
+A secret you ask for over Bluetooth or USB never goes to a TCP client that is connected at the same
+time, whatever `wifi.keyexport` says: the private key export, `get prv.key` and `get wifi.pwd` go
+only to the app that asked. A key that a TCP client asked for with `wifi.keyexport` on goes to that
+client only. A CLI command sent to the node's own contact in the app (the v-contact) that
 would reply with the key or the WiFi password replies `Err - not available over WiFi`, because that
 reply becomes a message any connected app can read. Use the app's CLI or the USB console for those.
 
 A contact on the mesh never reads the WiFi password: `get wifi.pwd` is not among the commands a
-remote contact may run, whatever its permission.
+remote contact may run, whatever its permission. The same holds for `get wifi.keyexport` and
+`set wifi.keyexport`.
 
 Bluetooth and USB are otherwise unchanged: they still serve all of the above, as ZephCore does.
 
@@ -138,6 +202,8 @@ Bluetooth and USB are otherwise unchanged: they still serve all of the above, as
 
 Everything else the app can do. Someone on your network can, without a password:
 
+- copy the node's private key, if you turned `wifi.keyexport` on (see
+  [Apps that need the private key](#apps-that-need-the-private-key));
 - read your contacts, messages and channels. `CMD_GET_CHANNEL` returns the channel secrets (PSKs) in
   clear, as upstream does;
 - send messages and raw packets as your node;

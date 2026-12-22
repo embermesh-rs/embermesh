@@ -130,7 +130,10 @@ fn heltec_v3_windows_match_the_table() {
     let bonds = row(HELTEC_V3, "bonds");
     assert_eq!((bonds.offset, bonds.len), (0x79_C000, 0x4000));
     let lfs = row(HELTEC_V3, "lfs");
-    assert_eq!((lfs.offset, lfs.len, lfs.subtype), (0x7A_0000, 0x6_0000, "littlefs"));
+    assert_eq!(
+        (lfs.offset, lfs.len, lfs.subtype),
+        (0x7A_0000, 0x6_0000, "littlefs")
+    );
     assert_eq!(lfs.offset + lfs.len, 0x80_0000);
 }
 
@@ -275,4 +278,42 @@ fn csv_tables_pass_the_layout_check_for_their_board_only() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn the_station_g2_uses_the_rak3112_table_as_zephcore_lays_it_out() {
+    let board = include_str!("../../src/boards/station_g2.rs");
+    for line in [
+        "bonds: RAK3112_BONDS",
+        "lfs: RAK3112_LFS",
+        "ota: Some(RAK3112_OTA)",
+        "flash_size: 0x100_0000",
+    ] {
+        assert!(board.contains(line), "{line}");
+    }
+    // ZephCore's Station G2 map (`partitions.overlay`): slot0 at 0x10000 for 0x7C6000, the
+    // settings NVS (our bond store) at 0xF9C000 for 0x4000, /lfs at 0xFA0000 for 0x60000. A node
+    // upgraded in place keeps both. ota_1 is ours (ZephCore's slot1 is at 0x7D6000).
+    assert_eq!(
+        (RAK3112_OTA.ota0.offset, RAK3112_OTA.ota0.len),
+        (0x1_0000, 0x7C_6000)
+    );
+    assert_eq!(
+        (RAK3112_BONDS.offset, RAK3112_BONDS.len),
+        (0xF9_C000, 0x4000)
+    );
+    assert_eq!((RAK3112_LFS.offset, RAK3112_LFS.len), (0xFA_0000, 0x6_0000));
+}
+
+#[test]
+fn the_tbeam_supreme_uses_the_heltec_v3_table() {
+    let board = include_str!("../../src/boards/lilygo_tbeam_supreme.rs");
+    for line in [
+        "bonds: HELTEC_V3_BONDS",
+        "lfs: HELTEC_V3_LFS",
+        "ota: Some(HELTEC_V3_OTA)",
+        "flash_size: 0x80_0000",
+    ] {
+        assert!(board.contains(line), "{line}");
+    }
 }
