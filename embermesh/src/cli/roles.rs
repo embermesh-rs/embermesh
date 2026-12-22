@@ -552,6 +552,7 @@ fn wifi_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
         let p = cx.host.prefs_mut();
         p.wifi_ssid[0] = 0;
         p.wifi_pwd[0] = 0;
+        wifi_moved(cx);
         cx.fx.save |= SaveMask::PREFS;
         say!(cx, "> wifi config cleared (reboot to apply)");
     } else if command == b"get wifi.ssid" {
@@ -587,14 +588,22 @@ fn wifi_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
         };
         cx.host.prefs_mut().wifi_key_export = on;
         cx.fx.save |= SaveMask::PREFS;
-        say!(
-            cx,
-            if on == 1 {
-                "> wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the private key"
-            } else {
-                "> wifi.keyexport is now 0"
-            }
+        if on == 0 {
+            say!(cx, "> wifi.keyexport is now 0");
+            return true;
+        }
+        // The saved network is the one the node joins at the next boot: someone else may have
+        // changed it since this boot, so the owner sees what the setting will apply to.
+        cx.r.set_str(
+            cx.base,
+            "> wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the private key. Saved network: ",
         );
+        let s = cx.host.prefs().wifi_ssid;
+        if s[0] != 0 {
+            cx.r.push_bytes(&s);
+        } else {
+            cx.r.push_str("(not set)");
+        }
     } else if command == b"get wifi.keyexport" {
         reply!(cx, "> {}", cx.host.prefs().wifi_key_export);
     } else if command == b"get wifi.status" {

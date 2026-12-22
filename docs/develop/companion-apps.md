@@ -110,8 +110,8 @@ All are in [differences.md](../differences.md). The ones that change what an app
 - **Replies with secrets stay private.** The key export, `get prv.key`, `get wifi.pwd`, the BLE PIN
   and signatures go to the asking app only, and never to TCP. The one exception is the key export a
   TCP app asks for with `wifi.keyexport` on.
-- **Over TCP some commands answer `RESP_CODE_DISABLED`:** private key export and import, signing,
-  `CMD_SET_DEVICE_PIN` and `CMD_FACTORY_RESET`. An app that needs the private key over TCP should
+- **Over TCP some commands answer `RESP_CODE_DISABLED`:** private key import, signing,
+  `CMD_SET_DEVICE_PIN`, `CMD_FACTORY_RESET` and, by default, private key export. An app that needs the private key over TCP should
   ask the user to turn on
   [`wifi.keyexport`](../companion-wifi.md#apps-that-need-the-private-key), or to connect over USB
   or Bluetooth.

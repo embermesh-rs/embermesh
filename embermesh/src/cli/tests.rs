@@ -2923,15 +2923,21 @@ fn companion_local() {
         run(&mut m, c, 0);
         assert_eq!(m.prefs.wifi_key_export, 0, "`{c}`");
     }
+    run(&mut m, "set wifi.clear", 0);
     let (r, fx) = run(&mut m, "set wifi.keyexport 1", 0);
     assert_eq!(
         r,
         "> wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the \
-         private key"
+         private key. Saved network: (not set)"
     );
-    assert!(r.len() <= 150, "one v-contact message");
     assert!(saved(&fx) && fx.reboot.is_none());
     eq(&mut m, "get wifi.keyexport", "> 1");
+    // It names the network the node joins next, however long the name.
+    let ssid = "N".repeat(32);
+    run(&mut m, &std::format!("set wifi.ssid {ssid}"), 0);
+    let (r, _) = run(&mut m, "set wifi.keyexport 1", 0);
+    assert!(r.ends_with(&std::format!(". Saved network: {ssid}")), "{r}");
+    assert!(r.len() <= 150, "one v-contact message");
     // A remote contact can neither set nor read it, on or off, tagged or not.
     for c in [
         "set wifi.keyexport 0",

@@ -129,11 +129,16 @@ impl ConfigSchema for Zc<'_> {
                     v.def_u8("dmg", &mut p.dmg);
                 }
                 // Private key export over WiFi (this port's key): written only while on, always
-                // read. Read wider than a byte, so that a damaged 257 does not wrap to 1 (on).
-                if !saving || p.wifi_key_export != 0 {
-                    let mut on = u32::from(p.wifi_key_export);
-                    v.def_u32("wifi_kx", &mut on);
-                    p.wifi_key_export = u8::from(on == 1);
+                // read. Read as text, because the number reader takes a damaged 257, 1.5 or 1x as
+                // 1 (on): only the whole value `1` is on.
+                if !saving {
+                    let mut text = [0u8; 3];
+                    v.def_str("wifi_kx", &mut text);
+                    if text[0] != 0 {
+                        p.wifi_key_export = u8::from(text == *b"1\0\0");
+                    }
+                } else if p.wifi_key_export != 0 {
+                    v.def_u8("wifi_kx", &mut p.wifi_key_export);
                 }
                 // Contact overflow onto the card (this port's key): written only while on,
                 // always read; a file without it reads as off.
@@ -976,6 +981,10 @@ mod tests {
             "{zc:{wifi_kx:-1}}",
             "{zc:{wifi_kx:-255}}",
             "{zc:{wifi_kx:x1}}",
+            "{zc:{wifi_kx:1.5}}",
+            "{zc:{wifi_kx:1x}}",
+            "{zc:{wifi_kx:10}}",
+            "{zc:{wifi_kx:4294967297}}",
             "{zc:{wifi_kx:\"\"}}",
             // Only the key in its place counts.
             "{wifi_kx:1}",

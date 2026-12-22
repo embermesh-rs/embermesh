@@ -1020,10 +1020,10 @@ What differs from ZephCore:
   no other app; everything else refused over TCP stays refused. Default off. It takes effect at
   once. It can be set on the USB console and in the app's CLI over USB or Bluetooth; over TCP it
   replies `Err - not available over WiFi`, and a remote contact gets `Unknown command`. A remote contact or a TCP
-  client that sets `wifi.ssid`, `wifi.pwd` or `wifi.enabled` turns it off. It is
-  saved as `zc.wifi_kx:1` in `prefs.json`, written only while on, so a file with it off is
-  byte-identical to ZephCore's. ZephCore ignores the key and drops it on its next save. A file
-  without it, or with another number, reads as off. The risk and its use:
+  client that sets `wifi.ssid`, `wifi.pwd` or `wifi.enabled`, or runs `set wifi.clear`, turns it off. It is
+  saved as `zc.wifi_kx:1` in `prefs.json`, written only while on, so it adds
+  nothing to the file while off. ZephCore ignores the key and drops it on its next save. A file
+  without it, or with any value but `1`, reads as off. The risk and its use:
   [companion-wifi.md](companion-wifi.md#apps-that-need-the-private-key).
 - **`get wifi.pwd` is refused over TCP.** The app CLI replies `> Err - not available over WiFi`
   instead of the password. Over Bluetooth, and on the USB console, it replies the password as in

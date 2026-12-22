@@ -1643,7 +1643,8 @@ fn wifi_keyexport_opens_the_key_export_only() {
     assert_eq!(&n.one(b"\x42get wifi.keyexport")[1..], b"> 0");
     let r = n.one(b"\x42set wifi.keyexport 1");
     assert!(
-        r[1..].starts_with(b"> wifi.keyexport is now 1. Warning: ") && r.ends_with(b"private key"),
+        r[1..].starts_with(b"> wifi.keyexport is now 1. Warning: ")
+            && r.ends_with(b"Saved network: (not set)"),
         "the whole warning fits the frame"
     );
     let want = n.one(&[CMD_EXPORT_PRIVATE_KEY]);
@@ -1797,6 +1798,7 @@ fn an_untrusted_network_change_turns_wifi_keyexport_off() {
         "set wifi.ssid evil",
         "set wifi.pwd evil",
         "set wifi.enabled 1",
+        "set wifi.clear",
     ] {
         for (source, untrusted, want) in [
             (CliSource::Remote, false, 0),
@@ -1811,7 +1813,7 @@ fn an_untrusted_network_change_turns_wifi_keyexport_off() {
             let r = n
                 .role
                 .run_cli(line.as_bytes(), T0_RTC, source, &mut sys, &mut fx);
-            assert!(r.as_str().starts_with("> wifi."), "{}", r.as_str());
+            assert!(r.as_str().starts_with("> wifi"), "{}", r.as_str());
             assert!(fx.save.contains(SaveMask::PREFS));
             assert_eq!(n.role.prefs().wifi_key_export, want, "`{line}`");
         }
