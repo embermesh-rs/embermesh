@@ -139,8 +139,9 @@ across reboots, and a node that never had it set has it off.
   not answered anything for 30 seconds is dropped, so an app that went away without closing frees
   the port within about 30 seconds. ZephCore has no keep-alive.
 - **A client that stops reading never holds up Bluetooth and USB.** Messages that find the TCP
-  queue full are dropped for that client only. If the queue stays full for 2 seconds, or a
-  message cannot be sent for 2 seconds, the node closes the connection.
+  queue full are dropped for that client only. If the queue stays full for 10 seconds, or a
+  message cannot be sent for 10 seconds, the node closes the connection. A few lost WiFi packets
+  can hold it up for some seconds; that does not end the connection.
 - **A frame that is too large closes the connection.**
 - **Losing WiFi drops the client.** Bluetooth and USB are not affected.
 - **Replies go to the app that asked.** As in ZephCore 1.19, a reply goes to the app whose command
@@ -153,7 +154,7 @@ across reboots, and a node that never had it set has it off.
 - **An app that asks and then stops reading holds up the others.** As in ZephCore, its reply waits
   for it, and no app's commands are answered until it reads or disconnects. This can happen with
   a program that keeps the USB port open without reading; close it or unplug USB. A TCP client
-  cannot cause it: a full TCP queue drops frames and closes the client after 2 seconds. Only the
+  cannot cause it: a full TCP queue drops frames and closes the client after 10 seconds. Only the
   contact list waits for room in that queue, so a long list arrives whole.
 - **The node answers ping.** If ping works but port 5000 does not, check the network: client
   isolation on the access point, or a firewall between VLANs, can drop the node's replies.

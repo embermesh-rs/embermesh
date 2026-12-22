@@ -30,8 +30,11 @@ pub const KEEPALIVE_S: u64 = 10;
 /// is dropped.
 pub const IDLE_TIMEOUT_S: u64 = 30;
 /// The longest a frame may wait for room in the socket, and the longest the frame queue to the
-/// client may stay full, before the client is closed (ZephCore's `TX_SEND_TIMEOUT`).
-pub const SEND_STALL_MS: u64 = 2000;
+/// client may stay full, before the client is closed. ZephCore's `TX_SEND_TIMEOUT` is 2 seconds.
+/// Here lost packets alone can take longer: the TCP stack sends again after 1, 2 and then 4
+/// seconds, and 2 seconds closed clients that were reading. Only this client waits: Bluetooth and
+/// USB go on.
+pub const SEND_STALL_MS: u64 = 10_000;
 /// How often the queue to the client is looked at for [`SEND_STALL_MS`].
 pub const STALL_POLL_MS: u64 = 250;
 

@@ -973,7 +973,7 @@ An app that stops reading while it is the one that asked (a program that sends a
 and then holds the port open without reading) holds up every app, as in ZephCore: its reply waits
 for it, and no app's command is read until the reply goes out or that app disconnects. An app
 that stops reading without having asked holds up nobody: it only misses copies and pushes. A TCP
-client cannot do this: its link drops what does not fit and closes after 2 seconds full (see
+client cannot do this: its link drops what does not fit and closes after 10 seconds full (see
 [Companion WiFi](#companion-wifi)).
 
 What differs from ZephCore:
@@ -1061,8 +1061,9 @@ What differs from ZephCore:
   remote contact with the remote-CLI permission may run (upstream allows it); it gets
   `Unknown command`. This holds on every companion with WiFi.
 - **A slow TCP client does not hold up Bluetooth and USB.** Replies that find the TCP queue full
-  are dropped for TCP only (the contact dump waits for room instead, so none of it is lost), and a queue that stays full for 2 seconds closes the client. In
-  ZephCore a stuck send closes the client after 2 seconds as well.
+  are dropped for TCP only (the contact dump waits for room instead, so none of it is lost). A
+  queue that stays full, or a send that is stuck, for 10 seconds closes the client. ZephCore
+  closes it after 2 seconds, which a few lost WiFi packets can reach.
 - **One client at a time, with a keep-alive.** As in ZephCore, a second client is refused while one
   is connected. EmberMesh also sends a keep-alive every 10 seconds and drops a client silent for
   30 seconds. ZephCore has no keep-alive, so a client that vanished can hold its slot there.
