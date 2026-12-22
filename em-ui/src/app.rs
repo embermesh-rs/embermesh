@@ -202,6 +202,8 @@ pub enum HomeFocus {
     Strip(usize),
 }
 
+#[cfg(any(test, feature = "apps"))]
+pub mod app_page;
 pub mod fw;
 pub mod shade;
 pub mod touch;
@@ -293,6 +295,14 @@ pub struct Ui {
     pub(crate) storage_view: Option<StorageView>,
     storage_back: Screen,
     pub(crate) pass: PassFlow,
+    /// The page about an app that ended, while it is up.
+    #[cfg(any(test, feature = "apps"))]
+    app_page: Option<app_page::AppPage>,
+    /// The app that has the screen, while one does: nobody sees the rest of the UI.
+    #[cfg(any(test, feature = "apps"))]
+    app: Option<app_page::Running>,
+    #[cfg(any(test, feature = "apps"))]
+    after_app: app_page::AfterApp,
     dialog_pending: Option<DialogKind>,
     gesture: Option<touch::Gesture>,
     last_key_ms: Option<u32>,
@@ -508,6 +518,12 @@ impl Ui {
             storage_view: None,
             storage_back: Screen::Home,
             pass: PassFlow::new(),
+            #[cfg(any(test, feature = "apps"))]
+            app_page: None,
+            #[cfg(any(test, feature = "apps"))]
+            app: None,
+            #[cfg(any(test, feature = "apps"))]
+            after_app: app_page::AfterApp::default(),
             dialog_pending: None,
             gesture: None,
             last_key_ms: None,
@@ -573,6 +589,8 @@ impl Ui {
         self.expire();
         self.sync_preview(node);
         self.service_apps(node);
+        #[cfg(any(test, feature = "apps"))]
+        self.read_uncovered(node);
         self.refresh();
     }
 
@@ -580,6 +598,11 @@ impl Ui {
     pub fn input(&mut self, ev: InputEvent, node: &mut dyn UiNode, now_ms: u32) {
         self.set_now(now_ms);
         self.expire();
+        #[cfg(any(test, feature = "apps"))]
+        if self.ignores_after_app(ev) {
+            self.refresh();
+            return;
+        }
         if let InputEvent::Touch { x, y, phase } = ev {
             self.touch_input(x, y, phase, node);
             if self.settings_dirty {
@@ -587,6 +610,8 @@ impl Ui {
             }
             self.sync_preview(node);
             self.service_apps(node);
+            #[cfg(any(test, feature = "apps"))]
+            self.read_uncovered(node);
             self.refresh();
             return;
         }
@@ -612,6 +637,8 @@ impl Ui {
         }
         self.sync_preview(node);
         self.service_apps(node);
+        #[cfg(any(test, feature = "apps"))]
+        self.read_uncovered(node);
         self.refresh();
     }
 
@@ -621,6 +648,9 @@ impl Ui {
         self.last_input_ms = self.now_ms;
         self.force_full = true;
         // Messages that arrived while dark stay unread; the reader is looking now.
+        if self.chat_covered() {
+            return;
+        }
         if let Some(chat) = self.chat.as_mut()
             && chat.pinned()
             && chat.new_count > 0
@@ -638,6 +668,8 @@ impl Ui {
         self.run_hold();
         self.sync_preview(node);
         self.service_apps(node);
+        #[cfg(any(test, feature = "apps"))]
+        self.read_uncovered(node);
         self.refresh();
     }
 
@@ -661,7 +693,9 @@ impl Ui {
                 }
             }
         }
-        if let Some(t) = &self.toast {
+        if let Some(t) = &self.toast
+            && !self.app_covers()
+        {
             offer(t.until_ms);
         }
         if let Some(d) = self.fw_deadline() {
@@ -904,10 +938,12 @@ impl Ui {
                 self.end_splash();
             }
         }
+        // One that comes while an app has the screen waits until the app is gone.
         if self
             .toast
             .as_ref()
             .is_some_and(|t| deadline_passed(now, t.until_ms))
+            && !self.app_covers()
         {
             self.toast = None;
         }
@@ -946,6 +982,24 @@ impl Ui {
                 self.edit = None;
             }
         }
+    }
+
+    /// An app has the screen: nothing of the UI is seen.
+    fn app_covers(&self) -> bool {
+        #[cfg(any(test, feature = "apps"))]
+        let covers = self.app.is_some();
+        #[cfg(not(any(test, feature = "apps")))]
+        let covers = false;
+        covers
+    }
+
+    /// An app, or the page about its end, lies over the open chat: its messages are not read.
+    fn chat_covered(&self) -> bool {
+        #[cfg(any(test, feature = "apps"))]
+        let covered = self.app.is_some() || self.app_page.is_some();
+        #[cfg(not(any(test, feature = "apps")))]
+        let covered = false;
+        covered
     }
 
     // ---- reading the node ---------------------------------------------------------------------
@@ -1044,6 +1098,7 @@ impl Ui {
             && !self.pass.active
             && !self.splash
             && self.screen_on
+            && !self.app_covers()
         {
             self.dialog_pending = None;
             self.sheet = Some(Sheet::Dialog {
@@ -1319,8 +1374,9 @@ impl Ui {
             self.reload_chat(node);
             // A message of our own (sent from the phone app) is not "new" to the reader.
             let own = node.message(id).is_some_and(|m| m.outgoing);
+            let covered = self.chat_covered();
             if let Some(chat) = self.chat.as_mut() {
-                if chat.pinned() && self.screen_on {
+                if chat.pinned() && self.screen_on && !covered {
                     node.mark_read(conv);
                 } else if !own {
                     chat.new_count = chat.new_count.saturating_add(1);
@@ -1416,6 +1472,10 @@ impl Ui {
         // A firmware sheet takes every key: nothing under it may act.
         if self.fw.sheet.is_some() {
             self.fw_sheet_input(ev, node);
+            return;
+        }
+        #[cfg(any(test, feature = "apps"))]
+        if self.close_app_page() {
             return;
         }
         // While a quick reply is being typed the keys belong to it: a toast that pops up must
@@ -3224,6 +3284,11 @@ impl Ui {
             |c| c.fill_rect(Rect::SCREEN, BG),
         );
         self.paint_status_bar(p);
+        #[cfg(any(test, feature = "apps"))]
+        if let Some(app) = &self.app {
+            app.paint(p);
+            return;
+        }
         if self.pass.active {
             passphrase::paint(self, p);
         } else if let Some(chat) = &self.chat {
@@ -3236,6 +3301,11 @@ impl Ui {
         }
         if self.chat.is_none() {
             self.paint_hint(p);
+        }
+        // Over whatever was open when the app started, except the words of a backup.
+        #[cfg(any(test, feature = "apps"))]
+        if let Some(page) = self.app_page.as_ref().filter(|_| !self.pass.active) {
+            page.paint(p);
         }
         self.paint_shade(p);
         if let Some(s) = &self.sheet {

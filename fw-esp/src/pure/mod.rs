@@ -6,6 +6,15 @@
 //! The chip-neutral modules are shared with the nRF firmware, included from `fw-nrf/src/pure` by
 //! path, so both firmwares keep one copy of them.
 
+// Apps against the WiFi (`lua-apps`), only in that build and the host tests (as `sd_policy` below).
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod app_events;
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod app_gate;
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod app_limit;
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod app_view;
 // The T-Beam Supreme's power chip, only in its build (feature `axp2101`) and the host tests.
 #[cfg(any(feature = "axp2101", not(target_os = "none")))]
 pub mod axp2101;

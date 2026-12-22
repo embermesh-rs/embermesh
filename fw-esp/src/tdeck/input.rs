@@ -43,6 +43,10 @@ pub const BALL_EDGES_PER_STEP: u32 = 3;
 /// How long the click must stay low to count.
 pub const CLICK_DEBOUNCE_MS: u64 = 8;
 
+/// Holding the trackball for this long closes a running app.
+#[cfg(feature = "lua-apps")]
+const APP_HOLD: embassy_time::Duration = embassy_time::Duration::from_secs(2);
+
 /// The input events for the UI task.
 pub static INPUT: Channel<CriticalSectionRawMutex, InputEvent, 32> = Channel::new();
 
@@ -184,6 +188,14 @@ async fn click_task(mut pin: Input<'static>) -> ! {
         Timer::after_millis(CLICK_DEBOUNCE_MS).await;
         if pin.is_low() {
             emit(InputEvent::Click);
+            // Holding it closes the app that runs, whatever the app does: this task runs above it.
+            #[cfg(feature = "lua-apps")]
+            if embassy_time::with_timeout(APP_HOLD, pin.wait_for_high())
+                .await
+                .is_err()
+            {
+                super::apps::hold();
+            }
             pin.wait_for_high().await;
             Timer::after_millis(CLICK_DEBOUNCE_MS).await;
         }

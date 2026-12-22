@@ -13,11 +13,20 @@
 //! service. On a board that handed nothing over (any other board in a `tdeck-ui` build) both do
 //! nothing.
 
+// Lua apps (`lua-apps`), their screen, and the test apps on the console (bench only).
+#[cfg(feature = "lua-bench")]
+pub mod app_bench;
+#[cfg(feature = "lua-apps")]
+pub mod app_screen;
+#[cfg(feature = "lua-apps")]
+pub mod apps;
 pub mod backlight;
 pub mod battery;
 pub mod bench;
 pub mod gps;
 pub mod input;
+#[cfg(feature = "lua-apps")]
+pub mod main_load;
 // The update controller's capability for the UI's decisions (`handheld-ota`).
 #[cfg(feature = "handheld-ota")]
 pub mod ota_cap;
@@ -279,4 +288,6 @@ pub fn start(spawner: Spawner) {
         Ok(t) => spawner.spawn(t),
         Err(e) => error!("cannot spawn the battery task: {e:?}"),
     }
+    #[cfg(feature = "lua-apps")]
+    apps::init();
 }

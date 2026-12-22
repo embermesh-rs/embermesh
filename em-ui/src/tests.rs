@@ -1772,11 +1772,14 @@ fn snapshots_match_the_checked_in_pngs() {
     let bless = std::env::var_os("EM_UI_BLESS").is_some_and(|v| v == "1");
     let dir = snapshot_dir();
     let mut failures: Vec<String> = Vec::new();
-    let all = scenarios();
+    let mut all: Vec<_> = scenarios()
+        .iter()
+        .map(|(name, ui)| (*name, render_full(ui)))
+        .collect();
+    all.push(("app-sample", crate::sim_app::sample_picture()));
     assert!(all.len() >= 30);
-    for (name, ui) in &all {
-        let px = render_full(ui);
-        let png = to_png(&px, 1);
+    for (name, px) in &all {
+        let png = to_png(px, 1);
         let path = dir.join(std::format!("{name}.png"));
         if bless {
             std::fs::create_dir_all(&dir).expect("snapshot dir");

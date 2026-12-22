@@ -246,6 +246,7 @@ pub fn args_for(plan: &Plan) -> (BuildArgs, FlashArgs) {
             crypto_v2: false,
             settings_probe: false,
             ota_bench: false,
+            lua_bench: false,
         },
         FlashArgs {
             image: plan.image,
@@ -258,6 +259,7 @@ pub fn args_for(plan: &Plan) -> (BuildArgs, FlashArgs) {
             crypto_v2: false,
             settings_probe: false,
             ota_bench: false,
+            lua_bench: false,
             allow_unknown_bootloader: false,
             build: false,
         },
@@ -478,7 +480,8 @@ mod tests {
                         && !b.dmg_test
                         && !b.crypto_v2
                         && !b.settings_probe
-                        && !b.ota_bench,
+                        && !b.ota_bench
+                        && !b.lua_bench,
                 ));
                 Ok(())
             },
@@ -487,7 +490,13 @@ mod tests {
                 flashed = Some(f.image.bin);
                 assert_eq!(f.serial.as_deref(), Some("2886:0066:11112222"));
                 assert!(f.dev && f.backup.is_none() && !f.erase_data);
-                assert!(!f.dmg_test && !f.crypto_v2 && !f.settings_probe && !f.ota_bench);
+                assert!(
+                    !f.dmg_test
+                        && !f.crypto_v2
+                        && !f.settings_probe
+                        && !f.ota_bench
+                        && !f.lua_bench
+                );
                 Ok(())
             },
         )
@@ -537,7 +546,14 @@ mod tests {
         let (b, f) = args_for(&plan);
         assert_eq!(b.selection, Selection::One(image, false));
         assert!(b.extras.is_empty() && b.target_kib.is_none() && b.fail_kib.is_none());
-        assert!(!b.no_esp && !b.dmg_test && !b.crypto_v2 && !b.settings_probe && !b.ota_bench);
+        assert!(
+            !b.no_esp
+                && !b.dmg_test
+                && !b.crypto_v2
+                && !b.settings_probe
+                && !b.ota_bench
+                && !b.lua_bench
+        );
         assert_eq!(f.serial.as_deref(), Some("0123456789ABCDEF"));
         assert!(f.backup.is_none() && !f.erase_data && !f.dev);
     }

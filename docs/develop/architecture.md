@@ -53,6 +53,7 @@ Supporting crates in the root workspace:
 | `em-flashrules` | Rules for flashing firmware that is not EmberMesh. `no_std`, no I/O, so it builds for the web flasher |
 | `em-backup`, `em-maint` | The backup file format, and the codec of the `maint` tool image |
 | `em-manifest` | The signed release manifest, shared by `xtask` and the web flasher |
+| `em-lua` | Runs untrusted Lua apps, so far only in the T-Deck's bench image; see [Lua apps on the T-Deck](lua-apps.md) |
 | `em-web` | wasm bindings of the flash rules and backup format for the web flasher |
 
 A colour-screen UI crate for the LilyGo T-Deck (`em-ui`) is in development on a separate branch and

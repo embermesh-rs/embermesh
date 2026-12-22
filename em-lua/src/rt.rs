@@ -1,0 +1,273 @@
+//! What the C layer asks of an app's surroundings, as safe Rust: `ffi` turns the C calls into
+//! these.
+
+use crate::ffi::{Block, Picture};
+use crate::gfx::{self, Changed, Region};
+use crate::heap::Heap;
+use crate::host::{Event, Host, Phase, PresentErr, Wait};
+use crate::timers::Timers;
+use crate::vm::{Permissions, Sources};
+
+/// The longest text one `gfx.text` call draws, in bytes: more than the picture is wide in any
+/// font, so that a huge string costs no time.
+pub const TEXT_MAX: usize = 1024;
+
+/// Bytes of output the host gets at once.
+pub const LOG_PART: usize = 128;
+
+/// The characters of an app's text, with a `?` for what could make it look like something else: bytes
+/// that are not UTF-8, control characters except the ones in `keep`, line separators, and
+/// characters that have no picture of their own, such as the ones that turn the direction of the
+/// text around them.
+fn printable<'a>(text: &'a [u8], keep: &'a str) -> impl Iterator<Item = char> + 'a {
+    text.utf8_chunks()
+        .flat_map(|part| {
+            let bad = (!part.invalid().is_empty()).then_some('?');
+            part.valid().chars().chain(bad)
+        })
+        .map(move |c| match c {
+            _ if keep.contains(c) => c,
+            _ if c.is_control() => '?',
+            // The format characters (category Cf) and the two separators, U+2028 and U+2029.
+            '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}' => '?',
+            _ => c,
+        })
+}
+
+/// What the app does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Nothing could call it any more.
+    End,
+    /// It must end.
+    Stop,
+    /// A timer's handler; `last`: it does not fire again.
+    Timer { id: u32, last: bool },
+    /// The input handler. Never [`Event::Redraw`].
+    Input(Event),
+}
+
+/// Why a drawing call did nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GfxErr {
+    /// The session has no picture.
+    NoPicture,
+    /// The sprite's data is shorter than its size.
+    TooShort,
+    /// The app has no `fullscreen` permission.
+    Denied,
+    /// The screen did not take the picture.
+    Screen,
+    /// The app must end.
+    Stopped,
+}
+
+/// A running app's side of things.
+pub struct Rt<'r> {
+    pub heap: Heap<Block<'r>>,
+    pub host: &'r mut dyn Host,
+    pub sources: Sources<'r>,
+    pub permissions: Permissions,
+    pub picture: Option<Picture>,
+    pub changed: Changed,
+    /// The app has asked to show its picture, whether that worked or not: the host may ask for it
+    /// again.
+    pub shown: bool,
+    pub timers: Timers,
+    /// The panel does not show the whole picture as it was at some moment: the next one must be
+    /// sent in full. Only a full one that arrived ends this.
+    pub needs_full: bool,
+    /// An event came since a timer last had its turn.
+    pub event_first: bool,
+    /// It has an input handler.
+    pub listens: bool,
+    pub random: u64,
+    pub error: heapless::String<{ crate::vm::ERROR_MAX }>,
+}
+
+impl Rt<'_> {
+    /// A random number (SplitMix64, the upper half). Not for secrets: it keeps scripts from
+    /// predicting Lua's string hashes.
+    pub fn seed(&mut self) -> u32 {
+        self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.random;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 32) as u32
+    }
+
+    /// Keeps the text the app ended with, as far as it fits. It comes from the app, and is shown
+    /// beside the system's own: it becomes one line of printable characters.
+    pub fn fail(&mut self, text: &[u8]) {
+        self.error.clear();
+        for c in printable(text, "") {
+            if self.error.push(c).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Hands the start of an app's output to the host, made printable: how many bytes of it.
+    /// At least one, when there are any.
+    pub fn log(&mut self, text: &[u8]) -> usize {
+        let mut part = &text[..text.len().min(LOG_PART)];
+        // Not through the middle of a character, when the rest of it is there.
+        if part.len() < text.len()
+            && let Err(e) = str::from_utf8(part)
+            && e.error_len().is_none()
+            && e.valid_up_to() > 0
+        {
+            part = &part[..e.valid_up_to()];
+        }
+        let mut out = heapless::String::<LOG_PART>::new();
+        for c in printable(part, "\n\t") {
+            // A character is never longer than what it stands for, so all of it fits.
+            let _ = out.push(c);
+        }
+        self.host.log(out.as_bytes());
+        part.len()
+    }
+
+    /// Waits until there is something for the app to do.
+    pub fn next(&mut self) -> Next {
+        loop {
+            let due = self.timers.next_due();
+            if due.is_none() && !self.listens {
+                return Next::End;
+            }
+            // The host gives an event before a due timer. Both get their turn: after an event, a
+            // timer whose time has come is next, however many events are waiting.
+            if core::mem::take(&mut self.event_first)
+                && let Some(t) = self.fire()
+            {
+                return t;
+            }
+            let wait = self.host.wait(due);
+            self.event_first = matches!(wait, Wait::Event(_));
+            match wait {
+                Wait::Stop => return Next::Stop,
+                Wait::Event(Event::Redraw) => {
+                    self.needs_full = true;
+                    if self.shown && self.present(true) == Err(GfxErr::Stopped) {
+                        return Next::Stop;
+                    }
+                }
+                Wait::Event(e) if self.listens => return Next::Input(e),
+                Wait::Event(_) => {}
+                Wait::Due => {
+                    if let Some(t) = self.fire() {
+                        return t;
+                    }
+                }
+            }
+        }
+    }
+
+    fn fire(&mut self) -> Option<Next> {
+        let f = self.timers.fire(self.host.now_ms())?;
+        Some(Next::Timer {
+            id: f.id,
+            last: f.last,
+        })
+    }
+
+    fn canvas(&mut self) -> Result<&mut [u8], GfxErr> {
+        if !self.permissions.fullscreen {
+            return Err(GfxErr::Denied);
+        }
+        let picture = self.picture.as_mut().ok_or(GfxErr::NoPicture)?;
+        Ok(picture.pixels_mut())
+    }
+
+    fn drew(&mut self, r: Option<Region>) {
+        // Clipped once more: the host's text drawing says itself what it changed.
+        let r = r.and_then(|r| Region::clip(r.x.into(), r.y.into(), r.w.into(), r.h.into()));
+        if let Some(r) = r {
+            self.changed.add(r);
+        }
+    }
+
+    pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u16) -> Result<(), GfxErr> {
+        let r = gfx::fill(self.canvas()?, x, y, w, h, color);
+        self.drew(r);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)] // the arguments of `gfx.blit`
+    pub fn blit(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        pixels: &[u8],
+        key: Option<u16>,
+    ) -> Result<(), GfxErr> {
+        let r = gfx::blit(self.canvas()?, x, y, w, h, pixels, key)
+            .map_err(|gfx::TooShort| GfxErr::TooShort)?;
+        self.drew(r);
+        Ok(())
+    }
+
+    pub fn text(&mut self, x: i32, y: i32, s: &[u8], color: u16) -> Result<(), GfxErr> {
+        self.canvas()?;
+        let s = &s[..s.len().min(TEXT_MAX)];
+        // Up to the first byte that is not UTF-8 (or was cut in two above).
+        let s = s.utf8_chunks().next().map_or("", |part| part.valid());
+        let picture = self.picture.as_mut().ok_or(GfxErr::NoPicture)?;
+        let r = self.host.text(picture.pixels_mut(), x, y, s, color);
+        self.drew(r);
+        Ok(())
+    }
+
+    /// Shows what changed, or everything; the pixels sent.
+    pub fn present(&mut self, full: bool) -> Result<u32, GfxErr> {
+        self.canvas()?;
+        self.needs_full |= full;
+        let full = self.needs_full;
+        if !full && self.changed.rects().is_empty() {
+            return Ok(0);
+        }
+        let picture = self.picture.as_ref().ok_or(GfxErr::NoPicture)?;
+        // Also when it fails: then the host asks for the picture again.
+        self.shown = true;
+        let sent = self.host.present(picture.pixels(), full, &self.changed);
+        match sent {
+            Ok(n) => {
+                self.changed.clear();
+                self.needs_full = false;
+                Ok(n)
+            }
+            // What changed, and that all of it is due, stays noted for the next try.
+            Err(PresentErr::Screen) => Err(GfxErr::Screen),
+            Err(PresentErr::Stopped) => Err(GfxErr::Stopped),
+        }
+    }
+}
+
+/// The number C knows a touch phase by.
+pub fn phase_code(p: Phase) -> i32 {
+    match p {
+        Phase::Down => 0,
+        Phase::Move => 1,
+        Phase::Up => 2,
+    }
+}

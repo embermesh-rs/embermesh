@@ -6,6 +6,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use crate::app::Ui;
+use crate::app::app_page::AppEnd;
 use crate::canvas::Canvas;
 use crate::dirty::{DirtyList, StripPlan};
 use crate::geom::{HEIGHT, Rect, WIDTH};
@@ -2998,6 +2999,21 @@ fn shade_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     key(&mut ui, &mut n, b'q', t);
     out.push(("shade-bare", ui));
 
+    // The page about an app that ended: with an error of its own (the text is the runtime's for
+    // the sample app that fails), and by the device.
+    let mut n = FakeNode::sample();
+    let mut ui = booted(&mut n);
+    let error = crate::sim_app::sample_error();
+    ui.app_ended("Bouncer", AppEnd::Error(&error), t);
+    out.push(("app-error", ui));
+    let mut ui = booted(&mut n);
+    ui.app_ended("Bouncer", AppEnd::Ended("It was busy for too long."), t);
+    out.push(("app-closed", ui));
+    // One that has the screen and has not drawn yet.
+    let mut ui = booted(&mut n);
+    ui.app_started("Bouncer", t);
+    out.push(("app-waiting", ui));
+
     // No battery reading or clock yet, the radio in TX-off (no advert tile).
     let mut n = FakeNode::sample();
     n.status.battery = None;
@@ -3021,5 +3037,12 @@ pub fn write_all(dir: &std::path::Path, big: bool) -> std::io::Result<Vec<String
         }
         names.push(String::from(name));
     }
+    // An app's own picture is not a state of the UI.
+    let (name, px) = ("app-sample", crate::sim_app::sample_picture());
+    std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
+    if big {
+        std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;
+    }
+    names.push(String::from(name));
     Ok(names)
 }

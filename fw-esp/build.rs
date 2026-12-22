@@ -120,6 +120,9 @@ const BENCH_FEATURES: &[&str] = &[
     "BRINGUP_RAK3112",
     "SETTINGS_PROBE",
     "OTA_BENCH",
+    "LUA_BENCH",
+    // Not for use before a user can choose an app and what it may do.
+    "LUA_APPS",
 ];
 
 /// The 32 bytes of 64 hex digits, or `None`.
