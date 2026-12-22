@@ -57,10 +57,10 @@ const SLEEP_WAKE_US: u32 = 1000;
 /// Attempts at a two-window read before the answer is taken as it is.
 const READ_ATTEMPTS: usize = 3;
 
-/// Front-end calibration attempts while it reports RSSI saturation.
-const FE_CAL_ATTEMPTS: usize = 10;
+/// Front-end calibration attempts per call while a signal on the air spoils it.
+const FE_CAL_ATTEMPTS: usize = 3;
 
-/// Wait between saturated front-end calibration attempts.
+/// Wait between front-end calibration attempts.
 const FE_CAL_RETRY_MS: u32 = 5;
 
 /// Packet frequency offsets beyond this are taken as junk status bytes.
@@ -631,11 +631,15 @@ where
     }
 
     /// CalibFE at the operating frequency (see
-    /// [`tables::front_end_cal_args`]), retried while the chip reports RSSI
-    /// saturation (an interferer). Needs standby.
+    /// [`tables::front_end_cal_args`]), retried while the chip refuses the
+    /// command (whatever its error bits) or reports RSSI saturation: both come
+    /// from a signal on the air during the calibration, and pass once it is
+    /// over. A refused try lasts about as long as that signal, so there are few
+    /// tries here; the radio service repeats the whole configuration, and can
+    /// serve its requests in between. Needs standby.
     async fn calibrate_front_end(&mut self, freq_hz: u32) -> Res<(), SPI::Error> {
         let args = tables::front_end_cal_args(freq_hz);
-        let mut errors = 0;
+        let mut failure = Error::FrontEndCalibration(0);
         for attempt in 0..FE_CAL_ATTEMPTS {
             if attempt > 0 {
                 self.delay.delay_ms(FE_CAL_RETRY_MS).await;
@@ -644,15 +648,16 @@ where
             self.command(CALIBRATE_FRONT_END, &args).await?;
             // Status first: it reports the previous command, CalibFE.
             let st = self.get_status().await?;
-            errors = self.get_errors().await?;
-            if st.cmd_status != CMD_STATUS_OK && st.cmd_status != CMD_STATUS_DATA {
-                return Err(Error::FrontEndCalibrationRejected(st.cmd_status));
-            }
-            if errors & ERR_SRC_SATURATION_CALIB == 0 {
+            let errors = self.get_errors().await?;
+            failure = if st.cmd_status != CMD_STATUS_OK && st.cmd_status != CMD_STATUS_DATA {
+                Error::FrontEndCalibrationRejected(st.cmd_status)
+            } else if errors & ERR_SRC_SATURATION_CALIB != 0 {
+                Error::FrontEndCalibration(errors)
+            } else {
                 return Ok(());
-            }
+            };
         }
-        Err(Error::FrontEndCalibration(errors))
+        Err(failure)
     }
 
     /// Standby, then the modem programme ZephCore issues on every RX and TX
