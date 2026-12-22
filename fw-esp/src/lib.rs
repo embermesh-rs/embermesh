@@ -2170,12 +2170,24 @@ macro_rules! __firmware {
                 Box::leak(Box::write(Box::new_uninit(), BLANK))
             };
             $crate::start_scheduler_for(&mut early.chip, $kind);
+            #[cfg(not(feature = "lua-apps"))]
             EXECUTOR
                 .init($crate::reexport::esp_rtos::embassy::Executor::new())
                 .run(|spawner| match main_task(spawner, early, role) {
                     Ok(token) => spawner.spawn(token),
                     Err(_) => $crate::chip::boot::reboot(),
-                })
+                });
+            // The same, counting how long the main thread is busy.
+            #[cfg(feature = "lua-apps")]
+            EXECUTOR
+                .init($crate::reexport::esp_rtos::embassy::Executor::new())
+                .run_with_callbacks(
+                    |spawner| match main_task(spawner, early, role) {
+                        Ok(token) => spawner.spawn(token),
+                        Err(_) => $crate::chip::boot::reboot(),
+                    },
+                    $crate::tdeck::main_load::Hooks,
+                );
         }
     };
 }

@@ -1,0 +1,847 @@
+//! Lua apps on the T-Deck (feature `lua-apps`): one app at a time, on a thread of its own, that can
+//! always be stopped.
+//!
+//! This module has everything about a running app but its screen, which is in
+//! [`super::app_screen`]: its memory, its thread, the queues between the two threads, and the
+//! arbiter that keeps apps and the WiFi apart ([`crate::pure::app_gate`]). The interpreter is the
+//! crate `em-lua`.
+//!
+//! # The app's thread
+//!
+//! It runs [`em_lua::vm::App::run`] at priority 0 on core 0, below everything else: the mesh loop,
+//! the UI and Bluetooth's tasks run on the main thread, which [`Session::open`] raises to
+//! [`MAIN_PRIO`] first, and the radio runs in interrupts. So whenever the main thread runs, the app
+//! stands still, wherever it is, and an app that never waits delays nobody.
+//!
+//! The thread owns nothing of the firmware's: no lock outside a critical section, no allocation of
+//! the shared heap, no waker. All its memory is one block and the picture, in PSRAM, and its
+//! stack. That is why it can be deleted at any instruction.
+//!
+//! # Stopping
+//!
+//! Only the UI task stops an app ([`Session::close`]), and it is also the only reader of the app's
+//! picture. It sets the stop flag, waits [`GRACE_MS`] for the app to end by itself, and then
+//! deletes the thread. Nothing the app does can make that take longer: its requests to show a
+//! picture are not served any more, and its output is not taken before the thread is gone.
+//!
+//! # What an app can pretend
+//!
+//! An app may draw only with the permission `fullscreen`, and then on the whole screen, the top bar
+//! included. So it can imitate any page of the device, one that asks for a PIN for example. The
+//! firmware does not prevent that: whoever allows an app the screen must be told. Without the
+//! permission the runtime refuses every drawing, and the UI task shows none. The page before the
+//! first picture, the page about an app's end and the log are the firmware's, and mark what comes
+//! from the app.
+//!
+//! # Memory
+//!
+//! A thread needs [`STACK`] bytes of internal memory in one piece. They are set aside at boot
+//! ([`init`]) and only given up to the WiFi, whose driver needs them. esp-rtos allocates its stacks
+//! itself and panics when it cannot, so the reserve is freed and allocated again in the critical
+//! section that creates or deletes the thread: nobody can take it in between.
+
+// Raw memory for an app, a thread that the scheduler deletes, and what the two share. Every block
+// says why it holds.
+#![allow(unsafe_code)]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::alloc::Layout;
+use core::cell::{Cell, RefCell, UnsafeCell};
+use core::ffi::c_void;
+use core::mem::ManuallyDrop;
+use core::ptr::{NonNull, null_mut};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+
+use em_lua::gfx::{self, Changed, Region};
+use em_lua::host::{Event, Host, LogRing, PresentErr, Wait};
+use em_lua::vm::{
+    App, DEFAULT_BLOCK, End, LoadErr, MAX_BLOCK, Permissions, Picture, Source, StackLimits,
+    StopFlag,
+};
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, with_timeout};
+use esp_alloc::MemoryCapability;
+use log::{error, info, warn};
+use meshcore::rng::Rng as _;
+
+use super::main_load;
+use crate::handheld::wifi::GUARD_OFFSET;
+use crate::pure::app_events::{Events, Lines, plain_name};
+use crate::pure::app_gate::{Gate, State};
+use crate::pure::app_limit::Turn;
+use crate::pure::net_limits;
+
+/// The app's stack.
+const STACK: usize = 24 * 1024;
+/// What the thread's first frame takes at the top of the stack, with what esp-rtos puts above it, at
+/// most.
+const TOP_FRAME: usize = 512;
+/// The distance kept from the stack's end as computed from the first frame: past the guard word
+/// that esp-rtos watches there, wherever in [`TOP_FRAME`] the frame is.
+const END_GAP: usize = GUARD_OFFSET + 4 + TOP_FRAME;
+/// The stack that interrupts may need on top of the app's, because they run on the stack they
+/// interrupt. The figures are the frames of the longest call chains in the image, added up:
+///
+/// - one of level 1 (Bluetooth's controller, the scheduler): 256 bytes of registers and at most
+///   0.8 KiB;
+/// - and in that one of level 2, the radio's executor: 256 bytes of registers, 0.2 KiB for the
+///   executor, and at most 3.7 KiB for the radio's task (the GPS's task there needs less).
+///
+/// Nothing uses level 3, and esp-hal binds no handler above it.
+const INTERRUPTS: usize = 5 * 1024 + 512;
+/// With less free stack than this a call in the app is an error ("C stack overflow"). A function
+/// that is called right above it does not check again: `em-lua` needs at most 5.8 KiB for one, and
+/// there is 1.2 KiB to spare.
+const SOFT_MARGIN: usize = INTERRUPTS + 7 * 1024;
+/// With less than this, the error comes without a message handler. All that runs below it is what
+/// raises the error.
+const HARD_MARGIN: usize = INTERRUPTS + 4 * 1024;
+/// What untouched stack holds.
+const PAINT: u32 = 0x10AD_57AC;
+/// The main thread's priority while an app runs (as with the WiFi's thread).
+const MAIN_PRIO: usize = 3;
+/// The app's: the lowest there is.
+const APP_PRIO: u32 = 0;
+/// How long an app has to end by itself after its stop.
+const GRACE_MS: u64 = 200;
+/// How often a waiting app looks for events, at the least.
+const WAIT_STEP_MS: u64 = 10;
+/// How often an app looks whether its picture was shown.
+const PRESENT_STEP_US: u32 = 200;
+/// Bytes of output kept for the log.
+const LOG: usize = 1024;
+
+// --- opening ---------------------------------------------------------------------------------------
+
+/// An app to open.
+#[derive(Clone, Debug)]
+pub struct OpenRequest {
+    /// Its name, for the user and the log.
+    pub name: heapless::String<32>,
+    /// Its sources: names (`main.lua` and what it requires) and text.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// Its memory in KiB: 0 for the default, at most 1024.
+    pub block_kib: u16,
+    /// What the user has allowed this app. Never filled from anything that came with the app.
+    pub permissions: Permissions,
+}
+
+/// Why an app did not open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenErr {
+    /// The WiFi has the memory.
+    WifiOn,
+    /// There is no memory for its block, its picture or its thread.
+    NoMemory,
+    /// Its sources cannot be loaded.
+    Load(LoadErr),
+}
+
+/// Why an app is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// It has ended.
+    Ended,
+    /// The user held the trackball.
+    Held,
+    /// `main.lua` or a handler ran for too long ([`crate::pure::app_limit`]).
+    TimeLimit,
+    /// The WiFi needs the memory.
+    Wifi,
+    /// The UI has something to ask that cannot wait.
+    Ui,
+}
+
+/// How an app's closing went.
+#[derive(Clone, Debug)]
+pub struct Closed {
+    /// How it ended; `None` when its thread was deleted before it did.
+    pub end: Option<End>,
+    /// The thread was deleted while the app ran.
+    pub forced: bool,
+    /// The least stack that was ever free, bytes (`None`: the thread never ran).
+    pub stack_left: Option<usize>,
+}
+
+/// The next app to open.
+static OPEN: Signal<CriticalSectionRawMutex, OpenRequest> = Signal::new();
+/// Something happened that the UI task has to look at. Raised on both threads.
+static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The trackball was held.
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// Asks the UI task to open an app. A request it has not seen yet is replaced; one that comes while
+/// an app runs is dropped.
+pub fn open(request: OpenRequest) {
+    OPEN.signal(request);
+    WAKE.signal(());
+}
+
+/// The app that was asked for, once.
+pub(super) fn take_open() -> Option<OpenRequest> {
+    OPEN.try_take()
+}
+
+/// The user held the trackball: closes the app that runs, if any.
+pub fn hold() {
+    HELD.store(true, Ordering::Release);
+    WAKE.signal(());
+}
+
+/// Has the UI task look after the apps now.
+#[cfg(feature = "lua-bench")]
+pub(super) fn nudge() {
+    WAKE.signal(());
+}
+
+/// Completes when there is something for the UI task to look at.
+pub(super) async fn wake() {
+    WAKE.wait().await;
+}
+
+// --- memory ----------------------------------------------------------------------------------------
+
+/// A piece of the heap, given back when dropped.
+struct Block {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+// SAFETY: it is the only owner of its memory, and the heap takes blocks back on any thread.
+unsafe impl Send for Block {}
+
+impl Block {
+    /// `size` bytes from the internal memory or the PSRAM, with whatever is in them.
+    fn new(from: MemoryCapability, size: usize) -> Option<Self> {
+        let layout = Layout::from_size_align(size, 16)
+            .ok()
+            .filter(|l| l.size() > 0)?;
+        // SAFETY: the heap's own call, with a layout that is not empty.
+        let ptr = NonNull::new(unsafe { esp_alloc::HEAP.alloc_caps(from.into(), layout) })?;
+        Some(Self { ptr, layout })
+    }
+
+    /// `size` zero bytes of PSRAM, for an app: it never sees what was in them before.
+    fn for_app(size: usize) -> Option<Self> {
+        let block = Self::new(MemoryCapability::External, size)?;
+        // SAFETY: just allocated with this size, and nobody else has it.
+        unsafe { block.ptr.write_bytes(0, size) };
+        Some(block)
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        use core::alloc::GlobalAlloc as _;
+        // SAFETY: allocated in `new` with this layout, and given back only here.
+        unsafe { esp_alloc::HEAP.dealloc(self.ptr.as_ptr(), self.layout) }
+    }
+}
+
+/// The bytes esp-rtos allocates for the app's stack, by its own formula.
+const STACK_BLOCK: usize = net_limits::rtos_stack_bytes(
+    STACK,
+    GUARD_OFFSET,
+    matches!(env!("EM_RTOS_DEBUG_BUILD").as_bytes(), b"1"),
+);
+/// esp-rtos's record of a thread, generously.
+const TASK_RECORD: usize = 1024;
+
+/// The internal memory a thread needs, held while there is none.
+struct Reserve {
+    stack: Option<Block>,
+    record: Option<Block>,
+}
+
+impl Reserve {
+    /// Takes what is missing, as far as it can be had. Whether all of it is there.
+    fn take(&mut self) -> bool {
+        let internal = |size| Block::new(MemoryCapability::Internal, size);
+        self.stack = self.stack.take().or_else(|| internal(STACK_BLOCK));
+        self.record = self.record.take().or_else(|| internal(TASK_RECORD));
+        self.stack.is_some() && self.record.is_some()
+    }
+
+    fn free(&mut self) {
+        self.stack = None;
+        self.record = None;
+    }
+}
+
+/// The arbiter and the reserve, which change together.
+struct Memory {
+    gate: Gate,
+    reserve: Reserve,
+}
+
+static MEMORY: Mutex<CriticalSectionRawMutex, RefCell<Memory>> = Mutex::new(RefCell::new(Memory {
+    gate: Gate::new(),
+    reserve: Reserve {
+        stack: None,
+        record: None,
+    },
+}));
+
+/// Sets the memory for an app's thread aside. Call at boot.
+pub fn init() {
+    let ok = MEMORY.lock(|m| m.borrow_mut().reserve.take());
+    if ok {
+        info!("apps: {STACK_BLOCK} bytes of internal memory set aside");
+    } else {
+        warn!("apps: no {STACK_BLOCK} bytes of internal memory in one piece");
+    }
+}
+
+/// Who has the memory, and whether the reserve is complete.
+pub fn memory() -> (State, bool) {
+    MEMORY.lock(|m| {
+        let m = m.borrow();
+        let r = &m.reserve;
+        (m.gate.state(), r.stack.is_some() && r.record.is_some())
+    })
+}
+
+/// Wakes the WiFi manager when the app it waits for is gone.
+static APP_GONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// The WiFi is wanted. `true`: it may start. `false`: an app closes first, and then
+/// [`crate::handheld::wifi::resume`] is called. Any thread.
+pub fn wifi_request() -> bool {
+    let granted = MEMORY.lock(|m| {
+        let m = &mut *m.borrow_mut();
+        let granted = m.gate.wifi_request();
+        if granted {
+            m.reserve.free();
+        }
+        granted
+    });
+    if !granted {
+        WAKE.signal(());
+    }
+    granted
+}
+
+/// Completes each time an app is gone that the WiFi was waiting for. For the WiFi manager.
+pub async fn gone() {
+    APP_GONE.wait().await;
+}
+
+/// The WiFi driver does not run and is not about to. Any thread.
+pub fn wifi_release() {
+    MEMORY.lock(|m| {
+        let m = &mut *m.borrow_mut();
+        m.gate.wifi_release();
+        if m.gate.state() == State::Free {
+            m.reserve.take();
+        }
+    });
+}
+
+/// The app's memory is given back (or was never taken): lets a waiting WiFi start.
+fn app_closed() {
+    if MEMORY.lock(|m| m.borrow_mut().gate.app_closed()) {
+        APP_GONE.signal(());
+        crate::handheld::wifi::resume();
+    }
+}
+
+// --- what the two threads share ------------------------------------------------------------------------
+
+/// The app and its picture, on their way to its thread.
+struct Job {
+    app: App<'static>,
+    picture: Picture,
+}
+
+static JOB: Mutex<CriticalSectionRawMutex, RefCell<Option<Job>>> = Mutex::new(RefCell::new(None));
+static EVENTS: Mutex<CriticalSectionRawMutex, RefCell<Events>> =
+    Mutex::new(RefCell::new(Events::new()));
+static OUTPUT: Mutex<CriticalSectionRawMutex, RefCell<LogRing<LOG>>> =
+    Mutex::new(RefCell::new(LogRing::new()));
+/// How the app ended by itself. Its thread does nothing any more.
+static END: Signal<CriticalSectionRawMutex, End> = Signal::new();
+/// The function of the app that runs; `None` while it waits.
+static TURN: Mutex<CriticalSectionRawMutex, Cell<Option<Turn>>> = Mutex::new(Cell::new(None));
+/// The lowest painted address of the thread's stack; 0 before it has run.
+static STACK_LOW: AtomicUsize = AtomicUsize::new(0);
+
+/// A picture to show. The app waits until [`SERVED`] has the id or it must stop.
+pub(super) struct Request {
+    id: u32,
+    pub(super) full: bool,
+    pub(super) changed: Changed,
+}
+
+static REQUEST: Signal<CriticalSectionRawMutex, Request> = Signal::new();
+/// The id of the last request ever made. Only the app's thread changes it, and no id comes twice.
+static ASKED: AtomicU32 = AtomicU32::new(0);
+/// The last one answered ...
+static SERVED: AtomicU32 = AtomicU32::new(0);
+/// ... and the pixels sent, or -1 for a failure.
+static SENT: AtomicI32 = AtomicI32::new(0);
+
+/// The app's stop flag. Each app gets a new one: a flag has no way back.
+struct Stop(UnsafeCell<StopFlag>);
+
+// SAFETY: a `StopFlag` is an atomic, which any thread may use. The cell's content is replaced only
+// in `renew`, whose callers see to it that nobody uses the flag then.
+unsafe impl Sync for Stop {}
+
+impl Stop {
+    fn flag(&self) -> &StopFlag {
+        // SAFETY: only shared references exist, except in `renew` (see there).
+        unsafe { &*self.0.get() }
+    }
+
+    /// Puts a new flag in place.
+    ///
+    /// # Safety
+    ///
+    /// No app's thread exists, and no reference from [`Stop::flag`] is in use.
+    unsafe fn renew(&self) {
+        // SAFETY: the caller's.
+        unsafe { *self.0.get() = StopFlag::new() }
+    }
+}
+
+static STOP: Stop = Stop(UnsafeCell::new(StopFlag::new()));
+
+/// The app begins something of its own: the limit counts from now.
+fn turn_starts() {
+    let turn = main_load::with(Turn::start);
+    TURN.lock(|t| t.set(Some(turn)));
+}
+
+/// The app waits, or has ended.
+fn turn_ends() {
+    TURN.lock(|t| t.set(None));
+}
+
+/// Whether the app has been at one thing for too long.
+fn overdue() -> bool {
+    let turn = TURN.lock(Cell::get);
+    turn.is_some_and(|t| main_load::with(|meter, now| t.overdue(meter, now)))
+}
+
+/// Hands an event to the app.
+pub(super) fn send(ev: Event) {
+    EVENTS.lock(|q| q.borrow_mut().push(ev));
+}
+
+/// The app's next picture, if it asks to show one.
+pub(super) fn take_request() -> Option<Request> {
+    REQUEST.try_take()
+}
+
+/// Answers a request: the pixels sent, `None` for a failure. Nobody reads the picture any more.
+pub(super) fn answer(request: &Request, sent: Option<u32>) {
+    let sent = sent.map_or(-1, |n| i32::try_from(n).unwrap_or(i32::MAX));
+    SENT.store(sent, Ordering::Relaxed);
+    SERVED.store(request.id, Ordering::Release);
+}
+
+// --- the app's thread --------------------------------------------------------------------------------------
+
+/// The device, as the app's thread sees it. Nothing here allocates, takes a lock outside a critical
+/// section or can panic.
+struct Device;
+
+impl Device {
+    fn next(&mut self, until_ms: Option<u64>) -> Wait {
+        loop {
+            if STOP.flag().is_set() {
+                return Wait::Stop;
+            }
+            if let Some(ev) = EVENTS.lock(|q| q.borrow_mut().pop()) {
+                return Wait::Event(ev);
+            }
+            let left = match until_ms.map(|t| t.saturating_sub(self.now_ms())) {
+                Some(0) => return Wait::Due,
+                Some(ms) => ms.min(WAIT_STEP_MS),
+                None => WAIT_STEP_MS,
+            };
+            esp_radio_rtos_driver::usleep(left as u32 * 1000);
+        }
+    }
+}
+
+impl Host for Device {
+    fn now_ms(&self) -> u64 {
+        Instant::now().as_millis()
+    }
+
+    /// `main.lua` or a handler begins.
+    fn callback_start(&mut self) {
+        turn_starts();
+    }
+
+    fn log(&mut self, text: &[u8]) {
+        OUTPUT.lock(|o| o.borrow_mut().push(text));
+    }
+
+    fn wait(&mut self, until_ms: Option<u64>) -> Wait {
+        turn_ends();
+        let what = self.next(until_ms);
+        // The runtime works on: it may collect garbage or send the picture.
+        self.callback_start();
+        what
+    }
+
+    fn text(&mut self, pic: &mut [u8], x: i32, y: i32, s: &str, color: u16) -> Option<Region> {
+        let r = em_ui::app::app_page::draw_app_text(pic, x, y, s, color)?;
+        Region::clip(r.x.into(), r.y.into(), r.w.into(), r.h.into())
+    }
+
+    fn present(&mut self, _: &[u8], full: bool, changed: &Changed) -> Result<u32, PresentErr> {
+        let id = ASKED.load(Ordering::Relaxed).wrapping_add(1);
+        ASKED.store(id, Ordering::Relaxed);
+        REQUEST.signal(Request {
+            id,
+            full,
+            changed: changed.clone(),
+        });
+        WAKE.signal(());
+        // There is no time limit: the UI task reads the picture until it answers. After a stop it
+        // may still be reading, but nothing draws then.
+        loop {
+            if STOP.flag().is_set() {
+                return Err(PresentErr::Stopped);
+            }
+            if SERVED.load(Ordering::Acquire) == id {
+                return u32::try_from(SENT.load(Ordering::Relaxed)).map_err(|_| PresentErr::Screen);
+            }
+            esp_radio_rtos_driver::usleep(PRESENT_STEP_US);
+        }
+    }
+}
+
+/// The app's thread. Its own frame stays small, which [`END_GAP`] counts on: everything large is in
+/// functions of their own.
+extern "C" fn app_thread(_: *mut c_void) {
+    let here = 0u32;
+    // The stack is `STACK` bytes and this frame is at its top, so this is above its end and above
+    // the guard word there.
+    let low = ((&raw const here).addr() - STACK + END_GAP).next_multiple_of(4);
+    // SAFETY: `low` is in this thread's stack.
+    unsafe { paint_stack(low) };
+    STACK_LOW.store(low, Ordering::Release);
+    run_job(low);
+    // The UI task deletes the thread.
+    loop {
+        esp_radio_rtos_driver::usleep(1_000_000);
+    }
+}
+
+/// Fills the free part of the stack this runs on with [`PAINT`], from `low` upwards.
+///
+/// # Safety
+///
+/// `low` is a word-aligned address in the stack of the thread that calls this.
+#[inline(never)]
+unsafe fn paint_stack(low: usize) {
+    let here = 0u32;
+    // Below this function's frame, which is a few words, and what an interrupt may push meanwhile
+    // is gone again before the loop goes on.
+    let end = (&raw const here).addr() - 512;
+    let mut at = low;
+    while at < end {
+        // SAFETY: between the caller's `low` and this frame there is only free stack. Aligned.
+        unsafe { (at as *mut u32).write_volatile(PAINT) };
+        at += 4;
+    }
+}
+
+/// Runs the app that is waiting in [`JOB`], on a stack whose usable part begins at `low`.
+#[inline(never)]
+fn run_job(low: usize) {
+    let Some(Job { app, picture }) = JOB.lock(|j| j.borrow_mut().take()) else {
+        return;
+    };
+    let limits = StackLimits {
+        soft: low + SOFT_MARGIN,
+        hard: low + HARD_MARGIN,
+    };
+    let end = app.run(&mut Device, Some(picture), limits, STOP.flag(), None);
+    turn_ends();
+    END.signal(end);
+    WAKE.signal(());
+}
+
+/// The app's thread, as its owner sees it.
+struct Thread(esp_radio_rtos_driver::ThreadPtr);
+
+impl Thread {
+    /// Creates it out of the reserve. `None` when the reserve is not complete.
+    fn create() -> Option<Self> {
+        MEMORY.lock(|m| {
+            let mut m = m.borrow_mut();
+            if !m.reserve.take() {
+                return None;
+            }
+            m.reserve.free();
+            // SAFETY: the entry point ignores its parameter; what it needs is in statics. Its
+            // memory was just freed in this critical section, so the allocations, which would panic
+            // otherwise, succeed.
+            Some(Self(unsafe {
+                esp_radio_rtos_driver::task_create(
+                    "app",
+                    app_thread,
+                    null_mut(),
+                    APP_PRIO,
+                    Some(0),
+                    STACK,
+                )
+            }))
+        })
+    }
+
+    /// The least stack that was ever free, bytes.
+    fn stack_left(&self) -> Option<usize> {
+        let low = STACK_LOW.load(Ordering::Acquire);
+        if low == 0 {
+            return None;
+        }
+        let words = (STACK - END_GAP) / 4;
+        let free = (0..words)
+            // SAFETY: the painted part of a stack that exists as long as `self`: from `low` up to
+            // the frames that are in use, which end the count. Aligned words, only read, while the
+            // thread stands still.
+            .take_while(|i| unsafe { ((low + 4 * i) as *const u32).read_volatile() } == PAINT)
+            .count();
+        Some(free * 4)
+    }
+
+    /// Deletes it, wherever it is, and fills the reserve again. Whether it is really gone.
+    fn delete(self) -> bool {
+        MEMORY.lock(|m| {
+            let before = internal_free();
+            // SAFETY: a thread this owner created and nobody has deleted. It is not running: this
+            // is the main thread, on the same core, and the other core is never started. It owns
+            // nothing of the firmware (see the module documentation), and it is not in a critical
+            // section, as it would not have been interrupted there. esp-rtos frees it here and now.
+            unsafe { esp_radio_rtos_driver::schedule_task_deletion(Some(self.0)) };
+            let gone = internal_free() >= before + STACK_BLOCK;
+            m.borrow_mut().reserve.take();
+            gone
+        })
+    }
+}
+
+/// Free internal memory, bytes.
+pub fn internal_free() -> usize {
+    esp_alloc::HEAP.free_caps(MemoryCapability::Internal.into())
+}
+
+// --- a session ------------------------------------------------------------------------------------------------
+
+/// The app's memory in the PSRAM.
+struct Space {
+    /// Its block. Only the app uses it.
+    _block: Block,
+    /// Its picture. The app draws into it; the UI task reads it while the app waits for that.
+    picture: Block,
+}
+
+/// An app that runs, or has ended and is not closed yet. Belongs to the UI task.
+pub struct Session {
+    /// The app's name, made plain.
+    pub name: heapless::String<32>,
+    /// The user has allowed it the screen.
+    pub(super) may_draw: bool,
+    thread: Thread,
+    /// Dropped only in [`Session::close`], once the thread is gone. A session that is lost
+    /// otherwise loses the memory with it: the thread may still use it.
+    space: ManuallyDrop<Space>,
+    lines: Lines,
+}
+
+impl Session {
+    /// Opens an app: its `main.lua` starts at once. On the main thread, with no other session.
+    ///
+    /// # Errors
+    ///
+    /// See [`OpenErr`]. Everything is given back then.
+    pub fn open(request: OpenRequest) -> Result<Self, OpenErr> {
+        if !MEMORY.lock(|m| m.borrow_mut().gate.app_open()) {
+            return Err(OpenErr::WifiOn);
+        }
+        let made = Self::make(request);
+        if made.is_err() {
+            app_closed();
+        }
+        made
+    }
+
+    fn make(request: OpenRequest) -> Result<Self, OpenErr> {
+        let size = match usize::from(request.block_kib) * 1024 {
+            0 => DEFAULT_BLOCK,
+            n => n.min(MAX_BLOCK),
+        };
+        let block = Block::for_app(size).ok_or(OpenErr::NoMemory)?;
+        let picture = Block::for_app(gfx::BYTES).ok_or(OpenErr::NoMemory)?;
+        let sources: Vec<Source> = request
+            .files
+            .iter()
+            .map(|(name, text)| Source { name, text })
+            .collect();
+        // SAFETY: the block's memory, zeroed and aligned to 16. Only the app uses it from here on,
+        // and it is freed after the app is gone: here, if this function fails, or in `close`.
+        let cells: &'static mut [u64] =
+            unsafe { core::slice::from_raw_parts_mut(block.ptr.cast().as_ptr(), size / 8) };
+        let mut seed = [0; 4];
+        crate::RNG.rng().fill_bytes(&mut seed);
+        let app = App::load(cells, &sources, u32::from_le_bytes(seed))
+            .map_err(OpenErr::Load)?
+            .allow(request.permissions);
+        // SAFETY: `gfx::BYTES` zeroed bytes that live as long as the block (see above). Besides the
+        // app only `Session::picture` reads them, while the app waits in `present`.
+        let picture_ptr = unsafe { Picture::new(picture.ptr) };
+
+        // SAFETY: there is no other session, so no app's thread, and the references to the flag on
+        // this thread are used up at once.
+        unsafe { STOP.renew() };
+        forget_queues();
+        OUTPUT.lock(|o| *o.borrow_mut() = LogRing::new());
+        END.reset();
+        HELD.store(false, Ordering::Release);
+        STACK_LOW.store(0, Ordering::Release);
+        turn_starts();
+        JOB.lock(|j| {
+            *j.borrow_mut() = Some(Job {
+                app,
+                picture: picture_ptr,
+            });
+        });
+        // Everything on this thread above the app: this is the main thread.
+        esp_rtos::CurrentThreadHandle::get().set_priority(MAIN_PRIO);
+        let Some(thread) = Thread::create() else {
+            // Before the blocks it points into.
+            JOB.lock(|j| *j.borrow_mut() = None);
+            return Err(OpenErr::NoMemory);
+        };
+        Ok(Self {
+            name: plain_name(&request.name),
+            may_draw: request.permissions.fullscreen,
+            thread,
+            space: ManuallyDrop::new(Space {
+                _block: block,
+                picture,
+            }),
+            lines: Lines::default(),
+        })
+    }
+
+    /// Why the app has to be closed, if it has to. The UI task asks before it does anything else for
+    /// the app.
+    pub(super) fn over(&self) -> Option<Why> {
+        if END.signaled() {
+            Some(Why::Ended)
+        } else if HELD.load(Ordering::Acquire) {
+            Some(Why::Held)
+        } else if memory().0 == State::Closing {
+            Some(Why::Wifi)
+        } else if overdue() {
+            Some(Why::TimeLimit)
+        } else {
+            None
+        }
+    }
+
+    /// The app's picture, while it waits for the answer to `_request`.
+    pub(super) fn picture<'a>(&'a self, _request: &'a Request) -> &'a [u8] {
+        // SAFETY: `gfx::BYTES` bytes, written before they were handed out and freed in `close`,
+        // which needs the session. The app does not draw before the request is answered, and a
+        // caller answers only when it is done with the picture.
+        unsafe { core::slice::from_raw_parts(self.space.picture.ptr.as_ptr(), gfx::BYTES) }
+    }
+
+    /// Moves at most `max` bytes of the app's output to the log.
+    pub(super) fn drain(&mut self, max: usize) {
+        drain(&mut self.lines, max);
+    }
+
+    /// Stops the app and gives its memory back.
+    pub async fn close(self, why: Why) -> Closed {
+        STOP.flag().set();
+        let end = with_timeout(Duration::from_millis(GRACE_MS), END.wait())
+            .await
+            .ok();
+        self.delete(why, end)
+    }
+
+    /// Deletes the app's thread where it is, without telling the app: what [`Session::close`] does
+    /// with one that does not end.
+    #[cfg(feature = "lua-bench")]
+    pub(super) fn kill(self) -> Closed {
+        self.delete(Why::Held, None)
+    }
+
+    fn delete(self, why: Why, end: Option<End>) -> Closed {
+        let Self {
+            name,
+            may_draw: _,
+            thread,
+            mut space,
+            mut lines,
+        } = self;
+        let stack_left = thread.stack_left();
+        let gone = thread.delete();
+        // It may have ended just before.
+        let end = end.or_else(|| END.try_take());
+        // An app whose thread never ran points into the block too.
+        JOB.lock(|j| *j.borrow_mut() = None);
+        forget_queues();
+        // Not before: an app that prints without end would never let this finish.
+        drain(&mut lines, LOG);
+        lines.flush(|line| info!("app| {line}"));
+        if !gone {
+            // It may still run, in memory that the WiFi or the next app would get.
+            error!("apps: a thread was not deleted; restarting");
+            crate::chip::boot::reboot();
+        }
+        // SAFETY: `space` is not used again, and the app that used it is gone with its thread.
+        unsafe { ManuallyDrop::drop(&mut space) };
+        app_closed();
+        let forced = end.is_none();
+        info!("apps: \"{name}\" closed ({why:?}, thread deleted while it ran: {forced})");
+        Closed {
+            end,
+            forced,
+            stack_left,
+        }
+    }
+}
+
+/// Clears what is on its way between the app and the UI task. There is no app's thread.
+fn forget_queues() {
+    REQUEST.reset();
+    EVENTS.lock(|q| q.borrow_mut().clear());
+}
+
+/// Moves at most `max` bytes of the app's output to the log.
+fn drain(lines: &mut Lines, max: usize) {
+    // What was lost came before all that is left.
+    let lost = OUTPUT.lock(|o| o.borrow_mut().take_lost());
+    if lost > 0 {
+        lines.flush(|line| info!("app| {line}"));
+        info!("apps: {lost} bytes of output lost");
+    }
+    let mut buf = [0; 64];
+    let mut left = max;
+    while left > 0 {
+        let part = left.min(buf.len());
+        let n = OUTPUT.lock(|o| o.borrow_mut().pop(&mut buf[..part]));
+        if n == 0 {
+            break;
+        }
+        left -= n;
+        for &b in &buf[..n] {
+            lines.push(b, |line| info!("app| {line}"));
+        }
+    }
+}
