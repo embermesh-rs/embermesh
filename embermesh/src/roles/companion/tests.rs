@@ -330,6 +330,23 @@ fn capped_board_keeps_zephcore_companion_power_limits() {
     );
 }
 
+/// A node upgraded in place onto a board whose PA is damaged above 19 dBm (the B&Q Station G2):
+/// the 22 dBm another firmware stored never reaches the radio.
+#[test]
+fn a_stored_power_above_the_board_cap_never_reaches_the_radio() {
+    let build = BuildDefaults {
+        tx_power_dbm: 7,
+        max_tx_power_dbm: Some(19),
+        ..BuildDefaults::default()
+    };
+    let mut p = NodePrefs::companion(&BuildDefaults::default());
+    assert_eq!(p.tx_power_dbm, 22);
+    p.v_contact_enabled = 0;
+    let (n, _) = Node::boot_with(12, store_with(&p), 0, &cfg_with(build));
+    assert_eq!(n.rig.radio.tx_dbm, Some(19));
+    assert_eq!(n.role.prefs().tx_power_dbm, 19);
+}
+
 #[test]
 fn nothing_is_sent_without_a_client() {
     let (mut n, _) = Node::boot_on(3, Store::new(), 0);

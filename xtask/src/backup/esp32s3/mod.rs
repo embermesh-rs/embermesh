@@ -129,9 +129,16 @@ fn target_refusal(l: &Layout, size: u32, mac: &[u8; 6], info: &ChipInfo) -> Opti
                 || "none of the Heltec boards".to_owned(),
                 |b| format!("a {b}"),
             );
+            // A chip with no PSRAM is a Heltec V3's or a T-Beam Supreme's: the eFuse cannot
+            // tell them apart.
+            let twin = if found == em_flashrules::EmbeddedPsram::Absent {
+                " (a lilygo-tbeam-supreme has the same chip as a heltec-v3)"
+            } else {
+                ""
+            };
             Some(format!(
                 "the chip reports {} in its eFuse, but a {} has {}: this looks like {like}, not \
-                 a {}. Nothing was written",
+                 a {}{twin}. Nothing was written",
                 found.label(),
                 l.board,
                 expected.label(),
@@ -790,6 +797,8 @@ fn bin_prefix(board: Board) -> &'static str {
         Board::HeltecV4 => "heltec_v4",
         Board::HeltecV4R8 => "heltec_v4r8",
         Board::LilygoTbeam1w => "lilygo_tbeam_1w",
+        Board::StationG2 => "station_g2",
+        Board::LilygoTbeamSupreme => "lilygo_tbeam_supreme",
         _ => "",
     }
 }
@@ -1867,7 +1876,8 @@ mod tests {
     use super::*;
     use crate::backup::args;
     use crate::backup::layout::{
-        HELTEC_V3, HELTEC_V4, HELTEC_V4R8, LILYGO_TDECK, RAK3112, XIAO_S3,
+        HELTEC_V3, HELTEC_V4, HELTEC_V4R8, LILYGO_TBEAM_1W, LILYGO_TBEAM_SUPREME, LILYGO_TDECK,
+        RAK3112, STATION_G2, XIAO_S3,
     };
     use crate::backup::manifest::{board_text_from, make_manifest, verify_manifest};
     use crate::backup::safety::cleanup_under;
@@ -2515,7 +2525,7 @@ mod tests {
         // fills its flash, the XIAO's stops at 4 MB.
         let (s0, s1) = if window(l, "full.bin").unwrap().1 > 0x80_0000 {
             ((0x10000, 0x7C_6000), (0x7E_0000, 0x7B_C000))
-        } else if l.board == Board::HeltecV3 {
+        } else if matches!(l.board, Board::HeltecV3 | Board::LilygoTbeamSupreme) {
             ((0x10000, 0x3C_6000), (0x3E_0000, 0x3B_C000))
         } else {
             ((0x10000, 0x1C_6000), (0x1E_0000, 0x1B_C000))
@@ -3107,10 +3117,11 @@ mod tests {
         // two 8 MB boards (the XIAO and the V3) each have their own, and neither is the other's.
         let names = |l: &Layout| other_boards_of_table(l, &our_table(l));
         assert_eq!(names(&XIAO_S3), []);
-        assert_eq!(names(&HELTEC_V3), []);
+        // The T-Beam Supreme has the V3's table.
+        assert_eq!(names(&HELTEC_V3), [Board::LilygoTbeamSupreme]);
         assert_eq!(
             other_boards_of_table(&XIAO_S3, &our_table(&HELTEC_V3)),
-            [Board::HeltecV3]
+            [Board::HeltecV3, Board::LilygoTbeamSupreme]
         );
         assert_eq!(
             other_boards_of_table(&HELTEC_V3, &our_table(&XIAO_S3)),
@@ -3122,10 +3133,11 @@ mod tests {
                 Board::LilygoTdeck,
                 Board::HeltecV4,
                 Board::HeltecV4R8,
-                Board::LilygoTbeam1w
+                Board::LilygoTbeam1w,
+                Board::StationG2
             ]
         );
-        assert_eq!(names(&HELTEC_V4).len(), 4);
+        assert_eq!(names(&HELTEC_V4).len(), 5);
         // A 16 MB table on an 8 MB board's layout names no board, nor does a foreign table.
         assert_eq!(other_boards_of_table(&XIAO_S3, &our_table(&RAK3112)), []);
         assert_eq!(other_boards_of_table(&XIAO_S3, &[0xFF; 0x1000]), []);
@@ -3875,6 +3887,83 @@ mod tests {
         check_label(&XIAO_S3, &f.rig.flash(), &MAC).unwrap();
     }
 
+    /// The T-Beam Supreme and the Heltec V3 share the flash size, the partition table and the
+    /// eFuse PSRAM reading. On a node of ours the marker alone tells them apart, both ways, with
+    /// or without a backup.
+    #[test]
+    fn the_supreme_and_the_v3_refuse_each_others_marked_nodes() {
+        for (l, project, elf, marker, other) in [
+            (
+                &LILYGO_TBEAM_SUPREME,
+                "embermesh-hv3-repeater",
+                "lilygo_tbeam_supreme_repeater.elf",
+                "hv3",
+                "heltec-v3",
+            ),
+            (
+                &HELTEC_V3,
+                "embermesh-tbeams3-repeater",
+                "heltec_v3_repeater.elf",
+                "tbeams3",
+                "lilygo-tbeam-supreme",
+            ),
+        ] {
+            let f = rig_on_table(&format!("twin-{marker}"), l, l, project, elf, V3_CSV);
+            f.rig.sim.state().info.psram = Some(em_flashrules::EmbeddedPsram::Absent);
+            let dir = f.rig.dir("any-backup");
+            fs::create_dir_all(&dir).unwrap();
+            for backup in [None, Some(dir.as_path())] {
+                let e = err(f.run(&FlashOpts {
+                    backup,
+                    ..FlashOpts::default()
+                }));
+                assert!(e.contains(&format!("marked for `{marker}`")), "{e}");
+                f.rig.no_writes();
+            }
+            let e = err(check_label(l, &f.rig.flash(), &MAC));
+            assert!(e.contains(&format!("read it as `{other}`")), "{e}");
+        }
+    }
+
+    /// The Station G2 has the RAK3112's table: a node marked for it takes no other board's
+    /// image, and a G2 image onto an unmarked node of ours needs a backup first.
+    #[test]
+    fn the_station_g2_is_told_from_the_other_16_mb_boards() {
+        let csv = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions/rak3112.csv"),
+        )
+        .unwrap();
+        for (l, elf) in [
+            (&RAK3112, "rak3112_repeater.elf"),
+            (&LILYGO_TBEAM_1W, "lilygo_tbeam_1w_repeater.elf"),
+        ] {
+            let f = rig_on_table(
+                &format!("{}-on-g2", l.board),
+                l,
+                l,
+                "embermesh-g2-repeater",
+                elf,
+                &csv,
+            );
+            f.rig.sim.state().info.psram = None;
+            let e = err(f.run(&FlashOpts::default()));
+            assert!(e.contains("marked for `g2`"), "{e}");
+            f.rig.no_writes();
+        }
+        let f = rig_on_table(
+            "g2-on-unmarked",
+            &STATION_G2,
+            &STATION_G2,
+            "embermesh-repeater",
+            "station_g2_repeater.elf",
+            &csv,
+        );
+        f.rig.sim.state().info.psram = None;
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("--backup"), "{e}");
+        f.rig.no_writes();
+    }
+
     /// A V3 flashed from a build that still used the XIAO's table (its app marked for the V3)
     /// backs up as a V3, and a V3 image onto it is a foreign-layout flash: it needs a backup.
     #[test]
@@ -3932,6 +4021,10 @@ mod tests {
         f.rig.sim.state().info.psram = Some(em_flashrules::EmbeddedPsram::Absent);
         let e = err(f.run(&FlashOpts::default()));
         assert!(e.contains("looks like a heltec-v3"), "{e}");
+        assert!(
+            e.contains("a lilygo-tbeam-supreme has the same chip"),
+            "{e}"
+        );
         assert_eq!(f.rig.sim.calls(), [Call::BoardInfo]);
     }
 

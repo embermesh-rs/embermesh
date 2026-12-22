@@ -47,7 +47,9 @@ ESP32-S3; the RAK3112 ones too, marked Untested (see
 | Heltec WiFi LoRa 32 V3 | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested; its USB port is a CP2102 bridge: `cargo xtask` needs `--port` besides `--serial` |
 | Heltec WiFi LoRa 32 V4 | ESP32-S3 | SX1262 + PA/LNA | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
 | Heltec WiFi LoRa 32 V4-R8 | ESP32-S3 | SX1262 + KCT8103L PA/LNA | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
-| LilyGo T-Beam 1W | ESP32-S3 | SX1262 + 1 W PA, PA fan | companion, repeater, room server, sensor, KISS, observer, and repeater and room server with the MQTT uplink | Released, marked Untested (not tested on hardware yet; expect bugs) |
+| LilyGo T-Beam 1W | ESP32-S3 | SX1262 + 1 W PA, PA fan | companion, repeater, room server, sensor, KISS, observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB |
+| B&Q Station G2 | ESP32-S3 | SX1262 + PA | companion, repeater, room server, sensor, KISS, observer, and repeater and room server with the MQTT uplink | Released, marked Untested (not tested on hardware yet; expect bugs) |
+| LilyGo T-Beam Supreme (SX1262 only) | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (not tested on hardware yet; expect bugs) |
 
 The RAK4631 images read WisBlock environment sensors: a RAK1901 (SHTC3: temperature, humidity) and
 a RAK1906 (BME680: temperature, humidity, pressure, altitude, gas resistance), as telemetry for
@@ -84,11 +86,22 @@ at 22 dBm (about 28 dBm out). Do not put a V4 image on a V4-R8 or the reverse. S
 [docs/flashing.md](docs/flashing.md#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port) and
 [docs/differences.md](docs/differences.md#boards).
 
-The LilyGo T-Beam 1W runs headless, without the GPS. Its PA fan follows the PA's thermistor and runs
-for a transmission only when the PA is already warm (`get fan`, `set fan`). A new node starts at
+The LilyGo T-Beam 1W is tested on hardware as a companion; its other roles, running from a battery
+and the fan under a long, hot transmission are not confirmed. It runs headless, without the GPS. Its
+PA fan follows the PA's thermistor and runs for a transmission only when the PA is already warm
+(`get fan`, `set fan`). A new node starts at
 10 dBm and `set tx` stops at 22 dBm (about 32 dBm out). See
 [docs/flashing.md](docs/flashing.md#lilygo-t-beam-1w) and
 [docs/differences.md](docs/differences.md#boards).
+
+The B&Q Station G2 runs headless, without the GPS or a battery reading. Its PA runs only from a
+15 V USB-C PD source or a 9 to 19 V supply, according to resellers. A new node starts at 7 and
+`set tx` stops at 19; this is the radio's drive level, not the antenna power (about 27 and 35 dBm
+out). Always connect an antenna. See [docs/flashing.md](docs/flashing.md#bq-station-g2).
+
+The LilyGo T-Beam Supreme is supported with the SX1262 only, not the LR1121. It runs without its
+screen, GPS, SD card and sensors. It has no companion WiFi and no uplink images. See
+[docs/flashing.md](docs/flashing.md#lilygo-t-beam-supreme).
 
 The nRF54L15 and ESP32-S3 ports are the newest. Back up the node before you flash it, and read the
 status note in [docs/flashing.md](docs/flashing.md#xiao-nrf54l15-swd) and the

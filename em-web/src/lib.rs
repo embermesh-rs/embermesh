@@ -26,7 +26,7 @@ use em_backup::otafix::{Pinned, otafix_after_check, otafix_check};
 use em_flashrules::{
     AppBoard, BoardGate, Chip, Code, Confirm, EmbeddedPsram, Finding, Format, NodeFacts,
     PsramCheck, Step, TableKind, Verdict, check, esp_app_board, esp_board_gate, esp_psram_check,
-    esp_release_layout, esp_table_kind,
+    esp_release_layout, esp_table_kind, psram_twin,
 };
 use em_maint::Receiver;
 use em_maint::args::Info;
@@ -110,12 +110,12 @@ export type EspAppBoard =
   | { kind: "marked"; alias: string; board: string };
 /** The board gate for an image onto a node whose table is ours: go on, go on only with a current backup of the node, or the refusal code. */
 export type EspBoardGate = "pass" | "needs-backup" | "E_ESP_OTHER_BOARD";
-/** The chip's embedded PSRAM against the board's. */
+/** The chip's embedded PSRAM against the board's. In a contradiction, `alsoLooksLike` is a second board with the same chip as `looksLike`, which the eFuse cannot tell apart; name both. */
 export type EspPsramCheck =
   | { kind: "notChecked" }
   | { kind: "match"; found: string }
   | { kind: "unread"; expected: string }
-  | { kind: "contradiction"; expected: string; found: string; looksLike: string | null };
+  | { kind: "contradiction"; expected: string; found: string; looksLike: string | null; alsoLooksLike: string | null };
 export interface EspReleaseLayout {
   boot: Region;
   appSlot: Region;
@@ -224,11 +224,13 @@ pub const BOARD_STATUS: &[(&str, &str)] = &[
     ("heltec-v4", "untested"),
     ("heltec-v4r8", "untested"),
     ("seeed-t1000e", "released"),
-    ("lilygo-tbeam-1w", "untested"),
+    ("lilygo-tbeam-1w", "released"),
     ("seeed-sensecap-solar", "untested"),
     ("heltec-t114", "untested"),
     ("seeed-wio-tracker-l1", "untested"),
     ("rak-wismesh-tag", "untested"),
+    ("station-g2", "untested"),
+    ("lilygo-tbeam-supreme", "untested"),
 ];
 
 /// How a board's USB port reaches its chip, and what else the flasher may check about it.
@@ -262,6 +264,10 @@ pub fn board_usb(name: &str) -> BoardUsb {
         // ESP32-S3-WROOM-1 N16R8 (an ESP32-S3R8): 8 MB octal PSRAM. EmberMesh runs the chip's
         // own USB-Serial-JTAG; stock MeshCore shows another product on the same port.
         "lilygo-tbeam-1w" => (Some("usb-serial-jtag"), JTAG, Some(8 * MIB)),
+        // ESP32-S3-WROOM-1 N16R8: 8 MB octal PSRAM.
+        "station-g2" => (Some("usb-serial-jtag"), JTAG, Some(8 * MIB)),
+        // ESP32-S3FN8: no embedded PSRAM (its 8 MB PSRAM is external).
+        "lilygo-tbeam-supreme" => (Some("usb-serial-jtag"), JTAG, Some(0)),
         // The RAK3112's PSRAM is not confirmed: not declared, not checked.
         "rak3112" => (Some("usb-serial-jtag"), JTAG, None),
         _ => (None, &[][..], None),
@@ -603,6 +609,11 @@ pub fn esp_psram_check_js(
                 &o,
                 "looksLike",
                 looks_like.map_or(JsValue::NULL, JsValue::from_str),
+            );
+            set(
+                &o,
+                "alsoLooksLike",
+                psram_twin(found).map_or(JsValue::NULL, JsValue::from_str),
             );
         }
     }
@@ -1279,6 +1290,17 @@ mod tests {
                 Some(8 << 20)
             )
         );
+        for (name, psram) in [("station-g2", 8 << 20), ("lilygo-tbeam-supreme", 0)] {
+            let u = board_usb(name);
+            assert_eq!(
+                (u.kind, u.ids, u.embedded_psram),
+                (
+                    Some("usb-serial-jtag"),
+                    &[(0x303A, 0x1001)][..],
+                    Some(psram)
+                )
+            );
+        }
         assert_eq!(board_usb("rak3112").kind, Some("usb-serial-jtag"));
         assert_eq!(board_usb("xiao-nrf52840").kind, None);
         assert_eq!(board_usb("nope"), board_usb("heltec-t1"));

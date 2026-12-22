@@ -45,7 +45,7 @@ boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (te
         rak3112, rak4631, lilygo-tdeck (tdeck), heltec-t096 (t096), heltec-v3 (hv3), heltec-v4 (hv4),
         heltec-v4r8 (hv4r8), seeed-t1000e (t1000e), lilygo-tbeam-1w (tbeam1w),
         seeed-sensecap-solar (solar-p1), heltec-t114 (t114), seeed-wio-tracker-l1 (wio-l1),
-        rak-wismesh-tag (wismesh-tag)
+        rak-wismesh-tag (wismesh-tag), station-g2 (g2), lilygo-tbeam-supreme (tbeams3)
 roles:  companion repeater room-server repeater-uplink room-server-uplink repeater-bridge-rs232
         repeater-bridge-espnow sensor kiss observer maint wipe bringup p256-selftest
 (room-uplink is a short name of room-server-uplink)
@@ -53,8 +53,9 @@ roles:  companion repeater room-server repeater-uplink room-server-uplink repeat
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15), and
 fw-esp/out/<bin>.{elf,bin} and <bin>-merged.bin (ESP32-S3; needs the Espressif toolchain, see
 docs/building.md). The xiao54lr images are for development and test, not released; the rak3112,
-lilygo-tdeck, heltec-v3, heltec-v4, heltec-v4r8, lilygo-tbeam-1w, seeed-sensecap-solar, heltec-t114,
-seeed-wio-tracker-l1 and rak-wismesh-tag images are released, marked untested.
+lilygo-tdeck, heltec-v3, heltec-v4, heltec-v4r8, seeed-sensecap-solar, heltec-t114,
+seeed-wio-tracker-l1, rak-wismesh-tag, station-g2 and lilygo-tbeam-supreme images are released,
+marked untested.
 ESP32-S3 companion, repeater, room-server, their -uplink images and observer builds also write fw-esp/out/<bin>.ota,
 an unsigned OTA package. EM_OTA_PUBKEY (64 hex digits) builds the OTA public key into the
 ESP32-S3 images (a release build); unset, they are dev builds that accept unsigned packages.
@@ -906,7 +907,9 @@ fn parse_foreign(
         | Board::HeltecV3
         | Board::HeltecV4
         | Board::HeltecV4R8
-        | Board::LilygoTbeam1w => {
+        | Board::LilygoTbeam1w
+        | Board::StationG2
+        | Board::LilygoTbeamSupreme => {
             mac_arg(&serial).map_err(|e| e.to_string())?;
         }
         Board::Xiao54 | Board::Xiao54Lr2021 => {

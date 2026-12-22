@@ -60,6 +60,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     // VEXT_EN is parked low for the whole run already.
     off_pins: &[],
     default_tx_dbm: None,
+    rx_boost_default: true,
     // 8 MB octal PSRAM on the module.
     psram: PsramKind::Octal8M,
     wired: WiredKind::UsbJtag,

@@ -176,8 +176,13 @@ pub const HELTEC_V4R8_FILES: &[FileSpec] = RAK3112_FILES;
 /// Files of the LilyGo T-Beam 1W (16 MB flash): the RAK3112's.
 pub const LILYGO_TBEAM_1W_FILES: &[FileSpec] = RAK3112_FILES;
 
+/// Files of the B&Q Station G2 (16 MB flash): the RAK3112's.
+pub const STATION_G2_FILES: &[FileSpec] = RAK3112_FILES;
+/// Files of the LilyGo T-Beam Supreme (8 MB flash): the Heltec V3's.
+pub const LILYGO_TBEAM_SUPREME_FILES: &[FileSpec] = HELTEC_V3_FILES;
+
 /// Every board, in the order of `xtask`'s `Board::ALL`.
-pub static LAYOUTS: [Layout; 20] = [
+pub static LAYOUTS: [Layout; 22] = [
     Layout {
         board: "xiao-nrf52840",
         chip: NRF52840,
@@ -278,6 +283,16 @@ pub static LAYOUTS: [Layout; 20] = [
         chip: NRF52840,
         files: WISMESH_TAG_FILES,
     },
+    Layout {
+        board: "station-g2",
+        chip: ESP32S3,
+        files: STATION_G2_FILES,
+    },
+    Layout {
+        board: "lilygo-tbeam-supreme",
+        chip: ESP32S3,
+        files: LILYGO_TBEAM_SUPREME_FILES,
+    },
 ];
 
 /// The layout of the board called `name`, if there is one.
@@ -376,12 +391,17 @@ mod tests {
                 .unwrap()
                 .size
         );
-        for b in ["heltec-v4", "heltec-v4r8", "lilygo-tbeam-1w"] {
+        for b in ["heltec-v4", "heltec-v4r8", "lilygo-tbeam-1w", "station-g2"] {
             assert_eq!(layout(b).unwrap().files, RAK3112_FILES, "{b}");
             assert_eq!(layout(b).unwrap().chip, ESP32S3, "{b}");
         }
         assert!(layout("hv3").is_none() && layout("hv4r8").is_none());
         assert!(layout("tbeam1w").is_none());
+        assert_eq!(
+            layout("lilygo-tbeam-supreme").unwrap().files,
+            HELTEC_V3_FILES
+        );
+        assert!(layout("g2").is_none() && layout("tbeams3").is_none());
     }
 
     #[test]

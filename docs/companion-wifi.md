@@ -7,9 +7,11 @@ when they have room, as with Bluetooth and USB together, except replies that car
 [Security](#security)).
 
 WiFi is part of the normal `xiao_esp32s3_companion` image. There is no separate image. It stays off
-until you set a network name (SSID). Only these ESP32-S3 companions have it: the XIAO ESP32-S3, and,
-marked Untested, the RAK3112 (`rak3112_companion`), the Heltec V4-R8 (`heltec_v4r8_companion`) and
-the LilyGo T-Beam 1W (`lilygo_tbeam_1w_companion`). No other board has a companion WiFi.
+until you set a network name (SSID). Only these ESP32-S3 companions have it: the XIAO ESP32-S3, the
+LilyGo T-Beam 1W (`lilygo_tbeam_1w_companion`), and, marked Untested, the RAK3112
+(`rak3112_companion`), the Heltec V4-R8 (`heltec_v4r8_companion`) and the B&Q Station G2
+(`station_g2_companion`).
+No other board has a companion WiFi.
 
 Read [Security](#security) before you turn it on.
 

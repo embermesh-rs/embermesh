@@ -22,6 +22,12 @@ mod heltec_pins;
 mod tbeam_pins;
 
 #[cfg(test)]
+mod g2_pins;
+
+#[cfg(test)]
+mod tbeam_supreme_pins;
+
+#[cfg(test)]
 mod partitions;
 
 #[cfg(test)]

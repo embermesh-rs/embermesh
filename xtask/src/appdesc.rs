@@ -165,11 +165,16 @@ mod tests {
                 "{}",
                 i.bin
             );
-            // A Heltec or T-Beam 1W image carries its board's marker and its node role (an
+            // A marked board's image carries its board's marker and its node role (an
             // uplink or bridge image the plain role's).
             let marked = matches!(
                 i.board,
-                Board::HeltecV3 | Board::HeltecV4 | Board::HeltecV4R8 | Board::LilygoTbeam1w
+                Board::HeltecV3
+                    | Board::HeltecV4
+                    | Board::HeltecV4R8
+                    | Board::LilygoTbeam1w
+                    | Board::StationG2
+                    | Board::LilygoTbeamSupreme
             );
             let alias = i.board.alias();
             if marked {
@@ -217,6 +222,14 @@ mod tests {
         assert_eq!(
             project_name(Board::LilygoTbeam1w, Role::RepeaterBridgeEspnow),
             "embermesh-tbeam1w-repeater"
+        );
+        assert_eq!(
+            project_name(Board::StationG2, Role::RoomServerUplink),
+            "embermesh-g2-room-server"
+        );
+        assert_eq!(
+            project_name(Board::LilygoTbeamSupreme, Role::RoomServer),
+            "embermesh-tbeams3-room-server"
         );
     }
 

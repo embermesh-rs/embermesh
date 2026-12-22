@@ -189,12 +189,14 @@ The app starts at address 0. Do not flash the `-dev` copies on a node you use: t
 `uart-companion`, `debug-awake`, `rtt` and `hang-test` (the `hang` and `panic` console commands), and the
 companion keeps its log records at the DEBUG level, for hardware testing (log over RTT: [`rtt.md`](rtt.md)).
 
-ESP32-S3 images (20, built last):
+ESP32-S3 images (built last; `cargo xtask list` shows them all):
 
 | Board | Images | Status |
 |---|---|---|
 | Seeed XIAO ESP32-S3 + Wio-SX1262 (8 MB) | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}`, `xiao_esp32s3_{repeater,room_server}_uplink`, `xiao_esp32s3_observer`, `xiao_esp32s3_repeater_bridge_{rs232,espnow}` | The release board. The observer and the `_uplink` images are released; the bridge images are not yet collected into releases. |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{companion,repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer`, `rak3112_repeater_bridge_{rs232,espnow}` | Released, marked Untested (not soaked yet; expect bugs; its bridge images are not yet collected into releases). The companion (BLE, the companion's WiFi and the OTA hotspot, as the XIAO's) is untested on hardware. |
+| B&Q Station G2 (16 MB) | `station_g2_{companion,repeater,room_server,sensor,kiss}`, `station_g2_{repeater,room_server}_uplink`, `station_g2_observer`, `station_g2_repeater_bridge_espnow` | Released, marked Untested (not tested on hardware). Its bridge image is not yet collected into releases. |
+| LilyGo T-Beam Supreme, SX1262 (8 MB) | `lilygo_tbeam_supreme_{companion,repeater,room_server,sensor,kiss,observer}` | Released, marked Untested (not tested on hardware). |
 | LilyGo T-Deck (16 MB, 8 MB PSRAM) | `lilygo_tdeck_companion` | Released, marked Untested. The companion with the on-device UI on the display, keyboard and trackball (feature `tdeck-ui`), and a WiFi station started on demand next to BLE with the on-device update controller (feature `handheld-hotspot`): a web upload page, a self-update from a URL, a Bluetooth upload and a live WPA2 hotspot for the upload page, opened on the device or by a local `start ota`. An update installs only by a decision on the device; see [ota.md](ota.md#lilygo-t-deck). Its size limit is its own smaller OTA slot (7920 KiB), not the XIAO's. |
 
 The T-Deck's display shares the SPI bus with the radio; the radio has priority. Its companion
@@ -318,7 +320,7 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask ota-keygen <dir>` | Make an OTA signing key in `<dir>` and print its public key. |
 
 Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `heltec-t096` (`t096`), `rak3401-1w` (`rak`), `rak4631` (no alias: `rak` is the RAK3401), `seeed-t1000e` (`t1000e`), `seeed-sensecap-solar` (`solar-p1`), `heltec-t114` (`t114`), `seeed-wio-tracker-l1` (`wio-l1`), `rak-wismesh-tag` (`wismesh-tag`), `lilygo-techo` (`techo`),
-`xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`, `lilygo-tdeck` (`tdeck`). Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), the bridge repeaters
+`xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`, `lilygo-tdeck` (`tdeck`), `lilygo-tbeam-1w` (`tbeam1w`), `station-g2` (`g2`), `lilygo-tbeam-supreme` (`tbeams3`). Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), the bridge repeaters
 `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow`
 (ESP32-S3 boards only), and the debug-only `bringup` and `p256-selftest`.
 

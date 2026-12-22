@@ -11,7 +11,7 @@ name: Release
 # that tag). Only -rc.<n> tags are accepted: a final release is a decision for a later change here.
 # Boards whose status is `untested` (Board::status in xtask/src/table.rs; `xtask list --json`: the
 # RAK3112, the LilyGo T-Deck, the Heltec WiFi LoRa 32 V3, V4 and V4-R8, the
-# LilyGo T-Beam 1W, the Seeed SenseCAP Solar Node P1, the Heltec T114, the Seeed Wio Tracker L1 and the RAK WisMesh Tag) are published too, marked Untested in the notes and
+# B&Q Station G2, the LilyGo T-Beam Supreme, the Seeed SenseCAP Solar Node P1, the Heltec T114, the Seeed Wio Tracker L1 and the RAK WisMesh Tag) are published too, marked Untested in the notes and
 # by the web flasher; `unreleased` boards (the AB Labs LR2021 carrier) never are.
 #
 # Signing keys. Two keys, both made offline with `cargo xtask ota-keygen <dir>` (the dir outside any
@@ -172,8 +172,9 @@ jobs:
     needs: check
     if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
-    # Forty-three images (XIAO ESP32-S3, RAK3112 and T-Beam 1W, eight roles each, the three Heltec
-    # WiFi LoRa 32 boards, six roles each, and the T-Deck companion).
+    # Fifty-seven images (XIAO ESP32-S3, RAK3112, T-Beam 1W and Station G2, eight roles each, the
+    # three Heltec WiFi LoRa 32 boards and the T-Beam Supreme, six roles each, and the T-Deck
+    # companion).
     timeout-minutes: 90
     permissions:
       contents: read
@@ -212,8 +213,9 @@ jobs:
       # The xtask that drives the build (the signer is built by its own job).
       - name: Build the xtask
         run: cargo build --locked -p xtask --release
-      # Only the images the release publishes: the XIAO ESP32-S3 and the untested RAK3112 and T-Beam
-      # 1W (not their `_bridge_` images) and the untested T-Deck companion. A size-gate WARN fails the build, as
+      # Only the images the release publishes: the XIAO ESP32-S3, the T-Beam 1W and the untested
+      # RAK3112 and Station G2 (not their `_bridge_` images), the untested Heltec and T-Beam Supreme
+      # images and the untested T-Deck companion. A size-gate WARN fails the build, as
       # in build.yml.
       - name: Build the published ESP32-S3 images with the release key
         env:
@@ -227,6 +229,11 @@ jobs:
             lilygo_tbeam_1w_companion lilygo_tbeam_1w_repeater lilygo_tbeam_1w_room_server
             lilygo_tbeam_1w_repeater_uplink lilygo_tbeam_1w_room_server_uplink lilygo_tbeam_1w_sensor
             lilygo_tbeam_1w_kiss lilygo_tbeam_1w_observer
+            station_g2_companion station_g2_repeater station_g2_room_server
+            station_g2_repeater_uplink station_g2_room_server_uplink station_g2_sensor
+            station_g2_kiss station_g2_observer
+            lilygo_tbeam_supreme_companion lilygo_tbeam_supreme_repeater lilygo_tbeam_supreme_room_server
+            lilygo_tbeam_supreme_sensor lilygo_tbeam_supreme_kiss lilygo_tbeam_supreme_observer
             heltec_v3_companion heltec_v3_repeater heltec_v3_room_server
             heltec_v3_sensor heltec_v3_kiss heltec_v3_observer
             heltec_v4_companion heltec_v4_repeater heltec_v4_room_server
@@ -243,7 +250,7 @@ jobs:
             echo "::error::xtask build all reported size-gate warnings"
             exit 1
           fi
-          for board in xiao_esp32s3 rak3112 lilygo_tbeam_1w; do
+          for board in xiao_esp32s3 rak3112 lilygo_tbeam_1w station_g2; do
             for role in companion repeater room_server repeater_uplink room_server_uplink sensor kiss observer; do
               test -s "fw-esp/out/${board}_${role}-merged.bin" || { echo "::error::missing ${board}_${role}-merged.bin"; exit 1; }
             done
@@ -251,7 +258,7 @@ jobs:
               test -s "fw-esp/out/${board}_${role}.ota" || { echo "::error::missing ${board}_${role}.ota"; exit 1; }
             done
           done
-          for board in heltec_v3 heltec_v4 heltec_v4r8; do
+          for board in heltec_v3 heltec_v4 heltec_v4r8 lilygo_tbeam_supreme; do
             for role in companion repeater room_server sensor kiss observer; do
               test -s "fw-esp/out/${board}_${role}-merged.bin" || { echo "::error::missing ${board}_${role}-merged.bin"; exit 1; }
             done
@@ -268,6 +275,7 @@ jobs:
         run: >-
           python3 -I .github/scripts/verify-esp-key.py "$EM_OTA_PUBKEY"
           fw-esp/out/xiao_esp32s3_*.bin fw-esp/out/rak3112_*.bin fw-esp/out/lilygo_tbeam_1w_*.bin
+          fw-esp/out/station_g2_*.bin fw-esp/out/lilygo_tbeam_supreme_*.bin
           fw-esp/out/heltec_v3_*.bin fw-esp/out/heltec_v4_*.bin fw-esp/out/heltec_v4r8_*.bin
           fw-esp/out/lilygo_tdeck_companion*.bin
       # The published ones only: the OTA packages (unsigned here) and the merged images.
@@ -281,6 +289,10 @@ jobs:
             embermesh/fw-esp/out/rak3112_*-merged.bin
             embermesh/fw-esp/out/lilygo_tbeam_1w_*.ota
             embermesh/fw-esp/out/lilygo_tbeam_1w_*-merged.bin
+            embermesh/fw-esp/out/station_g2_*.ota
+            embermesh/fw-esp/out/station_g2_*-merged.bin
+            embermesh/fw-esp/out/lilygo_tbeam_supreme_*.ota
+            embermesh/fw-esp/out/lilygo_tbeam_supreme_*-merged.bin
             embermesh/fw-esp/out/heltec_v3_*.ota
             embermesh/fw-esp/out/heltec_v3_*-merged.bin
             embermesh/fw-esp/out/heltec_v4_*.ota
@@ -334,6 +346,7 @@ jobs:
           ulimit -c 0
           printf '%s\n' "$EM_OTA_SIGNING_KEY" | env -u EM_OTA_SIGNING_KEY signer/xtask sign --key-stdin \
             images/xiao_esp32s3_*.ota images/rak3112_*.ota images/lilygo_tbeam_1w_*.ota \
+            images/station_g2_*.ota images/lilygo_tbeam_supreme_*.ota \
             images/heltec_v3_*.ota images/heltec_v4_*.ota images/heltec_v4r8_*.ota images/lilygo_tdeck_companion.ota
       - name: Every ESP32-S3 file carries the release key
         run: >-
@@ -341,6 +354,8 @@ jobs:
           images/xiao_esp32s3_*.ota images/xiao_esp32s3_*-merged.bin
           images/rak3112_*.ota images/rak3112_*-merged.bin
           images/lilygo_tbeam_1w_*.ota images/lilygo_tbeam_1w_*-merged.bin
+          images/station_g2_*.ota images/station_g2_*-merged.bin
+          images/lilygo_tbeam_supreme_*.ota images/lilygo_tbeam_supreme_*-merged.bin
           images/heltec_v3_*.ota images/heltec_v3_*-merged.bin
           images/heltec_v4_*.ota images/heltec_v4_*-merged.bin
           images/heltec_v4r8_*.ota images/heltec_v4r8_*-merged.bin
@@ -355,6 +370,10 @@ jobs:
             images/rak3112_*-merged.bin
             images/lilygo_tbeam_1w_*.ota
             images/lilygo_tbeam_1w_*-merged.bin
+            images/station_g2_*.ota
+            images/station_g2_*-merged.bin
+            images/lilygo_tbeam_supreme_*.ota
+            images/lilygo_tbeam_supreme_*-merged.bin
             images/heltec_v3_*.ota
             images/heltec_v3_*-merged.bin
             images/heltec_v4_*.ota

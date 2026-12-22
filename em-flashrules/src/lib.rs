@@ -42,7 +42,7 @@ pub use esp::{
 };
 pub use psram::{
     ESP32S3_EFUSE_BLOCK1_WORD4, ESP32S3_EFUSE_BLOCK1_WORD5, EmbeddedPsram, PsramCheck,
-    esp_psram_check, expected_psram, psram_board,
+    esp_psram_check, expected_psram, psram_board, psram_twin,
 };
 
 use alloc::format;
@@ -342,6 +342,36 @@ pub const BOARDS: &[BoardSpec] = &[
     },
     // The RAK WisMesh Tag: the RAK4631's layout (S140 6.1.1, app at 0x26000).
     nrf52("rak-wismesh-tag", "wismesh-tag", 0x2_6000),
+    // The B&Q Station G2: the RAK3112's 16 MB partition table, marked like the T-Deck's (another
+    // board's image drives its PA wrongly).
+    BoardSpec {
+        name: "station-g2",
+        alias: "g2",
+        chip: Chip::Esp32s3,
+        flash_size: 0x100_0000,
+        app: Region::new(0, 0x100_0000),
+        data: &[
+            Region::new(0xF9_C000, 0x4000),
+            Region::new(0xFA_0000, 0x6_0000),
+        ],
+        ext: None,
+        marker_prefix: Some("embermesh-g2-"),
+    },
+    // The LilyGo T-Beam Supreme: the Heltec V3's 8 MB partition table, and a marker of its own
+    // (the two chips read the same in the eFuse).
+    BoardSpec {
+        name: "lilygo-tbeam-supreme",
+        alias: "tbeams3",
+        chip: Chip::Esp32s3,
+        flash_size: 0x80_0000,
+        app: Region::new(0, 0x80_0000),
+        data: &[
+            Region::new(0x79_C000, 0x4000),
+            Region::new(0x7A_0000, 0x6_0000),
+        ],
+        ext: None,
+        marker_prefix: Some("embermesh-tbeams3-"),
+    },
 ];
 
 /// The board with canonical name or alias `name`.
@@ -942,7 +972,7 @@ mod tests {
                 assert!(d.end() <= u64::from(b.flash_size), "{}", b.name);
             }
         }
-        assert_eq!(BOARDS.len(), 20);
+        assert_eq!(BOARDS.len(), 22);
         for b in BOARDS {
             let want = matches!(
                 b.name,
@@ -965,6 +995,7 @@ mod tests {
             ("heltec-v4", "hv4", rak, "embermesh-hv4-"),
             ("heltec-v4r8", "hv4r8", rak, "embermesh-hv4r8-"),
             ("lilygo-tbeam-1w", "tbeam1w", rak, "embermesh-tbeam1w-"),
+            ("station-g2", "g2", rak, "embermesh-g2-"),
         ] {
             let b = board(name).unwrap();
             assert_eq!(board(alias), Some(b));
@@ -994,6 +1025,34 @@ mod tests {
         );
         // /lfs ends at the end of the V3's flash, as in ZephCore's V3 map.
         assert_eq!(v3.data[1].end(), u64::from(v3.flash_size));
+    }
+
+    /// The T-Beam Supreme has the Heltec V3's flash and windows: only its name and marker tell
+    /// the two apart.
+    #[test]
+    fn the_supreme_has_the_v3_layout_under_its_own_marker() {
+        let s = board("lilygo-tbeam-supreme").unwrap();
+        let v3 = board("hv3").unwrap();
+        assert_eq!(board("tbeams3"), Some(s));
+        assert_eq!(
+            (s.chip, s.flash_size, s.app, s.data, s.ext),
+            (v3.chip, v3.flash_size, v3.app, v3.data, v3.ext)
+        );
+        assert_eq!(s.marker_prefix, Some("embermesh-tbeams3-"));
+        assert_ne!(s.marker_prefix, v3.marker_prefix);
+    }
+
+    /// No alias is used twice (as a name or an alias), and no marker starts another board's.
+    #[test]
+    fn aliases_and_markers_do_not_clash() {
+        for a in BOARDS {
+            for b in BOARDS.iter().filter(|b| b.name != a.name) {
+                assert!(a.alias != b.alias && a.alias != b.name, "{}", a.alias);
+                if let (Some(x), Some(y)) = (a.marker_prefix, b.marker_prefix) {
+                    assert!(!y.starts_with(x), "{x} vs {y}");
+                }
+            }
+        }
     }
 
     #[test]
