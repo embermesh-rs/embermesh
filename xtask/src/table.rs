@@ -1072,7 +1072,9 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 884;
 /// Raised from 2099 to 2100 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 2,150,240 bytes keyed against 2,149,232 before (+1008).
-const ESP_TDECK_TARGET: u32 = 2100;
+/// Raised from 2100 to 2102 KiB for the pacing of the background card work (+1104) and the journal
+/// writes during the free-space count (+208): 2,151,552 bytes keyed against 2,150,240 before.
+const ESP_TDECK_TARGET: u32 = 2102;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration
