@@ -845,8 +845,9 @@ pub fn check_boot_info_js(
 }
 
 /// What to check before going on with `board` when the bootloader drive `info` describes may be
-/// another board's too; `null` when it is not. A warning only: [`check_boot_info_js`] makes the
-/// refusals. Throws `E_BOARD_UNKNOWN` for an unknown board.
+/// another board's too. `null` means that no warning is defined for this case, not that the identity
+/// is unique: the RAK3401 and the RAK4631 share a stock bootloader, and the RAK3401 gets `null`. A
+/// warning only: [`check_boot_info_js`] makes the refusals. Throws `E_BOARD_UNKNOWN` for an unknown board.
 #[wasm_bindgen(js_name = sharedBootloaderWarning, unchecked_return_type = "string | null")]
 pub fn shared_bootloader_warning_js(
     board: &str,

@@ -233,8 +233,9 @@ To make a board development and test only, add it to that exclusion. To release 
    board lists in `.github/workflows/release.yml` and `.github/workflows/build.yml`. Search for
    `heltec_t096` in `.github/` to find each one.
 4. Check the board's page in `em-web/src/board_page.rs` and its status in `em_web::BOARD_STATUS`.
-   That page is all the web flasher needs: it lives in the separate `embermesh-rs/flasher`
-   repository and reads every board from `em-web`. The `em-web` tests require a marker and a
+   An ESP32-S3 board also needs its USB and PSRAM entry in `board_usb` (`em-web/src/lib.rs`). That is
+   all the web flasher needs: it lives in the separate `embermesh-rs/flasher` repository and reads
+   every board from `em-web`. The `em-web` tests require a marker and a
    declared PSRAM for a new ESP32-S3 board, a `check` text when another one has its flash size and
    PSRAM, and a bootloader USB id that is not serial-only for an nRF52840 board.
 5. Update [flashing.md](../flashing.md), the board table in the README and
