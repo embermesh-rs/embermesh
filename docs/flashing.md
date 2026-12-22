@@ -24,7 +24,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Heltec WiFi LoRa 32 V3 | ESP32-S3 | `cargo xtask flash` over USB with `--serial` and `--port` (its USB port is a CP2102 bridge). Released, marked Untested | [Heltec V3](#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port) |
 | Heltec WiFi LoRa 32 V4 (V4.2 and V4.3) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
 | Heltec WiFi LoRa 32 V4-R8 | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
-| LilyGo T-Beam 1W | ESP32-S3 | `cargo xtask flash` over USB (the first time from another firmware: BOOT + RST into the ROM loader). Released, marked Untested | [T-Beam 1W](#lilygo-t-beam-1w) |
+| LilyGo T-Beam 1W | ESP32-S3 | `cargo xtask flash` over USB (the first time from another firmware: BOOT + RST into the ROM loader) | [T-Beam 1W](#lilygo-t-beam-1w) |
 | B&Q Station G2 | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Station G2](#bq-station-g2) |
 | LilyGo T-Beam Supreme (SX1262 version only) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [T-Beam Supreme](#lilygo-t-beam-supreme) |
 
@@ -881,7 +881,7 @@ Nothing needs a debug probe or a bootloader drive.
 - **LilyGo T-Beam 1W** (`lilygo-tbeam-1w`, alias `tbeam1w`; 16 MB flash, 8 MB octal PSRAM, the
   RAK3112's partition table) has the RAK3112's images: `companion` (BLE and the companion's WiFi),
   `repeater`, `room_server`, `sensor`, `kiss`, the two uplink images, the two bridge images and
-  `observer`. The repeater, room server and sensor have light sleep. Released, marked Untested. It
+  `observer`. The repeater, room server and sensor have light sleep. Released. It
   runs headless, without the GPS. See [its section](#lilygo-t-beam-1w).
 - **B&Q Station G2** (`station-g2`, alias `g2`; 16 MB flash, 8 MB octal PSRAM, the RAK3112's
   partition table) has `companion` (BLE and the companion's WiFi), `repeater`, `room_server`,
@@ -897,7 +897,7 @@ A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` f
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
 room server, their `_uplink` images and the observer (for [OTA updates](ota.md)). The bridge images
 are not in the releases: build them locally. The other ESP32-S3 boards' images are released too,
-marked Untested. To flash with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
+all but the LilyGo T-Beam 1W's marked Untested. To flash with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
 in `fw-esp/out/`.
 
 ### What you need
@@ -986,6 +986,10 @@ cargo xtask flash hv4 repeater --serial AA:BB:CC:DD:EE:FF
   out of the front end. Test at low power. See [differences.md](differences.md#boards).
 
 #### LilyGo T-Beam 1W
+
+Tested on hardware as a companion. The other roles (repeater, room server, sensor, KISS modem,
+observer and the uplink images), running from a battery and the fan under a long, hot transmission
+are not confirmed; please report what you find.
 
 EmberMesh runs the chip's USB-Serial-JTAG port, so a T-Beam 1W that runs EmberMesh is found by
 `--serial <MAC>` alone. Do not give `--port`.

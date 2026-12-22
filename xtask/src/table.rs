@@ -148,7 +148,8 @@ pub enum Board {
     /// by the word `t1000` (`em-backup`'s family words).
     SeeedT1000e,
     /// LilyGo T-Beam 1W (ESP32-S3-WROOM-1 N16R8: 16 MB flash, 8 MB octal PSRAM; an SX1262 behind
-    /// a 1 W PA, a PA fan and thermistor; native USB-Serial-JTAG). Released, marked untested.
+    /// a 1 W PA, a PA fan and thermistor; native USB-Serial-JTAG). Released (tested on hardware as a
+    /// companion).
     LilygoTbeam1w,
     /// Seeed SenseCAP Solar Node P1 (nRF52840, SX1262 with an RXEN line, L76KB GNSS, 2 MB QSPI
     /// flash; S140 7.3.0 and a UF2 bootloader with the app at 0x27000, like the XIAO nRF52840's).
@@ -251,13 +252,13 @@ impl Board {
             | Board::XiaoEsp32s3
             | Board::HeltecT096
             | Board::Rak4631
-            | Board::SeeedT1000e => BoardStatus::Released,
+            | Board::SeeedT1000e
+            | Board::LilygoTbeam1w => BoardStatus::Released,
             Board::Rak3112
             | Board::LilygoTdeck
             | Board::HeltecV3
             | Board::HeltecV4
             | Board::HeltecV4R8
-            | Board::LilygoTbeam1w
             | Board::SeeedSensecapSolar
             | Board::HeltecT114
             | Board::SeeedWioTrackerL1
@@ -2021,8 +2022,8 @@ pub const IMAGES: [Image; 151] = [
     ),
     // The LilyGo T-Beam 1W: the RAK3112's image set (the companion with BLE and its WiFi, light
     // sleep on the repeater, room server and sensor, the observer, uplink and bridge images);
-    // released, marked untested. Its own targets: the board adds the PA fan task, the thermistor's
-    // ADC2 reading and the battery reading to the RAK3112's images.
+    // released (tested on hardware as a companion). Its own targets: the board adds the PA fan task,
+    // the thermistor's ADC2 reading and the battery reading to the RAK3112's images.
     img(
         LilygoTbeam1w,
         Companion,

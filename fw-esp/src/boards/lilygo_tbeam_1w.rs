@@ -1,6 +1,9 @@
 //! LilyGo T-Beam 1W (ESP32-S3-WROOM-1 N16R8: 16 MB quad flash, 8 MB octal PSRAM; an SX1262
 //! module behind a 1 W PA; native USB-Serial-JTAG). Headless: the OLED and the GPS are left alone.
 //!
+//! **Tested on hardware (companion).** The other roles, running from a battery and the fan under a
+//! long, hot transmission are not confirmed.
+//!
 //! Values from LilyGo's T-Beam 1W pin map and upstream MeshCore's T-Beam 1W variant:
 //!
 //! | function | GPIO |

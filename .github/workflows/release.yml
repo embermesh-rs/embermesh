@@ -11,7 +11,7 @@ name: Release
 # that tag). Only -rc.<n> tags are accepted: a final release is a decision for a later change here.
 # Boards whose status is `untested` (Board::status in xtask/src/table.rs; `xtask list --json`: the
 # RAK3112, the LilyGo T-Deck, the Heltec WiFi LoRa 32 V3, V4 and V4-R8, the
-# LilyGo T-Beam 1W, the B&Q Station G2, the LilyGo T-Beam Supreme, the Seeed SenseCAP Solar Node P1, the Heltec T114, the Seeed Wio Tracker L1 and the RAK WisMesh Tag) are published too, marked Untested in the notes and
+# B&Q Station G2, the LilyGo T-Beam Supreme, the Seeed SenseCAP Solar Node P1, the Heltec T114, the Seeed Wio Tracker L1 and the RAK WisMesh Tag) are published too, marked Untested in the notes and
 # by the web flasher; `unreleased` boards (the AB Labs LR2021 carrier) never are.
 #
 # Signing keys. Two keys, both made offline with `cargo xtask ota-keygen <dir>` (the dir outside any
@@ -213,9 +213,9 @@ jobs:
       # The xtask that drives the build (the signer is built by its own job).
       - name: Build the xtask
         run: cargo build --locked -p xtask --release
-      # Only the images the release publishes: the XIAO ESP32-S3 and the untested RAK3112, T-Beam 1W
-      # and Station G2 (not their `_bridge_` images), the untested Heltec and T-Beam Supreme images
-      # and the untested T-Deck companion. A size-gate WARN fails the build, as
+      # Only the images the release publishes: the XIAO ESP32-S3, the T-Beam 1W and the untested
+      # RAK3112 and Station G2 (not their `_bridge_` images), the untested Heltec and T-Beam Supreme
+      # images and the untested T-Deck companion. A size-gate WARN fails the build, as
       # in build.yml.
       - name: Build the published ESP32-S3 images with the release key
         env:

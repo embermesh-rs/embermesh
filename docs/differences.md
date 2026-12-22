@@ -1510,7 +1510,9 @@ differences:
     `Error: no light sleep on this build`. ZephCore holds the radio's lines across light sleep on
     these boards.
 - **LilyGo T-Beam 1W** (ESP32-S3-WROOM-1 N16R8, SX1262 behind a 1 W PA, a PA fan and thermistor):
-  released, marked Untested. It has the RAK3112's image set: the companion (BLE and the companion's
+  released, tested on hardware (companion; the repeater, room server, sensor, KISS modem, observer
+  and uplink images, running from a battery and the fan under a long, hot transmission are not
+  confirmed). It has the RAK3112's image set: the companion (BLE and the companion's
   WiFi), repeater, room server, sensor, KISS modem, observer, the two `_uplink` images and the two
   bridge images, on the RAK3112's 16 MB partition table. Headless: the OLED and the GPS are not
   driven. Compared with upstream MeshCore's T-Beam 1W variant:
@@ -1519,7 +1521,7 @@ differences:
   - **Radio power and LNA.** As MeshCore: the radio's supply (GPIO40) comes up 10 ms before the
     radio is touched and goes off at power-off; the LNA line (GPIO21) is high only while receiving.
     The TCXO is driven at MeshCore's 3.0 V; Meshtastic uses 1.8 V on this board, and the module's
-    datasheet does not say. Not checked on a board yet.
+    datasheet does not say. A T-Beam 1W runs as a companion on 3.0 V.
   - **Fan while transmitting.** MeshCore's `auto` mode runs the fan during every transmission and
     for 15 s after it. EmberMesh runs it for a transmission only when the PA thermistor reads
     `fan.lo` or more (or has no plausible reading), then for the same 15 s; a cool PA stays quiet.
@@ -1778,11 +1780,11 @@ you move a node.
 
 | Feature | Status |
 |---|---|
-| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release), the RAK3112, T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, LilyGo T-Beam 1W, B&Q Station G2 and LilyGo T-Beam Supreme (untested) have images |
+| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 and LilyGo T-Beam 1W (released) and the RAK3112, T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, B&Q Station G2 and LilyGo T-Beam Supreme (untested) have images |
 | ESP32-S3: battery reading | Only on the Heltec V3, V4 and V4-R8, the T-Deck, the T-Beam 1W and the T-Beam Supreme. Not on the XIAO ESP32-S3 (no divider), the RAK3112 or the Station G2 |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
-| Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3, and the RAK3112, Heltec V4-R8, T-Beam 1W and Station G2 companions (marked Untested). See [Companion WiFi](#companion-wifi) |
+| Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3 and T-Beam 1W companions, and the RAK3112, Heltec V4-R8 and Station G2 companions (marked Untested). See [Companion WiFi](#companion-wifi) |
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E (see [Boards](#boards)) |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
