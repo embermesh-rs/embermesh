@@ -10,7 +10,7 @@
 //! | 0      | 8    | magic          | [`MAGIC`]                                    |
 //! | 8      | 2    | format         | [`FORMAT`]                                   |
 //! | 10     | 2    | flags          | [`FLAG_UNSIGNED`]; other bits must be zero   |
-//! | 12     | 16   | board          | xtask board name, ASCII, NUL-padded          |
+//! | 12     | 16   | board          | [`ESP_BOARDS`] name, ASCII, NUL-padded       |
 //! | 28     | 16   | role           | ASCII, NUL-padded                            |
 //! | 44     | 16   | version        | ASCII, NUL-padded                            |
 //! | 60     | 4    | image_len      | length of the app image after the header     |
@@ -83,8 +83,23 @@ pub const BOARD_HELTEC_V4R8: &str = "heltec-v4r8";
 pub const BOARD_LILYGO_TDECK: &str = "lilygo-tdeck";
 /// The board field of a package for the LilyGo T-Beam 1W.
 pub const BOARD_LILYGO_TBEAM_1W: &str = "lilygo-tbeam-1w";
+/// The board field of a package for the B&Q Station G2.
+pub const BOARD_STATION_G2: &str = "station-g2";
+/// The board field of a package for the LilyGo T-Beam Supreme. Shorter than its `cargo xtask`
+/// name (`lilygo-tbeam-supreme`), which does not fit the field's [`TEXT_LEN`] bytes.
+pub const BOARD_LILYGO_TBEAM_SUPREME: &str = "tbeam-supreme";
+/// The name a package's board field carries for the board whose canonical (`cargo xtask`) name is
+/// `canonical`; `None` for a board without OTA packages. The two differ only for the T-Beam
+/// Supreme ([`BOARD_LILYGO_TBEAM_SUPREME`]), whose header name is not a canonical name.
+pub fn header_board(canonical: &str) -> Option<&'static str> {
+    match canonical {
+        "lilygo-tbeam-supreme" => Some(BOARD_LILYGO_TBEAM_SUPREME),
+        BOARD_LILYGO_TBEAM_SUPREME => None,
+        name => ESP_BOARDS.into_iter().find(|&b| b == name),
+    }
+}
 /// Every board an OTA package may name.
-pub const ESP_BOARDS: [&str; 7] = [
+pub const ESP_BOARDS: [&str; 9] = [
     BOARD_XIAO_ESP32S3,
     BOARD_RAK3112,
     BOARD_LILYGO_TDECK,
@@ -92,6 +107,8 @@ pub const ESP_BOARDS: [&str; 7] = [
     BOARD_HELTEC_V4,
     BOARD_HELTEC_V4R8,
     BOARD_LILYGO_TBEAM_1W,
+    BOARD_STATION_G2,
+    BOARD_LILYGO_TBEAM_SUPREME,
 ];
 
 /// The role field of a package for an image of role `kind` (its `cargo xtask` role name). The
@@ -539,9 +556,28 @@ mod tests {
             assert!(b.len() < TEXT_LEN, "{b}");
             assert!(text_field(b).is_some(), "{b}");
         }
+        // The T-Beam Supreme's xtask name does not fit, so its package name is a shorter one.
+        assert!(text_field("lilygo-tbeam-supreme").is_none());
         // No two names are alike, so no package fits two boards.
         for (i, a) in ESP_BOARDS.iter().enumerate() {
             assert!(!ESP_BOARDS[i + 1..].contains(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn header_board_maps_every_canonical_name_to_its_header_name() {
+        assert_eq!(
+            header_board("lilygo-tbeam-supreme"),
+            Some(BOARD_LILYGO_TBEAM_SUPREME)
+        );
+        for b in ESP_BOARDS {
+            if b != BOARD_LILYGO_TBEAM_SUPREME {
+                assert_eq!(header_board(b), Some(b));
+            }
+        }
+        // The header name of the Supreme is not its canonical name.
+        for none in [BOARD_LILYGO_TBEAM_SUPREME, "xiao-nrf52840", "tbeams3", ""] {
+            assert_eq!(header_board(none), None, "{none}");
         }
     }
 

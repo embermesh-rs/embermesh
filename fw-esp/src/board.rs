@@ -81,6 +81,10 @@ pub struct BoardSpec {
     /// The SX126x setting a fresh node starts with, dBm, when the board has its own (a FEM adds
     /// its gain to it); `None` for ZephCore's 22. Never above `lora.max_power_dbm`.
     pub default_tx_dbm: Option<i8>,
+    /// A fresh node starts with the radio's boosted RX gain on (`radio.rxgain`), as ZephCore does
+    /// everywhere; off only on the B&Q Station G2, whose maker and MeshCore say it must be off. A
+    /// stored setting always wins.
+    pub rx_boost_default: bool,
     /// The PSRAM the board carries: whether and in which mode `early_init` sets it up (in the
     /// builds with feature `psram`).
     pub psram: PsramKind,
@@ -92,10 +96,12 @@ pub struct BoardSpec {
     /// Check the chip's embedded PSRAM (eFuse) against [`psram`](Self::psram) before any board
     /// pin is taken, and halt on a chip whose PSRAM bus this image would drive
     /// ([`crate::pure::board_hw::psram_verdict`]). For boards whose images could reach another
-    /// board's pin map on the same chip and flash size (the Heltec V3, V4 and V4-R8).
+    /// board's pin map on the same chip and flash size (the Heltec V3, V4 and V4-R8, the T-Beam 1W,
+    /// the Station G2 and the T-Beam Supreme).
     pub efuse_guard: bool,
     /// The battery divider on an ADC1 pad the battery task reads ([`crate::chip::battery`]);
-    /// `None` for a board without one, or with its own reading (the T-Deck's `tdeck::battery`).
+    /// `None` for a board without one, or with its own reading (the T-Deck's `tdeck::battery`, the
+    /// T-Beam Supreme's `chip::pmu`).
     pub battery: Option<BatterySpec>,
     /// The PA fan and its thermistor (the LilyGo T-Beam 1W, driven by `crate::fan` in builds with
     /// feature `pa-fan`); `None` for a board without one, which answers the fan commands as an
@@ -430,11 +436,15 @@ impl Board for EspBoard {
 
     /// The XIAO has no divider, and the RAK3112's is on ADC1, which the entropy source holds for
     /// the whole run: not read. The T-Deck (feature `tdeck-ui`), the Heltec boards and the
-    /// T-Beam 1W ([`BoardSpec::battery`]) borrow ADC1 for their reading: the last one, at most
-    /// 30 s old.
+    /// T-Beam 1W ([`BoardSpec::battery`]) borrow ADC1 for their reading, the T-Beam Supreme
+    /// (feature `axp2101`) asks its power chip: the last one, at most 30 s old.
     fn battery_mv(&mut self) -> Option<u16> {
         #[cfg(feature = "tdeck-ui")]
         if let Some(mv) = crate::tdeck::battery::mv() {
+            return Some(mv);
+        }
+        #[cfg(feature = "axp2101")]
+        if let Some(mv) = crate::chip::pmu::battery_mv() {
             return Some(mv);
         }
         crate::chip::battery::mv()

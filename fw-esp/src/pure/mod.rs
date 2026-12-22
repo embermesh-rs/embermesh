@@ -6,6 +6,9 @@
 //! The chip-neutral modules are shared with the nRF firmware, included from `fw-nrf/src/pure` by
 //! path, so both firmwares keep one copy of them.
 
+// The T-Beam Supreme's power chip, only in its build (feature `axp2101`) and the host tests.
+#[cfg(any(feature = "axp2101", not(target_os = "none")))]
+pub mod axp2101;
 pub mod battery_adc;
 #[path = "../../../fw-nrf/src/pure/blink.rs"]
 pub mod blink;
@@ -40,6 +43,9 @@ pub mod reset;
 #[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
 pub mod sd_policy;
 pub mod sntp_retry;
+// The bus of `axp2101`, with it.
+#[cfg(any(feature = "axp2101", not(target_os = "none")))]
+pub mod soft_i2c;
 // The T-Deck's System info (image length, stack high-water mark), only in the T-Deck build and
 // the host tests, like `sd_policy`.
 #[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
