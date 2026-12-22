@@ -30,6 +30,7 @@ Each release publishes these files. Take the one named for your board and role.
 | nRF52840 | `<board>_<role>-ota.zip` | For example `xiao_nrf52840_repeater-ota.zip`. A DFU package for the bootloader |
 | XIAO ESP32-S3 (companion, repeater, room server) | `xiao_esp32s3_<role>.ota` | Signed. The role in the name is `companion`, `repeater`, `room_server`, `repeater_uplink` or `room_server_uplink` |
 | XIAO ESP32-S3 (any role) | `xiao_esp32s3_<role>-merged.bin` | Whole-flash image for a USB flash, not for OTA |
+| Other ESP32-S3 boards | `<board>_<role>.ota` | For example `station_g2_repeater.ota` or `lilygo_tbeam_supreme_repeater.ota`. The Heltec boards and the T-Beam Supreme have no uplink files. A node refuses a package made for another board |
 
 Check the file against `SHA256SUMS` from the same release before you use it.
 
@@ -225,6 +226,10 @@ You need:
      ```sh
      curl --data-binary @xiao_esp32s3_repeater.ota http://192.168.100.1/upload
      ```
+
+     On another ESP32-S3 board, send its own `<board>_<role>.ota`, for example
+     `station_g2_repeater.ota` or `lilygo_tbeam_supreme_repeater.ota`. The node refuses a package
+     made for another board.
 
      A good upload answers `OK` with status 200.
 

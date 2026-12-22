@@ -36,7 +36,8 @@ pub const CHIP_ID: u8 = 0x4A;
 /// REG 00, PMU status 1: bit 3 says that a battery is present.
 const REG_STATUS1: u8 = 0x00;
 const STATUS1_BATTERY_PRESENT: u8 = 1 << 3;
-/// REG 18: charger, fuel gauge and watchdog enables; bit 2 charges the backup button cell.
+/// REG 18: charger, fuel gauge and watchdog enables; bit 1 charges the battery cell, bit 2 the
+/// backup button cell.
 const REG_CHARGE_GAUGE_WDT: u8 = 0x18;
 /// REG 27: power-key times; bits 3:2 are how long a press takes to switch the board off.
 const REG_KEY_LEVELS: u8 = 0x27;
@@ -179,8 +180,10 @@ pub const INIT: &[Step] = &[
     // 500 mA charge current (code 0b01011) up to 4.2 V (code 0b011).
     step(REG_CHARGE_CURRENT, 0x1F, 0x0B),
     step(REG_CHARGE_VOLTAGE, 0x07, 0x03),
-    // No charging of a backup button cell (`disablePowerOutput(XPOWERS_VBACKUP)`).
-    step(REG_CHARGE_GAUGE_WDT, 1 << 2, 0),
+    // The cell charger on (bit 1, the chip's default: `enableCellbatteryCharge`), as another
+    // firmware may have left it off; after the TS pin, current and voltage it runs with. No
+    // charging of a backup button cell (bit 2, `disablePowerOutput(XPOWERS_VBACKUP)`).
+    step(REG_CHARGE_GAUGE_WDT, 0b110, 0b010),
     // The charge LED follows the charger (`XPOWERS_CHG_LED_CTRL_CHG`: enabled, type A).
     step(REG_CHARGE_LED, 0x07, 0x01),
     // Holding the power key for 4 s switches the board off (`XPOWERS_POWEROFF_4S`).
@@ -271,6 +274,28 @@ pub fn init(pmu: &mut impl Registers) -> Result<(), InitError> {
         apply(pmu, s).map_err(|e| InitError::Step(s.reg, e))?;
     }
     Ok(())
+}
+
+impl InitError {
+    /// Whether the bus is kept after this error. After [`InitError::Step`] the chip id was right:
+    /// the set-up is tried again ([`finish_init`]) and the radio's rail can still be switched off.
+    /// A chip that did not identify itself as an AXP2101 is not touched again.
+    pub const fn keeps_bus(self) -> bool {
+        matches!(self, Self::Step(..))
+    }
+}
+
+/// Runs [`init`] once unless `done` is set, and sets `done` when it succeeds. Returns whether
+/// this call did that.
+///
+/// Repeating the plan does not interrupt a running radio: every step is a read-modify-write, no
+/// step clears DC1's or ALDO3's enable, and a voltage already set is written unchanged.
+pub fn finish_init(pmu: &mut impl Registers, done: &mut bool) -> bool {
+    if *done {
+        return false;
+    }
+    *done = init(pmu).is_ok();
+    *done
 }
 
 /// How often [`init_with_retry`] tries [`init`].
@@ -434,7 +459,7 @@ mod tests {
             (0x68, 0x01, 0x01),
             (0x62, 0x1F, 0x0B),
             (0x64, 0x07, 0x03),
-            (0x18, 0x04, 0x00),
+            (0x18, 0x06, 0x02),
             (0x69, 0x07, 0x01),
             (0x27, 0x0C, 0x00),
         ];
@@ -506,6 +531,10 @@ mod tests {
             assert!(at(v) < at(REG_LDO_ENABLE));
         }
         assert!(at(REG_DC3_VOLTAGE) < at(REG_DCDC_ENABLE));
+        // The charger is enabled once it has its settings.
+        for s in [REG_TS_PIN, REG_CHARGE_CURRENT, REG_CHARGE_VOLTAGE] {
+            assert!(at(s) < at(REG_CHARGE_GAUGE_WDT));
+        }
         // One step per register: no later step undoes an earlier one.
         for (i, a) in INIT.iter().enumerate() {
             assert!(INIT[i + 1..].iter().all(|b| b.reg != a.reg));
@@ -623,6 +652,49 @@ mod tests {
             assert_eq!(retried(&mut b), (Err(InitError::WrongChip(id)), 2));
             assert_eq!(b.accesses, 3);
             assert!(b.writes.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_begun_plan_keeps_the_bus() {
+        assert!(InitError::Step(0x90, I2cError::Nack).keeps_bus());
+        assert!(!InitError::NoChip(I2cError::Nack).keeps_bus());
+        assert!(!InitError::WrongChip(0).keeps_bus());
+    }
+
+    #[test]
+    fn the_plan_is_finished_later_and_only_once() {
+        let mut b = Bank::new(0);
+        let mut done = false;
+        b.fail_at = Some(5);
+        assert!(!finish_init(&mut b, &mut done));
+        assert!(!done);
+        b.fail_at = None;
+        assert!(finish_init(&mut b, &mut done));
+        assert!(done);
+        for s in INIT {
+            assert_eq!(b.get(s.reg) & s.mask, s.value, "0x{:02x}", s.reg);
+        }
+        let accesses = b.accesses;
+        assert!(!finish_init(&mut b, &mut done));
+        assert_eq!(b.accesses, accesses);
+    }
+
+    #[test]
+    fn repeating_the_plan_keeps_the_radio_powered() {
+        let mut b = Bank::new(0);
+        init(&mut b).unwrap();
+        let before = b.regs;
+        b.writes.clear();
+        init(&mut b).unwrap();
+        assert_eq!(b.regs, before);
+        for &(reg, value) in &b.writes {
+            if reg == REG_LDO_ENABLE {
+                assert_ne!(value & ALDO3, 0);
+            }
+            if reg == REG_DCDC_ENABLE {
+                assert_ne!(value & DC1_ENABLE, 0);
+            }
         }
     }
 

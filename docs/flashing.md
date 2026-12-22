@@ -885,9 +885,9 @@ Nothing needs a debug probe or a bootloader drive.
   runs headless, without the GPS. See [its section](#lilygo-t-beam-1w).
 - **B&Q Station G2** (`station-g2`, alias `g2`; 16 MB flash, 8 MB octal PSRAM, the RAK3112's
   partition table) has `companion` (BLE and the companion's WiFi), `repeater`, `room_server`,
-  `sensor`, `kiss`, `observer`, the two uplink images and the ESP-NOW bridge image. There is no
-  RS232 bridge image. The repeater, room server and sensor have light sleep. Released, marked
-  Untested. See [its section](#bq-station-g2).
+  `sensor`, `kiss`, `observer`, the two uplink images and the ESP-NOW bridge image (not in the
+  releases: build it locally). There is no RS232 bridge image. The repeater, room server and sensor
+  have light sleep. Released, marked Untested. See [its section](#bq-station-g2).
 - **LilyGo T-Beam Supreme** (`lilygo-tbeam-supreme`, alias `tbeams3`; SX1262 version only; 8 MB
   flash, the Heltec V3's partition table) has `companion` (BLE only), `repeater`, `room_server`,
   `sensor`, `kiss` and `observer`. The repeater, room server and sensor have light sleep. Released,
@@ -895,9 +895,9 @@ Nothing needs a debug probe or a bootloader drive.
 
 A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
-room server, their `_uplink` images, the bridge images and the observer (for [OTA updates](ota.md)). The
-RAK3112 images are released too, marked Untested. To flash
-with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
+room server, their `_uplink` images and the observer (for [OTA updates](ota.md)). The bridge images
+are not in the releases: build them locally. The other ESP32-S3 boards' images are released too,
+marked Untested. To flash with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
 in `fw-esp/out/`.
 
 ### What you need

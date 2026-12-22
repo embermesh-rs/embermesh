@@ -90,8 +90,9 @@ impl Lines for Pins {
 /// The PMU's bus.
 type Bus = SoftI2c<Pins>;
 
-/// The bus, once [`init`] has set the PMU up; `None` before that, after a failed set-up (the PMU
-/// is then left alone for the whole run), and while a user has it.
+/// The bus, once [`init`] has found an AXP2101, set up or not ([`InitError::keeps_bus`]); `None`
+/// before that, without that chip (which is then left alone for the whole run), and while a user
+/// has it.
 static PMU: Mutex<CriticalSectionRawMutex, RefCell<Option<Bus>>> = Mutex::new(RefCell::new(None));
 
 /// What [`init`] found, for [`log_boot`].
@@ -104,12 +105,14 @@ static MV: AtomicU16 = AtomicU16::new(0);
 /// Sets the PMU up ([`axp2101::init_with_retry`]): the radio's rail on, the unused ones off,
 /// the charger. For the board module's `take`, before the logger is up. A chip that is not an
 /// AXP2101 is never written to; when every attempt fails, the boot goes on and the radio fails
-/// its probe like any missing one. The caller waits for the rail to settle.
+/// its probe like any missing one. If the plan was begun, the bus is kept: [`battery_task`] tries
+/// the set-up again and [`radio_rail_off`] works. The KISS modem has no battery task, so there a
+/// half done set-up stays until the next boot. The caller waits for the rail to settle.
 pub fn init(sda: AnyPin<'static>, scl: AnyPin<'static>) {
     let mut bus = SoftI2c::new(Pins::new(sda, scl), axp2101::ADDR);
     let delay = Delay::new();
     let result = axp2101::init_with_retry(&mut bus, || delay.delay_millis(RETRY_PAUSE_MS));
-    if result.is_ok() {
+    if result.map_or_else(InitError::keeps_bus, |()| true) {
         PMU.lock(|p| p.replace(Some(bus)));
     }
     RESULT.lock(|r| r.set(Some(result)));
@@ -124,12 +127,17 @@ pub fn log_boot() {
     }
 }
 
-/// Whether the PMU was set up this boot.
-pub fn ready() -> bool {
+/// Whether [`init`] found the PMU and kept its bus, set up or not.
+pub fn found() -> bool {
+    PMU.lock(|p| p.borrow().is_some())
+}
+
+/// Whether [`init`] set the PMU up.
+fn set_up_at_boot() -> bool {
     matches!(RESULT.lock(Cell::get), Some(Ok(())))
 }
 
-/// Runs `f` on the bus, or returns `None` when the PMU is not set up (or another user has the
+/// Runs `f` on the bus, or returns `None` when there is no PMU (or another user has the
 /// bus, which the module's rule excludes).
 fn with_bus<T>(f: impl FnOnce(&mut Bus) -> T) -> Option<T> {
     let mut bus = PMU.lock(RefCell::take)?;
@@ -161,13 +169,25 @@ fn read_battery() -> Option<Result<Option<u16>, I2cError>> {
 }
 
 /// Reads the battery at start and every [`PERIOD_SECS`] s. Without a battery, or when the PMU
-/// does not answer, there is no reading.
+/// does not answer, there is no reading. After a set-up that failed at boot, the whole plan is
+/// applied again before each reading until it succeeds once; there is no reading before that.
 #[embassy_executor::task]
 pub async fn battery_task() {
     // The value last logged at INFO (`None`: nothing logged yet) and whether the last read failed.
     let mut shown: Option<Option<u16>> = None;
     let mut failing = false;
+    let mut set_up = set_up_at_boot();
     loop {
+        // A failure is not logged again: `log_boot` has reported the failed set-up.
+        match with_bus(|bus| axp2101::finish_init(bus, &mut set_up)) {
+            Some(true) => info!("pmu: AXP2101 set up on a later try"),
+            Some(false) => {}
+            None => return,
+        }
+        if !set_up {
+            Timer::after(Duration::from_secs(PERIOD_SECS)).await;
+            continue;
+        }
         match read_battery() {
             Some(Ok(mv)) => {
                 failing = false;
