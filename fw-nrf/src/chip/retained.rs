@@ -15,9 +15,8 @@
 //! never touch the block. The one `unsafe` block in this module is the volatile access to it.
 
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU32, Ordering};
 
-use em_app::clock::{decode, encode_now, is_storable};
+use em_app::clock::{Keeper, Kept, decode};
 use embassy_time::Instant;
 
 /// Words of the block: three of clock (`em_app::clock::encode_now`), one of boot marker, one of
@@ -34,11 +33,8 @@ const LEAD_WORD: usize = 4;
 #[unsafe(link_section = ".em_retained")]
 static mut RETAINED: MaybeUninit<[u32; WORDS]> = MaybeUninit::uninit();
 
-/// The last time passed to [`store`] and the uptime in milliseconds when it was.
-static LAST_SECS: AtomicU32 = AtomicU32::new(0);
-static LAST_AT_MS: AtomicU32 = AtomicU32::new(0);
-/// The slew lead stored with [`LAST_SECS`] (0 for none).
-static LAST_LEAD: AtomicU32 = AtomicU32::new(0);
+/// The time last kept in the block, for [`store_estimate`].
+static KEEPER: Keeper = Keeper::new();
 
 fn now_ms() -> u32 {
     // The wrapping millisecond clock the mesh uses.
@@ -101,29 +97,32 @@ pub fn load() -> Option<u32> {
     decode(access(None))
 }
 
+/// Writes the clock words and the slew-lead word.
+fn write(k: Kept) {
+    access(Some(k.clock));
+    word(LEAD_WORD, Some(k.lead));
+}
+
 /// Saves `t` (Unix seconds) in the retained block, and returns whether it did. A time outside `em_app::clock::is_storable`
 /// (not after 2026-03-01, or more than 20 years past the build) is refused.
 pub fn store(t: u32) -> bool {
-    if !is_storable(t, crate::BUILD_EPOCH) {
-        return false;
+    KEEPER
+        .store(t, now_ms(), crate::BUILD_EPOCH)
+        .map(write)
+        .is_some()
+}
+
+/// An explicit clock set: [`store`], but a time too early to be kept discards the retained one.
+pub fn set(t: u32) {
+    if let Some(k) = KEEPER.set(t, now_ms(), crate::BUILD_EPOCH) {
+        write(k);
     }
-    LAST_LEAD.store(0, Ordering::Relaxed);
-    LAST_AT_MS.store(now_ms(), Ordering::Relaxed);
-    LAST_SECS.store(t, Ordering::Relaxed);
-    access(Some(encode_now(t)));
-    // A time stored on its own (a step) ends any slew the lead word described.
-    word(LEAD_WORD, Some(0));
-    true
 }
 
 /// Saves the part of a slew still to run (`lead_secs`, 0 for none) with the time `shown` that
 /// was stored with it, so a reset in the middle of a slew can resume it.
 pub fn store_lead(shown: u32, lead_secs: u32) {
-    LAST_LEAD.store(lead_secs, Ordering::Relaxed);
-    word(
-        LEAD_WORD,
-        Some(em_app::clock::encode_lead(shown, lead_secs)),
-    );
+    word(LEAD_WORD, Some(KEEPER.store_lead(shown, lead_secs)));
 }
 
 /// The slew-lead word, for `em_app::clock::restore_slew` at boot.
@@ -132,21 +131,11 @@ pub fn load_lead_word() -> u32 {
 }
 
 /// Saves the best estimate of the current time: the last stored time plus the uptime since. Does
-/// nothing if no time was ever stored. For the panic handler and the halts, which have no
-/// wall clock at hand.
+/// nothing if no time is kept. For the panic handler and the halts, which have no wall clock at
+/// hand.
 pub fn store_estimate() {
-    let t = LAST_SECS.load(Ordering::Relaxed);
-    if t == 0 {
-        return;
-    }
-    let elapsed_ms = now_ms().wrapping_sub(LAST_AT_MS.load(Ordering::Relaxed));
-    let est = t.saturating_add(elapsed_ms / 1000);
-    // Never encode an implausible time, whatever the statics held.
-    if is_storable(est, crate::BUILD_EPOCH) {
-        access(Some(encode_now(est)));
-        // The lead word is bound to the time it was stored with: re-bind it to the estimate.
-        let lead = em_app::clock::lead_after(t, LAST_LEAD.load(Ordering::Relaxed), est);
-        word(LEAD_WORD, Some(em_app::clock::encode_lead(est, lead)));
+    if let Some(k) = KEEPER.estimate(now_ms(), crate::BUILD_EPOCH) {
+        write(k);
     }
 }
 

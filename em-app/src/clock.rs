@@ -1,5 +1,7 @@
-//! Retained wall-clock codec and sink. Pure; the retained RAM itself
-//! lives in `fw-nrf`.
+//! Retained wall-clock codec, keeper and sink. Pure; the retained RAM itself
+//! lives in `fw-nrf` and `fw-esp`.
+
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use embermesh::clock::{RtcSink, WallClock};
 use embermesh::gps::GpsLink;
@@ -221,10 +223,104 @@ pub fn clamp_restored(words: [u32; 3], floor: u32) -> [u32; 3] {
     }
 }
 
+/// What a platform writes to the clock words and the slew-lead word of its retained block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kept {
+    /// The three clock words ([`encode_now`], or zeros, which [`decode`] refuses).
+    pub clock: [u32; 3],
+    /// The slew-lead word ([`encode_lead`], or zero for no lead).
+    pub lead: u32,
+}
+
+/// The time last kept in the retained block in this run, with the uptime and slew lead then: what
+/// the panic handler, the halts and a reboot estimate the current time from. Each method says what
+/// to write to the block; the platform writes it.
+#[derive(Debug, Default)]
+pub struct Keeper {
+    /// Unix seconds, 0 for none.
+    secs: AtomicU32,
+    /// The wrapping millisecond clock when `secs` was stored.
+    at_ms: AtomicU32,
+    /// The slew lead stored with `secs` (0 for none).
+    lead: AtomicU32,
+}
+
+impl Keeper {
+    /// Nothing kept yet.
+    pub const fn new() -> Self {
+        Self {
+            secs: AtomicU32::new(0),
+            at_ms: AtomicU32::new(0),
+            lead: AtomicU32::new(0),
+        }
+    }
+
+    /// Keeps `t` (Unix seconds) at uptime `now_ms`. A time outside [`is_storable`] is refused
+    /// (`None`), and what was kept before stays: an unset clock must not overwrite a good time.
+    pub fn store(&self, t: u32, now_ms: u32, build_epoch: u32) -> Option<Kept> {
+        if !is_storable(t, build_epoch) {
+            return None;
+        }
+        self.lead.store(0, Ordering::Relaxed);
+        self.at_ms.store(now_ms, Ordering::Relaxed);
+        self.secs.store(t, Ordering::Relaxed);
+        // A time stored on its own (a step) ends any slew the lead word described.
+        Some(Kept {
+            clock: encode_now(t),
+            lead: 0,
+        })
+    }
+
+    /// An explicit set of the clock to `t`: [`Keeper::store`], but a time not after
+    /// [`MIN_VALID_TIME`] (`clkreboot`'s) discards the one kept before, so the next boot starts
+    /// with the clock unset rather than at the old time (as ZephCore, which replaces its backup on
+    /// such a set). A time too far ahead is only refused.
+    pub fn set(&self, t: u32, now_ms: u32, build_epoch: u32) -> Option<Kept> {
+        if t > MIN_VALID_TIME {
+            return self.store(t, now_ms, build_epoch);
+        }
+        self.secs.store(0, Ordering::Relaxed);
+        self.lead.store(0, Ordering::Relaxed);
+        Some(Kept {
+            clock: [0; 3],
+            lead: 0,
+        })
+    }
+
+    /// Keeps the part of a slew still to run (`lead_secs`, 0 for none) with the time `shown` that
+    /// was stored with it, and returns the slew-lead word.
+    pub fn store_lead(&self, shown: u32, lead_secs: u32) -> u32 {
+        self.lead.store(lead_secs, Ordering::Relaxed);
+        encode_lead(shown, lead_secs)
+    }
+
+    /// The best estimate of the time at `now_ms`: the last kept time plus the whole seconds of
+    /// uptime since. `None` if nothing is kept, or the estimate is not [`is_storable`] (whatever
+    /// the memory held, an implausible time is never encoded).
+    pub fn estimate(&self, now_ms: u32, build_epoch: u32) -> Option<Kept> {
+        let last = self.secs.load(Ordering::Relaxed);
+        if last == 0 {
+            return None;
+        }
+        let elapsed_ms = now_ms.wrapping_sub(self.at_ms.load(Ordering::Relaxed));
+        let est = last.saturating_add(elapsed_ms / 1000);
+        if !is_storable(est, build_epoch) {
+            return None;
+        }
+        // The lead word is bound to the time it was stored with: re-bind it to the estimate.
+        let lead = lead_after(last, self.lead.load(Ordering::Relaxed), est);
+        Some(Kept {
+            clock: encode_now(est),
+            lead: encode_lead(est, lead),
+        })
+    }
+}
+
 /// An [`RtcSink`] that hands every accepted clock set to a store function (the retained RAM).
 #[derive(Clone, Copy, Debug)]
 pub struct RetainedSink {
-    /// Stores `t` (Unix seconds) in retained memory.
+    /// Stores `t` (Unix seconds) in retained memory, or discards what is there if `t` is too early
+    /// to be kept ([`Keeper::set`]).
     pub store: fn(u32),
 }
 
@@ -695,6 +791,173 @@ pub(crate) mod tests {
         let long = encode_lead(last, last - build + 1);
         let r = restore_slew(&mut early, encode(retained.get()), long, build).unwrap();
         assert_eq!(r.target, None);
+    }
+
+    /// The firmware's build day in the keeper tests.
+    const BUILD: u32 = 1_795_700_000;
+
+    /// The retained block and keeper of the `clkreboot` test, wired as the firmware wires them.
+    static KEPT_BLOCK: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept {
+        clock: [0; 3],
+        lead: 0,
+    });
+    static KEEPER: Keeper = Keeper::new();
+
+    fn write_kept(k: Kept) {
+        *KEPT_BLOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = k;
+    }
+
+    fn kept() -> Kept {
+        *KEPT_BLOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The next boot's clock, restored from the block.
+    fn next_boot() -> (Option<u32>, u32) {
+        let ms = core::cell::Cell::new(0);
+        let unused = core::cell::Cell::new(0);
+        let mut wall = WallClock::with_sink(Ms2(&ms), Keep(&unused), 0);
+        let k = kept();
+        let r = restore_slew(&mut wall, clamp_restored(k.clock, BUILD), k.lead, BUILD);
+        (r.map(|r| r.shown), wall.now())
+    }
+
+    /// `clkreboot`: its set and the estimate made just before the reset leave no time to restore.
+    #[test]
+    fn a_set_to_a_time_too_early_to_keep_discards_the_retained_one() {
+        // `restore_slew` and `encode_now` use the GPS statics.
+        let _statics = crate::lock_statics();
+        fn set_block(t: u32) {
+            if let Some(k) = KEEPER.set(t, 0, BUILD) {
+                write_kept(k);
+            }
+        }
+        /// What `reboot` does: the estimate, if there is one.
+        fn reboot_at(now_ms: u32) {
+            if let Some(k) = KEEPER.estimate(now_ms, BUILD) {
+                write_kept(k);
+            }
+        }
+        let t = BUILD + 90 * 86_400;
+        let clkreboot = 1_715_770_351;
+        let ms = core::cell::Cell::new(0);
+        let mut wall = WallClock::with_sink(Ms2(&ms), RetainedSink { store: set_block }, 0);
+
+        // A normal reboot restores the time, plus the uptime.
+        wall.set(t, TimeSource::Manual).expect("step");
+        reboot_at(5_000);
+        assert_eq!(next_boot(), (Some(t + 5), t + 5));
+
+        // With a slew lead kept as well, `clkreboot` leaves neither.
+        let lead = KEEPER.store_lead(t, 600);
+        write_kept(Kept { lead, ..kept() });
+        wall.set(clkreboot, TimeSource::ClockReboot).expect("step");
+        assert_eq!(wall.now(), clkreboot);
+        assert_eq!(
+            kept(),
+            Kept {
+                clock: [0; 3],
+                lead: 0
+            }
+        );
+        // `after_step` does not store the unset clock, and the estimate has nothing to write.
+        assert_eq!(KEEPER.store(wall.now(), 1_000, BUILD), None);
+        reboot_at(6_000);
+        assert_eq!(
+            kept(),
+            Kept {
+                clock: [0; 3],
+                lead: 0
+            }
+        );
+        assert_eq!(next_boot(), (None, 0));
+
+        // A time set again before the reset is kept.
+        wall.set(t + 100, TimeSource::Manual).expect("step");
+        reboot_at(2_000);
+        assert_eq!(next_boot(), (Some(t + 102), t + 102));
+    }
+
+    #[test]
+    fn a_stored_time_that_cannot_be_kept_leaves_the_kept_one() {
+        let _statics = crate::lock_statics();
+        let keeper = Keeper::new();
+        let t = BUILD + 100;
+        assert!(keeper.store(t, 0, BUILD).is_some());
+        for bad in [0, MIN_VALID_TIME, max_valid(BUILD) + 1] {
+            assert_eq!(keeper.store(bad, 1_000, BUILD), None, "time {bad}");
+        }
+        assert_eq!(
+            keeper.estimate(3_000, BUILD).map(|k| decode(k.clock)),
+            Some(Some(t + 3))
+        );
+    }
+
+    #[test]
+    fn only_a_set_too_early_to_keep_discards() {
+        let _statics = crate::lock_statics();
+        for early in [0, MIN_VALID_TIME] {
+            let keeper = Keeper::new();
+            assert!(keeper.store(BUILD, 0, BUILD).is_some());
+            let k = keeper.set(early, 0, BUILD).expect("written");
+            assert_eq!((decode(k.clock), k.lead), (None, 0), "time {early}");
+            assert_eq!(keeper.estimate(1_000, BUILD), None, "time {early}");
+        }
+        // A time too far ahead (a typo, a broken GPS date) leaves the good one.
+        for late in [max_valid(BUILD) + 1, u32::MAX] {
+            let keeper = Keeper::new();
+            assert!(keeper.store(BUILD, 0, BUILD).is_some());
+            assert_eq!(keeper.set(late, 0, BUILD), None, "time {late}");
+            assert_eq!(
+                keeper.estimate(1_000, BUILD).map(|k| decode(k.clock)),
+                Some(Some(BUILD + 1)),
+                "time {late}"
+            );
+        }
+        for good in [MIN_VALID_TIME + 1, max_valid(BUILD)] {
+            let k = Keeper::new().set(good, 0, BUILD).expect("kept");
+            assert_eq!(decode(k.clock), Some(good));
+        }
+    }
+
+    #[test]
+    fn the_estimate_needs_a_stored_time() {
+        assert_eq!(Keeper::new().estimate(123_456, BUILD), None);
+    }
+
+    #[test]
+    fn the_estimate_adds_whole_seconds_of_uptime() {
+        let _statics = crate::lock_statics();
+        let keeper = Keeper::new();
+        let t = BUILD;
+        let at = |ms| keeper.estimate(ms, BUILD).and_then(|k| decode(k.clock));
+        keeper.set(t, 1_000, BUILD);
+        assert_eq!(at(1_000), Some(t));
+        assert_eq!(at(1_999), Some(t));
+        assert_eq!(at(2_000), Some(t + 1));
+        // Stored 1 s before the 49.7-day wrap of the millisecond clock, read 2.5 s later.
+        keeper.set(t, u32::MAX - 999, BUILD);
+        assert_eq!(at(1_500), Some(t + 2));
+        // An estimate past the upper bound is not written.
+        keeper.set(max_valid(BUILD), 0, BUILD);
+        assert_eq!(keeper.estimate(1_000, BUILD), None);
+    }
+
+    #[test]
+    fn the_estimate_rebinds_the_slew_lead() {
+        let _statics = crate::lock_statics();
+        let keeper = Keeper::new();
+        let t = BUILD;
+        keeper.set(t, 0, BUILD);
+        assert_eq!(keeper.store_lead(t, 100), encode_lead(t, 100));
+        let k = keeper.estimate(10_000, BUILD).expect("kept");
+        assert_eq!(decode_lead(k.lead, t + 10), Some(100));
+        // 100 s of lead are gone after 1,200 s.
+        let k = keeper.estimate(1_200_000, BUILD).expect("kept");
+        assert_eq!(decode_lead(k.lead, t + 1_200), None);
     }
 
     #[test]
