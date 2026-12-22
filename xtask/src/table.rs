@@ -741,6 +741,9 @@ const ESP_BASE: u32 = 0x10000;
 /// Raised from 1249 to 1250 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 1,279,696 bytes keyed against 1,278,704 before (+992), the RAK3112 companion.
+/// Raised from 1250 to 1251 KiB for the contact dump that waits for room in the TCP queue (the
+/// room check through the link fan-out, the wake when the queue drains): the XIAO's 1,280,032
+/// bytes keyed against 1,279,680 before (+352), the RAK3112's 1,280,128 against 1,279,760 (+368).
 /// Raised from 1,250 to 1,252 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `rak3112_companion` 1,281,296 bytes keyed
 /// against 1,279,760.
@@ -755,6 +758,8 @@ const ESP_COMPANION_TARGET: u32 = 1252;
 /// against 1,247,280 before (CI stand-in key; that was already 48 bytes over 1218 KiB).
 /// Raised from 1219 to 1220 KiB for the mesh time sync's vouch cutoff and the advert hold's end:
 /// 1,248,288 bytes keyed against 1,247,904 before both (+272, then +112).
+/// Raised from 1220 to 1221 KiB for the contact dump's own room check through the link fan-out:
+/// 1,249,296 bytes keyed against 1,249,232 before (+64).
 /// Raised from 1,220 to 1,222 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v3_companion` 1,250,528 bytes keyed
 /// against 1,249,232.
@@ -765,6 +770,8 @@ const HELTEC_V3_COMPANION_TARGET: u32 = 1222;
 /// Raised from 1213 to 1214 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 1,242,848 bytes keyed against 1,241,888 before (+960).
+/// Raised from 1214 to 1215 KiB for switching between an app and typed commands on a port without
+/// DTR: 1,243,392 bytes keyed against 1,242,992 before (+400).
 /// Raised from 1,214 to 1,216 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v4_companion` 1,244,512 bytes keyed
 /// against 1,242,928.
@@ -780,6 +787,8 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1216;
 /// Raised from 1255 to 1256 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 1,285,296 bytes keyed against 1,284,288 before (+1008).
+/// Raised from 1256 to 1257 KiB for switching between an app and typed commands on a port without
+/// DTR: 1,286,160 bytes keyed against 1,285,728 before (+432).
 /// Raised from 1,256 to 1,257 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v4r8_companion` 1,286,848 bytes keyed
 /// against 1,285,392.
@@ -1129,6 +1138,8 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 886;
 /// Raised from 2099 to 2100 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 2,150,240 bytes keyed against 2,149,232 before (+1008).
+/// Raised from 2100 to 2101 KiB for the contact dump's own room check through the link fan-out:
+/// 2,150,432 bytes keyed against 2,150,352 before (+80).
 /// Raised from 2,100 to 2,103 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tdeck_companion` 2,152,528 bytes keyed
 /// against 2,150,352.
@@ -1146,6 +1157,8 @@ const ESP_TDECK_TARGET: u32 = 2103;
 /// Raised from 1262 to 1263 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 1,292,608 bytes keyed against 1,291,600 before (+1008).
+/// Raised from 1263 to 1264 KiB for switching between an app and typed commands on a port without
+/// DTR: 1,293,488 bytes keyed against 1,293,024 before (+464).
 /// Raised from 1,263 to 1,265 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_companion` 1,294,432 bytes keyed
 /// against 1,292,672.
