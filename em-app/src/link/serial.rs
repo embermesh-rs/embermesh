@@ -2,8 +2,8 @@
 //! behind a USB bridge. It drives the same [`UsbDemux`] and [`UsbSink`] as the USB task and drains
 //! [`UsbShared::tx`] and the log ring to the stream.
 //!
-//! There is no DTR: the session state follows the demux and ends only at reboot (ZephCore
-//! plain-UART behaviour). There is no NAK either: Companion and Raw modes stop reading while the
+//! There is no DTR: nothing says that the host closed the port, so the traffic itself
+//! changes the session between an app's frames and typed text ([`UsbDemux::without_dtr`]). There is no NAK either: Companion and Raw modes stop reading while the
 //! queues lack room, and the driver's own ring then takes the bytes (and loses any beyond it).
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -75,7 +75,7 @@ where
 }
 
 async fn read_task<R: Read>(mut rx: R, mode: UsbMode, shared: &'static UsbShared) -> ! {
-    let mut demux = UsbDemux::new(mode);
+    let mut demux = UsbDemux::new(mode).without_dtr();
     let mut sink = UsbSink(shared);
     // The session is open from boot; Console mode's quiet window applies only now.
     demux.on_dtr_rise(now_ms());

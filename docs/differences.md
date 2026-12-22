@@ -1004,6 +1004,14 @@ What differs from ZephCore:
   copies every reply, so a TCP client connected at the same time received the PIN), and never go
   to a TCP client (see [Companion WiFi](#companion-wifi), also for the one opt-in exception). If the asking app left, the reply is
   dropped. Every app gets its own `CMD_DEVICE_QUERY` reply when it asks; over TCP the PIN in it is 0.
+- **The wired port changes between an app and typed commands without a reboot.** The nRF52840's USB
+  port tells the node when a program closes it (DTR), and that ends the session, as in ZephCore. The
+  ESP32-S3's USB-Serial-JTAG port and the UART ports (Heltec V3, nRF54L15) do not. With ZephCore's
+  rule alone, typed text there is ignored after the first app message until a reboot, and an app that
+  connects after typed text is not treated as connected. On those ports EmberMesh starts a typed
+  line in an app's session if nothing came for more than 2 seconds before it, and Enter ends the
+  app's session; a complete app message ends a typed session. A line with a byte that nobody types
+  (0 or above 127) is dropped, so a damaged app message does not run as a command.
 
 ## Companion WiFi
 

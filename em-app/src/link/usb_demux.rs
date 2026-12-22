@@ -7,6 +7,11 @@
 //! Console mode: every byte goes to the console, and input within 50 ms after DTR rises is
 //! discarded.
 //!
+//! A port without DTR ([`UsbDemux::without_dtr`]: a UART, the ESP32-S3's USB-Serial-JTAG) never
+//! says that the host closed it, so there the traffic itself changes the session kind. A text
+//! line that starts after [`FRAME_TIMEOUT_MS`] of silence replaces a binary session, and a
+//! complete frame replaces a text session.
+//!
 //! The behaviour follows `ZephyrCompanionUSB.cpp` (`usb_rx_work_fn`, `on_dtr_change`), with one
 //! difference: ZephCore echoes text bytes itself, while here the bytes of an accepted line are
 //! forwarded raw to the console, whose `CliConsole` echoes and edits (the demux never echoes).
@@ -91,6 +96,13 @@ pub struct UsbDemux {
     session: Option<bool>,
     /// Console mode: when DTR rose, while input is still discarded.
     quiet_from: Option<u32>,
+    /// The port has no DTR: the traffic itself ends a session of the other kind.
+    no_dtr: bool,
+    /// Without DTR: when the last bytes came.
+    last_rx_ms: u32,
+    /// Without DTR: the next byte is the first after [`FRAME_TIMEOUT_MS`] of silence, so it can
+    /// start a text line in a binary session.
+    after_silence: bool,
 }
 
 impl UsbDemux {
@@ -108,7 +120,17 @@ impl UsbDemux {
             banner_sent: false,
             session: None,
             quiet_from: None,
+            no_dtr: false,
+            last_rx_ms: 0,
+            after_silence: false,
         }
+    }
+
+    /// The same demux for a port without DTR, where [`on_dtr_drop`](Self::on_dtr_drop) never
+    /// comes (see the module docs). Companion mode only; the other modes have no sessions.
+    pub const fn without_dtr(mut self) -> Self {
+        self.no_dtr = true;
+        self
     }
 
     /// The mode.
@@ -183,8 +205,13 @@ impl UsbDemux {
             self.len = 0;
             self.idx = 0;
         }
+        if self.no_dtr && !bytes.is_empty() {
+            self.after_silence = now_ms.wrapping_sub(self.last_rx_ms) > FRAME_TIMEOUT_MS;
+            self.last_rx_ms = now_ms;
+        }
         for &byte in bytes {
             self.step(now_ms, byte, sink);
+            self.after_silence = false;
         }
     }
 
@@ -209,7 +236,9 @@ impl UsbDemux {
                 } else if is_printable(byte) {
                     // Text mode only before a session starts or inside a text session, never in
                     // a binary session: an official client's bytes must not become CLI input.
-                    if self.session.is_none() || self.session == Some(true) {
+                    // Without DTR, silence before the line says that the client may be gone; the
+                    // session changes only when the line is complete.
+                    if self.session != Some(false) || self.after_silence {
                         self.start_ms = now_ms;
                         self.rx = Rx::Text;
                         if !self.banner_sent {
@@ -227,6 +256,12 @@ impl UsbDemux {
                 // Any text byte is activity.
                 self.start_ms = now_ms;
                 match byte {
+                    // A line in a binary session, and a byte nobody types: every frame header
+                    // has a NUL, so this is a client's broken frame, not a line.
+                    0 | 0x80.. if self.session == Some(false) => {
+                        self.abandon_line(sink);
+                        self.rx = Rx::Idle;
+                    }
                     b'\r' | b'\n' => {
                         if self.line_dropped {
                             // Do not run a truncated line: take back what the console holds.
@@ -297,6 +332,13 @@ impl UsbDemux {
 
     /// The first traffic opens the session: a frame (binary) or a non-empty line (text).
     fn begin_session(&mut self, text: bool, sink: &mut dyn DemuxSink) {
+        if self.no_dtr
+            && let Some(old) = self.session.take_if(|old| *old != text)
+        {
+            // The next text session shows the banner again, as after a DTR drop.
+            self.banner_sent = text;
+            sink.session(LinkEvent::Disconnected, old);
+        }
         if self.session.is_none() {
             self.session = Some(text);
             log::info!(
@@ -633,6 +675,118 @@ mod tests {
         d.push(0, &frame_bytes(&[1]), &mut r);
         r.take();
         d.push(1, b"hello\r", &mut r);
+        assert!(r.take().is_empty());
+        assert_eq!(d.session(), Some(false));
+    }
+
+    /// A demux without DTR in a binary session whose last frame came at 0 ms.
+    fn no_dtr_binary() -> (UsbDemux, Rec) {
+        let mut d = UsbDemux::new(UsbMode::Companion).without_dtr();
+        let mut r = Rec::default();
+        d.push(0, &frame_bytes(&[1]), &mut r);
+        assert_eq!(d.session(), Some(false));
+        r.take();
+        (d, r)
+    }
+
+    #[test]
+    fn without_dtr_a_line_after_silence_replaces_a_binary_session() {
+        let (mut d, mut r) = no_dtr_binary();
+        // Typed one key at a time; the session changes only at Enter.
+        d.push(2001, b"v", &mut r);
+        d.push(2500, b"er", &mut r);
+        assert_eq!(d.session(), Some(false));
+        assert_eq!(r.banners(), 1);
+        assert!(r.sessions().is_empty());
+        r.take();
+        d.push(3000, b"\r", &mut r);
+        assert_eq!(
+            r.take(),
+            [
+                Ev::Console(b'\r'),
+                Ev::Session(LinkEvent::Disconnected, false),
+                Ev::Session(LinkEvent::Connected, true),
+            ]
+        );
+        // From now on a text session like any other: no silence needed.
+        d.push(3001, b"clock\r", &mut r);
+        assert_eq!(r.console_bytes(), b"clock\r");
+        assert!(r.sessions().is_empty() && r.banners() == 0);
+    }
+
+    #[test]
+    fn without_dtr_text_soon_after_a_frame_is_ignored_to_its_end() {
+        let (mut d, mut r) = no_dtr_binary();
+        // Each byte restarts the wait, so the tail of a line never runs as a command.
+        for (i, b) in b"get wifi.ssid; reboot\r".iter().enumerate() {
+            d.push(2000 + 500 * i as u32, &[*b], &mut r);
+        }
+        assert!(r.take().is_empty());
+        assert_eq!(d.session(), Some(false));
+    }
+
+    #[test]
+    fn without_dtr_only_the_first_byte_after_silence_starts_a_line() {
+        // A frame that lost its sync byte: the length, NUL, then a payload with a whole line.
+        let mut broken = frame_bytes(b"x\rreboot\r");
+        broken.remove(0);
+        for len in [broken[0], b'A'] {
+            let (mut d, mut r) = no_dtr_binary();
+            broken[0] = len;
+            d.push(5000, &broken, &mut r);
+            assert!(!r.console_bytes().contains(&b'\r'), "nothing ran");
+            assert!(r.sessions().is_empty());
+            assert_eq!(d.session(), Some(false));
+            // What the console got of it was taken back.
+            let c = r.console_bytes();
+            let erased = c.iter().filter(|b| **b == 0x08).count();
+            assert_eq!(erased * 2, c.len());
+            // The next frame is fine.
+            r.take();
+            d.push(5001, &frame_bytes(&[9]), &mut r);
+            assert_eq!(r.take(), [Ev::Frame(std::vec![9])]);
+        }
+    }
+
+    #[test]
+    fn without_dtr_a_frame_after_silence_keeps_the_binary_session() {
+        let (mut d, mut r) = no_dtr_binary();
+        d.push(100_000, &frame_bytes(b"\rreboot\r"), &mut r);
+        assert_eq!(r.take(), [Ev::Frame(b"\rreboot\r".to_vec())]);
+        // An empty line changes nothing either.
+        d.push(200_000, b"\r\n", &mut r);
+        d.push(300_000, b"a\x7f\r", &mut r);
+        assert!(r.sessions().is_empty());
+        assert_eq!(d.session(), Some(false));
+    }
+
+    #[test]
+    fn without_dtr_a_frame_replaces_a_text_session() {
+        let mut d = UsbDemux::new(UsbMode::Companion).without_dtr();
+        let mut r = Rec::default();
+        d.push(0, b"ver\r", &mut r);
+        r.take();
+        d.push(1, &frame_bytes(&[4]), &mut r);
+        assert_eq!(
+            r.take(),
+            [
+                Ev::Session(LinkEvent::Disconnected, true),
+                Ev::Session(LinkEvent::Connected, false),
+                Ev::Frame(std::vec![4]),
+            ]
+        );
+        // And back, with the banner again.
+        d.push(5000, b"ver\r", &mut r);
+        assert_eq!(r.banners(), 1);
+        assert_eq!(d.session(), Some(true));
+    }
+
+    #[test]
+    fn with_dtr_silence_does_not_end_a_binary_session() {
+        let (mut d, mut r) = companion();
+        d.push(0, &frame_bytes(&[1]), &mut r);
+        r.take();
+        d.push(100_000, b"hello\r", &mut r);
         assert!(r.take().is_empty());
         assert_eq!(d.session(), Some(false));
     }
