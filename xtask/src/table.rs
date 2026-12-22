@@ -755,7 +755,9 @@ const HELTEC_V3_COMPANION_TARGET: u32 = 1221;
 /// Raised from 1213 to 1214 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 1,242,848 bytes keyed against 1,241,888 before (+960).
-const HELTEC_V4_COMPANION_TARGET: u32 = 1214;
+/// Raised from 1214 to 1215 KiB for switching between an app and typed commands on a port without
+/// DTR: 1,243,392 bytes keyed against 1,242,992 before (+400).
+const HELTEC_V4_COMPANION_TARGET: u32 = 1215;
 /// Warn target (KiB) of the Heltec V4-R8 companion: the XIAO's companion (BLE, the OTA hotspot and
 /// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
 /// switching, the eFuse PSRAM guard, the battery reading). Measured 1,282,528 bytes (1252.5 KiB),
@@ -767,7 +769,9 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1214;
 /// Raised from 1255 to 1256 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 1,285,296 bytes keyed against 1,284,288 before (+1008).
-const HELTEC_V4R8_COMPANION_TARGET: u32 = 1256;
+/// Raised from 1256 to 1257 KiB for switching between an app and typed commands on a port without
+/// DTR: 1,286,160 bytes keyed against 1,285,728 before (+432).
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1257;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
 /// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
 /// server 870,592 bytes (850.2 KiB).
@@ -1093,7 +1097,9 @@ const ESP_TDECK_TARGET: u32 = 2101;
 /// Raised from 1262 to 1263 KiB for `wifi.keyexport` (the opt-in for the key
 /// export over WiFi: its command, replies and prefs key):
 /// 1,292,608 bytes keyed against 1,291,600 before (+1008).
-const TBEAM_1W_COMPANION_TARGET: u32 = 1263;
+/// Raised from 1263 to 1264 KiB for switching between an app and typed commands on a port without
+/// DTR: 1,293,488 bytes keyed against 1,293,024 before (+464).
+const TBEAM_1W_COMPANION_TARGET: u32 = 1264;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.
 /// Raised from 877 to 878 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the repeater 898,112 bytes keyed against 897,920 (+192).
