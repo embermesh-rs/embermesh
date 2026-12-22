@@ -179,18 +179,44 @@ pub fn pct(done: u64, estimate: u64) -> u8 {
 /// The display counts as busy for this long after its last strip, ms: the frames of a scroll or a
 /// redraw come closer together than this.
 pub const DISPLAY_QUIET_MS: u32 = 100;
-/// While the display is busy, the free-space count takes one step at most this often, ms.
+/// While the display is busy, background card work pauses at least this long between steps, ms.
 pub const COUNT_PACE_MS: u32 = 25;
 
-/// How long the storage task waits before the next step of the free-space count: 0 (a yield)
-/// while the display has been quiet for [`DISPLAY_QUIET_MS`], else [`COUNT_PACE_MS`]. A step
-/// blocks the main executor for a few milliseconds, and the display task yields between the
-/// strips of a frame: stepping on every yield made each one cost a whole step, and a full frame
-/// take about 0.6 s instead of 0.07 s. Paced, a frame loses at most one step per
-/// [`COUNT_PACE_MS`].
-pub fn count_pause_ms(since_display_ms: u32) -> u32 {
+/// The shortest pause between two steps of background card work, us.
+pub const STEP_PAUSE_MIN_US: u32 = 1_000;
+/// The longest pause after a step of background card work, us: one slow step (a card that
+/// programs for its full 500 ms) does not hold up the next pass for as long again.
+pub const STEP_PAUSE_MAX_US: u32 = 250_000;
+
+/// How long the storage task sleeps after a step of background card work (the free-space count,
+/// a snapshot, a segment preallocation) that took `step_us`: about as long as the step, so the
+/// work takes at most about half of the main executor's time. A yield is not enough: the
+/// executor then never goes idle, so the threads below it get no time at all, and every other
+/// task on it waits for a step each time it yields.
+///
+/// While the display draws (its last strip less than [`DISPLAY_QUIET_MS`] ago) the pause is at
+/// least [`COUNT_PACE_MS`]: the display task yields between the strips of a frame, and a step in
+/// each gap made a full frame take about 0.6 s instead of 0.07 s.
+pub fn step_pause_us(step_us: u64, since_display_ms: u32) -> u32 {
+    let pause = u32::try_from(step_us)
+        .unwrap_or(u32::MAX)
+        .clamp(STEP_PAUSE_MIN_US, STEP_PAUSE_MAX_US);
     if since_display_ms < DISPLAY_QUIET_MS {
-        COUNT_PACE_MS
+        pause.max(COUNT_PACE_MS * 1000)
+    } else {
+        pause
+    }
+}
+
+/// How long the storage task sleeps after a step of the free-space count, us. Normally
+/// [`step_pause_us`]. While a command of the user waits for the count to end
+/// (`command_waits`), the count goes as fast as it can: [`COUNT_PACE_MS`] while the display
+/// draws, else 0 (a yield).
+pub fn count_pause_us(step_us: u64, since_display_ms: u32, command_waits: bool) -> u32 {
+    if !command_waits {
+        step_pause_us(step_us, since_display_ms)
+    } else if since_display_ms < DISPLAY_QUIET_MS {
+        COUNT_PACE_MS * 1000
     } else {
         0
     }
@@ -201,15 +227,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_count_is_paced_only_while_the_display_draws() {
-        assert_eq!(count_pause_ms(0), COUNT_PACE_MS);
-        assert_eq!(count_pause_ms(DISPLAY_QUIET_MS - 1), COUNT_PACE_MS);
-        assert_eq!(count_pause_ms(DISPLAY_QUIET_MS), 0);
-        assert_eq!(count_pause_ms(u32::MAX), 0);
-        // With the clock's wrap: a strip "in the future" reads as 0 ms ago, so busy.
-        assert_eq!(count_pause_ms(since(1000, 900)), COUNT_PACE_MS);
+    fn background_steps_pause_about_as_long_as_they_took() {
+        let quiet = DISPLAY_QUIET_MS;
+        assert_eq!(step_pause_us(0, quiet), STEP_PAUSE_MIN_US, "never a yield");
+        assert_eq!(step_pause_us(999, quiet), STEP_PAUSE_MIN_US);
+        assert_eq!(step_pause_us(1_001, quiet), 1_001);
+        assert_eq!(step_pause_us(5_000, u32::MAX), 5_000);
+        assert_eq!(step_pause_us(169_000, quiet), 169_000);
+        assert_eq!(step_pause_us(250_001, quiet), STEP_PAUSE_MAX_US);
+        assert_eq!(
+            step_pause_us(u64::from(u32::MAX) + 1, quiet),
+            STEP_PAUSE_MAX_US
+        );
+        assert_eq!(step_pause_us(u64::MAX, quiet), STEP_PAUSE_MAX_US);
+    }
+
+    #[test]
+    fn background_steps_leave_more_room_while_the_display_draws() {
+        let pace = COUNT_PACE_MS * 1000;
+        assert_eq!(step_pause_us(0, 0), pace);
+        assert_eq!(step_pause_us(5_000, DISPLAY_QUIET_MS - 1), pace);
+        assert_eq!(step_pause_us(5_000, DISPLAY_QUIET_MS), 5_000);
+        assert_eq!(step_pause_us(40_000, 0), 40_000, "a long step still counts");
+        // A strip "in the future" reads as 0 ms ago, so busy.
+        assert_eq!(step_pause_us(5_000, since(1000, 900)), pace);
         // The pace leaves the display most of the time: a step of a few ms per pace.
         const { assert!(COUNT_PACE_MS >= 20 && DISPLAY_QUIET_MS > COUNT_PACE_MS) };
+    }
+
+    #[test]
+    fn the_count_hurries_only_for_a_waiting_command() {
+        for step in [0, 4_000, 169_000, u64::MAX] {
+            for shown in [0, DISPLAY_QUIET_MS - 1, DISPLAY_QUIET_MS, u32::MAX] {
+                assert_eq!(
+                    count_pause_us(step, shown, false),
+                    step_pause_us(step, shown)
+                );
+            }
+        }
+        assert_eq!(count_pause_us(4_000, DISPLAY_QUIET_MS, true), 0, "a yield");
+        assert_eq!(count_pause_us(u64::MAX, u32::MAX, true), 0);
+        assert_eq!(
+            count_pause_us(4_000, DISPLAY_QUIET_MS - 1, true),
+            COUNT_PACE_MS * 1000,
+            "the display still comes first"
+        );
     }
 
     fn id(n: u8) -> [u8; 16] {
@@ -329,8 +391,8 @@ mod tests {
         assert!(ctr_write_due(true, Some(1000), 1000 + sign + 5));
         assert!(flush_due(1, since(1000, 1000 + sign), 0));
         assert_eq!(
-            count_pause_ms(since(1000, 1000 + sign)),
-            0,
+            step_pause_us(5_000, since(1000, 1000 + sign)),
+            5_000,
             "the display is quiet"
         );
         // Past 49.7 days the count saturates instead of wrapping to a small number.

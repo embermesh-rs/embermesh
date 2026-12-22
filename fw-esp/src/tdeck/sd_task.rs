@@ -11,8 +11,13 @@
 //!   (once per boot) and reports `Ready`. Both reads go in steps of 8 blocks with a yield between
 //!   them, so the UI and the mesh loop keep running while a large card is read.
 //! - **Free space**: after an open the card's FAT is counted in steps of a few blocks, before
-//!   anything is written. While the display draws, one step at most every 25 ms
-//!   (`pure::sd_policy::count_pause_ms`), so the UI stays at its normal frame time.
+//!   anything is written.
+//! - **Pacing**: work nobody waits for (the count, the snapshots, the preallocation of journal
+//!   segments) sleeps after each step for about as long as the step took, and longer while the
+//!   display draws (`pure::sd_policy::step_pause_us`), so the UI stays at its normal frame time
+//!   and the threads below the main executor get to run. Work the user waits for goes on with
+//!   only a yield between steps: the reads of the start, a backup, the deletion of old folders,
+//!   the halt, and the count itself while a command waits for it.
 //! - **Journal**: takes the bridge's records 8 at a time and appends them, when 8 wait, when the
 //!   oldest has waited 2 s, or when the UI has been idle 300 ms. Each record leaves the task's
 //!   buffer as soon as its slot is written: after a card error the store is reopened, and the
@@ -46,7 +51,8 @@
 //!   meanwhile (up to 256).
 //!
 //! Every store call is blocking and bounded (a command and a few blocks, or one unit of
-//! background work); the task yields between them, and the radio's interrupt executor preempts it.
+//! background work); the task yields or sleeps between them, and the radio's interrupt executor
+//! preempts it.
 //! A block write also waits out the card's programming time inside the call (see em-sdstore's
 //! `sdspi` module: usually under a millisecond, at most 500 ms on a failing card).
 //! Keys come from the role through the mesh task ([`serve_keys`]) and are never logged; a key
@@ -920,24 +926,33 @@ impl Task {
         store: &mut Store,
     ) -> Result<core::convert::Infallible, SdError> {
         let mut busy = false;
+        // How long the last pass worked, for the pause after it.
+        let mut worked = Duration::from_ticks(0);
         loop {
             // A halt beats everything, checked at the top of every pass (busy or not).
             if HALT.try_take().is_some() {
                 return self.halt(store).await;
             }
             // Nothing is written until the free space is known (a write starts the count over).
-            // While the display draws, the count is paced, so the strips of a frame do not each
-            // wait for a step (`sd_policy::count_pause_ms`).
+            // Commands wait for it too, so it hurries while one does.
+            let t0 = Instant::now();
             if !self.count_step(store)? {
-                match sd_policy::count_pause_ms(crate::chip::shared_spi::display_idle_ms()) {
+                match sd_policy::count_pause_us(
+                    t0.elapsed().as_micros(),
+                    crate::chip::shared_spi::display_idle_ms(),
+                    SD.command_waiting(),
+                ) {
                     0 => embassy_futures::yield_now().await,
                     // A halt waits at most this long (it is checked at the top of the loop).
-                    ms => Timer::after_millis(u64::from(ms)).await,
+                    us => Timer::after_micros(u64::from(us)).await,
                 }
                 continue;
             }
-            if busy {
-                embassy_futures::yield_now().await;
+            let wait = if busy {
+                Duration::from_micros(u64::from(sd_policy::step_pause_us(
+                    worked.as_micros(),
+                    crate::chip::shared_spi::display_idle_ms(),
+                )))
             } else {
                 let ckpt = if self.appended {
                     sd_policy::CHECKPOINT_MS
@@ -945,16 +960,12 @@ impl Task {
                 } else {
                     60_000
                 };
-                let ms = self.flush_wait().min(ckpt).max(10);
-                select3(
-                    SD.changed(),
-                    Timer::after_millis(u64::from(ms)),
-                    WAKE.wait(),
-                )
-                .await;
-                if HALT.signaled() {
-                    continue;
-                }
+                Duration::from_millis(u64::from(self.flush_wait().min(ckpt).max(10)))
+            };
+            // Records, a command, a halt or a bench request end the pause early.
+            select3(SD.changed(), Timer::after(wait), WAKE.wait()).await;
+            if HALT.signaled() {
+                continue;
             }
             while let Some(c) = SD.take_command() {
                 self.command(store, c).await?;
@@ -966,6 +977,7 @@ impl Task {
             while let Some(b) = BENCH.lock(|q| q.borrow_mut().pop_front()) {
                 self.bench(store, b).await?;
             }
+            let t0 = Instant::now();
             let mut did = self.flush(store, false)?;
             if let Some(snap) = SD.take_snapshot() {
                 self.put_snapshot(store, snap)?;
@@ -985,6 +997,7 @@ impl Task {
             if did || !busy {
                 self.refresh(store)?;
             }
+            worked = t0.elapsed();
         }
     }
 
