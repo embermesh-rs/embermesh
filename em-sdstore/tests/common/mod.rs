@@ -346,7 +346,7 @@ pub fn drain(store: &mut Store) {
     while store.step().unwrap() {}
 }
 
-/// Raw FAT32 check of the image: clusters linked from two places (must never happen),
+/// Raw FAT check of the image: clusters linked from two places (must never happen),
 /// files whose chain is shorter than their size (lost data), and allocated clusters no
 /// entry reaches (leaks; expected only after power cuts).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -357,23 +357,9 @@ pub struct FatCheck {
 }
 
 pub fn fat_check(img: &Image) -> FatCheck {
-    let le16 = |b: &[u8], a: usize| u32::from(u16::from_le_bytes([b[a], b[a + 1]]));
-    let le32 = |b: &[u8], a: usize| u32::from_le_bytes([b[a], b[a + 1], b[a + 2], b[a + 3]]);
-    let bpb = img.get(PART_START);
-    let spc = u32::from(bpb[13]);
-    let reserved = le16(&bpb, 14);
-    let nfats = u32::from(bpb[16]);
-    let total = le32(&bpb, 32);
-    let fat_size = le32(&bpb, 36);
-    let root_clus = le32(&bpb, 44);
-    let fat_start = PART_START + reserved;
-    let data_start = fat_start + nfats * fat_size;
-    let clusters = (total - reserved - nfats * fat_size) / spc;
-    let fat = |c: u32| -> u32 {
-        let off = c * 4;
-        let b = img.get(fat_start + off / 512);
-        le32(&b, (off % 512) as usize) & 0x0FFF_FFFF
-    };
+    let l = layout(img);
+    let (spc, data_start, clusters) = (l.spc, l.data_start, l.clusters);
+    let fat = |c: u32| get_fat(img, c);
     let mut seen = BTreeSet::new();
     let mut out = FatCheck::default();
     let chain = |first: u32, seen: &mut BTreeSet<u32>, out: &mut FatCheck| -> Vec<u32> {
@@ -389,12 +375,19 @@ pub fn fat_check(img: &Image) -> FatCheck {
         }
         v
     };
-    let mut stack = vec![root_clus];
-    while let Some(dc) = stack.pop() {
-        let dir_clusters = chain(dc, &mut seen, &mut out);
-        'dir: for c in dir_clusters {
-            for blk in 0..spc {
-                let b = img.get(data_start + (c - 2) * spc + blk);
+    // `None`: the root directory of FAT16, which has no clusters.
+    let mut stack = vec![Some(l.root_cluster).filter(|_| l.fat32)];
+    while let Some(dir) = stack.pop() {
+        let runs: Vec<(u32, u32)> = match dir {
+            None => vec![(data_start - l.root_blocks, l.root_blocks)],
+            Some(dc) => chain(dc, &mut seen, &mut out)
+                .into_iter()
+                .map(|c| (data_start + (c - 2) * spc, spc))
+                .collect(),
+        };
+        'dir: for (start, blocks) in runs {
+            for blk in start..start + blocks {
+                let b = img.get(blk);
                 for e in b.as_chunks::<32>().0 {
                     if e[0] == 0 {
                         break 'dir;
@@ -402,9 +395,10 @@ pub fn fat_check(img: &Image) -> FatCheck {
                     if e[0] == 0xE5 || e[11] == 0x0F || e[11] & 0x08 != 0 || e[0] == b'.' {
                         continue;
                     }
-                    let first = (le16(e, 20) << 16) | le16(e, 26);
+                    let hi = if l.fat32 { le16(e, 20) } else { 0 };
+                    let first = (hi << 16) | le16(e, 26);
                     if e[11] & 0x10 != 0 {
-                        stack.push(first);
+                        stack.push(Some(first));
                     } else {
                         let size = le32(e, 28);
                         let need = size.div_ceil(512 * spc);
@@ -551,27 +545,62 @@ pub fn le32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-/// The FAT32 layout of a FAT32 image.
+pub fn le16(b: &[u8], at: usize) -> u32 {
+    u32::from(u16::from_le_bytes([b[at], b[at + 1]]))
+}
+
+/// The layout of an image.
 pub struct Layout {
+    pub fat32: bool,
     pub fat_start: u32,
     pub fat_size: u32,
     pub num_fats: u32,
     pub data_start: u32,
     pub spc: u32,
+    /// Clusters of the volume: numbers 2..clusters + 2.
+    pub clusters: u32,
+    /// Blocks of the FAT16 root directory, which end at `data_start`.
+    pub root_blocks: u32,
+    /// The root directory on FAT32.
+    pub root_cluster: u32,
+}
+
+impl Layout {
+    /// Where the FAT entry of `cluster` is in the first copy: block, offset, bytes.
+    pub fn fat_entry(&self, cluster: u32) -> (u32, usize, usize) {
+        let n = if self.fat32 { 4 } else { 2 };
+        let at = cluster * n;
+        (self.fat_start + at / 512, (at % 512) as usize, n as usize)
+    }
 }
 
 pub fn layout(img: &Image) -> Layout {
     let bpb = img.get(PART_START);
-    let reserved = u32::from(u16::from_le_bytes([bpb[14], bpb[15]]));
     let num_fats = u32::from(bpb[16]);
-    let fat_size = le32(&bpb, 36);
-    let fat_start = PART_START + reserved;
+    let spc = u32::from(bpb[13]);
+    let fat32 = le16(&bpb, 22) == 0;
+    let fat_size = if fat32 {
+        le32(&bpb, 36)
+    } else {
+        le16(&bpb, 22)
+    };
+    let total = match le16(&bpb, 19) {
+        0 => le32(&bpb, 32),
+        n => n,
+    };
+    let root_blocks = (le16(&bpb, 17) * 32).div_ceil(512);
+    let fat_start = PART_START + le16(&bpb, 14);
+    let data_start = fat_start + num_fats * fat_size + root_blocks;
     Layout {
+        fat32,
         fat_start,
         fat_size,
         num_fats,
-        data_start: fat_start + num_fats * fat_size,
-        spc: u32::from(bpb[13]),
+        data_start,
+        spc,
+        clusters: (PART_START + total - data_start) / spc,
+        root_blocks,
+        root_cluster: le32(&bpb, 44),
     }
 }
 
@@ -597,18 +626,45 @@ pub fn entry_cluster(img: &Image, (blk, at): (u32, usize)) -> u32 {
 
 pub fn set_fat(img: &mut Image, cluster: u32, value: u32) {
     let l = layout(img);
+    let (blk, at, n) = l.fat_entry(cluster);
     for copy in 0..l.num_fats {
-        let blk = l.fat_start + copy * l.fat_size + cluster * 4 / 512;
-        let mut b = img.get(blk);
-        let at = (cluster * 4 % 512) as usize;
-        b[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        img.put(blk, &b);
+        patch(img, blk + copy * l.fat_size, at, &value.to_le_bytes()[..n]);
     }
 }
 
 pub fn get_fat(img: &Image, cluster: u32) -> u32 {
-    let b = img.get(layout(img).fat_start + cluster * 4 / 512);
-    le32(&b, (cluster * 4 % 512) as usize) & 0x0FFF_FFFF
+    let (blk, at, n) = layout(img).fat_entry(cluster);
+    let b = img.get(blk);
+    if n == 4 {
+        le32(&b, at) & 0x0FFF_FFFF
+    } else {
+        le16(&b, at)
+    }
+}
+
+/// Marks every free cluster of an image as taken but the last `n` free ones, and gives those back.
+/// The entries behind the last cluster ([`fat_tail`]) become 0, as most formatters leave them
+/// (`fatfs` marks them).
+pub fn leave_free(img: &mut Image, n: usize) -> Vec<u32> {
+    let end = layout(img).clusters + 2;
+    let mut free: Vec<u32> = (2..end).filter(|&c| get_fat(img, c) == 0).collect();
+    let left = free.split_off(free.len() - n);
+    free.iter().for_each(|&c| set_fat(img, c, 0x0FFF_FFFF));
+    let l = layout(img);
+    let (blk, at, _) = l.fat_entry(end);
+    for copy in 0..l.num_fats {
+        patch(img, blk + copy * l.fat_size, at, &vec![0; 512 - at]);
+    }
+    left
+}
+
+/// The entries of the last FAT block that belong to no cluster, of every copy of the FAT.
+pub fn fat_tail(img: &Image) -> Vec<Vec<u8>> {
+    let l = layout(img);
+    let (blk, at, _) = l.fat_entry(l.clusters + 2);
+    (0..l.num_fats)
+        .map(|c| img.get(blk + c * l.fat_size)[at..].to_vec())
+        .collect()
 }
 
 pub fn patch(img: &mut Image, blk: u32, at: usize, bytes: &[u8]) {

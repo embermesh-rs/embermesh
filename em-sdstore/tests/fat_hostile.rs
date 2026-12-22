@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 
 use common::*;
 use em_sdstore::{FixedTime, OpenError};
-use embedded_sdmmc::{VolumeIdx, VolumeManager};
+use embedded_sdmmc::{Mode, VolumeIdx, VolumeManager};
 
 /// A card with this node's folder and a few records.
 fn store_card() -> Card {
@@ -97,6 +97,43 @@ fn more_clusters_than_fat32_can_number_are_refused() {
     );
     let e = mount_and_walk(img).unwrap_err();
     assert!(e.contains("Too many clusters"), "{e}");
+}
+
+#[test]
+fn a_full_volume_gives_its_last_cluster_and_none_past_the_end() {
+    for (kind, cluster, mib) in [
+        (fatfs::FatType::Fat32, 512, 40),
+        (fatfs::FatType::Fat16, 1024, 10),
+    ] {
+        let mut img = fat_image(mib, kind, cluster);
+        // The very last cluster of the volume and two before it.
+        let left = leave_free(&mut img, 3);
+        assert_eq!(left[2], layout(&img).clusters + 1);
+        let tail = fat_tail(&img);
+        assert!(!tail[0].is_empty(), "the last FAT block goes on");
+        assert!(tail[0].iter().all(|&b| b == 0), "and looks free");
+        let card = Card::new(img);
+        let vm: VolumeManager<Card, FixedTime, 4, 4, 1> =
+            VolumeManager::new(card.clone(), FixedTime);
+        let vol = vm.open_raw_volume(VolumeIdx(0)).unwrap();
+        let root = vm.open_root_dir(vol).unwrap();
+        let f = vm
+            .open_file_in_dir(root, "LAST.TXT", Mode::ReadWriteCreate)
+            .unwrap();
+        for i in 0..3u8 {
+            vm.write(f, &vec![i + 1; cluster as usize]).unwrap();
+        }
+        // Twice: with and without a hint where to look.
+        for _ in 0..2 {
+            assert!(vm.write(f, &[9]).is_err(), "no cluster is left");
+        }
+        vm.close_file(f).unwrap();
+        let img = card.image();
+        assert_eq!(fat_tail(&img), tail, "{kind:?}");
+        assert_eq!(Pc::mount(&img).free_clusters(), 0);
+        let want: Vec<u8> = (1..=3u8).flat_map(|i| vec![i; cluster as usize]).collect();
+        assert!(read_path(&img, "LAST.TXT") == want);
+    }
 }
 
 #[test]
