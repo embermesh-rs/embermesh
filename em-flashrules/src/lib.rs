@@ -372,6 +372,8 @@ pub const BOARDS: &[BoardSpec] = &[
         ext: None,
         marker_prefix: Some("embermesh-tbeams3-"),
     },
+    // The Elecrow ThinkNode M3: the RAK4631's layout (S140 6.1.1, app at 0x26000).
+    nrf52("elecrow-thinknode-m3", "m3", 0x2_6000),
 ];
 
 /// The board with canonical name or alias `name`.
@@ -972,7 +974,7 @@ mod tests {
                 assert!(d.end() <= u64::from(b.flash_size), "{}", b.name);
             }
         }
-        assert_eq!(BOARDS.len(), 22);
+        assert_eq!(BOARDS.len(), 23);
         for b in BOARDS {
             let want = matches!(
                 b.name,
@@ -1159,6 +1161,21 @@ mod tests {
         }
         assert_eq!(board("wio"), None);
         assert_eq!(board("tag"), None);
+    }
+
+    #[test]
+    fn the_thinknode_m3_has_the_rak4631_layout() {
+        let m3 = board("elecrow-thinknode-m3").unwrap();
+        let rak = board("rak4631").unwrap();
+        assert_eq!(board("m3"), Some(m3));
+        assert_eq!(
+            (m3.chip, m3.flash_size, m3.app, m3.data, m3.ext),
+            (rak.chip, rak.flash_size, rak.app, rak.data, rak.ext)
+        );
+        assert_eq!(m3.app.addr, 0x2_6000);
+        for near in ["thinknode", "thinknode-m3", "m1", "M3"] {
+            assert_eq!(board(near), None, "{near}");
+        }
     }
 
     #[test]

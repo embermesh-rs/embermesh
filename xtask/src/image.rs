@@ -1000,6 +1000,7 @@ mod tests {
                 "heltec_t114_WIPE-identity-and-contacts.uf2",
                 "seeed_wio_tracker_l1_WIPE-identity-and-contacts.uf2",
                 "rak_wismesh_tag_WIPE-identity-and-contacts.uf2",
+                "elecrow_thinknode_m3_WIPE-identity-and-contacts.uf2",
                 "lilygo_techo_WIPE-identity-and-contacts.uf2",
             ]
         );
@@ -1160,6 +1161,29 @@ mod tests {
                 "{role}"
             );
         }
+    }
+
+    #[test]
+    fn thinknode_m3_images_carry_the_lr1110_driver_and_gps() {
+        for role in [Role::Companion, Role::Repeater, Role::Maint, Role::Wipe] {
+            assert_eq!(
+                feats(Board::ElecrowThinkNodeM3, role, false, false),
+                feats(Board::SeeedT1000e, role, false, false),
+                "{role}"
+            );
+        }
+        for role in [Role::RoomServer, Role::Sensor] {
+            assert_eq!(
+                feats(Board::ElecrowThinkNodeM3, role, false, false),
+                "nrf52840,lr1110,gps,stack-logs,info-logs",
+                "{role}"
+            );
+        }
+        // KISS has no GPS.
+        assert_eq!(
+            feats(Board::ElecrowThinkNodeM3, Role::Kiss, false, false),
+            "nrf52840,lr1110,stack-logs,info-logs"
+        );
     }
 
     #[test]

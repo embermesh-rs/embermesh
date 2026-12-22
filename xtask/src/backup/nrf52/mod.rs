@@ -1217,6 +1217,7 @@ mod tests {
             (Board::Techo, "LilyGo-T-Echo-v1"),
             (Board::SeeedWioTrackerL1, "TRACKER L1"),
             (Board::RakWismeshTag, "WisMesh-Tag"),
+            (Board::ElecrowThinkNodeM3, "nRF52840-ThinkNode-M3-v1"),
         ];
         for (own, id) in ids {
             let info = BootInfo {

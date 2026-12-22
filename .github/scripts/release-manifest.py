@@ -47,6 +47,7 @@ NRF52_BOARDS = {
     "heltec_t114": "heltec-t114",  # untested
     "seeed_wio_tracker_l1": "seeed-wio-tracker-l1",  # untested
     "rak_wismesh_tag": "rak-wismesh-tag",  # untested
+    "elecrow_thinknode_m3": "elecrow-thinknode-m3",  # untested
 }
 # file-name prefix -> manifest board name, the ESP32-S3 boards with every ESP_MERGED and ESP_OTA role
 ESP_BOARDS = {

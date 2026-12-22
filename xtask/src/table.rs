@@ -172,6 +172,9 @@ pub enum Board {
     /// AXP2101 power chip; native USB-Serial-JTAG). Released, marked untested. The LR1121 version
     /// is not supported.
     LilygoTbeamSupreme,
+    /// Elecrow ThinkNode M3 (nRF52840, LR1110 radio, NMEA GNSS, no screen; S140 6.1.1, app at
+    /// 0x26000). Released, marked untested. Its stock bootloader's Board-ID is not known.
+    ElecrowThinkNodeM3,
 }
 
 impl Board {
@@ -188,7 +191,7 @@ impl Board {
     }
 
     /// Every board, in table order.
-    pub const ALL: [Board; 22] = [
+    pub const ALL: [Board; 23] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -211,6 +214,7 @@ impl Board {
         Board::RakWismeshTag,
         Board::StationG2,
         Board::LilygoTbeamSupreme,
+        Board::ElecrowThinkNodeM3,
     ];
 
     /// Canonical command-line name.
@@ -238,6 +242,7 @@ impl Board {
             Board::RakWismeshTag => "rak-wismesh-tag",
             Board::StationG2 => "station-g2",
             Board::LilygoTbeamSupreme => "lilygo-tbeam-supreme",
+            Board::ElecrowThinkNodeM3 => "elecrow-thinknode-m3",
         }
     }
 
@@ -264,7 +269,8 @@ impl Board {
             | Board::SeeedWioTrackerL1
             | Board::RakWismeshTag
             | Board::StationG2
-            | Board::LilygoTbeamSupreme => BoardStatus::Untested,
+            | Board::LilygoTbeamSupreme
+            | Board::ElecrowThinkNodeM3 => BoardStatus::Untested,
             Board::Xiao54Lr2021 => BoardStatus::Unreleased,
         }
     }
@@ -294,6 +300,7 @@ impl Board {
             Board::RakWismeshTag => "RAK WisMesh Tag",
             Board::StationG2 => "B&Q Station G2",
             Board::LilygoTbeamSupreme => "LilyGo T-Beam Supreme",
+            Board::ElecrowThinkNodeM3 => "Elecrow ThinkNode M3",
         }
     }
 
@@ -308,6 +315,7 @@ impl Board {
             | Board::HeltecT096
             | Board::HeltecT114
             | Board::RakWismeshTag
+            | Board::ElecrowThinkNodeM3
             | Board::Techo => Some(0x00B6),
             // s140 7.3.0
             Board::Xiao
@@ -354,6 +362,7 @@ impl Board {
             Board::RakWismeshTag => "wismesh-tag",
             Board::StationG2 => "g2",
             Board::LilygoTbeamSupreme => "tbeams3",
+            Board::ElecrowThinkNodeM3 => "m3",
         }
     }
 
@@ -563,7 +572,7 @@ pub enum Feature {
     /// The environment sensors (`fw-nrf`, `env-sensors`: the RAK4631 and Wio Tracker L1 images).
     EnvSensors,
     /// The LR1110 radio driver in place of the SX126x one (`fw-nrf`, nRF52840: the Seeed
-    /// T1000-E).
+    /// T1000-E and the Elecrow ThinkNode M3).
     Lr1110,
     /// The companion's WiFi station and TCP companion port next to BLE (`fw-esp`
     /// `companion-wifi`; the XIAO ESP32-S3 companion).
@@ -1134,9 +1143,10 @@ const TBEAM_SUPREME_TARGET: u32 = TBEAM_1W_TARGET;
 const TBEAM_SUPREME_OBSERVER_TARGET: u32 = HELTEC_V3_OBSERVER_TARGET;
 
 use Board::{
-    HeltecT1, HeltecT096, HeltecT114, HeltecV3, HeltecV4, HeltecV4R8, LilygoTbeam1w,
-    LilygoTbeamSupreme, LilygoTdeck, Rak3112, Rak3401, Rak4631, RakWismeshTag, SeeedSensecapSolar,
-    SeeedT1000e, SeeedWioTrackerL1, StationG2, Techo, Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3,
+    ElecrowThinkNodeM3, HeltecT1, HeltecT096, HeltecT114, HeltecV3, HeltecV4, HeltecV4R8,
+    LilygoTbeam1w, LilygoTbeamSupreme, LilygoTdeck, Rak3112, Rak3401, Rak4631, RakWismeshTag,
+    SeeedSensecapSolar, SeeedT1000e, SeeedWioTrackerL1, StationG2, Techo, Xiao, Xiao54,
+    Xiao54Lr2021, XiaoEsp32s3,
 };
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
@@ -1152,7 +1162,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 151] = [
+pub const IMAGES: [Image; 158] = [
     img(
         Xiao,
         Repeater,
@@ -1570,6 +1580,48 @@ pub const IMAGES: [Image; 151] = [
         S140V6_BASE,
         240,
     ),
+    // The Elecrow ThinkNode M3 (LR1110): released, marked untested. No screen or external flash;
+    // GPS on every node role but KISS; the role size targets of a board without a screen.
+    img(
+        ElecrowThinkNodeM3,
+        Companion,
+        "elecrow_thinknode_m3_companion",
+        &[Feature::Lr1110, Feature::Gps],
+        S140V6_BASE,
+        560,
+    ),
+    img(
+        ElecrowThinkNodeM3,
+        Repeater,
+        "elecrow_thinknode_m3_repeater",
+        &[Feature::Lr1110, Feature::Gps],
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        ElecrowThinkNodeM3,
+        RoomServer,
+        "elecrow_thinknode_m3_room_server",
+        &[Feature::Lr1110, Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        ElecrowThinkNodeM3,
+        Sensor,
+        "elecrow_thinknode_m3_sensor",
+        &[Feature::Lr1110, Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        ElecrowThinkNodeM3,
+        Kiss,
+        "elecrow_thinknode_m3_kiss",
+        &[Feature::Lr1110],
+        S140V6_BASE,
+        240,
+    ),
     // Tool images: the backup and restore server, one per nRF52840 board. Warn-only size gate.
     img(
         Xiao,
@@ -1605,6 +1657,14 @@ pub const IMAGES: [Image; 151] = [
         RakWismeshTag,
         Maint,
         "rak_wismesh_tag_maint",
+        &[],
+        S140V6_BASE,
+        48,
+    ),
+    img(
+        ElecrowThinkNodeM3,
+        Maint,
+        "elecrow_thinknode_m3_maint",
         &[],
         S140V6_BASE,
         48,
@@ -1653,6 +1713,14 @@ pub const IMAGES: [Image; 151] = [
         RakWismeshTag,
         Wipe,
         "rak_wismesh_tag_wipe",
+        &[],
+        S140V6_BASE,
+        48,
+    ),
+    img(
+        ElecrowThinkNodeM3,
+        Wipe,
+        "elecrow_thinknode_m3_wipe",
         &[],
         S140V6_BASE,
         48,
@@ -2335,7 +2403,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (51, 7, 64)
+            (56, 7, 64)
         );
     }
 
@@ -2406,6 +2474,7 @@ mod tests {
                 Board::RakWismeshTag => "rak_wismesh_tag",
                 Board::StationG2 => "station_g2",
                 Board::LilygoTbeamSupreme => "lilygo_tbeam_supreme",
+                Board::ElecrowThinkNodeM3 => "elecrow_thinknode_m3",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
@@ -2522,6 +2591,45 @@ mod tests {
     }
 
     #[test]
+    fn thinknode_m3_rows_are_released_as_untested() {
+        let both: &[Feature] = &[Feature::Lr1110, Feature::Gps];
+        let radio: &[Feature] = &[Feature::Lr1110];
+        let board = Board::ElecrowThinkNodeM3;
+        let want: [(Role, &str, u32, &[Feature]); 7] = [
+            (Role::Companion, "elecrow_thinknode_m3_companion", 560, both),
+            (Role::Repeater, "elecrow_thinknode_m3_repeater", 450, both),
+            (
+                Role::RoomServer,
+                "elecrow_thinknode_m3_room_server",
+                360,
+                both,
+            ),
+            (Role::Sensor, "elecrow_thinknode_m3_sensor", 360, both),
+            (Role::Kiss, "elecrow_thinknode_m3_kiss", 240, radio),
+            (Role::Maint, "elecrow_thinknode_m3_maint", 48, &[]),
+            (Role::Wipe, "elecrow_thinknode_m3_wipe", 48, &[]),
+        ];
+        assert_eq!(
+            IMAGES.iter().filter(|i| i.board == board).count(),
+            want.len()
+        );
+        for (role, bin, kib, features) in want {
+            let i = find(board, role).unwrap();
+            assert_eq!((i.bin, i.target_kib, i.base), (bin, kib, 0x26000));
+            assert_eq!(i.features, features, "{bin}");
+            let node = !role.is_tool();
+            assert_eq!((i.shipped, i.release), (node, node), "{bin}");
+        }
+        assert_eq!(board.status(), BoardStatus::Untested);
+        assert_eq!(board.sd_fwid(), Some(0x00B6));
+        assert_eq!(board.chip(), Chip::Nrf52840);
+        assert!(!board.requires_probe_serial());
+        for near in ["thinknode", "thinknode-m3", "M3", "elecrow_thinknode_m3"] {
+            assert_eq!(Board::parse(near), None, "{near}");
+        }
+    }
+
+    #[test]
     fn heltec_t096_rows_are_released_as_the_t1s() {
         let gps: &[Feature] = &[Feature::Gps];
         let want: [(Role, &str, u32, &[Feature]); 7] = [
@@ -2611,8 +2719,11 @@ mod tests {
         for near in ["t1000", "seeed", "t1000-e", "seeed_t1000e", "T1000E"] {
             assert_eq!(Board::parse(near), None, "{near}");
         }
-        // The LR1110 driver is on the T1000-E's node images and nowhere else.
-        for i in IMAGES.iter().filter(|i| i.board != Board::SeeedT1000e) {
+        // The LR1110 driver is on the T1000-E's and the ThinkNode M3's images only.
+        for i in IMAGES
+            .iter()
+            .filter(|i| !matches!(i.board, Board::SeeedT1000e | Board::ElecrowThinkNodeM3))
+        {
             assert!(!i.features.contains(&Feature::Lr1110), "{}", i.bin);
         }
     }
@@ -2948,6 +3059,7 @@ mod tests {
             Board::HeltecT114,
             Board::SeeedWioTrackerL1,
             Board::RakWismeshTag,
+            Board::ElecrowThinkNodeM3,
         ] {
             let i = find(b, Role::Wipe).unwrap_or_else(|| panic!("{b} has no wipe image"));
             let m = find(b, Role::Maint).unwrap();
@@ -2975,6 +3087,7 @@ mod tests {
             Board::HeltecT114,
             Board::SeeedWioTrackerL1,
             Board::RakWismeshTag,
+            Board::ElecrowThinkNodeM3,
         ] {
             let i = find(b, Role::Maint).unwrap_or_else(|| panic!("{b} has no maint image"));
             assert!(!i.shipped && i.chip == Chip::Nrf52840, "{}", i.bin);
@@ -3113,6 +3226,8 @@ mod tests {
             ("wio-l1", Board::SeeedWioTrackerL1),
             ("rak-wismesh-tag", Board::RakWismeshTag),
             ("wismesh-tag", Board::RakWismeshTag),
+            ("elecrow-thinknode-m3", Board::ElecrowThinkNodeM3),
+            ("m3", Board::ElecrowThinkNodeM3),
             ("station-g2", Board::StationG2),
             ("g2", Board::StationG2),
             ("lilygo-tbeam-supreme", Board::LilygoTbeamSupreme),
@@ -3308,6 +3423,7 @@ mod tests {
             Board::HeltecT114,
             Board::SeeedWioTrackerL1,
             Board::RakWismeshTag,
+            Board::ElecrowThinkNodeM3,
         ] {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
