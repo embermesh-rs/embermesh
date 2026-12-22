@@ -516,21 +516,12 @@ fn power_policy_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
     false
 }
 
-/// A caller that may not set `wifi.keyexport` changed the network: turn the setting off, so that it
-/// cannot choose which network the private key is exposed on. The reply does not change.
-fn wifi_moved(cx: &mut Cx<'_>) {
-    if !cx.host.wifi_key_export_settable() {
-        cx.host.prefs_mut().wifi_key_export = 0;
-    }
-}
-
 fn wifi_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
     if !cx.host.caps().companion_wifi {
         return false;
     }
     if let Some(arg) = command.strip_prefix(b"set wifi.ssid ") {
         strncpy(&mut cx.host.prefs_mut().wifi_ssid, arg);
-        wifi_moved(cx);
         cx.fx.save |= SaveMask::PREFS;
         cx.r.set_str(cx.base, "> wifi.ssid is now ");
         let s = cx.host.prefs().wifi_ssid;
@@ -538,7 +529,6 @@ fn wifi_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
         cx.r.push_str(" (set wifi.pwd too, then reboot)");
     } else if let Some(arg) = command.strip_prefix(b"set wifi.pwd ") {
         strncpy(&mut cx.host.prefs_mut().wifi_pwd, arg);
-        wifi_moved(cx);
         cx.fx.save |= SaveMask::PREFS;
         say!(cx, "> wifi.pwd updated (reboot to apply)");
     } else if command == b"get wifi.pwd" && !cx.host.wifi_password_readable() {
@@ -552,7 +542,6 @@ fn wifi_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
         let p = cx.host.prefs_mut();
         p.wifi_ssid[0] = 0;
         p.wifi_pwd[0] = 0;
-        wifi_moved(cx);
         cx.fx.save |= SaveMask::PREFS;
         say!(cx, "> wifi config cleared (reboot to apply)");
     } else if command == b"get wifi.ssid" {
@@ -566,46 +555,10 @@ fn wifi_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
     } else if let Some(arg) = command.strip_prefix(b"set wifi.enabled ") {
         let on = u8::from(atoi(arg) != 0);
         cx.host.prefs_mut().wifi_enabled = on;
-        wifi_moved(cx);
         cx.fx.save |= SaveMask::PREFS;
         reply!(cx, "> wifi.enabled is now {on} (reboot to apply)");
     } else if command == b"get wifi.enabled" {
         reply!(cx, "> {}", cx.host.prefs().wifi_enabled);
-    } else if let Some(arg) = command.strip_prefix(b"set wifi.keyexport ") {
-        // Not in the remote contacts' command list, so a mesh contact never gets here.
-        if !cx.host.wifi_key_export_settable() {
-            say!(cx, crate::cli::REFUSED_OVER_WIFI);
-            return true;
-        }
-        // Exactly 0 or 1: a typo never turns it on.
-        let on = match skip_space(arg) {
-            b"0" => 0,
-            b"1" => 1,
-            _ => {
-                say!(cx, "ERROR: use 0|1");
-                return true;
-            }
-        };
-        cx.host.prefs_mut().wifi_key_export = on;
-        cx.fx.save |= SaveMask::PREFS;
-        if on == 0 {
-            say!(cx, "> wifi.keyexport is now 0");
-            return true;
-        }
-        // The saved network is the one the node joins at the next boot: someone else may have
-        // changed it since this boot, so the owner sees what the setting will apply to.
-        cx.r.set_str(
-            cx.base,
-            "> wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the private key. Saved network: ",
-        );
-        let s = cx.host.prefs().wifi_ssid;
-        if s[0] != 0 {
-            cx.r.push_bytes(&s);
-        } else {
-            cx.r.push_str("(not set)");
-        }
-    } else if command == b"get wifi.keyexport" {
-        reply!(cx, "> {}", cx.host.prefs().wifi_key_export);
     } else if command == b"get wifi.status" {
         let up = cx.host.wifi_connected();
         say!(cx, if up { "> connected" } else { "> disconnected" });
