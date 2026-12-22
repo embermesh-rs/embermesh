@@ -210,6 +210,9 @@ pub struct CompanionRole<
     /// The last [`run_cli`](Self::run_cli) reply carries a secret (`get prv.key`,
     /// `get wifi.pwd`): it goes to trusted links only.
     cli_secret: bool,
+    /// A `wifi.*` setting was changed since boot. The WiFi keeps the network it had at boot until
+    /// the reboot, so the saved network is not the live one: `wifi.keyexport` cannot go on.
+    wifi_staged: bool,
     /// A new identity (key import, `set prv.key`) waiting for [`SaveMask::IDENTITY`].
     staged_identity: Option<LocalIdentity>,
     console: CliConsole<COMPANION_LINE_BUF_SIZE>,
@@ -358,6 +361,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             key_import: false,
             rx_untrusted: false,
             cli_secret: false,
+            wifi_staged: false,
             staged_identity: None,
             console: CliConsole::new(),
             wake: None,
@@ -618,9 +622,10 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         // `wifi.keyexport` too, but for a remote contact and without companion WiFi it is unknown.
         if source != CliSource::Remote && self.caps.get().companion_wifi {
             let untrusted = self.untrusted_app(source);
+            let staged = self.wifi_staged;
             let prefs = &mut self.h().prefs;
             let before = prefs.wifi_key_export;
-            if key_export_cli(line, untrusted, prefs, &mut reply) {
+            if key_export_cli(line, untrusted, staged, prefs, &mut reply) {
                 if prefs.wifi_key_export != before {
                     fx.save |= SaveMask::PREFS;
                 }
@@ -653,14 +658,15 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             (cfx, host.save)
         };
         fx.save |= cfx.save | host_save;
-        // A caller that may not set `wifi.keyexport` changed a `wifi.*` setting: turn it off, so
-        // that it cannot choose the network the private key is exposed on. (A line that only
-        // mentions one turns it off too, which is the safe side.)
-        if (source == CliSource::Remote || untrusted)
-            && cfx.save.contains(SaveMask::PREFS)
-            && line.windows(5).any(|w| w == b"wifi.")
-        {
-            self.h().prefs.wifi_key_export = 0;
+        // A `wifi.*` setting changed: `wifi.keyexport` cannot go on before the reboot. When the
+        // caller may not set `wifi.keyexport`, turn it off, so that it cannot choose the network
+        // the private key is exposed on. (A line that only mentions a setting counts too, which
+        // is the safe side.)
+        if cfx.save.contains(SaveMask::PREFS) && line.windows(5).any(|w| w == b"wifi.") {
+            self.wifi_staged = true;
+            if source == CliSource::Remote || untrusted {
+                self.h().prefs.wifi_key_export = 0;
+            }
         }
         fx.reboot = fx.reboot.or(cfx.reboot);
         fx.power_off |= cfx.power_off;
@@ -1296,11 +1302,17 @@ fn find_arg<'a>(cmd: &'a str, head: &str) -> Option<&'a str> {
 }
 
 /// Runs `get wifi.keyexport` or `set wifi.keyexport <0|1>` (the opt-in for the private key export
-/// over WiFi) into `r`. False, with `r` untouched,
+/// over WiFi) into `r`. `staged`: a `wifi.*` setting waits for a reboot. False, with `r` untouched,
 /// for any other line: the CLI then answers it. The caller handles where the line is unknown (a
 /// remote contact, an image without companion WiFi).
 #[inline(never)] // smaller than inlined into `run_cli`
-fn key_export_cli(line: &[u8], untrusted: bool, prefs: &mut NodePrefs, r: &mut CliReply) -> bool {
+fn key_export_cli(
+    line: &[u8],
+    untrusted: bool,
+    staged: bool,
+    prefs: &mut NodePrefs,
+    r: &mut CliReply,
+) -> bool {
     let (tag, cmd) = split_tag(cli_line(line));
     let set = cmd.strip_prefix("set wifi.keyexport ");
     if set.is_none() && cmd != "get wifi.keyexport" {
@@ -1317,16 +1329,19 @@ fn key_export_cli(line: &[u8], untrusted: bool, prefs: &mut NodePrefs, r: &mut C
             prefs.wifi_key_export = 0;
             "> wifi.keyexport is now 0"
         }
+        // The node is still on the network it had at boot, which the owner may be leaving because
+        // it is not theirs: the key must not open there.
+        Some("1") if staged => "Err - WiFi settings changed, reboot first",
         Some("1") => {
             prefs.wifi_key_export = 1;
-            // The saved network is the one the node joins at the next boot: someone else may
-            // have changed it since this boot, so the owner sees it.
+            // Nothing changed since boot, so the saved network is the live one: the owner sees
+            // where the key opens.
             name = match cli_line(&prefs.wifi_ssid) {
                 "" => "(not set)",
                 ssid => ssid,
             };
             "> wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the \
-             private key. Saved network: "
+             private key. Network: "
         }
         Some(_) => "ERROR: use 0|1",
     };

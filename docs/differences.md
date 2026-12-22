@@ -1020,7 +1020,8 @@ What differs from ZephCore:
   `set wifi.keyexport <0|1>` do not exist in ZephCore, which always exports the key over TCP. With
   it on, `CMD_EXPORT_PRIVATE_KEY` over TCP returns the key, to the TCP client that asked and to
   no other app; everything else refused over TCP stays refused. Default off. It takes effect at
-  once. It can be set on the USB console and in the app's CLI over USB or Bluetooth; over TCP it
+  once. While a changed `wifi.*` setting waits for the reboot, it cannot be turned on
+  (`Err - WiFi settings changed, reboot first`), because the node is still on its old network. It can be set on the USB console and in the app's CLI over USB or Bluetooth; over TCP it
   replies `Err - not available over WiFi`, and a remote contact gets `Unknown command`. A remote contact or a TCP
   client that sets `wifi.ssid`, `wifi.pwd` or `wifi.enabled`, or runs `set wifi.clear`, turns it off. It is
   saved as `zc.wifi_kx:1` in `prefs.json`, written only while on, so it adds
