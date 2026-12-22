@@ -37,7 +37,8 @@
 #![cfg_attr(target_os = "none", no_std)]
 #![deny(unsafe_code)]
 
-// All `unsafe` that runs on the chip; every block says why it holds. (`std_run` has one more.)
+// All `unsafe` that runs on the chip; every block says why it holds. (`std_run` has
+// a little more.)
 #[allow(unsafe_code)]
 mod ffi;
 pub mod gfx;

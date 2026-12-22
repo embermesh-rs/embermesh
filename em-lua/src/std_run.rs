@@ -14,9 +14,9 @@ use std::vec::Vec;
 
 use crate::gfx::{self, Changed, Region};
 use crate::heap::CELL;
-use crate::host::{Event, Host, LogRing, PresentErr, Wait};
+use crate::host::{Event, Host, LogRing, PresentErr, Reply, Stopped, Wait};
 use crate::vm::{
-    App, DEFAULT_BLOCK, End, LoadErr, Permissions, Picture, Source, StackLimits, StopFlag,
+    App, DEFAULT_BLOCK, End, LoadErr, Mailbox, Permissions, Picture, Source, StackLimits, StopFlag,
 };
 
 /// An app that has not ended this long after its stop is stuck: the process ends.
@@ -66,7 +66,8 @@ pub struct Ran<H> {
     pub stopped_in: Option<Duration>,
 }
 
-/// Runs an app until it ends, and stops it at the time limit. `stop` can also be set by others.
+/// Runs an app until it ends, and stops it at the time limit. `stop` can also be set by others. The
+/// app has no mailbox: see [`run_serving`].
 ///
 /// # Errors
 ///
@@ -80,7 +81,105 @@ pub fn run<H: Host + Send>(
     src: &[Source],
     options: &Options,
     stop: &StopFlag,
+    host: H,
+) -> Result<Ran<H>, LoadErr> {
+    run_with(src, options, stop, host, None)
+}
+
+/// Answers an app's calls ([`Host::call`]), as the firmware does.
+pub trait Serve: Host {
+    /// Operation `op`: reads the request, writes the start of `reply` (which has
+    /// [`REPLY_MAX`](crate::host::REPLY_MAX) bytes of anything) and says how much of it counts.
+    fn serve(&mut self, op: u16, request: &[u8], reply: &mut [u8]) -> Reply;
+}
+
+/// The same as [`run`] for an app that can ask the firmware: every call goes to [`Serve::serve`],
+/// and none after the stop.
+///
+/// # Errors
+///
+/// As [`run`].
+///
+/// # Panics
+///
+/// As [`run`].
+#[allow(unsafe_code)]
+pub fn run_serving<H: Serve + Send>(
+    src: &[Source],
+    options: &Options,
+    stop: &StopFlag,
+    host: H,
+) -> Result<Ran<H>, LoadErr> {
+    let mut memory = vec![0u8; Mailbox::BYTES].into_boxed_slice();
+    let at = NonNull::from(&mut *memory).cast();
+    let host = Served { host, stop, at };
+    // SAFETY: `Mailbox::BYTES` zeroed bytes. They are used through this address only, by the app
+    // and in `Served::call`, and freed after `run_with`, which returns when the app has ended.
+    let mailbox = unsafe { Mailbox::new(at) };
+    let ran = run_with(src, options, stop, host, Some(mailbox))?;
+    drop(memory);
+    Ok(Ran {
+        end: ran.end,
+        host: ran.host.host,
+        stopped_in: ran.stopped_in,
+    })
+}
+
+/// A host whose calls are answered on the app's own thread.
+struct Served<'s, H> {
+    host: H,
+    stop: &'s StopFlag,
+    at: NonNull<u8>,
+}
+
+// SAFETY: the address is the only part that is not `Send` by itself, and it is used on the app's
+// thread only.
+#[allow(unsafe_code)]
+unsafe impl<H: Send> Send for Served<'_, H> {}
+
+impl<H: Serve> Host for Served<'_, H> {
+    fn now_ms(&self) -> u64 {
+        self.host.now_ms()
+    }
+
+    fn callback_start(&mut self) {
+        self.host.callback_start();
+    }
+
+    fn log(&mut self, text: &[u8]) {
+        self.host.log(text);
+    }
+
+    fn wait(&mut self, until_ms: Option<u64>) -> Wait {
+        self.host.wait(until_ms)
+    }
+
+    fn text(&mut self, pic: &mut [u8], x: i32, y: i32, s: &str, color: u16) -> Option<Region> {
+        self.host.text(pic, x, y, s, color)
+    }
+
+    fn present(&mut self, pic: &[u8], full: bool, changed: &Changed) -> Result<u32, PresentErr> {
+        self.host.present(pic, full, changed)
+    }
+
+    #[allow(unsafe_code)]
+    fn call(&mut self, op: u16, len: usize) -> Result<Reply, Stopped> {
+        if self.stop.is_set() {
+            return Err(Stopped);
+        }
+        // SAFETY: the mailbox's memory, which `run_serving` keeps until the app has ended. This is
+        // the open call, on the app's thread, so nothing else uses it before this returns.
+        let (request, reply) = unsafe { Mailbox::sides(self.at, len) };
+        Ok(self.host.serve(op, request, reply))
+    }
+}
+
+fn run_with<H: Host + Send>(
+    src: &[Source],
+    options: &Options,
+    stop: &StopFlag,
     mut host: H,
+    mailbox: Option<Mailbox>,
 ) -> Result<Ran<H>, LoadErr> {
     let mut block = vec![0u64; options.block / CELL];
     let app = App::load(&mut block, src, options.seed)?.allow(options.permissions);
@@ -99,7 +198,7 @@ pub fn run<H: Host + Send>(
                     soft,
                     hard: soft.saturating_sub(64 * 1024),
                 };
-                let end = app.run(host_ref, picture, stack, stop, options.fuel);
+                let end = app.run(host_ref, picture, mailbox, stack, stop, options.fuel);
                 // The receiver waits until this comes, or has aborted.
                 let _ = done.send(end);
             })
@@ -290,5 +389,79 @@ impl Host for Script {
         } else {
             changed.rects().iter().map(Region::area).sum()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers with the request, backwards.
+    struct Echo(Script);
+
+    impl Host for Echo {
+        fn now_ms(&self) -> u64 {
+            self.0.now_ms()
+        }
+        fn log(&mut self, text: &[u8]) {
+            self.0.log(text);
+        }
+        fn wait(&mut self, until_ms: Option<u64>) -> Wait {
+            self.0.wait(until_ms)
+        }
+        fn text(&mut self, p: &mut [u8], x: i32, y: i32, s: &str, color: u16) -> Option<Region> {
+            self.0.text(p, x, y, s, color)
+        }
+        fn present(&mut self, p: &[u8], full: bool, c: &Changed) -> Result<u32, PresentErr> {
+            self.0.present(p, full, c)
+        }
+    }
+
+    impl Serve for Echo {
+        fn serve(&mut self, op: u16, request: &[u8], reply: &mut [u8]) -> Reply {
+            let len = request.len();
+            reply[..len].copy_from_slice(request);
+            reply[..len].reverse();
+            Reply {
+                status: op as u8,
+                len,
+            }
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_call_is_answered_in_the_mailbox_until_the_stop() {
+        use crate::host::REQUEST_MAX;
+
+        let stop = Arc::new(StopFlag::new());
+        let mut memory = vec![0u8; Mailbox::BYTES].into_boxed_slice();
+        let at: NonNull<u8> = NonNull::from(&mut *memory).cast();
+        let mut host = Served {
+            host: Echo(Script::new(&stop)),
+            stop: &stop,
+            at,
+        };
+        // SAFETY: inside the memory, which nothing else uses now.
+        unsafe { at.copy_from_nonoverlapping(NonNull::from(b"abc").cast(), 3) };
+        assert_eq!(host.call(2, 3), Ok(Reply { status: 2, len: 3 }));
+        // SAFETY: the same.
+        let reply = unsafe { at.add(REQUEST_MAX).cast::<[u8; 3]>().read() };
+        assert_eq!(&reply, b"cba");
+        stop.set();
+        assert_eq!(host.call(2, 3), Err(Stopped));
+    }
+
+    #[test]
+    fn an_app_runs_the_same_with_a_mailbox() {
+        let stop = Arc::new(StopFlag::new());
+        let main = Source {
+            name: "main.lua",
+            text: b"print(1)",
+        };
+        let host = Echo(Script::new(&stop));
+        let mut ran = run_serving(&[main], &Options::default(), &stop, host).expect("it loads");
+        assert_eq!((ran.end, ran.stopped_in), (End::Finished, None));
+        assert_eq!(ran.host.0.take_log(), "1\n");
     }
 }

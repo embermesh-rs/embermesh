@@ -196,6 +196,9 @@ jobs:
       # The Lua app runtime with its C code (`em-lua`) by itself.
       - name: clippy (em-lua for the ESP32-S3)
         run: cargo clippy --locked --release --manifest-path ../em-lua/Cargo.toml --target xtensa-esp32s3-none-elf -- -D warnings
+      # The rules for apps on the card (`em-appkit`) by themselves.
+      - name: clippy (em-appkit for the ESP32-S3)
+        run: cargo clippy --locked --release --manifest-path ../em-appkit/Cargo.toml --target xtensa-esp32s3-none-elf -- -D warnings
       # The T-Deck UI stress bench bin needs `ui-stress` (bench only, never shipped).
       - name: clippy (the T-Deck UI stress bench image, ui-stress)
         run: cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings

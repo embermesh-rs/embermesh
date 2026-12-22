@@ -8,13 +8,15 @@ not obvious.
 
 - Check out `ember-meshcore` beside this repo: `<workspace>/embermesh` and `<workspace>/ember-meshcore`.
   The crates depend on `../../ember-meshcore`. CI uses the ref in `.github/ember-meshcore-ref`.
-- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `em-sensors`, `em-lua`, `xtask`.
+- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `em-sensors`, `em-lua`, `em-appkit`, `xtask`.
   `em-lua` (the runtime for untrusted Lua apps: patched Lua in C from `vendor/lua`, with its
   `unsafe` kept in `src/ffi.rs`) must also build for the ESP32-S3 (below). On the T-Deck,
   `fw-esp/src/tdeck/apps.rs` runs it (feature `lua-apps`), so far only in the bench image. Its fuzzer
   is `em-lua/fuzz/run.sh`; run it after a change to the C code, also in 32 bits as on the chip
   (`EM_FUZZ_TARGET=i686-unknown-linux-gnu`), and then the crate's tests too: `cargo +nightly test
   -Zbuild-std --target i686-unknown-linux-gnu -p em-lua` (needs the nightly's `rust-src`).
+  `em-appkit` (the rules for Lua apps on the card: `APP.CFG`, hash, approvals, saved data, call
+  numbers) must stay `no_std` without `unsafe`, hardware or UI, and build for the ESP32-S3 too.
   `em-flashrules` (the rules for flashing foreign images) must stay `no_std` and do no I/O, so it
   can build for the web flasher (`wasm32-unknown-unknown`, built in CI).
 - `fw-nrf/` is a separate workspace on the nightly pinned in `fw-nrf/rust-toolchain.toml`. Run
@@ -218,6 +220,7 @@ cargo clippy --locked --release --bin lilygo_tdeck_companion --features ota-benc
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-apps -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-bench -- -D warnings
 cargo clippy --locked --release --manifest-path ../em-lua/Cargo.toml --target xtensa-esp32s3-none-elf -- -D warnings
+cargo clippy --locked --release --manifest-path ../em-appkit/Cargo.toml --target xtensa-esp32s3-none-elf -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
 cargo build --locked --release
 ```

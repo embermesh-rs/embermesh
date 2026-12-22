@@ -9,7 +9,7 @@ use crate::host::Host;
 use crate::rt::Rt;
 use crate::timers::Timers;
 
-pub use crate::ffi::Picture;
+pub use crate::ffi::{Mailbox, Picture};
 
 /// The block of an app that asks for nothing else.
 pub const DEFAULT_BLOCK: usize = 256 * 1024;
@@ -211,12 +211,14 @@ impl<'b> App<'b> {
     /// picture. A thread that is in here may also be deleted at any instruction: the app's state
     /// is in the block and on this stack only.
     ///
-    /// `picture` is drawn into only with [`Permissions::fullscreen`]. With `fuel`, the app is
+    /// `picture` is drawn into only with [`Permissions::fullscreen`]. Without a `mailbox` the app
+    /// cannot ask the firmware anything ([`Host::call`]). With `fuel`, the app is
     /// stopped after about that many thousand instructions of the interpreter.
     pub fn run(
         self,
         host: &mut dyn Host,
         picture: Option<Picture>,
+        mailbox: Option<Mailbox>,
         stack: StackLimits,
         stop: &StopFlag,
         fuel: Option<u32>,
@@ -227,6 +229,7 @@ impl<'b> App<'b> {
             sources: self.sources,
             permissions: self.permissions,
             picture,
+            mailbox,
             changed: Changed::new(),
             shown: false,
             // The first one takes the screen over, so nothing of what was there may stay.
@@ -255,8 +258,11 @@ impl<'b> App<'b> {
 #[cfg(test)]
 mod tests {
     use std::vec;
+    use std::vec::Vec;
 
     use super::*;
+    use crate::gfx::Region;
+    use crate::host::{PresentErr, REPLY_MAX, REQUEST_MAX, Reply, Stopped, UNSUPPORTED, Wait};
 
     const MAIN: Source = Source {
         name: "main.lua",
@@ -272,6 +278,7 @@ mod tests {
         fn send<T: Send>() {}
         send::<App>();
         send::<Picture>();
+        send::<Mailbox>();
     }
 
     #[test]
@@ -328,5 +335,81 @@ mod tests {
         for no in [&b"c.lua"[..], b"", b"a", &[0; 300]] {
             assert_eq!(app.sources.find(no), None);
         }
+    }
+
+    /// Notes the calls and gives set answers.
+    struct Asked(Vec<(u16, usize)>, Result<Reply, Stopped>);
+
+    impl Host for Asked {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+        fn log(&mut self, _: &[u8]) {}
+        fn wait(&mut self, _: Option<u64>) -> Wait {
+            Wait::Stop
+        }
+        fn text(&mut self, _: &mut [u8], _: i32, _: i32, _: &str, _: u16) -> Option<Region> {
+            None
+        }
+        fn present(&mut self, _: &[u8], _: bool, _: &Changed) -> Result<u32, PresentErr> {
+            Err(PresentErr::Screen)
+        }
+        fn call(&mut self, op: u16, len: usize) -> Result<Reply, Stopped> {
+            self.0.push((op, len));
+            self.1
+        }
+    }
+
+    /// One call of an app, with or without a mailbox: its result and what reached the host.
+    fn call(
+        with_mailbox: bool,
+        len: usize,
+        answer: Result<Reply, Stopped>,
+    ) -> (Result<Reply, Stopped>, Vec<(u16, usize)>) {
+        let mut host = Asked(Vec::new(), answer);
+        let mut cells = vec![0; MIN_HEAP / CELL];
+        let mut rt = Rt {
+            heap: Heap::new(Block::new(&mut cells)),
+            host: &mut host,
+            sources: Sources(&[]),
+            permissions: Permissions::default(),
+            picture: None,
+            mailbox: with_mailbox.then(ffi::mailbox_without_memory),
+            changed: Changed::new(),
+            shown: false,
+            needs_full: true,
+            event_first: false,
+            timers: Timers::new(),
+            listens: false,
+            random: 0,
+            error: heapless::String::new(),
+        };
+        let got = rt.call(0x0401, len);
+        (got, host.0)
+    }
+
+    #[test]
+    fn the_lengths_of_a_call_are_clamped_both_ways() {
+        let ok = |len| Ok(Reply { status: 0, len });
+        assert_eq!(call(true, 5, ok(7)), (ok(7), vec![(0x0401, 5)]));
+        assert_eq!(
+            call(true, usize::MAX, ok(usize::MAX)),
+            (ok(REPLY_MAX), vec![(0x0401, REQUEST_MAX)])
+        );
+    }
+
+    #[test]
+    fn a_stop_ends_a_call() {
+        let (got, asked) = call(true, 0, Err(Stopped));
+        assert_eq!((got, asked.len()), (Err(Stopped), 1));
+    }
+
+    #[test]
+    fn without_a_mailbox_there_is_nothing_to_ask() {
+        let none = Reply {
+            status: UNSUPPORTED,
+            len: 0,
+        };
+        assert_eq!(call(false, 5, Err(Stopped)), (Ok(none), vec![]));
     }
 }

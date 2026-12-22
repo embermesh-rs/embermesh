@@ -29,7 +29,46 @@ pub enum Event {
     /// see this one. It must never be dropped, also when a queue of events is full: nothing else
     /// tells the runtime, and the app would go on sending only what changes.
     Redraw,
+    /// The user did something on the app's page of widgets.
+    Ui {
+        /// The number of the page it belongs to: one meant for an earlier page is dropped.
+        page: u8,
+        /// The item, from 1; 254 is the page's `back`, 255 a dialog.
+        item: u8,
+        /// The row of a list or the button of a dialog, from 1; else 0.
+        arg: u16,
+    },
+    /// There are new messages. Like [`Event::Redraw`] it is kept outside a queue that can be full;
+    /// several become one.
+    News,
+    /// The user has answered the app's request to send a message. Never dropped either: there is at
+    /// most one request at a time.
+    Answer {
+        /// 0 sent, 1 failed, 2 cancelled, 3 nobody answered in time.
+        code: u8,
+    },
 }
+
+/// The most bytes in the request of a [`Host::call`].
+pub const REQUEST_MAX: usize = 8192;
+/// The most bytes in the reply to one.
+pub const REPLY_MAX: usize = 16_448;
+/// The [`Reply::status`] of a call that this device does not have.
+pub const UNSUPPORTED: u8 = 9;
+
+/// The answer to a [`Host::call`]. Its bytes are in the session's
+/// [`Mailbox`](crate::vm::Mailbox).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reply {
+    /// 0 when it worked, else why not.
+    pub status: u8,
+    /// Bytes of reply. More than [`REPLY_MAX`] count as that many.
+    pub len: usize,
+}
+
+/// The app must end; there is no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stopped;
 
 /// What a finger did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,8 +106,8 @@ pub enum PresentErr {
 ///
 /// Everything an app passes in is untrusted: any text, any coordinates.
 ///
-/// There is no method to send a message, so no app can. A later one must only *ask*: the user
-/// confirms every message outside the app.
+/// There is no method to send a message, so no app can. An operation of [`Host::call`] about one may
+/// only *ask*: the user confirms every message outside the app.
 pub trait Host {
     /// Milliseconds since some moment; never goes back.
     fn now_ms(&self) -> u64;
@@ -108,6 +147,31 @@ pub trait Host {
     ///
     /// See [`PresentErr`].
     fn present(&mut self, pic: &[u8], full: bool, changed: &Changed) -> Result<u32, PresentErr>;
+
+    /// Asks the firmware for operation `op`. The request is the first `len` bytes of the session's
+    /// [`Mailbox`](crate::vm::Mailbox), at most [`REQUEST_MAX`]; the reply will be there too. Waits
+    /// until it is answered or the app must end.
+    ///
+    /// Without an answer the mailbox still belongs to whoever answers. So a host on two threads:
+    ///
+    /// - publishes the call with a release store, and nothing on the app's thread touches the mailbox
+    ///   from there until an acquire load has seen the answer to this very call (its id, and no id
+    ///   comes twice);
+    /// - forgets a call that is still open when the session ends;
+    /// - clamps both lengths on its own side too.
+    ///
+    /// Whether the app may do this is decided there, never here. The default has no operations.
+    ///
+    /// # Errors
+    ///
+    /// [`Stopped`]. Nothing of the app runs any more, and nobody reads the mailbox.
+    fn call(&mut self, op: u16, len: usize) -> Result<Reply, Stopped> {
+        let _ = (op, len);
+        Ok(Reply {
+            status: UNSUPPORTED,
+            len: 0,
+        })
+    }
 }
 
 /// The last `N` bytes of output nobody has read yet. Writing never waits: when there is no room, the

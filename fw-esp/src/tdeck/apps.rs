@@ -566,7 +566,7 @@ fn run_job(low: usize) {
         soft: low + SOFT_MARGIN,
         hard: low + HARD_MARGIN,
     };
-    let end = app.run(&mut Device, Some(picture), limits, STOP.flag(), None);
+    let end = app.run(&mut Device, Some(picture), None, limits, STOP.flag(), None);
     turn_ends();
     END.signal(end);
     WAKE.signal(());

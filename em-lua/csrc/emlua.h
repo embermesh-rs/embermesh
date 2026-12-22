@@ -164,4 +164,16 @@ extern int emlua_rt_gfx_text (void *rt, int x, int y, const char *s, size_t len,
 ** the number of pixels sent. */
 extern int emlua_rt_gfx_present (void *rt, int full);
 
+/* Asking the firmware. The caller writes the request into the mailbox, hands it over with
+** `emlua_rt_call` and reads the reply there afterwards. In between, and after EMLUA_CALL_STOPPED,
+** the mailbox is not the app's. */
+#define EMLUA_REQUEST_MAX	8192	/* host.rs has the same numbers */
+#define EMLUA_REPLY_MAX		16448
+/* Where the two are: 1, or 0 when the session has no mailbox. */
+extern int emlua_rt_mailbox (const void *rt, uint8_t **request, const uint8_t **reply);
+#define EMLUA_CALL_STOPPED	(-1)
+/* Returns, when it is answered, the status (0: it worked) and the reply's length, or
+** EMLUA_CALL_STOPPED. */
+extern int emlua_rt_call (void *rt, uint16_t op, size_t len, size_t *replylen);
+
 #endif

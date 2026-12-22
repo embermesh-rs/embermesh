@@ -1,10 +1,12 @@
 //! What the C layer asks of an app's surroundings, as safe Rust: `ffi` turns the C calls into
 //! these.
 
-use crate::ffi::{Block, Picture};
+use crate::ffi::{Block, Mailbox, Picture};
 use crate::gfx::{self, Changed, Region};
 use crate::heap::Heap;
-use crate::host::{Event, Host, Phase, PresentErr, Wait};
+use crate::host::{
+    Event, Host, Phase, PresentErr, REPLY_MAX, REQUEST_MAX, Reply, Stopped, UNSUPPORTED, Wait,
+};
 use crate::timers::Timers;
 use crate::vm::{Permissions, Sources};
 
@@ -61,7 +63,8 @@ pub enum Next {
     Stop,
     /// A timer's handler; `last`: it does not fire again.
     Timer { id: u32, last: bool },
-    /// The input handler. Never [`Event::Redraw`].
+    /// The input handler. Never [`Event::Redraw`], [`Event::Ui`], [`Event::News`] or
+    /// [`Event::Answer`].
     Input(Event),
 }
 
@@ -87,6 +90,7 @@ pub struct Rt<'r> {
     pub sources: Sources<'r>,
     pub permissions: Permissions,
     pub picture: Option<Picture>,
+    pub mailbox: Option<Mailbox>,
     pub changed: Changed,
     /// The app has asked to show its picture, whether that worked or not: the host may ask for it
     /// again.
@@ -170,6 +174,8 @@ impl Rt<'_> {
                         return Next::Stop;
                     }
                 }
+                // No function of an app asks for these yet.
+                Wait::Event(Event::Ui { .. } | Event::News | Event::Answer { .. }) => {}
                 Wait::Event(e) if self.listens => return Next::Input(e),
                 Wait::Event(_) => {}
                 Wait::Due => {
@@ -260,6 +266,22 @@ impl Rt<'_> {
             Err(PresentErr::Screen) => Err(GfxErr::Screen),
             Err(PresentErr::Stopped) => Err(GfxErr::Stopped),
         }
+    }
+
+    /// Hands over the first `len` bytes of the mailbox's request and waits for the answer. Without a
+    /// mailbox there are no operations.
+    pub fn call(&mut self, op: u16, len: usize) -> Result<Reply, Stopped> {
+        if self.mailbox.is_none() {
+            return Ok(Reply {
+                status: UNSUPPORTED,
+                len: 0,
+            });
+        }
+        let reply = self.host.call(op, len.min(REQUEST_MAX))?;
+        Ok(Reply {
+            len: reply.len.min(REPLY_MAX),
+            ..reply
+        })
     }
 }
 

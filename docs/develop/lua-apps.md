@@ -11,6 +11,7 @@ does, and it runs only the test apps built into it. What is missing is [below](#
 |---|---|
 | `vendor/lua` | Lua 5.4.9 (MIT, Copyright (C) 1994-2026 Lua.org, PUC-Rio), patched for untrusted code. `PATCHES.md` there lists every change |
 | `em-lua` | The runtime: memory, timers, drawing, input and stopping. It knows the device only as the trait `Host`, so it runs the same on a PC |
+| `em-appkit` | The rules for apps on the card: `APP.CFG`, the hash, approvals, saved data, the numbers and permissions of calls. Types and signatures; most of it has no logic yet |
 | `em-ui/src/app/app_page.rs` | The UI's side: the page before an app draws, the page about its end, what waits meanwhile |
 | `fw-esp/src/tdeck/apps.rs` | The app's thread and memory on the T-Deck, the time limit, closing |
 | `fw-esp/src/tdeck/app_screen.rs` | Pictures and input while an app has the screen |
@@ -137,7 +138,8 @@ A new test app is a file in `app_scripts` and its name in the list in `app_bench
 2. **Permissions.** `em_lua::vm::Permissions` has one, `fullscreen`, and nothing asks the user for
    it. A permission must come from the user, never from an app's files.
 3. **Sending.** If apps are to send messages, the app may only ask. The user confirms each message
-   outside the app, on a page of the device. `em_lua::host::Host` has no function for it on purpose.
+   outside the app, on a page of the device. `em_lua::host::Host` has no function that sends, on
+   purpose; an operation of `Host::call` may only ask.
 
 Only when users can choose an app and what it may do can `lua-apps` go into the released image. Then
 it also leaves the list of bench features in `fw-esp/build.rs` and the test in `xtask/src/image.rs`.

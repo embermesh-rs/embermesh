@@ -9,8 +9,9 @@ rust-version.workspace = true
 [features]
 default = []
 # Lua apps that take the screen: what the UI does while one runs, the page about one that ended and
-# the drawing of its text. Only in the images that can run apps.
-apps = []
+# the drawing of its text, and the contract for opening apps from the card. Only in the images that
+# can run apps.
+apps = ["dep:em-appkit"]
 # Host-only: the PNG simulator and the FakeNode (std).
 sim = ["dep:png", "dep:em-lua", "apps"]
 # Host-only: the font generator binary and its regeneration test (fontdue 0.9.5; never a firmware dependency).
@@ -23,6 +24,8 @@ embedded-graphics-core = { version = "0.4", default-features = false }
 heapless = { version = "0.9", features = ["zeroize"] }
 fontdue = { version = "=0.9.5", optional = true }
 png = { version = "0.17", optional = true }
+# Feature `apps`: ids, permissions and failures of the apps on the card.
+em-appkit = { path = "../em-appkit", optional = true }
 # Runs the simulator's sample app.
 em-lua = { path = "../em-lua", optional = true }
 # The web-upload address as a QR code: Nayuki's encoder, no_std, no allocation, no unsafe (MIT).

@@ -2005,6 +2005,207 @@ pub trait UiNode {
     fn update_cmd(&mut self, _c: crate::update::UpdateCmd) -> Result<(), crate::update::UpdateErr> {
         Err(crate::update::UpdateErr::Unavailable)
     }
+
+    // ---- apps on the card (feature `apps`) ---------------------------------------------------
+
+    /// A counter that moves whenever anything the methods below report may have changed, and the
+    /// state of the list. The default (`None`) means the node opens no apps from a card: the Apps
+    /// list has no rows for them.
+    #[cfg(feature = "apps")]
+    fn card_apps(&self) -> Option<(u32, CardState)> {
+        None
+    }
+    /// The apps on the card, at most [`CARD_APPS_MAX`], by name. The default has none.
+    #[cfg(feature = "apps")]
+    fn for_each_card_app(&self, _f: &mut dyn FnMut(&CardApp)) {}
+    /// The apps the user has allowed, also those that are not on the card. The default has none.
+    #[cfg(feature = "apps")]
+    fn for_each_allowed_app(&self, _f: &mut dyn FnMut(&AllowedApp)) {}
+    /// Where the opening of an app is.
+    #[cfg(feature = "apps")]
+    fn opening(&self) -> Opening {
+        Opening::None
+    }
+    /// Asks for something about apps; the outcome shows in the methods above and, for some, in
+    /// [`UiNode::take_app_result`]. The default refuses every command.
+    #[cfg(feature = "apps")]
+    fn app_cmd(&mut self, _c: AppCmd) -> Result<(), AppCmdErr> {
+        Err(AppCmdErr::Unsupported)
+    }
+    /// The outcome of a command that has one, once. Only this may be reported to the user as done.
+    #[cfg(feature = "apps")]
+    fn take_app_result(&mut self) -> Option<AppResult> {
+        None
+    }
+}
+
+/// The most apps of the card the list shows.
+#[cfg(feature = "apps")]
+pub const CARD_APPS_MAX: usize = 32;
+
+#[cfg(feature = "apps")]
+pub use em_appkit::{
+    approval::Written,
+    cfg::{AppId, Broken, Perms},
+    shelf::OpenFail,
+};
+
+/// State of the list of apps on the card.
+#[cfg(feature = "apps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardState {
+    /// The card is being read.
+    Reading,
+    /// No card in the slot.
+    NoCard,
+    /// The card cannot be used, or not yet; the Storage screen says why.
+    Unreadable,
+    /// The list is complete.
+    Ready {
+        /// The card has more apps than the list shows.
+        more: bool,
+    },
+}
+
+/// An app on the card.
+#[cfg(feature = "apps")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardApp {
+    /// Its id: the name of its folder.
+    pub id: heapless::String<8>,
+    /// Its name; empty when its `APP.CFG` cannot be read.
+    pub name: heapless::String<24>,
+    /// Its version, likewise.
+    pub version: heapless::String<12>,
+    /// Whether it can be opened.
+    pub state: CardAppState,
+}
+
+/// Whether an app can be opened.
+#[cfg(feature = "apps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardAppState {
+    /// Yes, after the user was asked.
+    New,
+    /// Yes: id, version and permissions are those of an approval. The files are compared only when
+    /// the app is opened, so the user may be asked all the same.
+    Allowed,
+    /// Yes, after the user was asked again: the version or the permissions differ from the approval.
+    Changed,
+    /// No.
+    Broken(Broken),
+}
+
+/// An app the user has allowed.
+#[cfg(feature = "apps")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedApp {
+    /// Its id.
+    pub id: heapless::String<8>,
+    /// Its name when it was allowed.
+    pub name: heapless::String<24>,
+    /// Its version when it was allowed.
+    pub version: heapless::String<12>,
+    /// What it may do.
+    pub perms: Perms,
+    /// The first 8 bytes of its hash, for the user to compare. Never compare apps by it.
+    pub fingerprint: [u8; 8],
+    /// The card has an app with this id.
+    pub on_card: bool,
+    /// Bytes it has saved; `None` while that is not known ([`AppCmd::DataSize`]).
+    pub data_bytes: Option<u32>,
+}
+
+/// What the approval pages show.
+#[cfg(feature = "apps")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskInfo {
+    /// The app; its state is [`CardAppState::New`] or [`CardAppState::Changed`].
+    pub app: CardApp,
+    /// What it asks for.
+    pub perms: Perms,
+    /// The first 8 bytes of its hash.
+    pub fingerprint: [u8; 8],
+    /// The version and permissions that were allowed before, for a changed app.
+    pub before: Option<(heapless::String<12>, Perms)>,
+    /// Bytes an earlier app with this id has saved; `None` when there is nothing. A new app would
+    /// read them, whoever wrote it: the page asks whether to delete them (the default) or to keep
+    /// them. For a changed app it says that the app can read them.
+    pub saved_data: Option<u32>,
+}
+
+/// Where the opening of an app is.
+#[cfg(feature = "apps")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Opening {
+    /// Nothing is being opened.
+    #[default]
+    None,
+    /// The app is being read and checked.
+    Reading,
+    /// The user has to decide.
+    Ask(AskInfo),
+    /// The decision is being carried out: saved data deleted, the approval written.
+    Saving,
+    /// The app did not open. Stays until the next [`AppCmd::Open`] or [`AppCmd::Cancel`].
+    Failed(OpenFail),
+}
+
+/// A request about apps.
+#[cfg(feature = "apps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppCmd {
+    /// Read the list again.
+    Rescan,
+    /// Open an app of the card.
+    Open(AppId),
+    /// Allow the app of [`Opening::Ask`] and open it. Refused in any other state.
+    Allow {
+        /// Delete what an earlier app with this id has saved, before this one starts. Only for a new
+        /// app with [`AskInfo::saved_data`].
+        delete_data: bool,
+    },
+    /// Do not open the app, or forget why it did not open.
+    Cancel,
+    /// Stop allowing an app. Ends in [`AppResult::Revoked`].
+    Revoke(AppId),
+    /// Delete what an app has saved. Ends in [`AppResult::DataDeleted`].
+    DeleteData(AppId),
+    /// Find out [`AllowedApp::data_bytes`].
+    DataSize(AppId),
+}
+
+/// Why a command about apps was refused.
+#[cfg(feature = "apps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppCmdErr {
+    /// This node opens no apps from a card.
+    Unsupported,
+    /// Something else is being done; try again.
+    Busy,
+    /// There is no such app, or nothing to allow.
+    NotFound,
+}
+
+/// The outcome of a command about an app.
+#[cfg(feature = "apps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppResult {
+    /// An app is not allowed any more in this run. It stays so after a restart only when the write
+    /// worked: say "No longer allowed" only then.
+    Revoked {
+        /// The app.
+        id: AppId,
+        /// The slot, its revision, and whether it was written.
+        write: Written,
+    },
+    /// What an app had saved was to be deleted.
+    DataDeleted {
+        /// The app.
+        id: AppId,
+        /// Nothing is left.
+        ok: bool,
+    },
 }
 
 #[cfg(test)]

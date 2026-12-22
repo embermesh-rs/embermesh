@@ -11,7 +11,7 @@ use core::ptr::{self, NonNull};
 use core::slice;
 
 use crate::heap::{CELL, Cells, Damaged};
-use crate::host::Event;
+use crate::host::{Event, REPLY_MAX, REQUEST_MAX, Reply, Stopped};
 use crate::rt::{GfxErr, Next, Rt, phase_code};
 use crate::vm::{StackLimits, StopFlag};
 use crate::{gfx, num};
@@ -124,6 +124,72 @@ impl Picture {
         // lets others read, borrows it meanwhile.
         unsafe { slice::from_raw_parts_mut(self.0.as_ptr(), gfx::BYTES) }
     }
+}
+
+/// Where the app and the firmware put the request and the reply of a [`Host::call`]: one piece of
+/// memory, the request at its start and the reply after it.
+///
+/// It is an address, not a borrow: on the app's side there is never a reference to this memory, as
+/// the firmware writes to it while the app waits. The C code reads and writes it before and after a
+/// call.
+///
+/// [`Host::call`]: crate::host::Host::call
+#[derive(Debug)]
+pub struct Mailbox(NonNull<u8>);
+
+// SAFETY: it only holds an address. Its memory is used in turns (see `new`), so it may move to the
+// app's thread.
+unsafe impl Send for Mailbox {}
+
+impl Mailbox {
+    /// The size of its memory, bytes.
+    pub const BYTES: usize = REQUEST_MAX + REPLY_MAX;
+
+    /// The mailbox at `ptr`.
+    ///
+    /// # Safety
+    ///
+    /// From here until [`App::run`](crate::vm::App::run) has returned, or its thread was deleted,
+    /// `ptr` points to [`Mailbox::BYTES`] initialised bytes. Others use them only between the start
+    /// of a [`Host::call`](crate::host::Host::call) and its answer, or its [`Stopped`], and keep no
+    /// reference to them at any other time.
+    ///
+    /// [`Stopped`]: crate::host::Stopped
+    pub unsafe fn new(ptr: NonNull<u8>) -> Self {
+        Self(ptr)
+    }
+
+    /// The request, `len` bytes or [`REQUEST_MAX`] if that is less, and the room for the reply, for
+    /// whoever answers a call.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is that of a mailbox whose memory exists for `'a`. A call is open, and for as long as
+    /// the results are used it is not answered and nobody else uses the memory.
+    pub unsafe fn sides<'a>(ptr: NonNull<u8>, len: usize) -> (&'a [u8], &'a mut [u8]) {
+        // SAFETY: the caller's. The two parts lie in the memory's `BYTES` and do not overlap.
+        unsafe {
+            (
+                slice::from_raw_parts(ptr.as_ptr(), len.min(REQUEST_MAX)),
+                slice::from_raw_parts_mut(ptr.as_ptr().add(REQUEST_MAX), REPLY_MAX),
+            )
+        }
+    }
+
+    fn request(&self) -> *mut u8 {
+        self.0.as_ptr()
+    }
+
+    fn reply(&self) -> *const u8 {
+        // SAFETY: the promise made to `new`: inside its memory.
+        unsafe { self.0.as_ptr().add(REQUEST_MAX) }
+    }
+}
+
+/// For tests that never read or write it.
+#[cfg(test)]
+pub fn mailbox_without_memory() -> Mailbox {
+    Mailbox(NonNull::dangling())
 }
 
 // --- calling C ------------------------------------------------------------------------------------
@@ -350,7 +416,10 @@ extern "C" fn emlua_rt_next(p: *mut c_void, out: *mut [i32; 3]) -> c_int {
     // SAFETY: as in `emlua_rt_alloc`.
     let (kind, args) = match unsafe { rt(p) }.next() {
         Next::End => (0, [0; 3]),
-        Next::Stop | Next::Input(Event::Redraw) => (1, [0; 3]),
+        Next::Stop
+        | Next::Input(Event::Redraw | Event::Ui { .. } | Event::News | Event::Answer { .. }) => {
+            (1, [0; 3])
+        }
         // Ids are at most `i32::MAX`.
         Next::Timer { id, last } => (2, [id as i32, last.into(), 0]),
         Next::Input(Event::Key(k)) => (3, [k.into(), 0, 0]),
@@ -422,6 +491,37 @@ extern "C" fn emlua_rt_gfx_present(p: *mut c_void, full: c_int) -> c_int {
     // SAFETY: as in `emlua_rt_alloc`.
     let sent = unsafe { rt(p) }.present(full != 0);
     status(sent, |n| c_int::try_from(n).unwrap_or(c_int::MAX))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn emlua_rt_mailbox(
+    p: *mut c_void,
+    request: *mut *mut u8,
+    reply: *mut *const u8,
+) -> c_int {
+    // SAFETY: as in `emlua_rt_alloc`.
+    let Some(mailbox) = &unsafe { rt(p) }.mailbox else {
+        return 0;
+    };
+    // SAFETY: two variables of the C caller.
+    unsafe {
+        *request = mailbox.request();
+        *reply = mailbox.reply();
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn emlua_rt_call(p: *mut c_void, op: u16, len: usize, reply_len: *mut usize) -> c_int {
+    // SAFETY: as in `emlua_rt_alloc`.
+    match unsafe { rt(p) }.call(op, len) {
+        Ok(Reply { status, len }) => {
+            // SAFETY: a variable of the C caller.
+            unsafe { *reply_len = len };
+            status.into()
+        }
+        Err(Stopped) => -1,
+    }
 }
 
 #[unsafe(no_mangle)]

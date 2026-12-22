@@ -653,6 +653,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "em-appkit"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "em-backup"
 version = "0.1.0"
 dependencies = [
@@ -748,6 +757,7 @@ dependencies = [
 name = "em-ui"
 version = "0.1.0"
 dependencies = [
+ "em-appkit",
  "em-lua",
  "embedded-graphics-core",
  "fontdue",

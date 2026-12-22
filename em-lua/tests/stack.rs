@@ -71,7 +71,7 @@ fn measure(app: App, above: usize) -> (End, usize) {
         soft,
         hard: soft - 2048,
     };
-    let end = app.run(&mut Quiet, None, limits, &StopFlag::new(), None);
+    let end = app.run(&mut Quiet, None, None, limits, &StopFlag::new(), None);
     let clean = bytes()
         // SAFETY: the same; every byte was written.
         .take_while(|p| unsafe { p.read_volatile() } == PAINT)

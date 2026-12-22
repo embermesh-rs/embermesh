@@ -748,3 +748,31 @@ fn a_stop_is_for_one_app_only() {
         assert!(steady.join().expect("no panic") > 1);
     });
 }
+
+/// They have handlers of their own, which no function sets yet; the input handler never sees them.
+#[test]
+fn page_news_and_answer_events_are_no_input() {
+    let mut ran = app(
+        &[(
+            "main.lua",
+            "input.on(function(...) log(...) if ... == 'click' then input.on(nil) end end)",
+        )],
+        &Options::default(),
+        |h| {
+            h.events = [
+                Event::Ui {
+                    page: 1,
+                    item: 2,
+                    arg: 3,
+                },
+                Event::News,
+                Event::Answer { code: 0 },
+                Event::Click,
+            ]
+            .map(|e| (0, e))
+            .into();
+        },
+    );
+    assert_eq!(ran.host.take_log(), "click\n");
+    assert_eq!(ran.end, End::Finished);
+}
