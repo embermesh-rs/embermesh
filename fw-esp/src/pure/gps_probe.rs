@@ -13,13 +13,14 @@ use core::fmt;
 /// M10 as fitted to the bench T-Deck, a Quectel LC86/LC76), then 9600 (an L76K, older u-blox).
 pub const BAUDS: [u32; 3] = [38_400, 115_200, 9_600];
 
-/// Probes of [`BAUDS`] per boot (each about 4.5 s with no module) before the module counts as not
-/// fitted until the next restart.
-pub const PROBE_SWITCH_ONS: u8 = 2;
+/// Probes of [`BAUDS`] at boot (each about 4.5 s with no module).
+pub const BOOT_PROBES: u8 = 2;
 
 /// What the speed probe found this boot: the speed once known, or how many probes were in
-/// vain. The GPS task probes at boot, at most [`PROBE_SWITCH_ONS`] times, not at the wakes of the
-/// duty cycle.
+/// vain. The GPS task probes at boot, at most [`BOOT_PROBES`] times, and once more at each
+/// switch-on while the speed is not known: a module may answer late, or be fitted later. Without
+/// a module, em-app hears no sentence after the first switch-on and counts the receiver as absent
+/// until the next restart, so the probes end there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Detection {
     baud: Option<u32>,
@@ -35,14 +36,19 @@ impl Detection {
         }
     }
 
-    /// Whether to probe (again): no speed known and fewer than
-    /// [`PROBE_SWITCH_ONS`] probes missed.
-    pub fn should_probe(&self) -> bool {
-        self.baud.is_none() && self.misses < PROBE_SWITCH_ONS
+    /// Whether to probe (again) at boot: no speed known and fewer than [`BOOT_PROBES`] probes
+    /// missed.
+    pub fn probe_at_boot(&self) -> bool {
+        self.probe_at_switch_on() && self.misses < BOOT_PROBES
     }
 
-    /// Records a probe's result. True when this miss was the last probe of the boot (log the
-    /// "not found" once, then).
+    /// Whether to probe at a switch-on: no speed known.
+    pub fn probe_at_switch_on(&self) -> bool {
+        self.baud.is_none()
+    }
+
+    /// Records a probe's result. True when this miss was the last probe at boot (log the "not
+    /// found" once, then).
     pub fn record(&mut self, found: Option<u32>) -> bool {
         match found {
             Some(b) => {
@@ -51,7 +57,7 @@ impl Detection {
             }
             None => {
                 self.misses = self.misses.saturating_add(1);
-                self.misses == PROBE_SWITCH_ONS
+                self.misses == BOOT_PROBES
             }
         }
     }
@@ -506,34 +512,37 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_runs_on_the_first_switch_ons_only_and_keeps_the_speed() {
+    fn the_probe_runs_at_boot_then_at_switch_ons_until_it_knows_the_speed() {
         assert_eq!(BAUDS[0], 38_400, "upstream MeshCore's speed first");
         assert_eq!(BAUDS, [38_400, 115_200, 9_600]);
-        // No module: two probes, the second miss is the one to log, then none.
+        // No module: two probes at boot, the second miss is the one to log.
         let mut d = Detection::new();
         assert_eq!(d, Detection::default());
-        assert!(d.should_probe());
+        assert!(d.probe_at_boot());
         assert!(!d.record(None), "the first miss is not the last");
-        assert!(d.should_probe());
+        assert!(d.probe_at_boot());
         assert!(d.record(None), "the last miss logs");
-        for _ in 0..1000 {
-            assert!(!d.should_probe());
-        }
+        assert!(!d.probe_at_boot());
         assert_eq!((d.found(), d.baud()), (None, BAUDS[0]));
-        // A late extra miss (not called in practice) neither logs again nor overflows.
+        // Every switch-on tries again; a miss there neither logs again nor overflows.
         for _ in 0..300 {
+            assert!(d.probe_at_switch_on() && !d.probe_at_boot());
             assert!(!d.record(None));
         }
-        // Found at the second switch-on: kept, no more probes.
+        // A late module is found at a switch-on: kept, no more probes.
+        assert!(!d.record(Some(9_600)));
+        assert!(!d.probe_at_switch_on() && !d.probe_at_boot());
+        assert_eq!(d.baud(), 9_600);
+        // Found at the second probe of the boot.
         let mut d = Detection::new();
         assert!(!d.record(None));
         assert!(!d.record(Some(115_200)));
-        assert!(!d.should_probe());
+        assert!(!d.probe_at_boot() && !d.probe_at_switch_on());
         assert_eq!((d.found(), d.baud()), (Some(115_200), 115_200));
         // Found at once.
         let mut d = Detection::new();
         d.record(Some(9_600));
-        assert!(!d.should_probe());
+        assert!(!d.probe_at_boot() && !d.probe_at_switch_on());
         assert_eq!(d.baud(), 9_600);
     }
 

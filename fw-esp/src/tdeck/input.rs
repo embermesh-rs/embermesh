@@ -4,7 +4,7 @@
 //! code of the last key pressed, or 0 when there was none. It is polled every [`POLL_MS`] while
 //! the screen is on and every [`POLL_OFF_MS`] while it is off (the keyboard keeps the key until
 //! it is read). When the screen goes off the touch controller is put to sleep and the keyboard's
-//! backlight is turned off ([`KB_LIGHT_OFF`]); when it comes on the controller is woken. The
+//! backlight is turned off ([`KB_LIGHT_OFF`], retried); when it comes on the controller is woken. The
 //! trackball's four direction lines pulse low as the ball rolls: falling edges are counted per
 //! direction and every [`BALL_EDGES_PER_STEP`] of them make one step. The click (GPIO0) is
 //! debounced for [`CLICK_DEBOUNCE_MS`].
@@ -30,7 +30,9 @@ use esp_hal::time::Rate;
 use log::{debug, error, info, warn};
 
 use super::touch::{self, Touch};
-use crate::pure::tdeck_power::{KB_LIGHT_OFF, POLL_OFF_MS, ScreenEdge, ScreenEdges, poll_ms};
+use crate::pure::tdeck_power::{
+    KB_LIGHT_OFF, KbLightOff, POLL_OFF_MS, ScreenEdge, ScreenEdges, poll_ms,
+};
 
 /// The keyboard's I2C address.
 pub const KEYBOARD_ADDR: u8 = 0x55;
@@ -199,20 +201,23 @@ async fn keyboard_task(mut bus: I2c<'static, Blocking>, touch_int: Input<'static
     // The touch controller shares the bus: looked for (and re-probed while absent), then read on the same tick.
     let mut touch = Touch::new(touch_int, embassy_time::Instant::now().as_millis());
     let mut screen = ScreenEdges::new();
+    let mut light = KbLightOff::default();
     let mut ball = BallSteps::default();
     let (mut ok, mut errors) = (false, 0u32);
     loop {
         let on = super::screen_on();
-        match screen.update(on) {
-            ScreenEdge::Off => {
-                if let Err(e) = bus.write(KEYBOARD_ADDR, &KB_LIGHT_OFF) {
-                    debug!("input: keyboard light off failed: {e:?}");
-                }
-                debug!("input: screen off, polling every {POLL_OFF_MS} ms");
-            }
-            ScreenEdge::On | ScreenEdge::Same => {}
-        }
         let now_ms = embassy_time::Instant::now().as_millis();
+        let edge = screen.update(on);
+        if edge == ScreenEdge::Off {
+            debug!("input: screen off, polling every {POLL_OFF_MS} ms");
+        }
+        light.screen(edge, now_ms);
+        if light.due(now_ms) {
+            match bus.write(KEYBOARD_ADDR, &KB_LIGHT_OFF) {
+                Ok(()) => light.done(),
+                Err(e) => debug!("input: keyboard light off failed: {e:?}"),
+            }
+        }
         if on {
             touch.wake(now_ms);
         } else {

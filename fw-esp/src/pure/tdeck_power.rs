@@ -4,12 +4,15 @@
 //!   [`POLL_ON_MS`] while the screen is on and every [`POLL_OFF_MS`] while it is off. When the
 //!   screen goes off the input task puts the GT911 touch controller to sleep (it is not polled
 //!   then, so a touch no longer wakes the screen; keys and the trackball still do) and turns the
-//!   keyboard backlight off ([`KB_LIGHT_OFF`]); when the screen comes back it wakes the
-//!   controller and pulses again until it answers ([`TouchSleep`]).
+//!   keyboard backlight off ([`KB_LIGHT_OFF`], retried by [`KbLightOff`]); when the screen comes
+//!   back it wakes the controller and pulses again until it answers ([`TouchSleep`]). A touch
+//!   sampled just before the screen went off does not wake it either ([`is_dark_touch`]).
 //! - **GPS standby** ([`GpsPower`], [`UBX_PMREQ_STANDBY`], [`ubx_valset_nmea`]): a u-blox
 //!   receiver goes to software standby whenever em-app's duty cycle switches the GPS off (checked:
 //!   it must fall silent), and is woken and set to 1 Hz with only `GGA` and `RMC` when it switches it on.
 //! - **CPU clock** ([`cpu_mhz`]): the build-time choice of the T-Deck's clock.
+
+use em_ui::{InputEvent, TouchPhase};
 
 // ---- input polling --------------------------------------------------------------------------
 
@@ -75,6 +78,66 @@ impl ScreenEdges {
 /// the screen wakes: Alt+B lights it.
 pub const KB_LIGHT_OFF: [u8; 2] = [0x01, 0x00];
 
+/// Tries of [`KB_LIGHT_OFF`] per screen-off: a keyboard that is not there gets no more.
+pub const KB_LIGHT_TRIES: u8 = 5;
+/// The time between them (ms).
+pub const KB_LIGHT_RETRY_MS: u64 = 1_000;
+
+/// The keyboard light's switch-off when the screen goes off: tried again while the screen stays
+/// off if the write fails, at most [`KB_LIGHT_TRIES`] times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KbLightOff {
+    tries_left: u8,
+    next_ms: u64,
+}
+
+impl KbLightOff {
+    /// Follows the screen: off asks for the command from `now_ms` on, on drops what is pending
+    /// (Alt+B may light the keyboard again).
+    pub fn screen(&mut self, edge: ScreenEdge, now_ms: u64) {
+        match edge {
+            ScreenEdge::Off => {
+                *self = Self {
+                    tries_left: KB_LIGHT_TRIES,
+                    next_ms: now_ms,
+                }
+            }
+            ScreenEdge::On => self.done(),
+            ScreenEdge::Same => {}
+        }
+    }
+
+    /// Whether to send the command now; a `true` counts as a try. Report success with
+    /// [`KbLightOff::done`].
+    pub fn due(&mut self, now_ms: u64) -> bool {
+        if self.tries_left == 0 || now_ms < self.next_ms {
+            return false;
+        }
+        self.tries_left -= 1;
+        self.next_ms = now_ms.saturating_add(KB_LIGHT_RETRY_MS);
+        true
+    }
+
+    /// The keyboard took the command (or it is not wanted any more).
+    pub fn done(&mut self) {
+        self.tries_left = 0;
+    }
+}
+
+/// Whether `ev` is the start of a touch that reaches the UI only after the screen went dark: the
+/// T-Deck drops it, since a `Down` would wake the screen (the UI keeps that for a touch panel
+/// that stays on in the dark). The rest of a gesture wakes nothing and goes through.
+pub fn is_dark_touch(ev: &InputEvent, screen_on: bool) -> bool {
+    let down = matches!(
+        ev,
+        InputEvent::Touch {
+            phase: TouchPhase::Down,
+            ..
+        }
+    );
+    down && !screen_on
+}
+
 /// The GT911's command register and its sleep command (Goodix GT911 Programming Guide, "Sleep
 /// mode and wakeup": the host writes 0x05 to 0x8040 with INT driven low first; GT911 datasheet
 /// Rev.09: about 8 mA in Normal mode, 3.3 mA in Green mode, 70 to 120 uA asleep).
@@ -94,6 +157,9 @@ pub const GT911_WAKE_FAST_PULSES: u8 = 4;
 /// for [`GT911_WAKE_PULSE_MS`], too much to repeat all the time for a controller that is gone.
 pub const GT911_WAKE_FAILS_SLOW: u8 = 200;
 
+/// The time between sleep commands to a controller that may be asleep already (ms).
+pub const GT911_SLEEP_RETRY_MS: u64 = 1_000;
+
 /// The touch controller's sleep, as the input task drives it. A wake pulse has no answer, and it
 /// can be missed, so the controller counts as awake only once it answers with its ID again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,6 +169,10 @@ pub enum TouchSleep {
     Awake,
     /// The sleep command went out at this time (ms).
     Asleep(u64),
+    /// The sleep command failed (last tried at this time, ms) on a controller that had not
+    /// answered its last wake: it may be asleep or awake. Not polled, and the command is tried
+    /// again; a wake pulses it as if it slept.
+    Unsure(u64),
     /// A wake pulse went out and the controller has not answered since.
     Waking {
         /// Pulses sent (stops counting at [`GT911_WAKE_FAST_PULSES`]).
@@ -113,11 +183,33 @@ pub enum TouchSleep {
 }
 
 impl TouchSleep {
+    /// The screen is off: whether to send the sleep command now. Report the result with
+    /// [`TouchSleep::sleep_sent`].
+    pub fn sleep_due(&self, now_ms: u64) -> bool {
+        match *self {
+            Self::Asleep(_) => false,
+            Self::Unsure(at) => now_ms.saturating_sub(at) >= GT911_SLEEP_RETRY_MS,
+            Self::Awake | Self::Waking { .. } => true,
+        }
+    }
+
+    /// The sleep command went out at `now_ms` (`ok`), or the controller did not take it: an awake
+    /// one then stays awake (and polled).
+    pub fn sleep_sent(&mut self, ok: bool, now_ms: u64) {
+        *self = match *self {
+            _ if ok => Self::Asleep(now_ms),
+            Self::Awake => Self::Awake,
+            _ => Self::Unsure(now_ms),
+        };
+    }
+
     /// The screen is on: whether to send a wake pulse now. Not before [`GT911_MIN_SLEEP_MS`] have
     /// passed since the sleep command; ask again at the next poll.
     pub fn wake(&mut self, now_ms: u64) -> bool {
         match *self {
-            Self::Asleep(at) if now_ms.saturating_sub(at) >= GT911_MIN_SLEEP_MS => {
+            Self::Asleep(at) | Self::Unsure(at)
+                if now_ms.saturating_sub(at) >= GT911_MIN_SLEEP_MS =>
+            {
                 *self = Self::Waking {
                     pulses: 1,
                     fails: 0,
@@ -518,6 +610,90 @@ mod tests {
         // It can still come back.
         t.answered();
         assert_eq!(t, TouchSleep::Awake);
+    }
+
+    #[test]
+    fn a_failed_sleep_while_waking_stays_pending_and_the_next_wake_pulses() {
+        // Awake: each tick tries, a failure leaves it awake.
+        let mut t = TouchSleep::Awake;
+        assert!(t.sleep_due(0));
+        t.sleep_sent(false, 0);
+        assert_eq!(t, TouchSleep::Awake);
+        assert!(t.sleep_due(0));
+        // The screen goes off again before the controller answered the wake.
+        let mut t = TouchSleep::Asleep(0);
+        assert!(!t.sleep_due(1_000_000), "asleep: nothing to send");
+        assert!(t.wake(100));
+        assert!(t.sleep_due(200));
+        t.sleep_sent(false, 200);
+        assert_eq!(t, TouchSleep::Unsure(200));
+        // Tried again, spaced, for as long as the screen is off.
+        for i in 0..50 {
+            let at = 200 + i * GT911_SLEEP_RETRY_MS;
+            assert!(!t.sleep_due(at + GT911_SLEEP_RETRY_MS - 1));
+            assert!(t.sleep_due(at + GT911_SLEEP_RETRY_MS));
+            t.sleep_sent(false, at + GT911_SLEEP_RETRY_MS);
+        }
+        // Screen on without a sleep command that worked: still pulsed, after the minimum sleep.
+        let mut on = t;
+        let TouchSleep::Unsure(at) = t else {
+            panic!("{t:?}")
+        };
+        assert!(!on.wake(at + GT911_MIN_SLEEP_MS - 1));
+        assert!(on.wake(at + GT911_MIN_SLEEP_MS));
+        for _ in 0..GT911_WAKE_FAILS - 1 {
+            assert!(!on.no_answer());
+        }
+        assert!(on.no_answer(), "and pulsed again until it answers");
+        on.answered();
+        assert_eq!(on, TouchSleep::Awake);
+        // Or a retry works: asleep, and woken as usual.
+        t.sleep_sent(true, 100_000);
+        assert_eq!(t, TouchSleep::Asleep(100_000));
+        assert!(t.wake(100_000 + GT911_MIN_SLEEP_MS));
+    }
+
+    #[test]
+    fn a_failed_light_off_is_tried_again_a_few_times() {
+        let mut l = KbLightOff::default();
+        assert!(!l.due(0), "nothing asked");
+        l.screen(ScreenEdge::Off, 500);
+        // A missing keyboard: the tries are spaced, then it stops until the next screen-off.
+        let mut at = Vec::new();
+        for now in 500..60_000 {
+            l.screen(ScreenEdge::Same, now);
+            if l.due(now) {
+                at.push(now);
+            }
+        }
+        assert_eq!(at, [500, 1_500, 2_500, 3_500, 4_500]);
+        assert_eq!(at.len(), usize::from(KB_LIGHT_TRIES));
+        // Taken at the second try: no more.
+        l.screen(ScreenEdge::Off, 70_000);
+        assert!(l.due(70_000));
+        assert!(l.due(71_000));
+        l.done();
+        assert!(!l.due(90_000));
+        // The screen came on: the pending retry is dropped.
+        l.screen(ScreenEdge::Off, 100_000);
+        assert!(l.due(100_000));
+        l.screen(ScreenEdge::On, 100_500);
+        assert!(!l.due(200_000));
+    }
+
+    #[test]
+    fn only_a_down_in_the_dark_is_dropped() {
+        let touch = |phase| InputEvent::Touch { x: 5, y: 5, phase };
+        assert!(is_dark_touch(&touch(TouchPhase::Down), false));
+        assert!(!is_dark_touch(&touch(TouchPhase::Down), true));
+        for ev in [
+            touch(TouchPhase::Move),
+            touch(TouchPhase::Up),
+            InputEvent::Click,
+            InputEvent::Ball { dx: 1, dy: 0 },
+        ] {
+            assert!(!is_dark_touch(&ev, false), "{ev:?}");
+        }
     }
 
     #[test]

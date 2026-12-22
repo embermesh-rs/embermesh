@@ -21,11 +21,11 @@
 //!   is done (about 4 s with a module, 9 s without).
 //! - **Speed.** The probe listens at each speed of [`BAUDS`] in turn (38400 first, upstream
 //!   MeshCore's speed, then 115200 and 9600) until a line with a good checksum comes in, and keeps
-//!   that speed for the rest of the run. No answer at any speed leaves it at 38400: em-app's probe
-//!   then finds no sentences and reports the GPS as not found. The task probes at most
-//!   [`PROBE_SWITCH_ONS`] times, all at boot ([`Detection`]), so a board without a module does not
-//!   spend 4.5 s at every wake of the duty cycle; the warning is logged once, when the last probe
-//!   missed.
+//!   that speed for the rest of the run. It probes at most [`BOOT_PROBES`] times at boot, and
+//!   again at a switch-on while the speed is unknown ([`Detection`]), so a module that answers
+//!   late is still found. No answer at any speed leaves it at 38400: em-app then hears no sentence
+//!   in the 10 s after the switch-on, reports the GPS as not found and does not switch it on again
+//!   until a restart. The warning is logged once, when the last probe at boot missed.
 //! - **Module type.** Once the speed is known, it sends the version queries of
 //!   [`QUERIES`](crate::pure::gps_probe::QUERIES) and the u-blox `MON-VER` poll once and logs the
 //!   module family and the identification replies (none of the queries changes a setting):
@@ -56,8 +56,8 @@ use esp_hal::uart::{Config, RxConfig, RxError, Uart};
 use log::{info, warn};
 
 use crate::pure::gps_probe::{
-    BAUDS, Detection, Lines, PROBE_SWITCH_ONS, QUERIES, UBX_MON_VER, UbxVersion, banner,
-    checked_body, identify, nmea_command,
+    BAUDS, BOOT_PROBES, Detection, Lines, QUERIES, UBX_MON_VER, UbxVersion, banner, checked_body,
+    identify, nmea_command,
 };
 #[cfg(feature = "verbose-logs")]
 use crate::pure::tdeck_power::AckScan;
@@ -410,7 +410,7 @@ async fn configure(uart: &mut Uart<'_, Async>, step: WakeStep) {
 /// The module and what is known of it.
 struct Link {
     hw: GpsHw,
-    /// The speed found by [`detect`], or the probes missed this boot.
+    /// The speed found by [`detect`], or the probes missed so far.
     detection: Detection,
     /// The u-blox module's standby.
     power: GpsPower,
@@ -418,7 +418,7 @@ struct Link {
 
 impl Link {
     /// Finds the module's speed and make ([`detect`], [`identify_module`]); logs once when the
-    /// last probe of the boot missed.
+    /// last probe at boot missed.
     async fn probe(&mut self) {
         let found = detect(&mut self.hw).await;
         if let Some(b) = found {
@@ -427,9 +427,9 @@ impl Link {
         }
         if self.detection.record(found) {
             warn!(
-                "gps: no NMEA on GPIO44 at {:?} baud after {} probes; not probing again \
-                 until a restart, listening at {}",
-                BAUDS, PROBE_SWITCH_ONS, BAUDS[0]
+                "gps: no NMEA on GPIO44 at {:?} baud after {} probes; probing again when the \
+                 GPS is switched on",
+                BAUDS, BOOT_PROBES
             );
         }
     }
@@ -547,6 +547,10 @@ impl GpsPort for Port<'_> {
             }
         };
         let link = self.link.insert(link);
+        // Nothing heard at boot: a module that answers late is found here (within em-app's 10 s).
+        if link.detection.probe_at_switch_on() {
+            link.probe().await;
+        }
         let step = link.power.switch_on();
         match open(&mut link.hw, link.detection.baud(), true) {
             Some(mut uart) => {
@@ -587,10 +591,10 @@ pub async fn gps_task(hw: GpsHw) -> ! {
         detection: Detection::new(),
         power: GpsPower::new(),
     };
-    // Before the duty cycle, at most [`PROBE_SWITCH_ONS`] times (about 4.5 s each without a
+    // Before the duty cycle, at most [`BOOT_PROBES`] times (about 4.5 s each without a
     // module): a GPS that is off from boot can only be put into standby once the port knows that
     // it is a u-blox.
-    while link.detection.should_probe() {
+    while link.detection.probe_at_boot() {
         link.probe().await;
     }
     let hand = Handovers {

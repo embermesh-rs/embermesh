@@ -3,21 +3,30 @@
 //!
 //! ADC1 belongs to the entropy source for the whole run; each reading borrows it for well under a
 //! millisecond through `chip::adc1_oneshot` (which saves, restores and checks the entropy setup).
-//! The task reads at start and then every [`PERIOD_SECS`] s: a discarded settling conversion and
-//! [`SAMPLES`] conversions, averaged, calibrated with the eFuse curve fitting and doubled. The
-//! last reading is cached for the companion protocol (`Board::battery_mv`) and the on-device UI
-//! (percentage from the generic LiPo curve, as other boards without their own curve). The T-Deck
-//! has no charge-status line, so whether it charges is unknown. If a lend ever could not be put
-//! back (the node reset for it), the reading stays off until the next power-on
-//! (`chip::adc1_oneshot::lend_faulted`).
+//! A reading is a discarded settling conversion and [`SAMPLES`] conversions, averaged, calibrated
+//! with the eFuse curve fitting and doubled. The published one serves the companion protocol
+//! (`Board::battery_mv`) and the on-device UI (percentage from the generic LiPo curve, as other
+//! boards without their own curve). The T-Deck has no charge-status line, so whether it charges is
+//! unknown. If a lend ever could not be put back (the node reset for it), the reading stays off
+//! until the next power-on (`chip::adc1_oneshot::lend_faulted`).
+//!
+//! **When it reads.** The task looks every [`TICK_MS`] whether a reading is due ([`ReadTimer`]): at
+//! start, every [`PERIOD_ON_MS`] with the screen on (so "USB" comes and goes promptly), every
+//! [`PERIOD_OFF_MS`] with it off, and at the first look after the screen came on. The faster
+//! readings only watch for a change of the power: a reading is published ([`Publisher`]) when the
+//! [`Power`] changed, else once per [`PUBLISH_MS`], so the voltage and the percentage do not
+//! jitter. A change also wakes the mesh task, which hands the status to the UI and may otherwise
+//! sleep for up to 10 s.
 //!
 //! **External power.** On USB the divider sees the charger's side, 4.40 to 4.55 V on this board,
 //! which no cell reaches: a reading above [`EXTERNAL_MV`] is external power, not a charge
-//! ([`Power::External`]), until one at or below [`EXTERNAL_EXIT_MV`]. The UI then shows "USB" and the board reports external power to the
-//! low-battery policy. The first [`SETTLE_READINGS`] readings after it went away are
-//! [`Power::Settling`] (the UI shows no charge): the cell is still recovering from the charger.
+//! ([`Power::External`]), until one at or below [`EXTERNAL_EXIT_MV`]. The UI then shows
+//! "USB" and the board reports external power to the low-battery policy. For [`SETTLE_MS`] after
+//! the first reading without it the power is [`Power::Settling`] (the UI shows no charge): the
+//! cell is still recovering from the charger.
 //!
-//! The conversion is plain code at the top of this file, so the host tests compile it.
+//! The conversion and these decisions are plain code at the top of this file, so the host tests
+//! compile them.
 
 use em_ui::model::BatterySource;
 use embermesh::ext::battery_curve::BATTERY_CURVE_DEFAULT;
@@ -30,8 +39,17 @@ pub(crate) const CHANNEL: u8 = 3;
 pub(crate) const DIVIDER: u16 = 2;
 /// Conversions averaged per reading.
 pub(crate) const SAMPLES: usize = 8;
-/// Seconds between readings.
-pub(crate) const PERIOD_SECS: u64 = 30;
+/// How often the task looks whether a reading is due, ms: the longest a reading waits after the
+/// screen came on.
+pub(crate) const TICK_MS: u64 = 1_000;
+/// Between readings with the screen on, ms. Each reading borrows ADC1 from the entropy source for
+/// about 0.24 ms, and the next random draw then waits about 1 ms once (`chip::rng::lend`).
+pub(crate) const PERIOD_ON_MS: u64 = 2_000;
+/// Between readings with the screen off, ms.
+pub(crate) const PERIOD_OFF_MS: u64 = 30_000;
+/// A reading that changes nothing about the power is published this long after the last published
+/// one, ms.
+pub(crate) const PUBLISH_MS: u64 = 30_000;
 /// A cell voltage below this is no battery (or a broken reading): reported as none.
 pub(crate) const MIN_CELL_MV: u16 = 1000;
 
@@ -41,8 +59,73 @@ pub(crate) const EXTERNAL_MV: u16 = 4300;
 /// not flip it. A full cell just off the charger (4.2 V, 4242 mV if the ADC reads 1 % high) is
 /// below it; the lowest reading seen on USB (4400 mV) is well above.
 pub(crate) const EXTERNAL_EXIT_MV: u16 = 4250;
-/// Readings after external power went away that show no charge (one every [`PERIOD_SECS`]).
-pub(crate) const SETTLE_READINGS: u8 = 2;
+/// How long no charge is shown after external power went away, ms.
+pub(crate) const SETTLE_MS: u64 = 6_000;
+
+/// Whether `period` ms have passed at `now_ms` since `since` (`None`: never, so yes).
+pub(crate) fn elapsed(since: Option<u64>, now_ms: u64, period: u64) -> bool {
+    since.is_none_or(|t| now_ms.saturating_sub(t) >= period)
+}
+
+/// Decides when a reading is due. Times are ms since boot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReadTimer {
+    /// The last reading, taken or missed.
+    last_ms: Option<u64>,
+    /// The screen was on at the last look.
+    screen_on: bool,
+}
+
+impl ReadTimer {
+    /// Whether to read now. A `true` counts as the reading, so one that then fails is not tried
+    /// again before the next period.
+    pub(crate) fn due(&mut self, now_ms: u64, screen_on: bool) -> bool {
+        let came_on = screen_on && !self.screen_on;
+        self.screen_on = screen_on;
+        let period = if screen_on {
+            PERIOD_ON_MS
+        } else {
+            PERIOD_OFF_MS
+        };
+        let due = came_on || elapsed(self.last_ms, now_ms, period);
+        if due {
+            self.last_ms = Some(now_ms);
+        }
+        due
+    }
+}
+
+/// What to do with a reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Publish {
+    /// Keep showing the last published one.
+    Keep,
+    /// Publish it: the last published one is [`PUBLISH_MS`] old.
+    Refresh,
+    /// Publish it, and show it at once: the [`Power`] changed.
+    Changed,
+}
+
+/// Decides which readings are published.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Publisher {
+    /// The last published reading's power and time (ms since boot).
+    last: Option<(Power, u64)>,
+}
+
+impl Publisher {
+    /// What to do with a reading of `power` taken at `now_ms`.
+    pub(crate) fn offer(&mut self, power: Power, now_ms: u64) -> Publish {
+        let what = match self.last {
+            Some((p, _)) if p != power => Publish::Changed,
+            None => Publish::Changed,
+            Some((_, at)) if elapsed(Some(at), now_ms, PUBLISH_MS) => Publish::Refresh,
+            Some(_) => return Publish::Keep,
+        };
+        self.last = Some((power, now_ms));
+        what
+    }
+}
 
 /// What a reading says about the power.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,17 +152,19 @@ impl Power {
     }
 }
 
-/// Turns the readings into [`Power`], counting the settling readings after external power.
+/// Turns the readings into [`Power`], timing the settling after external power.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PowerTracker {
     /// The last reading was external power.
     external: bool,
-    settle_left: u8,
+    /// The first reading after external power went away (ms since boot), while settling.
+    settling_from: Option<u64>,
 }
 
 impl PowerTracker {
-    /// The power for the cell voltage `mv` (`None`: no reading or no battery).
-    pub(crate) fn update(&mut self, mv: Option<u16>) -> Power {
+    /// The power for the cell voltage `mv` (`None`: no battery) read at `now_ms` (ms since boot).
+    /// `None` changes nothing for the readings after it: the settling runs on by the clock.
+    pub(crate) fn update(&mut self, mv: Option<u16>, now_ms: u64) -> Power {
         let Some(mv) = mv else {
             return Power::None;
         };
@@ -88,15 +173,19 @@ impl PowerTracker {
         } else {
             EXTERNAL_MV
         };
-        self.external = mv > limit;
+        let was_external = core::mem::replace(&mut self.external, mv > limit);
         if self.external {
-            self.settle_left = SETTLE_READINGS;
-            Power::External
-        } else if self.settle_left > 0 {
-            self.settle_left -= 1;
-            Power::Settling
-        } else {
+            self.settling_from = None;
+            return Power::External;
+        }
+        if was_external {
+            self.settling_from = Some(now_ms);
+        }
+        if elapsed(self.settling_from, now_ms, SETTLE_MS) {
+            self.settling_from = None;
             Power::Cell
+        } else {
+            Power::Settling
         }
     }
 }
@@ -119,10 +208,10 @@ pub(crate) fn percent(mv: u16) -> u8 {
     BATTERY_CURVE_DEFAULT.percent(mv)
 }
 
-/// Whether a reading of `pct` (`None`: no battery) goes to the log at INFO: the first one, and
-/// then only when the charge moved by a percent or more since the last one logged at INFO, or the
-/// battery came or went. Updates `shown` when it does (the readings come every 30 s; most only
-/// repeat the last at INFO).
+/// Whether a published reading of `pct` (`None`: no battery) goes to the log at INFO: the first
+/// one, and then only when the charge moved by a percent or more since the last one logged at
+/// INFO, or the battery came or went. Updates `shown` when it does. Readings that are not
+/// published are not asked about, so the log is as quiet as the display.
 pub(crate) fn log_change(shown: &mut Option<Option<u8>>, pct: Option<u8>) -> bool {
     if *shown == Some(pct) {
         return false;
@@ -141,14 +230,16 @@ mod hw {
 
     use embassy_sync::blocking_mutex::Mutex;
     use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-    use embassy_time::{Duration, Timer};
+    use embassy_time::{Instant, Timer};
+    use embermesh::role::MeshEvent;
     use esp_hal::analog::adc::{AdcConfig, AdcPin, Attenuation};
     use esp_hal::efuse::{AdcCalibUnit, rtc_calib_cal_code, rtc_calib_cal_mv, rtc_calib_init_code};
     use esp_hal::peripherals::{ADC1, GPIO4};
     use log::{info, warn};
 
     use super::{
-        CHANNEL, PERIOD_SECS, Power, PowerTracker, SAMPLES, average, cell_mv, log_change, percent,
+        CHANNEL, PUBLISH_MS, Power, PowerTracker, Publish, Publisher, ReadTimer, SAMPLES, TICK_MS,
+        average, cell_mv, elapsed, log_change, percent,
     };
     use crate::chip::adc1_oneshot::{Calibration, lend_faulted, read_channel};
 
@@ -159,9 +250,9 @@ mod hw {
     static PIN: Mutex<CriticalSectionRawMutex, RefCell<Option<BatteryPin>>> =
         Mutex::new(RefCell::new(None));
 
-    /// The last cell voltage in mV; 0 before the first reading or without a battery.
+    /// The published cell voltage in mV; 0 before the first reading or without a battery.
     static MV: AtomicU16 = AtomicU16::new(0);
-    /// The last reading's [`Power`], as its index in [`POWERS`].
+    /// The published reading's [`Power`], as its index in [`POWERS`].
     static POWER: AtomicU8 = AtomicU8::new(0);
     const POWERS: [Power; 4] = [Power::None, Power::Cell, Power::External, Power::Settling];
 
@@ -188,7 +279,7 @@ mod hw {
         PIN.lock(|c| *c.borrow_mut() = Some(pin));
     }
 
-    /// The last battery reading in mV, `None` before the first one, without a battery, or on a
+    /// The published battery reading in mV, `None` before the first one, without a battery, or on a
     /// board that gave no pin.
     pub fn mv() -> Option<u16> {
         match MV.load(Ordering::Relaxed) {
@@ -197,7 +288,7 @@ mod hw {
         }
     }
 
-    /// The last reading for the UI.
+    /// The published reading for the UI.
     pub fn reading() -> Option<em_ui::model::Battery> {
         let source = power().source()?;
         mv().map(|mv| em_ui::model::Battery {
@@ -217,9 +308,9 @@ mod hw {
         )
     }
 
-    /// Reads the battery at start and every [`PERIOD_SECS`] s. Ends at once on a board that gave
-    /// no pin, a chip without the ADC calibration, or after a lend fault since the last power-on
-    /// (no reading then).
+    /// Reads the battery at start and whenever [`ReadTimer`] says so. Ends at once on a board that
+    /// gave no pin, a chip without the ADC calibration, or after a lend fault since the last
+    /// power-on (no reading then).
     #[embassy_executor::task]
     pub async fn battery_task() {
         let Some(_pin) = PIN.lock(|c| c.borrow_mut().take()) else {
@@ -237,47 +328,70 @@ mod hw {
         let mut raw = [0u16; SAMPLES];
         // The charge last logged at INFO (`None`: no battery, or nothing logged yet).
         let mut shown: Option<Option<u8>> = None;
+        let mut timer = ReadTimer::default();
         let mut tracker = PowerTracker::default();
+        let mut publisher = Publisher::default();
+        // When a missed reading was last logged as a warning.
+        let mut warned: Option<u64> = None;
         loop {
-            match read_channel(CHANNEL, cal.init_code, &mut raw) {
-                Ok(us) => {
-                    let avg = average(&raw).unwrap_or(0);
-                    let mv = cell_mv(&cal, avg);
-                    let p = tracker.update(mv);
-                    MV.store(mv.unwrap_or(0), Ordering::Relaxed);
-                    let at = POWERS.iter().position(|&q| q == p).unwrap_or(0);
-                    POWER.store(u8::try_from(at).unwrap_or(0), Ordering::Relaxed);
-                    let (lo, hi) = raw
-                        .iter()
-                        .fold((u16::MAX, 0), |(lo, hi), &r| (lo.min(r), hi.max(r)));
-                    // INFO only when the charge moved by a percent or more (or the battery came
-                    // or went); every reading at DEBUG.
-                    let pct = mv.map(percent);
-                    let level = if log_change(&mut shown, pct) {
-                        log::Level::Info
-                    } else {
-                        log::Level::Debug
-                    };
-                    match (mv, pct) {
-                        (Some(mv), Some(pct)) => log::log!(
-                            level,
-                            "battery: {mv} mV ({pct} %), raw {avg} ({lo}..{hi}), ADC1 lent {us} us"
-                        ),
-                        _ => log::log!(
-                            level,
-                            "battery: none (raw {avg}, {lo}..{hi}), ADC1 lent {us} us"
-                        ),
+            let now = Instant::now().as_millis();
+            if timer.due(now, crate::tdeck::screen_on()) {
+                match read_channel(CHANNEL, cal.init_code, &mut raw) {
+                    Ok(us) => {
+                        let avg = average(&raw).unwrap_or(0);
+                        let mv = cell_mv(&cal, avg);
+                        let p = tracker.update(mv, now);
+                        let what = publisher.offer(p, now);
+                        if what != Publish::Keep {
+                            MV.store(mv.unwrap_or(0), Ordering::Relaxed);
+                            let at = POWERS.iter().position(|&q| q == p).unwrap_or(0);
+                            POWER.store(u8::try_from(at).unwrap_or(0), Ordering::Relaxed);
+                        }
+                        if what == Publish::Changed {
+                            // The mesh task hands the status to the UI; idle, it may sleep 10 s.
+                            em_app::MESH.raise(MeshEvent::TIMER);
+                        }
+                        let (lo, hi) = raw
+                            .iter()
+                            .fold((u16::MAX, 0), |(lo, hi), &r| (lo.min(r), hi.max(r)));
+                        // INFO only when the published charge moved by a percent or more (or the
+                        // battery came or went); every reading at DEBUG.
+                        let pct = mv.map(percent);
+                        let level = if what != Publish::Keep && log_change(&mut shown, pct) {
+                            log::Level::Info
+                        } else {
+                            log::Level::Debug
+                        };
+                        match (mv, pct) {
+                            (Some(mv), Some(pct)) => log::log!(
+                                level,
+                                "battery: {mv} mV ({pct} %), raw {avg} ({lo}..{hi}), ADC1 lent {us} us"
+                            ),
+                            _ => log::log!(
+                                level,
+                                "battery: none (raw {avg}, {lo}..{hi}), ADC1 lent {us} us"
+                            ),
+                        }
                     }
+                    // At most one warning per PUBLISH_MS, however often it reads.
+                    Err(e) if elapsed(warned, now, PUBLISH_MS) => {
+                        warned = Some(now);
+                        warn!("battery: no reading: {e:?}");
+                    }
+                    Err(_) => {}
                 }
-                Err(e) => warn!("battery: no reading: {e:?}"),
             }
-            Timer::after(Duration::from_secs(PERIOD_SECS)).await;
+            Timer::after_millis(TICK_MS).await;
         }
     }
 }
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
+    extern crate std;
+
+    use std::vec::Vec;
+
     use super::*;
 
     /// A typical eFuse reference point at 11 dB: 850 mV reads 1000.
@@ -290,10 +404,7 @@ mod tests {
         let mut shown = None;
         assert!(log_change(&mut shown, Some(87)), "the first reading");
         for _ in 0..10 {
-            assert!(
-                !log_change(&mut shown, Some(87)),
-                "the same charge every 30 s"
-            );
+            assert!(!log_change(&mut shown, Some(87)), "the same charge again");
         }
         assert!(log_change(&mut shown, Some(86)), "a percent less");
         assert!(log_change(&mut shown, Some(87)), "and back");
@@ -338,7 +449,10 @@ mod tests {
     #[test]
     fn reads_gpio4_often_enough() {
         assert_eq!(CHANNEL, 3);
-        assert!((30..=60).contains(&PERIOD_SECS));
+        // USB comes and goes on the screen within about 2 s; the screen off keeps the slow rate.
+        assert_eq!(PERIOD_ON_MS, 2_000);
+        assert_eq!(PERIOD_OFF_MS, 30_000);
+        assert_eq!(TICK_MS, 1_000);
     }
 
     #[test]
@@ -381,66 +495,213 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_is_due_at_start_and_then_by_the_screen() {
+        for on in [true, false] {
+            let period = if on { PERIOD_ON_MS } else { PERIOD_OFF_MS };
+            let mut t = ReadTimer::default();
+            assert!(t.due(7, on), "at start");
+            assert!(!t.due(7, on));
+            assert!(!t.due(7 + period - 1, on));
+            assert!(t.due(7 + period, on));
+            // The period runs from the last reading, not from a grid.
+            assert!(!t.due(7 + 2 * period - 1, on));
+            assert!(t.due(7 + 2 * period + 500, on));
+            assert!(!t.due(7 + 3 * period + 499, on));
+        }
+    }
+
+    #[test]
+    fn the_screen_coming_on_reads_at_the_next_look() {
+        let mut t = ReadTimer::default();
+        assert!(t.due(0, false));
+        assert!(!t.due(1_000, false));
+        assert!(t.due(2_000, true), "came on");
+        assert!(!t.due(3_000, true), "once");
+        assert!(t.due(4_000, true));
+        // Going off reads nothing extra, and the slow period counts from the last reading.
+        assert!(!t.due(5_000, false));
+        assert!(!t.due(33_999, false));
+        assert!(t.due(34_000, false));
+        // Straight after a reading too.
+        assert!(t.due(34_001, true));
+    }
+
+    #[test]
+    fn a_reading_is_published_on_a_change_or_after_the_hold() {
+        let mut p = Publisher::default();
+        assert_eq!(p.offer(Power::Cell, 100), Publish::Changed, "the first");
+        assert_eq!(p.offer(Power::Cell, 2_100), Publish::Keep);
+        assert_eq!(p.offer(Power::Cell, 100 + PUBLISH_MS - 1), Publish::Keep);
+        assert_eq!(p.offer(Power::Cell, 100 + PUBLISH_MS), Publish::Refresh);
+        // The hold runs from the last published one.
+        let t = 100 + PUBLISH_MS;
+        assert_eq!(p.offer(Power::Cell, t + PUBLISH_MS - 1), Publish::Keep);
+        // Any change at once, also to and from no battery, and the hold restarts there.
+        let mut t = t + PUBLISH_MS - 1;
+        for power in [Power::External, Power::Settling, Power::None, Power::Cell] {
+            t += 1;
+            assert_eq!(p.offer(power, t), Publish::Changed, "{power:?}");
+            assert_eq!(p.offer(power, t), Publish::Keep, "{power:?}");
+        }
+        assert_eq!(p.offer(Power::Cell, t + PUBLISH_MS - 1), Publish::Keep);
+        assert_eq!(p.offer(Power::Cell, t + PUBLISH_MS), Publish::Refresh);
+    }
+
+    /// Runs the task's decisions on its ticks from `start` to `end` with the screen on; `volts`
+    /// is the divider's reading at a time. Returns the published readings.
+    fn run(start: u64, end: u64, volts: impl Fn(u64) -> u16) -> Vec<(u64, Power, u16)> {
+        let mut timer = ReadTimer::default();
+        let mut tracker = PowerTracker::default();
+        let mut publisher = Publisher::default();
+        let mut out = Vec::new();
+        let mut now = start;
+        while now < end {
+            if timer.due(now, true) {
+                let mv = volts(now);
+                let p = tracker.update(Some(mv), now);
+                if publisher.offer(p, now) != Publish::Keep {
+                    out.push((now, p, mv));
+                }
+            }
+            now += TICK_MS;
+        }
+        out
+    }
+
+    #[test]
+    fn a_plug_and_an_unplug_show_within_a_period_whenever_they_happen() {
+        const PLUG: u64 = 40_000;
+        const UNPLUG: u64 = 70_000;
+        for start in 0..PERIOD_ON_MS {
+            let shown = run(start, 90_000, |t| {
+                if (PLUG..UNPLUG).contains(&t) {
+                    4_480
+                } else {
+                    4_000
+                }
+            });
+            let first = |p: Power, from: u64| {
+                shown
+                    .iter()
+                    .find(|&&(t, q, _)| t >= from && q == p)
+                    .map(|&(t, ..)| t)
+                    .expect("shown")
+            };
+            let usb = first(Power::External, PLUG);
+            let gone = first(Power::Settling, UNPLUG);
+            assert!(usb - PLUG < PERIOD_ON_MS, "start {start}: plug {usb}");
+            assert!(gone - UNPLUG < PERIOD_ON_MS, "start {start}: unplug {gone}");
+            assert_eq!(first(Power::Cell, gone), gone + SETTLE_MS, "start {start}");
+        }
+    }
+
+    #[test]
+    fn a_jittering_cell_is_published_every_30_s_only() {
+        // Readings that differ every time.
+        let shown = run(0, 120_000, |t| 3_900 + (t / 1_000 % 7) as u16);
+        let times: Vec<u64> = shown.iter().map(|&(t, ..)| t).collect();
+        assert_eq!(times, [0, 30_000, 60_000, 90_000]);
+    }
+
+    #[test]
     fn usb_reads_as_external_power_then_settles() {
         let mut t = PowerTracker::default();
-        assert_eq!(t.update(Some(4_050)), Power::Cell, "on battery at boot");
+        assert_eq!(t.update(Some(4_050), 0), Power::Cell, "on battery at boot");
         assert_eq!(
-            t.update(Some(4_300)),
+            t.update(Some(4_300), 2_000),
             Power::Cell,
             "the edge is still a cell"
         );
-        assert_eq!(t.update(Some(4_301)), Power::External);
-        assert_eq!(t.update(Some(4_480)), Power::External);
-        // Unplugged: the next two readings settle, then the cell shows.
-        assert_eq!(t.update(Some(4_120)), Power::Settling);
-        assert_eq!(t.update(Some(4_100)), Power::Settling);
-        assert_eq!(t.update(Some(4_095)), Power::Cell);
-        assert_eq!(t.update(Some(4_090)), Power::Cell);
+        assert_eq!(t.update(Some(4_301), 4_000), Power::External);
+        assert_eq!(t.update(Some(4_480), 60_000), Power::External);
+        // Unplugged: settles for SETTLE_MS from the first reading without it, then the cell.
+        let from = 62_000;
+        assert_eq!(t.update(Some(4_120), from), Power::Settling);
+        assert_eq!(t.update(Some(4_110), from + 1), Power::Settling);
+        assert_eq!(
+            t.update(Some(4_100), from + SETTLE_MS - 1),
+            Power::Settling,
+            "however many readings"
+        );
+        assert_eq!(t.update(Some(4_095), from + SETTLE_MS), Power::Cell);
+        assert_eq!(t.update(Some(4_090), from + SETTLE_MS + 1), Power::Cell);
+    }
+
+    #[test]
+    fn settling_ends_at_the_first_reading_after_its_time() {
+        // The screen went off: the next reading comes 30 s later.
+        let mut t = PowerTracker::default();
+        assert_eq!(t.update(Some(4_500), 0), Power::External);
+        assert_eq!(t.update(Some(4_100), 30_000), Power::Settling);
+        assert_eq!(t.update(Some(4_100), 60_000), Power::Cell);
     }
 
     #[test]
     fn external_power_has_hysteresis() {
         let mut t = PowerTracker::default();
         // Below the entry, above the exit: a cell stays a cell.
-        assert_eq!(t.update(Some(EXTERNAL_EXIT_MV + 1)), Power::Cell);
-        assert_eq!(t.update(Some(EXTERNAL_MV)), Power::Cell);
+        assert_eq!(t.update(Some(EXTERNAL_EXIT_MV + 1), 0), Power::Cell);
+        assert_eq!(t.update(Some(EXTERNAL_MV), 0), Power::Cell);
         // Once external, readings around the entry do not flip it.
-        assert_eq!(t.update(Some(EXTERNAL_MV + 1)), Power::External);
+        assert_eq!(t.update(Some(EXTERNAL_MV + 1), 0), Power::External);
         for mv in [EXTERNAL_MV, EXTERNAL_MV + 1, EXTERNAL_EXIT_MV + 1] {
-            assert_eq!(t.update(Some(mv)), Power::External, "{mv}");
+            assert_eq!(t.update(Some(mv), 0), Power::External, "{mv}");
         }
-        // A missed reading does not end it.
-        assert_eq!(t.update(None), Power::None);
-        assert_eq!(t.update(Some(EXTERNAL_EXIT_MV + 1)), Power::External);
+        // No battery reading does not end it.
+        assert_eq!(t.update(None, 0), Power::None);
+        assert_eq!(t.update(Some(EXTERNAL_EXIT_MV + 1), 0), Power::External);
         // At the exit it ends, and the entry counts again, also while settling.
-        assert_eq!(t.update(Some(EXTERNAL_EXIT_MV)), Power::Settling);
-        assert_eq!(t.update(Some(EXTERNAL_MV)), Power::Settling);
-        assert_eq!(t.update(Some(EXTERNAL_MV)), Power::Cell);
+        assert_eq!(t.update(Some(EXTERNAL_EXIT_MV), 0), Power::Settling);
+        assert_eq!(t.update(Some(EXTERNAL_MV), 1), Power::Settling);
+        assert_eq!(t.update(Some(EXTERNAL_MV), SETTLE_MS), Power::Cell);
         // A full cell just off the charger, read 1 % high, ends it.
-        assert_eq!(t.update(Some(4_500)), Power::External);
-        assert_eq!(t.update(Some(4_242)), Power::Settling);
+        assert_eq!(t.update(Some(4_500), 10_000), Power::External);
+        assert_eq!(t.update(Some(4_242), 12_000), Power::Settling);
     }
 
     #[test]
-    fn plugging_in_again_while_settling_restarts_the_count() {
+    fn plugging_in_again_while_settling_restarts_the_time() {
         let mut t = PowerTracker::default();
-        assert_eq!(t.update(Some(4_500)), Power::External);
-        assert_eq!(t.update(Some(4_100)), Power::Settling);
-        assert_eq!(t.update(Some(4_500)), Power::External);
-        assert_eq!(t.update(Some(4_100)), Power::Settling);
-        assert_eq!(t.update(Some(4_100)), Power::Settling);
-        assert_eq!(t.update(Some(4_100)), Power::Cell);
+        assert_eq!(t.update(Some(4_500), 0), Power::External);
+        assert_eq!(t.update(Some(4_100), 2_000), Power::Settling);
+        assert_eq!(t.update(Some(4_500), 4_000), Power::External);
+        assert_eq!(t.update(Some(4_100), 6_000), Power::Settling);
+        assert_eq!(
+            t.update(Some(4_100), 2_000 + SETTLE_MS),
+            Power::Settling,
+            "not the first time's end"
+        );
+        assert_eq!(
+            t.update(Some(4_100), 6_000 + SETTLE_MS - 1),
+            Power::Settling
+        );
+        assert_eq!(t.update(Some(4_100), 6_000 + SETTLE_MS), Power::Cell);
     }
 
     #[test]
-    fn no_reading_is_no_power_and_keeps_the_count() {
+    fn a_missed_reading_neither_ends_nor_extends_the_settling() {
+        // Missed while settling: the time runs on, and ends when it would have.
         let mut t = PowerTracker::default();
-        assert_eq!(t.update(None), Power::None);
-        assert_eq!(t.update(Some(4_500)), Power::External);
-        assert_eq!(t.update(None), Power::None);
-        assert_eq!(t.update(Some(3_900)), Power::Settling);
-        assert_eq!(t.update(Some(3_900)), Power::Settling);
-        assert_eq!(t.update(Some(3_900)), Power::Cell);
+        assert_eq!(t.update(None, 0), Power::None);
+        assert_eq!(t.update(Some(4_500), 1_000), Power::External);
+        assert_eq!(t.update(Some(3_900), 2_000), Power::Settling);
+        assert_eq!(t.update(None, 4_000), Power::None);
+        assert_eq!(
+            t.update(Some(3_900), 2_000 + SETTLE_MS - 1),
+            Power::Settling
+        );
+        assert_eq!(t.update(Some(3_900), 2_000 + SETTLE_MS), Power::Cell);
+        // Missed just as external power went away: settling starts at the first reading after.
+        assert_eq!(t.update(Some(4_500), 20_000), Power::External);
+        assert_eq!(t.update(None, 22_000), Power::None);
+        assert_eq!(t.update(Some(3_900), 40_000), Power::Settling);
+        // Missed when the settling was to end: the next reading is the cell.
+        assert_eq!(t.update(None, 40_000 + SETTLE_MS), Power::None);
+        assert_eq!(t.update(Some(3_900), 42_000 + SETTLE_MS), Power::Cell);
+    }
+
+    #[test]
+    fn the_ui_shows_each_power() {
         assert_eq!(Power::None.source(), None);
         assert_eq!(Power::Cell.source(), Some(BatterySource::Cell));
         assert_eq!(Power::External.source(), Some(BatterySource::External));
@@ -453,6 +714,5 @@ mod tests {
         assert_eq!(percent(4_190), 100);
         assert!(EXTERNAL_MV > 4_200);
         assert!(EXTERNAL_MV < 4_400);
-        assert!((1..=2).contains(&SETTLE_READINGS));
     }
 }

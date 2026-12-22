@@ -1035,7 +1035,11 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 884;
 /// screen off; the USB power display): 2,154,848 bytes keyed against 2,149,904 before, built at the
 /// same path (+4,944; the image was already over the old target). The size depends on the path of
 /// the checkout: the same source gave 2,154,336 to 2,154,848 bytes at three paths.
-const ESP_TDECK_TARGET: u32 = 2105;
+/// Raised from 2105 to 2106 KiB for the battery display following a USB plug within about 2 s
+/// (faster readings with the screen on, timed settling, a hold on what is published), retried
+/// keyboard light and touch sleep commands and a GPS probe at the switch-on: 2,155,408 bytes
+/// keyed against 2,154,336 before, built at the same path (+1,072); 2,155,824 at another path.
+const ESP_TDECK_TARGET: u32 = 2106;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration

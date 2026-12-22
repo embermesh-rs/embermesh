@@ -214,9 +214,10 @@ from its TX, as upstream MeshCore wires it) works like the GPS of the T1 and the
 with the location permission, and in adverts only as `gps advert` (`advert.loc`) allows (`none`
 by default). The receiver is off until `gps on` (or the app's GPS switch). At every start, also
 with the GPS off, the firmware listens at 38400, 115200 and 9600 baud in turn and keeps the first
-speed that brings NMEA until the next restart; if none does, it tries once more, and then does not
-probe again until a restart. This takes about 4 s with a module and 9 s without; a `gps on` in that
-time applies when it is done. It asks the module for
+speed that brings NMEA until the next restart; if none does, it tries once more, and again when the
+GPS is switched on. If nothing is heard then either, the GPS counts as not found until a restart.
+The start takes about 4 s with a module and 9 s without; a `gps on` in that time applies when it is
+done. It asks the module for
 its version once (MediaTek, CASIC, Quectel and u-blox queries, none of which changes a setting)
 and logs the identification replies (`TXT` sentences and the version replies); of any other
 proprietary sentence it logs only the name, never the fields, which can hold a position. The T-Deck has no GPS supply switch. With `gps off`, and between

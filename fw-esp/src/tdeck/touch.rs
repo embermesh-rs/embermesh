@@ -115,30 +115,30 @@ impl Touch {
 
     /// Puts a found controller to sleep (the screen is off), unless it sleeps already: INT low,
     /// then the sleep command. INT stays driven low while it sleeps. A failed write leaves an awake
-    /// controller awake and polled; one that had not answered its last wake still sleeps. The
-    /// input task calls it on every tick while the screen is off, so a failed write is tried
-    /// again, and a controller found only then sleeps too.
+    /// controller awake and polled; one that had not answered its last wake may be either
+    /// ([`TouchSleep::Unsure`]), so INT stays low and it is not polled. The input task calls it on
+    /// every tick while the screen is off, so a failed write is tried again, and a controller
+    /// found only then sleeps too.
     pub fn sleep(&mut self, bus: &mut I2c<'static, Blocking>, now_ms: u64) {
         let State::Active(addr) = self.state else {
             return;
         };
-        if matches!(self.sleep, TouchSleep::Asleep(_)) {
+        if !self.sleep.sleep_due(now_ms) {
             return;
         }
         self.int.set_level(Level::Low);
         self.int.set_output_enable(true);
-        match bus.write(addr, &GT911_SLEEP) {
+        let sent = bus.write(addr, &GT911_SLEEP);
+        self.sleep.sleep_sent(sent.is_ok(), now_ms);
+        match sent {
             Ok(()) => {
-                self.sleep = TouchSleep::Asleep(now_ms);
                 self.tracker = Tracker::new();
                 debug!("touch: asleep");
             }
-            Err(_) if self.sleep != TouchSleep::Awake => {
-                self.sleep = TouchSleep::Asleep(now_ms);
-                debug!("touch: still asleep");
-            }
             Err(e) => {
-                self.int.set_output_enable(false);
+                if self.sleep == TouchSleep::Awake {
+                    self.int.set_output_enable(false);
+                }
                 debug!("touch: sleep command failed: {e:?}");
             }
         }
@@ -224,7 +224,7 @@ impl Touch {
         };
         match self.sleep {
             TouchSleep::Awake => {}
-            TouchSleep::Asleep(_) => return None,
+            TouchSleep::Asleep(_) | TouchSleep::Unsure(_) => return None,
             TouchSleep::Waking { .. } => {
                 self.check_wake(bus, addr);
                 return None;
