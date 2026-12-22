@@ -50,8 +50,8 @@ pub enum CadVisit {
     End,
 }
 
-/// Non-blocking radio settings. A change is applied by the implementation after a frame in the
-/// air, never in the middle of one; frames not started yet go out on the new settings.
+/// Non-blocking radio settings. A change is applied by the implementation after a frame the
+/// radio chip already has, never in the middle of one; later frames go out on the new settings.
 pub trait RadioCtl {
     /// Sets the modem parameters.
     fn set_modem(&mut self, cfg: ModemConfig);

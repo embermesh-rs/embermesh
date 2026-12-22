@@ -25,7 +25,9 @@
 //!   first request it neither receives nor transmits. One the chip fails to take is retried off
 //!   the air, in bursts of 3 s with growing pauses, and after three bursts with a chip reset and
 //!   a full bring-up each. Parameters the chip refuses are not retried: the last configuration
-//!   that ran receives, without transmit. `transmit` checks this once more right before the chip.
+//!   that ran receives, without transmit. `transmit` checks this once more right before it hands
+//!   the frame to the chip. A frame the chip has, its own CAD included, finishes on the
+//!   configuration it started with, and a newer one is applied right after.
 //! - **RX lost** (an RX start, DIO1 or IRQ-read error): the service stops
 //!   servicing DIO1 rather than spin on it. RX is re-entered by the next
 //!   transmit, reconfigure or recovery, or when the mesh task drains an empty

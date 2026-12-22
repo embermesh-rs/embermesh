@@ -50,13 +50,16 @@ illegal where you are, so it listens but does not transmit.
   factor, coding rate, sync word and power. At boot it waits for the saved ones and never runs the
   build default first. If the radio fails to take a setting, the node neither receives nor transmits
   and keeps trying for 3 s, then again after a pause of 250 ms that doubles each time, up to 32 s;
-  after three rounds each one also starts with a reset of the radio chip. Queued packets wait and
-  expire as they do on a busy channel. A live change (`tempradio`, the app, the KISS `SET_RADIO`)
-  works the same way, so the node does not go back to the old settings unless you ask for them, and
-  a packet not yet started when the change comes goes out on the new settings. Meanwhile
-  `get radio.active` shows `unknown` and `tx_enabled=0 (settings not applied)`, and after 8 s the
-  node sets the error flag for a radio that is not receiving. ZephCore logs a failed setting, goes on with whatever the radio holds, and
-  tries again only at the next change or receive recovery.
+  after three rounds each one also starts with a reset of the radio chip. Packets to send wait
+  meanwhile and may go out late. They do not expire, so after a long outage the packet pool can fill:
+  new packets are then lost and the node sets its pool-full error flag. A live change (`tempradio`,
+  the app, the KISS `SET_RADIO`) works the same way, so the node does not go back to the old settings
+  unless you ask for them. A packet already handed to the radio chip when the change comes, its
+  channel check included, finishes on the settings it started with; every later one goes out on the
+  new settings. Meanwhile `get radio.active` shows `unknown` and
+  `tx_enabled=0 (settings not applied)`, and after 8 s the node sets the error flag for a radio that
+  is not receiving. ZephCore logs a failed setting, goes on with whatever the radio holds, and tries
+  again only at the next change or receive recovery.
 - A KISS modem has no stored preset. The host must send `SET_RADIO` after every boot, or `DATA`
   frames get `TX_DONE 0`.
 
