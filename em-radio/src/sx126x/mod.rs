@@ -849,9 +849,15 @@ where
             .await
     }
 
-    async fn write_rx_gain(&mut self) -> Res<(), SPI::Error> {
+    /// The WriteRegister arguments that set the RX gain.
+    fn rx_gain_args(&self) -> [u8; 3] {
+        let [hi, lo] = REG_RX_GAIN.to_be_bytes();
         let v = tables::rx_gain_byte(self.sensi_adjust, self.rx_boosted);
-        self.write_register(REG_RX_GAIN, v).await
+        [hi, lo, v]
+    }
+
+    async fn write_rx_gain(&mut self) -> Res<(), SPI::Error> {
+        self.command(WRITE_REGISTER, &self.rx_gain_args()).await
     }
 
     /// DS §15.1: modulation quality workaround, bit 2 of 0x0889 clear at
@@ -892,6 +898,18 @@ where
         Ok(pa.power)
     }
 
+    /// Packet parameters for RX, from standby. Also when a full-length frame left the length
+    /// right but the chip may still be transmitting it.
+    async fn rx_packet_params(&mut self, preamble: u16) -> Res<(), SPI::Error> {
+        if self.packet_len == Some(0xFF) && self.mode != Mode::Tx {
+            return Ok(());
+        }
+        if self.mode != Mode::Standby {
+            self.standby_rc().await?;
+        }
+        self.set_packet_params(preamble, 0xFF).await
+    }
+
     async fn set_packet_params(&mut self, preamble: u16, len: u8) -> Res<(), SPI::Error> {
         let [p_hi, p_lo] = preamble.to_be_bytes();
         // Explicit header, CRC on, standard IQ.
@@ -913,7 +931,8 @@ where
     D: DelayNs,
 {
     /// One CAD: `true` when activity was detected. With `CAD_ONLY` the chip is left in standby
-    /// either way; with `CAD_LBT` it is transmitting when nothing was detected.
+    /// either way; with `CAD_LBT` it is transmitting when nothing was detected, and the RF path
+    /// is still the receive one.
     async fn cad_run(&mut self, p: &CadParams, exit: u8) -> Res<bool, SPI::Error> {
         let (_, cfg) = self.ensure_configured()?;
         self.dc_wake(true).await?;
@@ -932,7 +951,9 @@ where
         .await?;
         self.set_rf_path(RfPath::Rx)?;
         self.command(SET_CAD, &[]).await?;
-        self.mode = Mode::Cad;
+        // From here on `CAD_LBT` may be transmitting. As `Tx`, `take_irq` leaves the RF path
+        // alone at CAD_DONE and a later RX entry does not take the chip for idle.
+        self.mode = if exit == CAD_LBT { Mode::Tx } else { Mode::Cad };
 
         // IRQs were cleared before SetCad, so the one DIO1 edge must be
         // CAD_DONE; anything else is an error, not a reason to wait again.
@@ -995,26 +1016,29 @@ where
             self.update_register(REG_TX_CLAMP_CFG, 0, 0x1E).await?;
         }
         self.apply_tx_modulation_workaround(cfg.bw_hz).await?;
-        if let Some(p) = cad
-            && self.cad_run(p, CAD_LBT).await?
-        {
-            // The chip is in STDBY_RC by itself; this makes sure of it.
-            self.standby_rc().await?;
-            return Ok(false);
+        if let Some(p) = cad {
+            let busy = self.cad_run(p, CAD_LBT).await?;
+            // Clear: end the low-power start before any RF line moves, with the oscillator kept.
+            // Busy: the chip is in STDBY_RC by itself; this makes sure of it.
+            let standby = if busy { STANDBY_RC } else { STANDBY_XOSC };
+            self.command(SET_STANDBY, &[standby]).await?;
+            if busy {
+                self.mode = Mode::Standby;
+                self.set_rf_path(RfPath::Off)?;
+                return Ok(false);
+            }
         }
         self.set_rf_path(RfPath::Tx)?;
         self.reset_irq_state();
         let steps = ms_to_steps24(tx_timeout_ms(&cfg, data.len()));
         let [_, t2, t1, t0] = steps.to_be_bytes();
-        let tail: [(u8, &[u8]); 4] = [
-            (SET_STANDBY, &[STANDBY_XOSC]),
+        let tail: [(u8, &[u8]); 3] = [
             (SET_TX_PARAMS, &[power.to_be_bytes()[0], RAMP_800_US]),
             (CLEAR_IRQ_STATUS, &IRQ_ALL.to_be_bytes()),
             (SET_TX, &[t2, t1, t0]),
         ];
-        // The first two only end the low-power start of a CAD.
-        let skip = if cad.is_some() { 0 } else { 2 };
-        self.commands(&tail[skip..]).await?;
+        // Without a CAD the power is already set.
+        self.commands(&tail[usize::from(cad.is_none())..]).await?;
         self.mode = Mode::Tx;
         Ok(true)
     }
@@ -1190,21 +1214,19 @@ where
     async fn start_rx_continuous(&mut self) -> Result<(), Self::Error> {
         let (_, cfg) = self.ensure_configured()?;
         self.dc_wake(true).await?;
-        if self.packet_len != Some(0xFF) {
-            if self.mode != Mode::Standby {
-                self.standby_rc().await?;
-            }
-            self.set_packet_params(cfg.preamble_len, 0xFF).await?;
-        }
+        self.rx_packet_params(cfg.preamble_len).await?;
         self.clear_irq_raw(IRQ_ALL).await?;
         self.reset_irq_state();
         self.set_rf_path(RfPath::Rx)?;
         let [_, t2, t1, t0] = RX_CONTINUOUS.to_be_bytes();
-        self.command(SET_RX, &[t2, t1, t0]).await?;
         self.mode = Mode::Rx;
-        // Known gain state for the next frame (cheap insurance; DS §9.6
-        // documents the loss on warm-start wake only).
-        self.write_rx_gain().await
+        self.commands(&[
+            (SET_RX, &[t2, t1, t0]),
+            // Known gain state for the next frame (cheap insurance; DS §9.6
+            // documents the loss on warm-start wake only).
+            (WRITE_REGISTER, &self.rx_gain_args()),
+        ])
+        .await
     }
 
     async fn wait_dio1(&mut self) -> Result<(), Self::Error> {
@@ -1347,22 +1369,18 @@ where
     async fn start_rx_duty_cycle(&mut self, w: &DcWindow) -> Result<bool, Self::Error> {
         let (_, cfg) = self.ensure_configured()?;
         self.dc_wake(true).await?;
-        if self.packet_len != Some(0xFF) {
-            if self.mode != Mode::Standby {
-                self.standby_rc().await?;
-            }
-            self.set_packet_params(cfg.preamble_len, 0xFF).await?;
-        }
+        self.rx_packet_params(cfg.preamble_len).await?;
         self.clear_irq_raw(IRQ_ALL).await?;
         self.reset_irq_state();
         self.set_rf_path(RfPath::Rx)?;
         // The gain goes in before the cycle starts (ZephCore). The retention list that keeps it
         // across the chip-internal sleep->RX wakes was installed by `init` and survives them.
-        self.write_rx_gain().await?;
+        let gain = self.rx_gain_args();
         let [_, r2, r1, r0] = dc_steps(w.rx_us).to_be_bytes();
         let [_, s2, s1, s0] = dc_steps(w.sleep_us).to_be_bytes();
         let args = [r2, r1, r0, s2, s1, s0];
         self.commands(&[
+            (WRITE_REGISTER, &gain),
             (SET_STOP_RX_TIMER_ON_PREAMBLE, &[0x01]),
             (SET_RX_DUTY_CYCLE, &args),
         ])

@@ -19,9 +19,18 @@ use super::*;
 use crate::timing::preamble_len_for_sf;
 use crate::types::Tcxo;
 
+/// One entry of [`Fake::events`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ev {
+    Spi(Vec<u8>),
+    Pin(&'static str, bool),
+}
+
 #[derive(Default)]
 struct Fake {
     log: Vec<Vec<u8>>,
+    /// SPI transactions and RF line levels in one order.
+    events: Vec<Ev>,
     regs: HashMap<u16, u8>,
     status: u8,
     irq: u16,
@@ -242,6 +251,7 @@ impl SpiDevice for Spi {
             }
         }
         f.apply(&w);
+        f.events.push(Ev::Spi(w.clone()));
         f.log.push(w);
         Ok(())
     }
@@ -346,6 +356,7 @@ impl Out {
             f.reset_log.push(v);
         } else {
             f.rx_en_log.push(v);
+            f.events.push(Ev::Pin("rx_en", v));
         }
     }
 }
@@ -376,26 +387,36 @@ fn dut_for(f: &Shared, kind: LoraChipKind) -> Dut {
     )
 }
 
-/// A receive-path select line of an external FEM, logging to `lna_log`.
-struct Lna(Shared);
+/// A named RF line; the FEM's receive-path select (`"lna"`) also logs to `lna_log`.
+struct Line(Shared, &'static str);
 
-impl embedded_hal::digital::ErrorType for Lna {
+impl embedded_hal::digital::ErrorType for Line {
     type Error = Infallible;
 }
 
-impl OutputPin for Lna {
+impl Line {
+    fn log(&self, v: bool) {
+        let mut f = self.0.borrow_mut();
+        if self.1 == "lna" {
+            f.lna_log.push(v);
+        }
+        f.events.push(Ev::Pin(self.1, v));
+    }
+}
+
+impl OutputPin for Line {
     fn set_low(&mut self) -> Result<(), Infallible> {
-        self.0.borrow_mut().lna_log.push(false);
+        self.log(false);
         Ok(())
     }
     fn set_high(&mut self) -> Result<(), Infallible> {
-        self.0.borrow_mut().lna_log.push(true);
+        self.log(true);
         Ok(())
     }
 }
 
 /// A board with an FEM receive-path select (the Heltec T096's CTX) and no RX/TX enables.
-type FemDut = Sx126x<Spi, Busy, Dio1, Out, NoPin, Lna, NoDelay>;
+type FemDut = Sx126x<Spi, Busy, Dio1, Out, NoPin, Line, NoDelay>;
 
 fn fem_ready(f: &Shared) -> FemDut {
     let mut d = Sx126x::new(
@@ -406,7 +427,7 @@ fn fem_ready(f: &Shared) -> FemDut {
             reset: Out(f.clone(), true),
             rx_en: None,
             tx_en: None,
-            lna_bypass: Some(Lna(f.clone())),
+            lna_bypass: Some(Line(f.clone(), "lna")),
         },
         NoDelay,
         LoraChipKind::Sx1262,
@@ -1577,6 +1598,128 @@ fn start_tx_from_rx_has_no_oscillator_hold() {
             std::vec![SET_TX, 0x09, 0xC4, 0x00],
         ]
     );
+}
+
+/// A board with every RF line the driver knows.
+fn all_lines(f: &Shared) -> Sx126x<Spi, Busy, Dio1, Out, Out, Line, NoDelay> {
+    let mut d = Sx126x::new(
+        Spi(f.clone()),
+        Sx126xPins {
+            busy: Busy(f.clone()),
+            dio1: Dio1(f.clone()),
+            reset: Out(f.clone(), true),
+            rx_en: Some(Out(f.clone(), false)),
+            tx_en: Some(Line(f.clone(), "tx_en")),
+            lna_bypass: Some(Line(f.clone(), "lna")),
+        },
+        NoDelay,
+        LoraChipKind::Sx1262,
+    );
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    block_on(d.configure(&modem())).unwrap();
+    f.borrow_mut().events.clear();
+    d
+}
+
+/// The events after the last SetCad.
+fn after_cad(f: &Shared) -> Vec<Ev> {
+    let fk = f.borrow();
+    let cad = fk
+        .events
+        .iter()
+        .rposition(|e| *e == Ev::Spi(std::vec![SET_CAD]));
+    fk.events[cad.unwrap() + 1..].to_vec()
+}
+
+fn lines(rx: bool, tx: bool) -> [Ev; 3] {
+    [
+        Ev::Pin("rx_en", rx),
+        Ev::Pin("tx_en", tx),
+        Ev::Pin("lna", tx),
+    ]
+}
+
+/// After a clear CAD the chip is transmitting: no RF line moves until it was told to stop.
+#[test]
+fn cad_then_tx_stops_the_low_power_start_before_any_rf_line_moves() {
+    let f = Fake::sx1262();
+    let mut d = all_lines(&f);
+    let p = cad_params_for(&modem());
+    f.borrow_mut().cad_result = Some(false);
+    assert_eq!(block_on(d.cad_then_tx(&p, &[1, 2, 3])), Ok(CadTx::Started));
+    let [rx, tx, lna] = lines(false, true);
+    let ev = after_cad(&f);
+    assert_eq!(
+        ev[2..],
+        [
+            Ev::Spi(std::vec![SET_STANDBY, STANDBY_XOSC]),
+            rx,
+            tx,
+            lna,
+            Ev::Spi(std::vec![SET_TX_PARAMS, 22, RAMP_800_US]),
+            Ev::Spi(std::vec![CLEAR_IRQ_STATUS, 0x03, 0xFF]),
+            Ev::Spi(std::vec![SET_TX, 0x09, 0xC4, 0x00]),
+        ]
+    );
+    // Before that, only the verdict: read and cleared.
+    assert!(matches!(&ev[0], Ev::Spi(w) if w[0] == GET_IRQ_STATUS));
+    assert_eq!(ev[1], Ev::Spi(std::vec![CLEAR_IRQ_STATUS, 0x00, 0x80]));
+
+    // Busy: standby, then the lines off.
+    f.borrow_mut().cad_result = Some(true);
+    assert_eq!(block_on(d.cad_then_tx(&p, &[1, 2, 3])), Ok(CadTx::Busy));
+    let mut want = std::vec![Ev::Spi(std::vec![SET_STANDBY, STANDBY_RC])];
+    want.extend(lines(false, false));
+    assert_eq!(after_cad(&f)[2..], want);
+}
+
+/// Without a CAD the lines still move before the IRQ clear and SetTx.
+#[test]
+fn start_tx_sets_the_rf_lines_before_the_irq_clear() {
+    let f = Fake::sx1262();
+    let mut d = all_lines(&f);
+    block_on(d.start_tx(&[1, 2, 3])).unwrap();
+    let mut want = lines(false, true).to_vec();
+    want.extend([
+        Ev::Spi(std::vec![CLEAR_IRQ_STATUS, 0x03, 0xFF]),
+        Ev::Spi(std::vec![SET_TX, 0x09, 0xC4, 0x00]),
+    ]);
+    let fk = f.borrow();
+    assert_eq!(fk.events[fk.events.len() - 5..], want);
+}
+
+/// BUSY times out after a clear verdict and again in the caller's standby: the chip may still be
+/// transmitting, so the next RX entry must stop it itself, also after a full-length frame.
+#[test]
+fn rx_entry_stops_a_chip_that_two_busy_timeouts_left_transmitting() {
+    let p = cad_params_for(&modem());
+    for stall in [&[SET_CAD][..], &[SET_CAD, CLEAR_IRQ_STATUS]] {
+        for len in [3, 255] {
+            for duty_cycle in [false, true] {
+                let f = Fake::sx1262();
+                let mut d = ready(&f);
+                f.borrow_mut().cad_result = Some(false);
+                f.borrow_mut().stall_after = stall.to_vec();
+                let data = [0x55; 255];
+                let r = block_on(d.cad_then_tx(&p, &data[..len]));
+                assert_eq!(r, Err(Error::BusyTimeout));
+                f.borrow_mut().stall_next = true;
+                assert_eq!(block_on(d.standby()), Err(Error::BusyTimeout));
+                assert_eq!(f.borrow().status, STATUS_TX);
+                assert_eq!(d.mode(), Mode::Tx);
+
+                f.borrow_mut().log.clear();
+                if duty_cycle {
+                    assert_eq!(block_on(d.start_rx_duty_cycle(&WIN)), Ok(true));
+                } else {
+                    block_on(d.start_rx_continuous()).unwrap();
+                }
+                assert_eq!(f.borrow().log[0], [SET_STANDBY, STANDBY_RC], "{len}");
+                assert_eq!(d.mode(), Mode::Rx);
+            }
+        }
+    }
 }
 
 #[test]
