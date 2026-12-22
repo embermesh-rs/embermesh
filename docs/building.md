@@ -158,6 +158,7 @@ nRF52840 images (43):
 | Heltec Mesh Node T114 (untested) | `heltec_t114_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | Seeed Wio Tracker L1 (untested) | `seeed_wio_tracker_l1_{repeater,companion,room_server,sensor,kiss}` | `0x27000` |
 | RAK WisMesh Tag (untested) | `rak_wismesh_tag_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
+| Elecrow ThinkNode M3 (untested) | `elecrow_thinknode_m3_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 
 The RAK4631 images are built (also by `build all`) and released. They carry the
 `env-sensors` feature. The T1000-E's companion and repeater are built the same way and released.
@@ -178,6 +179,10 @@ The Wio Tracker L1 and WisMesh Tag images are released, marked Untested, with th
 size targets. The L1's carry `qspi` (its 2 MB flash holds `/ext`, as in ZephCore), `env-sensors`
 (the Grove port) and, but for KISS, `gps`; its OLED is not driven. The Tag's carry `gps` but for
 KISS. The L1 images are not for the Wio Tracker L1 1W.
+
+The ThinkNode M3 images are released, marked Untested, with the same role set and size targets (its
+`maint` and `wipe` go into the tools bundle). They carry `lr1110` and, but for KISS, `gps`. It has
+no screen, so its companion is the display-less one.
 
 The `repeater_bridge_rs232` images are the repeater with an RS232 bridge: see
 [bridges.md](bridges.md). They are enabled in the image table (`BRIDGE_RELEASED`) but not yet collected into releases: build them yourself.
@@ -214,14 +219,17 @@ A GPS module fitted to the T-Deck (an NMEA module on UART1: GPIO43 to the module
 from its TX, as upstream MeshCore wires it) works like the GPS of the T1 and the T-Echo: the same
 `gps` commands, prefs and duty cycle, the GPS clock, the position in telemetry for a requester
 with the location permission, and in adverts only as `gps advert` (`advert.loc`) allows (`none`
-by default). The receiver is off until `gps on` (or the app's GPS switch). At the first switch-on
-the firmware listens at 38400, 115200 and 9600 baud in turn and keeps the first speed that brings
-NMEA until the next restart; if none does, it tries once more at the next switch-on, then counts
-the module as not fitted until a restart (no more probing at each wake). It asks the module for
+by default). The receiver is off until `gps on` (or the app's GPS switch). At every start, also
+with the GPS off, the firmware listens at 38400, 115200 and 9600 baud in turn and keeps the first
+speed that brings NMEA until the next restart; if none does, it tries once more, and again when the
+GPS is switched on. If nothing is heard then either, the GPS counts as not found until a restart.
+The start takes about 4 s with a module and 9 s without; a `gps on` in that time applies when it is
+done. It asks the module for
 its version once (MediaTek, CASIC, Quectel and u-blox queries, none of which changes a setting)
 and logs the identification replies (`TXT` sentences and the version replies); of any other
-proprietary sentence it logs only the name, never the fields, which can hold a position. The T-Deck has no GPS supply switch: the module
-runs whenever the board is on, and `gps off` only stops reading it. Settings, Device shows the
+proprietary sentence it logs only the name, never the fields, which can hold a position. The T-Deck has no GPS supply switch. With `gps off`, and between
+the fixes of the duty cycle, a u-blox module is put into its software standby and checked to have
+gone silent; any other module keeps running and is only no longer read. Settings, Device shows the
 GPS state and the last position. `VERBOSE=1 cargo xtask build lilygo-tdeck companion` builds it
 with every log record and its USB as a console (BLE only for the app); it also shows a test
 picture at boot and logs the display's redraw timings. `cargo xtask build lilygo-tdeck bringup`
@@ -319,7 +327,7 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask sign <file.ota>... [--key-file <path> \| --key-stdin]` | Sign ESP32-S3 OTA packages in place. See [OTA packages](#ota-packages). |
 | `cargo xtask ota-keygen <dir>` | Make an OTA signing key in `<dir>` and print its public key. |
 
-Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `heltec-t096` (`t096`), `rak3401-1w` (`rak`), `rak4631` (no alias: `rak` is the RAK3401), `seeed-t1000e` (`t1000e`), `seeed-sensecap-solar` (`solar-p1`), `heltec-t114` (`t114`), `seeed-wio-tracker-l1` (`wio-l1`), `rak-wismesh-tag` (`wismesh-tag`), `lilygo-techo` (`techo`),
+Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `heltec-t096` (`t096`), `rak3401-1w` (`rak`), `rak4631` (no alias: `rak` is the RAK3401), `seeed-t1000e` (`t1000e`), `seeed-sensecap-solar` (`solar-p1`), `heltec-t114` (`t114`), `seeed-wio-tracker-l1` (`wio-l1`), `rak-wismesh-tag` (`wismesh-tag`), `elecrow-thinknode-m3` (`m3`), `lilygo-techo` (`techo`),
 `xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`, `lilygo-tdeck` (`tdeck`), `lilygo-tbeam-1w` (`tbeam1w`), `station-g2` (`g2`), `lilygo-tbeam-supreme` (`tbeams3`). Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), the bridge repeaters
 `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow`
 (ESP32-S3 boards only), and the debug-only `bringup` and `p256-selftest`.
@@ -360,6 +368,7 @@ Set these as environment variables or arguments:
 | `VERBOSE=1 cargo xtask build all` | Release images with every log record compiled in and the DEBUG level at run time (feature `verbose-logs`). For a companion with full logs. |
 | `UF2CONV=/path/to/uf2conv.py` | Where `uf2conv.py` is. Default: `vendor/meshcore/uf2conv.py`. |
 | `EM_OTA_PUBKEY=<64 hex digits>` | The OTA public key to build into the ESP32-S3 images. Set: a release build that takes only packages signed by the matching key. Unset or empty: a dev build that accepts unsigned packages. An all-zero or invalid key stops the build. Only the ESP32-S3 build sees it. See [OTA packages](#ota-packages). |
+| `EM_TDECK_CPU_MHZ=80\|160\|240` | The LilyGo T-Deck's CPU clock in MHz. Unset: 240, the chip's maximum. 160 saves power, but a full-screen redraw takes about 100 ms instead of 78 ms and the signature checks are 1.5 times slower; 80 is slower again. Any other value stops the build. Only the T-Deck image sees it. |
 | `SOURCE_DATE_EPOCH=<unix seconds>` | Fix the build date, for a reproducible build. |
 | `--bringup` | With `build all`, also build the dev-only `bringup` image (XIAO layout). Never shipped. |
 | `--p256-selftest` | Also build `p256_selftest`, which runs the P-256 known-answer test on a Heltec T1. Never shipped. |
@@ -388,7 +397,7 @@ Two kinds of update package come out of a build. How to use them is in [ota.md](
 - **nRF52840: `<name>-ota.zip`.** A BLE DFU package for the Adafruit bootloader, made for every
   shipped nRF52840 image. It holds the application at the board's app base and the SoftDevice ID
   of the board's bootloader: `0x0123` (S140 7.3.0) on the XIAO, SenseCAP Solar Node P1 and Wio Tracker L1, `0x00B6` (S140 6.1.1) on the Heltec T1,
-  Heltec T096, Heltec T114, T-Echo, RAK3401, RAK4631 and WisMesh Tag. The same input gives the same file.
+  Heltec T096, Heltec T114, T-Echo, RAK3401, RAK4631, WisMesh Tag and ThinkNode M3. The same input gives the same file.
 - **ESP32-S3: `<name>.ota`.** A 160-byte header plus the app image, for the companion, repeater,
   room server and observer images. `build` writes it **unsigned**. A node built with a key refuses
   an unsigned package; sign it with `cargo xtask sign`.
@@ -464,7 +473,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 |---|---|---|
 | `nrf52840` | Chip: nRF52840 (UF2 bootloader, USB CDC link, RTC1 time driver). Default. | all nRF52840 images |
 | `lr2021` | Radio: the LR2021 driver in place of the SX126x one. nRF54L15 only; set by `cargo xtask` for the `xiao54lr` images. | `xiao54lr` images |
-| `lr1110` | Radio: the LR1110 driver in place of the SX126x one. nRF52840 only; set by `cargo xtask` for the `seeed-t1000e` companion and repeater. | `seeed_t1000e_{companion,repeater}`, `bringup_t1000e` |
+| `lr1110` | Radio: the LR1110 driver in place of the SX126x one. nRF52840 only; set by `cargo xtask` for the `seeed-t1000e` companion and repeater and the `elecrow-thinknode-m3` node roles. | `seeed_t1000e_{companion,repeater}`, `bringup_t1000e`, the five `elecrow_thinknode_m3_*` role images |
 | `nrf54l15` | Chip: nRF54L15 (no bootloader, SWD only, UARTE20 link, GRTC time driver). Build with `--no-default-features --target thumbv8m.main-none-eabihf`. | all nRF54L15 images |
 | `qspi` | Driver for the external QSPI flash (`/ext`). The build refuses a board that has the flash but not this feature. | XIAO, SenseCAP Solar Node P1, Wio Tracker L1 and T-Echo only |
 | `stack-logs` | Log records from the BLE stack crates. | repeater, room server, sensor, KISS |
@@ -473,7 +482,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `verbose-logs` | Keep all records and the DEBUG level. Do not combine with `quiet-logs`. | only with `VERBOSE=1` |
 | `display` | Display driver and UI (Heltec T1 and T096 TFT). | `heltec_t1_companion`, `heltec_t096_companion`, `lilygo_techo_*` (repeater, companion) |
 | `epd` | The T-Echo's e-paper in place of the TFT. Implies `display`. | `lilygo_techo_repeater`, `lilygo_techo_companion` |
-| `gps` | GPS receiver driver and duty cycle. | T1, T096, T114, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag and T-Echo images except KISS; `seeed_t1000e_{companion,repeater}` |
+| `gps` | GPS receiver driver and duty cycle. | T1, T096, T114, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag and T-Echo images except KISS; `seeed_t1000e_{companion,repeater}`; ThinkNode M3 images except KISS |
 | `uart-companion` | nRF54L15 only: the companion also answers on the UART. | `-dev` images only |
 | `debug-awake` | A power-off ends in an awake loop so a probe can attach. | `-dev` images only |
 | `rtt` | nRF54L15 only: mirrors the log and the panic cause to RTT. | `-dev` images only |
@@ -510,6 +519,8 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `handheld-hotspot` | `handheld-ota` with a live WPA2 hotspot for the upload page (a fresh key per window), next to BLE and without a reboot; opened from the device's update app or by a local `start ota` (USB console or the app's command line, never a mesh contact). | `lilygo_tdeck_companion` (released, marked untested) |
 | `ui-stress` | Bench only: the T-Deck UI redraws the whole screen without pause and walks through its screens. Includes `tdeck-ui`, `dev-stats`, `verbose-logs` and `sd-bench`. | never |
 | `sd-bench` | Bench only: the T-Deck card store logs every backup passphrase and can hex-dump or delete a backup from the USB console. | never (part of `ui-stress`) |
+| `lua-apps` | Lua apps on the T-Deck ([Lua apps on the T-Deck](develop/lua-apps.md)). Includes `handheld-ota`. Marks the image a bench image, because users cannot choose an app and its permissions yet. | never |
+| `lua-bench` | Bench only: `lua-apps` with a USB console that opens built-in test apps, hostile ones among them (`cargo xtask build lilygo-tdeck companion --lua-bench`). | never |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
 | `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`, with the upload page on the station. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
 | `ota` | WiFi OTA updates: the upload page, the signed-package checks and the slot writer. Not for an image by itself. | every image with `ota-ap` or `wifi` |

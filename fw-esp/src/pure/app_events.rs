@@ -1,0 +1,379 @@
+//! The input on its way from the user to a running app, and the app's output on its way to the log.
+
+use core::fmt::Write as _;
+
+use em_lua::host::{Event, Phase};
+use em_ui::{InputEvent, Key, TouchPhase};
+
+/// Events that wait for the app.
+pub const EVENTS: usize = 32;
+
+/// The queue to an app. A full one drops the newest event, but never forgets that the app must send
+/// its picture again, or that a finger was lifted: an app that saw it go down always sees that.
+#[derive(Clone, Debug, Default)]
+pub struct Events {
+    /// The last place is for the lift only.
+    queue: heapless::Deque<Event, { EVENTS + 1 }>,
+    /// The app was sent a finger that went down, and not yet its lift.
+    finger: bool,
+    /// Kept outside the queue, so that it always has room.
+    redraw: bool,
+}
+
+impl Events {
+    /// Nothing waits.
+    pub const fn new() -> Self {
+        Self {
+            queue: heapless::Deque::new(),
+            finger: false,
+            redraw: false,
+        }
+    }
+
+    /// Adds an event. A finger's moves with nothing between them become one.
+    pub fn push(&mut self, ev: Event) {
+        const fn moved(ev: &Event) -> bool {
+            matches!(
+                ev,
+                Event::Touch {
+                    phase: Phase::Move,
+                    ..
+                }
+            )
+        }
+        if ev == Event::Redraw {
+            self.redraw = true;
+            return;
+        }
+        let mut room = self.queue.len() < EVENTS;
+        if let Event::Touch { phase, .. } = ev {
+            match phase {
+                Phase::Down => self.finger |= room,
+                Phase::Move if !self.finger => return,
+                Phase::Move => {}
+                // The last place is free: a finger goes down only when one before it is free too,
+                // and nothing else takes it.
+                Phase::Up => room = core::mem::take(&mut self.finger),
+            }
+        }
+        match self.queue.back_mut() {
+            Some(last) if moved(last) && moved(&ev) => *last = ev,
+            _ if room => drop(self.queue.push_back(ev)),
+            // Full: the user presses again.
+            _ => {}
+        }
+    }
+
+    /// The next event: a redraw first, then the oldest.
+    pub fn pop(&mut self) -> Option<Event> {
+        if core::mem::take(&mut self.redraw) {
+            return Some(Event::Redraw);
+        }
+        self.queue.pop_front()
+    }
+
+    /// Forgets everything.
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        self.finger = false;
+        self.redraw = false;
+    }
+}
+
+/// Turns the user's input into an app's events. A gesture that did not begin in the app (its
+/// finger was down when the app got the screen, or woke the screen) is not the app's.
+#[derive(Clone, Debug, Default)]
+pub struct Input {
+    /// Where the finger is that the app saw touch the screen.
+    finger: Option<(u16, u16)>,
+}
+
+impl Input {
+    /// The event for `ev`. `mine`: whether the app may have it.
+    pub fn event(&mut self, ev: InputEvent, mine: bool) -> Option<Event> {
+        let ev = match ev {
+            InputEvent::Key(k) => Event::Key(match k {
+                Key::Char(b) | Key::Other(b) => b,
+                Key::Enter => b'\r',
+                Key::Backspace => 0x08,
+            }),
+            InputEvent::Ball { dx, dy } => Event::Ball { dx, dy },
+            InputEvent::Click => Event::Click,
+            InputEvent::Touch { x, y, phase } => {
+                let phase = match phase {
+                    TouchPhase::Down => {
+                        self.finger = mine.then_some((x, y));
+                        Phase::Down
+                    }
+                    TouchPhase::Move => Phase::Move,
+                    TouchPhase::Up => Phase::Up,
+                };
+                let at = self.finger.as_mut()?;
+                *at = (x, y);
+                if phase == Phase::Up {
+                    self.finger = None;
+                }
+                return Some(Event::Touch { x, y, phase });
+            }
+        };
+        mine.then_some(ev)
+    }
+
+    /// The app gets no input from now on: the lift of the finger it still sees on the screen.
+    pub fn cancel(&mut self) -> Option<Event> {
+        self.finger.take().map(|(x, y)| Event::Touch {
+            x,
+            y,
+            phase: Phase::Up,
+        })
+    }
+}
+
+/// The longest line of an app's output in the log.
+pub const LINE: usize = 120;
+
+/// Cuts an app's output into lines for the log. Whatever the app prints, a line holds printable
+/// ASCII only, so it cannot start a line of its own, move the terminal's cursor or change its
+/// colours. (A backslash is doubled, so an escape cannot be faked either.)
+#[derive(Clone, Debug, Default)]
+pub struct Lines(heapless::String<LINE>);
+
+impl Lines {
+    /// Adds a byte; hands a line that is complete to `f`.
+    pub fn push(&mut self, b: u8, mut f: impl FnMut(&str)) {
+        if b == b'\n' {
+            f(&self.0);
+            self.0.clear();
+            return;
+        }
+        if self.0.len() + 4 > LINE {
+            self.flush(&mut f);
+        }
+        // There is room for the longest form, four characters.
+        let _ = match b {
+            b'\\' => self.0.write_str("\\\\"),
+            b' '..=b'~' => self.0.write_char(char::from(b)),
+            _ => write!(self.0, "\\x{b:02x}"),
+        };
+    }
+
+    /// Hands the started line to `f`, if there is one.
+    pub fn flush(&mut self, mut f: impl FnMut(&str)) {
+        if !self.0.is_empty() {
+            f(&self.0);
+            self.0.clear();
+        }
+    }
+}
+
+/// `name` with everything but letters, digits, spaces and plain punctuation replaced: for the log
+/// and the screen's title. The name comes with the app.
+pub fn plain_name<const N: usize>(name: &str) -> heapless::String<N> {
+    let mut out = heapless::String::new();
+    for c in name.chars() {
+        let c = if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.') {
+            c
+        } else {
+            '?'
+        };
+        if out.push(c).is_err() {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::string::{String, ToString};
+    use std::vec::Vec;
+
+    use super::*;
+
+    fn touch(x: u16, phase: TouchPhase) -> InputEvent {
+        InputEvent::Touch { x, y: 1, phase }
+    }
+
+    fn drain(q: &mut Events) -> Vec<Event> {
+        core::iter::from_fn(|| q.pop()).collect()
+    }
+
+    #[test]
+    fn a_full_queue_keeps_the_oldest_and_the_redraw() {
+        let mut q = Events::new();
+        for i in 0..40 {
+            q.push(Event::Key(i));
+        }
+        q.push(Event::Redraw);
+        q.push(Event::Redraw);
+        let got = drain(&mut q);
+        assert_eq!(got.len(), 1 + EVENTS);
+        assert_eq!(got[0], Event::Redraw, "first, once");
+        assert_eq!(got[EVENTS], Event::Key(EVENTS as u8 - 1));
+        assert_eq!(q.pop(), None);
+        q.push(Event::Click);
+        q.push(Event::Redraw);
+        q.clear();
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn moves_in_a_row_become_one() {
+        let ev = |x, phase| Event::Touch { x, y: 1, phase };
+        let mut q = Events::new();
+        for e in [
+            ev(1, Phase::Down),
+            ev(2, Phase::Move),
+            ev(3, Phase::Move),
+            Event::Click,
+            ev(4, Phase::Move),
+            ev(5, Phase::Move),
+            ev(5, Phase::Up),
+        ] {
+            q.push(e);
+        }
+        let want = [
+            ev(1, Phase::Down),
+            ev(3, Phase::Move),
+            Event::Click,
+            ev(5, Phase::Move),
+            ev(5, Phase::Up),
+        ];
+        assert_eq!(drain(&mut q), want);
+        // Also with a full queue: the last place follows the finger.
+        q.push(ev(0, Phase::Down));
+        q.push(Event::Click);
+        for i in 0..EVENTS as u16 + 5 {
+            q.push(Event::Click);
+            q.push(ev(i, Phase::Move));
+        }
+        q.push(ev(99, Phase::Move));
+        assert_eq!(drain(&mut q).last(), Some(&ev(99, Phase::Move)));
+    }
+
+    #[test]
+    fn a_lift_is_never_dropped_and_never_alone() {
+        let ev = |x, phase| Event::Touch { x, y: 1, phase };
+        let up = |q: &mut Events| drain(q).last() == Some(&ev(9, Phase::Up));
+        // Before the finger, or after it: the queue fills up with other events.
+        for before in 0..EVENTS + 5 {
+            let mut q = Events::new();
+            for _ in 0..before {
+                q.push(Event::Ball { dx: 1, dy: 0 });
+            }
+            q.push(ev(1, Phase::Down));
+            for _ in 0..EVENTS + 5 {
+                q.push(Event::Key(b'x'));
+                q.push(ev(2, Phase::Move));
+            }
+            q.push(ev(9, Phase::Up));
+            q.push(Event::Click);
+            let down = before < EVENTS;
+            assert_eq!(up(&mut q), down, "{before}");
+        }
+        // Gestures without end into a full queue: each finger that goes down is lifted.
+        let mut q = Events::new();
+        let mut on = false;
+        for i in 0..500 {
+            q.push(ev(1, Phase::Down));
+            q.push(Event::Key(1));
+            q.push(ev(9, Phase::Up));
+            for _ in 0..i % 4 {
+                match q.pop() {
+                    Some(Event::Touch { phase, .. }) => {
+                        assert_eq!(on, phase == Phase::Up);
+                        on = !on;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keys_go_as_the_keyboards_bytes() {
+        let mut input = Input::default();
+        for b in 1..=255 {
+            let key = Key::from_keyboard_byte(b).expect("a key");
+            let ev = InputEvent::Key(key);
+            assert_eq!(input.event(ev, true), Some(Event::Key(b)));
+            assert_eq!(input.event(ev, false), None);
+        }
+        let ball = InputEvent::Ball { dx: -1, dy: 2 };
+        assert_eq!(input.event(ball, true), Some(Event::Ball { dx: -1, dy: 2 }));
+        assert_eq!(input.event(InputEvent::Click, true), Some(Event::Click));
+        assert_eq!(input.event(InputEvent::Click, false), None);
+    }
+
+    #[test]
+    fn a_gesture_belongs_to_whoever_saw_it_begin() {
+        let mut input = Input::default();
+        // Down before the app had the screen.
+        assert_eq!(input.event(touch(1, TouchPhase::Move), true), None);
+        assert_eq!(input.event(touch(1, TouchPhase::Up), true), None);
+        // The touch that woke the screen.
+        assert_eq!(input.event(touch(1, TouchPhase::Down), false), None);
+        assert_eq!(input.event(touch(2, TouchPhase::Move), true), None);
+        assert_eq!(input.event(touch(2, TouchPhase::Up), true), None);
+        // Its own, to the end.
+        for phase in [TouchPhase::Down, TouchPhase::Move, TouchPhase::Up] {
+            assert!(input.event(touch(3, phase), true).is_some());
+        }
+        assert_eq!(input.event(touch(3, TouchPhase::Up), true), None);
+    }
+
+    #[test]
+    fn a_gesture_ends_for_the_app_when_the_screen_goes_dark() {
+        let mut input = Input::default();
+        assert_eq!(input.cancel(), None);
+        let _ = input.event(touch(1, TouchPhase::Down), true);
+        let _ = input.event(touch(4, TouchPhase::Move), true);
+        let up = Event::Touch {
+            x: 4,
+            y: 1,
+            phase: Phase::Up,
+        };
+        assert_eq!(input.cancel(), Some(up));
+        assert_eq!(input.cancel(), None);
+        assert_eq!(input.event(touch(5, TouchPhase::Up), true), None);
+    }
+
+    fn lines(text: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut l = Lines::default();
+        for &b in text {
+            l.push(b, |s| out.push(s.to_string()));
+        }
+        l.flush(|s| out.push(s.to_string()));
+        out
+    }
+
+    #[test]
+    fn output_cannot_pose_as_the_firmwares() {
+        assert_eq!(lines(b"a\n\nb"), ["a", "", "b"]);
+        assert_eq!(
+            lines(b"x\r\x1b[2JINFO \\x41 \xc3\xa4\0"),
+            ["x\\x0d\\x1b[2JINFO \\\\x41 \\xc3\\xa4\\x00"]
+        );
+        assert!(lines(b"").is_empty());
+        let all: Vec<u8> = (0..=255).cycle().take(5000).collect();
+        for l in lines(&all) {
+            assert!(l.len() <= LINE);
+            assert!(l.bytes().all(|b| (b' '..=b'~').contains(&b)), "{l}");
+        }
+        // Nothing is lost where a long line is cut.
+        assert_eq!(lines(&[b'x'; 1000]).concat(), "x".repeat(1000));
+        assert_eq!(lines(&[7; 1000]).concat(), "\\x07".repeat(1000));
+    }
+
+    #[test]
+    fn names_are_made_plain() {
+        let plain = |s: &str| plain_name::<16>(s).to_string();
+        assert_eq!(plain("Bouncer 2_a-b.c"), "Bouncer 2_a-b.c");
+        assert_eq!(plain("Zürich\n\x1b[0m"), "Zürich???0m");
+        assert_eq!(plain("a\u{202e}b\u{200b}"), "a?b?");
+        assert_eq!(plain(&"é".repeat(20)), "é".repeat(8), "cut between letters");
+        assert_eq!(plain(""), "");
+    }
+}

@@ -1138,7 +1138,9 @@ impl UiBridge {
     /// Once per mesh iteration, on the mesh task: allocates the state on the first call, copies
     /// the tables again when the role's table counter moved, drains the tap into the history,
     /// runs the queued commands (then wakes the mesh task so their packets go out), fails sends
-    /// whose ACK is overdue and refreshes the status at most every [`STATUS_PERIOD_MS`].
+    /// whose ACK is overdue and refreshes the status at most every [`STATUS_PERIOD_MS`], or at
+    /// once when the platform's battery reading changed (the mesh task may sleep for seconds
+    /// after this pass, and the platform wakes it only once for a change).
     /// Signals [`changed`](Self::changed) when a revision moved or an event was queued.
     pub fn exchange(&self, role: &mut dyn UiRole, sys: &mut Sys<'_>, facts: &PlatformFacts) {
         let now = sys.env.ms.millis();
@@ -1236,6 +1238,9 @@ impl UiBridge {
                 s.expire(now);
                 s.last_status_ms
                     .is_none_or(|t| now.wrapping_sub(t) >= STATUS_PERIOD_MS)
+                    || s.status
+                        .as_ref()
+                        .is_some_and(|st| st.battery != facts.battery)
             })
             .unwrap_or(false);
         if due {
@@ -2317,6 +2322,39 @@ mod tests {
             d.contains("position: <set>") && !d.contains("33854667") && !d.contains("151209300"),
             "{d}"
         );
+    }
+
+    #[test]
+    fn a_changed_battery_reading_shows_without_waiting_for_the_status_period() {
+        use em_ui::model::{Battery, BatterySource};
+        let mut t = T::new();
+        let battery = |source| {
+            Some(Battery {
+                mv: 4_100,
+                percent: 90,
+                charging: None,
+                source,
+            })
+        };
+        let mut step = |at: u32, uptime: u32, source: Option<BatterySource>| {
+            t.rig.clock.set(at);
+            let facts = PlatformFacts {
+                battery: source.and_then(battery),
+                ..FACTS
+            };
+            t.bridge.exchange(&mut t.role, &mut t.rig.sys(), &facts);
+            let st = t.ui.status();
+            assert_eq!(st.battery, facts.battery, "at {at}");
+            assert_eq!(st.uptime_s, uptime, "at {at}");
+        };
+        // Right after a refresh, each change shows at once, also to no battery.
+        step(STATUS_PERIOD_MS, 1, Some(BatterySource::External));
+        step(STATUS_PERIOD_MS + 1, 1, Some(BatterySource::Settling));
+        step(STATUS_PERIOD_MS + 2, 1, None);
+        step(STATUS_PERIOD_MS * 2 - 1, 1, Some(BatterySource::Cell));
+        // The refresh for the change restarted the period; the same reading does not refresh.
+        step(STATUS_PERIOD_MS * 3 - 2, 1, Some(BatterySource::Cell));
+        step(STATUS_PERIOD_MS * 3 - 1, 2, Some(BatterySource::Cell));
     }
 
     #[test]

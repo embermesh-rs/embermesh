@@ -182,6 +182,7 @@ pub(crate) fn image_path(root: &Path, args: &FlashArgs) -> PathBuf {
     for (on, suffix) in [
         (args.settings_probe, crate::image::SETTINGS_PROBE_SUFFIX),
         (args.ota_bench, crate::image::OTA_BENCH_SUFFIX),
+        (args.lua_bench, crate::image::LUA_BENCH_SUFFIX),
         (args.dmg_test, "-dmg-test"),
         (args.crypto_v2, crate::image::CRYPTO_V2_SUFFIX),
     ] {
@@ -257,6 +258,9 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
             if args.ota_bench {
                 println!("    {}", crate::image::OTA_BENCH_WARNING);
             }
+            if args.lua_bench {
+                println!("    {}", crate::image::LUA_BENCH_WARNING);
+            }
             let elf = file;
             if !elf.is_file() {
                 return Err(Error::from(format!(
@@ -268,6 +272,8 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
                         " --settings-probe"
                     } else if args.ota_bench {
                         " --ota-bench"
+                    } else if args.lua_bench {
+                        " --lua-bench"
                     } else {
                         ""
                     }
@@ -713,6 +719,7 @@ mod tests {
                 crypto_v2: false,
                 settings_probe: false,
                 ota_bench: false,
+                lua_bench: false,
                 allow_unknown_bootloader: false,
                 build: false,
             };
@@ -737,6 +744,7 @@ mod tests {
             crypto_v2: false,
             settings_probe: false,
             ota_bench: false,
+            lua_bench: false,
             allow_unknown_bootloader: false,
             build: false,
         };
@@ -781,6 +789,11 @@ mod tests {
             (Board::Rak4631, "WisBlock RAK4631", "WisBlock-RAK4631-Board"),
             (Board::SeeedWioTrackerL1, "Seeed TRACKER L1", "TRACKER L1"),
             (Board::RakWismeshTag, "WisMesh Tag", "WisMesh-Tag"),
+            (
+                Board::ElecrowThinkNodeM3,
+                "ELECROW ThinkNode-M3",
+                "nRF52840-ThinkNode-M3-v1",
+            ),
             // A factory Tag has the RAK4631's bootloader.
             (
                 Board::RakWismeshTag,
@@ -821,6 +834,21 @@ mod tests {
             (Board::SeeedSensecapSolar, "Seeed TRACKER L1", "TRACKER L1"),
             (Board::Rak4631, "WisMesh Tag", "WisMesh-Tag"),
             (Board::Rak3401, "WisMesh Tag", "WisMesh-Tag"),
+            (
+                Board::Rak4631,
+                "ELECROW ThinkNode-M3",
+                "nRF52840-ThinkNode-M3-v1",
+            ),
+            (
+                Board::ElecrowThinkNodeM3,
+                "ELECROW ThinkNodeM1",
+                "nRF52840-ThinkNodeM1-v1",
+            ),
+            (
+                Board::ElecrowThinkNodeM3,
+                "ELECROW ThinkNodeM6",
+                "nRF52840-ThinkNodeM6-v1",
+            ),
             (
                 Board::SeeedWioTrackerL1,
                 "Seeed TRACKER L1",

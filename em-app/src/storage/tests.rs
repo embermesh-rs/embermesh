@@ -1543,3 +1543,131 @@ fn a_format_clears_the_unmountable_state() {
     block_on(s.format()).unwrap();
     assert!(!s.unmountable());
 }
+
+/// The scans a save makes: remembered while nothing is written, and right after every change.
+#[cfg(feature = "lfs-cache")]
+mod scans {
+    use embermesh::datastore::{contacts_chunk_path, paths};
+
+    use super::*;
+
+    /// A RAM flash that counts its reads.
+    struct Counted {
+        ram: Int,
+        reads: std::rc::Rc<core::cell::Cell<u32>>,
+    }
+
+    impl BlockDevice for Counted {
+        const BLOCK_SIZE: usize = Int::BLOCK_SIZE;
+        const BLOCK_COUNT: usize = Int::BLOCK_COUNT;
+        const READ_SIZE: usize = Int::READ_SIZE;
+        const PROG_SIZE: usize = Int::PROG_SIZE;
+
+        fn read(&mut self, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
+            self.reads.set(self.reads.get() + 1);
+            self.ram.read(off, buf)
+        }
+
+        fn write(&mut self, off: u32, data: &[u8]) -> Result<(), FlashFault> {
+            self.ram.write(off, data)
+        }
+
+        fn erase(&mut self, off: u32, len: u32) -> Result<(), FlashFault> {
+            self.ram.erase(off, len)
+        }
+    }
+
+    type S = LfsStore<Counted, NoExt>;
+
+    /// Checks the remembered answers against a new store opened on the same flash.
+    fn check(s: &mut S) -> (u32, u32) {
+        let (mut fresh, _) = LfsStore::<_, NoExt>::open(s.internal.vol.device().ram.clone(), None);
+        let free = block_on(s.free_blocks(paths::CONTACTS)).unwrap().unwrap();
+        assert_eq!(
+            Some(free),
+            block_on(fresh.free_blocks(paths::CONTACTS)).unwrap()
+        );
+        assert_eq!(block_on(s.usage()), block_on(fresh.usage()));
+        let chunks = block_on(s.contacts_chunk_count()).unwrap().unwrap();
+        let mut by_len = 0;
+        while block_on(fresh.len(&contacts_chunk_path(by_len))).is_ok() {
+            by_len += 1;
+        }
+        assert_eq!(chunks, by_len);
+        (free.free, chunks)
+    }
+
+    #[test]
+    fn a_scan_is_repeated_only_after_a_change() {
+        let reads = std::rc::Rc::new(core::cell::Cell::new(0));
+        let dev = Counted {
+            ram: Int::new(),
+            reads: reads.clone(),
+        };
+        let (mut s, _) = S::open(dev, None);
+        let put = |s: &mut S, p: &str, n: usize| {
+            block_on(s.write_atomic(p, &mut SliceSource::new(&pattern(n, 1))))
+        };
+        let (empty, chunks) = check(&mut s);
+        assert_eq!(chunks, 0);
+        for n in 1..=3 {
+            put(&mut s, &contacts_chunk_path(n - 1), 4000).unwrap();
+            assert_eq!(check(&mut s), (empty - n, n));
+        }
+        // Nothing changed: no flash read at all.
+        reads.set(0);
+        block_on(s.free_blocks(paths::CONTACTS)).unwrap();
+        block_on(s.usage()).unwrap();
+        assert_eq!(block_on(s.contacts_chunk_count()), Ok(Some(3)));
+        assert_eq!(reads.get(), 0);
+        // A remove, a write that fails, and a format each count as a change.
+        block_on(s.remove(&contacts_chunk_path(1))).unwrap();
+        assert_eq!(check(&mut s), (empty - 2, 1));
+        assert_eq!(put(&mut s, "/big", 80_000), Err(StoreError::NoSpace));
+        assert_eq!(check(&mut s), (empty - 2, 1));
+        block_on(s.format()).unwrap();
+        assert_eq!(check(&mut s), (empty, 0));
+    }
+
+    #[test]
+    fn file_equals_only_for_the_same_bytes() {
+        let (mut s, _) = open_int();
+        for n in [0, 1, 63, 64, 65, 1000] {
+            let data = pattern(n, 3);
+            put_file_int(&mut s, "/f", &data);
+            assert_eq!(block_on(s.file_equals("/f", &data)), Some(true), "{n}");
+            for i in [0, n / 2, n.saturating_sub(1)] {
+                let mut other = data.clone();
+                if let Some(b) = other.get_mut(i) {
+                    *b ^= 1;
+                    assert_eq!(
+                        block_on(s.file_equals("/f", &other)),
+                        Some(false),
+                        "{n} {i}"
+                    );
+                }
+            }
+            let longer = pattern(n + 1, 3);
+            assert_eq!(block_on(s.file_equals("/f", &longer)), Some(false));
+            if n > 0 {
+                assert_eq!(block_on(s.file_equals("/f", &data[..n - 1])), Some(false));
+            }
+        }
+        assert_eq!(block_on(s.file_equals("/none", b"")), Some(false));
+        assert_eq!(block_on(s.file_equals("no-slash", b"")), Some(false));
+        // A flash that cannot be read is not "equal": the save goes ahead.
+        let data = pattern(1000, 3);
+        s.internal.vol.device_mut().fail_reads = true;
+        assert_eq!(block_on(s.file_equals("/f", &data)), Some(false));
+        assert!(block_on(s.contacts_chunk_count()).is_err());
+    }
+
+    #[test]
+    fn a_degraded_volume_has_no_chunks_and_equals_nothing() {
+        let mut junk = Int::new();
+        junk.as_mut_slice()[5000] = 0x42;
+        let (mut s, _) = LfsStore::<_, NoExt>::open(junk, None);
+        assert_eq!(block_on(s.contacts_chunk_count()), Ok(Some(0)));
+        assert_eq!(block_on(s.file_equals("/f", b"")), Some(false));
+    }
+}

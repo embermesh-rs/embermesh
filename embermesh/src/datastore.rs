@@ -27,12 +27,13 @@ use meshcore::identity::LocalIdentity;
 use meshcore::region::{MAX_REGION_ENTRIES, REGION_RECORD_SIZE, REGIONS_HEADER_SIZE, RegionMap};
 
 use crate::prefs::json::{
-    PREFS_JSON_MAX, PlainJson, ServerJsonOpts, companion_from_json, companion_to_json,
-    server_from_json, server_to_json,
+    PREFS_JSON_MAX, PlainJson, ServerJsonOpts, companion_load_json, companion_to_json,
+    server_load_json, server_to_json,
 };
 use crate::prefs::legacy::{self, LegacyError};
-use crate::prefs::{BuildDefaults, NodePrefs};
+use crate::prefs::{BuildDefaults, NodePrefs, RadioKind};
 use crate::storage::{RecordSource, SliceSource, Storage, StoreError};
+use crate::tx_guard::RadioPreset;
 
 mod contacts;
 
@@ -451,6 +452,10 @@ pub struct PrefsLoad {
     pub fault: Option<PrefsFault>,
     /// False if writing `prefs.json` back failed (the values are still in RAM).
     pub persisted: bool,
+    /// The stored preset was invalid (replaced, or the older companion file rejected for it), so
+    /// the values hold the default preset, which nobody chose: the radio counts as not
+    /// configured.
+    pub radio_refused: bool,
 }
 
 /// Result of loading an identity file.
@@ -602,7 +607,10 @@ enum Kind {
 enum JsonState {
     Absent,
     Fault(PrefsFault),
-    Loaded,
+    Loaded {
+        /// What [`NodePrefs::fix_radio`] returned.
+        radio_refused: bool,
+    },
 }
 
 async fn load_prefs_json<S: Storage>(
@@ -627,11 +635,11 @@ async fn load_prefs_json<S: Storage>(
     let n = read_file(s, path, &mut buf).await?;
     let data = &buf[..n];
     let res = match kind {
-        Kind::Companion => companion_from_json(p, data, build),
-        Kind::Server => server_from_json(p, data, build),
+        Kind::Companion => companion_load_json(p, data, build),
+        Kind::Server => server_load_json(p, data, build),
     };
     Ok(match res {
-        Ok(()) => JsonState::Loaded,
+        Ok(radio_refused) => JsonState::Loaded { radio_refused },
         Err(e) => JsonState::Fault(PrefsFault::Parse(e)),
     })
 }
@@ -642,7 +650,7 @@ async fn load_prefs_legacy<S: Storage>(
     kind: Kind,
     p: &mut NodePrefs,
     build: &BuildDefaults,
-) -> Result<(), PrefsFault> {
+) -> Result<bool, PrefsFault> {
     let mut buf = [0u8; LEGACY_READ_MAX];
     let n = read_file(s, path, &mut buf)
         .await
@@ -650,19 +658,31 @@ async fn load_prefs_legacy<S: Storage>(
     let data = &buf[..n];
     match kind {
         Kind::Companion => {
-            legacy::companion_decode(p, data, build).map_err(|e| match e {
+            // The decode rejects the whole file for an implausible preset: it is then another
+            // format or corrupt, so none of it is taken. A frequency only this radio lacks passes
+            // the decode, as does 7.8 kHz (a real bandwidth that only the LR1110 lacks): take
+            // that file, and replace the preset below.
+            let mut decode = *build;
+            if decode.radio_kind == RadioKind::Lr1110 {
+                decode.radio_kind = RadioKind::Sx126x;
+            }
+            legacy::companion_decode(p, data, &decode).map_err(|e| match e {
                 LegacyError::TooShort => PrefsFault::LegacyTooShort,
                 LegacyError::RadioOutOfRange => PrefsFault::LegacyRadio,
             })?;
             legacy::companion_upgrade(p, build);
+            Ok(p.fix_radio(build))
         }
-        Kind::Server => legacy::server_decode(p, data, build),
+        Kind::Server => Ok(legacy::server_decode(p, data, build)),
     }
-    Ok(())
 }
 
 /// True if the file holds exactly `want` (so a save that would not change it can be skipped).
 async fn file_equals<S: Storage>(s: &mut S, path: &str, want: &[u8]) -> bool {
+    #[cfg(feature = "one-mount-scans")]
+    if let Some(same) = s.file_equals(path, want).await {
+        return same;
+    }
     if s.len(path).await.ok().and_then(|n| usize::try_from(n).ok()) != Some(want.len()) {
         return false;
     }
@@ -706,19 +726,33 @@ async fn save_prefs<S: Storage, J: ServerJsonOpts>(
     Ok(true)
 }
 
-/// Whether the radio preset counts as configured after a prefs load, keeping the `radio_unset`
-/// marker in step (see [`crate::tx_guard`]): prefs found (any source but `Defaults`) are
-/// configured unless the marker says the volume never had a preset set; a boot on defaults is
-/// not, and (best effort) writes the marker so the next boot knows. A read error is
-/// "unconfigured": the safe side.
-async fn resolve_radio_configured<S: Storage>(s: &mut S, marker: &str, load: &PrefsLoad) -> bool {
-    if load.source == PrefsSource::Defaults {
-        if !matches!(exists(s, marker).await, Ok(true)) {
-            let _ = s.write_atomic(marker, &mut SliceSource::new(&[])).await;
-        }
-        return false;
+/// Whether the radio preset counts as configured after a prefs load (see [`crate::tx_guard`]):
+/// prefs found (any source but `Defaults`) are configured unless the `radio_unset` marker says no
+/// preset was ever set. A boot on defaults is not, and neither is one that refused the stored
+/// preset ([`PrefsLoad::radio_refused`]): the load wrote the marker for the next boot.
+async fn resolve_radio_preset<S: Storage>(
+    s: &mut S,
+    marker: &str,
+    load: &PrefsLoad,
+) -> RadioPreset {
+    if load.source == PrefsSource::Defaults || load.radio_refused {
+        // If the load could not write the marker, every later prefs save tries again first (see
+        // `with_radio_unset`).
+        return RadioPreset::Unset;
     }
-    matches!(exists(s, marker).await, Ok(false))
+    match exists(s, marker).await {
+        Ok(true) => RadioPreset::Unset,
+        Ok(false) => RadioPreset::Set,
+        Err(_) => RadioPreset::Unknown,
+    }
+}
+
+/// Writes the marker if it is not there.
+async fn write_radio_unset<S: Storage>(s: &mut S, marker: &str) -> Result<(), StoreError> {
+    if matches!(exists(s, marker).await, Ok(true)) {
+        return Ok(());
+    }
+    s.write_atomic(marker, &mut SliceSource::new(&[])).await
 }
 
 /// Removes the marker. A missing file is fine.
@@ -736,39 +770,54 @@ async fn load_prefs<S: Storage, J: ServerJsonOpts>(
     kind: Kind,
     p: &mut NodePrefs,
     build: &BuildDefaults,
+    marker: &str,
 ) -> Result<PrefsLoad, StoreError> {
     let json = load_prefs_json(s, json_path, kind, p, build).await?;
+    let mut source = PrefsSource::Defaults;
+    let mut radio_refused = false;
     let (had_json, mut fault) = match json {
-        JsonState::Loaded => {
-            return Ok(PrefsLoad {
-                source: PrefsSource::Json,
-                fault: None,
-                persisted: true,
-            });
+        JsonState::Loaded {
+            radio_refused: refused,
+        } => {
+            source = PrefsSource::Json;
+            radio_refused = refused;
+            (true, None)
         }
         JsonState::Absent => (false, None),
         JsonState::Fault(f) => (true, Some(f)),
     };
     // No usable prefs.json: the legacy binary file, read once and migrated. It is kept.
-    let mut source = PrefsSource::Defaults;
-    if exists(s, legacy_path).await? {
+    if source == PrefsSource::Defaults && exists(s, legacy_path).await? {
         match load_prefs_legacy(s, legacy_path, kind, p, build).await {
-            Ok(()) => {
+            Ok(refused) => {
+                radio_refused = refused;
                 source = if had_json {
                     PrefsSource::RecoveredLegacy
                 } else {
                     PrefsSource::MigratedLegacy
                 };
             }
-            Err(f) => fault = fault.or(Some(f)),
+            Err(f) => {
+                radio_refused = f == PrefsFault::LegacyRadio;
+                fault = fault.or(Some(f));
+            }
         }
     }
     // Persist, so flash holds a prefs file from boot 1 and later code can trust it.
-    let persisted = save_prefs::<S, J>(s, json_path, kind, p).await.is_ok();
+    // Not after a refused preset: a `prefs.json` with the default preset, written before the
+    // `radio_unset` marker, would open transmit if the power went in between. The next boot reads
+    // the old file again; any later save comes after the marker.
+    // For the same reason the marker goes first on a boot on defaults (a fresh volume, or an
+    // unusable file): a `prefs.json` without it would count as configured. No marker, no file.
+    let unset = radio_refused || source == PrefsSource::Defaults;
+    let marked = !unset || write_radio_unset(s, marker).await.is_ok();
+    let persisted = source == PrefsSource::Json
+        || (!radio_refused && marked && save_prefs::<S, J>(s, json_path, kind, p).await.is_ok());
     Ok(PrefsLoad {
         source,
         fault,
         persisted,
+        radio_refused,
     })
 }
 
@@ -781,12 +830,26 @@ async fn load_prefs<S: Storage, J: ServerJsonOpts>(
 pub struct CompanionStore<S: Storage> {
     storage: S,
     build: BuildDefaults,
+    radio_unset: bool,
 }
 
 impl<S: Storage> CompanionStore<S> {
     /// Wraps `storage`; `build` carries the Kconfig-dependent defaults.
     pub fn new(storage: S, build: BuildDefaults) -> Self {
-        Self { storage, build }
+        Self {
+            storage,
+            build,
+            radio_unset: false,
+        }
+    }
+
+    /// Says whether the radio is unconfigured (see [`crate::tx_guard`]). While it is,
+    /// [`save_prefs`](Self::save_prefs) puts the `radio_unset` marker on flash first and fails
+    /// if it cannot: a `prefs.json` without the marker would count as configured.
+    #[must_use]
+    pub fn with_radio_unset(mut self, unset: bool) -> Self {
+        self.radio_unset = unset;
+        self
     }
 
     /// The underlying storage.
@@ -838,15 +901,15 @@ impl<S: Storage> CompanionStore<S> {
             Kind::Companion,
             prefs,
             &self.build,
+            paths::COMPANION_RADIO_UNSET,
         )
         .await
     }
 
     /// Whether a radio preset was set: see [`crate::tx_guard`]. Call after
-    /// [`load_prefs`](Self::load_prefs) with its result; a boot that found no prefs writes the
-    /// `radio_unset` marker here.
-    pub async fn radio_configured(&mut self, load: &PrefsLoad) -> bool {
-        resolve_radio_configured(&mut self.storage, paths::COMPANION_RADIO_UNSET, load).await
+    /// [`load_prefs`](Self::load_prefs) with its result.
+    pub async fn radio_preset(&mut self, load: &PrefsLoad) -> RadioPreset {
+        resolve_radio_preset(&mut self.storage, paths::COMPANION_RADIO_UNSET, load).await
     }
 
     /// Removes the `radio_unset` marker once a preset has been saved with the prefs.
@@ -864,8 +927,12 @@ impl<S: Storage> CompanionStore<S> {
     ///
     /// # Errors
     ///
-    /// The storage error; the old file is kept.
+    /// The storage error, also from writing the marker (see
+    /// [`with_radio_unset`](Self::with_radio_unset)); the old file is kept.
     pub async fn save_prefs(&mut self, prefs: &NodePrefs) -> Result<bool, StoreError> {
+        if self.radio_unset {
+            write_radio_unset(&mut self.storage, paths::COMPANION_RADIO_UNSET).await?;
+        }
         save_prefs::<_, PlainJson>(
             &mut self.storage,
             paths::COMPANION_PREFS_JSON,
@@ -1048,6 +1115,7 @@ impl<S: Storage> KissStore<S> {
 pub struct ServerStore<S: Storage, J = PlainJson> {
     storage: S,
     build: BuildDefaults,
+    radio_unset: bool,
     json: PhantomData<J>,
 }
 
@@ -1067,6 +1135,7 @@ impl<S: Storage> ServerStore<S> {
         Self {
             storage,
             build,
+            radio_unset: false,
             json: PhantomData,
         }
     }
@@ -1079,8 +1148,18 @@ impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
         ServerStore {
             storage: self.storage,
             build: self.build,
+            radio_unset: self.radio_unset,
             json: PhantomData,
         }
+    }
+
+    /// Says whether the radio is unconfigured (see [`crate::tx_guard`]). While it is,
+    /// [`save_prefs`](Self::save_prefs) puts the `radio_unset` marker on flash first and fails
+    /// if it cannot: a `prefs.json` without the marker would count as configured.
+    #[must_use]
+    pub fn with_radio_unset(mut self, unset: bool) -> Self {
+        self.radio_unset = unset;
+        self
     }
 
     /// The underlying storage.
@@ -1152,15 +1231,15 @@ impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
             Kind::Server,
             prefs,
             &self.build,
+            paths::SERVER_RADIO_UNSET,
         )
         .await
     }
 
     /// Whether a radio preset was set: see [`crate::tx_guard`]. Call after
-    /// [`load_prefs`](Self::load_prefs) with its result; a boot that found no prefs writes the
-    /// `radio_unset` marker here.
-    pub async fn radio_configured(&mut self, load: &PrefsLoad) -> bool {
-        resolve_radio_configured(&mut self.storage, paths::SERVER_RADIO_UNSET, load).await
+    /// [`load_prefs`](Self::load_prefs) with its result.
+    pub async fn radio_preset(&mut self, load: &PrefsLoad) -> RadioPreset {
+        resolve_radio_preset(&mut self.storage, paths::SERVER_RADIO_UNSET, load).await
     }
 
     /// Removes the `radio_unset` marker once a preset has been saved with the prefs.
@@ -1178,8 +1257,12 @@ impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
     ///
     /// # Errors
     ///
-    /// The storage error; the old file is kept.
+    /// The storage error, also from writing the marker (see
+    /// [`with_radio_unset`](Self::with_radio_unset)); the old file is kept.
     pub async fn save_prefs(&mut self, prefs: &NodePrefs) -> Result<bool, StoreError> {
+        if self.radio_unset {
+            write_radio_unset(&mut self.storage, paths::SERVER_RADIO_UNSET).await?;
+        }
         save_prefs::<_, J>(
             &mut self.storage,
             paths::SERVER_PREFS_JSON,
@@ -1681,7 +1764,8 @@ mod tests {
             PrefsLoad {
                 source: PrefsSource::Defaults,
                 fault: None,
-                persisted: true
+                persisted: true,
+                radio_refused: false
             }
         );
         assert_eq!(p, NodePrefs::companion(&build()));
@@ -1844,6 +1928,9 @@ mod tests {
             let mut p = NodePrefs::companion(&build());
             let r = block_on(s.load_prefs(&mut p)).unwrap();
             assert_eq!((r.source, r.fault), (PrefsSource::Defaults, Some(fault)));
+            // A rejected preset keeps transmit off: nothing is written ahead of the marker.
+            let refused = fault == PrefsFault::LegacyRadio;
+            assert_eq!((r.radio_refused, r.persisted), (refused, !refused));
             assert_eq!(p, NodePrefs::companion(&build()));
             assert_eq!(
                 s.storage().get(paths::COMPANION_PREFS_LEGACY),
@@ -2303,13 +2390,20 @@ mod tests {
             // After loading garbage the stores still work.
             let mut p = NodePrefs::companion(&b);
             let r = block_on(c.load_prefs(&mut p)).unwrap();
-            // The first load replaced the damaged file, so the next one is clean.
-            assert_eq!(
-                (r.source, r.fault),
-                (PrefsSource::Json, None),
-                "round {round}"
-            );
-            assert_eq!(block_on(c.save_prefs(&p)), Ok(false));
+            // The first load replaced the damaged file, so the next one is clean. A legacy file
+            // rejected for its preset gets no `prefs.json` until something is saved.
+            if r.radio_refused {
+                // The fault is the first one met: the junk `prefs.json`.
+                assert_eq!(r.source, PrefsSource::Defaults, "round {round}");
+                assert_eq!(block_on(c.save_prefs(&p)), Ok(true));
+            } else {
+                assert_eq!(
+                    (r.source, r.fault),
+                    (PrefsSource::Json, None),
+                    "round {round}"
+                );
+                assert_eq!(block_on(c.save_prefs(&p)), Ok(false));
+            }
             let _ = server_text(&NodePrefs::room(&b));
         }
     }

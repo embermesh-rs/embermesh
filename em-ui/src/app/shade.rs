@@ -20,7 +20,7 @@ use heapless::Vec as HVec;
 use crate::format::fmt;
 use crate::geom::Rect;
 use crate::input::{InputEvent, Key};
-use crate::model::{SettingId, SettingKind, SettingValue, UiNode};
+use crate::model::{BatterySource, SettingId, SettingKind, SettingValue, UiNode};
 use crate::paint::Paint;
 use crate::screens::edit::Change;
 use crate::screens::overlay::Sheet;
@@ -360,8 +360,9 @@ impl Ui {
         let slider = sh.focus == Focus::Slider;
         let s = self.status.as_ref();
         let batt = match s.and_then(|s| s.battery) {
-            Some(b) => fmt!(24, "Battery {}%", b.percent),
-            None => fmt!(24, "Battery --"),
+            Some(b) if b.source == BatterySource::External => fmt!(24, "Battery USB"),
+            Some(b) if b.source == BatterySource::Cell => fmt!(24, "Battery {}%", b.percent),
+            _ => fmt!(24, "Battery --"),
         };
         let clock = self.clock_text();
         // 0 off, 1 on, 2 connected.

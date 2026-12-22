@@ -1,0 +1,143 @@
+# Lua apps on the T-Deck
+
+How the LilyGo T-Deck runs small Lua programs ("apps"), for whoever adds the next part of it.
+
+**Users cannot open apps yet.** No released image contains the interpreter. Only the bench image
+does, and it runs only the test apps built into it. What is missing is [below](#what-is-missing).
+
+## The parts
+
+| Where | What |
+|---|---|
+| `vendor/lua` | Lua 5.4.9 (MIT, Copyright (C) 1994-2026 Lua.org, PUC-Rio), patched for untrusted code. `PATCHES.md` there lists every change |
+| `em-lua` | The runtime: memory, timers, drawing, input and stopping. It knows the device only as the trait `Host`, so it runs the same on a PC |
+| `em-ui/src/app/app_page.rs` | The UI's side: the page before an app draws, the page about its end, what waits meanwhile |
+| `fw-esp/src/tdeck/apps.rs` | The app's thread and memory on the T-Deck, the time limit, closing |
+| `fw-esp/src/tdeck/app_screen.rs` | Pictures and input while an app has the screen |
+| `fw-esp/src/pure/app_*.rs` | The decisions of the two files above, without hardware, tested on a PC |
+
+The firmware features are `lua-apps` (the runtime) and `lua-bench` (that, and a console with test
+apps). A build with either is a bench image: it cannot be signed for a release.
+
+## What an app can do
+
+An app is one or more Lua source files. `main.lua` runs first. After that the app lives as long as it
+has an input handler or a timer. Its functions run one at a time.
+
+It has the Lua libraries `string`, `table`, `math`, `utf8` and `coroutine`, and the basic functions
+except `load`, `loadfile` and `dofile`. There is no `io`, `os`, `debug` or `package`, no
+`string.dump`, no `__gc` and no `<close>`.
+
+| Function | What it does |
+|---|---|
+| `require(name)` | Runs the app's own file `name.lua` once and returns its value; `a.b` is `a/b.lua` |
+| `log(value)` | Writes one value to the log |
+| `print(...)` | Writes its arguments to the log, separated by tabs |
+| `input.on(fn)` | Calls `fn` for each input (below); `input.on(nil)` ends that |
+| `timer.after(ms, fn)` | Calls `fn` once after `ms`; returns the timer's id |
+| `timer.every(ms, fn)` | Calls `fn` every `ms`; returns the timer's id |
+| `timer.cancel(id)` | Ends a timer; returns whether there was one |
+| `timer.now()` | Milliseconds since some moment |
+| `gfx.clear(color)` | Fills the picture |
+| `gfx.rect(x, y, w, h, color)` | Fills a rectangle |
+| `gfx.blit(x, y, w, h, pixels [, key])` | Draws a sprite: a string of two bytes per pixel, high byte first; pixels of the colour `key` are left out |
+| `gfx.text(x, y, text, color)` | Draws a line of UTF-8 text in the UI's font, `x`, `y` at its top left |
+| `gfx.present([full])` | Shows what has changed, or everything; returns the number of pixels sent |
+
+The picture is 320 by 240 pixels. Colours are RGB565 numbers, such as `0xF800` for red. Nothing is
+seen before `gfx.present`. What lies outside the picture is cut off.
+
+The input handler is called as `fn("key", char)`, `fn("ball", dx, dy)`, `fn("click")` or
+`fn("touch", x, y, phase)` with the phase `"down"`, `"move"` or `"up"`.
+
+```lua
+local n = 0
+local function draw()
+  gfx.clear(0)
+  gfx.text(8, 8, "Clicks: " .. n, 0xFFFF)
+  gfx.present()
+end
+input.on(function(kind)
+  if kind == "click" then n = n + 1 draw() end
+end)
+draw()
+```
+
+An app has no function for the radio, contacts, messages, settings, files or the network. It
+**cannot send anything**.
+
+## Limits
+
+| Limit | Value |
+|---|---|
+| Apps at a time | One, and none in the background. A request while one runs is dropped |
+| Memory | One block of PSRAM per app for its sources and data: 256 KiB, or what the app asks for up to 1 MiB. The sources must leave 48 KiB. The picture is extra |
+| Time | `main.lua` or a handler must come back within 5 seconds. Time the firmware's main thread takes does not count, up to 60 seconds in all |
+| C stack | 24 KiB of internal memory, set aside at boot. Nesting too deep is the error "C stack overflow" |
+| Timers | 16 |
+| Log | 1 KiB waits to be read; older text is dropped and counted |
+| WiFi | Not together with an app. Turning the WiFi on closes the app; with it on, none opens |
+
+Holding the trackball for 2 seconds closes any app, whatever it does. The device also closes one when
+it has to show something that cannot wait, such as an update to decide on.
+
+An app gets input only while the user sees its picture. After it ends the UI ignores input for 1.5
+seconds, because the user may still be typing into the app.
+
+An app that may use the screen has all of it, the top bar too. So it can imitate a page of the
+device, one that asks for a PIN for example. The text of the permission must say so.
+
+## Run an app on a PC
+
+The simulator runs its sample app, `em-ui/src/sim_app/bouncer.lua`, with the real interpreter and
+the device's font. It writes the app's picture and the pages around it (`app-*.png`), with all
+other screens, to a directory:
+
+```sh
+cargo run -p em-ui --features sim --example render_all -- /tmp/screens
+```
+
+To see an app of yours, put it into that file for the time being. For a test, `em_ui::sim_app::play`
+takes a source and a list of input events, and returns the last picture and how the app ended.
+`em_lua::std_run` does the same without a picture and with every limit adjustable; the tests in
+`em-lua/tests` show how.
+
+After a change to the C code run the fuzzer too, in both modes and widths
+(`em-lua/fuzz/run.sh` explains how).
+
+## Run the bench image
+
+The bench image runs hostile test apps from its USB console. Never flash it to a node in use, and
+take a backup first; see [flashing](../flashing.md).
+
+```sh
+cargo xtask build lilygo-tdeck companion --lua-bench
+cargo xtask flash lilygo-tdeck companion --lua-bench --serial <MAC>
+```
+
+`flash` uses the image that is there, so build first or add `--build`.
+
+| Console line | What it does |
+|---|---|
+| `lua list` | Lists the test apps (`fw-esp/src/tdeck/app_scripts`) |
+| `lua open <app> [KiB]` | Opens one, with the screen allowed |
+| `lua deny <app>` | Opens one without that |
+| `lua hold` | Closes the app, as holding the trackball does |
+| `lua key <c>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | An input |
+| `lua kill <app or all> <n>` | Opens an app and deletes its thread at a random moment, `n` times |
+| `lua keys` | How many keys went to the app, to the UI and to nobody |
+| `lua stat`, `lua reset` | Memory and stack figures; starts the counts anew |
+
+A new test app is a file in `app_scripts` and its name in the list in `app_bench.rs`.
+
+## What is missing
+
+1. **Opening apps.** Nothing reads apps from the microSD card and the UI has no list of them.
+   `tdeck::apps::open` takes the files, the size of the block and the permissions.
+2. **Permissions.** `em_lua::vm::Permissions` has one, `fullscreen`, and nothing asks the user for
+   it. A permission must come from the user, never from an app's files.
+3. **Sending.** If apps are to send messages, the app may only ask. The user confirms each message
+   outside the app, on a page of the device. `em_lua::host::Host` has no function for it on purpose.
+
+Only when users can choose an app and what it may do can `lua-apps` go into the released image. Then
+it also leaves the list of bench features in `fw-esp/build.rs` and the test in `xtask/src/image.rs`.

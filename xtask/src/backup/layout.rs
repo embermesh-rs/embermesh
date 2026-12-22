@@ -135,6 +135,14 @@ const WISMESH_TAG: Layout = Layout {
     implemented: true,
 };
 
+/// The Elecrow ThinkNode M3: the RAK4631's layout (S140 v6 base 0x26000, no external flash).
+const THINKNODE_M3: Layout = Layout {
+    board: Board::ElecrowThinkNodeM3,
+    chip: NRF52840,
+    files: em_backup::layout::THINKNODE_M3_FILES,
+    implemented: true,
+};
+
 /// The XIAO ESP32-S3 (8 MB flash). The bond store and `/lfs` sit where ZephCore keeps its
 /// settings partition and `/lfs`, so an in-place upgrade keeps `/lfs`.
 pub const XIAO_S3: Layout = Layout {
@@ -232,6 +240,7 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::HeltecT114 => &T114,
         Board::SeeedWioTrackerL1 => &WIO_TRACKER_L1,
         Board::RakWismeshTag => &WISMESH_TAG,
+        Board::ElecrowThinkNodeM3 => &THINKNODE_M3,
         Board::SeeedT1000e => &T1000E,
         Board::LilygoTbeam1w => &LILYGO_TBEAM_1W,
         Board::StationG2 => &STATION_G2,

@@ -45,7 +45,8 @@ boards: xiao-nrf52840 (xiao), heltec-t1 (t1), rak3401-1w (rak), lilygo-techo (te
         rak3112, rak4631, lilygo-tdeck (tdeck), heltec-t096 (t096), heltec-v3 (hv3), heltec-v4 (hv4),
         heltec-v4r8 (hv4r8), seeed-t1000e (t1000e), lilygo-tbeam-1w (tbeam1w),
         seeed-sensecap-solar (solar-p1), heltec-t114 (t114), seeed-wio-tracker-l1 (wio-l1),
-        rak-wismesh-tag (wismesh-tag), station-g2 (g2), lilygo-tbeam-supreme (tbeams3)
+        rak-wismesh-tag (wismesh-tag), station-g2 (g2), lilygo-tbeam-supreme (tbeams3),
+        elecrow-thinknode-m3 (m3)
 roles:  companion repeater room-server repeater-uplink room-server-uplink repeater-bridge-rs232
         repeater-bridge-espnow sensor kiss observer maint wipe bringup p256-selftest
 (room-uplink is a short name of room-server-uplink)
@@ -54,8 +55,8 @@ build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54
 fw-esp/out/<bin>.{elf,bin} and <bin>-merged.bin (ESP32-S3; needs the Espressif toolchain, see
 docs/building.md). The xiao54lr images are for development and test, not released; the rak3112,
 lilygo-tdeck, heltec-v3, heltec-v4, heltec-v4r8, seeed-sensecap-solar, heltec-t114,
-seeed-wio-tracker-l1, rak-wismesh-tag, station-g2 and lilygo-tbeam-supreme images are released,
-marked untested.
+seeed-wio-tracker-l1, rak-wismesh-tag, station-g2, lilygo-tbeam-supreme and elecrow-thinknode-m3
+images are released, marked untested.
 ESP32-S3 companion, repeater, room-server, their -uplink images and observer builds also write fw-esp/out/<bin>.ota,
 an unsigned OTA package. EM_OTA_PUBKEY (64 hex digits) builds the OTA public key into the
 ESP32-S3 images (a release build); unset, they are dev builds that accept unsigned packages.
@@ -83,6 +84,10 @@ the node's settings on a script (fw-esp/out/lilygo_tdeck_companion-settings-prob
 console drives the update flow and PRINTS the web upload window's code
 (fw-esp/out/lilygo_tdeck_companion-ota-bench.*); never in `build all` or a signed image, never on
 a node in use.
+--lua-bench (build and flash, lilygo-tdeck companion only) is the Lua bench image: its USB
+console opens built-in test apps, hostile ones among them
+(fw-esp/out/lilygo_tdeck_companion-lua-bench.*); never in `build all` or a
+signed image, never on a node in use.
 `build all` also builds the ESP32-S3 images; --no-esp leaves them out (it says so).
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH,
 EMBERMESH_ALLOW_NO_GIT=1.
@@ -104,7 +109,7 @@ partition table, or a `-merged.bin` from 0x0, which also needs --replace-bootloa
 `.bin` below the bond store. xtask cannot check which board a file was built for, so
 --image-for <board> is your statement of it; it must be the board flashed. --serial and --backup <dir>, a current
 `cargo xtask backup` of this node, are required. Go back with `cargo xtask restore`. It takes no role, --image, --dev,
---dmg-test, --crypto-v2, --settings-probe, --ota-bench or --erase-data.
+--dmg-test, --crypto-v2, --settings-probe, --ota-bench, --lua-bench or --erase-data.
 backup, restore, recover: the nRF54L15 (xiao54), the nRF52840 and the ESP32-S3 boards work.
 For xiao54, --serial is the probe selector VID:PID:SERIAL (default: NRF54_PROBE); xiao54lr
 (its LR2021 images differ from the default probe's SX1262 board) requires --serial, with no
@@ -266,6 +271,9 @@ pub struct BuildArgs {
     /// update flow and prints the web window's code), written under a `-ota-bench` name. Never
     /// part of `build all`.
     pub ota_bench: bool,
+    /// Bench only: the T-Deck companion with the `lua-bench` feature (its console opens
+    /// test apps), written under a `-lua-bench` name. Never part of `build all`.
+    pub lua_bench: bool,
 }
 
 /// Arguments of `flash`.
@@ -292,6 +300,8 @@ pub struct FlashArgs {
     pub settings_probe: bool,
     /// Bench only: flash the `-ota-bench` image `build --ota-bench` wrote (T-Deck companion).
     pub ota_bench: bool,
+    /// Bench only: flash the `-lua-bench` image `build --lua-bench` wrote (T-Deck companion).
+    pub lua_bench: bool,
     /// Accept a bootloader Model and Board-ID this tool does not know (nRF52840).
     pub allow_unknown_bootloader: bool,
     /// Build the image even if there is one.
@@ -564,7 +574,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     }
     let (mut dev, mut target_kib, mut fail_kib, mut no_esp) = (false, None, None, false);
     let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
-    let mut ota_bench = false;
+    let (mut ota_bench, mut lua_bench) = (false, false);
     let mut extras = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -574,6 +584,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             "--crypto-v2" => crypto_v2 = true,
             "--settings-probe" => settings_probe = true,
             "--ota-bench" => ota_bench = true,
+            "--lua-bench" => lua_bench = true,
             "--target-kib" => target_kib = Some(kib("--target-kib", it.next())?),
             "--fail-kib" => fail_kib = Some(kib("--fail-kib", it.next())?),
             "--bringup" => push_once(&mut extras, extra(Board::Xiao, Role::Bringup)),
@@ -621,6 +632,13 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
                     .into(),
             );
         }
+        if lua_bench {
+            return Err(
+                "--lua-bench is a bench option: it builds the T-Deck companion only, never \
+                        `build all`"
+                    .into(),
+            );
+        }
         Selection::All
     } else {
         if no_esp {
@@ -647,7 +665,8 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         check_nrf52_companion("--crypto-v2", crypto_v2, image)?;
         check_tdeck_companion("--settings-probe", settings_probe, image)?;
         check_tdeck_companion("--ota-bench", ota_bench, image)?;
-        check_one_bench(settings_probe, ota_bench)?;
+        check_tdeck_companion("--lua-bench", lua_bench, image)?;
+        check_one_bench(settings_probe, ota_bench, lua_bench)?;
         Selection::One(image, dev)
     };
     Ok(Command::Build(BuildArgs {
@@ -660,6 +679,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         crypto_v2,
         settings_probe,
         ota_bench,
+        lua_bench,
     }))
 }
 
@@ -699,6 +719,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     let (mut erase_data, mut backup) = (false, None);
     let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
     let (mut ota_bench, mut allow_unknown_bootloader) = (false, false);
+    let mut lua_bench = false;
     let mut build = false;
     let (mut foreign, mut replace_bootloader, mut built_for) = (None, false, None);
     // Flags the --foreign path refuses to see twice (the other paths keep the last value).
@@ -729,6 +750,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             "--crypto-v2" => crypto_v2 = true,
             "--settings-probe" => settings_probe = true,
             "--ota-bench" => ota_bench = true,
+            "--lua-bench" => lua_bench = true,
             "--allow-unknown-bootloader" => allow_unknown_bootloader = true,
             "--erase-data" => erase_data = true,
             "--backup" => backup = Some(it.next().ok_or("--backup needs a directory")?),
@@ -759,6 +781,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             (crypto_v2, "--crypto-v2"),
             (settings_probe, "--settings-probe"),
             (ota_bench, "--ota-bench"),
+            (lua_bench, "--lua-bench"),
             (erase_data, "--erase-data"),
             (allow_unknown_bootloader, "--allow-unknown-bootloader"),
         ];
@@ -809,6 +832,9 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         if ota_bench {
             return Err("--ota-bench goes with <board> <role>, not with --image".into());
         }
+        if lua_bench {
+            return Err("--lua-bench goes with <board> <role>, not with --image".into());
+        }
         if allow_unknown_bootloader {
             return Err(
                 "--allow-unknown-bootloader goes with an nRF52840 <board> <role>, not with --image"
@@ -851,7 +877,8 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     }
     check_tdeck_companion("--settings-probe", settings_probe, image)?;
     check_tdeck_companion("--ota-bench", ota_bench, image)?;
-    check_one_bench(settings_probe, ota_bench)?;
+    check_tdeck_companion("--lua-bench", lua_bench, image)?;
+    check_one_bench(settings_probe, ota_bench, lua_bench)?;
     check_esp_options(image.board, erase_data, backup.as_deref())?;
     let port = port_arg(image.board, serial.as_deref(), port)?;
     Ok(Command::Flash(FlashArgs {
@@ -865,6 +892,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         crypto_v2,
         settings_probe,
         ota_bench,
+        lua_bench,
         allow_unknown_bootloader,
         build,
     }))
@@ -930,6 +958,7 @@ fn parse_foreign(
         | Board::HeltecT114
         | Board::SeeedWioTrackerL1
         | Board::RakWismeshTag
+        | Board::ElecrowThinkNodeM3
         | Board::Techo => {
             if !valid_serial(&serial) {
                 return Err(format!("--serial `{serial}` is not a board serial"));
@@ -985,10 +1014,14 @@ fn check_tdeck_companion(flag: &str, set: bool, image: &Image) -> Result<(), Str
     Ok(())
 }
 
-/// The T-Deck bench images are one each: `--settings-probe` and `--ota-bench` do not combine.
-fn check_one_bench(settings_probe: bool, ota_bench: bool) -> Result<(), String> {
-    if settings_probe && ota_bench {
-        return Err("--settings-probe and --ota-bench are separate bench images; pick one".into());
+/// The T-Deck bench images are one each: `--settings-probe`, `--ota-bench` and `--lua-bench` do
+/// not combine.
+fn check_one_bench(settings_probe: bool, ota_bench: bool, lua_bench: bool) -> Result<(), String> {
+    if u8::from(settings_probe) + u8::from(ota_bench) + u8::from(lua_bench) > 1 {
+        return Err(
+            "--settings-probe, --ota-bench and --lua-bench are separate bench images; pick one"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -1353,6 +1386,49 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(e.contains("T-Deck"), "{e}");
+    }
+
+    #[test]
+    fn lua_bench_is_a_bench_option_for_the_tdeck_companion() {
+        let p = |line: &str| parse(line.split(' ').map(String::from).collect::<Vec<_>>());
+        const FLASH: &str = "flash lilygo-tdeck companion --serial AA:BB:CC:DD:EE:FF";
+        match p("build lilygo-tdeck companion --lua-bench") {
+            Ok(Command::Build(a)) => assert!(a.lua_bench && !a.ota_bench && !a.settings_probe),
+            other => panic!("{other:?}"),
+        }
+        match p(&format!("{FLASH} --lua-bench")) {
+            Ok(Command::Flash(a)) => assert!(a.lua_bench && !a.ota_bench),
+            other => panic!("{other:?}"),
+        }
+        match p(FLASH) {
+            Ok(Command::Flash(a)) => assert!(!a.lua_bench),
+            other => panic!("{other:?}"),
+        }
+        for (line, why) in [
+            ("build all --lua-bench", "never"),
+            ("build xiao-esp32s3 companion --lua-bench", "T-Deck"),
+            ("build lilygo-tdeck bringup --lua-bench", "T-Deck"),
+            (
+                "build lilygo-tdeck companion --lua-bench --ota-bench",
+                "pick one",
+            ),
+            (
+                "build lilygo-tdeck companion --lua-bench --settings-probe",
+                "pick one",
+            ),
+            (
+                "flash xiao-esp32s3 companion --serial AA:BB:CC:DD:EE:FF --lua-bench",
+                "T-Deck",
+            ),
+            ("flash lilygo-tdeck --image x.elf --lua-bench", "--image"),
+            (
+                "flash lilygo-tdeck --foreign x.bin --lua-bench",
+                "--foreign",
+            ),
+        ] {
+            let e = p(line).unwrap_err();
+            assert!(e.contains(why), "{line}: {e}");
+        }
     }
 
     #[test]

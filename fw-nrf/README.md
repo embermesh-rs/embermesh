@@ -1,6 +1,6 @@
 # fw-nrf
 
-EmberMesh firmware for the nRF52840 boards (Seeed XIAO nRF52840 + Wio-SX1262, Heltec Mesh Node T1, RAK3401 + RAK13302 1 W booster, LilyGo T-Echo, Heltec Mesh Node T096, RAK4631 WisBlock core, Seeed T1000-E, and, not yet tested on hardware, Seeed SenseCAP Solar Node P1, Heltec Mesh Node T114, Seeed Wio Tracker L1 and RAK WisMesh Tag) and the Seeed XIAO nRF54L15.
+EmberMesh firmware for the nRF52840 boards (Seeed XIAO nRF52840 + Wio-SX1262, Heltec Mesh Node T1, RAK3401 + RAK13302 1 W booster, LilyGo T-Echo, Heltec Mesh Node T096, RAK4631 WisBlock core, Seeed T1000-E, and, not yet tested on hardware, Seeed SenseCAP Solar Node P1, Heltec Mesh Node T114, Seeed Wio Tracker L1, RAK WisMesh Tag and Elecrow ThinkNode M3) and the Seeed XIAO nRF54L15.
 A separate firmware workspace (targets `thumbv7em-none-eabihf` for the nRF52840, `thumbv8m.main-none-eabihf` for the nRF54L15), excluded from the embermesh
 workspace.
 
@@ -9,9 +9,9 @@ workspace.
 | `src/lib.rs` | `early_init`, `run` (the boot order), the `firmware!` macro, board and fault-console tasks |
 | `src/chip/` | The chip facade (`mod.rs`) and the code shared by every chip: flash bridge and regions, retained RAM, panic and halts, WDT, radio and BLE bring-up. `src/chip/nrf52/` is the nRF52840 half (interrupts, `soc` registers, MPSL/SDC parts, RNG, SAADC, MPU guard, USB `wired`, QSPI `ext`, GPS, displays, `layout`); `src/chip/nrf54l/` is the nRF54L15 half; exactly one chip feature (`nrf52840` or `nrf54l15`) must be on |
 | `src/pure/` | hardware-free logic (panic marker, reset text, battery math, flash windows, blink phase) |
-| `src/board.rs`, `src/boards/` | `BoardSpec`, `BoardDef`, `NrfBoard`, LED task; one module per board (`xiao_nrf52840`, `heltec_t1`, `heltec_t096`, `rak3401_1w`, `lilygo_techo`, `rak4631`, `seeed_t1000e`, `seeed_sensecap_solar`, `heltec_t114`, `seeed_wio_tracker_l1`, `rak_wismesh_tag`, `xiao_nrf54l15`; pins checked against the ZephCore devicetrees) |
+| `src/board.rs`, `src/boards/` | `BoardSpec`, `BoardDef`, `NrfBoard`, LED task; one module per board (`xiao_nrf52840`, `heltec_t1`, `heltec_t096`, `rak3401_1w`, `lilygo_techo`, `rak4631`, `seeed_t1000e`, `seeed_sensecap_solar`, `heltec_t114`, `seeed_wio_tracker_l1`, `rak_wismesh_tag`, `elecrow_thinknode_m3`, `xiao_nrf54l15`; pins checked against the ZephCore devicetrees) |
 | `src/bin/` | one binary per board and role, plus `bringup` (dev only) |
-| `build.rs` | per-binary `memory.x` (app start 0x27000 XIAO, T1000-E, SenseCAP Solar Node P1 and Wio Tracker L1, 0x26000 T1, T096, T114, RAK3401 1 W, T-Echo, RAK4631 and WisMesh Tag, end 0xD0000; 24 KB stack at the top of RAM), version, build date and epoch |
+| `build.rs` | per-binary `memory.x` (app start 0x27000 XIAO, T1000-E, SenseCAP Solar Node P1 and Wio Tracker L1, 0x26000 T1, T096, T114, RAK3401 1 W, T-Echo, RAK4631, WisMesh Tag and ThinkNode M3, end 0xD0000; 24 KB stack at the top of RAM), version, build date and epoch |
 | `../xtask/` | `cargo xtask` (run from the repo root): the board and role table, builds `out/<bin>.{elf,bin,uf2}` for the nRF52840 images and `out/<bin>.{elf,hex}` for the nRF54L15 images, checks the load range, prints the size report, flashes |
 | `tools/` | nRF54L15 SWD tools (`nrf54-{backup,flash,recover}.sh`, `elf-guard.py`, `words2bin.py`) and their tests; see `docs/flashing.md`. Also `check_uf2.py` (UF2 family, base and limit; run by `cargo xtask`), `size_report.py <elf>` (largest flash and RAM contributors) and `profile_variants.sh` |
 | `host-tests/` | host-side unit tests of `src/pure` |
@@ -34,7 +34,7 @@ cargo clippy --lib --bins --features display,gps,button-debug,dev-stats -- -D wa
 cargo clippy --lib --bins --features epd,dev-stats -- -D warnings                          # T-Echo extras
 cargo clippy --lib --bins --features env-sensors -- -D warnings                            # RAK4631 and Wio L1 sensors
 cargo clippy --lib --bins --features gps,env-sensors -- -D warnings                        # GPS and sensors
-cargo clippy --lib --bins --features nrf52840,lr1110,gps -- -D warnings                    # T1000-E (LR1110)
+cargo clippy --lib --bins --features nrf52840,lr1110,gps -- -D warnings                    # T1000-E, ThinkNode M3 (LR1110)
 cargo clippy --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
     --features nrf54l15,uart-companion,debug-awake -- -D warnings        # nRF54L15
 cargo clippy --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
@@ -56,7 +56,8 @@ Cargo features: exactly one chip feature, `nrf52840` (default) or `nrf54l15`, an
 five `rak4631` role images) adds the WisBlock I2C sensor task (TWIM0, P0.13 SDA, P0.14 SCL; RAK1901
 SHTC3 and RAK1906 BME680, drivers in `em-sensors/`). `display` (enabled by `cargo xtask` for the T1 and T096 companions and the
 T-Echo) adds the display driver and UI. `lr1110` (nRF52840 only; enabled by `cargo xtask` for the
-`seeed_t1000e` companion and repeater and the `bringup_t1000e` image) builds the LR1110 radio driver in place of the SX126x one. The full list is in `docs/building.md`.
+`seeed_t1000e` companion and repeater, the `bringup_t1000e` image and the
+`elecrow_thinknode_m3` node roles) builds the LR1110 radio driver in place of the SX126x one. The full list is in `docs/building.md`.
 `button-debug` (implies `display`; never in shipped images) logs raw button edges and gestures and
 streams a trace on a second USB CDC port. `p256-selftest` is built only by
 `cargo xtask build all --p256-selftest`. `hang-test` is TEST ONLY and never in a shipped image (`cargo xtask` enables it only in the nRF54L15 `-dev` images): the

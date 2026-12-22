@@ -26,6 +26,9 @@
 //! - [`stack`] is the TCP/IP stack, for tasks on the network thread; [`web_stack`] the one the
 //!   web window's network runs on.
 //!
+//! With `lua-apps`, an app and the WiFi driver never have their memory at the same time: a request
+//! first closes a running app, and none opens until the driver is gone ([`crate::tdeck::apps`]).
+//!
 //! The SSID and the password are never logged (the station loop logs the SSID's length), nor
 //! the hotspot's key.
 
@@ -50,8 +53,12 @@ use zeroize::Zeroizing;
 #[cfg(feature = "handheld-hotspot")]
 use crate::net::softap::KEY_LEN;
 use crate::net::wifi::{field, handheld_creds_set, handheld_station, set_handheld_creds};
+#[cfg(feature = "lua-apps")]
+use crate::pure::app_gate;
 use crate::pure::handheld_ota::wifi_policy::{PowerSave, creds_usable, off_in_ms, power_save};
 use crate::pure::net_limits;
+#[cfg(feature = "lua-apps")]
+use crate::tdeck::apps;
 
 /// What the WiFi should do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,7 +225,7 @@ static HANDOVER: Mutex<CriticalSectionRawMutex, RefCell<Option<Handover>>> =
 /// 40 KiB (about 43 KiB with 20 KiB here; 24 KiB left 39.8 KiB).
 const NET_STACK: usize = 20 * 1024;
 /// The stack guard offset esp-rtos builds with (as in `net`).
-const GUARD_OFFSET: usize = match option_env!("ESP_HAL_CONFIG_STACK_GUARD_OFFSET") {
+pub(crate) const GUARD_OFFSET: usize = match option_env!("ESP_HAL_CONFIG_STACK_GUARD_OFFSET") {
     Some(v) => match net_limits::parse_usize(v) {
         Some(n) => n,
         None => net_limits::DEFAULT_STACK_GUARD_OFFSET,
@@ -316,9 +323,63 @@ pub fn want(w: WifiWant) {
         t.set(now);
     });
     if w != WifiWant::Off {
+        #[cfg(feature = "lua-apps")]
+        start_after_apps();
+        #[cfg(not(feature = "lua-apps"))]
         ensure_thread();
     }
     CTL_WAKE.signal(());
+}
+
+/// Starts the network thread, unless an app runs: that closes first, and then [`resume`] comes
+/// here again.
+#[cfg(feature = "lua-apps")]
+fn start_after_apps() {
+    if !app_gate::start(&Side) {
+        info!("wifi: waiting for an app to close");
+    }
+}
+
+/// The app that the WiFi was waiting for is closed. Call from the main thread.
+#[cfg(feature = "lua-apps")]
+pub(crate) fn resume() {
+    app_gate::resume(&Side);
+    CTL_WAKE.signal(());
+}
+
+/// The manager could not start and has ended.
+#[cfg(feature = "lua-apps")]
+static MANAGER_GONE: AtomicBool = AtomicBool::new(false);
+
+/// This module, as the arbiter between the apps and the WiFi sees it.
+#[cfg(feature = "lua-apps")]
+struct Side;
+
+#[cfg(feature = "lua-apps")]
+impl app_gate::Wifi for Side {
+    fn request(&self) -> bool {
+        apps::wifi_request()
+    }
+
+    fn release(&self) {
+        apps::wifi_release();
+    }
+
+    fn wanted(&self) -> bool {
+        wanted() != WifiWant::Off
+    }
+
+    fn start_manager(&self) {
+        ensure_thread();
+    }
+
+    fn manager_runs(&self) -> bool {
+        STARTED.load(Ordering::Acquire) && !MANAGER_GONE.load(Ordering::Acquire)
+    }
+
+    fn manager_ended(&self) {
+        MANAGER_GONE.store(true, Ordering::Release);
+    }
 }
 
 /// What the WiFi is doing, with the hotspot's key: for the update page on the screen only
@@ -717,6 +778,9 @@ async fn sampler_task() -> ! {
 /// The manager: builds the stack once, then follows [`want`] for the rest of the run.
 #[embassy_executor::task]
 async fn manager_task(spawner: Spawner) {
+    // Dropped only on the early returns below: `manage` does not end.
+    #[cfg(feature = "lua-apps")]
+    let _ends = app_gate::ManagerEnds(Side);
     let Some(handover) = HANDOVER.lock(|h| h.borrow_mut().take()) else {
         error!("wifi: no peripheral handed over");
         set_now(WifiNow::Error(WifiErr::Thread));
@@ -769,9 +833,12 @@ async fn manager_task(spawner: Spawner) {
     manage(wifi, stack, ap).await
 }
 
-/// Waits until the wanted mode differs from `w`.
+/// Waits until the wanted mode differs from `w`. The driver does not run meanwhile.
 async fn want_changed(w: WifiWant) {
     while wanted() == w {
+        // Each time: a request for the same mode has taken the memory again.
+        #[cfg(feature = "lua-apps")]
+        apps::wifi_release();
         CTL_WAKE.wait().await;
     }
 }
@@ -852,6 +919,15 @@ async fn manage(mut wifi: WIFI<'static>, stack: Stack<'static>, ap: ApParts) -> 
                     continue;
                 }
                 set_now(WifiNow::Joining);
+                // An app may have opened since the request. The wait may be long enough for the
+                // WiFi not to be wanted any more.
+                #[cfg(feature = "lua-apps")]
+                {
+                    app_gate::claim(&Side, apps::gone).await;
+                    if wanted() != WifiWant::Station {
+                        continue;
+                    }
+                }
                 let config = crate::net::coex_wifi_config(ControllerConfig::default());
                 let mut ctl = match WifiController::new(wifi.reborrow(), config) {
                     Ok(c) => c,
@@ -881,6 +957,8 @@ async fn manage(mut wifi: WIFI<'static>, stack: Stack<'static>, ap: ApParts) -> 
                 }
                 // Dropping the controller stops and de-initialises the driver.
                 drop(ctl);
+                #[cfg(feature = "lua-apps")]
+                apps::wifi_release();
                 set_now(WifiNow::Off);
                 info!(
                     "wifi: driver stopped, internal heap {} bytes free",
@@ -914,6 +992,18 @@ async fn hotspot_changed(generation: u32) {
     }
 }
 
+/// As [`hotspot_changed`], while the driver does not run.
+#[cfg(all(feature = "handheld-hotspot", feature = "lua-apps"))]
+async fn hotspot_idle(generation: u32) {
+    while wanted() == WifiWant::Hotspot && key_generation() == generation {
+        // Each time, as in `want_changed`.
+        apps::wifi_release();
+        CTL_WAKE.wait().await;
+    }
+}
+#[cfg(all(feature = "handheld-hotspot", not(feature = "lua-apps")))]
+use hotspot_changed as hotspot_idle;
+
 /// One hotspot: WPA2 with the key set now, until it is no longer wanted or its key changes.
 /// Without a key, or when the stack or the driver fails, it reports the error and waits for
 /// the next change instead.
@@ -925,7 +1015,7 @@ async fn run_hotspot(wifi: &mut WIFI<'static>, ap: &mut Ap, first_start: bool) {
     let Some((key, generation)) = hotspot_key() else {
         warn!("hotspot: not started: no key");
         set_now(WifiNow::Error(WifiErr::NoKey));
-        hotspot_changed(key_generation()).await;
+        hotspot_idle(key_generation()).await;
         return;
     };
     if ap.stack.is_none() {
@@ -944,12 +1034,20 @@ async fn run_hotspot(wifi: &mut WIFI<'static>, ap: &mut Ap, first_start: bool) {
                     }
                 }));
                 drop(key);
-                hotspot_changed(generation).await;
+                hotspot_idle(generation).await;
                 return;
             }
         }
     }
     set_now(WifiNow::Joining);
+    // As for the station.
+    #[cfg(feature = "lua-apps")]
+    {
+        app_gate::claim(&Side, apps::gone).await;
+        if wanted() != WifiWant::Hotspot || key_generation() != generation {
+            return;
+        }
+    }
     let config = crate::net::coex_wifi_config(ControllerConfig::default());
     let mut ctl = match WifiController::new(wifi.reborrow(), config) {
         Ok(c) => c,
@@ -957,7 +1055,7 @@ async fn run_hotspot(wifi: &mut WIFI<'static>, ap: &mut Ap, first_start: bool) {
             error!("hotspot: driver start failed: {e:?}");
             set_now(WifiNow::Error(WifiErr::RadioInit));
             drop(key);
-            hotspot_changed(generation).await;
+            hotspot_idle(generation).await;
             return;
         }
     };
@@ -973,7 +1071,7 @@ async fn run_hotspot(wifi: &mut WIFI<'static>, ap: &mut Ap, first_start: bool) {
         drop(ctl);
         set_now(WifiNow::Error(WifiErr::RadioInit));
         drop(key);
-        hotspot_changed(generation).await;
+        hotspot_idle(generation).await;
         return;
     }
     // The mode change restarted the driver: its TX power again.
@@ -1003,6 +1101,8 @@ async fn run_hotspot(wifi: &mut WIFI<'static>, ap: &mut Ap, first_start: bool) {
     // Dropping the controller stops the access point (every station is deauthenticated) and
     // de-initialises the driver.
     drop(ctl);
+    #[cfg(feature = "lua-apps")]
+    apps::wifi_release();
     NOW.lock(|n| {
         let mut n = n.borrow_mut();
         if matches!(&*n, WifiNow::Hotspot { .. }) {

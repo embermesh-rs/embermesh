@@ -70,12 +70,12 @@ use embassy_nrf::gpio::{Level, Output, OutputDrive};
 use embassy_nrf::saadc::Input;
 use heapless::Vec;
 
+#[cfg(not(feature = "gps"))]
+use crate::board::park;
 use crate::board::{
     BatteryHw, BatterySpec, BoardDef, BoardParts, BoardSpec, EnableMode, ExtFlashSpec, Leds,
     LoraPins, WakePin, park_raw, set_leds_active_high,
 };
-#[cfg(not(feature = "gps"))]
-use crate::board::park;
 #[cfg(feature = "gps")]
 use crate::chip::gps::GpsHw;
 use crate::chip::{ChipParts, QspiParts, WiredParts, chip_parts};

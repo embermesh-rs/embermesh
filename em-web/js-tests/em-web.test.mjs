@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the twenty boards with their windows and backup files", () => {
+test("boards: the twenty-three boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 22);
+  assert.equal(list.length, 23);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -132,6 +132,16 @@ test("boards: the twenty boards with their windows and backup files", () => {
     assert.deepEqual(b.backupFiles, like.backupFiles);
     assert.equal(b.status, "untested");
   }
+  // The Elecrow ThinkNode M3 has the RAK4631's windows and backup files.
+  const m3 = list.find((b) => b.name === "elecrow-thinknode-m3");
+  const m3Like = list.find((b) => b.name === "rak4631");
+  assert.equal(m3.alias, "m3");
+  assert.equal(m3.chip, "nRF52840");
+  assert.deepEqual(m3.app, m3Like.app);
+  assert.deepEqual(m3.data, m3Like.data);
+  assert.equal(m3.ext, null);
+  assert.deepEqual(m3.backupFiles, m3Like.backupFiles);
+  assert.equal(m3.status, "untested");
   const s3 = list.find((b) => b.name === "xiao-esp32s3");
   assert.equal(s3.chip, "ESP32-S3");
   assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");
@@ -147,6 +157,47 @@ test("boards: the twenty boards with their windows and backup files", () => {
     tdeck.backupFiles.map((f) => f.name),
     ["lfs.bin", "bond.bin", "full.bin"],
   );
+});
+
+test("boards: every board has a page", () => {
+  const list = em.boards();
+  assert.equal(new Set(list.map((b) => b.page.title)).size, list.length);
+  for (const b of list) {
+    const p = b.page;
+    assert.ok(p.title && p.maker, b.name);
+    assert.equal(typeof p.aliases, "string");
+    assert.equal(typeof p.otafixTested, "boolean");
+    for (const k of ["check", "antenna", "connect", "downloadMode"]) {
+      assert.ok(p[k] === null || typeof p[k] === "string", `${b.name} ${k}`);
+    }
+    for (const k of ["app", "bootloader", "serialOnly", "maint"]) {
+      assert.ok(Array.isArray(p.ports[k]), `${b.name} ${k}`);
+    }
+    assert.equal(p.hints === null, b.chip !== "nRF52840", b.name);
+    if (b.chip === "ESP32-S3") {
+      assert.deepEqual(p.ports.app, b.usbIds, b.name);
+      assert.deepEqual(p.ports.bootloader, b.usbIds, b.name);
+    }
+  }
+  const by = (n) => list.find((b) => b.name === n).page;
+  assert.deepEqual(by("heltec-t1").ports.bootloader, [
+    { vid: 0x239a, pid: 0x0071 },
+    { vid: 0x239a, pid: null },
+  ]);
+  assert.deepEqual(by("xiao-nrf54l15").ports, { app: [], bootloader: [], serialOnly: [], maint: [] });
+  assert.deepEqual(by("elecrow-thinknode-m3").hints.reset, null);
+  assert.equal(by("elecrow-thinknode-m3").hints.stockDrive, "ELECROWBOOT");
+  assert.equal(by("heltec-t1").hints.unknownIdNote, null);
+});
+
+test("sharedBootloaderWarning: a text or null, hostile input throws", () => {
+  const info = { version: "UF2 Bootloader 0.9.2", model: "x", boardId: "nRF52840-SeeedXiao-v1" };
+  assert.match(em.sharedBootloaderWarning("xiao-nrf52840", info), /Solar Node/);
+  assert.equal(em.sharedBootloaderWarning("heltec-t1", info), null);
+  assert.equal(em.sharedBootloaderWarning("xiao-esp32s3", info), null);
+  throwsCode(() => em.sharedBootloaderWarning("xiao", info), "E_BOARD_UNKNOWN");
+  throwsCode(() => em.sharedBootloaderWarning("xiao-nrf52840", null), "E_INPUT");
+  throwsCode(() => em.sharedBootloaderWarning("xiao-nrf52840", { ...info, model: 1 }), "E_INPUT");
 });
 
 test("boards: the Heltec WiFi LoRa 32 V3, V4 and V4-R8", () => {
@@ -631,6 +682,19 @@ test("checkBootInfo keeps the Wio Tracker L1 and WisMesh Tag ids to their own bo
   assert.equal(em.checkBootInfo("rak-wismesh-tag", rak), "match");
   throwsCode(() => em.checkBootInfo("seeed-wio-tracker-l1", rak), "E_BOOT_OTHER_BOARD");
   throwsCode(() => em.checkBootInfo("seeed-wio-tracker-l1", info("", "TRACKER L1 1W")), "E_BOOT_OTHER_BOARD");
+});
+
+test("checkBootInfo keeps the ThinkNode ids apart", () => {
+  const info = (model, boardId) => ({ version: "UF2 Bootloader 0.9.2", model, boardId });
+  const m3 = info("ELECROW ThinkNode-M3", "nRF52840-ThinkNode-M3-v1");
+  assert.equal(em.checkBootInfo("elecrow-thinknode-m3", m3), "match");
+  for (const board of ["rak4631", "heltec-t114", "seeed-t1000e", "rak-wismesh-tag"]) {
+    throwsCode(() => em.checkBootInfo(board, m3), "E_BOOT_OTHER_BOARD");
+  }
+  for (const n of ["1", "6"]) {
+    const other = info(`ELECROW ThinkNodeM${n}`, `nRF52840-ThinkNodeM${n}-v1`);
+    throwsCode(() => em.checkBootInfo("elecrow-thinknode-m3", other), "E_BOOT_OTHER_BOARD");
+  }
 });
 
 test("parseBootInfo and checkBootInfo", () => {

@@ -8,8 +8,11 @@ rust-version.workspace = true
 
 [features]
 default = []
+# Lua apps that take the screen: what the UI does while one runs, the page about one that ended and
+# the drawing of its text. Only in the images that can run apps.
+apps = []
 # Host-only: the PNG simulator and the FakeNode (std).
-sim = ["dep:png"]
+sim = ["dep:png", "dep:em-lua", "apps"]
 # Host-only: the font generator binary and its regeneration test (fontdue 0.9.5; never a firmware dependency).
 fontgen = ["dep:fontdue"]
 # Host-only: the boot splash logo generator binary and its regeneration test (reads PNGs with png).
@@ -20,11 +23,14 @@ embedded-graphics-core = { version = "0.4", default-features = false }
 heapless = { version = "0.9", features = ["zeroize"] }
 fontdue = { version = "=0.9.5", optional = true }
 png = { version = "0.17", optional = true }
+# Runs the simulator's sample app.
+em-lua = { path = "../em-lua", optional = true }
 # The web-upload address as a QR code: Nayuki's encoder, no_std, no allocation, no unsafe (MIT).
 qrcodegen-no-heap = "1.8.1"
 zeroize = { version = "1.9", default-features = false }
 
 [dev-dependencies]
+em-lua = { path = "../em-lua" }
 png = "0.17"
 # Reads the QR codes the screen draws back, in host tests only (no image crate).
 rqrr = { version = "0.11", default-features = false }

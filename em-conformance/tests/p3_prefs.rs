@@ -87,6 +87,22 @@ fn without_empty_ro_pass(oracle: &str, ours: &str) -> String {
     }
 }
 
+/// The `*/odd` inputs hold a 2450 MHz preset (with 7.8 kHz), which the SX126x of the default
+/// build lacks.
+const REFUSED_PRESET: &str = "freq:2450.1201,bw:7.8000,sf:9,cr:6,";
+
+/// The oracle text with the preset EmberMesh refuses replaced by the default one, TX power
+/// included. Deliberate difference (docs/differences.md, Invalid saved radio settings: a saved
+/// preset the board's radio cannot run is replaced). Every other byte still has to match.
+fn without_refused_preset(oracle: &str) -> String {
+    if !oracle.contains(REFUSED_PRESET) {
+        return oracle.to_string();
+    }
+    oracle
+        .replacen(REFUSED_PRESET, "freq:869.6180,bw:62.5000,sf:7,cr:5,", 1)
+        .replacen(",tx:14,", ",tx:22,", 1)
+}
+
 /// Integer tokens of an input text.
 fn int_tokens(t: &str) -> Vec<i128> {
     t.split([',', '{', '}', ':'])
@@ -153,6 +169,7 @@ fn prefs_vectors() {
         let input = i.get("text").map(|t| unhex(t.as_str().unwrap()));
         let (ok, text) = run(role, input.as_deref());
         let want = unhex(e["text"].as_str().unwrap());
+        let want = without_refused_preset(&lossy(&want)).into_bytes();
         let want = if role == "companion" {
             want
         } else {

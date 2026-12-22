@@ -8,7 +8,13 @@ not obvious.
 
 - Check out `ember-meshcore` beside this repo: `<workspace>/embermesh` and `<workspace>/ember-meshcore`.
   The crates depend on `../../ember-meshcore`. CI uses the ref in `.github/ember-meshcore-ref`.
-- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `em-sensors`, `xtask`.
+- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `em-sensors`, `em-lua`, `xtask`.
+  `em-lua` (the runtime for untrusted Lua apps: patched Lua in C from `vendor/lua`, with its
+  `unsafe` kept in `src/ffi.rs`) must also build for the ESP32-S3 (below). On the T-Deck,
+  `fw-esp/src/tdeck/apps.rs` runs it (feature `lua-apps`), so far only in the bench image. Its fuzzer
+  is `em-lua/fuzz/run.sh`; run it after a change to the C code, also in 32 bits as on the chip
+  (`EM_FUZZ_TARGET=i686-unknown-linux-gnu`), and then the crate's tests too: `cargo +nightly test
+  -Zbuild-std --target i686-unknown-linux-gnu -p em-lua` (needs the nightly's `rust-src`).
   `em-flashrules` (the rules for flashing foreign images) must stay `no_std` and do no I/O, so it
   can build for the web flasher (`wasm32-unknown-unknown`, built in CI).
 - `fw-nrf/` is a separate workspace on the nightly pinned in `fw-nrf/rust-toolchain.toml`. Run
@@ -72,15 +78,21 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   the RAK WisMesh Tag (nRF52840 with an SX1262 and an AT6558R GPS; feature `gps`; the RAK4631's role
   set; the OTAFIX bootloader's id is `WisMesh-Tag`, its drive label `RAK4631`; a factory Tag
   reports the RAK4631's id, which the tools accept with a warning for both boards: never flash a Tag as `rak4631`), `untested`.
+  `elecrow-thinknode-m3` (`m3`): the Elecrow ThinkNode M3 (nRF52840 with an LR1110 radio and a GPS,
+  no screen; features `lr1110` and `gps`; the RAK4631's role set; the OTAFIX bootloader's id is
+  `nRF52840-ThinkNode-M3-v1`, accepted for it only; the stock Elecrow bootloader's id is not known,
+  so the tools need `--allow-unknown-bootloader` for it), `untested`. GNSS reset P0.25 must stay
+  unconfigured.
   Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
   `cargo xtask list --json`): `released`, `untested` or `unreleased`. The RAK3112 (the
-  module on the RAK3312 core), the T-Deck, the three Heltec WiFi LoRa 32 boards, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag, the B&Q Station G2 and the LilyGo T-Beam Supreme are `untested`: they are released and the web flasher offers them (not yet the Heltec V3, V4 and V4-R8, the Station G2 or the T-Beam Supreme: it lacks their ESP32-S3 board checks, so use `cargo xtask` for those until then; the same goes for the T-Beam 1W, which is `released`),
+  module on the RAK3312 core), the T-Deck, the three Heltec WiFi LoRa 32 boards, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag, the ThinkNode M3, the B&Q Station G2 and the LilyGo T-Beam Supreme are `untested`: they are released and the web flasher offers them (not yet the Heltec V3, V4 and V4-R8, the Station G2 or the T-Beam Supreme: it lacks their ESP32-S3 board checks, so use `cargo xtask` for those until then; the same goes for the T-Beam 1W, which is `released`),
   but the release notes and the flasher mark them "Untested" (not tested on hardware, or not soaked
   yet; expect bugs), to attract testers. The AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
   `bringup_nrf54_lr2021` dev image) is `unreleased`: its images are built, never released, until soaked.
   A new board gets a status in `Board::status` and in `em_web::BOARD_STATUS` (a test keeps the two
-  equal). The LR2021 carrier's Semtech PRAM patch (`em-radio/src/lr2021/pram.rs`) is under the Clear BSD licence, which grants no patent licence; that is accepted as a known limitation. Roles: `companion`, `repeater`, `room-server`, `sensor`,
+  equal), and a page in `em-web/src/board_page.rs`; an ESP32-S3 board also gets its USB and PSRAM entry in
+  `board_usb` (`em-web/src/lib.rs`). That is all the web flasher needs. The LR2021 carrier's Semtech PRAM patch (`em-radio/src/lr2021/pram.rs`) is under the Clear BSD licence, which grants no patent licence; that is accepted as a known limitation. Roles: `companion`, `repeater`, `room-server`, `sensor`,
   `kiss`, the uplink images `repeater-uplink` and `room-server-uplink` (ESP32-S3 boards only,
   feature `wifi`, about 1.1 MB; the same node role as `repeater` and `room-server`, so an OTA moves
   a node between them; released on the XIAO ESP32-S3 (`UPLINK_RELEASED` in
@@ -141,7 +153,7 @@ cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64
 cargo test --locked --manifest-path fw-nrf/tools/p256-vectors/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
 cargo test --locked -p embermesh --features handheld-pin,handheld-cli
-cargo test --locked -p em-app --features ble,ble-ota
+cargo test --locked -p em-app --features ble,ble-ota,lfs-cache
 python3 -I fw-nrf/tools/tests/test_tools.py
 cargo build --locked -p em-flashrules --target wasm32-unknown-unknown
 cargo xtask build all 2>&1 | tee /tmp/xtask.log; ! grep WARN /tmp/xtask.log
@@ -203,6 +215,9 @@ cargo clippy --locked --release --bin lilygo_tdeck_companion --features tdeck-ui
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-ota -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features ota-bench -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-apps -- -D warnings
+cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-bench -- -D warnings
+cargo clippy --locked --release --manifest-path ../em-lua/Cargo.toml --target xtensa-esp32s3-none-elf -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
 cargo build --locked --release
 ```
@@ -322,7 +337,7 @@ A mistake here can brick a board or flash someone else's.
   board can still be backed up, check the by-id serial is that board's, and once EmberMesh runs,
   use `cargo xtask restore --data-only` if its data needs putting back. Only EmberMesh packages
   go this way; foreign images still go through `flash --foreign`.
-- Bench features `dev-stats`, `fault-test`, `dmg-test`, `sd-bench`, `settings-probe` and `ota-bench`
+- Bench features `dev-stats`, `fault-test`, `dmg-test`, `sd-bench`, `settings-probe`, `ota-bench` and `lua-bench`
   of `fw-esp` never go into an image you flash to a node the user uses (`sd-bench` logs every T-Deck backup
   passphrase; it compiles only together with `ui-stress`; `settings-probe` changes the node's
   settings on a script, and only `cargo xtask build lilygo-tdeck companion --settings-probe` builds
@@ -331,13 +346,17 @@ A mistake here can brick a board or flash someone else's.
   upload window's code, and only `cargo xtask build lilygo-tdeck companion --ota-bench` builds it,
   as an `-ota-bench` image, never in `build all`, a release or a signed image; its hardware test is
   `fw-esp/tools/hil/tdeck-ota/tdeck-ota.sh`, which follows the WiFi env-file rules of "Observer
-  hardware tests" and uses throwaway OTA keys only). The same goes for `dmg-test` on nRF52840: only
+  hardware tests" and uses throwaway OTA keys only; `lua-bench` is the Lua bench:
+  its USB console opens built-in test apps, hostile ones among them, and only `cargo xtask build
+  lilygo-tdeck companion --lua-bench` builds it, as a `-lua-bench` image, never in `build all`, a
+  release or a signed image. The feature `lua-apps` itself stays out of the shipped image until users
+  can choose an app and its permissions; permissions come from the user, never from an app's files). The same goes for `dmg-test` on nRF52840: only
   `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
   `build all`), for the bench. The experimental `crypto-v2` companion is kept out the same way:
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112, LilyGo T-Deck, Heltec V3, V4 and V4-R8, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag, B&Q Station G2 and LilyGo T-Beam Supreme images are released, marked Untested (`Board::status`). Only
+- RAK3112, LilyGo T-Deck, Heltec V3, V4 and V4-R8, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3, B&Q Station G2 and LilyGo T-Beam Supreme images are released, marked Untested (`Board::status`). Only
   the AB Labs LR2021 carrier is unreleased: do not publish its images. The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
   feature `ui-stress`) never goes on a node the user uses. The T1000-E's `bringup_t1000e` image is
   dev only and never shipped. The T1000-E bootloader may not read its button (it expects the
@@ -370,7 +389,7 @@ reflash every node in the field.
   repo), built into the test image with `EM_OTA_PUBKEY=<its public key>`. Never test with the
   release key, and never put the release key on a bench.
 - `cargo xtask sign` refuses dev images (no key built in), bench images (`fault-test`,
-  `dev-stats`, `dmg-test`, `settings-probe`, `ota-bench`) and images built for another key. Do not work around this. A dev image accepts
+  `dev-stats`, `dmg-test`, `settings-probe`, `ota-bench`, `lua-bench`) and images built for another key. Do not work around this. A dev image accepts
   unsigned updates from anyone in range: never flash one to a node the user uses.
 - Release signing happens only in the Release workflow, in the protected `release` environment (the
   variable `EM_OTA_PUBKEY`, the secret `EM_OTA_SIGNING_KEY`). Do not move the secret elsewhere, add

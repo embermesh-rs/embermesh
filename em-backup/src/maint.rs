@@ -185,6 +185,7 @@ mod tests {
             "heltec-t114",
             "seeed-wio-tracker-l1",
             "rak-wismesh-tag",
+            "elecrow-thinknode-m3",
         ] {
             let c = check(&good(b), b, Some(SERIAL)).unwrap();
             assert_eq!(

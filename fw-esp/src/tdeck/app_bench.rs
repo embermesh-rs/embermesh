@@ -1,0 +1,313 @@
+//! Bench builds only (feature `lua-bench`, never in an image for use): `lua ...` lines on the USB
+//! console open the built-in test apps, stop them and report figures. None of them can send
+//! anything over the radio: the interpreter has no function for it.
+//!
+//! | line | does |
+//! |---|---|
+//! | `lua list` | the built-in apps |
+//! | `lua open <app> [KiB]` | opens one, as if the user had allowed it the screen |
+//! | `lua deny <app>` | opens one that may not have the screen |
+//! | `lua hold` | what holding the trackball for two seconds does: raises the same signal |
+//! | `lua kill <app or all> <n>` | `n` times: opens it and deletes its thread at a random moment without telling the app |
+//! | `lua key <character>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | an input event |
+//! | `lua stat` | memory, the arbiter's state and the stacks' lowest marks |
+//! | `lua reset` | forgets the lowest mark of the app's stack |
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::alloc::Layout;
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use em_lua::vm::Permissions;
+use em_ui::{InputEvent, Key, TouchPhase};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_time::Timer;
+use esp_alloc::MemoryCapability;
+use log::{info, warn};
+use meshcore::rng::Rng as _;
+
+use super::apps::{self, Closed, OpenRequest, Session, internal_free};
+use super::input::INPUT;
+
+/// A built-in app: its name, the start of its source, and what follows how often.
+struct Script {
+    name: &'static str,
+    text: &'static str,
+    /// Repeated before and after `text`, to make sources too deep to write down.
+    nested: Option<(&'static str, &'static str, usize)>,
+}
+
+macro_rules! scripts {
+    ($($name:literal),* $(,)?) => {
+        &[
+            $(Script {
+                name: $name,
+                text: include_str!(concat!("app_scripts/", $name, ".lua")),
+                nested: None,
+            },)*
+            deep("parsefn", "return function() ", " end"),
+            deep("parsebrackets", "return (", ")"),
+            deep("parsetable", "return {", "}"),
+            deep("parsecall", "return f(function() ", " end)"),
+            deep("parseblock", "do local x <const> = 1 ", " end"),
+        ]
+    };
+}
+
+/// A source that nests `open` until the parser refuses it.
+const fn deep(name: &'static str, open: &'static str, close: &'static str) -> Script {
+    Script {
+        name,
+        text: "",
+        nested: Some((open, close, 250)),
+    }
+}
+
+/// The built-in apps.
+const SCRIPTS: &[Script] = scripts![
+    "hello",
+    "quiet",
+    "error",
+    "loop",
+    "pcall",
+    "print",
+    "present",
+    "dots",
+    "timers",
+    "busytimer",
+    "handler",
+    "handlers",
+    "pattern",
+    "bigprint",
+    "callself",
+    "format",
+    "gsubs",
+    "leaves",
+    "unpack",
+    "sort",
+    "badsort",
+    "fullheap",
+    "collect",
+    "gc",
+    "spoof",
+];
+
+impl Script {
+    fn request(&self, block_kib: u16, fullscreen: bool) -> OpenRequest {
+        let mut text = String::new();
+        if let Some((open, close, n)) = self.nested {
+            // An expression after `return` nests without a second `return`.
+            let (first, more) = match open.strip_prefix("return ") {
+                Some(rest) if !rest.contains("function") => ("return ", rest),
+                _ => ("", open),
+            };
+            text.push_str(first);
+            for _ in 0..n {
+                text.push_str(more);
+            }
+            for _ in 0..n {
+                text.push_str(close);
+            }
+        } else {
+            text.push_str(self.text);
+        }
+        let mut name = heapless::String::new();
+        // The names above are short.
+        let _ = name.push_str(self.name);
+        OpenRequest {
+            name,
+            files: Vec::from([("main.lua".into(), text.into_bytes())]),
+            block_kib,
+            permissions: Permissions { fullscreen },
+        }
+    }
+}
+
+/// Where the keys went since the last `lua reset`: to the app, to the UI, to nobody. Only counted:
+/// a key is text.
+static KEYS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+fn count(to: usize, ev: &InputEvent) {
+    if matches!(ev, InputEvent::Key(_)) {
+        KEYS[to].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The app was sent this input.
+pub(super) fn to_app(ev: &InputEvent) {
+    count(0, ev);
+}
+
+/// The UI acted on this input.
+pub(super) fn to_ui(ev: &InputEvent) {
+    count(1, ev);
+}
+
+/// Nobody got this input.
+pub(super) fn dropped(events: impl IntoIterator<Item = InputEvent>) {
+    events.into_iter().for_each(|ev| count(2, &ev));
+}
+
+/// `lua kill`: which app (`None`: all in turn) and how often.
+static KILL: Signal<CriticalSectionRawMutex, (Option<usize>, u32)> = Signal::new();
+/// The least stack an app left since the last `lua reset`, bytes.
+static LEAST_LEFT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+fn external_free() -> usize {
+    esp_alloc::HEAP.free_caps(MemoryCapability::External.into())
+}
+
+/// Notes and logs an app's figures after it is closed.
+pub(super) fn note(closed: &Closed) {
+    let left = closed.stack_left.unwrap_or(usize::MAX);
+    let least = LEAST_LEFT.fetch_min(left, Ordering::Relaxed).min(left);
+    info!(
+        "bench: end {:?}, forced {}, stack left {left} (least {least}), internal {} external {}",
+        closed.end,
+        closed.forced,
+        internal_free(),
+        external_free()
+    );
+}
+
+/// The UI task's turn: does what `lua kill` asked for.
+pub(super) async fn turn() {
+    let Some((which, rounds)) = KILL.try_take() else {
+        return;
+    };
+    let before = (internal_free(), external_free());
+    let (mut done, mut ended, mut low, mut least) = (0, 0, usize::MAX, usize::MAX);
+    for i in 0..rounds {
+        let script = &SCRIPTS[which.unwrap_or(i as usize % SCRIPTS.len())];
+        let session = match Session::open(script.request(0, true)) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("bench: round {i} did not open: {e:?}");
+                break;
+            }
+        };
+        let mut random = [0; 2];
+        crate::RNG.rng().fill_bytes(&mut random);
+        Timer::after_micros(1_000 + u64::from(u16::from_le_bytes(random))).await;
+        let closed = session.kill();
+        done += 1;
+        ended += u32::from(!closed.forced);
+        least = least.min(closed.stack_left.unwrap_or(usize::MAX));
+        low = low.min(internal_free());
+    }
+    LEAST_LEFT.fetch_min(least, Ordering::Relaxed);
+    info!(
+        "bench: KILL END {done} of {rounds} threads deleted ({ended} had ended by themselves), internal and external free before {before:?} after {:?}, lowest internal {low}, least stack left {least}",
+        (internal_free(), external_free())
+    );
+}
+
+/// The largest block of internal memory, to 1 KiB (0: less).
+#[allow(unsafe_code)] // A heap probe, see the SAFETY comments.
+fn largest_internal() -> usize {
+    use core::alloc::GlobalAlloc as _;
+    let fits = |size: &usize| {
+        let Ok(layout) = Layout::from_size_align(*size, 16) else {
+            return false;
+        };
+        // SAFETY: the heap's own call with a layout that is not empty.
+        let p = unsafe { esp_alloc::HEAP.alloc_caps(MemoryCapability::Internal.into(), layout) };
+        if !p.is_null() {
+            // SAFETY: allocated just above with this layout, and not used.
+            unsafe { esp_alloc::HEAP.dealloc(p, layout) };
+        }
+        !p.is_null()
+    };
+    (1..=128)
+        .rev()
+        .map(|kib| kib * 1024)
+        .find(fits)
+        .unwrap_or(0)
+}
+
+/// A `lua ...` line without its `lua `; returns the reply.
+pub fn command(cmd: &str) -> heapless::String<240> {
+    let mut words = cmd.split_ascii_whitespace();
+    let (verb, a, b) = (words.next().unwrap_or(""), words.next(), words.next());
+    let number = |w: Option<&str>| w.and_then(|w| w.parse::<i32>().ok());
+    let script = || {
+        let i = SCRIPTS.iter().position(|s| Some(s.name) == a)?;
+        Some((i, &SCRIPTS[i]))
+    };
+    let mut r = heapless::String::new();
+    // What does not fit the reply is cut off.
+    let input = |ev: InputEvent| {
+        if INPUT.try_send(ev).is_ok() {
+            "OK"
+        } else {
+            "ERR input queue full"
+        }
+    };
+    let _ = match verb {
+        "list" => SCRIPTS.iter().try_for_each(|s| write!(r, "{} ", s.name)),
+        "open" | "deny" if script().is_some() => {
+            let kib = number(b).and_then(|n| u16::try_from(n).ok()).unwrap_or(0);
+            if let Some((_, s)) = script() {
+                apps::open(s.request(kib, verb == "open"));
+            }
+            r.write_str("OK")
+        }
+        "hold" => {
+            apps::hold();
+            r.write_str("OK")
+        }
+        "kill" if a == Some("all") || script().is_some() => {
+            let rounds = number(b).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
+            KILL.signal((script().map(|s| s.0), rounds));
+            apps::nudge();
+            r.write_str("OK (see the log)")
+        }
+        "key" => match a.and_then(|a| Key::from_keyboard_byte(*a.as_bytes().first()?)) {
+            Some(k) => r.write_str(input(InputEvent::Key(k))),
+            None => r.write_str("ERR lua key <character>"),
+        },
+        "click" => r.write_str(input(InputEvent::Click)),
+        "ball" => {
+            let step = |w| number(w).unwrap_or(0).clamp(-127, 127) as i8;
+            let (dx, dy) = (step(a), step(b));
+            r.write_str(input(InputEvent::Ball { dx, dy }))
+        }
+        "touch" => {
+            let at = |w, max| number(w).unwrap_or(0).clamp(0, max) as u16;
+            let (x, y) = (at(a, 319), at(b, 239));
+            for phase in [TouchPhase::Down, TouchPhase::Move, TouchPhase::Up] {
+                let _ = input(InputEvent::Touch { x, y, phase });
+            }
+            r.write_str("OK")
+        }
+        "reset" => {
+            LEAST_LEFT.store(usize::MAX, Ordering::Relaxed);
+            KEYS.iter().for_each(|k| k.store(0, Ordering::Relaxed));
+            r.write_str("OK")
+        }
+        "keys" => {
+            let [app, ui, nobody] = KEYS.each_ref().map(|k| k.load(Ordering::Relaxed));
+            write!(r, "keys: app {app} ui {ui} nobody {nobody}")
+        }
+        "stat" => {
+            let (gate, reserve) = apps::memory();
+            let (main_size, main_left) = crate::chip::sysmem::main_stack().unwrap_or((0, 0));
+            write!(
+                r,
+                "internal {} largest {} external {} gate {gate:?} reserve {reserve} app stack left at least {} main stack {main_size} left at least {main_left}",
+                internal_free(),
+                largest_internal(),
+                external_free(),
+                LEAST_LEFT.load(Ordering::Relaxed) as isize
+            )
+        }
+        _ => r.write_str(
+            "ERR lua: list, open, deny, hold, kill, key, click, ball, touch, keys, stat, reset",
+        ),
+    };
+    r
+}

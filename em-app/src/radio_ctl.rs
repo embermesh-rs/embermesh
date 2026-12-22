@@ -1,6 +1,7 @@
 //! `RadioCtlAdapter`: `embermesh::radio_ctl::RadioCtl` over `em_radio::RadioControl`.
 
 use em_radio::cad::CadConfig;
+use em_radio::lr2021::{FREQ_RANGE_HF_HZ, HF_POWER_DBM};
 use em_radio::timing::preamble_len_for_sf;
 use em_radio::{LoraChipKind, LoraHwCaps, RadioControl};
 use embermesh::effects::ModemConfig;
@@ -58,6 +59,17 @@ impl RadioCtlAdapter {
         dbm.max(lo).min(self.hw.max_power_dbm)
     }
 
+    /// `dbm` (already within the board's limits) limited to what the chip takes at `freq_hz`:
+    /// an LR2021's 2.4 GHz amplifier gives less, and its driver refuses a whole preset that asks
+    /// for more.
+    fn band_power(&self, dbm: i8, freq_hz: u32) -> i8 {
+        if self.hw.chip == LoraChipKind::Lr2021 && FREQ_RANGE_HF_HZ.contains(&freq_hz) {
+            dbm.min(HF_POWER_DBM.1)
+        } else {
+            dbm
+        }
+    }
+
     /// The driver's parameters for `cfg` at `dbm`.
     fn driver_config(cfg: &ModemConfig, dbm: i8) -> em_radio::ModemConfig {
         em_radio::ModemConfig {
@@ -93,34 +105,49 @@ fn to_hz(value: f32, scale: f64) -> u32 {
 
 impl RadioCtl for RadioCtlAdapter {
     fn set_modem(&mut self, cfg: ModemConfig) {
-        let dbm = self.clamp_power(self.power());
+        // The power asked for is kept: a later sub-GHz preset gets it back.
+        let power = self.clamp_power(self.power());
+        let dbm = self.band_power(power, to_hz(cfg.freq_mhz, 1e6));
         self.ctl.set_modem_config(Self::driver_config(&cfg, dbm));
-        self.power = Some(dbm);
+        self.power = Some(power);
         self.cur = Some((cfg, dbm));
     }
 
-    /// Sets the power; if no modem was set yet the radio is reconfigured with its current
-    /// parameters at the new power.
+    /// Sets the power; before any modem was set it is only remembered, for the first
+    /// `set_modem`: the radio has no parameters anyone asked for yet.
     fn set_tx_power(&mut self, dbm: i8) {
         let dbm = self.clamp_power(dbm);
         self.power = Some(dbm);
-        match self.cur.as_mut() {
-            Some((cfg, p)) => {
-                *p = dbm;
-                let cfg = *cfg;
-                self.ctl.set_modem_config(Self::driver_config(&cfg, dbm));
-            }
-            None => {
-                if let Some(mut running) = self.ctl.modem_config() {
-                    running.tx_power_dbm = dbm;
-                    self.ctl.set_modem_config(running);
-                }
-            }
+        if let Some((cfg, _)) = self.cur {
+            let dbm = self.band_power(dbm, to_hz(cfg.freq_mhz, 1e6));
+            self.cur = Some((cfg, dbm));
+            self.ctl.set_modem_config(Self::driver_config(&cfg, dbm));
         }
     }
 
     fn modem(&self) -> Option<(ModemConfig, i8)> {
         self.cur
+    }
+
+    fn active(&self) -> (Option<(ModemConfig, i8)>, TxGate) {
+        if self.ctl.in_force() {
+            return (self.cur, self.gate);
+        }
+        let running = self.ctl.running_config().map(|m| {
+            let cfg = ModemConfig {
+                freq_mhz: (f64::from(m.freq_hz) / 1e6) as f32,
+                bw_khz: m.bw_hz as f32 / 1e3,
+                sf: m.sf,
+                cr: m.cr,
+            };
+            (cfg, m.tx_power_dbm)
+        });
+        let gate = if self.gate.is_open() {
+            TxGate::NotApplied
+        } else {
+            self.gate
+        };
+        (running, gate)
     }
 
     /// Opens or closes the radio's transmit gate; logs each change.
@@ -286,7 +313,8 @@ mod tests {
     extern crate std;
 
     use super::*;
-    use crate::port_radio::testchip::{Rig, hw, rig};
+    use crate::port_radio::testchip::{FakeErr, Rig, hw, rig};
+    use embermesh::prefs::{RadioKind, radio_bw_valid, radio_freq_valid};
 
     fn mc(freq_mhz: f32, bw_khz: f32, sf: u8, cr: u8) -> ModemConfig {
         ModemConfig {
@@ -361,6 +389,73 @@ mod tests {
         assert_eq!(c.bw_hz, 100_000);
     }
 
+    /// The bandwidths the prefs accept on an LR1110 build are exactly the ones its driver has: a
+    /// preset the driver refuses would leave the previous one running with transmit open.
+    #[test]
+    fn lr1110_prefs_bandwidths_are_the_drivers() {
+        for khz in 0..=1000u16 {
+            let khz = f32::from(khz);
+            let driver = lora_bw_hz(khz).is_some_and(|hz| {
+                em_radio::lr1110::BANDWIDTHS
+                    .iter()
+                    .any(|&(have, _)| have == hz)
+            });
+            let prefs = radio_bw_valid(khz, 500.0, RadioKind::Lr1110);
+            assert_eq!(prefs, driver, "{khz} kHz");
+        }
+    }
+
+    /// The frequencies the prefs accept for each radio are exactly the ones its driver tunes to.
+    #[test]
+    fn prefs_frequencies_are_the_drivers() {
+        use em_radio::{lr1110, lr2021, sx126x};
+        for (radio, driver) in [
+            (RadioKind::Sx126x, &[sx126x::FREQ_RANGE_HZ][..]),
+            (RadioKind::Lr1110, &[lr1110::FREQ_RANGE_HZ][..]),
+            (
+                RadioKind::Lr2021,
+                &[lr2021::FREQ_RANGE_LF_HZ, lr2021::FREQ_RANGE_HF_HZ][..],
+            ),
+        ] {
+            let taken = |mhz: f32| driver.iter().any(|r| r.contains(&to_hz(mhz, 1e6)));
+            let same = |mhz: f32| {
+                assert_eq!(radio_freq_valid(mhz, radio), taken(mhz), "{radio:?} {mhz}");
+            };
+            assert_eq!(radio.freq_ranges().len(), driver.len(), "{radio:?}");
+            // Both sides of every end, to the neighbouring values an f32 holds.
+            for range in driver {
+                for hz in [*range.start(), *range.end()] {
+                    let end = (f64::from(hz) / 1e6) as f32;
+                    [end.next_down(), end, end.next_up()]
+                        .into_iter()
+                        .for_each(same);
+                }
+            }
+            (100..=2600u16).map(f32::from).for_each(same);
+        }
+    }
+
+    #[test]
+    fn an_lr2021_power_is_limited_on_2_4_ghz_only() {
+        let Rig { service, port, .. } = rig();
+        let mut lr = hw();
+        lr.chip = LoraChipKind::Lr2021;
+        let mut a = RadioCtlAdapter::new(port.control(), lr);
+        a.set_tx_power(22);
+        crate::port_radio::testchip::drive(service, async {
+            a.set_modem(mc(2400.0, 812.0, 7, 5));
+            assert_eq!(a.modem().unwrap().1, 12);
+            a.set_tx_power(20);
+            assert_eq!(a.modem().unwrap().1, 12);
+            a.set_tx_power(-9);
+            assert_eq!(a.modem().unwrap().1, -9);
+            a.set_tx_power(20);
+            // Back below 1 GHz the power asked for is in force again.
+            a.set_modem(mc(869.5, 62.5, 7, 5));
+            assert_eq!(a.modem().unwrap().1, 20);
+        });
+    }
+
     #[test]
     fn clamping() {
         let Rig { port, .. } = rig();
@@ -386,11 +481,11 @@ mod tests {
         let mut a = RadioCtlAdapter::new(port.control(), hw());
         assert_eq!(a.modem(), None);
         crate::port_radio::testchip::drive(service, async {
-            // The running config starts at the rig's default power 22 dBm.
+            // No power asked for: the rig's default, 22 dBm.
             a.set_modem(mc(869.5, 62.5, 9, 6));
-            fake.until("modem", |s| s.configs.len() == 2).await;
+            fake.until("modem", |s| s.configs.len() == 1).await;
             assert_eq!(
-                fake.st().configs[1],
+                fake.st().configs[0],
                 em_radio::ModemConfig {
                     freq_hz: 869_500_000,
                     bw_hz: 62_500,
@@ -405,24 +500,24 @@ mod tests {
 
             // Power changes re-send the modem at the new power, clamped.
             a.set_tx_power(100);
-            fake.until("power", |s| s.configs.len() == 3).await;
-            assert_eq!(fake.st().configs[2].tx_power_dbm, 22);
+            fake.until("power", |s| s.configs.len() == 2).await;
+            assert_eq!(fake.st().configs[1].tx_power_dbm, 22);
             a.set_tx_power(10);
-            fake.until("power", |s| s.configs.len() == 4).await;
-            assert_eq!(fake.st().configs[3].tx_power_dbm, 10);
+            fake.until("power", |s| s.configs.len() == 3).await;
+            assert_eq!(fake.st().configs[2].tx_power_dbm, 10);
             assert_eq!(a.modem().unwrap().1, 10);
 
             // A later set_modem keeps the power.
             a.set_modem(mc(915.0, 250.0, 7, 5));
-            fake.until("modem2", |s| s.configs.len() == 5).await;
-            assert_eq!(fake.st().configs[4].tx_power_dbm, 10);
-            assert_eq!(fake.st().configs[4].freq_hz, 915_000_000);
-            assert_eq!(fake.st().configs[4].preamble_len, 32);
+            fake.until("modem2", |s| s.configs.len() == 4).await;
+            assert_eq!(fake.st().configs[3].tx_power_dbm, 10);
+            assert_eq!(fake.st().configs[3].freq_hz, 915_000_000);
+            assert_eq!(fake.st().configs[3].preamble_len, 32);
         });
     }
 
     #[test]
-    fn power_before_any_modem_reconfigures_the_running_modem() {
+    fn power_before_any_modem_waits_for_the_first_modem() {
         let Rig {
             fake,
             service,
@@ -432,18 +527,57 @@ mod tests {
         let mut a = RadioCtlAdapter::new(port.control(), hw());
         crate::port_radio::testchip::drive(service, async {
             a.set_tx_power(5);
-            fake.until("power", |s| s.configs.len() == 2).await;
-            let c = fake.st().configs[1];
-            assert_eq!(
-                (c.tx_power_dbm, c.freq_hz),
-                (5, fake.st().configs[0].freq_hz)
-            );
-            // `modem()` stays unknown until a modem is set.
+            for _ in 0..50 {
+                embassy_futures::yield_now().await;
+            }
+            // Nobody asked for the parameters the port was built with.
+            assert!(fake.st().configs.is_empty());
             assert_eq!(a.modem(), None);
-            // The power asked for earlier applies to the first set_modem.
             a.set_modem(mc(869.5, 62.5, 8, 5));
-            fake.until("modem", |s| s.configs.len() == 3).await;
-            assert_eq!(fake.st().configs[2].tx_power_dbm, 5);
+            fake.until("modem", |s| s.configs.len() == 1).await;
+            assert_eq!(fake.st().configs[0].tx_power_dbm, 5);
+        });
+    }
+
+    /// `active` tells what the chip runs, `modem` what was asked for.
+    #[test]
+    fn active_is_what_the_chip_runs() {
+        let Rig {
+            fake,
+            service,
+            port,
+            ..
+        } = rig();
+        let mut a = RadioCtlAdapter::new(port.control(), hw());
+        let old = (mc(869.5, 62.5, 9, 6), 22);
+        let new = (mc(907.0, 250.0, 10, 5), 22);
+        // Before the service runs, nothing is on the air; a closed gate keeps its own reason.
+        a.set_modem(old.0);
+        assert_eq!(a.active(), (None, TxGate::Unconfigured));
+        a.set_tx_gate(TxGate::Open);
+        assert_eq!(a.active(), (None, TxGate::NotApplied));
+        crate::port_radio::testchip::drive(service, async {
+            fake.until("modem", |s| s.configs.len() == 1).await;
+            assert_eq!(a.active(), (Some(old), TxGate::Open));
+
+            // A chip fault: off the air.
+            fake.st().fault = Some(FakeErr::Fault);
+            a.set_modem(new.0);
+            // Not taken up yet: still on the old settings, and no longer allowed to send.
+            assert_eq!(a.active(), (Some(old), TxGate::NotApplied));
+            fake.until("tried", |s| s.configs.len() == 2).await;
+            assert_eq!(a.active(), (None, TxGate::NotApplied));
+            assert_eq!(a.modem(), Some(new));
+            assert_eq!(a.tx_gate(), TxGate::Open);
+
+            // Refused parameters: receiving on the old settings.
+            fake.st().fault = None;
+            a.set_modem(old.0);
+            fake.until("back", |s| s.configs.len() == 3).await;
+            fake.st().fault = Some(FakeErr::Refused);
+            a.set_modem(new.0);
+            fake.until("refused", |s| s.configs.len() == 5).await;
+            assert_eq!(a.active(), (Some(old), TxGate::NotApplied));
         });
     }
 

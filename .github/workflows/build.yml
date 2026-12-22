@@ -102,10 +102,10 @@ jobs:
       - name: Check the shipped images exist
         run: |
           set -euo pipefail
-          # Forty nRF52840 images (8 boards x 5 roles), the RAK3401 1 W pair, five nRF54L15 images;
+          # Forty-five nRF52840 images (9 boards x 5 roles), the RAK3401 1 W pair, five nRF54L15 images;
           # each nRF52840 image has its OTA package (-ota.zip) beside it.
           for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo seeed_sensecap_solar heltec_t114 \
-            seeed_wio_tracker_l1 rak_wismesh_tag; do
+            seeed_wio_tracker_l1 rak_wismesh_tag elecrow_thinknode_m3; do
             for role in repeater companion room_server sensor kiss; do
               for ext in .uf2 -ota.zip; do
                 f="fw-nrf/out/${board}_${role}${ext}"

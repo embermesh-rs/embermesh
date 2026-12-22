@@ -1,0 +1,19 @@
+[package]
+name = "em-lua"
+description = "Runs untrusted Lua apps: patched Lua 5.4 in C, its allocator, timers and drawing, behind a host interface that knows nothing of Lua (no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+# The C symbols (`emlua_*`, `lua_*`) can be in a program only once.
+links = "emlua"
+
+[dependencies]
+heapless = "0.9"
+
+[build-dependencies]
+# Compiles `vendor/lua` and `csrc` (as littlefs2-sys does its C).
+cc = "1"
+
+[lints]
+workspace = true

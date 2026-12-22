@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 WisBlock, Heltec Mesh Node T096, Seeed SenseCAP Solar Node P1, Heltec Mesh Node T114, Seeed Wio Tracker L1, RAK WisMesh Tag); nRF54L15 in progress"
+description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 WisBlock, Heltec Mesh Node T096, Seeed SenseCAP Solar Node P1, Heltec Mesh Node T114, Seeed Wio Tracker L1, RAK WisMesh Tag, Elecrow ThinkNode M3); nRF54L15 in progress"
 autobins = false
 
 # Separate firmware workspace: not a member of the embermesh workspace.
@@ -575,6 +575,59 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
+# The Elecrow ThinkNode M3 (untested on hardware): nRF52840, LR1110, no screen. cargo xtask builds
+# every node role with `lr1110`, and every node role but KISS with `gps`.
+[[bin]]
+name = "elecrow_thinknode_m3_companion"
+path = "src/bin/elecrow_thinknode_m3_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "lr1110", "gps"]
+
+[[bin]]
+name = "elecrow_thinknode_m3_repeater"
+path = "src/bin/elecrow_thinknode_m3_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "lr1110", "gps"]
+
+[[bin]]
+name = "elecrow_thinknode_m3_room_server"
+path = "src/bin/elecrow_thinknode_m3_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "lr1110", "gps"]
+
+[[bin]]
+name = "elecrow_thinknode_m3_sensor"
+path = "src/bin/elecrow_thinknode_m3_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "lr1110", "gps"]
+
+[[bin]]
+name = "elecrow_thinknode_m3_kiss"
+path = "src/bin/elecrow_thinknode_m3_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf52840", "lr1110"]
+
+# Tool images, not nodes: the backup and restore server and the wipe image for the ThinkNode M3
+# (no external flash).
+[[bin]]
+name = "elecrow_thinknode_m3_maint"
+path = "src/bin/elecrow_thinknode_m3_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "elecrow_thinknode_m3_wipe"
+path = "src/bin/elecrow_thinknode_m3_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
 # Dev only, not shipped: hardware bring-up.
 [[bin]]
 name = "bringup"
@@ -767,7 +820,7 @@ nrf54l15 = [
 # tasks cannot be generic, so the radio driver type (`chip::radio::BoardChip`) is chosen here, as
 # `epd` chooses the display. The board must declare `BoardSpec::lr2021`. nRF54L15 only for now.
 lr2021 = []
-# The radio is a Semtech LR1110 instead of an SX126x (the Seeed T1000-E). The board must declare
+# The radio is a Semtech LR1110 instead of an SX126x (the Seeed T1000-E and the Elecrow ThinkNode M3). The board must declare
 # `BoardSpec::lr1110`. nRF52840 only.
 lr1110 = []
 # nrf54l15 only: the companion also runs its protocol on the UART bridge. On in dev/HIL

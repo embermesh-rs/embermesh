@@ -11,6 +11,8 @@
 //! never written until [`Storage::format`] revives it. What the role does without files (a fresh
 //! identity kept in RAM) is the role's business.
 
+#[cfg(feature = "lfs-cache")]
+mod block_cache;
 pub mod device;
 mod superblock;
 pub mod volume;
@@ -24,6 +26,8 @@ use littlefs2::io::{Error as LfsError, SeekFrom};
 use littlefs2::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
+#[cfg(feature = "lfs-cache")]
+use block_cache::Memo;
 pub use device::{BlockDevice, FlashFault, NoExt, RAM_BLOCK_SIZE, RamBlockDevice};
 use volume::{Probe, Volume, store_error};
 
@@ -147,6 +151,27 @@ fn put<S: littlefs2::driver::Storage>(
     Ok(())
 }
 
+/// Whether `file` holds exactly `want`.
+#[cfg(feature = "lfs-cache")]
+fn holds<S: littlefs2::driver::Storage>(
+    file: &File<'_, '_, S>,
+    want: &[u8],
+) -> littlefs2::io::Result<bool> {
+    if file.len()? != want.len() {
+        return Ok(false);
+    }
+    let mut buf = [0u8; 64];
+    let mut same = true;
+    let mut rest = want;
+    while same && !rest.is_empty() {
+        let n = file.read(&mut buf)?;
+        same = n > 0 && rest.get(..n) == Some(&buf[..n]);
+        rest = rest.get(n..).unwrap_or_default();
+    }
+    buf.zeroize();
+    Ok(same)
+}
+
 /// Copies `old` to `new` with `patches` (ascending, not overlapping) laid over it. A piece that
 /// reaches past the end of `old` is refused.
 fn copy_patched<S: littlefs2::driver::Storage>(
@@ -244,6 +269,8 @@ impl Fill for Patched<'_, '_> {
 struct Slot<D: BlockDevice> {
     vol: Volume<D>,
     health: VolumeHealth,
+    #[cfg(feature = "lfs-cache")]
+    chunks: Memo<u32>,
 }
 
 impl<D: BlockDevice> Slot<D> {
@@ -269,10 +296,21 @@ impl<D: BlockDevice> Slot<D> {
         if let VolumeHealth::Degraded(why) = health {
             log::warn!("storage: volume degraded ({why:?}); reads miss and writes are discarded");
         }
-        Self { vol, health }
+        Self {
+            vol,
+            health,
+            #[cfg(feature = "lfs-cache")]
+            chunks: Memo::new(),
+        }
     }
 
     fn usable(&self) -> bool {
+        // A device without blocks (`NoExt`) holds no volume. Known at build time, so the image
+        // carries no second copy of the volume code for it.
+        #[cfg(feature = "lfs-cache")]
+        if D::BLOCK_COUNT == 0 {
+            return false;
+        }
         matches!(
             self.health,
             VolumeHealth::Mounted | VolumeHealth::FormattedBlank
@@ -500,6 +538,9 @@ impl<D: BlockDevice> Slot<D> {
         if !self.usable() {
             return Ok(None); // writes are discarded: nothing to run out of
         }
+        #[cfg(feature = "lfs-cache")]
+        let free = self.vol.free_blocks().map_err(store_error)?;
+        #[cfg(not(feature = "lfs-cache"))]
         let free = self
             .vol
             .with_fs(|fs| fs.available_blocks())
@@ -514,6 +555,9 @@ impl<D: BlockDevice> Slot<D> {
         if !self.usable() {
             return Err(StoreError::Io);
         }
+        #[cfg(feature = "lfs-cache")]
+        let (total, free) = (D::BLOCK_COUNT, self.vol.free_blocks().map_err(store_error)?);
+        #[cfg(not(feature = "lfs-cache"))]
         let (total, free) = self
             .vol
             .with_fs(|fs| Ok((fs.total_blocks(), fs.available_blocks()?)))
@@ -525,6 +569,49 @@ impl<D: BlockDevice> Slot<D> {
             used_kb: kb(total.saturating_sub(free)),
             total_kb: kb(total),
         })
+    }
+
+    /// Whether the file holds exactly `want`, in one mount.
+    #[cfg(feature = "lfs-cache")]
+    fn file_equals(&mut self, path: &str, want: &[u8]) -> bool {
+        let Ok(p) = lfs_path(path) else {
+            return false;
+        };
+        self.usable()
+            && self
+                .vol
+                .with_fs(|fs| fs.open_file_and_then(&p, |file| holds(file, want)))
+                .unwrap_or(false)
+    }
+
+    /// How many contact chunk files there are in a row from the first, in one mount, or none if
+    /// nothing changed the volume since the last time.
+    #[cfg(feature = "lfs-cache")]
+    fn contacts_chunk_count(&mut self) -> Result<u32, StoreError> {
+        if !self.usable() {
+            return Ok(0);
+        }
+        if let Some(n) = self.chunks.get(self.vol.cache()) {
+            return Ok(n);
+        }
+        let n = self
+            .vol
+            .with_fs(|fs| {
+                let mut n = 0;
+                while n < embermesh::datastore::CONTACT_CHUNKS_MAX {
+                    let p = PathBuf::try_from(contacts_chunk_path(n).as_str())
+                        .map_err(|_| LfsError::INVALID)?;
+                    match fs.metadata(&p) {
+                        Ok(_) => n += 1,
+                        Err(e) if e == LfsError::NO_SUCH_ENTRY => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(n)
+            })
+            .map_err(store_error)?;
+        self.chunks.set(self.vol.cache(), n);
+        Ok(n)
     }
 
     /// Wipes and formats (disk 2.1); a degraded volume is revived.
@@ -983,6 +1070,16 @@ impl<I: BlockDevice, E: BlockDevice> Storage for LfsStore<I, E> {
 
     async fn free_blocks(&mut self, path: &str) -> Result<Option<FreeBlocks>, StoreError> {
         on_slot!(self, path, s => s.free_blocks())
+    }
+
+    #[cfg(feature = "lfs-cache")]
+    async fn file_equals(&mut self, path: &str, want: &[u8]) -> Option<bool> {
+        Some(on_slot!(self, path, s => s.file_equals(path, want)))
+    }
+
+    #[cfg(feature = "lfs-cache")]
+    async fn contacts_chunk_count(&mut self) -> Result<Option<u32>, StoreError> {
+        on_slot!(self, paths::CONTACTS, s => s.contacts_chunk_count()).map(Some)
     }
 
     async fn remove(&mut self, path: &str) -> Result<(), StoreError> {

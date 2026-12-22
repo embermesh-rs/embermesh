@@ -49,6 +49,16 @@ sd = ["ui", "dep:em-sdstore", "zeroize/alloc"]
 # update controller behind a port. Only the T-Deck image enables it (through fw-esp's
 # `handheld-ota`).
 ble-ota = ["ble"]
+# A read cache of two 4 KiB blocks under littlefs, on the heap, kept across mounts
+# (`storage::block_cache`), and no second scan of a volume that nothing wrote to: without it a settings save holds the T-Deck's main thread for up to
+# 0.7 s in small flash reads. Only the T-Deck image enables it (through fw-esp's `tdeck-ui`); the
+# nRF boards have no RAM for it.
+lfs-cache = ["embermesh/one-mount-scans"]
+
+# Models the flash time of a save, which only the cache keeps short.
+[[test]]
+name = "prefs_save_flash_time"
+required-features = ["lfs-cache"]
 
 [dependencies]
 embermesh = { path = "../embermesh" }
