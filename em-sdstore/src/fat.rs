@@ -277,13 +277,19 @@ pub(crate) fn first_cluster<D: BlockDevice>(
 pub(crate) fn chain_len<D: BlockDevice>(dev: &D, g: &Geom, first: u32) -> Result<u32, D::Error> {
     let mut n = 0u32;
     let mut c = first;
+    // The FAT block last read: a chain mostly stays within one.
+    let mut cur: Option<(u32, Block)> = None;
     while g.valid_cluster(c) && n < g.cluster_count {
         let Some((blk, at)) = g.locate_in_fat(c) else {
             break;
         };
-        let b = read(dev, g.fat_start + blk)?;
+        let b = match cur.take() {
+            Some((have, b)) if have == blk => b,
+            _ => read(dev, g.fat_start + blk)?,
+        };
         n += 1;
         c = g.get(&b, at);
+        cur = Some((blk, b));
     }
     Ok(n)
 }

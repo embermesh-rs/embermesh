@@ -480,6 +480,21 @@ impl<D: BlockDevice> Io<D> {
             .map_err(|_| SdError::Card)
     }
 
+    /// The bytes of the open file `raw` (the entry `name` in the folder) that have clusters: its
+    /// size, or less if the card is damaged and the cluster chain ends early. A write past them
+    /// allocates, whatever the size in the directory says.
+    fn backed_len(&self, raw: RawFile, name: &[u8]) -> Result<u32, SdError> {
+        let len = self.len(raw)?;
+        let g = self.geom;
+        let first = self.first_cluster(self.dir, name)?;
+        let clusters = self
+            .vm
+            .device(|d| fat::chain_len(d, &g, first))
+            .map_err(|_| SdError::Card)?;
+        let backed = u64::from(clusters) * g.cluster_bytes();
+        Ok(u32::try_from(backed).map_or(len, |b| b.min(len)))
+    }
+
     /// Runs `f`, which may add an entry to the directory starting at `dir_first`, and charges
     /// any clusters the directory grew by to the free count.
     fn tracking_dir<T>(
@@ -1001,7 +1016,9 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             seg_no: last.seg_no,
             file_id: last.file_id,
             key: keys::file_key(&self.dek, last.file_id, last.seg_no),
-            len: self.io.len(raw)?,
+            // Not the size alone: on a damaged card a slot past the chain's end counts as growth,
+            // so the free count sees the cluster it takes.
+            len: self.io.backed_len(raw, &emb_name(last.file_id))?,
             append: last.committed,
             msgs: last.msgs,
         };
@@ -1425,7 +1442,9 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         Ok(())
     }
 
-    /// Whether the next record goes into a slot the open segment's file already has. Such an
+    /// Whether the next record goes into a slot the open segment's file already has, with a
+    /// cluster behind it (a file whose chain is shorter than its size, on a damaged card, counts
+    /// only as long as the chain was when the store opened it). Such an
     /// [`append`](Self::append) of one record writes one data block and nothing else: no cluster
     /// is allocated and neither the FAT nor a directory changes, so it may run between the steps
     /// of a free-space count ([`usage_step`](Self::usage_step)), which goes on and stays right.
