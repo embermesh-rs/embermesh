@@ -1254,6 +1254,7 @@ mod tests {
                     source: embermesh::datastore::PrefsSource::Defaults,
                     fault: None,
                     persisted: true,
+                    radio_refused: false,
                 },
             })
         }

@@ -19,7 +19,7 @@ same files in place.
 | Contacts (`contacts3`), channels (`channels2`) | On the XIAO nRF52840 these live on the external QSPI flash (`/ext`); EmberMesh uses it the same way. A single `contacts3` from ZephCore 1.19.0 or older becomes chunk files (`/contacts3.000` and up, as in ZephCore 1.19.1) on the first boot; ZephCore 1.19.1's own chunks are used as they are (see [Go back to ZephCore](#go-back-to-zephcore)) |
 | Each contact's last advert (`adv_blobs`) | Needed to share or export a contact |
 | Repeater, room server and sensor files (`repeater/*`) | Including the access list (`acl`) and regions |
-| The radio preset | A saved preset counts as configured, so an upgraded node keeps transmitting at once |
+| The radio preset | A saved preset counts as configured, so an upgraded node keeps transmitting at once. An [invalid one](differences.md#invalid-saved-radio-settings) keeps transmit off |
 
 A repeater, room server and sensor share one identity and one set of files, as in ZephCore.
 Reflashing a board from one of these roles to another keeps its identity, settings and access list.

@@ -814,6 +814,10 @@ where
 {
     type Error = Error<SPI::Error>;
 
+    fn is_config_refused(e: &Self::Error) -> bool {
+        matches!(e, Error::InvalidConfig(_))
+    }
+
     /// Reset pulse (a GPIO, not a bus write), then GetVersion only. Fails
     /// with [`Error::NotFound`] unless the answer window reports CMD_DATA
     /// and a defined, awake chip mode. Any firmware version is accepted

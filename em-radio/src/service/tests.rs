@@ -46,7 +46,11 @@ enum Mode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FakeErr;
+enum FakeErr {
+    Bus,
+    /// The configuration itself was refused.
+    Refused,
+}
 
 #[derive(Debug)]
 struct State {
@@ -60,6 +64,8 @@ struct State {
     dio1_broken: bool,
     probe_ok: bool,
     configure_ok: bool,
+    /// `configure` refuses this spreading factor as a bad parameter.
+    refused_sf: Option<u8>,
     start_rx_ok: bool,
     start_tx_ok: bool,
     frames: VecDeque<Result<(Vec<u8>, RxMeta), FakeErr>>,
@@ -112,6 +118,7 @@ impl Default for State {
             dio1_broken: false,
             probe_ok: true,
             configure_ok: true,
+            refused_sf: None,
             start_rx_ok: true,
             start_tx_ok: true,
             frames: VecDeque::new(),
@@ -182,7 +189,7 @@ impl LoRaChip for Fake {
         let mut st = self.st();
         st.calls.push("probe");
         if !st.probe_ok {
-            return Err(FakeErr);
+            return Err(FakeErr::Bus);
         }
         st.mode = Mode::Standby;
         Ok(ChipInfo {
@@ -198,17 +205,23 @@ impl LoRaChip for Fake {
         let mut st = self.st();
         st.calls.push("configure");
         st.mode = Mode::Standby;
+        if st.refused_sf == Some(cfg.sf) {
+            return Err(FakeErr::Refused);
+        }
         if !st.configure_ok {
-            return Err(FakeErr);
+            return Err(FakeErr::Bus);
         }
         st.configured = Some(*cfg);
         Ok(())
+    }
+    fn is_config_refused(e: &FakeErr) -> bool {
+        *e == FakeErr::Refused
     }
     async fn start_rx_continuous(&mut self) -> Result<(), FakeErr> {
         let mut st = self.st();
         st.calls.push("start_rx");
         if !st.start_rx_ok || st.configured.is_none() {
-            return Err(FakeErr);
+            return Err(FakeErr::Bus);
         }
         st.irq = Irq::empty();
         st.polled = st.polled_after_rx;
@@ -223,7 +236,7 @@ impl LoRaChip for Fake {
         let mut st = self.st();
         st.calls.push("start_dc");
         if !st.start_rx_ok || st.configured.is_none() {
-            return Err(FakeErr);
+            return Err(FakeErr::Bus);
         }
         st.dc_windows.push(*w);
         st.irq = Irq::empty();
@@ -255,7 +268,7 @@ impl LoRaChip for Fake {
         poll_fn(|_| {
             let st = self.st();
             if st.dio1_broken {
-                Poll::Ready(Err(FakeErr))
+                Poll::Ready(Err(FakeErr::Bus))
             } else if st.irq.is_empty() {
                 Poll::Pending
             } else {
@@ -299,9 +312,9 @@ impl LoRaChip for Fake {
     async fn read_rx(&mut self, buf: &mut [u8; 255]) -> Result<RxMeta, FakeErr> {
         let mut st = self.st();
         st.read_rx_calls += 1;
-        let (data, meta) = st.frames.pop_front().ok_or(FakeErr)??;
+        let (data, meta) = st.frames.pop_front().ok_or(FakeErr::Bus)??;
         if st.damaged {
-            return Err(FakeErr);
+            return Err(FakeErr::Bus);
         }
         buf[..data.len()].copy_from_slice(&data);
         Ok(meta)
@@ -309,7 +322,7 @@ impl LoRaChip for Fake {
     async fn read_rx_any(&mut self, buf: &mut [u8; 255]) -> Result<RxRead, FakeErr> {
         let mut st = self.st();
         st.read_any_calls += 1;
-        let (data, meta) = st.frames.pop_front().ok_or(FakeErr)??;
+        let (data, meta) = st.frames.pop_front().ok_or(FakeErr::Bus)??;
         buf[..data.len()].copy_from_slice(&data);
         Ok(if st.damaged {
             RxRead::Damaged(meta)
@@ -345,7 +358,7 @@ impl LoRaChip for Fake {
         let mut st = self.st();
         st.calls.push("start_tx");
         if !st.start_tx_ok {
-            return Err(FakeErr);
+            return Err(FakeErr::Bus);
         }
         st.tx_log.push(data.to_vec());
         st.irq = Irq::empty();
@@ -383,7 +396,11 @@ impl LoRaChip for Fake {
         let mut st = self.st();
         st.calls.push("recalibrate");
         st.mode = Mode::Standby;
-        if st.recal_ok { Ok(()) } else { Err(FakeErr) }
+        if st.recal_ok {
+            Ok(())
+        } else {
+            Err(FakeErr::Bus)
+        }
     }
     async fn sleep(&mut self) -> Result<(), FakeErr> {
         let mut st = self.st();
@@ -701,7 +718,7 @@ fn lbt_cad_busy_refuses() {
 #[test]
 fn lbt_cad_error_refuses() {
     let _c = clock();
-    let (_, port) = lbt_refused(|s| s.cad.push_back(Err(FakeErr)));
+    let (_, port) = lbt_refused(|s| s.cad.push_back(Err(FakeErr::Bus)));
     let cad = port.control().cad_status();
     assert_eq!((cad.runs, cad.busy, cad.errors), (1, 0, 1));
 }
@@ -769,7 +786,7 @@ fn chip_cad_then_tx_busy_refuses() {
 #[test]
 fn chip_cad_then_tx_error_refuses() {
     let _c = clock();
-    let (fake, port) = lbt_refused(|s| s.cad_tx.push_back(Err(FakeErr)));
+    let (fake, port) = lbt_refused(|s| s.cad_tx.push_back(Err(FakeErr::Bus)));
     assert_eq!(fake.count("cad"), 0);
     let cad = port.control().cad_status();
     assert_eq!((cad.runs, cad.busy, cad.errors), (1, 0, 1));
@@ -1116,7 +1133,7 @@ fn rx_bad_frame_counts_error() {
         until("ready", || port.is_radio_ready()).await;
         {
             let mut st = fake.st();
-            st.frames.push_back(Err(FakeErr));
+            st.frames.push_back(Err(FakeErr::Bus));
             st.irq |= Irq::RX_DONE | Irq::CRC_ERR;
         }
         until("error", || port.stats().recv_errors == 1).await;
@@ -2774,7 +2791,7 @@ fn probe_error_rearms_without_booking() {
         ..
     } = probe_rig(|s| {
         s.rssi = -112;
-        s.probe.push_back(Err(FakeErr));
+        s.probe.push_back(Err(FakeErr::Bus));
     });
     drive(service, async {
         until("ready", || port.is_radio_ready()).await;
@@ -3565,5 +3582,59 @@ fn a_requested_agc_reset_is_dropped_while_a_frame_arrives() {
         port.control().reset_agc();
         settle().await;
         assert_eq!(fake.count("agc_reset"), 0);
+    });
+}
+
+/// Refused parameters leave the old configuration receiving, with transmit off until a
+/// configuration asked for is applied (a `tempradio` return among them).
+#[test]
+fn a_refused_configuration_blocks_transmit_until_one_is_applied() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.refused_sf = Some(9));
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        port.control().set_modem_config(modem(9));
+        until("refused", || fake.count("configure") == 3).await;
+        settle().await;
+        assert_eq!(port.control().modem_config(), Some(modem(8)));
+        assert!(port.is_in_recv_mode());
+        assert_eq!(port.start_send_raw(&[1]), Err(TxStartError::Blocked));
+        assert_eq!(port.control().tx_blocked(), 1);
+        // Re-applying the old configuration by recovery is not what was asked for.
+        port.recover_rx_state();
+        until("recovered", || fake.count("configure") == 4).await;
+        settle().await;
+        assert_eq!(port.start_send_raw(&[1]), Err(TxStartError::Blocked));
+        port.control().set_modem_config(modem(8));
+        until("applied", || fake.count("configure") == 5).await;
+        settle().await;
+        assert_eq!(port.start_send_raw(&[1]), Ok(()));
+    });
+}
+
+/// A bus or chip fault is not a refusal: the old configuration stays and transmits.
+#[test]
+fn a_failed_configuration_does_not_block_transmit() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.st().configure_ok = false;
+        port.control().set_modem_config(modem(9));
+        until("tried", || fake.count("configure") == 3).await;
+        fake.st().configure_ok = true;
+        port.recover_rx_state();
+        until("ready again", || port.is_radio_ready()).await;
+        assert_eq!(port.start_send_raw(&[1]), Ok(()));
     });
 }

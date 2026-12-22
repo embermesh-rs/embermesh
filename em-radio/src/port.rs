@@ -336,6 +336,9 @@ pub struct RadioShared {
     /// The transmit gate: frames are accepted only while true. False until a role opens it
     /// ("no preset = no transmit"); receive is never gated.
     pub(crate) tx_open: AtomicBool,
+    /// The chip refused the last configuration asked for and runs an older one: nothing is
+    /// transmitted until a configuration asked for is applied. Counted with the gate's refusals.
+    pub(crate) cfg_refused: AtomicBool,
     /// Frames refused by the gate.
     pub(crate) tx_blocked: AtomicU32,
     /// Chip diagnostics, see `LoRaChip::rx_diag`.
@@ -412,6 +415,7 @@ impl RadioShared {
             recv_errors: AtomicU32::new(0),
             sent: AtomicU32::new(0),
             tx_open: AtomicBool::new(false),
+            cfg_refused: AtomicBool::new(false),
             tx_blocked: AtomicU32::new(0),
             pkt_status_retries: AtomicU32::new(0),
             rssi_zero: AtomicU32::new(0),
@@ -591,7 +595,7 @@ impl Radio for RadioPort {
         }
         // The single choke point of every transmission (adverts, floods, repeats, replies, KISS
         // data): a closed gate drops the frame. It is counted, never queued for later.
-        if !s.tx_open.load(Ordering::Acquire) {
+        if !s.tx_open.load(Ordering::Acquire) || s.cfg_refused.load(Ordering::Acquire) {
             s.tx_blocked.fetch_add(1, Ordering::Relaxed);
             return Err(TxStartError::Blocked);
         }
@@ -740,7 +744,8 @@ impl RadioControl {
     /// accepted by `start_send_raw` has been sent on the old configuration;
     /// RX is re-entered afterwards. If the chip
     /// rejects `cfg`, the previous configuration stays, which
-    /// [`modem_config`](Self::modem_config) then shows.
+    /// [`modem_config`](Self::modem_config) then shows. If it refused the parameters themselves,
+    /// `start_send_raw` answers [`TxStartError::Blocked`] until a later configuration is applied.
     pub fn set_modem_config(&self, cfg: ModemConfig) {
         self.shared.pending_modem.lock(|p| p.set(Some(cfg)));
         self.shared.request(Request::RECONFIGURE);

@@ -134,7 +134,14 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 /// bootloader, and a factory Tag reports `WisBlock-RAK4631-Board`: that id is accepted
 /// for the Tag, with a warning ([`shared_bootloader_warning`]). `WisMesh-Tag` is refused for every
 /// other board, and a RAK3401 id for the Tag.
-const NRF52_BOARDS: [&str; 11] = [
+///
+/// `elecrow-thinknode-m3`: the OTAFIX `thinknode_m3` build (and Meshtastic's list) reads Model
+/// `ELECROW ThinkNode-M3`, Board-ID `nRF52840-ThinkNode-M3-v1`. Both are matched as whole words
+/// ([`whole_ids`]): the M3's own, and a hard refusal for every other board. The sibling ThinkNode
+/// M1 and M6 ids (`nRF52840-ThinkNodeM1-v1`, `nRF52840-ThinkNodeM6-v1`) are refused for the M3.
+/// The stock Elecrow bootloader's drive is labelled `ELECROWBOOT`, but its Board-ID is not known,
+/// so it is not listed: it is an unknown id, as any other.
+const NRF52_BOARDS: [&str; 12] = [
     "xiao-nrf52840",
     "heltec-t1",
     "rak3401-1w",
@@ -146,6 +153,7 @@ const NRF52_BOARDS: [&str; 11] = [
     "heltec-t114",
     "seeed-wio-tracker-l1",
     "rak-wismesh-tag",
+    "elecrow-thinknode-m3",
 ];
 
 /// The words that put a Model or Board-ID in a board's family.
@@ -161,7 +169,7 @@ fn family_words(board: &str) -> &'static [&'static str] {
         "lilygo-techo" => &["techo", "t-echo", "t_echo", "lilygo"],
         // The RAK4631's bootloader, which a factory Tag has.
         "rak-wismesh-tag" => &["wisblock-rak4631-board"],
-        // The Wio Tracker L1 is named by its whole id only.
+        // The Wio Tracker L1 and the ThinkNode M3 are named by their whole ids only.
         _ => &[],
     }
 }
@@ -174,6 +182,7 @@ fn whole_ids(board: &str) -> &'static [&'static str] {
         "seeed-sensecap-solar" => &["nrf52840-seeedsensecapsolarp1-v1"],
         "seeed-wio-tracker-l1" => &["tracker l1"],
         "rak-wismesh-tag" => &["wismesh-tag", "wismesh tag"],
+        "elecrow-thinknode-m3" => &["nrf52840-thinknode-m3-v1", "thinknode-m3"],
         _ => &[],
     }
 }
@@ -215,6 +224,11 @@ fn sibling_words(board: &str) -> &'static [(&'static [&'static str], &'static st
             (&["t1000"], "seeed-t1000e"),
         ],
         "rak-wismesh-tag" => &[(&["rak3401"], "rak3401-1w")],
+        // Boards this tool does not support, so named for the message only.
+        "elecrow-thinknode-m3" => &[
+            (&["thinknodem1", "thinknode-m1"], "ThinkNode M1"),
+            (&["thinknodem6", "thinknode-m6"], "ThinkNode M6"),
+        ],
         _ => &[],
     }
 }
@@ -909,6 +923,58 @@ mod tests {
     }
 
     #[test]
+    fn the_thinknode_m3_is_named_by_its_own_id_only() {
+        let info = |model: &str, id: &str| BootInfo {
+            version: "UF2 Bootloader 0.9.2".into(),
+            model: model.into(),
+            board_id: id.into(),
+            softdevice: None,
+        };
+        const M3: &str = "elecrow-thinknode-m3";
+        let own = info("ELECROW ThinkNode-M3", "nRF52840-ThinkNode-M3-v1");
+        let model_only = info(&own.model, "");
+        let id_only = info("", &own.board_id);
+        for drive in [&own, &model_only, &id_only] {
+            assert!(check_boot_info(drive, M3).unwrap(), "{drive:?}");
+            for other in NRF52_BOARDS.into_iter().filter(|b| *b != M3) {
+                let e = check_boot_info(drive, other).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::OtherBoard, "{other}");
+                assert!(e.to_string().contains(M3), "{other}: {e}");
+            }
+        }
+        assert!(shared_bootloader_warning(M3, &own).is_none());
+        // The sibling ThinkNodes are refused, also when the other field names the M3.
+        for (model, id) in [
+            ("ELECROW ThinkNodeM1", "nRF52840-ThinkNodeM1-v1"),
+            ("ELECROW ThinkNodeM6", "nRF52840-ThinkNodeM6-v1"),
+            ("", "nRF52840-ThinkNodeM1-v1"),
+            ("ELECROW ThinkNodeM6", ""),
+            ("ELECROW ThinkNode-M3", "nRF52840-ThinkNodeM1-v1"),
+            ("ELECROW ThinkNodeM6", "nRF52840-ThinkNode-M3-v1"),
+        ] {
+            let e = check_boot_info(&info(model, id), M3).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{model} / {id}");
+        }
+        // Other boards' ids are refused for the M3.
+        for id in [
+            "WisBlock-RAK4631-Board",
+            "nRF52840-SeeedXiao-v1",
+            "HT-n5262",
+            "TRACKER L1",
+            "WisMesh-Tag",
+            "nRF52840-T1000-E-v1",
+        ] {
+            let e = check_boot_info(&info("", id), M3).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{id}");
+        }
+        // Whatever the stock bootloader says, and ids that only start like the M3's, are unknown.
+        for id in ["ELECROWBOOT", "nRF52840-ThinkNode-M3-v2", "ThinkNode-M30"] {
+            assert!(!check_boot_info(&info("", id), M3).unwrap(), "{id}");
+        }
+        assert_eq!(app_area(M3).unwrap(), app_area("rak4631").unwrap());
+    }
+
+    #[test]
     fn the_t114_is_named_by_its_whole_heltec_id() {
         let info = |model: &str, id: &str| BootInfo {
             version: "UF2 Bootloader 0.9.0".into(),
@@ -1054,6 +1120,7 @@ mod tests {
             ("heltec-t114", "HT-n5262"),
             ("seeed-wio-tracker-l1", "TRACKER L1"),
             ("rak-wismesh-tag", "WisMesh-Tag"),
+            ("elecrow-thinknode-m3", "nRF52840-ThinkNode-M3-v1"),
         ];
         for (own, id) in ids {
             let info = BootInfo {
@@ -1162,6 +1229,7 @@ mod tests {
             "heltec-t114",
             "seeed-wio-tracker-l1",
             "rak-wismesh-tag",
+            "elecrow-thinknode-m3",
         ] {
             assert_eq!(bond_from_current_uf2(b, &cur).unwrap(), bond);
         }

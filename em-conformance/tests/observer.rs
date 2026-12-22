@@ -30,6 +30,9 @@
 //!   clock is past that publishes no self-advert.
 //! * `IATA`: `set mqtt.iata` takes letters and digits only; the oracle stores anything, so its
 //!   topics and creds file are not compared until the next valid code.
+//! * `FREQ`: the board's SX1262 stops at 960 MHz, so `set freq` above it is refused where
+//!   ZephCore takes up to 1000 MHz (its prefs keep the oracle's value until the next accepted
+//!   one), and a saved frequency above it is replaced by the default preset at boot.
 //! * `HELP`: the banner lists TLS mode 2, the CA commands and `help brokers` (the extra
 //!   brokers' commands, which ZephCore does not have).
 //! * `CLIENT_ID`, `SNTP`: the client id (name plus key prefix) and the network time policy
@@ -495,6 +498,16 @@ fn check_published(
     }
 }
 
+/// The frequency of an oracle `freq=<MHz> MHz` reply that the board's radio lacks (`FREQ`).
+fn refused_freq(oracle_reply: &str) -> Option<f64> {
+    let mhz: f64 = oracle_reply
+        .strip_prefix("freq=")?
+        .strip_suffix(" MHz")?
+        .parse()
+        .ok()?;
+    (mhz > SX1262_MAX_MHZ).then_some(mhz)
+}
+
 // ---- packet_json.json, status_json.json ---------------------------------------------------------
 
 /// Cases the role cannot produce: a `len` that is not the raw length and packet types over 15.
@@ -692,7 +705,13 @@ fn status_publish(id: &str, inp: &Value, exp: &Value) {
         .to_string();
     let mut want = exp["published"].clone();
     for w in want.as_array_mut().unwrap() {
-        let j = s(&w["json"]).replace(&want_key, &key);
+        let mut j = s(&w["json"]).replace(&want_key, &key);
+        // FREQ: the role boots on the default preset instead of the saved one.
+        if f(&inp["freq"]) > SX1262_MAX_MHZ as f32 {
+            let at = j.find("\"radio\":\"").expect("radio") + 9;
+            let end = at + j[at..].find('"').expect("closing quote");
+            j.replace_range(at..end, "869.618,62.5,7,5");
+        }
         w["json"] = Value::String(j);
     }
     check_published(id, &want, &got, &name, None);
@@ -977,15 +996,25 @@ fn reply_of(line: &[u8], out: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// The highest frequency of the observer board's SX1262 (`FREQ`).
+const SX1262_MAX_MHZ: f64 = 960.0;
+
+/// `FREQ`: the `set freq` steps and saved presets the replay expects the role to refuse.
+const FREQ_CLI_REFUSALS: usize = 2;
+
 /// Parses `freq=%.9g bw=%.9g sf=%u cr=%u tx=%d mts=%u` and compares it with the role's prefs.
-fn check_prefs(id: &str, want: &str, p: &NodePrefs) {
+/// `held` is the frequency the role keeps while the oracle holds one it refused (`FREQ`).
+fn check_prefs(id: &str, want: &str, p: &NodePrefs, held: Option<f32>) {
     let kv: Vec<(&str, &str)> = want
         .split(' ')
         .map(|t| t.split_once('=').expect("key=value"))
         .collect();
     for (k, v) in kv {
         match k {
-            "freq" => assert_eq!(v.parse::<f32>().unwrap(), p.freq, "{id}: freq"),
+            "freq" => {
+                let want = held.unwrap_or_else(|| v.parse().unwrap());
+                assert_eq!(want, p.freq, "{id}: freq");
+            }
             "bw" => assert_eq!(v.parse::<f32>().unwrap(), p.bw, "{id}: bw"),
             "sf" => assert_eq!(v.parse::<u8>().unwrap(), p.sf, "{id}: sf"),
             "cr" => assert_eq!(v.parse::<u8>().unwrap(), p.cr, "{id}: cr"),
@@ -998,6 +1027,7 @@ fn check_prefs(id: &str, want: &str, p: &NodePrefs) {
 
 #[test]
 fn cli() {
+    let mut freq_refused = 0;
     for c in cases("cli.json") {
         let id = s(&c["id"]);
         let inp = &c["input"];
@@ -1038,6 +1068,7 @@ fn cli() {
         let mut tls2 = false;
         let mut timer_at = st.t_start.wrapping_add(STATUS_PERIOD_MS);
         let mut iata_bad = false;
+        let mut held_freq = None;
         let mut counters = [0u64; 5];
         for (k, (step, want)) in inp["steps"]
             .as_array()
@@ -1064,6 +1095,7 @@ fn cli() {
             let modem_before = o.radio.modem_sets;
             let mut saves = embermesh::effects::SaveMask::NONE;
             let mut compare_counts = true;
+            let freq_before = o.role.prefs().freq;
             if let Some(line) = step.get("cli") {
                 let line = s(line);
                 let (out, sv) = o.step(format!("{line}\r").as_bytes());
@@ -1095,6 +1127,13 @@ fn cli() {
                     assert_eq!(r, "ERR iata must be letters and digits", "{sid}");
                     iata_bad = true;
                     compare_counts = false;
+                } else if let Some(mhz) = refused_freq(want_reply) {
+                    // FREQ.
+                    let r = String::from_utf8(reply.unwrap()).unwrap();
+                    assert_eq!(r, "ERR freq must be 300-960 MHz", "{sid}: {mhz}");
+                    held_freq = Some(freq_before);
+                    freq_refused += 1;
+                    compare_counts = false;
                 } else if iata_bad && line == "get mqtt.iata" {
                     // IATA.
                 } else {
@@ -1118,6 +1157,9 @@ fn cli() {
                         want_reply,
                         "{sid}"
                     );
+                }
+                if want_reply.starts_with("freq=") && refused_freq(want_reply).is_none() {
+                    held_freq = None;
                 }
                 if line.starts_with("set name ") {
                     unnamed = false;
@@ -1178,7 +1220,7 @@ fn cli() {
                     "{sid}: radio reconfigures"
                 );
             }
-            check_prefs(&sid, s(&want["prefs"]), o.role.prefs());
+            check_prefs(&sid, s(&want["prefs"]), o.role.prefs(), held_freq);
             let mut name = o.name();
             if unnamed {
                 name = name.replace(&default_name, "");
@@ -1222,6 +1264,7 @@ fn cli() {
             check_published(&sid, want_pub, &got, &o.name(), unnamed_def);
         }
     }
+    assert_eq!(freq_refused, FREQ_CLI_REFUSALS, "FREQ refusals");
 }
 
 // ---- console.json -------------------------------------------------------------------------------

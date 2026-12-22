@@ -231,6 +231,7 @@ pub const BOARD_STATUS: &[(&str, &str)] = &[
     ("rak-wismesh-tag", "untested"),
     ("station-g2", "untested"),
     ("lilygo-tbeam-supreme", "untested"),
+    ("elecrow-thinknode-m3", "untested"),
 ];
 
 /// How a board's USB port reaches its chip, and what else the flasher may check about it.

@@ -104,6 +104,8 @@ struct Booted<Ro: Role + Persist<Store> + RoleInfo> {
     t: u32,
     /// Every store the steps asked to save since [`Booted::take_saved`].
     saved: SaveMask,
+    /// A save failed since this was last cleared.
+    save_failed: bool,
 }
 
 impl<Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>> Booted<Ro> {
@@ -114,7 +116,17 @@ impl<Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>> Booted<Ro> {
     /// Boots after `pre` set up the radio control double.
     fn boot_with(
         role: Ro,
+        store: Store,
+        pre: impl FnOnce(&mut crate::testkit::RecordingRadioCtl),
+    ) -> Self {
+        Self::boot_cfg(role, store, &cfg(), pre)
+    }
+
+    /// [`boot_with`](Self::boot_with) for a build other than the default.
+    fn boot_cfg(
+        role: Ro,
         mut store: Store,
+        cfg: &BootCfg,
         pre: impl FnOnce(&mut crate::testkit::RecordingRadioCtl),
     ) -> Self {
         let mut rig = Rig::new();
@@ -126,7 +138,7 @@ impl<Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>> Booted<Ro> {
             let mut sys = rig.sys();
             block_on(d.role_mut().boot_in_place(
                 &mut store,
-                &cfg(),
+                cfg,
                 &mut sys,
                 &mut TestCrypto(XorShiftRng(9)),
             ))
@@ -138,6 +150,7 @@ impl<Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>> Booted<Ro> {
             store,
             t: 0,
             saved: SaveMask::NONE,
+            save_failed: false,
         }
     }
 
@@ -157,7 +170,9 @@ impl<Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>> Booted<Ro> {
         self.saved |= step.save;
         if !step.save.is_empty() {
             let rep = block_on(perform(self.d.role_mut(), &step, &mut self.store));
-            assert!(rep.save.is_ok());
+            // Saves only fail where a test makes a write fail.
+            assert!(rep.save.is_ok() || self.store.fail_path.is_some());
+            self.save_failed |= rep.save.is_err();
         }
     }
 
@@ -848,4 +863,541 @@ fn a_mountable_volume_prints_no_storage_warning() {
     assert!(!n.rig.console.output_str().contains("storage cannot"));
     let n: Comp = Booted::boot(CompanionRole::<Rd, 24, 4>::blank(Rd::new()), Store::new());
     assert!(!n.rig.console.output_str().contains("storage cannot"));
+}
+
+/// A power cut at any point of the first boot, on a fresh volume or over a damaged
+/// `prefs.json`, must not leave a volume that transmits after the next boot.
+mod power_cut {
+    use super::*;
+    use crate::datastore::paths;
+
+    fn every_cut_stays_closed<Ro>(json: &str, make: impl Fn() -> Ro)
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        for damaged in [false, true] {
+            let seed = || {
+                let mut s = Store::new();
+                if damaged {
+                    s.put(json, b"not json").expect("seed");
+                }
+                s
+            };
+            let ops = Booted::boot(make(), seed()).store.ops;
+            for cut in 0..=ops {
+                let mut store = seed();
+                store.cut_at_op = Some(cut);
+                // A boot that fails outright leaves the volume as the cut did.
+                let mut rig = Rig::new();
+                let mut d = Box::new(Driver::new(make()));
+                let _ = block_on(d.role_mut().boot_in_place(
+                    &mut store,
+                    &cfg(),
+                    &mut rig.sys(),
+                    &mut TestCrypto(XorShiftRng(9)),
+                ));
+                store.cut_at_op = None;
+                let n = Booted::boot(make(), store);
+                assert_eq!(n.gate(), TxGate::Unconfigured, "{json} {damaged} {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_during_the_first_boot_leaves_transmit_off() {
+        every_cut_stays_closed(paths::SERVER_PREFS_JSON, || RepeaterRole::blank(Rd::new()));
+        every_cut_stays_closed(
+            paths::SERVER_PREFS_JSON,
+            || RoomServerRole::blank(Rd::new()),
+        );
+        every_cut_stays_closed(paths::SERVER_PREFS_JSON, || SensorRole::blank(Rd::new()));
+        every_cut_stays_closed(paths::COMPANION_PREFS_JSON, || {
+            CompanionRole::<Rd, 24, 4>::blank(Rd::new())
+        });
+    }
+}
+
+/// A saved preset the radio cannot use: the default one runs, and nothing is transmitted on it
+/// until a preset is set.
+mod refused_preset {
+    use super::*;
+    use crate::datastore::paths;
+    use crate::prefs::RadioKind;
+    use crate::storage::SliceSource;
+
+    fn lr1110_build() -> BuildDefaults {
+        BuildDefaults {
+            radio_kind: RadioKind::Lr1110,
+            ..BuildDefaults::default()
+        }
+    }
+
+    fn lr2021_cfg() -> BootCfg {
+        let mut c = cfg();
+        c.build.radio_kind = RadioKind::Lr2021;
+        c.cli_caps.build.radio_kind = RadioKind::Lr2021;
+        c
+    }
+
+    fn lr1110_cfg() -> BootCfg {
+        let mut c = cfg();
+        c.build = lr1110_build();
+        c.cli_caps.build = lr1110_build();
+        c
+    }
+
+    fn boot<Ro>(role: Ro, store: Store) -> Booted<Ro>
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        Booted::boot_cfg(role, store, &lr1110_cfg(), |_| {})
+    }
+
+    /// A saved preset: (frequency MHz, spreading factor, bandwidth kHz, coding rate).
+    type Preset = (f32, u8, f32, u8);
+
+    /// Invalid on every radio.
+    const BAD: [Preset; 7] = [
+        (0.0, 8, 62.5, 5),
+        (5000.0, 8, 62.5, 5),
+        (f32::NAN, 8, 62.5, 5),
+        (f32::INFINITY, 8, 62.5, 5),
+        (915.0, 0, 62.5, 5),
+        (915.0, 13, 62.5, 5),
+        (915.0, 8, 100.0, 5),
+    ];
+    /// Real on an LR2021, not on an SX126x or an LR1110.
+    const HIGH: [Preset; 2] = [(1000.0, 8, 62.5, 5), (2400.0, 8, 62.5, 5)];
+    /// Real on an SX126x, not on an LR1110.
+    const SLOW: Preset = (915.0, 8, 7.8, 5);
+
+    fn saved(kind: Kind, (freq, sf, bw, cr): Preset) -> NodePrefs {
+        let b = BuildDefaults::default();
+        let mut p = match kind {
+            Kind::Companion => NodePrefs::companion(&b),
+            Kind::Room => NodePrefs::room(&b),
+            Kind::Sensor => NodePrefs::sensor(&b),
+            Kind::Repeater => NodePrefs::repeater(&b),
+        };
+        (p.freq, p.sf, p.bw, p.cr) = (freq, sf, bw, cr);
+        p
+    }
+
+    /// A volume that already holds a `prefs.json` with the preset and no marker.
+    fn json_store(kind: Kind, preset: Preset) -> Store {
+        let b = BuildDefaults::default();
+        let mut s = Store::new();
+        let p = saved(kind, preset);
+        if kind == Kind::Companion {
+            block_on(CompanionStore::new(&mut s, b).save_prefs(&p)).expect("seed prefs");
+        } else {
+            block_on(ServerStore::new(&mut s, b).save_prefs(&p)).expect("seed prefs");
+        }
+        s
+    }
+
+    /// A volume that holds only the binary prefs file of older firmware, with the preset.
+    fn legacy_store(kind: Kind, (f, s_f, b_w, cr): Preset) -> Store {
+        // Offsets of freq, sf, cr and bw, and the path, per file format.
+        let (path, freq, sf, bw) = if kind == Kind::Companion {
+            (paths::COMPANION_PREFS_LEGACY, 56, 60, 64)
+        } else {
+            (paths::SERVER_PREFS_LEGACY, 72, 112, 116)
+        };
+        let mut bin = [0u8; 200];
+        // The node name follows the 4-byte airtime factor in both formats.
+        bin[4..10].copy_from_slice(b"Legacy");
+        bin[freq..freq + 4].copy_from_slice(&f.to_le_bytes());
+        bin[sf..sf + 2].copy_from_slice(&[s_f, cr]);
+        bin[bw..bw + 4].copy_from_slice(&b_w.to_le_bytes());
+        let mut s = Store::new();
+        block_on(s.write_atomic(path, &mut SliceSource::new(&bin))).expect("seed legacy");
+        s
+    }
+
+    fn stays_closed<Ro>(kind: Kind, make: impl Fn() -> Ro, cfg: &BootCfg, store: Store, what: &str)
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        let boot = |store| Booted::boot_cfg(make(), store, cfg, |_| {});
+        // The default preset runs, and nothing is transmitted on it.
+        let mut n = boot(store);
+        assert_eq!(n.gate(), TxGate::Unconfigured, "{kind:?} {what}");
+        assert!(n.warned(), "{kind:?} {what}");
+        assert!(n.file(kind.marker()), "{kind:?} {what}");
+        assert_eq!(n.say("get radio"), "> 869.618,62.5,7,5", "{kind:?} {what}");
+        assert_eq!(
+            n.say("advert"),
+            "Err - radio not configured",
+            "{kind:?} {what}"
+        );
+
+        // Another boot, and a setting saved in between, change nothing.
+        let mut n = boot(n.store);
+        assert_eq!(n.gate(), TxGate::Unconfigured, "{kind:?} {what}");
+        n.say("set name Other");
+        let mut n = boot(n.store);
+        assert_eq!(n.gate(), TxGate::Unconfigured, "{kind:?} {what}");
+
+        // Invalid values are refused, a good preset opens transmit after the reboot.
+        for bad in [
+            "set radio 0,62.5,7,5",
+            "set radio nan,62.5,7,5",
+            "set radio 915,62.5,13,5",
+            "set radio 915,62.5,264,5",
+            "set radio 915,62.5,7,261",
+            "set radio 915,100,7,5",
+            "set radio 1000,62.5,7,5",
+            "set freq 1000",
+            "tempradio 915,62.5,264,5,1",
+        ] {
+            // The recording console is small: keep it from filling up.
+            n.rig.console.output.clear();
+            assert!(n.say(bad).starts_with("Error"), "{kind:?} {bad}");
+        }
+        assert_eq!(n.gate(), TxGate::Unconfigured, "{kind:?} {what}");
+        assert!(n.file(kind.marker()), "{kind:?} {what}");
+        assert!(
+            n.say("set radio 910.525,62.5,7,5").starts_with("OK"),
+            "{kind:?} {what}"
+        );
+        let n = boot(n.store);
+        assert_eq!(n.rig.radio.modem_cfg, Some(SAVED), "{kind:?} {what}");
+        assert_eq!(n.gate(), TxGate::Open, "{kind:?} {what}");
+    }
+
+    /// [`stays_closed`] for every role, both file formats and each preset.
+    fn every_role_stays_closed(cfg: &BootCfg, presets: &[Preset]) {
+        for &preset in presets {
+            for (format, store) in [
+                ("json", json_store as fn(Kind, Preset) -> Store),
+                ("legacy", legacy_store),
+            ] {
+                let what = std::format!("{format} {preset:?}");
+                let store = |k| store(k, preset);
+                stays_closed(
+                    Kind::Repeater,
+                    || RepeaterRole::blank(Rd::new()),
+                    cfg,
+                    store(Kind::Repeater),
+                    &what,
+                );
+                stays_closed(
+                    Kind::Room,
+                    || RoomServerRole::blank(Rd::new()),
+                    cfg,
+                    store(Kind::Room),
+                    &what,
+                );
+                stays_closed(
+                    Kind::Sensor,
+                    || SensorRole::blank(Rd::new()),
+                    cfg,
+                    store(Kind::Sensor),
+                    &what,
+                );
+                stays_closed(
+                    Kind::Companion,
+                    || CompanionRole::<Rd, 24, 4>::blank(Rd::new()),
+                    cfg,
+                    store(Kind::Companion),
+                    &what,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_invalid_saved_preset_keeps_transmit_off_on_an_sx126x() {
+        every_role_stays_closed(&cfg(), &BAD);
+    }
+
+    #[test]
+    fn an_invalid_saved_preset_keeps_transmit_off_on_an_lr1110() {
+        every_role_stays_closed(&lr1110_cfg(), &BAD);
+        every_role_stays_closed(&lr1110_cfg(), &[SLOW]);
+    }
+
+    #[test]
+    fn a_saved_frequency_the_radio_lacks_keeps_transmit_off() {
+        every_role_stays_closed(&cfg(), &HIGH);
+        every_role_stays_closed(&lr1110_cfg(), &HIGH);
+        every_role_stays_closed(&lr2021_cfg(), &HIGH[..1]);
+    }
+
+    #[test]
+    fn an_lr2021_runs_a_saved_2400() {
+        for store in [json_store, legacy_store] {
+            let n = Booted::boot_cfg(
+                RepeaterRole::blank(Rd::new()),
+                store(Kind::Repeater, HIGH[1]),
+                &lr2021_cfg(),
+                |_| {},
+            );
+            assert_eq!(n.gate(), TxGate::Open);
+            assert_eq!(n.rig.radio.modem_cfg.map(|m| m.freq_mhz), Some(2400.0));
+        }
+    }
+
+    #[test]
+    fn an_lr1110_refuses_7k8_from_the_console() {
+        let mut n = boot(RepeaterRole::blank(Rd::new()), Store::new());
+        assert_eq!(
+            n.say("set radio 915,7.8,8,5"),
+            "Error: freq 150-2500, bw 10-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default"
+        );
+        assert_eq!(n.gate(), TxGate::Unconfigured);
+    }
+
+    /// The rest of an older server file survives, and no `prefs.json` with the default preset is
+    /// written at the boot that refuses the preset. A companion file is rejected as a whole,
+    /// except for a preset that is only wrong for this radio.
+    #[test]
+    fn a_refused_legacy_preset_writes_no_prefs_json() {
+        for preset in [SLOW, HIGH[0], BAD[0]] {
+            let mut n = boot(
+                CompanionRole::<Rd, 24, 4>::blank(Rd::new()),
+                legacy_store(Kind::Companion, preset),
+            );
+            // Presets that are only wrong for this radio keep the file's other settings.
+            assert_eq!(n.say("get name") == "> Legacy", preset != BAD[0]);
+            assert!(!n.file(paths::COMPANION_PREFS_JSON));
+            assert!(n.file(Kind::Companion.marker()));
+            let mut n = boot(
+                RepeaterRole::blank(Rd::new()),
+                legacy_store(Kind::Repeater, preset),
+            );
+            assert_eq!(n.say("get name"), "> Legacy");
+            assert!(!n.file(paths::SERVER_PREFS_JSON));
+            assert!(n.file(Kind::Repeater.marker()));
+        }
+    }
+
+    /// The coding rate is clamped to 5-8 on load, as ZephCore does: the preset still counts.
+    #[test]
+    fn a_saved_coding_rate_out_of_range_is_clamped() {
+        for (cr, want) in [(0, 5), (99, 8)] {
+            for store in [json_store, legacy_store] {
+                let n: Rep = Booted::boot(
+                    RepeaterRole::blank(Rd::new()),
+                    store(Kind::Repeater, (915.0, 8, 62.5, cr)),
+                );
+                assert_eq!(n.gate(), TxGate::Open);
+                assert_eq!(n.rig.radio.modem_cfg.map(|m| m.cr), Some(want));
+            }
+        }
+    }
+
+    #[test]
+    fn a_valid_saved_preset_runs_and_transmits() {
+        for preset in [SLOW, (915.0, 8, 62.5, 5)] {
+            for store in [json_store, legacy_store] {
+                let want = (preset.0, preset.2);
+                let n: Rep = Booted::boot(
+                    RepeaterRole::blank(Rd::new()),
+                    store(Kind::Repeater, preset),
+                );
+                assert_eq!(n.gate(), TxGate::Open);
+                let m = n.rig.radio.modem_cfg.expect("applied");
+                assert_eq!((m.freq_mhz, m.bw_khz), want);
+                let n: Comp = Booted::boot(
+                    CompanionRole::<Rd, 24, 4>::blank(Rd::new()),
+                    store(Kind::Companion, preset),
+                );
+                assert_eq!(n.gate(), TxGate::Open);
+                let m = n.rig.radio.modem_cfg.expect("applied");
+                assert_eq!((m.freq_mhz, m.bw_khz), want);
+            }
+        }
+    }
+}
+
+/// The marker could not be written at boot: nothing may put a `prefs.json` on flash without it,
+/// or the next boot would count the default preset as configured.
+mod marker_write_fails {
+    use super::*;
+    use crate::datastore::paths;
+
+    fn json_path(kind: Kind) -> &'static str {
+        match kind {
+            Kind::Companion => paths::COMPANION_PREFS_JSON,
+            _ => paths::SERVER_PREFS_JSON,
+        }
+    }
+
+    fn broken(kind: Kind) -> Store {
+        let mut s = Store::new();
+        s.fail_path = Some(kind.marker());
+        s
+    }
+
+    /// Two parts, so that each keeps fewer large volumes on the test's stack.
+    fn check<Ro>(kind: Kind, make: impl Fn() -> Ro)
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        saves_wait_for_the_marker(kind, &make);
+        an_unreadable_marker_closes_one_boot(kind, &make);
+        a_preset_saves_without_it(kind, &make);
+    }
+
+    fn saves_wait_for_the_marker<Ro>(kind: Kind, make: &impl Fn() -> Ro)
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        // A save is refused while the marker cannot be written.
+        let mut n = Booted::boot(make(), broken(kind));
+        assert!(
+            !n.file(kind.marker()) && !n.file(json_path(kind)),
+            "{kind:?}"
+        );
+        n.say("set name Other");
+        assert!(n.save_failed, "{kind:?}");
+        assert!(!n.file(json_path(kind)), "{kind:?}");
+        // Once it can, the save works, marker first, and the reboot stays off.
+        n.store.fail_path = None;
+        n.save_failed = false;
+        n.say("set name Third");
+        assert!(!n.save_failed, "{kind:?}");
+        assert!(n.file(kind.marker()) && n.file(json_path(kind)), "{kind:?}");
+        // With the marker on flash a save writes the prefs only.
+        let writes = n.store.writes;
+        n.say("set name Fourth");
+        assert_eq!(n.store.writes, writes + 1, "{kind:?}");
+        let mut n = n.reboot(make());
+        assert_eq!(n.gate(), TxGate::Unconfigured, "{kind:?}");
+        assert_eq!(n.say("get name"), "> Fourth", "{kind:?}");
+    }
+
+    /// A configured node whose marker cannot be looked up is off for that boot only: a save in
+    /// between must not write the marker.
+    fn an_unreadable_marker_closes_one_boot<Ro>(kind: Kind, make: &impl Fn() -> Ro)
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        // A volume from ZephCore: prefs with a preset, no marker.
+        let b = BuildDefaults::default();
+        let mut s = Store::new();
+        if kind == Kind::Companion {
+            block_on(CompanionStore::new(&mut s, b).save_prefs(&NodePrefs::companion(&b))).unwrap();
+        } else {
+            block_on(ServerStore::new(&mut s, b).save_prefs(&NodePrefs::repeater(&b))).unwrap();
+        }
+        s.fail_len = Some(kind.marker());
+        let mut n = Booted::boot(make(), s);
+        assert_eq!(n.gate(), TxGate::Unconfigured, "{kind:?}");
+        n.say("set name Other");
+        assert!(!n.save_failed && !n.file(kind.marker()), "{kind:?}");
+        n.store.fail_len = None;
+        let mut n = n.reboot(make());
+        assert_eq!(n.gate(), TxGate::Open, "{kind:?}");
+        assert_eq!(n.say("get name"), "> Other", "{kind:?}");
+    }
+
+    /// Setting a preset saves normally even if the marker never could be written.
+    fn a_preset_saves_without_it<Ro>(kind: Kind, make: &impl Fn() -> Ro)
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        let mut n = Booted::boot(make(), broken(kind));
+        assert!(n.say("set radio 910.525,62.5,7,5").starts_with("OK"));
+        assert!(!n.save_failed, "{kind:?}");
+        assert!(n.file(json_path(kind)), "{kind:?}");
+        let n = n.reboot(make());
+        assert_eq!(n.gate(), TxGate::Open, "{kind:?}");
+        assert_eq!(n.rig.radio.modem_cfg, Some(SAVED), "{kind:?}");
+    }
+
+    #[test]
+    fn repeater() {
+        check(Kind::Repeater, || RepeaterRole::blank(Rd::new()));
+    }
+
+    #[test]
+    fn room() {
+        check(Kind::Room, || RoomServerRole::blank(Rd::new()));
+    }
+
+    #[test]
+    fn sensor() {
+        check(Kind::Sensor, || SensorRole::blank(Rd::new()));
+    }
+
+    #[test]
+    fn companion() {
+        check(Kind::Companion, || {
+            CompanionRole::<Rd, 24, 4>::blank(Rd::new())
+        });
+    }
+}
+
+/// A companion in off-grid mode whose preset was refused keeps its off-grid frequency (to receive
+/// on), its repeat flag and its home frequency.
+mod refused_offgrid {
+    use super::*;
+    use crate::cli::offgrid::offgrid_active;
+
+    /// An off-grid node with home 915 MHz whose saved spreading factor is invalid.
+    fn store() -> Store {
+        let b = BuildDefaults::default();
+        let mut p = NodePrefs::companion(&b);
+        (p.freq, p.sf) = (869.495, 0);
+        (p.client_repeat, p.offgrid_home_freq) = (1, 915.0);
+        let mut s = Store::new();
+        block_on(CompanionStore::new(&mut s, b).save_prefs(&p)).expect("seed prefs");
+        s
+    }
+
+    fn role() -> CompanionRole<Rd, 24, 4> {
+        CompanionRole::blank(Rd::new())
+    }
+
+    fn state(n: &Comp) -> (u8, f32, f32) {
+        let p = n.d.role().prefs();
+        (p.client_repeat, p.offgrid_home_freq, p.freq)
+    }
+
+    /// Boots, saves a setting, boots again.
+    fn twice_booted() -> Comp {
+        let mut n: Comp = Booted::boot(role(), store());
+        assert_eq!(state(&n), (1, 915.0, 869.495));
+        assert!(offgrid_active(n.d.role().prefs()));
+        n.say("set name Other");
+        let n = n.reboot(role());
+        assert_eq!(state(&n), (1, 915.0, 869.495));
+        assert_eq!(n.gate(), TxGate::Unconfigured);
+        n
+    }
+
+    #[test]
+    fn off_returns_to_the_home_frequency() {
+        let mut n = twice_booted();
+        assert!(n.say("set repeat off").starts_with("OK"));
+        assert_eq!(state(&n), (0, 0.0, 915.0));
+        assert_eq!(n.gate(), TxGate::Unconfigured);
+    }
+
+    #[test]
+    fn on_then_off_returns_to_the_home_frequency() {
+        let mut n = twice_booted();
+        assert!(n.say("set repeat on").starts_with("OK"));
+        assert_eq!(state(&n), (1, 915.0, 869.495));
+        assert_eq!(n.gate(), TxGate::Unconfigured);
+        assert!(n.say("set repeat off").starts_with("OK"));
+        assert_eq!(state(&n), (0, 0.0, 915.0));
+    }
+
+    /// Setting a frequency follows its usual rules: the home frequency goes, and the flag stays
+    /// only on an off-grid frequency.
+    #[test]
+    fn a_new_preset_settles_the_flag() {
+        for (freq, repeat) in [("910.525", 0), ("869.495", 1)] {
+            let mut n = twice_booted();
+            let cmd = std::format!("set radio {freq},62.5,7,5");
+            assert!(n.say(&cmd).starts_with("OK"));
+            let n = n.reboot(role());
+            assert_eq!((state(&n).0, state(&n).1), (repeat, 0.0), "{freq}");
+            assert_eq!(n.gate(), TxGate::Open);
+        }
+    }
 }

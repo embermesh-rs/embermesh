@@ -144,6 +144,17 @@ pub fn radio_split<C: LoRaChip>(
     (service, RadioPort::new(shared))
 }
 
+/// What came of applying a configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Applied {
+    /// The chip runs it.
+    Yes,
+    /// The chip cannot do these parameters ([`LoRaChip::is_config_refused`]).
+    Refused,
+    /// A bus or chip fault.
+    Failed,
+}
+
 /// How far bring-up got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -281,7 +292,7 @@ impl<C: LoRaChip> RadioService<C> {
         }
         self.stage = Stage::Initialised;
         let cfg = self.cfg;
-        if self.apply(&cfg).await {
+        if self.apply(&cfg).await == Applied::Yes {
             self.enter_rx().await;
         }
     }
@@ -771,7 +782,11 @@ impl<C: LoRaChip> RadioService<C> {
             data[..t.len].copy_from_slice(&t.data[..t.len]);
             t.len
         });
-        if self.stage != Stage::Configured || len == 0 {
+        // The flag again: a frame accepted while the refused configuration was being applied.
+        if self.stage != Stage::Configured
+            || len == 0
+            || self.shared.cfg_refused.load(Ordering::Acquire)
+        {
             return self.finish(TxOutcome::Failed, false).await;
         }
 
@@ -893,9 +908,15 @@ impl<C: LoRaChip> RadioService<C> {
 
     /// Configure the chip; on success the configuration is published and the
     /// radio is ready. Leaves the chip in standby, out of RX.
-    async fn apply(&mut self, cfg: &ModemConfig) -> bool {
+    async fn apply(&mut self, cfg: &ModemConfig) -> Applied {
         let s = self.shared;
-        let ok = self.chip.configure(cfg).await.is_ok();
+        // The chip's error is reduced here: held across an await it costs code size.
+        let result = match self.chip.configure(cfg).await {
+            Ok(()) => Applied::Yes,
+            Err(e) if C::is_config_refused(&e) => Applied::Refused,
+            Err(_) => Applied::Failed,
+        };
+        let ok = result == Applied::Yes;
         if ok {
             self.cfg = *cfg;
             self.gate.set_modem(cfg);
@@ -908,7 +929,7 @@ impl<C: LoRaChip> RadioService<C> {
         s.image_cal
             .store(ok && self.chip.caps().image_cal_on_temp, Ordering::Release);
         s.ready.store(ok, Ordering::Release);
-        ok
+        result
     }
 
     /// Copy the chip's CAD base and clamps into the shadow; on a base change
@@ -949,9 +970,21 @@ impl<C: LoRaChip> RadioService<C> {
         self.shared.ready.store(false, Ordering::Release);
         self.leave_rx();
         let old = self.cfg;
-        // A rejected or half-applied configuration falls back to the old.
-        if self.apply(&new).await || self.apply(&old).await {
-            self.enter_rx().await;
+        // A rejected or half-applied configuration falls back to the old. If the parameters
+        // were refused, the old one is not what was asked for: no transmit on it.
+        for (cfg, asked) in [(new, true), (old, false)] {
+            let applied = self.apply(&cfg).await;
+            if asked && applied != Applied::Failed {
+                let refused = applied == Applied::Refused;
+                self.shared.cfg_refused.store(refused, Ordering::Release);
+                if refused {
+                    log::warn!("radio settings refused, transmit off");
+                }
+            }
+            if applied == Applied::Yes {
+                self.enter_rx().await;
+                return;
+            }
         }
     }
 
@@ -963,7 +996,7 @@ impl<C: LoRaChip> RadioService<C> {
         self.leave_rx();
         let _ = self.chip.standby().await;
         let cfg = self.cfg;
-        if self.apply(&cfg).await {
+        if self.apply(&cfg).await == Applied::Yes {
             self.enter_rx().await;
         }
     }

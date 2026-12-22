@@ -41,6 +41,7 @@ ESP32-S3; the RAK3112 ones too, marked Untested (see
 | Heltec Mesh Node T114 | nRF52840 | SX1262 (GPS on the header) | all five, headless (the screen stays off) | UF2. Untested on hardware: released, marked Untested |
 | Seeed Wio Tracker L1 (and L1 Pro; not the L1 1W) | nRF52840 | SX1262 (GPS: Quectel L76KB) | all five, headless (the screen stays off), with RAK1901 and RAK1906 sensor support on the Grove port | UF2. Untested on hardware: released, marked Untested |
 | RAK WisMesh Tag | nRF52840 | SX1262 (GPS: AT6558R) | all five | UF2. Untested on hardware: released, marked Untested |
+| Elecrow ThinkNode M3 | nRF52840 | LR1110 (with GPS) | all five (no screen) | UF2. Untested on hardware: released, marked Untested |
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five, the observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB (`espflash`) |
 | RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
@@ -73,6 +74,10 @@ The Seeed Wio Tracker L1 (`seeed-wio-tracker-l1`, alias `wio-l1`) and the RAK Wi
 is a different product, not supported, and its bootloader likely looks the same as the L1's. The
 WisMesh Tag's UF2 drive is labelled `RAK4631`, but it is not a RAK4631. See
 [docs/flashing.md](docs/flashing.md#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested).
+
+The Elecrow ThinkNode M3 (`elecrow-thinknode-m3`, alias `m3`) has no screen and an LR1110 radio.
+Its stock bootloader's identity is not known yet; see
+[docs/flashing.md](docs/flashing.md#elecrow-thinknode-m3-untested).
 
 The Heltec Mesh Node T096 images use the T1's screen UI (one button, no buzzer) and GPS. Its front
 end adds gain to the radio's setting: a new node starts at 9 dBm, and `set tx` stops at 22 dBm
