@@ -36,7 +36,7 @@ use crate::cli::util::{atof, atoi, c_str, write_fixed};
 pub(super) use crate::cli_console::is_secret_entry;
 use crate::effects::{RebootKind, SaveMask};
 use crate::link::Console;
-use crate::prefs::{cstr_bytes, radio_bw_valid};
+use crate::prefs::{cstr_bytes, radio_bw_valid, radio_freq_valid};
 use crate::role::{Slot, Sys};
 use crate::uplink::addon::{
     CA_ABORTED, CA_PASTE_ABORT, CLI_REPLY_MAX, CliOutcome, UplinkHook, check_ca_paste,
@@ -564,11 +564,11 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             (b"mqtt.iata", |c| &mut c.mqtt_iata, true, Reconnect::Mqtt),
         ];
         let build_bw_max = self.facts.build.as_ref().map_or(500.0, |b| b.bw_max_khz);
-        let bandwidths = self
+        let radio = self
             .facts
             .build
             .as_ref()
-            .map_or_else(Default::default, |b| b.radio_bandwidths);
+            .map_or_else(Default::default, |b| b.radio_kind);
         let p = &mut self.core.prefs;
         if let Some(val) = find_val(rest, b"name") {
             set_field(&mut p.node_name, val);
@@ -585,14 +585,21 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 f /= 1_000_000.0;
             }
             // What the prefs loader accepts back at boot.
-            if (300.0..=1000.0).contains(&f) {
+            if (300.0..=1000.0).contains(&f) && radio_freq_valid(f, radio) {
                 p.freq = f;
+                // A preset chosen: the prefs save needs no marker from here on.
+                self.radio_unset = false;
                 r.bytes(b"freq=");
                 let _ = write_fixed(r, f64::from(f), 3);
                 r.bytes(b" MHz");
                 self.radio_changed(sys);
             } else {
-                r.bytes(b"ERR freq must be 300-1000 MHz");
+                if (300.0..=1000.0).contains(&f) {
+                    // In the command's range, above what this radio has.
+                    r.bytes(b"ERR freq must be 300-960 MHz");
+                } else {
+                    r.bytes(b"ERR freq must be 300-1000 MHz");
+                }
             }
         } else if let Some(val) = find_val(rest, b"sf") {
             let sf = atoi(val);
@@ -609,7 +616,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 .ok()
                 .and_then(|i| BW_TABLE.get(i).copied())
                 .unwrap_or_else(|| atof(val) as f32);
-            if radio_bw_valid(bw, build_bw_max, bandwidths) {
+            if radio_bw_valid(bw, build_bw_max, radio) {
                 p.bw = bw;
                 r.bytes(b"bw=");
                 let _ = write_fixed(r, f64::from(bw), 2);

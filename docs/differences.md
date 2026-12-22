@@ -43,7 +43,8 @@ illegal where you are, so it listens but does not transmit.
   warns, and the T1 screen shows "TX off". Receiving stays on.
 - `get radio.active` shows what the radio runs, `tx_enabled` and `tx_blocked`. `get radio` shows
   the saved preset, which can differ until you reboot.
-- A node upgraded in place from ZephCore already has a preset, so it keeps transmitting.
+- A node upgraded in place from ZephCore already has a preset, so it keeps transmitting, unless
+  that preset is [invalid](#invalid-saved-radio-settings).
 - A KISS modem has no stored preset. The host must send `SET_RADIO` after every boot, or `DATA`
   frames get `TX_DONE 0`.
 
@@ -365,14 +366,48 @@ The LR1110 (Seeed T1000-E, Elecrow ThinkNode M3) has LoRa bandwidths from 10.4 t
 - `set radio` and `tempradio` reply with their usual error, which says `bw 10-500` on these boards
   (`7-500` elsewhere).
 - The app's radio setting gets the illegal-argument error, and the KISS modem refuses `SET_RADIO`.
-- A saved preset with 7.8 kHz (a `prefs.json` or an older binary prefs file, for example from a node
-  that ran other firmware) is replaced by the default preset, and **transmit stays off**, as on a
-  fresh node, until you set a preset (`set radio`, `set freq`, or the app). The node receives on the
-  default preset meanwhile. Its TX power goes back to the default too; its other settings are kept.
+- A saved preset with 7.8 kHz (for example from a node that ran other firmware) is an
+  [invalid saved radio setting](#invalid-saved-radio-settings). From an older binary companion file
+  the node's other settings are still read.
 
-Any other implausible saved radio setting is handled as before, as in ZephCore: the default preset
-replaces it and transmit stays on, on a node that had been configured. The exception is the older
-companion binary file, which is rejected as a whole, leaving transmit off.
+## Radio frequency ranges
+
+ZephCore accepts 150-2500 MHz on every board. EmberMesh accepts only what the board's radio can
+tune to: 150-960 MHz on an SX126x or LR1110, and also 1900-2500 MHz on an LR2021. Without that, the
+radio would stay on another preset than the one asked for.
+
+- Every setter and the prefs loader check this: `set radio`, `set freq`, `tempradio`, the app's
+  radio setting, the KISS `SET_RADIO` and the observer's `set freq` (300-960 MHz here).
+- The error replies are unchanged, except for a frequency within 150-2500 MHz that the radio
+  lacks: they then name the true range (`150-960`, or `150-960 or 1900-2500` on an LR2021).
+- On 2.4 GHz an LR2021 sends with at most 12 dBm. A higher TX power setting is kept and applies
+  again below 1 GHz.
+- If the radio driver still refuses a preset, transmit stops until one is applied.
+- A remembered off-grid home frequency that the radio lacks is forgotten.
+
+## Invalid saved radio settings
+
+A saved preset is invalid when its frequency is outside the [radio's range](#radio-frequency-ranges)
+or is not a finite number, its spreading factor is outside 5-12, or its bandwidth is not a LoRa
+bandwidth of the board's radio.
+ZephCore replaces such a preset with the default one and transmits on it (and lets a NaN frequency
+pass). EmberMesh replaces it too, a NaN frequency included, but **transmit stays off**, as on a
+fresh node, until you set a preset (`set radio`, `set freq`, or the app). This applies on every
+board and role, to `prefs.json` and to older binary prefs files. The node receives on the default
+preset meanwhile, and stays off across reboots and other settings changes. Its TX power goes back to
+the default too. Its other settings are kept, except from an older binary companion file: that one is
+rejected as a whole (it is then another format, or corrupt), as in ZephCore, apart from the 7.8 kHz
+case above and a frequency within 150-2500 MHz that only this radio lacks.
+
+A companion also keeps its off-grid repeat setting and the home frequency while no preset is set.
+The record that no preset is set is written before any settings file: if the flash refuses it,
+settings are not saved until it succeeds, unless you set a preset.
+
+The coding rate is not part of this: as in ZephCore, one outside 5-8 is clamped to the nearest end
+on load, and the node transmits.
+
+`set radio` and `tempradio` also refuse a spreading factor or coding rate too large for a byte
+(`264`), which ZephCore reads as the value modulo 256.
 
 ## Over-the-air updates
 

@@ -8,6 +8,8 @@
 //! ZephCore reads some defaults from Kconfig; those are collected in [`BuildDefaults`], whose
 //! [`Default`] is the XIAO nRF52840 build (`SOC_SERIES_NRF52`, no external PA, no light sleep).
 
+use core::ops::RangeInclusive;
+
 pub mod json;
 pub mod legacy;
 
@@ -40,9 +42,10 @@ pub const CAD_CEILING_DEFAULT_S: u8 = 15;
 /// (`ZC_AIRTIME_FACTOR_MAX`).
 pub const AIRTIME_FACTOR_MAX: f32 = 9.0;
 
-/// Which LoRa bandwidths the build's radio has (see [`radio_bw_valid`]).
+/// The build's radio: which frequencies ([`radio_freq_valid`]) and LoRa bandwidths
+/// ([`radio_bw_valid`]) it has.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RadioBandwidths {
+pub enum RadioKind {
     /// An SX126x: 7.81 to 500 kHz.
     #[default]
     Sx126x,
@@ -52,6 +55,32 @@ pub enum RadioBandwidths {
     Lr2021,
 }
 
+impl RadioKind {
+    /// The carrier ranges its driver takes, MHz.
+    pub const fn freq_ranges(self) -> &'static [RangeInclusive<f32>] {
+        match self {
+            Self::Sx126x | Self::Lr1110 => &[150.0..=960.0],
+            Self::Lr2021 => &[150.0..=960.0, 1900.0..=2500.0],
+        }
+    }
+
+    /// [`freq_ranges`](Self::freq_ranges) as the replies name them.
+    pub const fn freq_range_str(self) -> &'static str {
+        match self {
+            Self::Sx126x | Self::Lr1110 => "150-960",
+            Self::Lr2021 => "150-960 or 1900-2500",
+        }
+    }
+}
+
+/// Whether this build's radio can tune to `mhz`. A NaN is refused.
+///
+/// Every setter and the loader use it: a frequency the driver refuses would leave the radio on
+/// another preset than the one asked for.
+pub fn radio_freq_valid(mhz: f32, radio: RadioKind) -> bool {
+    radio.freq_ranges().iter().any(|r| r.contains(&mhz))
+}
+
 /// Whether `khz` is a LoRa bandwidth this build's radio has (ZephCore `zcRadioBwValid`).
 ///
 /// LoRa bandwidths are a fixed set, named by their whole-kHz part as ZephCore's radio adapter
@@ -59,14 +88,14 @@ pub enum RadioBandwidths {
 /// or one the radio lacks, is refused by every setter and the loader instead of running as
 /// something else. `bw_max_khz` is the build's `ZC_RADIO_BW_MAX_KHZ`; `radio` is the radio's
 /// bandwidth set. A NaN is refused.
-pub fn radio_bw_valid(khz: f32, bw_max_khz: f32, radio: RadioBandwidths) -> bool {
+pub fn radio_bw_valid(khz: f32, bw_max_khz: f32, radio: RadioKind) -> bool {
     if !(khz >= RADIO_BW_MIN_KHZ && khz <= bw_max_khz) {
         return false;
     }
     let floor = match radio {
-        RadioBandwidths::Sx126x => 7,
-        RadioBandwidths::Lr1110 => 10,
-        RadioBandwidths::Lr2021 => 31,
+        RadioKind::Sx126x => 7,
+        RadioKind::Lr1110 => 10,
+        RadioKind::Lr2021 => 31,
     };
     // Truncated to whole kHz, as ZephCore's `(unsigned)khz`; in range, so it fits.
     let whole = khz as u32;
@@ -75,7 +104,7 @@ pub fn radio_bw_valid(khz: f32, bw_max_khz: f32, radio: RadioBandwidths) -> bool
     }
     match whole {
         7 | 10 | 15 | 20 | 31 | 41 | 62 | 125 | 250 | 500 => true,
-        200 | 203 | 400 | 406 | 800 | 812 | 1000 => radio == RadioBandwidths::Lr2021,
+        200 | 203 | 400 | 406 | 800 | 812 | 1000 => radio == RadioKind::Lr2021,
         _ => false,
     }
 }
@@ -182,8 +211,8 @@ pub struct BuildDefaults {
     pub repeater_gps_interval_sec: u32,
     /// `ZC_RADIO_BW_MAX_KHZ`: 500, or 1000 on LR2021 builds.
     pub bw_max_khz: f32,
-    /// The bandwidth set of the board's radio.
-    pub radio_bandwidths: RadioBandwidths,
+    /// The board's radio.
+    pub radio_kind: RadioKind,
 }
 
 impl Default for BuildDefaults {
@@ -199,7 +228,7 @@ impl Default for BuildDefaults {
             gps_poll_interval_sec: 300,
             repeater_gps_interval_sec: 172_800,
             bw_max_khz: 500.0,
-            radio_bandwidths: RadioBandwidths::Sx126x,
+            radio_kind: RadioKind::Sx126x,
         }
     }
 }
@@ -514,23 +543,14 @@ pub fn clamp_gps_interval(sec: u32) -> u32 {
     }
 }
 
-/// The radio plausibility test, written with the same comparisons as ZephCore so a NaN
-/// frequency passes (every comparison against NaN is false) exactly as it does there. The
-/// bandwidth must be a LoRa bandwidth of the build's radio ([`radio_bw_valid`]), which refuses
-/// a NaN.
+/// The radio plausibility test (ZephCore `saneRadio`): a preset some radio could run. The
+/// bandwidth must be a LoRa bandwidth of the build's radio ([`radio_bw_valid`]). A NaN frequency
+/// or bandwidth is out of range; ZephCore lets a NaN frequency pass. Whether this build's radio
+/// has the frequency is [`NodePrefs::radio_implausible`]'s further test.
 pub fn radio_out_of_range(freq: f32, sf: u8, bw: f32, build: &BuildDefaults) -> bool {
-    freq < RADIO_FREQ_MIN_MHZ
-        || freq > RADIO_FREQ_MAX_MHZ
+    !(RADIO_FREQ_MIN_MHZ..=RADIO_FREQ_MAX_MHZ).contains(&freq)
         || !(5..=12).contains(&sf)
-        || !radio_bw_valid(bw, build.bw_max_khz, build.radio_bandwidths)
-}
-
-/// Whether `bw` is a bandwidth an SX126x has but this build's LR1110 lacks (7.8 kHz): a preset
-/// that was right on other hardware or firmware and cannot run here.
-fn lr1110_lacks_bw(bw: f32, build: &BuildDefaults) -> bool {
-    build.radio_bandwidths == RadioBandwidths::Lr1110
-        && !radio_bw_valid(bw, build.bw_max_khz, RadioBandwidths::Lr1110)
-        && radio_bw_valid(bw, build.bw_max_khz, RadioBandwidths::Sx126x)
+        || !radio_bw_valid(bw, build.bw_max_khz, build.radio_kind)
 }
 
 impl NodePrefs {
@@ -851,23 +871,24 @@ impl NodePrefs {
     /// True when freq, sf or bw is outside the accepted radio ranges (`saneRadio`).
     pub fn radio_implausible(&self, build: &BuildDefaults) -> bool {
         radio_out_of_range(self.freq, self.sf, self.bw, build)
+            || !radio_freq_valid(self.freq, build.radio_kind)
     }
 
     /// Replaces an implausible radio preset by the defaults (`saneRadio`).
     ///
-    /// Returns true when the replaced preset had a bandwidth that only this radio lacks (7.8 kHz
-    /// on an LR1110). The default preset is then not one the user chose, so the caller must
-    /// keep transmit off (see [`crate::tx_guard`]).
+    /// Returns true when the preset was replaced. The default preset is then not one the user
+    /// chose, so the caller must keep transmit off (see [`crate::tx_guard`]). The coding rate
+    /// does not count: [`sanitize`](Self::sanitize) clamps it, as ZephCore does.
     pub fn fix_radio(&mut self, build: &BuildDefaults) -> bool {
-        let lacks = lr1110_lacks_bw(self.bw, build);
-        if self.radio_implausible(build) {
+        let replace = self.radio_implausible(build);
+        if replace {
             self.freq = DEFAULT_FREQ_MHZ;
             self.bw = DEFAULT_BANDWIDTH_KHZ;
             self.sf = DEFAULT_SPREADING_FACTOR;
             self.cr = DEFAULT_CODING_RATE;
             self.tx_power_dbm = build.tx_power_dbm;
         }
-        lacks
+        replace
     }
 
     /// `auto_shutdown_upgrade`: a stored 3300 mV without the marker is the old default.
@@ -927,12 +948,10 @@ impl NodePrefs {
         );
         self.rx_delay_base = sane_float32(self.rx_delay_base, 0.0, 3600.0, 0.0);
         self.adc_multiplier = sane_float32(self.adc_multiplier, 0.0, 30000.0, 0.0);
-        self.offgrid_home_freq = sane_float32(
-            self.offgrid_home_freq,
-            RADIO_FREQ_MIN_MHZ,
-            RADIO_FREQ_MAX_MHZ,
-            0.0,
-        );
+        // Turning off-grid repeat off retunes to it unasked, so it must be one the radio has.
+        if !radio_freq_valid(self.offgrid_home_freq, build.radio_kind) {
+            self.offgrid_home_freq = 0.0;
+        }
         self.backoff_multiplier = sane_float32(self.backoff_multiplier, 0.0, 2.0, 0.2);
         self.node_lat = sane_float64(self.node_lat, -90.0, 90.0, 0.0);
         self.node_lon = sane_float64(self.node_lon, -180.0, 180.0, 0.0);
@@ -1069,7 +1088,7 @@ mod bw_tests {
         for ok in [
             7.8, 7.81, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125.0, 250.0, 500.0,
         ] {
-            assert!(radio_bw_valid(ok, 500.0, RadioBandwidths::Sx126x), "{ok}");
+            assert!(radio_bw_valid(ok, 500.0, RadioKind::Sx126x), "{ok}");
         }
         for bad in [
             0.0,
@@ -1083,58 +1102,101 @@ mod bw_tests {
             1000.0,
             f32::NAN,
         ] {
-            assert!(
-                !radio_bw_valid(bad, 500.0, RadioBandwidths::Sx126x),
-                "{bad}"
-            );
+            assert!(!radio_bw_valid(bad, 500.0, RadioKind::Sx126x), "{bad}");
         }
         // The wide set needs the LR2021's set, not just a wider range.
-        assert!(!radio_bw_valid(203.0, 1000.0, RadioBandwidths::Sx126x));
+        assert!(!radio_bw_valid(203.0, 1000.0, RadioKind::Sx126x));
         // LR2021: 31.25 kHz and up, plus the wide set.
         for ok in [
             31.25, 62.5, 125.0, 200.0, 203.0, 406.0, 500.0, 812.0, 1000.0,
         ] {
-            assert!(radio_bw_valid(ok, 1000.0, RadioBandwidths::Lr2021), "{ok}");
+            assert!(radio_bw_valid(ok, 1000.0, RadioKind::Lr2021), "{ok}");
         }
         for bad in [7.8, 10.4, 20.8, 300.0, 1001.0] {
-            assert!(
-                !radio_bw_valid(bad, 1000.0, RadioBandwidths::Lr2021),
-                "{bad}"
-            );
+            assert!(!radio_bw_valid(bad, 1000.0, RadioKind::Lr2021), "{bad}");
         }
         // An LR2021 whose driver lacks the wide bandwidths (max 500) refuses them by range.
-        assert!(!radio_bw_valid(812.0, 500.0, RadioBandwidths::Lr2021));
+        assert!(!radio_bw_valid(812.0, 500.0, RadioKind::Lr2021));
     }
 
     #[test]
     fn the_lr1110_has_no_7_8_khz() {
         for bad in [7.0, 7.8, 7.81, 9.9, 203.0, 1000.0] {
-            assert!(
-                !radio_bw_valid(bad, 500.0, RadioBandwidths::Lr1110),
-                "{bad}"
-            );
+            assert!(!radio_bw_valid(bad, 500.0, RadioKind::Lr1110), "{bad}");
         }
         for ok in [10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125.0, 250.0, 500.0] {
-            assert!(radio_bw_valid(ok, 500.0, RadioBandwidths::Lr1110), "{ok}");
+            assert!(radio_bw_valid(ok, 500.0, RadioKind::Lr1110), "{ok}");
         }
-        // Only a preset that another radio could run is flagged: any other implausible one is
-        // replaced as before.
-        let b = BuildDefaults {
-            radio_bandwidths: RadioBandwidths::Lr1110,
-            ..BuildDefaults::default()
-        };
-        for (bw, flagged) in [
-            (7.8, true),
-            (62.5, false),
-            (100.0, false),
-            (f32::NAN, false),
-        ] {
+    }
+
+    #[test]
+    fn each_radio_has_its_own_frequency_ranges() {
+        use RadioKind::{Lr1110, Lr2021, Sx126x};
+        for radio in [Sx126x, Lr1110, Lr2021] {
+            for ok in [150.0, 869.618, 960.0] {
+                assert!(radio_freq_valid(ok, radio), "{radio:?} {ok}");
+            }
+            for bad in [149.99, 960.001, 1000.0, 1899.999, 2500.001, f32::NAN] {
+                assert!(!radio_freq_valid(bad, radio), "{radio:?} {bad}");
+            }
+            for hf in [1900.0, 2400.0, 2500.0] {
+                assert_eq!(radio_freq_valid(hf, radio), radio == Lr2021, "{radio:?}");
+            }
+        }
+    }
+
+    /// Turning off-grid repeat off retunes to the remembered home frequency without asking, so
+    /// one the radio lacks is forgotten on load.
+    #[test]
+    fn a_home_frequency_the_radio_lacks_is_forgotten() {
+        let b = BuildDefaults::default();
+        for (home, kept) in [(915.0, 915.0), (1000.0, 0.0), (2400.0, 0.0)] {
             let mut p = NodePrefs::companion(&b);
-            p.freq = 915.0;
-            p.bw = bw;
-            assert_eq!(p.fix_radio(&b), flagged, "{bw}");
+            p.offgrid_home_freq = home;
+            p.sanitize(&b);
+            assert_eq!(p.offgrid_home_freq, kept, "{home}");
         }
-        // An SX126x takes 7.8 kHz and flags nothing.
+    }
+
+    #[test]
+    fn a_replaced_preset_is_reported_on_every_radio() {
+        for radio in [RadioKind::Sx126x, RadioKind::Lr1110] {
+            let b = BuildDefaults {
+                radio_kind: radio,
+                ..BuildDefaults::default()
+            };
+            for (freq, sf, bw) in [
+                (0.0, 8, 62.5),
+                (5000.0, 8, 62.5),
+                (f32::NAN, 8, 62.5),
+                (f32::INFINITY, 8, 62.5),
+                (f32::NEG_INFINITY, 8, 62.5),
+                (915.0, 0, 62.5),
+                (915.0, 13, 62.5),
+                (915.0, 8, 100.0),
+                (915.0, 8, f32::NAN),
+            ] {
+                let mut p = NodePrefs::companion(&b);
+                (p.freq, p.sf, p.bw) = (freq, sf, bw);
+                assert!(p.fix_radio(&b), "{radio:?} {freq} {sf} {bw}");
+                assert_eq!(
+                    (p.freq, p.sf, p.bw),
+                    (
+                        DEFAULT_FREQ_MHZ,
+                        DEFAULT_SPREADING_FACTOR,
+                        DEFAULT_BANDWIDTH_KHZ
+                    )
+                );
+            }
+            // The range's ends and a good preset are left alone.
+            for freq in [RADIO_FREQ_MIN_MHZ, 915.0, 960.0] {
+                let mut p = NodePrefs::companion(&b);
+                p.freq = freq;
+                assert!(!p.fix_radio(&b), "{radio:?} {freq}");
+                assert_eq!(p.freq, freq);
+            }
+        }
+        // 7.8 kHz is replaced only where the radio lacks it.
         let b = BuildDefaults::default();
         let mut p = NodePrefs::companion(&b);
         (p.freq, p.bw) = (915.0, 7.8);

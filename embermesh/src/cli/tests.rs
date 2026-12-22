@@ -2037,7 +2037,7 @@ fn tempradio() {
         eq(&mut m, bad, err);
     }
     m.caps.build.bw_max_khz = 1000.0;
-    m.caps.build.radio_bandwidths = crate::prefs::RadioBandwidths::Lr2021;
+    m.caps.build.radio_kind = crate::prefs::RadioKind::Lr2021;
     eq(
         &mut m,
         "tempradio 2445,812,8,5,5",
@@ -2072,7 +2072,7 @@ fn an_lr1110_refuses_7_8_khz() {
         "OK - temp params for 5 mins",
     );
     let mut m = Mock::repeater();
-    m.caps.build.radio_bandwidths = crate::prefs::RadioBandwidths::Lr1110;
+    m.caps.build.radio_kind = crate::prefs::RadioKind::Lr1110;
     let before = (m.prefs.freq, m.prefs.bw);
     let (reply, fx) = run(&mut m, "set radio 915,7.8,8,5", 0);
     assert_eq!(
@@ -2088,6 +2088,58 @@ fn an_lr1110_refuses_7_8_khz() {
     assert!(fx.radio_reconfigure.is_none());
     assert_eq!((m.prefs.freq, m.prefs.bw), before);
     assert!(say(&mut m, "set radio 915,10.4,8,5").starts_with("OK"));
+}
+
+/// A frequency the radio lacks gets the usual error with the radio's own range; a value refused
+/// for anything else keeps ZephCore's text.
+#[test]
+fn a_frequency_the_radio_lacks_is_refused() {
+    let tail = "(a LoRa bandwidth), sf 5-12, cr 5-8";
+    let mut m = Mock::repeater();
+    let before = m.prefs.freq;
+    for (cmd, want) in [
+        (
+            "set radio 1000,62.5,7,5",
+            std::format!("Error: freq 150-960, bw 7-500 {tail}, or default"),
+        ),
+        (
+            "tempradio 2400,62.5,7,5,5",
+            std::format!("Error: freq 150-960, bw 7-500 {tail}, timeout 1-35000"),
+        ),
+        (
+            "set freq 1000",
+            "Error: range 150-960 MHz, or default".into(),
+        ),
+        (
+            "set radio 1000,62.5,13,5",
+            std::format!("Error: freq 150-2500, bw 7-500 {tail}, or default"),
+        ),
+        (
+            "set freq 2501",
+            "Error: range 150-2500 MHz, or default".into(),
+        ),
+    ] {
+        let (reply, fx) = run(&mut m, cmd, 0);
+        assert_eq!(reply, want, "{cmd}");
+        assert!(fx.radio_reconfigure.is_none(), "{cmd}");
+        assert_eq!(m.prefs.freq, before, "{cmd}");
+    }
+    assert!(say(&mut m, "set freq 960").starts_with("OK"));
+
+    m.caps.build.radio_kind = crate::prefs::RadioKind::Lr2021;
+    m.caps.build.bw_max_khz = 1000.0;
+    eq(
+        &mut m,
+        "set radio 1000,62.5,7,5",
+        "Error: freq 150-960 or 1900-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
+    );
+    eq(
+        &mut m,
+        "set freq 1000",
+        "Error: range 150-960 or 1900-2500 MHz, or default",
+    );
+    assert!(say(&mut m, "set radio 2400,812,7,5").starts_with("OK"));
+    assert!(say(&mut m, "set freq 2450").starts_with("OK"));
 }
 
 // ---- Identity and naming ----------------------------------------------------------------------------

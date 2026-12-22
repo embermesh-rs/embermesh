@@ -1159,8 +1159,6 @@ mod tests {
             916.575,
             918.25,
             923.2,
-            2400.0,
-            2450.12,
         ];
         let bws = [
             7.8_f32, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125.0, 250.0, 500.0,
@@ -1179,6 +1177,18 @@ mod tests {
                     q.bw
                 );
             }
+        }
+        // The 2.4 GHz ones, on the radio that has them.
+        let b = BuildDefaults {
+            radio_kind: crate::prefs::RadioKind::Lr2021,
+            ..build()
+        };
+        for f in [2400.0_f32, 2450.12] {
+            let mut p = sample();
+            (p.freq, p.bw) = (f, 62.5);
+            let mut q = companion_defaults();
+            companion_from_json(&mut q, companion_text(&p).as_bytes(), &b).unwrap();
+            assert_eq!((q.freq, q.bw), (f, 62.5));
         }
     }
 

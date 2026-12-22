@@ -1265,7 +1265,7 @@ fn set_radio_params_refuses_7_8_khz_on_an_lr1110() {
     assert_eq!(Node::new(15).one(&f), [RESP_CODE_OK]);
 
     let build = BuildDefaults {
-        radio_bandwidths: crate::prefs::RadioBandwidths::Lr1110,
+        radio_kind: crate::prefs::RadioKind::Lr1110,
         ..BuildDefaults::default()
     };
     let (mut n, _) = Node::boot_with(16, configured_store(), 0, &cfg_with(build));
@@ -1278,6 +1278,36 @@ fn set_radio_params_refuses_7_8_khz_on_an_lr1110() {
     assert_eq!(n.rig.radio.modem_cfg, modem);
     f[5..9].copy_from_slice(&10_400u32.to_le_bytes());
     assert_eq!(n.one(&f), [RESP_CODE_OK]);
+}
+
+#[test]
+fn set_radio_params_refuses_a_frequency_the_radio_lacks() {
+    let lr2021 = BuildDefaults {
+        radio_kind: crate::prefs::RadioKind::Lr2021,
+        ..BuildDefaults::default()
+    };
+    for (build, khz, ok) in [
+        (BuildDefaults::default(), 960_000, true),
+        (BuildDefaults::default(), 1_000_000, false),
+        (BuildDefaults::default(), 2_400_000, false),
+        (lr2021, 1_000_000, false),
+        (lr2021, 2_400_000, true),
+    ] {
+        let (mut n, _) = Node::boot_with(16, configured_store(), 0, &cfg_with(build));
+        n.rig.link.connect();
+        n.step();
+        let before = (n.role.prefs().freq, n.rig.radio.modem_cfg);
+        let mut f = vec![CMD_SET_RADIO_PARAMS];
+        f.extend_from_slice(&u32::to_le_bytes(khz));
+        f.extend_from_slice(&62_500u32.to_le_bytes());
+        f.extend_from_slice(&[8, 5]);
+        if ok {
+            assert_eq!(n.one(&f), [RESP_CODE_OK], "{khz}");
+        } else {
+            assert_eq!(n.one(&f), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG], "{khz}");
+            assert_eq!((n.role.prefs().freq, n.rig.radio.modem_cfg), before);
+        }
+    }
 }
 
 #[test]

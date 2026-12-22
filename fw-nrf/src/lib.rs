@@ -78,7 +78,7 @@ use embermesh::cli::{CliCaps, DfuSupport, Role as CliRole};
 use embermesh::clock::WallClock;
 use embermesh::effects::RebootKind;
 use embermesh::link::CompanionLink;
-use embermesh::prefs::{BuildDefaults, NodePrefs, RadioBandwidths};
+use embermesh::prefs::{BuildDefaults, NodePrefs, RadioKind};
 use embermesh::role::{BootCfg, BootInPlace, Halt, Persist, Role, RoleInfo};
 use log::{error, info, warn};
 use static_cell::StaticCell;
@@ -722,11 +722,11 @@ fn build_defaults(spec: &BoardSpec) -> BuildDefaults {
             lr2021,
             em_radio::lr2021::BANDWIDTHS.iter().map(|&(hz, _)| hz),
         ),
-        radio_bandwidths: match spec.lora.chip {
-            LoraChipKind::Lr2021 => RadioBandwidths::Lr2021,
-            LoraChipKind::Lr1110 => RadioBandwidths::Lr1110,
+        radio_kind: match spec.lora.chip {
+            LoraChipKind::Lr2021 => RadioKind::Lr2021,
+            LoraChipKind::Lr1110 => RadioKind::Lr1110,
             LoraChipKind::Sx1261 | LoraChipKind::Sx1262 | LoraChipKind::Sx1268 => {
-                RadioBandwidths::Sx126x
+                RadioKind::Sx126x
             }
         },
         ..BuildDefaults::default()

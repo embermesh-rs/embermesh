@@ -131,7 +131,9 @@ pub fn companion_decode(
     r.take_u8(&mut p.client_repeat);
     r.take_u8(&mut p.manual_add_contacts);
     r.take_f32(&mut p.bw);
-    if p.radio_implausible(build) {
+    // A frequency only this radio lacks does not make the file another format: the caller's
+    // `fix_radio` replaces the preset and keeps the other settings.
+    if radio_out_of_range(p.freq, p.sf, p.bw, build) {
         return Err(LegacyError::RadioOutOfRange);
     }
     r.take_i8(&mut p.tx_power_dbm);

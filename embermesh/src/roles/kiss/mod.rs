@@ -159,7 +159,7 @@ impl<R: Radio, S: Storage> BootInPlace<S> for KissRole<R> {
         boot_radio_policy(&mut self.prefs, RoleKind::KissModem, &mut *sys.radio);
 
         self.modem
-            .init_defaults(cfg.build.bw_max_khz, cfg.build.radio_bandwidths);
+            .init_defaults(cfg.build.bw_max_khz, cfg.build.radio_kind);
         Ok(BootReport {
             identity: boot.source,
             prefs: PrefsLoad {

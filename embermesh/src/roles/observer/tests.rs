@@ -970,7 +970,10 @@ fn set_freq_follows_atof_and_the_load_range() {
         ("1000001", "ERR freq must be 300-1000 MHz"),
         ("300", "freq=300.000 MHz"),
         ("299.999", "ERR freq must be 300-1000 MHz"),
-        ("1000", "freq=1000.000 MHz"),
+        ("960", "freq=960.000 MHz"),
+        // In the command's range, above the radio's.
+        ("960.5", "ERR freq must be 300-960 MHz"),
+        ("1000", "ERR freq must be 300-960 MHz"),
         ("1000.001", "ERR freq must be 300-1000 MHz"),
         ("abc", "ERR freq must be 300-1000 MHz"),
         ("nan", "ERR freq must be 300-1000 MHz"),
@@ -2289,4 +2292,36 @@ fn ca_paste_abort_line_crlf_then_cr_and_junk() {
     );
     assert!(n.role.ca().is_empty());
     assert!(n.store.get(CA_PATH).is_none());
+}
+
+/// The observer never transmits, but a role that does reads its prefs: it must not write them
+/// without the `radio_unset` marker while no preset was chosen.
+#[test]
+fn prefs_are_not_saved_without_the_radio_unset_marker() {
+    const MARKER: &str = crate::datastore::paths::SERVER_RADIO_UNSET;
+    const PREFS: &str = crate::datastore::paths::SERVER_PREFS_JSON;
+    let broken = || {
+        let mut s = Store::new();
+        s.fail_path = Some(MARKER);
+        Node::boot_on(s, 0).0
+    };
+    let mut n = broken();
+    assert!(block_on(n.role.save(SaveMask::PREFS, &mut n.store)).is_err());
+    assert!(n.store.get(PREFS).is_none());
+    n.store.fail_path = None;
+    block_on(n.role.save(SaveMask::PREFS, &mut n.store)).expect("save");
+    assert!(n.store.get(MARKER).is_some() && n.store.get(PREFS).is_some());
+
+    // A chosen frequency saves even if the marker never could be written.
+    let mut n = broken();
+    n.cmd("set freq 915");
+    assert!(n.store.get(PREFS).is_some() && n.store.get(MARKER).is_none());
+
+    // A refused saved preset leaves the marker behind.
+    let mut s = Store::new();
+    let mut p = NodePrefs::repeater(&BuildDefaults::default());
+    p.sf = 0;
+    block_on(ServerStore::new(&mut s, BuildDefaults::default()).save_prefs(&p)).unwrap();
+    let (n, _) = Node::boot_on(s, 0);
+    assert!(n.store.get(MARKER).is_some());
 }

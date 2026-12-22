@@ -55,7 +55,7 @@ use crate::board::{Board, TelemetryLpp};
 use crate::effects::ModemConfig;
 use crate::link::Console;
 use crate::prefs::{
-    NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, RadioBandwidths, radio_bw_valid,
+    NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, RadioKind, radio_bw_valid, radio_freq_valid,
 };
 use crate::radio_ctl::RadioCtl;
 use crate::tx_guard::TxGate;
@@ -162,8 +162,8 @@ struct Core {
     config: RadioConfig,
     signal_report: bool,
     bw_max_khz: f32,
-    /// The radio's bandwidth set, see [`radio_bw_valid`].
-    bandwidths: RadioBandwidths,
+    /// The radio, see [`radio_bw_valid`] and [`radio_freq_valid`].
+    radio: RadioKind,
     out: [[u8; KISS_MAX_ENCODED_FRAME_SIZE]; QUEUE_DEPTH],
     out_len: [u16; QUEUE_DEPTH],
     out_written: [u16; QUEUE_DEPTH],
@@ -231,7 +231,7 @@ impl KissModem {
                 },
                 signal_report: false,
                 bw_max_khz: 0.0,
-                bandwidths: RadioBandwidths::Sx126x,
+                radio: RadioKind::Sx126x,
                 out: [[0; KISS_MAX_ENCODED_FRAME_SIZE]; QUEUE_DEPTH],
                 out_len: [0; QUEUE_DEPTH],
                 out_written: [0; QUEUE_DEPTH],
@@ -255,7 +255,7 @@ impl KissModem {
     /// The constructor defaults of ZephCore's `KissModem` (TXDELAY 50, persistence 63, slot time
     /// 10, tail 0, half duplex, signal report on, radio config zero) and `bw_max_khz`, the upper
     /// bound SET_RADIO accepts (`ZC_RADIO_BW_MAX_KHZ`); then [`reset`](Self::reset).
-    pub fn init_defaults(&mut self, bw_max_khz: f32, bandwidths: RadioBandwidths) {
+    pub fn init_defaults(&mut self, bw_max_khz: f32, radio: RadioKind) {
         let c = &mut self.core;
         c.txdelay = DEFAULT_TXDELAY;
         c.persistence = DEFAULT_PERSISTENCE;
@@ -267,7 +267,7 @@ impl KissModem {
         c.config = RadioConfig::default();
         c.signal_report = true;
         c.bw_max_khz = bw_max_khz;
-        c.bandwidths = bandwidths;
+        c.radio = radio;
         c.reboot_requested = false;
         c.agc_interval_s = KISS_AGC_RESET_DEFAULT_SEC;
         self.reset();
@@ -974,10 +974,12 @@ impl Core {
         let bw_hz = u32::from_le_bytes([b0, b1, b2, b3]);
         let mhz = freq_hz as f32 / 1_000_000.0;
         let khz = bw_hz as f32 / 1000.0;
-        // The same checks as ZephCore: the bandwidth must be one the radio has.
+        // The same checks as ZephCore (the bandwidth must be one the radio has), and the
+        // frequency must be one the radio has too.
         if mhz < RADIO_FREQ_MIN_MHZ
             || mhz > RADIO_FREQ_MAX_MHZ
-            || !radio_bw_valid(khz, self.bw_max_khz, self.bandwidths)
+            || !radio_freq_valid(mhz, self.radio)
+            || !radio_bw_valid(khz, self.bw_max_khz, self.radio)
             || !(5..=12).contains(&sf)
             || !(5..=8).contains(&cr)
         {

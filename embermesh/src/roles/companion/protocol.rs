@@ -39,6 +39,7 @@ use crate::cli::offgrid::{
 use crate::effects::{Effects, RebootKind, SaveMask};
 use crate::prefs::{
     AIRTIME_FACTOR_MAX, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, clamp_gps_interval, radio_bw_valid,
+    radio_freq_valid,
 };
 use crate::role::Sys;
 
@@ -1241,16 +1242,17 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         let bw = le32(d, 5); // Hz
         let (sf, cr) = (d[9], d[10]);
         let repeat = d.get(11).copied().unwrap_or(0);
-        let (bw_max, bandwidths) = {
+        let (bw_max, radio) = {
             let b = &self.cfg.get().build;
-            (b.bw_max_khz, b.radio_bandwidths)
+            (b.bw_max_khz, b.radio_kind)
         };
         let h = self.h();
         if repeat != 0 && !is_offgrid_freq_khz(freq) {
             h.err(ERR_CODE_ILLEGAL_ARG);
         } else if freq >= (RADIO_FREQ_MIN_MHZ * 1000.0) as u32
             && freq <= (RADIO_FREQ_MAX_MHZ * 1000.0) as u32
-            && radio_bw_valid(bw as f32 / 1000.0, bw_max, bandwidths)
+            && radio_freq_valid(freq as f32 / 1000.0, radio)
+            && radio_bw_valid(bw as f32 / 1000.0, bw_max, radio)
             && (5..=12).contains(&sf)
             && (5..=8).contains(&cr)
         {

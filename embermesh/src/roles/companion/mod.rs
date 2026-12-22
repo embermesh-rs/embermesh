@@ -1491,8 +1491,10 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
         if !configured {
             sys.console.write(TxGate::BOOT_WARNING.as_bytes());
         }
-        // A repeat flag stored on a non-off-grid frequency is dropped.
-        if offgrid_normalize(prefs) {
+        // A repeat flag stored on a non-off-grid frequency is dropped. Not while the radio is
+        // unconfigured: the frequency may then be the receive-only fallback for a refused preset,
+        // which says nothing about the flag or the home frequency.
+        if configured && offgrid_normalize(prefs) {
             store.save_prefs(prefs).await?;
         }
 
@@ -2027,7 +2029,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
 
 impl<R: Radio, const C: usize, const CH: usize, S: Storage> Persist<S> for CompanionRole<R, C, CH> {
     async fn save(&mut self, mask: SaveMask, storage: &mut S) -> Result<(), SaveFailed> {
-        let mut store = CompanionStore::new(&mut *storage, self.cfg.get().build);
+        let mut store = CompanionStore::new(&mut *storage, self.cfg.get().build)
+            .with_radio_unset(!self.tx.is_configured());
         let mut failed = SaveMask::NONE;
         let mut first: Option<StoreError> = None;
         let mut note = |bit: SaveMask, r: Result<(), StoreError>| {

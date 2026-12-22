@@ -1,6 +1,7 @@
 //! `RadioCtlAdapter`: `embermesh::radio_ctl::RadioCtl` over `em_radio::RadioControl`.
 
 use em_radio::cad::CadConfig;
+use em_radio::lr2021::{FREQ_RANGE_HF_HZ, HF_POWER_DBM};
 use em_radio::timing::preamble_len_for_sf;
 use em_radio::{LoraChipKind, LoraHwCaps, RadioControl};
 use embermesh::effects::ModemConfig;
@@ -58,6 +59,17 @@ impl RadioCtlAdapter {
         dbm.max(lo).min(self.hw.max_power_dbm)
     }
 
+    /// `dbm` (already within the board's limits) limited to what the chip takes at `freq_hz`:
+    /// an LR2021's 2.4 GHz amplifier gives less, and its driver refuses a whole preset that asks
+    /// for more.
+    fn band_power(&self, dbm: i8, freq_hz: u32) -> i8 {
+        if self.hw.chip == LoraChipKind::Lr2021 && FREQ_RANGE_HF_HZ.contains(&freq_hz) {
+            dbm.min(HF_POWER_DBM.1)
+        } else {
+            dbm
+        }
+    }
+
     /// The driver's parameters for `cfg` at `dbm`.
     fn driver_config(cfg: &ModemConfig, dbm: i8) -> em_radio::ModemConfig {
         em_radio::ModemConfig {
@@ -93,9 +105,11 @@ fn to_hz(value: f32, scale: f64) -> u32 {
 
 impl RadioCtl for RadioCtlAdapter {
     fn set_modem(&mut self, cfg: ModemConfig) {
-        let dbm = self.clamp_power(self.power());
+        // The power asked for is kept: a later sub-GHz preset gets it back.
+        let power = self.clamp_power(self.power());
+        let dbm = self.band_power(power, to_hz(cfg.freq_mhz, 1e6));
         self.ctl.set_modem_config(Self::driver_config(&cfg, dbm));
-        self.power = Some(dbm);
+        self.power = Some(power);
         self.cur = Some((cfg, dbm));
     }
 
@@ -104,15 +118,15 @@ impl RadioCtl for RadioCtlAdapter {
     fn set_tx_power(&mut self, dbm: i8) {
         let dbm = self.clamp_power(dbm);
         self.power = Some(dbm);
-        match self.cur.as_mut() {
-            Some((cfg, p)) => {
-                *p = dbm;
-                let cfg = *cfg;
+        match self.cur {
+            Some((cfg, _)) => {
+                let dbm = self.band_power(dbm, to_hz(cfg.freq_mhz, 1e6));
+                self.cur = Some((cfg, dbm));
                 self.ctl.set_modem_config(Self::driver_config(&cfg, dbm));
             }
             None => {
                 if let Some(mut running) = self.ctl.modem_config() {
-                    running.tx_power_dbm = dbm;
+                    running.tx_power_dbm = self.band_power(dbm, running.freq_hz);
                     self.ctl.set_modem_config(running);
                 }
             }
@@ -287,7 +301,7 @@ mod tests {
 
     use super::*;
     use crate::port_radio::testchip::{Rig, hw, rig};
-    use embermesh::prefs::{RadioBandwidths, radio_bw_valid};
+    use embermesh::prefs::{RadioKind, radio_bw_valid, radio_freq_valid};
 
     fn mc(freq_mhz: f32, bw_khz: f32, sf: u8, cr: u8) -> ModemConfig {
         ModemConfig {
@@ -373,9 +387,60 @@ mod tests {
                     .iter()
                     .any(|&(have, _)| have == hz)
             });
-            let prefs = radio_bw_valid(khz, 500.0, RadioBandwidths::Lr1110);
+            let prefs = radio_bw_valid(khz, 500.0, RadioKind::Lr1110);
             assert_eq!(prefs, driver, "{khz} kHz");
         }
+    }
+
+    /// The frequencies the prefs accept for each radio are exactly the ones its driver tunes to.
+    #[test]
+    fn prefs_frequencies_are_the_drivers() {
+        use em_radio::{lr1110, lr2021, sx126x};
+        for (radio, driver) in [
+            (RadioKind::Sx126x, &[sx126x::FREQ_RANGE_HZ][..]),
+            (RadioKind::Lr1110, &[lr1110::FREQ_RANGE_HZ][..]),
+            (
+                RadioKind::Lr2021,
+                &[lr2021::FREQ_RANGE_LF_HZ, lr2021::FREQ_RANGE_HF_HZ][..],
+            ),
+        ] {
+            let taken = |mhz: f32| driver.iter().any(|r| r.contains(&to_hz(mhz, 1e6)));
+            let same = |mhz: f32| {
+                assert_eq!(radio_freq_valid(mhz, radio), taken(mhz), "{radio:?} {mhz}");
+            };
+            assert_eq!(radio.freq_ranges().len(), driver.len(), "{radio:?}");
+            // Both sides of every end, to the neighbouring values an f32 holds.
+            for range in driver {
+                for hz in [*range.start(), *range.end()] {
+                    let end = (f64::from(hz) / 1e6) as f32;
+                    [end.next_down(), end, end.next_up()]
+                        .into_iter()
+                        .for_each(same);
+                }
+            }
+            (100..=2600u16).map(f32::from).for_each(same);
+        }
+    }
+
+    #[test]
+    fn an_lr2021_power_is_limited_on_2_4_ghz_only() {
+        let Rig { service, port, .. } = rig();
+        let mut lr = hw();
+        lr.chip = LoraChipKind::Lr2021;
+        let mut a = RadioCtlAdapter::new(port.control(), lr);
+        a.set_tx_power(22);
+        crate::port_radio::testchip::drive(service, async {
+            a.set_modem(mc(2400.0, 812.0, 7, 5));
+            assert_eq!(a.modem().unwrap().1, 12);
+            a.set_tx_power(20);
+            assert_eq!(a.modem().unwrap().1, 12);
+            a.set_tx_power(-9);
+            assert_eq!(a.modem().unwrap().1, -9);
+            a.set_tx_power(20);
+            // Back below 1 GHz the power asked for is in force again.
+            a.set_modem(mc(869.5, 62.5, 7, 5));
+            assert_eq!(a.modem().unwrap().1, 20);
+        });
     }
 
     #[test]

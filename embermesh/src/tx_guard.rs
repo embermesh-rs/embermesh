@@ -13,7 +13,10 @@
 //! prefs. It is written when a boot finds no prefs at all and removed when a preset is set, so a
 //! prefs file that exists without the marker (a ZephCore volume, or an EmberMesh volume from
 //! before the guard) counts as configured and in-place upgrades keep working. `prefs.json`
-//! keeps ZephCore's format. A factory reset formats the volume, which clears the state. KISS has
+//! keeps ZephCore's format. A load that finds an invalid saved preset (see
+//! [`NodePrefs::fix_radio`](crate::prefs::NodePrefs::fix_radio)) writes the marker too, so the
+//! default preset that replaced it is never transmitted on. While no preset is set, every prefs
+//! save first makes sure the marker is on flash, and fails if it cannot. A factory reset formats the volume, which clears the state. KISS has
 //! RAM-only prefs and runs the build default at every boot, so it is unconfigured until the
 //! host sends SET_RADIO again.
 
