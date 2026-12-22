@@ -134,13 +134,13 @@ test("boards: the twenty-three boards with their windows and backup files", () =
   }
   // The Elecrow ThinkNode M3 has the RAK4631's windows and backup files.
   const m3 = list.find((b) => b.name === "elecrow-thinknode-m3");
-  const rak4631 = list.find((b) => b.name === "rak4631");
+  const m3Like = list.find((b) => b.name === "rak4631");
   assert.equal(m3.alias, "m3");
   assert.equal(m3.chip, "nRF52840");
-  assert.deepEqual(m3.app, rak4631.app);
-  assert.deepEqual(m3.data, rak4631.data);
+  assert.deepEqual(m3.app, m3Like.app);
+  assert.deepEqual(m3.data, m3Like.data);
   assert.equal(m3.ext, null);
-  assert.deepEqual(m3.backupFiles, rak4631.backupFiles);
+  assert.deepEqual(m3.backupFiles, m3Like.backupFiles);
   assert.equal(m3.status, "untested");
   const s3 = list.find((b) => b.name === "xiao-esp32s3");
   assert.equal(s3.chip, "ESP32-S3");
