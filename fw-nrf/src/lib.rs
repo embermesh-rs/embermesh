@@ -725,9 +725,7 @@ fn build_defaults(spec: &BoardSpec) -> BuildDefaults {
         radio_kind: match spec.lora.chip {
             LoraChipKind::Lr2021 => RadioKind::Lr2021,
             LoraChipKind::Lr1110 => RadioKind::Lr1110,
-            LoraChipKind::Sx1261 | LoraChipKind::Sx1262 | LoraChipKind::Sx1268 => {
-                RadioKind::Sx126x
-            }
+            LoraChipKind::Sx1261 | LoraChipKind::Sx1262 | LoraChipKind::Sx1268 => RadioKind::Sx126x,
         },
         ..BuildDefaults::default()
     }
