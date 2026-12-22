@@ -750,9 +750,14 @@ pub struct RadioControl {
 }
 
 impl RadioControl {
-    /// Reconfigure the modem. Applied by the service after a frame in the air; RX is re-entered
-    /// afterwards. From this call on nothing is transmitted on any other configuration: a frame
-    /// accepted but not started yet goes out on `cfg`.
+    /// Reconfigure the modem. Applied by the service after a frame the chip already has; RX is
+    /// re-entered afterwards. From this call on no frame is handed to the chip on any other
+    /// configuration: one accepted but not handed over yet goes out on `cfg`. A frame that was
+    /// handed over, for the chip's own CAD and transmit ([`LoRaChip::cad_then_tx`]) or by
+    /// [`LoRaChip::start_tx`], finishes on the configuration it started with.
+    ///
+    /// [`LoRaChip::cad_then_tx`]: crate::LoRaChip::cad_then_tx
+    /// [`LoRaChip::start_tx`]: crate::LoRaChip::start_tx
     ///
     /// If the chip fails to take `cfg`, the radio stays off the air and the service keeps trying;
     /// `start_send_raw` answers [`TxStartError::NotReady`] meanwhile. If the chip refused the

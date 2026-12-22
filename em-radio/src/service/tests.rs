@@ -365,6 +365,9 @@ impl LoRaChip for Fake {
         st.calls.push("cad_then_tx");
         let r = st.cad_tx.pop_front().unwrap_or(Ok(CadTx::Unsupported));
         if !matches!(r, Ok(CadTx::Unsupported)) {
+            if let Some((ctl, cfg)) = st.request_in_cad.take() {
+                ctl.set_modem_config(cfg);
+            }
             st.cad_log.push(*p);
         }
         match r {
@@ -3984,6 +3987,40 @@ fn refused_parameters_at_boot_keep_the_radio_off_the_air() {
     assert_eq!(fake.count("configure"), 1);
     assert_eq!(fake.count("start_rx"), 0);
     assert!(fake.st().tx_cfgs.is_empty());
+}
+
+/// A configuration asked for while the chip runs its own CAD and transmit: that frame is not cut
+/// off and finishes on the settings it started with, the new ones are applied right after, and the
+/// next frame uses them.
+#[test]
+fn a_request_during_the_chips_own_cad_waits_for_that_frame() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.cad_tx.extend([Ok(CadTx::Started), Ok(CadTx::Started)]));
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        fake.st().request_in_cad = Some((port.control(), modem(9)));
+        port.start_send_raw(&[1]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+        settle().await;
+        assert_eq!(fake.mode(), Mode::Tx, "not cut off");
+        assert_eq!(fake.count("configure"), 1);
+        assert!(!port.control().in_force());
+        fake.raise(Irq::TX_DONE);
+        until("applied", || port.control().in_force()).await;
+        assert!(matches!(
+            port.take_send_outcome(),
+            Some(TxOutcome::Sent { .. })
+        ));
+        assert_eq!(fake.count("configure"), 2);
+        port.start_send_raw(&[2]).unwrap();
+        until("tx", || fake.mode() == Mode::Tx).await;
+    });
+    assert_eq!(fake.st().tx_cfgs, [modem(8), modem(9)]);
 }
 
 /// A frame accepted just before a change the chip fails to take, or refuses, goes back to the
