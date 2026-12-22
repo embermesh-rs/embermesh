@@ -16,6 +16,7 @@
 //! - `frame-hexdump`: dump frames to the log, redacting secret-bearing opcodes (off).
 //! - `ui`: the on-device chat UI bridge (`ui_bridge`) over the companion's UI tap; needs a heap.
 //! - `sd`: the microSD card side of the UI bridge (`ui_bridge::sd`) for the firmware storage task.
+//! - `lfs-cache`: a two-block read cache under littlefs and fewer scans of the volume, for boards with RAM to spare; needs a heap.
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -35,8 +36,8 @@ pub(crate) fn lock_statics() -> std::sync::MutexGuard<'static, ()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-// The UI bridge keeps its history on the heap.
-#[cfg(any(test, feature = "ui"))]
+// The UI bridge keeps its history on the heap, the storage read cache its blocks.
+#[cfg(any(test, feature = "ui", feature = "lfs-cache"))]
 extern crate alloc;
 
 // Dependencies the skeleton does not call yet (later modules use them).

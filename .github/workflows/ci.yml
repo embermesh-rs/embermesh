@@ -97,8 +97,10 @@ jobs:
       # with their features.
       - name: cargo test (handheld-pin, handheld-cli)
         run: cargo test --locked -p embermesh --features handheld-pin,handheld-cli
-      - name: cargo test (ble-ota)
-        run: cargo test --locked -p em-app --features ble,ble-ota
+      # The storage tests (power cuts included) run once without the read cache, above, and once with
+      # it, as the T-Deck image has it.
+      - name: cargo test (ble-ota, lfs-cache)
+        run: cargo test --locked -p em-app --features ble,ble-ota,lfs-cache
       # The xtask unit tests ran above (it is a workspace member); this checks the image table loads.
       - name: cargo xtask list
         run: cargo --locked xtask list

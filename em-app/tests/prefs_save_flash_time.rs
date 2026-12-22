@@ -1,9 +1,10 @@
 //! How long the main thread stands still for one settings save on the ESP32-S3's `/lfs`, from
 //! the device calls the save makes and the times measured on a T-Deck.
 //!
-//! Nothing in a save yields, so this is the stall the display sees. It is `#[ignore]`d because it
-//! fails until littlefs' many 16 to 64 byte reads are cached:
-//! `cargo test -p em-app --test prefs_save_flash_time -- --ignored --nocapture`.
+//! Nothing in a save yields, so the display stands still for it. This counts the flash time only;
+//! littlefs' own work comes on top (on the board a save takes about 0.1 s in all). Without the
+//! read cache (feature `lfs-cache`) the worst save here takes 330 ms:
+//! `cargo test -p em-app --features lfs-cache --test prefs_save_flash_time -- --nocapture`.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -61,7 +62,6 @@ impl BlockDevice for Timed {
 }
 
 #[test]
-#[ignore = "fails until the littlefs reads are cached"]
 fn a_settings_save_does_not_hold_the_main_thread() {
     let (reads, ns) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
     let dev = Timed {
