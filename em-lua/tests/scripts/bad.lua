@@ -1,0 +1,11 @@
+local t = {} setmetatable(t, t) t.__call = t t.__index = t t.__name = t print(pcall(t)) print(pcall(function() return t.x end))
+print(pcall(string.rep, "x", 1 << 40)) print(pcall(string.format, "%99.99f", 1e300)) print(#string.format("%.99f", 1e300))
+local function deep(n) pcall(deep, n + 1) return string.format("%.60f%s", 1e90, n) end pcall(deep, 1)
+local function re() return ("x"):gsub("x", re) end print(pcall(re))
+print(pcall(string.find, ("a"):rep(60), ("a*"):rep(3) .. "b")) print(pcall(string.find, "a", "[a")) print(pcall(string.find, "a", "%"))
+print(pcall(table.sort, {3, 2, 1, 5, 4, 7}, function() return true end)) print(pcall(table.concat, {{}}))
+print(pcall(table.move, {1}, 1, math.maxinteger, 2)) print(pcall(table.unpack, {}, 1, 1e8)) print(pcall(string.char, 256))
+local big = {} print(pcall(function() while true do big[#big + 1] = ("y"):rep(4000) .. #big end end)) big = nil
+print(pcall(string.pack, "i17", 1)) print(pcall(string.unpack, "s4", "\255\255\255\255")) print(pcall(utf8.codepoint, "\xff"))
+xpcall(error, function(m) error(m) end) print(xpcall(function() error() end, print)) print(pcall(coroutine.close, coroutine.running()))
+error(setmetatable({}, {__tostring = function() return "never shown" end}))
