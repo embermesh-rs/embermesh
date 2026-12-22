@@ -130,7 +130,7 @@ jobs:
             done
           done
       # Per board: the app image (.bin), the merged flash image (-merged.bin) and the ELF. The
-      # RAK3112, T-Beam 1W and Heltec images are checked here too (released, marked untested; Release builds
+      # RAK3112, T-Beam, Station G2 and Heltec images are checked here too (released, marked untested; Release builds
       # and signs its own ESP32-S3 images).
       - name: Check the ESP32-S3 images exist
         if: ${{ inputs.esp }}
@@ -152,9 +152,17 @@ jobs:
               test -s "fw-esp/out/${board}_${role}-merged.bin" || { echo "::error::missing ${board}_${role}-merged.bin"; exit 1; }
             done
           done
-          # The Heltec WiFi LoRa 32 V3, V4 and V4-R8: the six node images each (released, marked
+          # The B&Q Station G2: the RAK3112's images but the RS-232 bridge (released, marked
           # untested).
-          for board in heltec_v3 heltec_v4 heltec_v4r8; do
+          for role in repeater companion room_server repeater_uplink room_server_uplink repeater_bridge_espnow sensor kiss observer; do
+            for ext in bin elf; do
+              test -s "fw-esp/out/station_g2_${role}.${ext}" || { echo "::error::missing station_g2_${role}.${ext}"; exit 1; }
+            done
+            test -s "fw-esp/out/station_g2_${role}-merged.bin" || { echo "::error::missing station_g2_${role}-merged.bin"; exit 1; }
+          done
+          # The Heltec WiFi LoRa 32 V3, V4 and V4-R8 and the LilyGo T-Beam Supreme: the six node
+          # images each (released, marked untested).
+          for board in heltec_v3 heltec_v4 heltec_v4r8 lilygo_tbeam_supreme; do
             for role in repeater companion room_server sensor kiss observer; do
               for ext in bin elf; do
                 test -s "fw-esp/out/${board}_${role}.${ext}" || { echo "::error::missing ${board}_${role}.${ext}"; exit 1; }

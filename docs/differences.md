@@ -345,7 +345,9 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   ZephCore's 100-30000 and trailing text. `set adc.multiplier target|full` stay, on the local
   console only: a remote contact gets `Unknown command` for them. The pref is
   written as `zc.adc_mult` as before and also read from `comp.adc_mult`. No board here applies
-  a multiplier, so the answer today is `Error: unsupported`.
+  a multiplier, so the answer today is `Error: unsupported`. The repeater, room server and
+  sensor answer `Error: unsupported by this board`, to `target` and `full` too (`Error: no ADC
+  reading on this board` or the target range error come first where they apply).
 - `get/set ble.name` on the companion is MeshCore 1.19's: the Bluetooth name is advertised as
   set, with no `MeshCore-` prefix; without it, `MeshCore-` and the node name. Names are cut to
   28 characters, as the default name is, and `:` and `;` become `-`. A change applies at the next
@@ -1546,8 +1548,8 @@ differences:
     Arduino's arbiter and treats a refused conversion as no reading.
   - **Battery.** As MeshCore: GPIO4 with a ×3 divider, MeshCore's 12-bit formula, a 2S pack. The
     node reports millivolts (about 6000 to 8400); the phone app turns them into a percentage, as it
-    does for MeshCore. `set adc.multiplier target` takes 3000 to 4400 mV and so cannot calibrate a
-    2S pack; use `set adc.multiplier <value>` or `full` on a full charge.
+    does for MeshCore. The reading cannot be calibrated yet (see `set adc.multiplier` under
+    [CLI](#cli)).
   - **Light sleep.** The repeater, room server and sensor have it (see
     [ESP32-S3 light sleep](#esp32-s3-light-sleep)). The fan task wakes the chip about once a second
     to read the thermistor. MeshCore's variant has no light sleep.
@@ -1559,15 +1561,42 @@ differences:
     gave an uneven output (on the bench, 2, 6, 10 and 14 dBm were heard at -24, -31, -24 and
     -11 dBm). The T-Beam 1W uses RadioLib's classic setting instead (`LoraHwCaps::pa_mode` =
     `PaMode::External`): paDutyCycle 0x04, hpMax 0x07, OCP 140 mA, and the SetTxParams power byte
-    equal to the requested dBm, clamped to the chip range and the board's 22 dBm cap. Every other
-    board keeps the table.
+    equal to the requested dBm, clamped to the chip range and the board's 22 dBm cap. The B&Q
+    Station G2 uses the same setting, clamped to its 19 dBm cap. Every other board keeps the
+    table.
+- **B&Q Station G2** (ESP32-S3-WROOM-1 N16R8, SX1262 behind a PA): released, marked Untested, not
+  tested on hardware. It has `companion` (BLE and WiFi), repeater, room server, sensor, KISS modem,
+  observer, the two `_uplink` images and the ESP-NOW bridge image, on the RAK3112's 16 MB partition
+  table. No RS232 bridge image. Headless: the screen and the GPS are not used. No battery reading.
+  - **Transmit power.** `set tx` is the SX1262's drive level. A new node starts at 7 (about 27 dBm
+    out), and `set tx` stops at 19 (about 35 dBm out), as MeshCore does. Above 19 the PA can burn
+    out. According to resellers, the PA runs only from a 15 V USB-C PD source or a 9 to 19 V supply.
+    The limit also applies to a higher value already stored on the node. ZephCore does not limit
+    it.
+  - **Receive gain.** `radio.rxgain` starts off, as MeshCore and the vendor advise. ZephCore starts
+    it on.
+  - **Power-off.** Only a reset or a power cycle wakes it.
+- **LilyGo T-Beam Supreme** (ESP32-S3FN8, SX1262, AXP2101 power chip): released, marked Untested, not
+  tested on hardware. Only the SX1262 version is supported, not the LR1121 one. It has `companion`
+  (BLE only), repeater, room server, sensor, KISS modem and observer, on the Heltec V3's 8 MB
+  partition table. No uplink or bridge image and no companion WiFi: the firmware does not use the
+  board's external PSRAM.
+  - **Power chip.** Set up at boot: the radio and sensor supplies on; the GPS, SD card and expansion
+    supplies off. The M.2 slot's supply (DC3) is on at 3.3 V, as MeshCore and Meshtastic set it.
+    The battery voltage comes from this chip. It charges at 500 mA to 4.2 V.
+  - **GPS supply off.** EmberMesh does not use the GPS, so its supply stays off, as do the SD card,
+    header and other expansion supplies. The screen and sensors are not used either.
+  - **Battery calibration.** The voltage is the power chip's own reading. `set adc.multiplier` has
+    no effect (see [CLI](#cli)).
+  - **Power-off.** BOOT (GPIO0) wakes it.
 
 ## Tools
 
 ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
 and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
 `recover` for the XIAO nRF52840, Heltec T1, Heltec T096, Heltec T114, RAK3401, RAK4631, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3,
-RAK3112, the Heltec WiFi LoRa 32 V3, V4 and V4-R8 and the LilyGo T-Beam 1W. How they differ from a plain flash:
+RAK3112, the Heltec WiFi LoRa 32 V3, V4 and V4-R8, the LilyGo T-Beam 1W, the B&Q Station G2 and the
+LilyGo T-Beam Supreme. How they differ from a plain flash:
 
 - **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
   (XIAO nRF52840, SenseCAP Solar Node P1, Wio Tracker L1, T-Echo) the contacts, read twice and checked with SHA-256.
@@ -1621,7 +1650,8 @@ Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
 
 ## ESP32-S3 light sleep
 
-The XIAO ESP32-S3, RAK3112 and LilyGo T-Beam 1W repeater, room server and sensor images sleep between events, as
+The XIAO ESP32-S3, RAK3112, LilyGo T-Beam 1W, LilyGo T-Beam Supreme and B&Q Station G2 repeater, room
+server and sensor images sleep between events, as
 ZephCore's light-sleep repeater builds do. The RAK3112 sleep passed a hardware soak of about 26 h
 on a power-only cable, answering the radio while asleep. The XIAO images share its code and differ
 only in the board's pins: they have the user button, which the RAK3112 lacks, and the radio's
@@ -1748,15 +1778,15 @@ you move a node.
 
 | Feature | Status |
 |---|---|
-| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release), the RAK3112, T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8 and LilyGo T-Beam 1W (untested) have images |
-| ESP32-S3: battery reading | Only on the Heltec V3, V4 and V4-R8, the T-Deck and the T-Beam 1W. Not on the XIAO ESP32-S3 (no divider) or the RAK3112 |
+| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 (release), the RAK3112, T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, LilyGo T-Beam 1W, B&Q Station G2 and LilyGo T-Beam Supreme (untested) have images |
+| ESP32-S3: battery reading | Only on the Heltec V3, V4 and V4-R8, the T-Deck, the T-Beam 1W and the T-Beam Supreme. Not on the XIAO ESP32-S3 (no divider), the RAK3112 or the Station G2 |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
-| Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3, and the RAK3112, Heltec V4-R8 and T-Beam 1W companions (marked Untested). See [Companion WiFi](#companion-wifi) |
+| Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3, and the RAK3112, Heltec V4-R8, T-Beam 1W and Station G2 companions (marked Untested). See [Companion WiFi](#companion-wifi) |
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E (see [Boards](#boards)) |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1 and WisMesh Tag (the last four not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8 and LilyGo T-Beam 1W | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1 and WisMesh Tag (the last four not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, LilyGo T-Beam 1W, B&Q Station G2 and LilyGo T-Beam Supreme | Not supported |
 | Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
 

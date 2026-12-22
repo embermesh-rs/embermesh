@@ -6,7 +6,8 @@
 //! PSRAM, on GPIO33 to GPIO37, where the V4 has other lines). The V4 and V4-R8 share a partition
 //! table, so only the chip (and the app descriptor's marker) says which one a node is. The XIAO
 //! ESP32-S3 (ESP32-S3R8) and the T-Deck (ESP32-S3FN16R8) have 8 MB of octal PSRAM, so their
-//! images are refused on a chip that reports none (a V3's) or quad PSRAM (a V4's).
+//! images are refused on a chip that reports none (a V3's) or quad PSRAM (a V4's). The Station
+//! G2 is held to octal PSRAM in the same way, and the T-Beam Supreme (ESP32-S3FN8) to none.
 //!
 //! The field is `PSRAM_CAP` (eFuse block 1, bits 131 and 132: word 4, bits 3 and 4) with
 //! `PSRAM_CAP_3` (block 1, bit 179: word 5, bit 19) as its bit 2. The words and the decoding are
@@ -97,8 +98,9 @@ enum Fit {
 /// and a refused chip is most likely one of them (they share the XIAO's and the RAK3112's
 /// tables).
 ///
-/// The XIAO ESP32-S3 has an ESP32-S3R8, the T-Deck an ESP32-S3FN16R8 and the T-Beam 1W an
-/// ESP32-S3-WROOM-1 N16R8 (an ESP32-S3R8 inside), all with 8 MB of embedded octal PSRAM. The RAK3112 is left out: the PSRAM of its module is not confirmed, so
+/// The XIAO ESP32-S3 has an ESP32-S3R8, the T-Deck an ESP32-S3FN16R8, the T-Beam 1W and the
+/// Station G2 an ESP32-S3-WROOM-1 N16R8 (an ESP32-S3R8 inside), all with 8 MB of embedded octal
+/// PSRAM. The T-Beam Supreme has an ESP32-S3FN8, the V3's chip. The RAK3112 is left out: the PSRAM of its module is not confirmed, so
 /// a reading could refuse a good board.
 const EXPECTED: &[(&str, EmbeddedPsram, Fit)] = &[
     ("heltec-v3", EmbeddedPsram::Absent, Fit::Exact),
@@ -107,6 +109,10 @@ const EXPECTED: &[(&str, EmbeddedPsram, Fit)] = &[
     ("xiao-esp32s3", EmbeddedPsram::Octal8M, Fit::Octal),
     ("lilygo-tdeck", EmbeddedPsram::Octal8M, Fit::Octal),
     ("lilygo-tbeam-1w", EmbeddedPsram::Octal8M, Fit::Octal),
+    ("station-g2", EmbeddedPsram::Octal8M, Fit::Octal),
+    // Its PSRAM is external, which the eFuse does not record. Octal pins GPIO35 to GPIO37 carry
+    // its SD card and IMU, so a chip with embedded PSRAM is another board.
+    ("lilygo-tbeam-supreme", EmbeddedPsram::Absent, Fit::Exact),
 ];
 
 /// The row of `board` in [`EXPECTED`].
@@ -118,7 +124,8 @@ fn expected_row(board: &BoardSpec) -> Option<(EmbeddedPsram, Fit)> {
 }
 
 /// The embedded PSRAM of `board`'s chip, for the boards that are checked (the Heltec WiFi LoRa
-/// 32 V3, V4 and V4-R8, the XIAO ESP32-S3, the T-Deck and the T-Beam 1W). `None` for every other board: the
+/// 32 V3, V4 and V4-R8, the XIAO ESP32-S3, the T-Deck, the T-Beam 1W, the Station G2 and the
+/// T-Beam Supreme). `None` for every other board: the
 /// RAK3112's PSRAM is not confirmed, and the nRF boards have none to check.
 pub fn expected_psram(board: &BoardSpec) -> Option<EmbeddedPsram> {
     expected_row(board).map(|(p, _)| p)
@@ -129,6 +136,16 @@ pub fn psram_board(found: EmbeddedPsram) -> Option<&'static str> {
     EXPECTED
         .iter()
         .find(|(_, p, _)| *p == found)
+        .map(|(name, ..)| *name)
+}
+
+/// The second exactly-checked board with `found`, if one has: the eFuse cannot tell it from
+/// [`psram_board`]'s. A chip without embedded PSRAM is a Heltec V3's or a T-Beam Supreme's.
+pub fn psram_twin(found: EmbeddedPsram) -> Option<&'static str> {
+    EXPECTED
+        .iter()
+        .filter(|(_, p, fit)| *p == found && *fit == Fit::Exact)
+        .nth(1)
         .map(|(name, ..)| *name)
 }
 
@@ -159,8 +176,9 @@ pub enum PsramCheck {
 
 /// Judges the chip's PSRAM `found` (`None`: it could not be read) for `board`. On a Heltec
 /// board any difference from its PSRAM refuses, not only an octal one: the three differ in their
-/// pins, so a chip of another Heltec board is the wrong board. On the XIAO ESP32-S3, the T-Deck
-/// and the T-Beam 1W any octal PSRAM matches, and every reading without one (none, quad, the 4 MB part, an
+/// pins, so a chip of another Heltec board is the wrong board. The T-Beam Supreme is held to no
+/// embedded PSRAM the same way. On the XIAO ESP32-S3, the T-Deck, the T-Beam 1W and the Station
+/// G2 any octal PSRAM matches, and every reading without one (none, quad, the 4 MB part, an
 /// unknown value) refuses.
 pub fn esp_psram_check(board: &BoardSpec, found: Option<EmbeddedPsram>) -> PsramCheck {
     let Some((expected, fit)) = expected_row(board) else {
@@ -245,6 +263,8 @@ mod tests {
         assert_eq!(e("xiaos3"), Some(EmbeddedPsram::Octal8M));
         assert_eq!(e("tdeck"), Some(EmbeddedPsram::Octal8M));
         assert_eq!(e("tbeam1w"), Some(EmbeddedPsram::Octal8M));
+        assert_eq!(e("g2"), Some(EmbeddedPsram::Octal8M));
+        assert_eq!(e("tbeams3"), Some(EmbeddedPsram::Absent));
         // The RAK3112's PSRAM is not confirmed: never checked.
         assert_eq!(e("rak3112"), None);
         let checked = [
@@ -254,6 +274,8 @@ mod tests {
             "xiao-esp32s3",
             "lilygo-tdeck",
             "lilygo-tbeam-1w",
+            "station-g2",
+            "lilygo-tbeam-supreme",
         ];
         for b in crate::BOARDS {
             if !checked.contains(&b.name) {
@@ -307,11 +329,16 @@ mod tests {
         }
     }
 
-    /// The XIAO ESP32-S3, the T-Deck and the T-Beam 1W take any octal chip, refuse every definite reading
+    /// The XIAO ESP32-S3, the T-Deck, the T-Beam 1W and the Station G2 take any octal chip, refuse every definite reading
     /// without octal PSRAM, and only warn when the eFuse was not read.
     #[test]
     fn the_octal_boards_refuse_a_chip_without_octal_psram() {
-        for name in ["xiao-esp32s3", "lilygo-tdeck", "lilygo-tbeam-1w"] {
+        for name in [
+            "xiao-esp32s3",
+            "lilygo-tdeck",
+            "lilygo-tbeam-1w",
+            "station-g2",
+        ] {
             let b = board(name).unwrap();
             for ok in [EmbeddedPsram::Octal8M, EmbeddedPsram::Octal16M] {
                 assert_eq!(esp_psram_check(b, Some(ok)), PsramCheck::Match, "{name}");
@@ -351,6 +378,40 @@ mod tests {
             esp_psram_check(xiao, Some(fn8)),
             PsramCheck::Contradiction { .. }
         ));
+    }
+
+    /// The T-Beam Supreme and the Heltec V3 carry the same chip, so the eFuse passes both: only
+    /// the image's marker tells them apart. A chip with embedded PSRAM is never a Supreme.
+    #[test]
+    fn the_supreme_takes_only_a_chip_without_embedded_psram() {
+        let supreme = board("tbeams3").unwrap();
+        let fn8 = Some(EmbeddedPsram::from_efuse(0, 0));
+        assert_eq!(esp_psram_check(supreme, fn8), PsramCheck::Match);
+        assert_eq!(
+            esp_psram_check(board("hv3").unwrap(), fn8),
+            PsramCheck::Match
+        );
+        for found in [EmbeddedPsram::Octal8M, EmbeddedPsram::Quad2M] {
+            assert!(matches!(
+                esp_psram_check(supreme, Some(found)),
+                PsramCheck::Contradiction { .. }
+            ));
+        }
+        // The first board with no PSRAM is the one a refused chip is named after, and the
+        // Supreme is its twin.
+        assert_eq!(psram_board(EmbeddedPsram::Absent), Some("heltec-v3"));
+        assert_eq!(
+            psram_twin(EmbeddedPsram::Absent),
+            Some("lilygo-tbeam-supreme")
+        );
+        for found in [
+            EmbeddedPsram::Octal8M,
+            EmbeddedPsram::Quad2M,
+            EmbeddedPsram::Octal16M,
+            EmbeddedPsram::Mb4,
+        ] {
+            assert_eq!(psram_twin(found), None, "{found:?}");
+        }
     }
 
     #[test]

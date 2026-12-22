@@ -25,6 +25,8 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Heltec WiFi LoRa 32 V4 (V4.2 and V4.3) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
 | Heltec WiFi LoRa 32 V4-R8 | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
 | LilyGo T-Beam 1W | ESP32-S3 | `cargo xtask flash` over USB (the first time from another firmware: BOOT + RST into the ROM loader). Released, marked Untested | [T-Beam 1W](#lilygo-t-beam-1w) |
+| B&Q Station G2 | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Station G2](#bq-station-g2) |
+| LilyGo T-Beam Supreme (SX1262 version only) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [T-Beam Supreme](#lilygo-t-beam-supreme) |
 
 ## Web flasher
 
@@ -881,6 +883,15 @@ Nothing needs a debug probe or a bootloader drive.
   `repeater`, `room_server`, `sensor`, `kiss`, the two uplink images, the two bridge images and
   `observer`. The repeater, room server and sensor have light sleep. Released, marked Untested. It
   runs headless, without the GPS. See [its section](#lilygo-t-beam-1w).
+- **B&Q Station G2** (`station-g2`, alias `g2`; 16 MB flash, 8 MB octal PSRAM, the RAK3112's
+  partition table) has `companion` (BLE and the companion's WiFi), `repeater`, `room_server`,
+  `sensor`, `kiss`, `observer`, the two uplink images and the ESP-NOW bridge image. There is no
+  RS232 bridge image. The repeater, room server and sensor have light sleep. Released, marked
+  Untested. See [its section](#bq-station-g2).
+- **LilyGo T-Beam Supreme** (`lilygo-tbeam-supreme`, alias `tbeams3`; SX1262 version only; 8 MB
+  flash, the Heltec V3's partition table) has `companion` (BLE only), `repeater`, `room_server`,
+  `sensor`, `kiss` and `observer`. The repeater, room server and sensor have light sleep. Released,
+  marked Untested. See [its section](#lilygo-t-beam-supreme).
 
 A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
@@ -1002,6 +1013,69 @@ cargo xtask flash tbeam1w repeater --serial AA:BB:CC:DD:EE:FF --backup ~/em-back
 - **Fan.** The PA fan runs at boot until the first temperature reading, then follows `set fan`
   (see [cli.md](cli.md#power-and-battery)).
 
+#### B&Q Station G2
+
+The G2 uses the chip's USB-Serial-JTAG port, so a G2 that runs EmberMesh is found by
+`--serial <MAC>` alone. Do not give `--port`.
+
+```sh
+cargo xtask build g2 repeater
+cargo xtask flash g2 repeater --serial AA:BB:CC:DD:EE:FF --backup ~/em-backup/g2
+```
+
+Nobody has tested these images on a G2 yet. Back the node up first
+(`cargo xtask backup g2 <dir> --serial <MAC>`).
+
+- **Power.** According to resellers, the PA runs only from a 15 V USB-C PD source or a 9 to 19 V
+  supply.
+- **Antenna.** Always connect an antenna before you power the board.
+- **Download mode.** If the board does not enter download mode, hold BOOT, press RESET, then
+  release BOOT, and run the command again. If it does not start after a flash, press RESET. These
+  are the usual ESP32-S3 steps, untested on a G2.
+- **Transmit power.** `set tx` is the SX1262's drive level, not the power at the antenna. A new node
+  starts at 7 (about 27 dBm out). `set tx` stops at 19 (about 35 dBm out). Above 19 the PA can burn
+  out.
+- **Receive gain.** `radio.rxgain` starts off, as the vendor and MeshCore advise. ZephCore starts it
+  on.
+- **Not used.** There is no battery reading. The screen and the GPS stay off.
+- **Power-off.** After `poweroff`, only a reset or a power cycle wakes the board.
+- **Moving from ZephCore.** EmberMesh keeps the bond store and `/lfs` where ZephCore's Station G2
+  keeps them. This has not been run on a board, so back up first.
+- **Only the G2's images.** Its images carry a board marker. The RAK3112, the T-Deck, the Heltec V4
+  and V4-R8 and the T-Beam 1W have the same flash size and partition table. An image for one of
+  them could drive the G2's PA too hard. Give `g2` as the board name every time.
+
+#### LilyGo T-Beam Supreme
+
+Only the SX1262 version is supported. The LR1121 version is not: do not flash it.
+
+The board uses the chip's USB-Serial-JTAG port, so one that runs EmberMesh is found by
+`--serial <MAC>` alone. Do not give `--port`.
+
+```sh
+cargo xtask build tbeams3 repeater
+cargo xtask flash tbeams3 repeater --serial AA:BB:CC:DD:EE:FF --backup ~/em-backup/tbeams3
+```
+
+Nobody has tested these images on a T-Beam Supreme yet. Back the node up first
+(`cargo xtask backup tbeams3 <dir> --serial <MAC>`).
+
+- **Download mode.** If the board does not enter download mode, hold BOOT, press RESET, then
+  release BOOT, and run the command again. If it does not start after a flash, press RESET. These
+  are the usual ESP32-S3 steps, untested on a T-Beam Supreme.
+- **Power chip.** The AXP2101 is set up at boot. The radio and sensor supplies are on, and so is
+  the M.2 slot's (DC3, 3.3 V), as with MeshCore and Meshtastic. The GPS, SD card, header and other
+  expansion supplies are off. The battery voltage comes from this chip. It charges at 500 mA to
+  4.2 V.
+- **Not used.** The screen, GPS, SD card and sensors.
+- **Power-off.** BOOT wakes the board.
+- **The name in an OTA package.** A `.ota` file names this board `tbeam-supreme`, because the full
+  name does not fit the package header.
+- **No companion WiFi and no uplink images.** The firmware does not use the board's external PSRAM.
+- **Only the Supreme's images.** The Heltec V3 has the same flash size, partition table and eFuse
+  PSRAM reading. The board marker in the image tells them apart. A node that runs no marked image
+  cannot be told from a V3 by these, so give the board name you really have.
+
 ### Flash
 
 ```sh
@@ -1014,7 +1088,8 @@ cargo xtask flash xiaos3 repeater --serial AA:BB:CC:DD:EE:FF
 `cargo xtask flash xiaos3 --image <elf> --serial <MAC>`. Before it writes, xtask checks that:
 
 - the file is an Xtensa ELF and its name starts with the board's prefix (`xiao_esp32s3_`,
-  `rak3112_`, `lilygo_tdeck_`, `heltec_v3_`, `heltec_v4_`, `heltec_v4r8_` or `lilygo_tbeam_1w_`), so an image for another board is refused;
+  `rak3112_`, `lilygo_tdeck_`, `heltec_v3_`, `heltec_v4_`, `heltec_v4r8_`, `lilygo_tbeam_1w_`,
+  `station_g2_` or `lilygo_tbeam_supreme_`), so an image for another board is refused;
 - the partition CSV puts the bond store and `/lfs` where the board's backup layout has them;
 - the board is the one `--serial` names (see above);
 - the node already runs an image of this layout, or you gave `--backup`;

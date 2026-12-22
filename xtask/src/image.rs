@@ -828,7 +828,9 @@ pub fn partition_csv(fw: &Path, board: Board) -> Result<PathBuf> {
         Board::HeltecV3 => "heltec_v3.csv",
         Board::LilygoTdeck => "lilygo_tdeck.csv",
         // The RAK3112's 16 MB map.
-        Board::LilygoTbeam1w => "rak3112.csv",
+        Board::LilygoTbeam1w | Board::StationG2 => "rak3112.csv",
+        // The Heltec V3's 8 MB map.
+        Board::LilygoTbeamSupreme => "heltec_v3.csv",
         b => return Err(Error::from(format!("{b} is not an ESP32-S3 board"))),
     };
     let p = fw.join("partitions").join(name);
@@ -1582,6 +1584,8 @@ mod tests {
                 (Board::HeltecV4, "rak3112.csv"),
                 (Board::HeltecV4R8, "rak3112.csv"),
                 (Board::LilygoTbeam1w, "rak3112.csv"),
+                (Board::StationG2, "rak3112.csv"),
+                (Board::LilygoTbeamSupreme, "heltec_v3.csv"),
             ] {
                 let p = partition_csv(&fw, b).unwrap();
                 assert_eq!(p.file_name().unwrap(), csv, "{b}");
@@ -1611,6 +1615,18 @@ mod tests {
         assert_eq!(
             feats(Board::HeltecV4, Role::Observer, false, false),
             "esp32s3,wifi,stack-logs,warn-logs"
+        );
+        assert_eq!(
+            feats(Board::StationG2, Role::Companion, false, false),
+            "esp32s3,external-pa,ota-ap,companion-wifi,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::LilygoTbeamSupreme, Role::Companion, false, false),
+            "esp32s3,axp2101,ota-ap,quiet-logs"
+        );
+        assert_eq!(
+            feats(Board::LilygoTbeamSupreme, Role::Sensor, false, false),
+            "esp32s3,axp2101,light-sleep,stack-logs,info-logs"
         );
         let i = table::find(Board::Rak3112, Role::Repeater).unwrap();
         assert!(

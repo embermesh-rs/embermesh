@@ -53,12 +53,15 @@ ESP_BOARDS = {
     "xiao_esp32s3": "xiao-esp32s3",
     "rak3112": "rak3112",  # untested
     "lilygo_tbeam_1w": "lilygo-tbeam-1w",  # untested
+    "station_g2": "station-g2",  # untested
 }
-# The Heltec WiFi LoRa 32 boards (all untested): the six node roles, without the uplink images.
+# The Heltec WiFi LoRa 32 boards and the LilyGo T-Beam Supreme (all untested): the six node roles,
+# without the uplink images.
 HELTEC_BOARDS = {
     "heltec_v3": "heltec-v3",
     "heltec_v4": "heltec-v4",
     "heltec_v4r8": "heltec-v4r8",
+    "lilygo_tbeam_supreme": "lilygo-tbeam-supreme",
 }
 HELTEC_MERGED = ["companion", "repeater", "room_server", "sensor", "kiss", "observer"]
 HELTEC_OTA = ["companion", "repeater", "room_server", "observer"]

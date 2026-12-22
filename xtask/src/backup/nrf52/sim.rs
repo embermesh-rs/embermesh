@@ -156,7 +156,9 @@ impl Sim {
             | Board::HeltecV3
             | Board::HeltecV4
             | Board::HeltecV4R8
-            | Board::LilygoTbeam1w => {
+            | Board::LilygoTbeam1w
+            | Board::StationG2
+            | Board::LilygoTbeamSupreme => {
                 unreachable!("not an nRF52840 board")
             }
         };

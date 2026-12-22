@@ -84,13 +84,13 @@ def stub_inputs(root):
                  "xiao_nrf52840_wipe.uf2", "xiao_nrf52840_wipe-ota.zip",
                  "xiao_nrf52840_WIPE-identity-and-contacts.uf2"):
         put(os.path.join(out, name))
-    for board in ("xiao_esp32s3", "rak3112", "lilygo_tbeam_1w"):
+    for board in ("xiao_esp32s3", "rak3112", "lilygo_tbeam_1w", "station_g2"):
         for role in ("companion", "repeater", "room_server", "repeater_uplink", "room_server_uplink",
                      "sensor", "kiss", "observer"):
             put(os.path.join(esp, f"{board}_{role}-merged.bin"))
             put(os.path.join(esp, f"{board}_{role}.ota"))
         put(os.path.join(esp, f"{board}_repeater_bridge_rs232-merged.bin"))
-    for board in ("heltec_v3", "heltec_v4", "heltec_v4r8"):
+    for board in ("heltec_v3", "heltec_v4", "heltec_v4r8", "lilygo_tbeam_supreme"):
         for role in ("companion", "repeater", "room_server", "sensor", "kiss", "observer"):
             put(os.path.join(esp, f"{board}_{role}-merged.bin"))
         for role in ("companion", "repeater", "room_server", "observer"):
