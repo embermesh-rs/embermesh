@@ -15,6 +15,8 @@
 //! | Seeed T1000-E   | S140 v7     | 0x27000   | 0xD0000 |
 //! | SenseCAP Solar  | S140 v7     | 0x27000   | 0xD0000 |
 //! | Heltec T114     | S140 v6.1.1 | 0x26000   | 0xD0000 |
+//! | Wio Tracker L1  | S140 v7     | 0x27000   | 0xD0000 |
+//! | WisMesh Tag     | S140 v6.1.1 | 0x26000   | 0xD0000 |
 //!
 //! RAM starts at 0x20000008: the MBR keeps 8 bytes at the bottom of RAM.
 //!
@@ -86,7 +88,7 @@ const RETAINED_BYTES: u32 = 32;
 
 /// Binary name, chip and application start address. Only the bins of the chip feature that is on
 /// get a `memory.x`.
-const BINS: [(&str, Chip, u32); 72] = [
+const BINS: [(&str, Chip, u32); 86] = [
     ("xiao_nrf52840_repeater", Chip::Nrf52, 0x0002_7000),
     ("xiao_nrf52840_companion", Chip::Nrf52, 0x0002_7000),
     ("heltec_t1_repeater", Chip::Nrf52, 0x0002_6000),
@@ -153,6 +155,20 @@ const BINS: [(&str, Chip, u32); 72] = [
     ("heltec_t114_kiss", Chip::Nrf52, 0x0002_6000),
     ("heltec_t114_maint", Chip::Nrf52, 0x0002_6000),
     ("heltec_t114_wipe", Chip::Nrf52, 0x0002_6000),
+    ("seeed_wio_tracker_l1_companion", Chip::Nrf52, 0x0002_7000),
+    ("seeed_wio_tracker_l1_repeater", Chip::Nrf52, 0x0002_7000),
+    ("seeed_wio_tracker_l1_room_server", Chip::Nrf52, 0x0002_7000),
+    ("seeed_wio_tracker_l1_sensor", Chip::Nrf52, 0x0002_7000),
+    ("seeed_wio_tracker_l1_kiss", Chip::Nrf52, 0x0002_7000),
+    ("seeed_wio_tracker_l1_maint", Chip::Nrf52, 0x0002_7000),
+    ("seeed_wio_tracker_l1_wipe", Chip::Nrf52, 0x0002_7000),
+    ("rak_wismesh_tag_companion", Chip::Nrf52, 0x0002_6000),
+    ("rak_wismesh_tag_repeater", Chip::Nrf52, 0x0002_6000),
+    ("rak_wismesh_tag_room_server", Chip::Nrf52, 0x0002_6000),
+    ("rak_wismesh_tag_sensor", Chip::Nrf52, 0x0002_6000),
+    ("rak_wismesh_tag_kiss", Chip::Nrf52, 0x0002_6000),
+    ("rak_wismesh_tag_maint", Chip::Nrf52, 0x0002_6000),
+    ("rak_wismesh_tag_wipe", Chip::Nrf52, 0x0002_6000),
     ("bringup", Chip::Nrf52, 0x0002_7000),
     // Dev only, never shipped: the on-target P-256 self-test (Heltec T1 layout).
     ("p256_selftest", Chip::Nrf52, 0x0002_6000),

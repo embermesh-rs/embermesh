@@ -23,14 +23,15 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$dist"
 
 roles=(repeater companion room_server sensor kiss)
-# The SenseCAP Solar Node P1 and the Heltec T114 are untested boards, marked Untested.
-for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak4631 seeed_sensecap_solar heltec_t114; do
+# The SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1 and the WisMesh Tag are untested
+# boards, marked Untested.
+for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak4631 seeed_sensecap_solar heltec_t114 \
+  seeed_wio_tracker_l1 rak_wismesh_tag; do
   for role in "${roles[@]}"; do
     install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"
   done
 done
-# The RAK3401 and the Seeed T1000-E (an untested board, marked Untested) have repeater and
-# companion only.
+# The RAK3401 and the Seeed T1000-E have repeater and companion only.
 for board in rak3401_1w seeed_t1000e; do
   for role in repeater companion; do
     install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"
@@ -81,10 +82,11 @@ stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/tools"
 maint_files=()
-# The RAK4631's, the T1000-E's, the SenseCAP Solar Node's and the T114's too: the web flasher's
+# The RAK4631's, the T1000-E's, the SenseCAP Solar Node's, the T114's, the Wio Tracker L1's and the
+# WisMesh Tag's too: the web flasher's
 # nRF52 backup runs the maint image.
 for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak3401_1w rak4631 seeed_t1000e \
-  seeed_sensecap_solar heltec_t114; do
+  seeed_sensecap_solar heltec_t114 seeed_wio_tracker_l1 rak_wismesh_tag; do
   for f in "${board}_maint-ota.zip" "${board}_wipe-ota.zip" "${board}_WIPE-identity-and-contacts.uf2"; do
     install -m 644 "$maint/$f" "$stage/tools/"
     maint_files+=("tools/$f")

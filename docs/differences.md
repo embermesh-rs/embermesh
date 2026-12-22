@@ -529,7 +529,7 @@ for rule: the commands and replies are in the [CLI reference](cli.md#gps), check
 against ZephCore built with the guard. Stock MeshCore has nothing like it.
 
 - **On by default, on every image with a GPS** (Heltec T1 and T096, LilyGo T-Echo and T-Deck,
-  SenseCAP Solar P1, Heltec T114, Seeed T1000-E). ZephCore's release builds leave the guard out
+  SenseCAP Solar P1, Heltec T114, Wio Tracker L1, WisMesh Tag, Seeed T1000-E). ZephCore's release builds leave the guard out
   (`CONFIG_ZEPHCORE_GPS_GUARD` is off), so on ZephCore the commands answer `Unknown command` and
   every fix is taken as it comes. `gps guard off` turns it off here. On an image without a GPS the
   commands answer `Unknown command`, as on ZephCore; with a GPS that did not answer at boot,
@@ -1294,8 +1294,9 @@ differences:
 - **RAK3401 + RAK13302 1 W**: GPS, WisBlock sensors and a display
   are not wired. System OFF draws about 249 uA, where ZephCore leaves the PA rails on (about
   9.7 mA).
-- **Seeed T1000-E** (nRF52840, Semtech LR1110 radio, Airoha AG3335 GPS, no screen): untested on
-  hardware, released and marked Untested. Board name `seeed-t1000e` (alias
+- **Seeed T1000-E** (nRF52840, Semtech LR1110 radio, Airoha AG3335 GPS, no screen): released, tested
+  on hardware (companion; the repeater has no separate report, and a GPS position fix and a soak
+  are not confirmed). Board name `seeed-t1000e` (alias
   `t1000e`). Differences from MeshCore and ZephCore:
   - **7.8 kHz bandwidth.** The LR1110 driver refuses it. `set radio` is accepted by the CLI, but
     the radio keeps its previous settings.
@@ -1308,7 +1309,7 @@ differences:
   - **LR1110 firmware.** The radio's own firmware below `0x0303` cannot use the MeshCore sync word.
     ZephCore ships an updater for it; EmberMesh does not.
   - **Bootloader.** The bootloader may not read the button (it expects the opposite polarity). Use
-    the 1200-baud touch or `start dfu` ([flashing.md](flashing.md#seeed-t1000-e-untested)).
+    the 1200-baud touch or `start dfu` ([flashing.md](flashing.md#seeed-t1000-e)).
   - **Coming from Meshtastic.** Flash the board's wipe image once before the first node image
     (see [Storage and files](#storage-and-files)).
 - **RAK4631 WisBlock core** (nRF52840 and SX1262): released, tested on hardware (repeater). ZephCore releases it as companion and repeater only; EmberMesh
@@ -1317,7 +1318,7 @@ differences:
   same identity as a RAK3401, so only the board name and `--serial` tell them apart. The firmware
   never writes UICR `NFCPINS`; the user button on P0.09 works only when the NFC pins are already
   GPIOs. Environment
-  sensors (feature `env-sensors`, RAK4631 images only), a RAK1901 (SHTC3) and a RAK1906 (BME680),
+  sensors (feature `env-sensors`, RAK4631 and Wio Tracker L1 images only), a RAK1901 (SHTC3) and a RAK1906 (BME680),
   are only partly tested on hardware: the repeater's BME680 reports voltage, temperature, humidity, pressure and gas resistance; the RAK1901 has not been tried. Telemetry follows ZephCore: only for requesters with the
   environment permission; channels 2, 3... in probe order SHTC3, then BME680 (a sensor missing at
   boot takes no channel; one whose read fails keeps its channel and reports nothing). SHTC3:
@@ -1377,6 +1378,31 @@ differences:
   - **P1.05.** MeshCore drives it high as a radio power enable; it is the GPS's serial line into
     the MCU, so EmberMesh (as ZephCore) does not.
   - **Unused hardware.** The QSPI flash (as in ZephCore) and the WS2812 LEDs are not used.
+- **Seeed Wio Tracker L1** (nRF52840 and SX1262, L76KB GPS, 2 MB QSPI flash, SH1106 OLED):
+  untested on hardware, released and marked Untested. Board name `seeed-wio-tracker-l1` (alias
+  `wio-l1`); all five roles; the L1 Pro is the same board. ZephCore releases it as companion and
+  repeater only. The Wio Tracker L1 1W is a different product and is not supported. Differences from
+  ZephCore and MeshCore:
+  - **Headless.** The OLED is not driven and the joystick is not used; the buzzer is held silent.
+    The OLED may keep an old picture after a reflash until a power cycle.
+  - **Battery multiplier.** ZephCore's 7236; MeshCore's works out to 7200. Only the top point of
+    ZephCore's battery curve (4190 mV) is used.
+  - **LED.** The one LED is the heartbeat and there is no radio LED, as in ZephCore; MeshCore
+    blinks it on transmit.
+  - **GPS standby.** There is no supply switch: P1.09 is the module's WAKEUP line. Off and between
+    fixes the module is in standby, still powered, as in ZephCore.
+  - **Grove sensors.** An SHTC3 or a BME680 on the Grove port is read; ZephCore probes more types.
+- **RAK WisMesh Tag** (nRF52840 and SX1262, AT6558R GPS, no screen): untested on hardware,
+  released and marked Untested. Board name `rak-wismesh-tag` (alias `wismesh-tag`); all five roles.
+  ZephCore releases it as companion and repeater only. Differences from ZephCore and MeshCore:
+  - **Board power enable.** P0.12 is held high, as in ZephCore. MeshCore also names it a second
+    button and never drives it.
+  - **Battery.** ZephCore's measured multiplier 5973, not MeshCore's computed 6161. Only the top
+    point of ZephCore's battery curve (4160 mV) is used.
+  - **Accelerometer.** The LIS2DH is not used. The 3V3 rail that feeds it is switched with the GPS.
+  - **Bootloader.** The board id `WisMesh-Tag` is accepted for this board only; a RAK4631 board id,
+    which a factory Tag reports, is accepted with a warning
+    ([flashing.md](flashing.md#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested)).
 - **Heltec T1**: wake from power-off with the bottom button (ZephCore's top button is read by the
   bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen
   only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode. A first long press on the Advert page sends zero-hop, and a second
@@ -1540,11 +1566,11 @@ differences:
 
 ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
 and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
-`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, Heltec T114, RAK3401, RAK4631, SenseCAP Solar Node P1, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3,
+`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, Heltec T114, RAK3401, RAK4631, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3,
 RAK3112, the Heltec WiFi LoRa 32 V3, V4 and V4-R8 and the LilyGo T-Beam 1W. How they differ from a plain flash:
 
 - **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
-  (XIAO nRF52840, SenseCAP Solar Node P1, T-Echo) the contacts, read twice and checked with SHA-256.
+  (XIAO nRF52840, SenseCAP Solar Node P1, Wio Tracker L1, T-Echo) the contacts, read twice and checked with SHA-256.
 - **They can put the data back.** On the nRF52840 boards the UF2 bootloader only accepts writes
   below `0xEA000`, so a UF2 cannot restore data. The tools flash a small `maint` image that writes
   it over USB, then put an app back.
@@ -1778,9 +1804,9 @@ you move a node.
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |
 | Companion WiFi | ESP32-S3 only (in the normal companion image): the XIAO ESP32-S3, and the RAK3112, Heltec V4-R8 and T-Beam 1W companions (marked Untested). See [Companion WiFi](#companion-wifi) |
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
-| LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E (untested; see [Boards](#boards)) |
+| LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E (see [Boards](#boards)) |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E, SenseCAP Solar Node P1 and Heltec T114 (not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8 and LilyGo T-Beam 1W | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1 and WisMesh Tag (the last four not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8 and LilyGo T-Beam 1W | Not supported |
 | Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
 

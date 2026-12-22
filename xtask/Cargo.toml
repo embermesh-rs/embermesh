@@ -38,6 +38,27 @@ getrandom = "0.4"
 # The passphrase prompt on the terminal (no echo).
 rpassword = "7.5"
 
+[target.'cfg(windows)'.dependencies]
+# The Windows calls of `src/platform/windows/`: the device tree, COM ports and access lists. The
+# version that ctrlc and rpassword use already, so nothing is added to Cargo.lock.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Devices_Communication",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
 [dev-dependencies]
 # Cross-check: the browser's manifest check accepts what `sign-manifest` signs.
 em-web = { path = "../em-web" }

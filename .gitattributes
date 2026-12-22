@@ -1,0 +1,4 @@
+# Files are checked out as they are in the repository, on every system. Git for Windows would turn
+# the line ends into CRLF by default, which breaks shell scripts and the files that tests compare
+# byte for byte. A few vendored files have CRLF of their own, so there is no `eol=lf` here.
+* -text

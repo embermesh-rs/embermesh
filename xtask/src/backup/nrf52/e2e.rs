@@ -3,7 +3,6 @@
 //! Serial numbers are placeholders.
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +15,7 @@ use super::{AppPlan, RestoreRun, backup, restore};
 use crate::backup::layout::{Layout, layout};
 use crate::backup::manifest::verify_manifest;
 use crate::backup::safety::cleanup_under;
+use crate::platform;
 use crate::table::{Board, Role};
 
 const SERIAL: &str = "0123456789ABCDEF";
@@ -200,13 +200,9 @@ fn backup_reads_every_region_and_puts_the_app_back() {
         ]
     );
     // Private: the directory 700, every file 600.
-    assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+    assert!(platform::is_private(&dir));
     for n in names(&dir) {
-        assert_eq!(
-            fs::metadata(dir.join(&n)).unwrap().mode() & 0o777,
-            0o600,
-            "{n}"
-        );
+        assert!(platform::is_private(&dir.join(&n)), "{n}");
     }
 
     let s = lock(&rig.sim);
@@ -279,7 +275,7 @@ fn restore_writes_only_the_sectors_that_differ() {
     verify_manifest(&safety, rig.l()).unwrap();
     assert!(read(&safety, "lfs.bin") == mutated_lfs);
     assert!(read(&safety, "app.bin") == mutated_app);
-    assert_eq!(fs::metadata(&safety).unwrap().mode() & 0o777, 0o700);
+    assert!(platform::is_private(&safety));
     // A second restore of the same backup writes nothing.
     rig.restore(&dir, AppPlan::Default).unwrap();
     assert_eq!(lock(&rig.sim).writes.len(), 6);
@@ -503,7 +499,7 @@ fn ctrl_c_during_a_backup_removes_the_key_files() {
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     {
         let (root, dir, seen) = (
-            fs::canonicalize(&rig.root).unwrap(),
+            platform::canonicalize(&rig.root).unwrap(),
             dir.clone(),
             seen.clone(),
         );
@@ -550,7 +546,7 @@ fn ctrl_c_during_the_safety_backup_leaves_no_files_and_changes_nothing() {
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     {
         let (root, safety, seen) = (
-            fs::canonicalize(&rig.root).unwrap(),
+            platform::canonicalize(&rig.root).unwrap(),
             safety.clone(),
             seen.clone(),
         );

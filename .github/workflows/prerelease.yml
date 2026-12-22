@@ -48,6 +48,9 @@ jobs:
         with:
           # The tags, to number it and to find the previous one.
           fetch-depth: 0
+          # No token in .git/config while repository scripts run; the Tag step passes it to the
+          # one push that needs it.
+          persist-credentials: false
 
       - name: Version and tag name
         id: prepare
@@ -59,13 +62,17 @@ jobs:
       - name: Tag
         env:
           TAG: ${{ steps.prepare.outputs.tag }}
+          PUSH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # Its own commit, even when nothing changed (no ember-meshcore ref given).
           git commit -q --allow-empty -am "chore(release): $TAG"
           git tag -a "$TAG" -m "EmberMesh $TAG"
-          git push origin "refs/tags/$TAG"
+          # The token goes to this one command only, the way actions/checkout would have stored it.
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=$auth" push origin "refs/tags/$TAG"
 
       # A tag pushed with this workflow's token starts no workflow, so the Release workflow is
       # started on it by hand.

@@ -12,20 +12,18 @@
 //! as far as USB says it: the vendor and product ids and the product strings. EmberMesh firmware
 //! on every nRF52840 board shows the same ids, and every ESP32-S3 board shows the chip's own
 //! USB-Serial-JTAG ids, so those are known by chip only; the board still comes from the command
-//! line (or the menu), and the list says so.
+//! line (or the menu), and the list says so. On Windows the same facts come from the device tree
+//! (see [`crate::platform`]).
 
-use std::fs;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::Path;
 
 use crate::backup::esp32s3::{mac_arg, mac_colon};
 use crate::backup::probe::DEFAULT_PROBE;
-use crate::flash::{SERIAL_DIR, drive_serial, names, valid_probe, valid_serial};
+use crate::flash::{drive_serial, valid_probe, valid_serial};
+use crate::platform;
 use crate::table::{Board, Chip};
 use crate::{Error, Result};
-
-/// Where the kernel lists the USB devices.
-const SYSFS_USB: &str = "/sys/bus/usb/devices";
 
 /// A USB device as sysfs describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +90,8 @@ const NRF52_BOARDS: &[Board] = &[
     Board::SeeedT1000e,
     Board::SeeedSensecapSolar,
     Board::HeltecT114,
+    Board::SeeedWioTrackerL1,
+    Board::RakWismeshTag,
 ];
 
 /// The ESP32-S3 boards: they all show the chip's USB-Serial-JTAG identity.
@@ -362,41 +362,6 @@ pub fn scan_with(devs: &[UsbDev], by_id: &[String], drives: Option<&[String]>) -
     }
 }
 
-/// Reads the USB devices under `dir` (sysfs layout). An entry that cannot be read is skipped.
-pub fn read_usb(dir: &Path) -> Vec<UsbDev> {
-    let text = |p: &Path| {
-        fs::read_to_string(p)
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default()
-    };
-    let hex = |p: &Path| u16::from_str_radix(&text(p), 16).ok();
-    let mut devs: Vec<(String, UsbDev)> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| {
-            let e = e.ok()?;
-            let name = e.file_name().into_string().ok()?;
-            // Interfaces (`1-2:1.0`) have no ids of their own.
-            if name.contains(':') {
-                return None;
-            }
-            let p = e.path();
-            Some((
-                name,
-                UsbDev {
-                    vid: hex(&p.join("idVendor"))?,
-                    pid: hex(&p.join("idProduct"))?,
-                    manufacturer: text(&p.join("manufacturer")),
-                    product: text(&p.join("product")),
-                    serial: text(&p.join("serial")),
-                },
-            ))
-        })
-        .collect();
-    devs.sort_by(|a, b| a.0.cmp(&b.0));
-    devs.into_iter().map(|(_, d)| d).collect()
-}
-
 /// What the board is, as far as USB says.
 pub fn type_text(c: &Candidate) -> String {
     match c.boards {
@@ -626,7 +591,7 @@ pub fn render_list(title: &str, items: &[Item], not_offered: &[String]) -> Strin
                     type_text(c)
                 );
                 if let Some(p) = &c.port {
-                    s += &format!("       port: {SERIAL_DIR}/{p}\n");
+                    s += &format!("       port: {}\n", platform::serial_label(p));
                 }
             }
             Item::DefaultProbe(sel) => {
@@ -666,7 +631,7 @@ pub fn render_summary(what: &str, board: Board, item: &Item) -> String {
                 type_text(c)
             );
             if let Some(p) = &c.port {
-                s += &format!("  port      {SERIAL_DIR}/{p}\n");
+                s += &format!("  port      {}\n", platform::serial_label(p));
             }
             if c.boards.len() > 1 {
                 s += &format!(
@@ -711,9 +676,9 @@ fn default_probe_text() -> String {
 /// Scans the machine: sysfs, `/dev/serial/by-id` and `/dev/disk/by-id`.
 pub fn scan_system() -> Scan {
     scan_with(
-        &read_usb(Path::new(SYSFS_USB)),
-        &names(SERIAL_DIR),
-        Some(&names(crate::flash::DISK_DIR)),
+        &platform::usb_devices(),
+        &platform::serial_names(),
+        Some(&platform::disk_names()),
     )
 }
 
@@ -1051,7 +1016,12 @@ mod tests {
         assert!(out.contains("Only one matching board"), "{out}");
         assert!(out.contains("serial    0123456789ABCDEF"), "{out}");
         assert!(out.contains("board     xiao-nrf52840"), "{out}");
-        assert!(out.contains("/dev/serial/by-id/usb-EmberMesh"), "{out}");
+        assert!(
+            out.contains(&platform::serial_label(
+                "usb-EmberMesh_EmberMesh_Companion_0123456789ABCDEF-if00"
+            )),
+            "{out}"
+        );
         assert!(!out.contains("ttyACM"), "{out}");
         // Declining, or an empty line, writes nothing.
         for a in ["n\n", "\n"] {
@@ -1143,31 +1113,6 @@ mod tests {
         assert!(port_of(&names, "0123456789ABCDEF").is_some());
         assert!(port_of(&names, "123456789ABCDEF").is_none());
         assert!(port_of(&names, "89ABCDEF").is_none());
-    }
-
-    #[test]
-    fn sysfs_is_read_per_device() {
-        let d = std::env::temp_dir().join(format!("xtask-pick-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        let dev = d.join("1-2");
-        fs::create_dir_all(&dev).unwrap();
-        fs::create_dir_all(d.join("1-2:1.0")).unwrap();
-        fs::create_dir_all(d.join("usb1")).unwrap();
-        for (f, v) in [
-            ("idVendor", "2fe3\n"),
-            ("idProduct", "0006\n"),
-            ("manufacturer", "EmberMesh\n"),
-            ("product", "EmberMesh Companion\n"),
-            ("serial", "0123456789ABCDEF\n"),
-        ] {
-            fs::write(dev.join(f), v).unwrap();
-        }
-        // An interface directory with ids is skipped; a directory without ids is too.
-        fs::write(d.join("1-2:1.0/idVendor"), "2fe3\n").unwrap();
-        let got = read_usb(&d);
-        assert_eq!(got, [ember("0123456789ABCDEF")]);
-        assert!(read_usb(&d.join("missing")).is_empty());
-        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

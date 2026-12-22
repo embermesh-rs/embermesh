@@ -1035,20 +1035,42 @@ pub fn utc_stamp(secs: u64) -> String {
 // ---------------------------------------------------------------------------------------------
 // the command line
 
+/// Checks the arguments of a command that can be judged without an image or a board, and returns
+/// the board's device id.
+///
+/// # Errors
+///
+/// A missing or malformed `--serial`, an unusable `--app`, or a `recover` option of another chip.
+pub fn check_args(cmd: &BackupCommand) -> Result<String> {
+    match cmd {
+        BackupCommand::Backup { .. } => {}
+        BackupCommand::Restore { opts, .. } => {
+            AppPlan::from_opts(opts)?;
+        }
+        BackupCommand::Recover { image, .. } => {
+            if *image != RecoverImage::None {
+                return Err(Error::from(
+                    "--restore-full and --stock-hex are for the nRF54L15: recover on an nRF52840 \
+                     restores the backup's data and its app.bin",
+                ));
+            }
+        }
+    }
+    let serial = cmd.serial().ok_or_else(|| {
+        Error::from(
+            "--serial is required for the nRF52840 boards: several boards share one flash \
+             layout, so the board is never guessed",
+        )
+    })?;
+    if !valid_serial(serial) {
+        return Err(Error::from(format!("`{serial}` is not a board serial")));
+    }
+    device_of(serial)
+}
+
 /// Runs one `backup`, `restore` or `recover` command for an nRF52840 board.
 pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
-    let serial_of = |s: &Option<String>| -> Result<String> {
-        let s = s.as_deref().ok_or_else(|| {
-            Error::from(
-                "--serial is required for the nRF52840 boards: several boards share one flash \
-                 layout, so the board is never guessed",
-            )
-        })?;
-        if !valid_serial(s) {
-            return Err(Error::from(format!("`{s}` is not a board serial")));
-        }
-        device_of(s)
-    };
+    let serial = check_args(cmd)?;
     let allow_no_git = allow_no_git_from_env();
     let stamp = utc_stamp(
         SystemTime::now()
@@ -1058,13 +1080,13 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
     match cmd {
         BackupCommand::Backup {
             board,
-            serial,
+            // Read by [`check_args`].
+            serial: _,
             // Refused for every nRF52840 board in `backup::run`.
             port: _,
             dir,
             allow_unknown_bootloader,
         } => {
-            let serial = serial_of(serial)?;
             install_signal_cleanup()?;
             let mut st = drive::UsbStation::new(&serial);
             backup(
@@ -1079,13 +1101,13 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
         }
         BackupCommand::Restore {
             board,
-            serial,
+            // Read by [`check_args`].
+            serial: _,
             // Refused for every nRF52840 board in `backup::run`.
             port: _,
             dir,
             opts,
         } => {
-            let serial = serial_of(serial)?;
             let plan = AppPlan::from_opts(opts)?;
             install_signal_cleanup()?;
             let mut st = drive::UsbStation::new(&serial);
@@ -1103,21 +1125,15 @@ pub fn run(root: &Path, cmd: &BackupCommand) -> Result<()> {
         }
         BackupCommand::Recover {
             board,
-            serial,
+            // Read by [`check_args`].
+            serial: _,
             // Refused for every nRF52840 board in `backup::run`.
             port: _,
             dir,
-            image,
+            image: _,
             clone_identity,
             allow_unknown_bootloader,
         } => {
-            if *image != RecoverImage::None {
-                return Err(Error::from(
-                    "--restore-full and --stock-hex are for the nRF54L15: recover on an nRF52840 \
-                     restores the backup's data and its app.bin",
-                ));
-            }
-            let serial = serial_of(serial)?;
             install_signal_cleanup()?;
             let mut st = drive::UsbStation::new(&serial);
             let r = RestoreRun {
@@ -1199,6 +1215,8 @@ mod tests {
             (Board::HeltecT1, "mesh-node-t1"),
             (Board::Rak3401, "RAK4631-R"),
             (Board::Techo, "LilyGo-T-Echo-v1"),
+            (Board::SeeedWioTrackerL1, "TRACKER L1"),
+            (Board::RakWismeshTag, "WisMesh-Tag"),
         ];
         for (own, id) in ids {
             let info = BootInfo {

@@ -9,9 +9,8 @@
 //! - only `recover` erases the whole chip, and only after the backup has been verified.
 
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -25,6 +24,7 @@ use super::safety::{
     BackupCleanup, PrivateDir, git_state, git_verdict, read_regular, write_private,
 };
 use crate::flash::run_bounded;
+use crate::platform;
 use crate::table::Board;
 use crate::{Error, Result};
 
@@ -134,7 +134,7 @@ pub fn run_recover(
 /// Runs the image guard on an ELF (`--hex`: a HEX file): the unmodified `elf-guard.py`, so one
 /// definition of the allowed windows serves the scripts and the xtask commands.
 fn guard(root: &Path, hex: bool, file: &Path) -> Result<()> {
-    let mut c = Command::new("python3");
+    let mut c = platform::python()?;
     c.arg("-I").arg(root.join("fw-nrf/tools/elf-guard.py"));
     if hex {
         c.arg("--hex");
@@ -169,13 +169,12 @@ pub(super) fn backup(
             )));
         }
     }
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(out)?;
-    fs::set_permissions(out, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    platform::create_private_dir_all(out)?;
+    // Holds the directory to the end of the backup.
+    let guard = platform::make_private(out)?;
     // Absolute, so git sees the real location whatever the working directory is.
-    let abs = fs::canonicalize(out)?;
+    let abs = platform::canonicalize(out)?;
+    guard.check(&abs)?;
     let mut cleanup = BackupCleanup::new(&abs, backup_names(l));
     git_verdict(git_state(&abs)?, allow_no_git, out)?;
     if !probe.has_read() {
@@ -659,9 +658,10 @@ mod tests {
         assert!(private_verified_copy(lay(), &d).is_ok());
         // A symlinked window and a wrong-size window are refused.
         fs::write(d.join("real"), vec![0u8; size(lay(), "bond.bin") as usize]).unwrap();
-        std::os::unix::fs::symlink(d.join("real"), d.join("bond.bin")).unwrap();
-        assert!(err(&d).contains("symlink"));
-        fs::remove_file(d.join("bond.bin")).unwrap();
+        if platform::try_symlink(&d.join("real"), &d.join("bond.bin")) {
+            assert!(err(&d).contains("symlink"));
+            fs::remove_file(d.join("bond.bin")).unwrap();
+        }
         // A file the manifest does not list is not trusted: restore and recover check `lists`.
         fs::write(d.join("full.bin"), [0u8; 16]).unwrap();
         let tmp = private_verified_copy(lay(), &d).unwrap();

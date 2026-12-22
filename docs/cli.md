@@ -439,7 +439,7 @@ approximates)**
 | `gps advert [none\|share\|prefs]`, `get advert.loc`, `set advert.loc <none\|share\|prefs>` | What position adverts carry. `OK`, `Error, invalid policy` |
 | `gps diag`, `get gps diag`, `set gps diag <0\|1\|on\|off>` | Receiver diagnostics. `set` is not saved |
 | `get gps duty`, `set gps duty <sec\|default>` | Seconds between fixes. 0 is always on; 10 to 604800 otherwise |
-| `get gps standby`, `set gps standby <sec\|default>` | Duty intervals up to this keep the module's state; longer ones power it off. Default 3600 **(EM: standby is always a full rail power-off on the T1 and T-Echo)** |
+| `get gps standby`, `set gps standby <sec\|default>` | Duty intervals up to this keep the module's state; longer ones power it off. Default 3600 **(EM: standby is always a full rail power-off on the T1 and T-Echo; the Wio Tracker L1 has no GPS power switch and only enters standby)** |
 | `sensor list [<n>]`, `sensor get <key>`, `sensor set <key> <value>` | Custom sensor settings. The one setting is `gps` |
 
 ## LEDs, buzzer and display

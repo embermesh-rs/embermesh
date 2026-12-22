@@ -4,6 +4,7 @@
 //! `rust-toolchain.toml` selects the pinned nightly, or inside `fw-esp` (the Espressif toolchain). The board and role table is in [`table`].
 
 mod appdesc;
+mod autobuild;
 mod backup;
 mod cli;
 mod dfu_pkg;
@@ -14,6 +15,7 @@ mod menu;
 mod ota;
 mod otafix;
 mod pick;
+mod platform;
 mod sign_manifest;
 mod table;
 
@@ -357,7 +359,10 @@ fn dispatch() -> Result<()> {
     }
     match cli::parse(args)? {
         cli::Command::Menu => menu::run(&root())?,
-        cli::Command::Help => write_text(std::io::stdout().lock(), &format!("{}\n", cli::USAGE))?,
+        cli::Command::Help => write_text(
+            std::io::stdout().lock(),
+            &format!("{}\n{}", cli::USAGE, platform::USAGE_NOTE),
+        )?,
         cli::Command::List { json } => {
             let text = if json { list_json() } else { list_text() };
             write_text(std::io::stdout().lock(), &text)?;
@@ -374,6 +379,9 @@ fn dispatch() -> Result<()> {
                 );
                 pick_serial(args.image.board, &what, &mut args.serial)?;
             }
+            // The key as the build reads it, so the two cannot disagree on whether there is one.
+            let key_set = || Ok(ota::pubkey_from_env()?.is_some());
+            autobuild::for_flash(&root(), &args, &key_set, &mut build)?;
             flash::flash(&root(), &args)?
         }
         cli::Command::FlashImage(mut a) => {
@@ -386,9 +394,15 @@ fn dispatch() -> Result<()> {
             };
             backup::flash_elf(&root(), a.board, &a.elf, a.serial.as_deref(), &esp)?;
         }
-        cli::Command::FlashForeign(a) => flash::flash_foreign(&root(), &a)?,
+        cli::Command::FlashForeign(a) => {
+            flash::precheck_foreign(&a)?;
+            // The current firmware is read through the maint image.
+            autobuild::for_maint(&root(), a.board, &mut build)?;
+            flash::flash_foreign(&root(), &a)?
+        }
         cli::Command::Backup(mut cmd) => {
             pick_backup(&mut cmd)?;
+            autobuild::for_backup(&root(), &cmd, &mut build)?;
             backup::run(&root(), &cmd)?
         }
         cli::Command::BackupSeal(a) => backup::sealed::run_seal(&a.dir, &a.file, a.pass)?,
@@ -508,10 +522,10 @@ mod tests {
     }
 
     #[test]
-    fn list_json_shows_the_t1000e_untested_with_its_node_images_released() {
+    fn list_json_shows_the_t1000e_released_with_its_node_images_released() {
         let j = list_json();
         assert!(j.contains(
-            r#"{"name":"seeed-t1000e","alias":"t1000e","title":"Seeed T1000-E","chip":"nrf52840","status":"untested"}"#
+            r#"{"name":"seeed-t1000e","alias":"t1000e","title":"Seeed T1000-E","chip":"nrf52840","status":"released"}"#
         ));
         for role in ["companion", "repeater"] {
             assert!(j.contains(&format!(
@@ -569,6 +583,43 @@ mod tests {
     }
 
     #[test]
+    fn list_json_shows_the_wio_l1_and_the_wismesh_tag_untested_with_five_released_images() {
+        let j = list_json();
+        for (name, alias, title, prefix) in [
+            (
+                "seeed-wio-tracker-l1",
+                "wio-l1",
+                "Seeed Wio Tracker L1",
+                "seeed_wio_tracker_l1",
+            ),
+            (
+                "rak-wismesh-tag",
+                "wismesh-tag",
+                "RAK WisMesh Tag",
+                "rak_wismesh_tag",
+            ),
+        ] {
+            assert!(j.contains(&format!(
+                r#"{{"name":"{name}","alias":"{alias}","title":"{title}","chip":"nrf52840","status":"untested"}}"#
+            )));
+            for role in ["companion", "repeater", "room-server", "sensor", "kiss"] {
+                let bin = format!("{prefix}_{}", role.replace('-', "_"));
+                assert!(
+                    j.contains(&format!(
+                        r#"{{"board":"{name}","role":"{role}","bin":"{bin}","shipped":true,"release":true}}"#
+                    )),
+                    "{bin}"
+                );
+            }
+            for role in ["maint", "wipe"] {
+                assert!(j.contains(&format!(
+                    r#"{{"board":"{name}","role":"{role}","bin":"{prefix}_{role}","shipped":false,"release":false}}"#
+                )));
+            }
+        }
+    }
+
+    #[test]
     fn board_status_matches_the_web_flasher() {
         for b in table::Board::ALL {
             assert_eq!(
@@ -583,10 +634,10 @@ mod tests {
     #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
-        assert_eq!(steps.len(), 41 + 18 + 7 + 7 + 21 + 18 + 10);
+        assert_eq!(steps.len(), 51 + 22 + 7 + 7 + 21 + 18 + 10);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
-            steps[..41]
+            steps[..51]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf52840 && i.shipped && !d)
         );
@@ -600,59 +651,63 @@ mod tests {
         assert_eq!(steps[24].0.bin, "heltec_t096_companion");
         assert_eq!(steps[28].0.bin, "heltec_t096_kiss");
         assert!(steps[24..29].iter().all(|(i, _)| i.shipped && i.release));
-        // The Seeed T1000-E images (released, marked untested) come after them.
+        // The Seeed T1000-E images (released) come after them.
         assert_eq!(steps[29].0.bin, "seeed_t1000e_companion");
         assert_eq!(steps[30].0.bin, "seeed_t1000e_repeater");
         assert!(steps[29..31].iter().all(|(i, _)| i.shipped && i.release));
-        // The SenseCAP Solar Node and the Heltec T114 images (released, marked untested) close
-        // the shipped nRF52840 set.
+        // The SenseCAP Solar Node, Heltec T114, Wio Tracker L1 and WisMesh Tag images (released,
+        // marked untested) close the shipped nRF52840 set.
         assert_eq!(steps[31].0.bin, "seeed_sensecap_solar_companion");
         assert_eq!(steps[35].0.bin, "seeed_sensecap_solar_kiss");
         assert_eq!(steps[36].0.bin, "heltec_t114_companion");
         assert_eq!(steps[40].0.bin, "heltec_t114_kiss");
-        assert!(steps[31..41].iter().all(|(i, _)| i.shipped && i.release));
-        // The nine maint and the nine wipe tool images follow the shipped nRF52840 images.
+        assert_eq!(steps[41].0.bin, "seeed_wio_tracker_l1_companion");
+        assert_eq!(steps[45].0.bin, "seeed_wio_tracker_l1_kiss");
+        assert_eq!(steps[46].0.bin, "rak_wismesh_tag_companion");
+        assert_eq!(steps[50].0.bin, "rak_wismesh_tag_kiss");
+        assert!(steps[31..51].iter().all(|(i, _)| i.shipped && i.release));
+        // The eleven maint and the eleven wipe tool images follow the shipped nRF52840 images.
         assert!(
-            steps[41..50]
+            steps[51..62]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf52840 && i.role == table::Role::Maint && !d)
         );
         assert!(
-            steps[50..59]
+            steps[62..73]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf52840 && i.role == table::Role::Wipe && !d)
         );
         assert!(
-            steps[59..66]
+            steps[73..80]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf54l15 && !d)
         );
-        assert!(steps[66..73].iter().all(|(_, d)| *d));
+        assert!(steps[80..87].iter().all(|(_, d)| *d));
         // The ESP32-S3 images come last, XIAO first.
         assert!(
-            steps[73..]
+            steps[87..]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Esp32s3 && !d)
         );
-        assert_eq!(steps[73].0.bin, "xiao_esp32s3_companion");
-        assert_eq!(steps[78].0.bin, "xiao_esp32s3_observer");
-        assert_eq!(steps[79].0.bin, "xiao_esp32s3_repeater_uplink");
-        assert_eq!(steps[80].0.bin, "xiao_esp32s3_room_server_uplink");
-        assert_eq!(steps[81].0.bin, "xiao_esp32s3_repeater_bridge_rs232");
-        assert_eq!(steps[82].0.bin, "xiao_esp32s3_repeater_bridge_espnow");
-        assert_eq!(steps[87].0.bin, "rak3112_kiss");
-        assert_eq!(steps[88].0.bin, "rak3112_observer");
-        assert_eq!(steps[92].0.bin, "rak3112_repeater_bridge_espnow");
+        assert_eq!(steps[87].0.bin, "xiao_esp32s3_companion");
+        assert_eq!(steps[92].0.bin, "xiao_esp32s3_observer");
+        assert_eq!(steps[93].0.bin, "xiao_esp32s3_repeater_uplink");
+        assert_eq!(steps[94].0.bin, "xiao_esp32s3_room_server_uplink");
+        assert_eq!(steps[95].0.bin, "xiao_esp32s3_repeater_bridge_rs232");
+        assert_eq!(steps[96].0.bin, "xiao_esp32s3_repeater_bridge_espnow");
+        assert_eq!(steps[101].0.bin, "rak3112_kiss");
+        assert_eq!(steps[102].0.bin, "rak3112_observer");
+        assert_eq!(steps[106].0.bin, "rak3112_repeater_bridge_espnow");
         // The three Heltec WiFi LoRa 32 boards follow with six images each, then the T-Deck.
-        assert_eq!(steps[93].0.bin, "heltec_v3_companion");
-        assert_eq!(steps[98].0.bin, "heltec_v3_observer");
-        assert_eq!(steps[99].0.bin, "heltec_v4_companion");
-        assert_eq!(steps[105].0.bin, "heltec_v4r8_companion");
-        assert_eq!(steps[110].0.bin, "heltec_v4r8_observer");
+        assert_eq!(steps[107].0.bin, "heltec_v3_companion");
+        assert_eq!(steps[112].0.bin, "heltec_v3_observer");
+        assert_eq!(steps[113].0.bin, "heltec_v4_companion");
+        assert_eq!(steps[119].0.bin, "heltec_v4r8_companion");
+        assert_eq!(steps[124].0.bin, "heltec_v4r8_observer");
         // The T-Beam 1W follows with the RAK3112's ten images, then the T-Deck.
-        assert_eq!(steps[111].0.bin, "lilygo_tbeam_1w_companion");
-        assert_eq!(steps[120].0.bin, "lilygo_tbeam_1w_repeater_bridge_espnow");
-        assert_eq!(steps[121].0.bin, "lilygo_tdeck_companion");
+        assert_eq!(steps[125].0.bin, "lilygo_tbeam_1w_companion");
+        assert_eq!(steps[134].0.bin, "lilygo_tbeam_1w_repeater_bridge_espnow");
+        assert_eq!(steps[135].0.bin, "lilygo_tdeck_companion");
     }
 
     #[test]
@@ -663,10 +718,10 @@ mod tests {
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
         let steps = plan(&extras, &[]).unwrap();
-        assert_eq!(steps.len(), 41 + 18 + 1 + 7 + 7 + 2 + 21 + 18 + 10);
-        assert_eq!(steps[59].0.bin, "p256_selftest");
-        assert_eq!(steps[59].0.chip, Chip::Nrf52840);
-        let tail: Vec<_> = steps[74..76].iter().map(|(i, d)| (i.bin, *d)).collect();
+        assert_eq!(steps.len(), 51 + 22 + 1 + 7 + 7 + 2 + 21 + 18 + 10);
+        assert_eq!(steps[73].0.bin, "p256_selftest");
+        assert_eq!(steps[73].0.chip, Chip::Nrf52840);
+        let tail: Vec<_> = steps[88..90].iter().map(|(i, d)| (i.bin, *d)).collect();
         assert_eq!(tail, [("bringup_nrf54", true), ("p256_selftest", true)]);
     }
 

@@ -12,9 +12,11 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | LilyGo T-Echo | nRF52840 | UF2 drive | [nRF52840 boards](#nrf52840-boards-uf2) |
 | RAK4631 WisBlock core | nRF52840 | UF2 drive | [RAK4631](#rak4631) |
 | Heltec Mesh Node T096 | nRF52840 | UF2 drive | [Heltec T096](#heltec-t096) |
-| Seeed T1000-E | nRF52840 | UF2 drive (label `T1000-E`). Untested on hardware: released, marked Untested | [Seeed T1000-E](#seeed-t1000-e-untested) |
+| Seeed T1000-E | nRF52840 | UF2 drive (label `T1000-E`) | [Seeed T1000-E](#seeed-t1000-e) |
 | Seeed SenseCAP Solar Node P1 | nRF52840 | UF2 drive (the OTAFIX Solar bootloader, or the XIAO's). Untested on hardware: released, marked Untested | [Solar Node P1 and T114](#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) |
 | Heltec Mesh Node T114 | nRF52840 | UF2 drive (label `HT-n5262`). Untested on hardware: released, marked Untested | [Solar Node P1 and T114](#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) |
+| Seeed Wio Tracker L1 (not the L1 1W) | nRF52840 | UF2 drive (label `TRACKER L1`). Untested on hardware: released, marked Untested | [Wio Tracker L1 and WisMesh Tag](#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested) |
+| RAK WisMesh Tag | nRF52840 | UF2 drive (label `RAK4631`, though it is not a RAK4631). Untested on hardware: released, marked Untested | [Wio Tracker L1 and WisMesh Tag](#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
@@ -43,7 +45,7 @@ it), `docs/security.md` and `docs/maintaining.md` (for maintainers).
   `observer` (hears the mesh and publishes to MQTT over WiFi; see [observer.md](observer.md)),
   `repeater-uplink` and `room-server-uplink` (the repeater and room server with the MQTT broker
   uplink; the plain `repeater` and `room_server` have none). The
-  RAK3401 has only `companion` and `repeater`; the RAK4631, the Heltec T096, the SenseCAP Solar Node P1 and the Heltec T114 have the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
+  RAK3401 has only `companion` and `repeater`; the RAK4631, the Heltec T096, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1 and the WisMesh Tag have the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
   nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow` (ESP32-S3 boards) join two
   repeaters over a wire or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
   ESP32-S3; the RAK3112 ones too, marked Untested ([bridges.md](bridges.md)). The three Heltec
@@ -70,13 +72,14 @@ it), `docs/security.md` and `docs/maintaining.md` (for maintainers).
 These boards have a UF2 bootloader. It shows a USB drive; copying a `.uf2` file to the drive
 writes the app and reboots.
 
-Each image is built for one bootloader layout: the XIAO, the T1000-E and the SenseCAP Solar Node P1
-use base `0x27000`, the others `0x26000`. Only flash the image named for your board. Image names are in
+Each image is built for one bootloader layout: the XIAO, the T1000-E, the SenseCAP Solar Node P1
+and the Wio Tracker L1 use base `0x27000`, the others `0x26000`. Only flash the image named for your board. Image names are in
 [building.md](building.md#build-the-images).
 
 ### The quick way: `cargo xtask flash`
 
-On Linux, `cargo xtask flash` does steps 1 and 2 below for you:
+`cargo xtask flash` does steps 1 and 2 below for you (on Linux, and on Windows with the
+differences in [Windows](#windows)):
 
 ```sh
 cargo xtask build xiao repeater
@@ -99,11 +102,45 @@ It checks the UF2 file, does the 1200-baud touch if needed, waits for the drive,
 reports the same serial, mounts it with `udisksctl` if needed (it needs `lsblk`, `stty` and
 `udisksctl`), checks the bootloader's `INFO_UF2.TXT` as `backup` does (a Model or Board-ID of
 another board is refused; one it does not know needs `--allow-unknown-bootloader`), copies the file and waits for the board to restart. If no EmberMesh USB port comes
-back within 30 seconds it only warns, since bring-up images may not enumerate. It needs the `.uf2`
-in `fw-nrf/out/` first. For the nRF54L15 the same command runs `elf-guard.py` and
+back within 60 seconds it only warns, since bring-up images may not enumerate. If the
+image is not built yet, `flash` builds it first; a failed build stops before the board is touched. An
+image that is already in the output folder is used as it is, and `flash` prints its age: after a
+`git pull` add `--build` to rebuild it. A missing ESP32-S3 image is only built by itself when
+`EM_OTA_PUBKEY` is set, because without a key it accepts unsigned updates from anyone in range;
+`--build` builds it anyway. For the nRF54L15 the same command runs `elf-guard.py` and
 `tools/nrf54-flash.sh` (see [XIAO nRF54L15](#xiao-nrf54l15-swd)); back up first.
 
 To do it by hand, follow the steps below.
+
+### Windows
+
+`cargo xtask` runs on Windows with the same commands and the same checks. **On Windows it
+has only been tested with a Heltec T1 so far**, not with the other boards, the nRF54L15 or the ESP32-S3,
+and not `restore` or `recover`: back up first, and use Linux or the [web flasher](#web-flasher) if you
+cannot risk the node. What to install: [building.md](building.md#windows).
+
+- Boards are still chosen by `--serial` only, never by a COM port or drive letter. Windows has no
+  `/dev/serial/by-id`, so xtask makes the same names from what Windows reports about each USB
+  device, and shows the port with them: `COM7 (usb-EmberMesh_EmberMesh_Companion_<SERIAL>-if00)`.
+- To find a serial, leave out `--serial`: in a terminal the [board picker](#the-board-picker) lists
+  the boards.
+- The Heltec V3 takes `--port COMn` (Device Manager shows the number, under "Ports (COM & LPT)"). The
+  port must be a CP210x, and xtask checks before each step that it is still the same device.
+- Do not unplug, replug or swap boards during an operation. `espflash` and `esptool` open an ESP32-S3
+  as `COMn`, which does not say which board it is: xtask reads the MAC before and after each step and
+  stops if it differs, but it cannot rule out that a board swapped in between was written or erased.
+- The bootloader's drive needs a drive letter. Windows normally gives it one. Close Explorer windows
+  and serial terminals that use the board.
+- Backup directories and files are open to your user and the system only. xtask sets that access
+  list and reads it back, and refuses a drive that cannot keep it (FAT and exFAT USB sticks). An
+  encrypted `.embackup` file may go on such a drive. Do not put a backup in a folder that OneDrive
+  or another service syncs: that uploads the private keys in it. While a backup runs, its directory
+  and the ones above it cannot be renamed.
+- Ctrl-C and closing the console window remove an unfinished backup. A logoff or a shutdown may not:
+  Windows can end xtask without warning. Then delete the unfinished directory (it has no `.crc`)
+  yourself.
+- If `espflash.toml`, `espflash_ports.toml` or `esptool.cfg` is in `%LOCALAPPDATA%` or a directory
+  above it, xtask refuses to run those tools, since they could read it.
 
 ### The board picker
 
@@ -157,7 +194,7 @@ as the release or the DEV variant (flagged). An ESP32-S3 build is signed or not 
 without it the summary says `DEV, UNSIGNED` and warns that it accepts unsigned updates; with it, it
 says the image is signed with that key, and a stand-in or throwaway key is not for a node in use. The
 summary also reminds you that an ESP32-S3 node running another image needs `cargo xtask backup`
-and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, T1000-E, SenseCAP Solar Node P1, T114) say so, and the LR2021 carrier's, which
+and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, SenseCAP Solar Node P1, T114, Wio Tracker L1, WisMesh Tag) say so, and the LR2021 carrier's, which
 are built but not released, say that.
 
 ```
@@ -249,14 +286,15 @@ cargo xtask recover <board> --serial <SERIAL> <dir>
 [The quick way](#the-quick-way-cargo-xtask-flash). `<dir>` is the backup directory, for example
 `~/em-backup/xiao`.
 
-The commands need Linux with `lsblk`, `stty` and `udisksctl` (the same as `cargo xtask flash`), and
-`git`. Only one process may use the board's serial port at a time.
+The commands need `git` and, on Linux, `lsblk`, `stty` and `udisksctl` (the same as
+`cargo xtask flash`). On Windows see [Windows](#windows). Only one process may use the board's serial port at a time.
 
 **Why a `maint` image.** The UF2 bootloader only accepts writes below `0xEA000`, so you cannot put
-data back by copying a UF2 file. The identity and settings are data, and on the XIAO, SenseCAP Solar Node P1 and T-Echo
+data back by copying a UF2 file. The identity and settings are data, and on the XIAO, SenseCAP Solar Node P1, Wio Tracker L1 and T-Echo
 the contacts live in the external flash, which a UF2 cannot reach at all. `maint` is a small app
 that reads and writes these areas over USB. The tool flashes it for you, then puts an app back.
-Build it once per board before you use the commands (`cargo xtask build all` builds it too):
+If it is not built yet, the commands build it first (`--app <role>` builds that role's image too). One
+that is there is used, and its age is printed. To rebuild it, for example after a `git pull`:
 
 ```sh
 cargo xtask build xiao maint
@@ -287,10 +325,10 @@ says so and gives the `restore ... --app backup` command that finishes the job.
 
 | File | What |
 |---|---|
-| `app.bin` | The app from its base (`0x27000` on the XIAO, the T1000-E and the SenseCAP Solar Node P1, `0x26000` on the others) up to `0xD0000` |
+| `app.bin` | The app from its base (`0x27000` on the XIAO, the T1000-E, the SenseCAP Solar Node P1 and the Wio Tracker L1, `0x26000` on the others) up to `0xD0000` |
 | `bond.bin` | The bond store at `0xD0000` (16 KiB) |
 | `lfs.bin` | The `/lfs` volume at `0xD4000` (128 KiB): identity, prefs, repeater files |
-| `ext.bin` | The external QSPI flash (2 MiB): contacts and channels. XIAO, SenseCAP Solar Node P1 and T-Echo only |
+| `ext.bin` | The external QSPI flash (2 MiB): contacts and channels. XIAO, SenseCAP Solar Node P1, Wio Tracker L1 and T-Echo only |
 | `board.txt` | The board, the chip, `device=` (the node's 16-digit USB serial) and what the bootloader said it was |
 | `.crc` | SHA-256 and size of each file |
 
@@ -472,10 +510,12 @@ cargo xtask flash rak4631 sensor --serial <SERIAL>
 - **Sensors.** RAK1901 and RAK1906 modules in the WisBlock sensor slots are found at boot; see
   [differences.md](differences.md#boards).
 
-## Seeed T1000-E (untested)
+## Seeed T1000-E
 
-No one has run the T1000-E images on hardware. The companion and repeater are released, marked
-Untested, so expect bugs and please report what you find; `cargo xtask build` makes them too. The
+Tested on hardware (companion): it sends and receives on a real mesh, the LR1110 (firmware
+`0x0307`) probes and configures cleanly, the battery reading works and the GPS sends NMEA data. The
+repeater has no separate report, and a GPS position fix and a soak are not confirmed; please report
+what you find. The companion and repeater are released, and `cargo xtask build` makes them too. The
 `bringup_t1000e` image is dev only and never released. The board has an nRF52840, an LR1110 radio and an
 AG3335 GPS, and no screen. Its bootloader is the Adafruit UF2 bootloader with SoftDevice S140
 7.3.0, so the app base is `0x27000`, as on the XIAO. Flash with the full board name or the alias
@@ -492,7 +532,8 @@ battery output before you flash a node image.
 - **Enter the bootloader by serial, not by the button.** Try the 1200-baud touch first, or send
   `start dfu` from the repeater CLI (see [Enter the bootloader](#1-enter-the-bootloader)).
   Holding the button while you plug the cable in rarely works: the bootloader expects the
-  opposite button polarity to the one the board has. The UF2 drive is labelled `T1000-E`.
+  opposite button polarity to the one the board has. On the tested unit, button entry failed and
+  the 1200-baud touch worked. The UF2 drive is labelled `T1000-E`.
 - **From Meshtastic or another non-ZephCore firmware: flash the wipe image once, first.** Meshtastic's app
   code still sits where EmberMesh keeps its internal `/lfs` volume, so the volume cannot be
   mounted. EmberMesh never formats data it does not recognise, so nothing is saved: the node gets
@@ -539,7 +580,7 @@ cargo xtask flash t114 repeater --serial <SERIAL>
   the T1 even with `--allow-unknown-bootloader`. The T114 runs headless: the TFT stays
   off.
 - **From Meshtastic or another incompatible firmware: flash the wipe image once, first**, as on
-  the [T1000-E](#seeed-t1000-e-untested). This is only for a node migrating from foreign firmware
+  the [T1000-E](#seeed-t1000-e). This is only for a node migrating from foreign firmware
   whose data EmberMesh cannot mount (the boot console says `WARNING: storage cannot be mounted:
   ...`). Never for an EmberMesh update, and not when coming from ZephCore, whose files EmberMesh
   reads in place: the wipe erases the node's identity, contacts, channels and settings
@@ -550,6 +591,49 @@ cargo xtask flash t114 repeater --serial <SERIAL>
   drive appears), then the node image. Back up what you want to keep first.
 - **Never write UICR.** The firmware does not, and you must not. On the Solar Node this is why the
   Grove I2C port (on the NFC pins) is not used.
+
+## Seeed Wio Tracker L1 and RAK WisMesh Tag (untested)
+
+No one has run these images on hardware. Both boards are released, marked Untested, so expect bugs
+and please report what you find. Each has the five node roles plus `maint` and `wipe`; GPS is on
+every role but KISS. Flash with the full board name or the alias:
+
+```sh
+cargo xtask build wio-l1 repeater
+cargo xtask flash wio-l1 repeater --serial <SERIAL>
+cargo xtask build wismesh-tag repeater
+cargo xtask flash wismesh-tag repeater --serial <SERIAL>
+```
+
+- **Seeed Wio Tracker L1** (`seeed-wio-tracker-l1`; the L1 Pro is the same board in a case).
+  SoftDevice S140 7.3.0, app base `0x27000`. The bootloader reports board id `TRACKER L1`
+  (drive `TRACKER L1`): the tools accept it only for this board and refuse it for every other,
+  and refuse other boards' ids for this one.
+  - **Do not flash a Wio Tracker L1 1W.** It is a different product and not supported: its radio and
+    1 W amplifier have their own power switch and it has no receive-enable line. Its bootloader
+    reports the same `TRACKER L1` as shipped, so the tools cannot tell them apart; `flash` and `backup`
+    print a warning.
+    An id that says `1W` is refused.
+  - Contacts and channels live on the 2 MB QSPI flash, as in ZephCore, so an in-place upgrade from
+    ZephCore keeps them, and `backup` saves `ext.bin`.
+  - The OLED is not driven. It may keep showing the previous firmware's picture until you
+    power-cycle the board.
+- **RAK WisMesh Tag** (`rak-wismesh-tag`). SoftDevice S140 6.1.1, app base `0x26000`. The
+  OTAFIX bootloader reports board id `WisMesh-Tag` (its drive is still labelled `RAK4631`): the
+  tools refuse it for every other board. A factory Tag has the RAK4631's own bootloader
+  (`WisBlock-RAK4631-Board`). The tools accept that for `wismesh-tag` and for `rak4631`, with a
+  warning for both, because they cannot tell the two boards apart.
+  - **Never flash a Tag as `rak4631`.** The tools cannot stop you when the Tag has the RAK4631's
+    bootloader, and the radio's oscillator voltage and the GPS power differ. The Tag's debug pins are
+    inside the sealed case, so a damaged bootloader is very hard to recover.
+- **From Meshtastic or another incompatible firmware: flash the wipe image once, first**, as on
+  the [T1000-E](#seeed-t1000-e), only if the boot console says
+  `WARNING: storage cannot be mounted: ...`. Never for an EmberMesh update or coming from ZephCore.
+  Back up first: `seeed_wio_tracker_l1_WIPE-identity-and-contacts.uf2` or
+  `rak_wismesh_tag_WIPE-identity-and-contacts.uf2` erases the identity, contacts, channels,
+  settings and BLE bonds and, on the L1, the external flash.
+- **Never write UICR.** The firmware does not, and you must not. As on the RAK4631, the Tag's
+  button (an NFC pin) works only if the bootloader or an earlier firmware left the pin a GPIO.
 
 ## Heltec T096
 
@@ -811,7 +895,7 @@ in `fw-esp/out/`.
   `esptool` 5 or newer. `esptool` clears the chip's download-mode flag before every reset that xtask
   makes, so a flashed or backed-up board starts its firmware instead of the ROM loader. The commands
   stop early with an install hint if either tool is missing or too old.
-- Linux, with the board plugged in over USB.
+- Linux, or [Windows](#windows) (not tested with an ESP32-S3 board yet), with the board plugged in over USB.
 - The board's MAC address, for `--serial`.
 
 ### Find the board

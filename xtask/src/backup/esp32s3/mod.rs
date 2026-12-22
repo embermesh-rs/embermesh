@@ -41,6 +41,7 @@ use super::safety::{
     OutDir, PrivateDir, TEXT_MAX, allow_no_git_from_env, copy_verified, install_signal_cleanup,
     private_in, read_regular_max, safety_dir_for, write_private,
 };
+use crate::platform;
 use crate::table::Board;
 use crate::{Error, Result};
 use espflash::window;
@@ -941,11 +942,7 @@ pub fn needs_port(board: Board) -> bool {
 /// is told to run.
 fn node_args(board: Board, mac: &[u8; 6]) -> String {
     if needs_port(board) {
-        format!(
-            "--serial {} --port /dev/serial/by-id/{}x_...",
-            mac_colon(mac),
-            espflash::CP210X_PREFIX
-        )
+        format!("--serial {} --port {}", mac_colon(mac), platform::PORT_HINT)
     } else {
         format!("--serial {}", mac_colon(mac))
     }
@@ -962,10 +959,10 @@ pub fn check_port_arg(board: Board, serial: Option<&str>, port: Option<&Path>) -
     if needs_port(board) {
         if serial.is_none() || port.is_none() {
             return Err(Error::from(format!(
-                "{board} needs both --serial <MAC> and --port /dev/serial/by-id/{}x_...: its USB \
+                "{board} needs both --serial <MAC> and --port {}: its USB \
                  port is a CP2102 USB-UART bridge, whose name does not carry the MAC (it is \
                  checked once the chip answers). Nothing was touched",
-                espflash::CP210X_PREFIX
+                platform::PORT_HINT
             )));
         }
     } else if port.is_some() {
@@ -986,7 +983,7 @@ pub fn check_port_arg(board: Board, serial: Option<&str>, port: Option<&Path>) -
 fn open_tool(l: &'static Layout, mac: &[u8; 6], port: Option<&Path>) -> Result<Espflash> {
     match port {
         Some(p) if needs_port(l.board) => Espflash::over_uart(uart_port(p)?, l, *mac),
-        None if !needs_port(l.board) => Espflash::new(port_for(mac)?, l),
+        None if !needs_port(l.board) => Espflash::new(port_for(mac)?, l, *mac),
         _ => Err(check_port_arg(l.board, Some(&mac_colon(mac)), port)
             .err()
             .unwrap_or_else(|| Error::from("--port does not fit this board"))),
@@ -1452,9 +1449,11 @@ pub fn flash(
     }
     // The tools run in a private working directory: hand them resolved, absolute paths.
     check_elf(board, elf)?;
-    let elf = &fs::canonicalize(elf).map_err(|e| Error::from(format!("{}: {e}", elf.display())))?;
+    let elf =
+        &platform::canonicalize(elf).map_err(|e| Error::from(format!("{}: {e}", elf.display())))?;
     let csv = crate::image::partition_csv(&root.join("fw-esp"), board)?;
-    let csv = fs::canonicalize(&csv).map_err(|e| Error::from(format!("{}: {e}", csv.display())))?;
+    let csv =
+        platform::canonicalize(&csv).map_err(|e| Error::from(format!("{}: {e}", csv.display())))?;
     let tool = open_tool(l, &mac, opts.port)?;
     tool.check_version()?;
     install_signal_cleanup()?;
@@ -1716,12 +1715,13 @@ fn check_opts(l: &Layout, cmd: &BackupCommand) -> Result<()> {
 }
 
 /// The MAC of `--serial`, which is required.
-fn serial_mac(serial: Option<&str>) -> Result<[u8; 6]> {
+pub(crate) fn serial_mac(serial: Option<&str>) -> Result<[u8; 6]> {
     let s = serial.ok_or_else(|| {
-        Error::from(
+        Error::from(format!(
             "--serial is required for the ESP32-S3 boards: the board's MAC address \
-             (AA:BB:CC:DD:EE:FF), as in its /dev/serial/by-id name",
-        )
+             (AA:BB:CC:DD:EE:FF), {}",
+            platform::MAC_HINT
+        ))
     })?;
     mac_arg(s)
 }
@@ -1862,7 +1862,6 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
 
     use super::sim::{Call, SimEsp, noise};
     use super::*;
@@ -2006,10 +2005,9 @@ mod tests {
             assert!(board.contains("chip=ESP32-S3\n"), "{board}");
             assert!(board.ends_with("device=020000000001\n"), "{board}");
             for n in names(&dir) {
-                let mode = fs::metadata(dir.join(&n)).unwrap().mode() & 0o777;
-                assert_eq!(mode, 0o600, "{n}");
+                assert!(platform::is_private(&dir.join(&n)), "{n}");
             }
-            assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+            assert!(platform::is_private(&dir));
             // board-info, two whole reads, then the reset; the manifest exists only at the reset.
             let (_, size) = window(l, "full.bin").unwrap();
             let calls = rig.sim.state().calls.clone();
@@ -3490,8 +3488,12 @@ mod tests {
     }
 
     /// A `--port` that cannot exist on any machine: the tests never reach a real port.
-    const NO_PORT: &str = "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_\
-                           Controller_EMBERMESH_TEST_NONEXISTENT-if00-port0";
+    const NO_PORT: &str = if cfg!(windows) {
+        "COM999"
+    } else {
+        "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_\
+         Controller_EMBERMESH_TEST_NONEXISTENT-if00-port0"
+    };
 
     /// The Heltec V3 needs `--serial` and `--port`; `--port` is refused for every other board.
     /// Both refusals come before any port is looked for.
@@ -3504,7 +3506,7 @@ mod tests {
             let e = err(check_port_arg(Board::HeltecV3, serial, port));
             assert!(
                 e.contains("needs both --serial <MAC> and --port")
-                    && e.contains("usb-Silicon_Labs_CP210")
+                    && e.contains(platform::PORT_HINT)
                     && e.contains("Nothing was touched"),
                 "{e}"
             );
@@ -3526,7 +3528,9 @@ mod tests {
         }
         assert!(needs_port(Board::HeltecV3));
         // A command the user is told to run names the port for the V3 only.
-        assert!(node_args(Board::HeltecV3, &MAC).contains("--port /dev/serial/by-id/"));
+        assert!(
+            node_args(Board::HeltecV3, &MAC).contains(&format!("--port {}", platform::PORT_HINT))
+        );
         assert!(!node_args(Board::HeltecV4, &MAC).contains("--port"));
     }
 
@@ -4257,6 +4261,7 @@ mod tests {
     }
 
     /// `espflash` as a script that records its arguments and working directory.
+    #[cfg(unix)]
     fn fake_espflash(rig: &Rig, name: &str) -> (PathBuf, PathBuf) {
         let log = rig.dir(&format!("{name}.log"));
         let prog = rig.dir(name);
@@ -4272,6 +4277,7 @@ mod tests {
         (prog, log)
     }
 
+    #[cfg(unix)]
     #[test]
     fn espflash_is_run_with_exactly_these_arguments_in_an_empty_private_directory() {
         let rig = Rig::new("argv", &XIAO_S3, MAC);

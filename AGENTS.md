@@ -27,7 +27,7 @@ cargo xtask list                                  # the image table
 cargo xtask build <board> <role> [--dev]          # one image; --dev is nRF54L15 only
 cargo xtask build all                             # every shipped image, with size gates
 cargo xtask build all --no-esp                    # without the ESP32-S3 images (no Espressif tools)
-cargo xtask flash <board> <role> --serial <SERIAL>
+cargo xtask flash <board> <role> --serial <SERIAL> # builds a missing image; --build always builds
 cargo xtask sign <file.ota>... --key-file <path>  # ESP32-S3 OTA packages; see "OTA keys and signing"
 cargo xtask ota-keygen <dir>                      # a new OTA signing key, outside any git tree
 ```
@@ -48,7 +48,7 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   (8 MB octal PSRAM) has it. `seeed-t1000e` (`t1000e`): the Seeed T1000-E (nRF52840 with an LR1110
   radio and an AG3335 GPS, no screen; feature `lr1110`; roles `companion` (display-less),
   `repeater`, `maint` and `wipe`, plus the `bringup_t1000e` dev image, the first image to flash on
-  new hardware), `untested`. `lilygo-tbeam-1w` (`tbeam1w`): ESP32-S3 (16 MB flash, 8 MB octal
+  new hardware), released, tested on hardware as a companion. `lilygo-tbeam-1w` (`tbeam1w`): ESP32-S3 (16 MB flash, 8 MB octal
   PSRAM) with an SX1262 behind a 1 W PA and a PA fan; the RAK3112's image set (companion with BLE
   and the companion's WiFi, light sleep on the repeater, room server and sensor), headless, no
   GPS, `untested`. `seeed-sensecap-solar` (`solar-p1`): the Seeed SenseCAP Solar Node P1 (a XIAO
@@ -56,9 +56,16 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   `gps`; the RAK4631's role set; the OTAFIX Solar bootloader reports `nRF52840-SeeedSenseCAPSolarP1-v1`; some units ship with the XIAO bootloader, which the tools accept with a warning), `untested`.
   `heltec-t114` (`t114`): the Heltec Mesh Node T114 (nRF52840 with an SX1262 and a GPS header;
   feature `gps`; the RAK4631's role set; headless: its TFT stays off), `untested`.
+  `seeed-wio-tracker-l1` (`wio-l1`): the Seeed Wio Tracker L1 and L1 Pro (nRF52840 with an SX1262,
+  an L76KB GPS and 2 MB QSPI flash; features `qspi`, `gps` and `env-sensors`; the RAK4631's role
+  set; headless; bootloader id `TRACKER L1`), `untested`. The L1 1W is a different product, not
+  supported: its stock bootloader reports the same id, so never flash it. `rak-wismesh-tag` (`wismesh-tag`):
+  the RAK WisMesh Tag (nRF52840 with an SX1262 and an AT6558R GPS; feature `gps`; the RAK4631's role
+  set; the OTAFIX bootloader's id is `WisMesh-Tag`, its drive label `RAK4631`; a factory Tag
+  reports the RAK4631's id, which the tools accept with a warning for both boards: never flash a Tag as `rak4631`), `untested`.
   Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
   `cargo xtask list --json`): `released`, `untested` or `unreleased`. The RAK3112 (the
-  module on the RAK3312 core), the T-Deck, the three Heltec WiFi LoRa 32 boards, the Seeed T1000-E, the SenseCAP Solar Node P1, the Heltec T114 and the LilyGo T-Beam 1W are `untested`: they are released and the web flasher offers them,
+  module on the RAK3312 core), the T-Deck, the three Heltec WiFi LoRa 32 boards, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag and the LilyGo T-Beam 1W are `untested`: they are released and the web flasher offers them,
   but the release notes and the flasher mark them "Untested" (not tested on hardware, or not soaked
   yet; expect bugs), to attract testers. The AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
@@ -90,6 +97,13 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   the file must be a regular file you own that group and others cannot write (`chmod go-w
   ~/export-esp.sh`). xtask removes the Espressif environment before it builds `fw-nrf`, so sourcing
   the file does no harm to nRF builds.
+- `cargo xtask` also runs on Windows (`x86_64-pc-windows-msvc`; needs the MSVC build tools, LLVM and
+  Python 3, see `docs/building.md`). Tested on Windows with a Heltec T1 only; the other boards, and `restore` and `recover`, are not. Everything
+  that differs between the systems is in `xtask/src/platform/`: keep `cfg(windows)` and `cfg(unix)`
+  out of the other modules (tests excepted). When you change it, also run
+  `cargo clippy --locked --no-deps -p xtask --all-targets --target x86_64-pc-windows-gnu -- -D warnings`
+  (`rustup target add x86_64-pc-windows-gnu`); CI runs the tests on Windows. `ota-keygen` and signing
+  with `--key-file` work on Linux only.
 - On nRF52840, `--serial` is required. Never guess the board: several boards share one flash base,
   so an image for the wrong board passes every check. Ask which board and serial. The stock RAK
   bootloader reports the same identity on a RAK3401 and a RAK4631, so the explicit board name
@@ -307,7 +321,7 @@ A mistake here can brick a board or flash someone else's.
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112, LilyGo T-Deck, Heltec V3, V4 and V4-R8, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114 and LilyGo T-Beam 1W images are released, marked Untested (`Board::status`). Only
+- RAK3112, LilyGo T-Deck, Heltec V3, V4 and V4-R8, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag and LilyGo T-Beam 1W images are released, marked Untested (`Board::status`). Only
   the AB Labs LR2021 carrier is unreleased: do not publish its images. The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
   feature `ui-stress`) never goes on a node the user uses. The T1000-E's `bringup_t1000e` image is
   dev only and never shipped. The T1000-E bootloader may not read its button (it expects the

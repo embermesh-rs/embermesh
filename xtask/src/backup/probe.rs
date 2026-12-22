@@ -440,6 +440,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn capture_returns_stdout_and_kills_a_stuck_command() {
         let out = capture(Command::new("echo").arg("DEADBEEF"), 10).unwrap();
@@ -459,6 +460,7 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(10));
     }
 
+    #[cfg(unix)]
     #[test]
     fn capture_stops_an_overlong_output() {
         let mut c = Command::new("yes");

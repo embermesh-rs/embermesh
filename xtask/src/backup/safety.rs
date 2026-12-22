@@ -2,13 +2,12 @@
 //! Ctrl-C, the git check (backups hold private keys), the output directory of a backup (files
 //! staged privately, manifest last), and the private file helpers.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -18,12 +17,14 @@ use super::manifest::{
     verify_manifest,
 };
 use super::probe::limit;
+use crate::platform::{self, DirGuard};
 use crate::{Error, Result};
 
 /// What an interrupt must remove, like the scripts' `trap ... EXIT`.
 enum Cleanup {
-    /// A scratch directory, with its contents.
-    Dir(PathBuf),
+    /// A scratch directory, with its contents. The guard holds it until it is removed; it is kept
+    /// here so that the signal handler can let it go too.
+    Dir(PathBuf, DirGuard),
     /// The key-bearing files of an unfinished backup: removed unless `unless` exists.
     Files {
         files: Vec<PathBuf>,
@@ -32,9 +33,10 @@ enum Cleanup {
 }
 
 impl Cleanup {
-    fn run(&self) {
+    fn run(self) {
         match self {
-            Cleanup::Dir(p) => {
+            Cleanup::Dir(p, guard) => {
+                guard.release();
                 let _ = fs::remove_dir_all(p);
             }
             Cleanup::Files { files, unless } => {
@@ -90,7 +92,7 @@ pub(super) fn cleanup_under(root: &Path) {
         std::mem::take(&mut *pending())
             .into_iter()
             .partition(|(_, c)| match c {
-                Cleanup::Dir(p) => p.starts_with(root),
+                Cleanup::Dir(p, _) => p.starts_with(root),
                 Cleanup::Files { files, .. } => files.iter().all(|f| f.starts_with(root)),
             });
     pending().extend(keep);
@@ -169,23 +171,35 @@ fn kill_running() {
     }
 }
 
-/// The user id this process runs as: the owner of `/proc/self`.
-pub fn current_uid() -> Option<u32> {
-    fs::metadata("/proc/self").ok().map(|m| m.uid())
+/// Kills the running tool and cleans up, once. A second caller waits until the first is done, so
+/// neither ends the process under the other.
+fn stop_and_clean() {
+    static DONE: Once = Once::new();
+    DONE.call_once(|| {
+        kill_running();
+        cleanup_all();
+    });
 }
 
 /// On SIGINT and SIGTERM: kill the running tool, clean up, then exit with the shell's status for
-/// the signal.
+/// the signal. On Windows also when the console window is closed; there it is done before the system
+/// is answered, as the process ends right after. (At a logoff or shutdown Windows may end the process
+/// without telling it.)
 pub fn install_signal_cleanup() -> Result<()> {
+    let cannot = |e: &dyn std::fmt::Display| {
+        Error::from(format!("cannot install the interrupt handler: {e}"))
+    };
     ctrlc::set_handler(|| {
-        kill_running();
-        cleanup_all();
+        stop_and_clean();
         std::process::exit(130);
     })
-    .map_err(|e| Error::from(format!("cannot install the interrupt handler: {e}")))
+    .map_err(|e| cannot(&e))?;
+    // After the handler above, which would take these events too and answer at once.
+    platform::on_session_end(stop_and_clean).map_err(|e| cannot(&e))
 }
 
-/// A private (mode 700) directory that is removed, with its contents, when dropped.
+/// A private directory (mode 700; on Windows open to the user and the system only) that is
+/// removed, with its contents, when dropped. Until then it is held where it is ([`DirGuard`]).
 #[derive(Debug)]
 pub struct PrivateDir(PathBuf, u64);
 
@@ -201,9 +215,9 @@ impl PrivateDir {
                 std::process::id(),
                 nanos.wrapping_add(n)
             ));
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => {
-                    let id = register(Cleanup::Dir(path.clone()));
+            match platform::create_held_dir(&path) {
+                Ok(guard) => {
+                    let id = register(Cleanup::Dir(path.clone(), guard));
                     return Ok(PrivateDir(path, id));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -226,6 +240,7 @@ impl PrivateDir {
 
 impl Drop for PrivateDir {
     fn drop(&mut self) {
+        // This lets the directory go too.
         unregister(self.1);
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -490,6 +505,8 @@ pub struct OutDir {
     tmp: PathBuf,
     staged: Vec<&'static str>,
     created: bool,
+    /// Holds the directory `abs` while it is used.
+    guard: Option<DirGuard>,
 }
 
 impl OutDir {
@@ -512,19 +529,18 @@ impl OutDir {
             }
         }
         let created = !out.exists();
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(out)?;
-        fs::set_permissions(out, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        platform::create_private_dir_all(out)?;
+        let guard = platform::make_private(out)?;
         // Absolute, so git sees the real location whatever the working directory is.
-        let abs = fs::canonicalize(out)?;
+        let abs = platform::canonicalize(out)?;
+        guard.check(&abs)?;
         let mut dir = OutDir {
             cleanup: Some(BackupCleanup::new(&abs, names)),
             tmp: PathBuf::new(),
             abs,
             staged: Vec::new(),
             created,
+            guard: Some(guard),
         };
         git_verdict(git_state(&dir.abs)?, allow_no_git, out)?;
         let tmp = PrivateDir::create_in(&dir.abs, ".tmp.")?;
@@ -594,6 +610,9 @@ impl Drop for OutDir {
     fn drop(&mut self) {
         // Removes the unfinished files, then the directory if this run made it and it is empty.
         drop(self.cleanup.take());
+        if let Some(guard) = self.guard.take() {
+            guard.release();
+        }
         if self.created && !self.abs.join(MANIFEST).exists() {
             let _ = fs::remove_dir(&self.abs);
         }
@@ -621,21 +640,7 @@ pub fn read_regular(path: &Path) -> Result<Vec<u8>> {
 pub fn read_regular_max(path: &Path, max: u64) -> Result<Vec<u8>> {
     let cannot =
         |e: &dyn std::fmt::Display| Error::from(format!("cannot open {}: {e}", path.display()));
-    let link = fs::symlink_metadata(path).map_err(|e| cannot(&e))?;
-    if link.file_type().is_symlink() {
-        return Err(cannot(&"is a symlink"));
-    }
-    let f = File::open(path).map_err(|e| cannot(&e))?;
-    let meta = f.metadata().map_err(|e| cannot(&e))?;
-    if !meta.is_file() {
-        return Err(Error::from(format!(
-            "{}: not a regular file",
-            path.display()
-        )));
-    }
-    if (meta.dev(), meta.ino()) != (link.dev(), link.ino()) {
-        return Err(cannot(&"changed while opening"));
-    }
+    let f = platform::open_regular(path)?;
     let mut data = Vec::new();
     f.take(max.saturating_add(1))
         .read_to_end(&mut data)
@@ -646,14 +651,19 @@ pub fn read_regular_max(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Creates `path` exclusively with mode 600 and writes `data`.
+/// Creates `path` exclusively, readable by the user only (mode 600), and writes `data`.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| Error::from(format!("cannot create {}: {e}", path.display())))?;
+    write_to(path, platform::create_private_file(path), data)
+}
+
+/// Like [`write_private`], for encrypted data: on Windows it may also go to a drive that cannot
+/// keep other users out (a FAT stick).
+pub fn write_sealed(path: &Path, data: &[u8]) -> Result<()> {
+    write_to(path, platform::create_sealed_file(path), data)
+}
+
+fn write_to(path: &Path, file: std::io::Result<fs::File>, data: &[u8]) -> Result<()> {
+    let mut f = file.map_err(|e| Error::from(format!("cannot create {}: {e}", path.display())))?;
     f.write_all(data)
         .and_then(|()| f.sync_all())
         .map_err(|e| Error::from(format!("cannot write {}: {e}", path.display())))
@@ -809,8 +819,7 @@ mod tests {
     fn private_dir_is_private_and_removed() {
         let p = {
             let d = PrivateDir::create_in(&std::env::temp_dir(), "xtask-pd-").unwrap();
-            let mode = std::os::unix::fs::MetadataExt::mode(&fs::metadata(d.path()).unwrap());
-            assert_eq!(mode & 0o777, 0o700);
+            assert!(platform::is_private(d.path()));
             fs::write(d.path().join("f"), b"x").unwrap();
             d.path().to_path_buf()
         };
@@ -819,7 +828,7 @@ mod tests {
 
     #[test]
     fn a_running_child_is_tracked_until_it_is_dropped_and_can_be_killed() {
-        let c = Command::new("sleep").arg("30").spawn().unwrap();
+        let c = platform::sleep_command(30).spawn().unwrap();
         let t = Tracked::new(c);
         let id = t.id;
         assert!(running().iter().any(|(i, _)| *i == id));
@@ -852,11 +861,9 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".xtask-scratch.")
         );
-        assert_eq!(fs::metadata(d.path()).unwrap().mode() & 0o777, 0o700);
-        assert_eq!(
-            fs::metadata(d.path()).unwrap().uid(),
-            current_uid().unwrap()
-        );
+        assert!(platform::is_private(d.path()));
+        #[cfg(unix)]
+        assert!(platform::is_mine(&fs::metadata(d.path()).unwrap()));
         drop(d);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&root);

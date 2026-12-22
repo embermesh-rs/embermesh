@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the eighteen boards with their windows and backup files", () => {
+test("boards: the twenty boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 18);
+  assert.equal(list.length, 20);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -98,7 +98,7 @@ test("boards: the eighteen boards with their windows and backup files", () => {
   assert.deepEqual(t1000e.app, xiao.app);
   assert.equal(t1000e.ext, null);
   assert.equal(t1000e.backupFiles.some((f) => f.name === "ext.bin"), false);
-  assert.equal(t1000e.status, "untested");
+  assert.equal(t1000e.status, "released");
   // The SenseCAP Solar Node P1 has the XIAO nRF52840's windows, external flash and backup files.
   const solar = list.find((b) => b.name === "seeed-sensecap-solar");
   assert.equal(solar.alias, "solar-p1");
@@ -117,6 +117,21 @@ test("boards: the eighteen boards with their windows and backup files", () => {
   assert.equal(t114.ext, null);
   assert.deepEqual(t114.backupFiles, t1.backupFiles);
   assert.equal(t114.status, "untested");
+  // The Seeed Wio Tracker L1 has the XIAO nRF52840's windows, the RAK WisMesh Tag the RAK4631's.
+  for (const [name, alias, sibling] of [
+    ["seeed-wio-tracker-l1", "wio-l1", "xiao-nrf52840"],
+    ["rak-wismesh-tag", "wismesh-tag", "rak4631"],
+  ]) {
+    const like = list.find((b) => b.name === sibling);
+    const b = list.find((b) => b.name === name);
+    assert.equal(b.alias, alias);
+    assert.equal(b.chip, "nRF52840");
+    assert.deepEqual(b.app, like.app);
+    assert.deepEqual(b.data, like.data);
+    assert.deepEqual(b.ext, like.ext);
+    assert.deepEqual(b.backupFiles, like.backupFiles);
+    assert.equal(b.status, "untested");
+  }
   const s3 = list.find((b) => b.name === "xiao-esp32s3");
   assert.equal(s3.chip, "ESP32-S3");
   assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");
@@ -554,6 +569,25 @@ test("verifyManifest: one key per call, domain separated, strict lengths", () =>
 // ---- nRF52 bootloader drive ----
 const INFO =
   "UF2 Bootloader 0.6.1 lib/nrfx (v2.0.0) lib/tinyusb\nModel: Seeed XIAO nRF52840 Sense\nBoard-ID: Seeed_XIAO_nRF52840_Sense\nSoftDevice: S140 version 6.1.1\n";
+
+test("checkBootInfo keeps the Wio Tracker L1 and WisMesh Tag ids to their own boards", () => {
+  const info = (model, boardId) => ({ version: "UF2 Bootloader 0.9.2", model, boardId });
+  const l1 = info("Seeed TRACKER L1", "TRACKER L1");
+  const tag = info("WisMesh Tag", "WisMesh-Tag");
+  assert.equal(em.checkBootInfo("seeed-wio-tracker-l1", l1), "match");
+  assert.equal(em.checkBootInfo("rak-wismesh-tag", tag), "match");
+  for (const board of ["xiao-nrf52840", "seeed-sensecap-solar", "rak-wismesh-tag"]) {
+    throwsCode(() => em.checkBootInfo(board, l1), "E_BOOT_OTHER_BOARD");
+  }
+  for (const board of ["rak4631", "rak3401-1w", "seeed-wio-tracker-l1"]) {
+    throwsCode(() => em.checkBootInfo(board, tag), "E_BOOT_OTHER_BOARD");
+  }
+  const rak = info("WisBlock RAK4631", "WisBlock-RAK4631-Board");
+  // A factory Tag has the RAK4631's bootloader. The unsupported L1 1W is refused by name.
+  assert.equal(em.checkBootInfo("rak-wismesh-tag", rak), "match");
+  throwsCode(() => em.checkBootInfo("seeed-wio-tracker-l1", rak), "E_BOOT_OTHER_BOARD");
+  throwsCode(() => em.checkBootInfo("seeed-wio-tracker-l1", info("", "TRACKER L1 1W")), "E_BOOT_OTHER_BOARD");
+});
 
 test("parseBootInfo and checkBootInfo", () => {
   const i = em.parseBootInfo(INFO);

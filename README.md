@@ -36,9 +36,11 @@ ESP32-S3; the RAK3112 ones too, marked Untested (see
 | RAK3401 + RAK13302 1 W | nRF52840 | SX1262 | companion, repeater | UF2 |
 | RAK4631 WisBlock core | nRF52840 | SX1262 | all five, with RAK1901 and RAK1906 sensor support | UF2 |
 | Heltec Mesh Node T096 | nRF52840 | SX1262 + KCT8103L PA/LNA | all five | UF2 |
-| Seeed T1000-E | nRF52840 | LR1110 (GPS: Airoha AG3335) | companion (no screen), repeater | UF2. Untested on hardware: released, marked Untested |
+| Seeed T1000-E | nRF52840 | LR1110 (GPS: Airoha AG3335) | companion (no screen), repeater | UF2 |
 | Seeed SenseCAP Solar Node P1 | nRF52840 | SX1262 (GPS: Quectel L76KB) | all five | UF2. Untested on hardware: released, marked Untested |
 | Heltec Mesh Node T114 | nRF52840 | SX1262 (GPS on the header) | all five, headless (the screen stays off) | UF2. Untested on hardware: released, marked Untested |
+| Seeed Wio Tracker L1 (and L1 Pro; not the L1 1W) | nRF52840 | SX1262 (GPS: Quectel L76KB) | all five, headless (the screen stays off), with RAK1901 and RAK1906 sensor support on the Grove port | UF2. Untested on hardware: released, marked Untested |
+| RAK WisMesh Tag | nRF52840 | SX1262 (GPS: AT6558R) | all five | UF2. Untested on hardware: released, marked Untested |
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five, the observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB (`espflash`) |
 | RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
@@ -54,7 +56,7 @@ RAK3401 report the same identity to the stock bootloader: use the full board nam
 is the RAK3401) and check `--serial`.
 
 The T1000-E has no screen and its radio is an LR1110, not an SX1262. Use the board name
-`seeed-t1000e` (alias `t1000e`); see [docs/flashing.md](docs/flashing.md#seeed-t1000-e-untested)
+`seeed-t1000e` (alias `t1000e`); see [docs/flashing.md](docs/flashing.md#seeed-t1000-e)
 and [docs/differences.md](docs/differences.md#boards).
 
 The SenseCAP Solar Node P1 (`seeed-sensecap-solar`, alias `solar-p1`) is a XIAO nRF52840 on a
@@ -63,6 +65,12 @@ bootloader reports the XIAO's identity, so check `--serial`. The Heltec Mesh Nod
 (`heltec-t114`, alias `t114`) runs headless: its TFT stays off. See
 [docs/flashing.md](docs/flashing.md#seeed-sensecap-solar-node-p1-and-heltec-t114-untested) and
 [docs/differences.md](docs/differences.md#boards).
+
+The Seeed Wio Tracker L1 (`seeed-wio-tracker-l1`, alias `wio-l1`) and the RAK WisMesh Tag
+(`rak-wismesh-tag`, alias `wismesh-tag`) run headless too. **Do not flash a Wio Tracker L1 1W**: it
+is a different product, not supported, and its bootloader likely looks the same as the L1's. The
+WisMesh Tag's UF2 drive is labelled `RAK4631`, but it is not a RAK4631. See
+[docs/flashing.md](docs/flashing.md#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested).
 
 The Heltec Mesh Node T096 images use the T1's screen UI (one button, no buzzer) and GPS. Its front
 end adds gain to the radio's setting: a new node starts at 9 dBm, and `set tx` stops at 22 dBm
@@ -97,7 +105,8 @@ Espressif toolchain; `cargo xtask build all --no-esp` skips them
    cargo xtask build all
    ```
 
-   Images are written to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). `cargo xtask list` shows every board, role and image;
+   This works on Linux and Windows ([what Windows needs](docs/building.md#windows); on
+   Windows only a Heltec T1 has been tested so far). Images are written to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). `cargo xtask list` shows every board, role and image;
    `cargo xtask build <board> <role>` builds one, for example `cargo xtask build xiao repeater`.
 2. **Flash.** For an nRF52840 board, run
    `cargo xtask flash <board> <role> --serial <SERIAL>`. `--serial` is required: it is the board's
