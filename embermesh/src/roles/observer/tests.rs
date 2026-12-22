@@ -2317,6 +2317,13 @@ fn prefs_are_not_saved_without_the_radio_unset_marker() {
     n.cmd("set freq 915");
     assert!(n.store.get(PREFS).is_some() && n.store.get(MARKER).is_none());
 
+    // An existing marker goes once a frequency is chosen and saved, not with another setting.
+    let (mut n, _) = Node::boot_on(Store::new(), 0);
+    n.cmd("set name Other");
+    assert!(n.store.get(MARKER).is_some());
+    n.cmd("set freq 915");
+    assert!(n.store.get(PREFS).is_some() && n.store.get(MARKER).is_none());
+
     // A refused saved preset leaves the marker behind.
     let mut s = Store::new();
     let mut p = NodePrefs::repeater(&BuildDefaults::default());

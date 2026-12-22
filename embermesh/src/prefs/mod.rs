@@ -10,6 +10,8 @@
 
 use core::ops::RangeInclusive;
 
+use crate::cli::offgrid::offgrid_active;
+
 pub mod json;
 pub mod legacy;
 
@@ -879,7 +881,8 @@ impl NodePrefs {
             || !radio_freq_valid(self.freq, build.radio_kind)
     }
 
-    /// Replaces an implausible radio preset by the defaults (`saneRadio`).
+    /// Replaces an implausible radio preset by the defaults (`saneRadio`), except the frequency
+    /// of a node in off-grid mode.
     ///
     /// Returns true when the preset was replaced. The default preset is then not one the user
     /// chose, so the caller must keep transmit off (see [`crate::tx_guard`]). The coding rate
@@ -887,7 +890,11 @@ impl NodePrefs {
     pub fn fix_radio(&mut self, build: &BuildDefaults) -> bool {
         let replace = self.radio_implausible(build);
         if replace {
-            self.freq = DEFAULT_FREQ_MHZ;
+            // An off-grid frequency stays: with any other one the repeat flag looks stale, and it
+            // would be dropped with the remembered home frequency (by older firmware too).
+            if !(offgrid_active(self) && radio_freq_valid(self.freq, build.radio_kind)) {
+                self.freq = DEFAULT_FREQ_MHZ;
+            }
             self.bw = DEFAULT_BANDWIDTH_KHZ;
             self.sf = DEFAULT_SPREADING_FACTOR;
             self.cr = DEFAULT_CODING_RATE;

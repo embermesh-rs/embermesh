@@ -259,7 +259,7 @@ mod hw {
     /// handed to the socket within [`SEND_STALL_MS`] ends the session.
     async fn write_loop(w: &mut TcpWriter<'_>, link: &'static TcpShared) -> End {
         loop {
-            let mut frame = link.tx.receive().await;
+            let mut frame = link.next_tx().await;
             let sent = with_timeout(Duration::from_millis(SEND_STALL_MS), async {
                 w.write_all(&encode_header(frame.len())).await?;
                 w.write_all(&frame).await

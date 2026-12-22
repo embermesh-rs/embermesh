@@ -587,8 +587,8 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             // What the prefs loader accepts back at boot.
             if (300.0..=1000.0).contains(&f) && radio_freq_valid(f, radio) {
                 p.freq = f;
-                // A preset chosen: the prefs save needs no marker from here on.
-                self.radio_unset = false;
+                // A preset chosen: the save takes the marker away.
+                self.tx.mark_configured();
                 r.bytes(b"freq=");
                 let _ = write_fixed(r, f64::from(f), 3);
                 r.bytes(b" MHz");

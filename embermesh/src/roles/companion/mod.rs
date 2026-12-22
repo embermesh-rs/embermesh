@@ -841,7 +841,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         use handler::contact_frame;
         use meshcore::advert::ADV_TYPE_NONE;
         use meshcore::companion::{ContactFrame, EndOfContacts, RESP_CODE_CONTACT};
-        while self.iter.active && link.is_connected() && !link.is_write_busy() {
+        while self.iter.active && link.is_connected() && link.has_dump_room() {
             let it = self.iter;
             if it.idx < it.num {
                 let frame = self
@@ -1569,10 +1569,8 @@ impl<R: Radio, const C: usize, const CH: usize, S: Storage> BootInPlace<S>
         if !configured {
             sys.console.write(TxGate::BOOT_WARNING.as_bytes());
         }
-        // A repeat flag stored on a non-off-grid frequency is dropped. Not while the radio is
-        // unconfigured: the frequency may then be the receive-only fallback for a refused preset,
-        // which says nothing about the flag or the home frequency.
-        if configured && offgrid_normalize(prefs) {
+        // A repeat flag stored on a non-off-grid frequency is dropped.
+        if offgrid_normalize(prefs) {
             store.save_prefs(prefs).await?;
         }
 
