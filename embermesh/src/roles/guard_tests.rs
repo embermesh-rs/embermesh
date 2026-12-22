@@ -114,7 +114,17 @@ impl<Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>> Booted<Ro> {
     /// Boots after `pre` set up the radio control double.
     fn boot_with(
         role: Ro,
+        store: Store,
+        pre: impl FnOnce(&mut crate::testkit::RecordingRadioCtl),
+    ) -> Self {
+        Self::boot_cfg(role, store, &cfg(), pre)
+    }
+
+    /// [`boot_with`](Self::boot_with) for a build other than the default.
+    fn boot_cfg(
+        role: Ro,
         mut store: Store,
+        cfg: &BootCfg,
         pre: impl FnOnce(&mut crate::testkit::RecordingRadioCtl),
     ) -> Self {
         let mut rig = Rig::new();
@@ -126,7 +136,7 @@ impl<Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>> Booted<Ro> {
             let mut sys = rig.sys();
             block_on(d.role_mut().boot_in_place(
                 &mut store,
-                &cfg(),
+                cfg,
                 &mut sys,
                 &mut TestCrypto(XorShiftRng(9)),
             ))
@@ -848,4 +858,172 @@ fn a_mountable_volume_prints_no_storage_warning() {
     assert!(!n.rig.console.output_str().contains("storage cannot"));
     let n: Comp = Booted::boot(CompanionRole::<Rd, 24, 4>::blank(Rd::new()), Store::new());
     assert!(!n.rig.console.output_str().contains("storage cannot"));
+}
+
+/// A saved 7.8 kHz preset (ZephCore's, or an SX126x node's) on a radio that has no 7.8 kHz.
+mod lr1110_7k8 {
+    use super::*;
+    use crate::datastore::paths;
+    use crate::prefs::RadioBandwidths;
+    use crate::storage::SliceSource;
+
+    fn lr1110_build() -> BuildDefaults {
+        BuildDefaults {
+            radio_bandwidths: RadioBandwidths::Lr1110,
+            ..BuildDefaults::default()
+        }
+    }
+
+    fn lr1110_cfg() -> BootCfg {
+        let mut c = cfg();
+        c.build = lr1110_build();
+        c.cli_caps.build = lr1110_build();
+        c
+    }
+
+    fn boot<Ro>(role: Ro, store: Store) -> Booted<Ro>
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        Booted::boot_cfg(role, store, &lr1110_cfg(), |_| {})
+    }
+
+    fn saved_7k8(kind: Kind) -> NodePrefs {
+        let b = BuildDefaults::default();
+        let mut p = match kind {
+            Kind::Companion => NodePrefs::companion(&b),
+            Kind::Room => NodePrefs::room(&b),
+            Kind::Sensor => NodePrefs::sensor(&b),
+            Kind::Repeater => NodePrefs::repeater(&b),
+        };
+        (p.freq, p.bw) = (915.0, 7.8);
+        p
+    }
+
+    /// A volume that already holds a `prefs.json` with a 7.8 kHz preset and no marker.
+    fn json_store(kind: Kind) -> Store {
+        let b = BuildDefaults::default();
+        let mut s = Store::new();
+        let p = saved_7k8(kind);
+        if kind == Kind::Companion {
+            block_on(CompanionStore::new(&mut s, b).save_prefs(&p)).expect("seed prefs");
+        } else {
+            block_on(ServerStore::new(&mut s, b).save_prefs(&p)).expect("seed prefs");
+        }
+        s
+    }
+
+    /// A volume that holds only the binary prefs file of older firmware, with a 7.8 kHz preset.
+    fn legacy_store(kind: Kind) -> Store {
+        // Offsets of freq, sf, cr and bw, and the path, per file format.
+        let (path, freq, sf, bw) = if kind == Kind::Companion {
+            (paths::COMPANION_PREFS_LEGACY, 56, 60, 64)
+        } else {
+            (paths::SERVER_PREFS_LEGACY, 72, 112, 116)
+        };
+        let mut bin = [0u8; 200];
+        // The node name follows the 4-byte airtime factor in both formats.
+        bin[4..10].copy_from_slice(b"Legacy");
+        bin[freq..freq + 4].copy_from_slice(&915.0f32.to_le_bytes());
+        bin[sf..sf + 2].copy_from_slice(&[8, 5]);
+        bin[bw..bw + 4].copy_from_slice(&7.8f32.to_le_bytes());
+        let mut s = Store::new();
+        block_on(s.write_atomic(path, &mut SliceSource::new(&bin))).expect("seed legacy");
+        s
+    }
+
+    fn stays_closed<Ro>(kind: Kind, make: impl Fn() -> Ro, store: Store)
+    where
+        Ro: Role + Persist<Store> + RoleInfo + BootInPlace<Store>,
+    {
+        // The default preset runs, and nothing is transmitted on it.
+        let mut n = boot(make(), store);
+        assert_eq!(n.gate(), TxGate::Unconfigured, "{kind:?}");
+        assert!(n.warned(), "{kind:?}");
+        assert!(n.file(kind.marker()), "{kind:?}");
+        assert_eq!(n.say("get radio"), "> 869.618,62.5,7,5", "{kind:?}");
+        assert_eq!(n.say("advert"), "Err - radio not configured", "{kind:?}");
+
+        // Another boot, and a setting saved in between, change nothing.
+        let mut n = boot(make(), n.store);
+        assert_eq!(n.gate(), TxGate::Unconfigured, "{kind:?}");
+        n.say("set name Other");
+        let mut n = boot(make(), n.store);
+        assert_eq!(n.gate(), TxGate::Unconfigured, "{kind:?}");
+
+        // 7.8 kHz is refused, a bandwidth the radio has opens transmit after the reboot.
+        assert_eq!(
+            n.say("set radio 915,7.8,8,5"),
+            "Error: freq 150-2500, bw 10-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default",
+            "{kind:?}"
+        );
+        assert_eq!(n.gate(), TxGate::Unconfigured, "{kind:?}");
+        assert!(n.file(kind.marker()), "{kind:?}");
+        assert!(
+            n.say("set radio 910.525,62.5,7,5").starts_with("OK"),
+            "{kind:?}"
+        );
+        let n = boot(make(), n.store);
+        assert_eq!(n.rig.radio.modem_cfg, Some(SAVED), "{kind:?}");
+        assert_eq!(n.gate(), TxGate::Open, "{kind:?}");
+    }
+
+    #[test]
+    fn a_saved_7k8_keeps_transmit_off_in_every_role() {
+        for store in [json_store, legacy_store] {
+            stays_closed(
+                Kind::Repeater,
+                || RepeaterRole::blank(Rd::new()),
+                store(Kind::Repeater),
+            );
+            stays_closed(
+                Kind::Room,
+                || RoomServerRole::blank(Rd::new()),
+                store(Kind::Room),
+            );
+            stays_closed(
+                Kind::Sensor,
+                || SensorRole::blank(Rd::new()),
+                store(Kind::Sensor),
+            );
+            stays_closed(
+                Kind::Companion,
+                || CompanionRole::<Rd, 24, 4>::blank(Rd::new()),
+                store(Kind::Companion),
+            );
+        }
+    }
+
+    /// The rest of an older binary file survives, and no `prefs.json` with the default preset is
+    /// written at the boot that refuses the bandwidth.
+    #[test]
+    fn a_refused_7k8_keeps_the_other_legacy_settings() {
+        let mut n = boot(
+            CompanionRole::<Rd, 24, 4>::blank(Rd::new()),
+            legacy_store(Kind::Companion),
+        );
+        assert_eq!(n.say("get name"), "> Legacy");
+        assert!(!n.file(paths::COMPANION_PREFS_JSON));
+        assert!(n.file(Kind::Companion.marker()));
+        let mut n = boot(RepeaterRole::blank(Rd::new()), legacy_store(Kind::Repeater));
+        assert_eq!(n.say("get name"), "> Legacy");
+        assert!(!n.file(paths::SERVER_PREFS_JSON));
+        assert!(n.file(Kind::Repeater.marker()));
+    }
+
+    #[test]
+    fn an_sx126x_runs_a_saved_7k8_as_before() {
+        for store in [json_store, legacy_store] {
+            let n: Rep = Booted::boot(RepeaterRole::blank(Rd::new()), store(Kind::Repeater));
+            assert_eq!(n.gate(), TxGate::Open);
+            let m = n.rig.radio.modem_cfg.expect("applied");
+            assert_eq!((m.freq_mhz, m.bw_khz), (915.0, 7.8));
+            let n: Comp = Booted::boot(
+                CompanionRole::<Rd, 24, 4>::blank(Rd::new()),
+                store(Kind::Companion),
+            );
+            assert_eq!(n.gate(), TxGate::Open);
+            assert_eq!(n.rig.radio.modem_cfg.map(|m| m.bw_khz), Some(7.8));
+        }
+    }
 }

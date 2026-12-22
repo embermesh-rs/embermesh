@@ -287,6 +287,7 @@ mod tests {
 
     use super::*;
     use crate::port_radio::testchip::{Rig, hw, rig};
+    use embermesh::prefs::{RadioBandwidths, radio_bw_valid};
 
     fn mc(freq_mhz: f32, bw_khz: f32, sf: u8, cr: u8) -> ModemConfig {
         ModemConfig {
@@ -359,6 +360,22 @@ mod tests {
         // A value that names no bandwidth is passed on exactly, for the chip to refuse.
         let c = RadioCtlAdapter::driver_config(&mc(869.5, 100.0, 8, 5), 14);
         assert_eq!(c.bw_hz, 100_000);
+    }
+
+    /// The bandwidths the prefs accept on an LR1110 build are exactly the ones its driver has: a
+    /// preset the driver refuses would leave the previous one running with transmit open.
+    #[test]
+    fn lr1110_prefs_bandwidths_are_the_drivers() {
+        for khz in 0..=1000u16 {
+            let khz = f32::from(khz);
+            let driver = lora_bw_hz(khz).is_some_and(|hz| {
+                em_radio::lr1110::BANDWIDTHS
+                    .iter()
+                    .any(|&(have, _)| have == hz)
+            });
+            let prefs = radio_bw_valid(khz, 500.0, RadioBandwidths::Lr1110);
+            assert_eq!(prefs, driver, "{khz} kHz");
+        }
     }
 
     #[test]

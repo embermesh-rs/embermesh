@@ -1254,6 +1254,32 @@ fn sign_flow() {
 
 // ---- settings ----------------------------------------------------------------------------------
 
+/// An LR1110 has no 7.8 kHz: the app gets the illegal-argument error and nothing changes. An
+/// SX126x takes it.
+#[test]
+fn set_radio_params_refuses_7_8_khz_on_an_lr1110() {
+    let mut f = vec![CMD_SET_RADIO_PARAMS];
+    f.extend_from_slice(&915_000u32.to_le_bytes());
+    f.extend_from_slice(&7_800u32.to_le_bytes());
+    f.extend_from_slice(&[8, 5]);
+    assert_eq!(Node::new(15).one(&f), [RESP_CODE_OK]);
+
+    let build = BuildDefaults {
+        radio_bandwidths: crate::prefs::RadioBandwidths::Lr1110,
+        ..BuildDefaults::default()
+    };
+    let (mut n, _) = Node::boot_with(16, configured_store(), 0, &cfg_with(build));
+    n.rig.link.connect();
+    n.step();
+    let before = (n.role.prefs().freq, n.role.prefs().bw);
+    let modem = n.rig.radio.modem_cfg;
+    assert_eq!(n.one(&f), [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+    assert_eq!((n.role.prefs().freq, n.role.prefs().bw), before);
+    assert_eq!(n.rig.radio.modem_cfg, modem);
+    f[5..9].copy_from_slice(&10_400u32.to_le_bytes());
+    assert_eq!(n.one(&f), [RESP_CODE_OK]);
+}
+
 #[test]
 fn radio_and_tuning_settings() {
     let mut n = Node::new(15);

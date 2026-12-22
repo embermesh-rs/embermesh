@@ -78,7 +78,7 @@ use embermesh::cli::{CliCaps, DfuSupport, Role as CliRole};
 use embermesh::clock::WallClock;
 use embermesh::effects::RebootKind;
 use embermesh::link::CompanionLink;
-use embermesh::prefs::{BuildDefaults, NodePrefs};
+use embermesh::prefs::{BuildDefaults, NodePrefs, RadioBandwidths};
 use embermesh::role::{BootCfg, BootInPlace, Halt, Persist, Role, RoleInfo};
 use log::{error, info, warn};
 use static_cell::StaticCell;
@@ -710,7 +710,8 @@ impl Hooks {
 /// carrier: 17 dBm), and the default power never exceeds it; the radio adapter clamps to it
 /// again. An LR2021 board accepts bandwidths up to 1000 kHz, as ZephCore's LR2021 builds.
 fn build_defaults(spec: &BoardSpec) -> BuildDefaults {
-    let lr2021 = spec.lora.chip == em_radio::LoraChipKind::Lr2021;
+    use em_radio::LoraChipKind;
+    let lr2021 = spec.lora.chip == LoraChipKind::Lr2021;
     BuildDefaults {
         tx_power_dbm: pure::radio_limits::default_tx_power_dbm(
             spec.default_tx_dbm,
@@ -721,7 +722,13 @@ fn build_defaults(spec: &BoardSpec) -> BuildDefaults {
             lr2021,
             em_radio::lr2021::BANDWIDTHS.iter().map(|&(hz, _)| hz),
         ),
-        radio_lr2021: lr2021,
+        radio_bandwidths: match spec.lora.chip {
+            LoraChipKind::Lr2021 => RadioBandwidths::Lr2021,
+            LoraChipKind::Lr1110 => RadioBandwidths::Lr1110,
+            LoraChipKind::Sx1261 | LoraChipKind::Sx1262 | LoraChipKind::Sx1268 => {
+                RadioBandwidths::Sx126x
+            }
+        },
         ..BuildDefaults::default()
     }
 }

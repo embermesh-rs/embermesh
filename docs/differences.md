@@ -354,7 +354,25 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   advertising restart, not only after a reboot.
 - `tempradio` takes 1 to 35000 minutes and, as `set radio`, the app and the prefs loader, only a
   LoRa bandwidth of the radio (ZephCore 1.18.3); a typed `7.8`, `10.4`, `15.6`, `20.8`, `31.25`,
-  `41.7` or `62.5` runs as the chip's bandwidth, as in ZephCore.
+  `41.7` or `62.5` runs as the chip's bandwidth, as in ZephCore. An LR1110 (Seeed T1000-E, Elecrow
+  ThinkNode M3) has no 7.8 kHz: see [7.8 kHz on an LR1110](#78-khz-on-an-lr1110).
+
+## 7.8 kHz on an LR1110
+
+The LR1110 (Seeed T1000-E, Elecrow ThinkNode M3) has LoRa bandwidths from 10.4 to 500 kHz, with no
+7.8 kHz. EmberMesh refuses it, so the radio never stays on another preset than the one asked for:
+
+- `set radio` and `tempradio` reply with their usual error, which says `bw 10-500` on these boards
+  (`7-500` elsewhere).
+- The app's radio setting gets the illegal-argument error, and the KISS modem refuses `SET_RADIO`.
+- A saved preset with 7.8 kHz (a `prefs.json` or an older binary prefs file, for example from a node
+  that ran other firmware) is replaced by the default preset, and **transmit stays off**, as on a
+  fresh node, until you set a preset (`set radio`, `set freq`, or the app). The node receives on the
+  default preset meanwhile. Its TX power goes back to the default too; its other settings are kept.
+
+Any other implausible saved radio setting is handled as before, as in ZephCore: the default preset
+replaces it and transmit stays on, on a node that had been configured. The exception is the older
+companion binary file, which is rejected as a whole, leaving transmit off.
 
 ## Over-the-air updates
 
@@ -1300,8 +1318,7 @@ differences:
   on hardware (companion; the repeater has no separate report, and a GPS position fix and a soak
   are not confirmed). Board name `seeed-t1000e` (alias
   `t1000e`). Differences from MeshCore and ZephCore:
-  - **7.8 kHz bandwidth.** The LR1110 driver refuses it. `set radio` is accepted by the CLI, but
-    the radio keeps its previous settings.
+  - **7.8 kHz bandwidth.** Refused: see [7.8 kHz on an LR1110](#78-khz-on-an-lr1110).
   - **No RX duty cycle.** The LR1110 driver has none, so the receiver stays on.
   - **GPS sleep.** The GPS UART is receive-only, so the GPS gets no backup-sleep command. It is
     switched off by cutting its power rail.

@@ -26,8 +26,8 @@ use crate::prefs::{
     CAD_OFFSET_MIN, EXTRA_SF_MAX, FLOOD_ADVERT_GAP_MAX_MIN, FLOOD_RETRY_COMPANION, FLOOD_RETRY_MAX,
     FLOOD_RETRY_WAIT_MAX_MS, FLOOD_RETRY_WAIT_MIN_MS, GPS_INTERVAL_MAX_SEC,
     GPS_STANDBY_MAX_DEFAULT_SEC, LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, LOOP_DETECT_STRICT,
-    NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, clamp_gps_interval, radio_bw_valid,
-    tz_offset_minutes, tz_offset_sanitize,
+    NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, RadioBandwidths, clamp_gps_interval,
+    radio_bw_valid, tz_offset_minutes, tz_offset_sanitize,
 };
 use meshcore::txt::{strip_trailing_zeros, strncpy, strzcpy};
 
@@ -103,12 +103,19 @@ fn bw_max(cx: &Cx<'_>) -> f32 {
 /// [`radio_bw_valid`] for this build's radio.
 fn bw_valid(cx: &Cx<'_>, khz: f32) -> bool {
     let b = &cx.host.caps().build;
-    radio_bw_valid(khz, b.bw_max_khz, b.radio_lr2021)
+    radio_bw_valid(khz, b.bw_max_khz, b.radio_bandwidths)
+}
+
+/// An LR1110 has no 7.8 kHz, so a range starting at 7 would not be true for it.
+fn is_lr1110(cx: &Cx<'_>) -> bool {
+    cx.host.caps().build.radio_bandwidths == RadioBandwidths::Lr1110
 }
 
 fn bw_range_str(cx: &Cx<'_>) -> &'static str {
     if bw_max(cx) > 500.0 {
         "7-1000"
+    } else if is_lr1110(cx) {
+        "10-500"
     } else {
         "7-500"
     }
@@ -1426,10 +1433,13 @@ fn set_radio(cx: &mut Cx<'_>, arg: &[u8]) {
             say!(cx, "OK - reboot to apply");
         }
     } else {
-        say!(
-            cx,
+        // ZephCore names `7-500` here on an LR2021 too.
+        let text = if is_lr1110(cx) {
+            "Error: freq 150-2500, bw 10-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default"
+        } else {
             "Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default"
-        );
+        };
+        say!(cx, text);
     }
 }
 

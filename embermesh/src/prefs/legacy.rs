@@ -201,8 +201,9 @@ pub fn companion_upgrade(p: &mut NodePrefs, build: &BuildDefaults) {
 ///
 /// Fields past the end of a short file keep the caller's value (fill `prefs` with
 /// [`NodePrefs::repeater`] or [`NodePrefs::room`] first). Never fails: an implausible radio
-/// preset is replaced by the defaults, as ZephCore does.
-pub fn server_decode(prefs: &mut NodePrefs, buf: &[u8], build: &BuildDefaults) {
+/// preset is replaced by the defaults, as ZephCore does. Returns what [`NodePrefs::fix_radio`]
+/// does.
+pub fn server_decode(prefs: &mut NodePrefs, buf: &[u8], build: &BuildDefaults) -> bool {
     let p = prefs;
     let mut r = Rd { b: buf, off: 0 };
 
@@ -268,7 +269,7 @@ pub fn server_decode(prefs: &mut NodePrefs, buf: &[u8], build: &BuildDefaults) {
     r.get_u8(&mut p.leds_hb_mode);
 
     p.leds_disabled = u8::from(leds_byte == LEDS_PREF_OFF);
-    p.fix_radio(build);
+    let refused = p.fix_radio(build);
     p.sanitize(build);
 
     // Old files never saved the ZephCore extensions and stored these as zero padding.
@@ -287,6 +288,7 @@ pub fn server_decode(prefs: &mut NodePrefs, buf: &[u8], build: &BuildDefaults) {
     p.gps_enabled_set = 1;
     p.powersaving_set = 0;
     p.powersaving_upgrade(build);
+    refused
 }
 
 /// True when the companion file's radio preset (freq/sf/bw at our offsets) is outside the

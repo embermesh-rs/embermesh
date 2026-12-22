@@ -2037,7 +2037,7 @@ fn tempradio() {
         eq(&mut m, bad, err);
     }
     m.caps.build.bw_max_khz = 1000.0;
-    m.caps.build.radio_lr2021 = true;
+    m.caps.build.radio_bandwidths = crate::prefs::RadioBandwidths::Lr2021;
     eq(
         &mut m,
         "tempradio 2445,812,8,5,5",
@@ -2058,6 +2058,36 @@ fn tempradio() {
         m.prefs.freq < 1000.0,
         "tempradio never touches the saved prefs"
     );
+}
+
+/// An LR1110 has no 7.8 kHz: `set radio` and `tempradio` refuse it, with a range that is true for
+/// it. An SX126x takes it.
+#[test]
+fn an_lr1110_refuses_7_8_khz() {
+    let mut m = Mock::repeater();
+    assert!(say(&mut m, "set radio 915,7.8,8,5").starts_with("OK"));
+    eq(
+        &mut m,
+        "tempradio 915,7.8,8,5,5",
+        "OK - temp params for 5 mins",
+    );
+    let mut m = Mock::repeater();
+    m.caps.build.radio_bandwidths = crate::prefs::RadioBandwidths::Lr1110;
+    let before = (m.prefs.freq, m.prefs.bw);
+    let (reply, fx) = run(&mut m, "set radio 915,7.8,8,5", 0);
+    assert_eq!(
+        reply,
+        "Error: freq 150-2500, bw 10-500 (a LoRa bandwidth), sf 5-12, cr 5-8, or default"
+    );
+    assert!(fx.radio_reconfigure.is_none());
+    let (reply, fx) = run(&mut m, "tempradio 915,7.8,8,5,5", 0);
+    assert_eq!(
+        reply,
+        "Error: freq 150-2500, bw 10-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000"
+    );
+    assert!(fx.radio_reconfigure.is_none());
+    assert_eq!((m.prefs.freq, m.prefs.bw), before);
+    assert!(say(&mut m, "set radio 915,10.4,8,5").starts_with("OK"));
 }
 
 // ---- Identity and naming ----------------------------------------------------------------------------

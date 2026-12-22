@@ -27,11 +27,11 @@ use meshcore::identity::LocalIdentity;
 use meshcore::region::{MAX_REGION_ENTRIES, REGION_RECORD_SIZE, REGIONS_HEADER_SIZE, RegionMap};
 
 use crate::prefs::json::{
-    PREFS_JSON_MAX, PlainJson, ServerJsonOpts, companion_from_json, companion_to_json,
-    server_from_json, server_to_json,
+    PREFS_JSON_MAX, PlainJson, ServerJsonOpts, companion_load_json, companion_to_json,
+    server_load_json, server_to_json,
 };
 use crate::prefs::legacy::{self, LegacyError};
-use crate::prefs::{BuildDefaults, NodePrefs};
+use crate::prefs::{BuildDefaults, NodePrefs, RadioBandwidths};
 use crate::storage::{RecordSource, SliceSource, Storage, StoreError};
 
 mod contacts;
@@ -451,6 +451,9 @@ pub struct PrefsLoad {
     pub fault: Option<PrefsFault>,
     /// False if writing `prefs.json` back failed (the values are still in RAM).
     pub persisted: bool,
+    /// The stored preset had a bandwidth this radio lacks (7.8 kHz on an LR1110), so the values
+    /// hold the default preset, which nobody chose: the radio counts as not configured.
+    pub radio_refused: bool,
 }
 
 /// Result of loading an identity file.
@@ -602,7 +605,10 @@ enum Kind {
 enum JsonState {
     Absent,
     Fault(PrefsFault),
-    Loaded,
+    Loaded {
+        /// What [`NodePrefs::fix_radio`] returned.
+        radio_refused: bool,
+    },
 }
 
 async fn load_prefs_json<S: Storage>(
@@ -627,11 +633,11 @@ async fn load_prefs_json<S: Storage>(
     let n = read_file(s, path, &mut buf).await?;
     let data = &buf[..n];
     let res = match kind {
-        Kind::Companion => companion_from_json(p, data, build),
-        Kind::Server => server_from_json(p, data, build),
+        Kind::Companion => companion_load_json(p, data, build),
+        Kind::Server => server_load_json(p, data, build),
     };
     Ok(match res {
-        Ok(()) => JsonState::Loaded,
+        Ok(radio_refused) => JsonState::Loaded { radio_refused },
         Err(e) => JsonState::Fault(PrefsFault::Parse(e)),
     })
 }
@@ -642,7 +648,7 @@ async fn load_prefs_legacy<S: Storage>(
     kind: Kind,
     p: &mut NodePrefs,
     build: &BuildDefaults,
-) -> Result<(), PrefsFault> {
+) -> Result<bool, PrefsFault> {
     let mut buf = [0u8; LEGACY_READ_MAX];
     let n = read_file(s, path, &mut buf)
         .await
@@ -650,15 +656,21 @@ async fn load_prefs_legacy<S: Storage>(
     let data = &buf[..n];
     match kind {
         Kind::Companion => {
-            legacy::companion_decode(p, data, build).map_err(|e| match e {
+            // The decode rejects the whole file for an implausible preset. 7.8 kHz is a real
+            // bandwidth that only the LR1110 lacks: take the file, and replace the preset below.
+            let mut decode = *build;
+            if decode.radio_bandwidths == RadioBandwidths::Lr1110 {
+                decode.radio_bandwidths = RadioBandwidths::Sx126x;
+            }
+            legacy::companion_decode(p, data, &decode).map_err(|e| match e {
                 LegacyError::TooShort => PrefsFault::LegacyTooShort,
                 LegacyError::RadioOutOfRange => PrefsFault::LegacyRadio,
             })?;
             legacy::companion_upgrade(p, build);
+            Ok(p.fix_radio(build))
         }
-        Kind::Server => legacy::server_decode(p, data, build),
+        Kind::Server => Ok(legacy::server_decode(p, data, build)),
     }
-    Ok(())
 }
 
 /// True if the file holds exactly `want` (so a save that would not change it can be skipped).
@@ -709,10 +721,11 @@ async fn save_prefs<S: Storage, J: ServerJsonOpts>(
 /// Whether the radio preset counts as configured after a prefs load, keeping the `radio_unset`
 /// marker in step (see [`crate::tx_guard`]): prefs found (any source but `Defaults`) are
 /// configured unless the marker says the volume never had a preset set; a boot on defaults is
-/// not, and (best effort) writes the marker so the next boot knows. A read error is
+/// not, and (best effort) writes the marker so the next boot knows. So is a load that refused the
+/// stored bandwidth ([`PrefsLoad::radio_refused`]). A read error is
 /// "unconfigured": the safe side.
 async fn resolve_radio_configured<S: Storage>(s: &mut S, marker: &str, load: &PrefsLoad) -> bool {
-    if load.source == PrefsSource::Defaults {
+    if load.source == PrefsSource::Defaults || load.radio_refused {
         if !matches!(exists(s, marker).await, Ok(true)) {
             let _ = s.write_atomic(marker, &mut SliceSource::new(&[])).await;
         }
@@ -739,11 +752,12 @@ async fn load_prefs<S: Storage, J: ServerJsonOpts>(
 ) -> Result<PrefsLoad, StoreError> {
     let json = load_prefs_json(s, json_path, kind, p, build).await?;
     let (had_json, mut fault) = match json {
-        JsonState::Loaded => {
+        JsonState::Loaded { radio_refused } => {
             return Ok(PrefsLoad {
                 source: PrefsSource::Json,
                 fault: None,
                 persisted: true,
+                radio_refused,
             });
         }
         JsonState::Absent => (false, None),
@@ -751,9 +765,11 @@ async fn load_prefs<S: Storage, J: ServerJsonOpts>(
     };
     // No usable prefs.json: the legacy binary file, read once and migrated. It is kept.
     let mut source = PrefsSource::Defaults;
+    let mut radio_refused = false;
     if exists(s, legacy_path).await? {
         match load_prefs_legacy(s, legacy_path, kind, p, build).await {
-            Ok(()) => {
+            Ok(refused) => {
+                radio_refused = refused;
                 source = if had_json {
                     PrefsSource::RecoveredLegacy
                 } else {
@@ -764,11 +780,15 @@ async fn load_prefs<S: Storage, J: ServerJsonOpts>(
         }
     }
     // Persist, so flash holds a prefs file from boot 1 and later code can trust it.
-    let persisted = save_prefs::<S, J>(s, json_path, kind, p).await.is_ok();
+    // Not after a refused bandwidth: a `prefs.json` with the default preset, written before the
+    // `radio_unset` marker, would open transmit if the power went in between. The next boot reads
+    // the old file again; any later save comes after the marker.
+    let persisted = !radio_refused && save_prefs::<S, J>(s, json_path, kind, p).await.is_ok();
     Ok(PrefsLoad {
         source,
         fault,
         persisted,
+        radio_refused,
     })
 }
 
@@ -1681,7 +1701,8 @@ mod tests {
             PrefsLoad {
                 source: PrefsSource::Defaults,
                 fault: None,
-                persisted: true
+                persisted: true,
+                radio_refused: false
             }
         );
         assert_eq!(p, NodePrefs::companion(&build()));

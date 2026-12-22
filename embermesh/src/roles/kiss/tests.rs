@@ -21,7 +21,7 @@ use super::modem::{MAX_READS_PER_PASS, READ_CHUNK};
 use super::*;
 use crate::cli::CliCaps;
 use crate::link::Console;
-use crate::prefs::BuildDefaults;
+use crate::prefs::{BuildDefaults, RadioBandwidths};
 use crate::radio_ctl::RadioCtl;
 use crate::storage::ram::{RamStorage, block_on};
 use crate::testkit::{FakeBoard, QueueRadio, RecordingRadioCtl, Rig, XorShiftRng};
@@ -136,7 +136,7 @@ struct Fix<R: Radio> {
 impl<R: Radio> Fix<R> {
     fn with_radio(radio: R) -> Self {
         let mut modem = KissModem::new();
-        modem.init_defaults(500.0, false);
+        modem.init_defaults(500.0, RadioBandwidths::Sx126x);
         Self {
             modem,
             radio,
@@ -548,18 +548,41 @@ fn set_radio_rejects_out_of_range_and_short_requests() {
         assert_eq!(f.reply(HW_CMD_SET_RADIO, &r), (HW_RESP_OK, vec![]));
     }
     // The wide bandwidths need an LR2021, not only a wider limit.
-    f.modem.init_defaults(1000.0, false);
+    f.modem.init_defaults(1000.0, RadioBandwidths::Sx126x);
     f.expect_err(
         HW_CMD_SET_RADIO,
         &radio_req(2_400_000_000, 812_500, 8, 5),
         HW_ERR_INVALID_PARAM,
     );
     // A 1000 kHz bandwidth needs the LR2021 build limit.
-    f.modem.init_defaults(1000.0, true);
+    f.modem.init_defaults(1000.0, RadioBandwidths::Lr2021);
     assert_eq!(
         f.reply(HW_CMD_SET_RADIO, &radio_req(2_400_000_000, 812_500, 8, 5))
             .0,
         HW_RESP_OK
+    );
+}
+
+/// A bandwidth the radio does not have (7.8 kHz on an LR1110) is refused before anything is
+/// stored or sent to the radio, so transmit does not open on the previous setting.
+#[test]
+fn set_radio_refuses_a_bandwidth_the_radio_does_not_have() {
+    let mut f = fix();
+    f.modem.init_defaults(500.0, RadioBandwidths::Lr1110);
+    let gate = f.ctl.gate;
+    let prefs = (f.prefs.freq, f.prefs.bw);
+    f.expect_err(
+        HW_CMD_SET_RADIO,
+        &radio_req(869_618_000, 7_812, 8, 5),
+        HW_ERR_INVALID_PARAM,
+    );
+    assert_eq!(f.ctl.modem_sets, 0);
+    assert_eq!(f.ctl.gate, gate);
+    assert_eq!((f.prefs.freq, f.prefs.bw), prefs);
+    // The next one up is taken.
+    assert_eq!(
+        f.reply(HW_CMD_SET_RADIO, &radio_req(869_618_000, 10_417, 8, 5)),
+        (HW_RESP_OK, vec![])
     );
 }
 
@@ -592,7 +615,7 @@ fn rssi_is_the_last_sample_or_no_callback() {
         let mut radio = QueueRadio::<1>::new();
         let id = identity();
         let mut m = KissModem::new();
-        m.init_defaults(500.0, false);
+        m.init_defaults(500.0, RadioBandwidths::Sx126x);
         let mut io = KissIo {
             radio: &mut radio,
             host: &mut host,
@@ -1530,7 +1553,7 @@ fn replay(input: &Value) -> Vec<Value> {
     let mut prv = unhex(&input["self_prv"]);
     prv.extend(unhex(&input["self_pub"]));
     f.id = LocalIdentity::import(&prv).expect("self identity");
-    f.modem.init_defaults(500.0, false);
+    f.modem.init_defaults(500.0, RadioBandwidths::Sx126x);
 
     let flush_serial = |f: &mut Fix<ScriptRadio>, log: &Log, t: u32| {
         if !f.host.out.is_empty() {
