@@ -1,5 +1,6 @@
 //! EmberMesh firmware for the ESP32-S3 boards (XIAO ESP32-S3 with the Wio-SX1262, RAK3112,
-//! LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8).
+//! LilyGo T-Deck, T-Beam 1W and T-Beam Supreme, Heltec WiFi LoRa 32 V3, V4 and V4-R8, B&Q Station
+//! G2).
 //!
 //! The chip layer lives in [`chip`], the board descriptions in [`board`] and [`boards`]; one
 //! binary per board and role calls [`firmware!`]. Shared code branches on [`board::BoardSpec`]
@@ -1148,7 +1149,8 @@ impl Hooks {
     ///
     /// The digital pads lose their drivers in deep sleep, so every level that must stay is held
     /// at the pad: NRESET (a floating NRESET could wake the radio into standby), the rails parked
-    /// for the whole run, and the board's `off_pins`.
+    /// for the whole run, and the board's `off_pins`. On a board whose radio hangs on a power chip
+    /// (feature `axp2101`) that rail goes off last, once no pad drives the radio high.
     fn power_off(&mut self) -> ! {
         // One critical section from the first hold to the sleep: the radio executor (interrupt
         // driven) cannot run in between and drive NRESET again.
@@ -1165,6 +1167,8 @@ impl Hooks {
             for &(gpio, level) in self.spec.off_pins {
                 chip::hold_pin(gpio, level);
             }
+            #[cfg(feature = "axp2101")]
+            chip::pmu::radio_rail_off();
             boot::deep_sleep(self.spec.wake_button)
         })
     }
@@ -1193,6 +1197,7 @@ fn build_defaults(spec: &BoardSpec, kind: RoleKind) -> BuildDefaults {
                 && light_sleep_role(kind)
                 && matches!(kind, RoleKind::Repeater | RoleKind::RoomServer),
         ),
+        rx_boost_default: u8::from(spec.rx_boost_default),
         ..BuildDefaults::default()
     }
 }
@@ -1733,6 +1738,12 @@ where
         && Ro::KIND != RoleKind::KissModem
     {
         spawn!(spawner, "battery", chip::battery::battery_task(bs, hw));
+    }
+    // The power chip's battery reading, if `BoardDef::take` found one; not for the KISS modem, as
+    // above.
+    #[cfg(feature = "axp2101")]
+    if chip::pmu::ready() && Ro::KIND != RoleKind::KissModem {
+        spawn!(spawner, "pmu", chip::pmu::battery_task());
     }
     // The PA fan, on a board whose spec has one, in every role: the KISS modem transmits too.
     // The stored settings reach it from the mesh loop (`Hooks::after_step`); until then it runs

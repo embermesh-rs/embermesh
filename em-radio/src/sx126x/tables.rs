@@ -430,6 +430,11 @@ mod tests {
         // The board's cap applies.
         let capped = pa_setting_for(LoraChipKind::Sx1262, 22, PaMode::External, 20);
         assert_eq!(capped.power, 20);
+        // The B&Q Station G2's PA is damaged above 19 dBm.
+        for dbm in [19, 20, 22, i8::MAX] {
+            let pa = pa_setting_for(LoraChipKind::Sx1262, dbm, PaMode::External, 19);
+            assert_eq!(pa.power, 19);
+        }
         // An SX1261 keeps its own setting.
         assert_eq!(
             pa_setting_for(LoraChipKind::Sx1261, 20, PaMode::External, 22),

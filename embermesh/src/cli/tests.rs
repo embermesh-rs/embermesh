@@ -1867,6 +1867,12 @@ fn set_radio_commands() {
     eq(&mut m, "set tx default", "OK - tx power=22 dBm");
     m.caps.build.max_tx_power_dbm = Some(20);
     eq(&mut m, "set tx 21", "Error: range -9 to 20 dBm, or default");
+    // The B&Q Station G2: its PA is damaged above 19 dBm.
+    m.caps.build.max_tx_power_dbm = Some(19);
+    for over in ["set tx 20", "set tx 22"] {
+        eq(&mut m, over, "Error: range -9 to 19 dBm, or default");
+    }
+    eq(&mut m, "set tx 19", "OK - tx power=19 dBm");
     // dutycycle, af
     eq(&mut m, "set dutycycle 50", "OK - 50.0%");
     assert_eq!(m.prefs.airtime_factor, 1.0);

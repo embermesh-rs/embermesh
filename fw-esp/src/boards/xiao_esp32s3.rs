@@ -62,6 +62,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     // No switched rail: power-off only holds the LoRa NRESET low.
     off_pins: &[],
     default_tx_dbm: None,
+    rx_boost_default: true,
     // 8 MB octal PSRAM (ESP32-S3R8).
     psram: PsramKind::Octal8M,
     wired: WiredKind::UsbJtag,

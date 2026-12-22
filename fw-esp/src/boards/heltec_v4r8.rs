@@ -86,6 +86,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     // then its supply.
     off_pins: &[(FEM_CSD_GPIO, Level::Low), (FEM_VFEM_GPIO, Level::Low)],
     default_tx_dbm: Some(DEFAULT_TX_DBM),
+    rx_boost_default: true,
     psram: VARIANT.psram(),
     wired: VARIANT.wired(),
     marker: Some(VARIANT.names()),

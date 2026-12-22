@@ -90,6 +90,7 @@ pub const SPEC: BoardSpec = BoardSpec {
     // No rail of its own is switched: power-off only holds the LoRa NRESET low.
     off_pins: &[],
     default_tx_dbm: VARIANT.default_tx_dbm(),
+    rx_boost_default: true,
     psram: VARIANT.psram(),
     wired: VARIANT.wired(),
     marker: Some(VARIANT.names()),

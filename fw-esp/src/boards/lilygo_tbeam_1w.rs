@@ -89,6 +89,7 @@ pub const SPEC: BoardSpec = BoardSpec {
         (RADIO_POWER_GPIO, Level::Low),
     ],
     default_tx_dbm: Some(DEFAULT_TX_DBM),
+    rx_boost_default: true,
     // 8 MB octal PSRAM in the module.
     psram: PsramKind::Octal8M,
     wired: WiredKind::UsbJtag,

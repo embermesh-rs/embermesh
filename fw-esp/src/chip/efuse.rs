@@ -70,9 +70,9 @@ impl core::fmt::Write for Uart0 {
 /// Stops for good without taking a pin: the logger and the wired link are not up yet, so the
 /// reason goes straight to the USB-Serial-JTAG and to UART0 (where a USB-to-UART bridge such as
 /// the Heltec V3's CP2102 listens) every few seconds. UART0 is written as the ROM left it (115200
-/// baud, GPIO43 as TX). The guard runs only on the Heltec boards, and none of them drives GPIO43
-/// or GPIO44 before this point (the V3's UART0 link comes up later); on the V4 and V4-R8, whose
-/// connector is the chip's own USB, the writes go to a pad nothing listens on, so every guarded
+/// baud, GPIO43 as TX). No guarded board drives GPIO43 or GPIO44
+/// before this point (the V3's UART0 link comes up later); on the ones whose connector is the
+/// chip's own USB (all but the V3), the writes go to a pad nothing listens on, so every guarded
 /// board gets both. Only a reflash with the right image gets past this.
 fn halt_wrong_chip(board: PsramKind, name: &str, chip: EmbeddedPsram) -> ! {
     let delay = esp_hal::delay::Delay::new();
