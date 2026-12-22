@@ -4,7 +4,8 @@
 //! The servers' console and the KISS modem run on it from boot. The companion runs it only with
 //! feature `uart-companion` (on in dev/HIL images, off in release: ZephCore parity); without
 //! it the companion leaves UARTE20 unconfigured and its pins disconnected. The fault console
-//! always gets it. There is no DTR, so a session lasts until reboot, and the line cannot NAK:
+//! always gets it. There is no DTR, so the traffic itself changes the session between an
+//! app's frames and typed text (`UsbDemux::without_dtr`), and the line cannot NAK:
 //! while the app's queues and the 1024-byte RX ring are full, further bytes are dropped and
 //! counted by the driver, and a hardware overrun is counted too (vendored embassy-nrf patch 2:
 //! upstream panics on both).
@@ -59,7 +60,7 @@ async fn uart_task(
     tx: BufferedUarteTx<'static, SERIAL20>,
     mode: UsbMode,
 ) -> ! {
-    serial_run(rx, tx, mode, &USB, &LOG).await
+    serial_run::<true, _, _>(rx, tx, mode, &USB, &LOG).await
 }
 
 /// Configures UARTE20 and spawns the link in `mode`. Call once.

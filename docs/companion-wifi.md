@@ -153,7 +153,8 @@ across reboots, and a node that never had it set has it off.
 - **An app that asks and then stops reading holds up the others.** As in ZephCore, its reply waits
   for it, and no app's commands are answered until it reads or disconnects. This can happen with
   a program that keeps the USB port open without reading; close it or unplug USB. A TCP client
-  cannot cause it: a full TCP queue drops frames and closes the client after 2 seconds.
+  cannot cause it: a full TCP queue drops frames and closes the client after 2 seconds. Only the
+  contact list waits for room in that queue, so a long list arrives whole.
 - **The node answers ping.** If ping works but port 5000 does not, check the network: client
   isolation on the access point, or a firewall between VLANs, can drop the node's replies.
 

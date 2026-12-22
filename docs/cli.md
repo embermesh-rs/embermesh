@@ -16,6 +16,7 @@ Markers used on this page:
 | Path | Roles | Notes |
 |---|---|---|
 | USB serial console | repeater, room server, sensor, observer (its own commands: see [Observer](#observer)) | Open the port and press Enter. Printable text before a companion session starts goes to the CLI. nRF54L15: UART console on the board's USB-serial bridge, 115200 8N1. ESP32-S3: the chip's USB-Serial-JTAG port; output is dropped while no program reads it. |
+| USB serial console of a companion | companion (nRF54L15: `-dev` images only) | The port carries the app's messages too. Type a command and press Enter: there is no prompt, and an empty line shows nothing. A pause of more than 2 seconds in a line drops what you typed. After an app used the port: nRF52840, close the app and open the port again; ESP32-S3 and nRF54L15, close the app and wait 2 seconds before you type **(EM)** (a first command pasted with its line end is ignored: press Enter yourself). Only one program can use the port at a time. |
 | Companion app, "CLI" | companion | Also over USB or the nRF54L15 UART in `-dev` images. |
 | Remote, over the mesh | repeater, room server, sensor: admins only. Companion: contacts with the remote-CLI permission, and only the commands upstream MeshCore's companion has. | See [Local and remote](#local-and-remote). |
 | KISS | KISS | No text CLI. The port carries raw KISS frames. |
