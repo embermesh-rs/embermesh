@@ -1742,7 +1742,7 @@ where
     // The power chip's battery reading, if `BoardDef::take` found one; not for the KISS modem, as
     // above.
     #[cfg(feature = "axp2101")]
-    if chip::pmu::ready() && Ro::KIND != RoleKind::KissModem {
+    if chip::pmu::found() && Ro::KIND != RoleKind::KissModem {
         spawn!(spawner, "pmu", chip::pmu::battery_task());
     }
     // The PA fan, on a board whose spec has one, in every role: the KISS modem transmits too.

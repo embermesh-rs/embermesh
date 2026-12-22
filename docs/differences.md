@@ -1566,7 +1566,7 @@ differences:
     table.
 - **B&Q Station G2** (ESP32-S3-WROOM-1 N16R8, SX1262 behind a PA): released, marked Untested, not
   tested on hardware. It has `companion` (BLE and WiFi), repeater, room server, sensor, KISS modem,
-  observer, the two `_uplink` images and the ESP-NOW bridge image, on the RAK3112's 16 MB partition
+  observer, the two `_uplink` images and the ESP-NOW bridge image (not in the releases: build it locally), on the RAK3112's 16 MB partition
   table. No RS232 bridge image. Headless: the screen and the GPS are not used. No battery reading.
   - **Transmit power.** `set tx` is the SX1262's drive level. A new node starts at 7 (about 27 dBm
     out), and `set tx` stops at 19 (about 35 dBm out), as MeshCore does. Above 19 the PA can burn
