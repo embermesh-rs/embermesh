@@ -1668,6 +1668,13 @@ that comes in needs a free place in the same pool.
   (about 524 ms, so an airtime of up to about 379 ms). A longer frame uses the host CAD path: the
   host runs one CAD, then starts the transmission. Either way the node does not transmit on a busy
   channel.
+- **SX1261/SX1262: no second oscillator start after the CAD.** ZephCore runs a CAD that ends with
+  the oscillator off, then starts the transmission. On a board whose radio module has a TCXO (most
+  do), the chip waits the TCXO's start-up time again, 5 or 10 ms. The listen-before-talk slot allows
+  3 ms, so a node in the next slot could still find the channel clear. EmberMesh loads the frame
+  first and lets the chip go from a clear CAD straight to transmit at its lowest power (-9 dBm, -17
+  on the SX1261), which keeps the oscillator running. It stops that start at once, sets the antenna
+  switch and the real power, and sends the frame from its beginning. The slot length is unchanged.
 
 ## ESP32-S3 light sleep
 

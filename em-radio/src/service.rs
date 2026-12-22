@@ -859,8 +859,10 @@ impl<C: LoRaChip> RadioService<C> {
         let params = self.cad_params();
         let cad = match self.chip.cad_then_tx(&params, data).await {
             Ok(CadTx::Started) => Ok((false, true)),
-            Ok(CadTx::Busy) => Ok((true, false)),
-            Ok(CadTx::Unsupported) => self.chip.cad(&params).await.map(|busy| (busy, false)),
+            Ok(CadTx::Unsupported) if C::HOST_LBT => {
+                self.chip.cad(&params).await.map(|busy| (busy, false))
+            }
+            Ok(CadTx::Busy | CadTx::Unsupported) => Ok((true, false)),
             Err(e) => {
                 let _ = self.chip.standby().await;
                 Err(e)
@@ -880,7 +882,7 @@ impl<C: LoRaChip> RadioService<C> {
                 return false;
             }
         };
-        if !on_air && self.chip.start_tx(data).await.is_err() {
+        if C::HOST_LBT && !on_air && self.chip.start_tx(data).await.is_err() {
             let _ = self.chip.standby().await;
             self.lbt_error();
             return false;

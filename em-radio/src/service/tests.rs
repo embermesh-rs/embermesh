@@ -775,6 +775,10 @@ fn chip_cad_then_tx_error_refuses() {
     let _c = clock();
     let (fake, port) = lbt_refused(|s| s.cad_tx.push_back(Err(FakeErr)));
     assert_eq!(fake.count("cad"), 0);
+    // The chip may have been left transmitting or with its oscillator held.
+    let calls = fake.st().calls.clone();
+    let at = calls.iter().position(|c| *c == "cad_then_tx").unwrap();
+    assert_eq!(calls[at + 1], "standby");
     let cad = port.control().cad_status();
     assert_eq!((cad.runs, cad.busy, cad.errors), (1, 0, 1));
 }
