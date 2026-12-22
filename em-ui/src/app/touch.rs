@@ -80,7 +80,7 @@ pub(crate) enum Target {
     RadioAction(usize),
     /// Row `i` of the Storage screen.
     StorageRow(usize),
-    /// Row `i` of the Apps list.
+    /// Row `i` of the Apps list (an index into its rows, not the visible position).
     AppRow(usize),
     /// The button of the passphrase page.
     PassButton,
@@ -728,8 +728,12 @@ impl Ui {
                 _ => {}
             },
             Section::Apps if self.apps.open.is_none() => {
-                if let Some(i) = (0..self.apps.offered.len().min(crate::theme::ROWS))
+                let top = self.apps.top;
+                let shown = self.apps.rows.len().saturating_sub(top);
+                if let Some(i) = (0..shown.min(crate::theme::ROWS))
                     .find(|&i| apps::row_rect(i).contains(xi, yi))
+                    .map(|i| top + i)
+                    .filter(|&i| self.apps.row(i).is_some_and(apps::Row::focusable))
                 {
                     return Target::AppRow(i);
                 }

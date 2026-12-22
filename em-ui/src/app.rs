@@ -802,7 +802,7 @@ impl Ui {
 
     /// The app whose page is open in the Apps section (it stays open while another section is
     /// shown), if any.
-    pub fn app_open(&self) -> Option<crate::screens::apps::AppId> {
+    pub fn app_open(&self) -> Option<crate::screens::apps::BuiltIn> {
         self.apps.open.as_ref().map(Open::id)
     }
 
@@ -1950,6 +1950,7 @@ impl Ui {
             }
             Section::Apps => {
                 self.apps.sel = 0;
+                self.apps.top = 0;
                 self.apps.open = None;
                 self.apps.probe = true;
             }
@@ -2217,7 +2218,7 @@ impl Ui {
 
     /// Opens the app in list row `i`, if there is one. It reads the node at the end of the event.
     pub(crate) fn open_app_row(&mut self, i: usize) {
-        if let Some(&id) = self.apps.offered.get(i) {
+        if let Some(apps::Row::Built(id)) = self.apps.row(i) {
             self.apps.sel = i;
             self.apps.open = Some(Open::new(id));
             self.fw_follow();
@@ -3342,7 +3343,10 @@ impl Ui {
             Section::Apps => match &self.apps.open {
                 Some(Open::Firmware(st)) if st.form.is_some() => ("Firmware", "Update settings"),
                 Some(o) => ("Apps", o.id().title()),
-                None => ("Home", s.title()),
+                None => {
+                    right = apps::position(&self.apps);
+                    ("Home", s.title())
+                }
             },
             _ => ("Home", s.title()),
         };
@@ -3647,7 +3651,7 @@ impl Ui {
                     fmt!(64, "Up/Down scroll  Space page  Enter reload  Bksp back")
                 }
                 Some(Open::Firmware(_)) => fmt!(64, "{}", self.fw_hint()),
-                None if self.apps.offered.is_empty() => fmt!(64, "Bksp home"),
+                None if self.apps.focused().is_none() => fmt!(64, "Bksp home"),
                 None => fmt!(64, "Enter open   Up/Down move   Bksp home"),
             },
             Screen::Section(_) => fmt!(64, "Bksp home"),
