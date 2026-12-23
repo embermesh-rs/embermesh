@@ -1,11 +1,15 @@
 name: Build images
 
 # Builds every firmware image with `cargo xtask build all` (nRF52840 UF2, nRF54L15 ELF and hex,
-# ESP32-S3 images), which fails on a size-gate overrun, and uploads fw-nrf/out as the
-# "firmware-images" artifact and fw-esp/out as "firmware-images-esp". Only "firmware-images" is
+# ESP32-S3 images), which fails on a size-gate overrun, split over parallel jobs (shards):
+# .github/scripts/image_shards.py gives every board of `cargo xtask list --json` to one shard. The
+# `images` job then puts the shards' files together, checks that every image is there, and uploads
+# fw-nrf/out as the "firmware-images" artifact and fw-esp/out as "firmware-images-esp" (the
+# "image-shard-*" artifacts are only for that job). Only "firmware-images" is
 # released (with the nRF52 *-ota.zip packages in it) and "firmware-tools" (the nRF52 maint
 # packages, which Release bundles as embermesh-tools-<tag>.tar.gz); Release builds and signs the ESP32-S3
-# images in its own job (esp: false here). Called by Firmware (every push) and by Release (a tag).
+# images in its own job (esp: false here). Called by Firmware (pull requests, dev and main) and by
+# Release (a tag).
 on:
   workflow_call:
     inputs:
@@ -30,10 +34,21 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  images:
-    name: cargo xtask build all (nRF52840, nRF54L15, ESP32-S3)
+  # One job per shard. To change how many there are, edit the two lists here: `total` is the number
+  # of shards of that family, `index` counts from 0. The esp shards are left out of the list for
+  # Release (not skipped with `if`: a skipped job would make the jobs that need this one skip too).
+  shard:
+    name: ${{ matrix.family == 'nrf' && 'nRF52840 and nRF54L15' || 'ESP32-S3' }} images (shard ${{ matrix.index }}, ${{ matrix.total }} in all)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      # Every shard reports its own size-gate warnings.
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(inputs.esp
+          && '[{"family":"nrf","index":0,"total":2},{"family":"nrf","index":1,"total":2},{"family":"esp","index":0,"total":4},{"family":"esp","index":1,"total":4},{"family":"esp","index":2,"total":4},{"family":"esp","index":3,"total":4}]'
+          || '[{"family":"nrf","index":0,"total":2},{"family":"nrf","index":1,"total":2}]') }}
     env:
       # A CI-ONLY stand-in OTA public key (the generated private half was deleted unread; nobody
       # can sign for it), built into the ESP32-S3 images so the size gates measure the images
@@ -57,48 +72,80 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-fw-nrf-${{ hashFiles('embermesh/fw-nrf/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-fw-nrf-
+          key: cargo-${{ runner.os }}-fw-${{ matrix.family }}-${{ hashFiles(format('embermesh/fw-{0}/Cargo.lock', matrix.family), 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-fw-${{ matrix.family }}-
       # Stable from the root rust-toolchain.toml runs the xtask.
       - name: Install the stable host toolchain from rust-toolchain.toml
         run: rustup toolchain install
       # The pinned nightly of fw-nrf/rust-toolchain.toml, which the xtask's cargo calls run under,
       # with rust-src (build-std) and llvm-tools (llvm-objcopy, llvm-readobj and llvm-nm, which the
       # xtask needs). thumbv8m (nRF54) has no installed target: build-std compiles core and alloc.
-      - name: Install the pinned nightly from fw-nrf/rust-toolchain.toml
+      - if: ${{ matrix.family == 'nrf' }}
+        name: Install the pinned nightly from fw-nrf/rust-toolchain.toml
         working-directory: embermesh/fw-nrf
         run: rustup toolchain install
-      # The `esp` toolchain of fw-esp/rust-toolchain.toml and espflash (the xtask runs both for the
-      # ESP32-S3 images, after the nRF ones).
-      - uses: ./embermesh/.github/actions/esp-toolchain
       # littlefs2-sys and p256-cortex-m4-sys compile C through vendor/cshim/clang-thumb.
-      - name: Install clang
+      - if: ${{ matrix.family == 'nrf' }}
+        name: Install clang
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang
-      # The xtask exits 0 on a size-gate warning (an image over its target, low free RAM) and
-      # only prints WARN on stderr; fail on that, keeping the xtask's own exit status. It builds the nRF52840
-      # images, then every nRF54L15 image (release and -dev) and runs elf-guard on each.
-      - name: List the image table
-        run: cargo --locked xtask list
-      - name: Build all images and check size gates
+      # The `esp` toolchain of fw-esp/rust-toolchain.toml and espflash.
+      - if: ${{ matrix.family == 'esp' }}
+        uses: ./embermesh/.github/actions/esp-toolchain
+      - name: Choose the images of this shard
         env:
-          WITH_ESP: ${{ inputs.esp }}
+          FAMILY: ${{ matrix.family }}
+          SHARD_INDEX: ${{ matrix.index }}
+          SHARD_TOTAL: ${{ matrix.total }}
         run: |
           set -euo pipefail
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          export SOURCE_DATE_EPOCH
-          args=()
-          if [ "$WITH_ESP" != "true" ]; then
-            args+=(--no-esp)
-          else
-            export EM_OTA_PUBKEY="$CI_SIZE_GATE_OTA_PUBKEY"
-          fi
-          cargo --locked xtask build all "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/xtask-build.log"
-          if grep -q 'WARN' "$RUNNER_TEMP/xtask-build.log"; then
-            echo "::error::cargo xtask build all reported size-gate warnings"
-            exit 1
-          fi
+          cargo --locked xtask list --json > "$RUNNER_TEMP/boards.json"
+          only="$(python3 -I .github/scripts/image_shards.py "$RUNNER_TEMP/boards.json" "$FAMILY" "$SHARD_INDEX" "$SHARD_TOTAL")"
+          echo "ONLY=$only" >> "$GITHUB_ENV"
+      # nRF: the nRF52840 images, then every nRF54L15 image (release and -dev) with elf-guard on each.
+      - name: Build the images and check size gates
+        run: EM_OTA_PUBKEY="$CI_SIZE_GATE_OTA_PUBKEY" .github/scripts/build-images.sh
+      - name: Build the p256-selftest image
+        if: ${{ inputs.selftest && matrix.family == 'nrf' && matrix.index == 0 }}
+        env:
+          ONLY: p256_selftest
+        run: .github/scripts/build-images.sh --p256-selftest
+      # Every file the `images` job checks or uploads, the tool images too. For the ESP32-S3 only
+      # .bin and .elf, as in "firmware-images-esp" below. Not the plain maint and wipe UF2s, which
+      # no artifact below has either: a wipe image is only handed out under its *_WIPE-* name.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: image-shard-${{ matrix.family }}-${{ matrix.index }}
+          path: |
+            embermesh/fw-nrf/out/*.uf2
+            embermesh/fw-nrf/out/*-ota.zip
+            embermesh/fw-nrf/out/xiao_nrf54l15_*.elf
+            embermesh/fw-nrf/out/xiao_nrf54l15_*.hex
+            embermesh/fw-esp/out/*.bin
+            embermesh/fw-esp/out/*.elf
+            !embermesh/fw-nrf/out/*_maint.*
+            !embermesh/fw-nrf/out/*_wipe.*
+          if-no-files-found: error
+          # As long as the artifacts below, so that re-running only the failed jobs still finds them.
+          retention-days: ${{ inputs.retention-days }}
+
+  images:
+    name: Every image is there
+    needs: shard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: embermesh
+    steps:
+      # The paths in a shard's artifact start at the folder that all its upload patterns share,
+      # embermesh/ (fw-nrf/out/... and fw-esp/out/...).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-shard-*
+          path: embermesh
+          merge-multiple: true
       - name: Check the shipped images exist
         run: |
           set -euo pipefail
@@ -170,18 +217,6 @@ jobs:
               test -s "fw-esp/out/${board}_${role}-merged.bin" || { echo "::error::missing ${board}_${role}-merged.bin"; exit 1; }
             done
           done
-      - name: Build the p256-selftest image
-        if: ${{ inputs.selftest }}
-        run: |
-          set -euo pipefail
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          export SOURCE_DATE_EPOCH
-          export EM_OTA_PUBKEY="$CI_SIZE_GATE_OTA_PUBKEY"
-          cargo --locked xtask build all --p256-selftest 2>&1 | tee "$RUNNER_TEMP/xtask-selftest.log"
-          if grep -q 'WARN' "$RUNNER_TEMP/xtask-selftest.log"; then
-            echo "::error::cargo xtask build all --p256-selftest reported size-gate warnings"
-            exit 1
-          fi
       # Tool images (*_maint.*, *_wipe.*, and the wipe UF2 *_WIPE-*) are not in "firmware-images":
       # they are published only inside the tools bundle (see "firmware-tools" below). The
       # exclusions must come after the includes they remove from.

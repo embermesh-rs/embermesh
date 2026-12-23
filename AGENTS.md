@@ -231,7 +231,7 @@ cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-bench -- -D warnings
 cargo clippy --locked --release --manifest-path ../em-lua/Cargo.toml --target xtensa-esp32s3-none-elf -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
-cargo build --locked --release
+cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask build all` builds the rest
 ```
 
 `xtask` exits 0 on a size warning. CI fails on any `WARN` line, so you must check for it.

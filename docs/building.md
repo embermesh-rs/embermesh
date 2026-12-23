@@ -575,7 +575,8 @@ windows). The third covers the hardware-free logic of `fw-esp` (`fw-esp/src/pure
 partition tables in `fw-esp/partitions/`. Run it from the root, not from `fw-esp`. The ESP32-S3
 firmware itself is checked inside `fw-esp`, with the Espressif toolchain ready:
 `cargo fmt --check`, `cargo clippy --locked --release --bins -- -D warnings` and
-`cargo build --locked --release`. CI also runs `cargo fmt --all --check` and
+`cargo build --locked --release` (CI builds only `bringup_esp` and `chiptest_esp` this way, and the
+images with `cargo xtask build all`). CI also runs `cargo fmt --all --check` and
 `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` on the workspace,
 and, in `fw-nrf`, `cargo clippy --locked --lib --bins -- -D warnings` once per chip. `fw-nrf` has no
 `--all-targets` or `--all-features` run: its lib and bins have no test targets (they only build for
