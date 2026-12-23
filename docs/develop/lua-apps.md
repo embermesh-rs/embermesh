@@ -13,7 +13,8 @@ microSD card, and the test apps built into it. What is missing is [below](#what-
 | `em-lua` | The runtime: memory, timers, drawing, input and stopping. It knows the device only as the trait `Host`, so it runs the same on a PC |
 | `em-appkit` | The rules for apps on the card: `APP.CFG`, the hash, approvals, saved data, the numbers and permissions of calls, and the steps from choosing an app to starting it. No I/O; tested on a PC |
 | `em-sdstore/src/apps.rs`, `app_data.rs` | Reads apps from the card and saves their data there, in small steps |
-| `em-ui/src/app/app_api.rs` | The dispatcher: answers what an app asks the firmware, says when its data is to be saved. Its first table is the interface for the firmware |
+| `em-ui/src/app/app_api.rs` | The dispatcher: answers what an app asks the firmware, says when its data is to be saved. Its first table is the [interface for the firmware](#what-the-firmware-has-to-do) |
+| `em-ui/src/screens/sendpage.rs` | The page on which the user confirms a message that an app wants to send |
 | `em-ui/src/screens/appui.rs` | The pages and dialogs that apps describe |
 | `em-app/src/ui_bridge/card_apps.rs` | Messages an app proposed and the user confirmed: sent only while the node's tables still hold exactly the recipient the user saw |
 | `em-ui/src/sim_app` | The simulated device for [running an app on a PC](#run-an-app-on-a-pc) |
@@ -77,7 +78,7 @@ draw()
 
 These functions ask the firmware, which decides for each call whether the app may. The bench image and
 the simulator answer them, with the same code. **Those of `contacts`, `channels`, `messages` and `send`
-do nothing yet**: they return `nil, "unsupported"`.
+work in the simulator only**: the firmware does not open an app that asks for their permissions yet.
 
 | Function | What it does |
 |---|---|
@@ -139,6 +140,93 @@ do nothing yet**: they return `nil, "unsupported"`.
 
 An app has no function for the radio, settings, other files or the network. It **cannot send
 anything**, only ask the user to.
+
+### Contacts, channels and messages
+
+| Function | Permission | Result |
+|---|---|---|
+| `contacts.list([from])` | `contacts` | A list of at most 32, and the `from` for the next ones, or nil after the last |
+| `channels.list()` | `channels` | A list of all |
+| `messages.list(chat [, before])` | `messages.read` | The last 8 of a chat, or the last 8 before the id `before`; the oldest first |
+| `messages.since([id])` | `messages.read` | At most 8 of all chats after `id`, the oldest first; the `id` for the next call; whether some are lost |
+| `messages.on(fn)` | `messages.read` | true |
+
+- A chat is a string: `"@"` and 12 hex digits for a contact, `"#"` and the number for a channel. The
+  digits are the first 6 bytes of the contact's public key. An app gets no more of a key, and nothing of
+  a channel's secret.
+- A contact has `chat`, `name`, `kind` (`"companion"`, `"repeater"`, `"room"`, `"sensor"`, `"unknown"`),
+  `heard` (seconds ago, or nil), `hops` (0 is direct; nil when not known) and `can_chat`. The pages go by
+  `chat`, so a contact is on exactly one of them although the device sorts its list anew all the time.
+  Go on until `from` is nil, then sort by `heard` if you need that.
+- A channel has `chat` and `name`.
+- A message has `id`, `chat`, `from` (a name; `""` for the user's own), `out` (whether it is the user's
+  own), `time` (Unix time, from the sender's clock), `text` and `state` (`"sending"`, `"sent"`, `"acked"`
+  or `"failed"`; nil when it came in). Names and texts are whatever somebody sent.
+- Ids grow with every message of any chat. They are good until the device restarts, so do not store
+  them. An id that no message has is no error: one that is too high counts as the newest. After one that
+  is too low `messages.since` begins with the oldest message there is, and says that some are lost. The
+  device keeps the last 1,000 messages.
+- To read back, pass the `id` of the first message you have as `before`, until the list is empty. A chat
+  that does not exist has an empty list too.
+- `messages.since()` without an id gives an empty list and the id of the newest message. To follow new
+  ones, call `messages.on` first and then `messages.since`; in the function call `messages.since` until
+  the list is empty. Several messages may give one call of `fn`. There is one also for a message that was
+  sent from this device, and none when the `state` of one changes.
+- Reading does not mark anything as read.
+- `contacts.list`, `channels.list`, `messages.list`, `messages.since` and `send.ask` wait when an app calls
+  them all the time: together 20 times in a second, and 4 times at once.
+
+### Asking to send a message
+
+`send.ask{chat=, text=, done=}` needs the permission `messages.send`. It returns true when the user is
+asked, which is on a page of the device with the text, the receiver and the buttons "Cancel" and "Send".
+The app cannot draw there, press a button or change the text any more.
+
+| `done` gets | When |
+|---|---|
+| `"sent"` | The user pressed "Send" and the radio has the message, or will send it soon. Whether it arrived is in the message's `state` |
+| `"failed"` | The user pressed "Send" but it did not go out, or the receiver changed meanwhile |
+| `"cancelled"` | The user pressed "Cancel" |
+| `"timeout"` | Nobody answered for 60 seconds |
+
+When the user is not asked, `send.ask` returns nil and a word, and `done` is not called:
+
+| Word | Why |
+|---|---|
+| `"wait"` | Less than 5 seconds since `"cancelled"`, `"timeout"` or `"not found"` |
+| `"off"` | Three times in a row `"cancelled"` or `"timeout"`: not until the app is opened again. Or the radio cannot send now |
+| `"busy"` | The last request has no answer yet. `done` is the place to ask again |
+| `"text"` | The device cannot show the text exactly as it is: it is empty, starts or ends with a space or a line break, has two spaces in a row or one beside a line break, or a character the font does not have, such as most emoji |
+| `"too big"` | More than 160 bytes, in a channel less the length of the node's name and 2, or more than 5 lines on the page |
+| `"not found"` | There is no such chat, or nobody can chat there, such as with a repeater or a room server |
+
+- While the user is asked, the app stands still: no input, no timers, no other function. `gfx.present()`
+  returns 0. After that `done` comes first, and the whole picture is sent again by itself.
+- When the app ends meanwhile, nothing is sent, unless the user has already pressed "Send".
+- An app that may read and send could hide something it has read in the wording of a harmless message.
+  The user sees each message, but not that. The two permissions together deserve trust.
+
+## What the firmware has to do
+
+The dispatcher, `AppApi`, has no thread and no hardware. The table at the start of
+`em-ui/src/app/app_api.rs` says what the firmware calls and when. This is its part for messages:
+
+| When | Call | Then |
+|---|---|---|
+| A call was answered | `AppApi::take_prompt` | A draft: hold the app back, open the page with `Ui::prompt_open` |
+| The page is painted on the lit panel | `Ui::prompt_seen` | Input counts from 1.5 seconds later |
+| Input, while `Ui::prompt_active` | `Ui::prompt_input` | Nothing of it goes to the app or its page |
+| In every turn, and at `Ui::prompt_deadline` | `Ui::prompt_poll` | An end: `AppApi::prompt_ended` |
+| The page has ended | `AppApi::prompt_ended` | Let the app go on, with the events `Redraw` and `Answer` with that code |
+| The node has changed | `AppApi::news` | True: the event `News` |
+| The app has ended, however that was | `AppApi::end`, `Ui::prompt_drop` | |
+
+- To hold the app back: no event and no timer that is due gets to it. A finger that is down is lifted for
+  it (`AppUi::let_go`, and an `Up` in its queue). Calls are still served, and `gfx.present` is answered as
+  on a dark screen, with 0 pixels after 20 ms.
+- `News` and `Answer` have a place outside the queue of events, which can be full.
+- The permissions are those of the user's approval. `AppApi` checks them before it looks at the request
+  or at the node.
 
 ## Limits
 
@@ -219,6 +307,8 @@ The rest is what happens, one step each, 100 ms apart:
 | `click`, `enter`, `bksp` | Presses it, or a key |
 | `"type TEXT"` | Types |
 | `"tap X Y"` | Touches the screen |
+| `cancel`, `send` | Answers the page that asks whether to send a message, as soon as that takes it |
+| `"message CHAT TEXT"` | A message comes in. The chats are those of a made-up node: `#0` to `#3`, and `@025806112209` is one of its contacts |
 | `"wait MS"` | Lets time pass. A dialog ignores the first 400 ms, and after a minute the screen is dark |
 | `"shot NAME"` | Writes `NAME.png` and, three times as large, `NAME@3x.png` |
 | `"card out"`, `"card in"` | Takes the card out, puts it back |
@@ -234,6 +324,7 @@ of the device. These things are different:
 - The clock moves only while the app waits. An app that would be too slow for the device is not
   noticed, except one that runs for 10 seconds.
 - Values take more memory with 64 bits, so an app runs out of it sooner than on the device.
+- The node is made up. What the user confirms goes to nobody; which chats it was for is printed.
 - The card is a folder. `em-sdstore`, which reads the real one, has tests of its own.
 
 ### The sample apps
@@ -242,10 +333,11 @@ of the device. These things are different:
 |---|---|
 | `apps/SNAKE` | The whole screen: drawing only what changes, a timer, waiting while the screen is dark, a best score in `store` |
 | `apps/NOTES` | Ready-made pages without any permission: a list, a field, dialogs, `back`, and what to say when something did not work |
+| `apps/REPLY` | Reading messages and asking to send one: following new messages, texts in `store`, and what each answer of `send.ask` means |
 
 ### Tests and tools
 
-The tests in `em-ui/src/sim_app/tests.rs` play both samples with `em_ui::sim_app::device::play`.
+The tests in `em-ui/src/sim_app/tests.rs` play the samples with `em_ui::sim_app::device::play`.
 `em_lua::std_run` runs an app without a device around it and with every limit adjustable; the tests in
 `em-lua/tests` show how. Its `run_serving` answers the app's calls to the firmware from a list.
 
@@ -293,15 +385,14 @@ A new test app is a file in `app_scripts` and its name in the list in `app_bench
 
 1. **Tests on a device.** Opening apps from the card, approving them, and saving their data is tested on
    a PC only.
-2. **Contacts, channels and messages.** The firmware grants the permission for the whole screen and no
-   other one (`SERVED` in `fw-esp/src/tdeck/app_shelf.rs`). An app that asks for more shows as one that
-   needs a newer firmware.
-3. **Sending.** If apps are to send messages, the app may only ask. The user confirms each message
-   outside the app, on a page of the device. `em_lua::host::Host` has no function that sends, on
-   purpose; an operation of `Host::call` may only ask. The node's side is there
-   (`UiNode::send_target` and `send_bound`); the page that asks is not. After a restart a message of an
-   app that had not gone out shows as failed and cannot be retried, because who the user confirmed is
-   not written to the card.
+2. **Contacts, channels, messages and sending in the firmware.** The dispatcher, the page that asks and
+   the node's side are there; what [the firmware has to do](#what-the-firmware-has-to-do) is not. It
+   grants the permission for the whole screen and no other one (`SERVED` in
+   `fw-esp/src/tdeck/app_shelf.rs`). An app that asks for more shows as one that needs a newer firmware.
+
+`em_lua::host::Host` has no function that sends, on purpose; an operation of `Host::call` may only ask.
+After a restart a message of an app that had not gone out shows as failed and cannot be retried, because
+who the user confirmed is not written to the card.
 
 Only after the first of these can `lua-apps` go into the released image. Then it also leaves the list
 of bench features in `fw-esp/build.rs` and the test in `xtask/src/image.rs`.
