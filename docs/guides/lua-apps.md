@@ -151,8 +151,7 @@ changed while the page was up, nothing is sent: "Not sent. The contact list chan
 is exactly the text shown.
 
 An app cannot ask again at once. After you press Cancel or let a page time out, it must wait 5
-seconds. After three such answers in a row, it cannot ask again until you open it again. An app that
-asks too often is closed: "It asked to send too many times."
+seconds. After three such answers in a row, it cannot ask again until you open it again.
 
 ### Allow again after a change
 
@@ -199,7 +198,8 @@ Whatever you allow, an app cannot:
   and cannot draw;
 - read your private key, your PIN, your WiFi settings, or a channel's secret;
 - change the node's settings, or use the radio, Bluetooth or WiFi;
-- read any file on the card other than its own, or another app's saved data;
+- read files on the card outside its own folder, or the saved data of another app (an app with the
+  same id counts as the same app);
 - keep running after you close it, or run in the background. One app runs at a time;
 - stop you from closing it. The 2 second hold always works.
 

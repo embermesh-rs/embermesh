@@ -895,7 +895,6 @@ fn every_end_cause_has_a_page() {
         EndCause::WifiOn,
         EndCause::NeededScreen,
         EndCause::Pairing,
-        EndCause::SendBlocked,
     ] {
         let mut n = sample_node();
         let mut ui = on_apps(&mut n, T0);

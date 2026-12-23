@@ -59,8 +59,6 @@ pub enum EndCause {
     NeededScreen,
     /// A phone is being paired, and the user may have to look up the PIN.
     Pairing,
-    /// It asked to send too often.
-    SendBlocked,
 }
 
 impl EndCause {
@@ -72,7 +70,6 @@ impl EndCause {
             EndCause::WifiOn => "WiFi was turned on. Apps cannot run with it.",
             EndCause::NeededScreen => "This device needed the screen.",
             EndCause::Pairing => "A phone is pairing.",
-            EndCause::SendBlocked => "It asked to send too many times.",
         }
     }
 
@@ -80,10 +77,7 @@ impl EndCause {
     fn what(self) -> &'static str {
         match self {
             EndCause::TooLong | EndCause::NoMemory => "stopped",
-            EndCause::WifiOn
-            | EndCause::NeededScreen
-            | EndCause::Pairing
-            | EndCause::SendBlocked => "was closed",
+            EndCause::WifiOn | EndCause::NeededScreen | EndCause::Pairing => "was closed",
         }
     }
 }
