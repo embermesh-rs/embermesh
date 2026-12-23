@@ -319,6 +319,32 @@ impl Storage for DirStorage {
         })
     }
 
+    /// Links are left out, like everywhere here, and so are names that are not UTF-8.
+    async fn list_files(
+        &mut self,
+        dir: &str,
+        visit: &mut dyn FnMut(&str),
+    ) -> Result<(), StoreError> {
+        let full = if dir == "/" {
+            self.root.clone()
+        } else {
+            self.path(dir)?
+        };
+        let entries = match fs::read_dir(full) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            r => r.map_err(|e| io_err(&e))?,
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| io_err(&e))?;
+            if entry.file_type().map_err(|e| io_err(&e))?.is_file()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                visit(name);
+            }
+        }
+        Ok(())
+    }
+
     async fn remove(&mut self, path: &str) -> Result<(), StoreError> {
         fs::remove_file(self.path(path)?).map_err(|e| io_err(&e))
     }
@@ -458,6 +484,23 @@ impl Storage for RamVolume {
         })
     }
 
+    async fn list_files(
+        &mut self,
+        dir: &str,
+        visit: &mut dyn FnMut(&str),
+    ) -> Result<(), StoreError> {
+        let dir = dir.trim_end_matches('/');
+        for name in self
+            .files
+            .keys()
+            .filter_map(|p| p.strip_prefix(dir)?.strip_prefix('/'))
+            .filter(|n| !n.contains('/'))
+        {
+            visit(name);
+        }
+        Ok(())
+    }
+
     async fn remove(&mut self, path: &str) -> Result<(), StoreError> {
         self.files
             .remove(path)
@@ -528,6 +571,16 @@ impl Storage for NodeStorage {
     async fn usage(&mut self) -> Result<StorageUsage, StoreError> {
         each!(self, s => s.usage().await)
     }
+    fn discards_writes(&self) -> bool {
+        each!(self, s => s.discards_writes())
+    }
+    async fn list_files(
+        &mut self,
+        dir: &str,
+        visit: &mut dyn FnMut(&str),
+    ) -> Result<(), StoreError> {
+        each!(self, s => s.list_files(dir, visit).await)
+    }
     async fn remove(&mut self, path: &str) -> Result<(), StoreError> {
         each!(self, s => s.remove(path).await)
     }
@@ -579,6 +632,58 @@ mod tests {
         truncate_contract(&mut NodeStorage::ram());
         let dir = std::env::temp_dir().join(format!("em-host-trunc-{}", std::process::id()));
         truncate_contract(&mut NodeStorage::Dir(DirStorage::new(&dir).unwrap()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn listing_contract(s: &mut NodeStorage) {
+        use embermesh::extension::{ExtStore, Section};
+        use embermesh::storage::SliceSource;
+        fn names(s: &mut NodeStorage, dir: &str) -> Vec<String> {
+            let mut v = Vec::new();
+            block_on(s.list_files(dir, &mut |n| v.push(n.to_owned()))).unwrap();
+            v.sort();
+            v
+        }
+        assert!(!s.discards_writes(), "both keep what is written");
+        assert_eq!(names(s, "/x"), [""; 0], "a missing directory");
+        for p in ["/x/b", "/x/a.tmp", "/x/sub/c", "/xy"] {
+            block_on(s.write_atomic(p, &mut SliceSource::new(b"1"))).unwrap();
+        }
+        assert_eq!(names(s, "/x"), ["a.tmp", "b"]);
+        assert_eq!(names(s, "/"), ["xy"]);
+
+        // The extension store cleans up on them.
+        let mut st = ExtStore::new(&mut *s);
+        block_on(async {
+            st.commit(0, &[Section { id: 0, data: b"d" }])
+                .await
+                .unwrap();
+            st.write_file("keep", b"k").await.unwrap();
+            st.write_file("drop", b"d").await.unwrap();
+            st.clean_up().await.unwrap();
+            st.remove_files(|n| n == "keep").await.unwrap();
+        });
+        assert_eq!(names(s, "/x"), ["b", "f-keep", "i00", "s0000a"]);
+    }
+
+    #[test]
+    fn listing_gives_the_files_of_one_directory_on_every_backend() {
+        listing_contract(&mut NodeStorage::ram());
+        let dir = std::env::temp_dir().join(format!("em-host-list-{}", std::process::id()));
+        let mut s = DirStorage::new(&dir).unwrap();
+        listing_contract(&mut NodeStorage::Dir(s.clone()));
+        for bad in ["/..", "/x/../..", ""] {
+            let listed = block_on(s.list_files(bad, &mut |_| ()));
+            assert_eq!(listed, Err(StoreError::Io), "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("xy"), dir.join("x/link")).unwrap();
+            std::os::unix::fs::symlink(dir.join("x"), dir.join("dirlink")).unwrap();
+            block_on(s.list_files("/x", &mut |n| assert_ne!(n, "link"))).unwrap();
+            let listed = block_on(s.list_files("/dirlink", &mut |_| ()));
+            assert_eq!(listed, Err(StoreError::Io), "a link is not followed");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -21,6 +21,7 @@ pub mod datastore;
 pub mod effects;
 pub mod environment;
 pub mod ext;
+pub mod extension;
 pub mod gps;
 pub mod link;
 pub mod ota_image;
@@ -29,6 +30,7 @@ pub mod prefs;
 pub mod radio_ctl;
 pub mod role;
 pub mod roles;
+pub mod sign_guard;
 pub mod storage;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;

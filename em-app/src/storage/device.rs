@@ -70,6 +70,9 @@ pub struct RamBlockDevice<const N: usize> {
     /// Fail every `write`/`erase` with [`FlashFault::Failed`] once this many more have been
     /// accepted (`Some(0)` fails the next one); `None` never fails.
     pub fail_after: Option<u32>,
+    /// The first `write` or `erase` that [`Self::fail_after`] fails still does the first half of
+    /// its work, like a power cut in the middle of it.
+    pub tear: bool,
     /// Fail every `read` with [`FlashFault::Failed`] while set.
     pub fail_reads: bool,
 }
@@ -86,6 +89,7 @@ impl<const N: usize> RamBlockDevice<N> {
             writes: 0,
             erases: 0,
             fail_after: None,
+            tear: false,
             fail_reads: false,
         }
     }
@@ -109,14 +113,18 @@ impl<const N: usize> RamBlockDevice<N> {
         Ok(start..end)
     }
 
-    fn check_fail(&mut self) -> Result<(), FlashFault> {
+    /// How many of `len` bytes the next operation gets to, and what it returns.
+    fn check_fail(&mut self, len: usize) -> (usize, Result<(), FlashFault>) {
         match &mut self.fail_after {
-            Some(0) => Err(FlashFault::Failed),
+            Some(0) => {
+                let torn = core::mem::take(&mut self.tear);
+                (if torn { len / 2 } else { 0 }, Err(FlashFault::Failed))
+            }
             Some(n) => {
                 *n -= 1;
-                Ok(())
+                (len, Ok(()))
             }
-            None => Ok(()),
+            None => (len, Ok(())),
         }
     }
 }
@@ -147,13 +155,13 @@ impl<const N: usize> BlockDevice for RamBlockDevice<N> {
         if !r.start.is_multiple_of(Self::PROG_SIZE) || !data.len().is_multiple_of(Self::PROG_SIZE) {
             return Err(FlashFault::Misaligned);
         }
-        self.check_fail()?;
-        self.writes += 1;
+        let (done, end) = self.check_fail(data.len());
+        self.writes += u32::from(end.is_ok());
         // NOR flash: programming can only clear bits.
-        for (d, s) in self.data[r].iter_mut().zip(data) {
+        for (d, s) in self.data[r].iter_mut().zip(&data[..done]) {
             *d &= *s;
         }
-        Ok(())
+        end
     }
 
     fn erase(&mut self, off: u32, len: u32) -> Result<(), FlashFault> {
@@ -164,10 +172,10 @@ impl<const N: usize> BlockDevice for RamBlockDevice<N> {
         if !r.start.is_multiple_of(Self::BLOCK_SIZE) || !r.len().is_multiple_of(Self::BLOCK_SIZE) {
             return Err(FlashFault::Misaligned);
         }
-        self.check_fail()?;
-        self.erases += 1;
-        self.data[r].fill(0xFF);
-        Ok(())
+        let (done, end) = self.check_fail(r.len());
+        self.erases += u32::from(end.is_ok());
+        self.data[r][..done].fill(0xFF);
+        end
     }
 }
 
@@ -250,5 +258,22 @@ mod tests {
         assert_eq!(d.erase(0, 4096), Err(FlashFault::Failed));
         let mut b = [0u8; 16];
         d.read(0, &mut b).unwrap();
+    }
+
+    #[test]
+    fn a_torn_operation_does_half_of_its_work_once() {
+        let mut d = Dev::new();
+        d.write(4096, &[0; 32]).unwrap();
+        d.fail_after = Some(0);
+        d.tear = true;
+        assert_eq!(d.write(0, &[0; 32]), Err(FlashFault::Failed));
+        assert_eq!(d.write(32, &[0; 32]), Err(FlashFault::Failed));
+        assert_eq!(d.as_slice()[..16], [0; 16]);
+        assert!(d.as_slice()[16..4096].iter().all(|&x| x == 0xFF));
+        d.tear = true;
+        assert_eq!(d.erase(0, 8192), Err(FlashFault::Failed));
+        assert_eq!(d.as_slice()[..16], [0xFF; 16]);
+        assert_eq!(d.as_slice()[4096..4128], [0; 32]);
+        assert_eq!((d.writes, d.erases), (1, 0));
     }
 }
