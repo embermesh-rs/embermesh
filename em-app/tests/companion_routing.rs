@@ -421,6 +421,41 @@ fn a_new_tcp_client_gets_nothing_of_the_old_ones_dump() {
     assert_eq!(n.got(App::Tcp)[0][0], RESP_CODE_CONTACTS_START);
 }
 
+/// The same while a reply to USB waits for its busy link, which holds up all other replies: the
+/// new client gets none of the old dump once USB reads again, and USB gets its reply.
+#[test]
+fn a_busy_usb_app_does_not_keep_the_old_clients_dump_alive() {
+    for look_between in [true, false] {
+        let mut n = Node::new();
+        with_contacts(&mut n, 20);
+        n.send(App::Tcp, &[CMD_GET_CONTACTS]);
+        assert!(!n.tcp.tx.is_empty(), "the dump runs and waits for room");
+        n.link.a.a.room = 0;
+        n.send(App::Usb, &[CMD_GET_BATT_AND_STORAGE]);
+        n.tcp.on_disconnect();
+        if look_between {
+            n.t += 20;
+            n.step();
+        }
+        n.tcp.on_connect();
+        n.t += 20;
+        n.step();
+        n.link.a.a.room = usize::MAX;
+        for _ in 0..4 {
+            n.t += 20;
+            n.step();
+        }
+        assert_eq!(codes(&n.got(App::Usb)), [RESP_CODE_BATT_AND_STORAGE]);
+        let dump = [
+            RESP_CODE_CONTACTS_START,
+            RESP_CODE_CONTACT,
+            RESP_CODE_END_OF_CONTACTS,
+        ];
+        let tcp = codes(&n.got(App::Tcp));
+        assert!(tcp.iter().all(|c| !dump.contains(c)), "{tcp:02x?}");
+    }
+}
+
 impl Node {
     fn clear_tcp_and_usb(&mut self) {
         self.got(App::Tcp);
