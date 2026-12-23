@@ -42,8 +42,9 @@
 //!
 //! # The log
 //!
-//! What an app prints can be anything it has read. It goes to the log in bench builds only
-//! (`lua-bench`); in others it is dropped. The names of apps from the card are never logged.
+//! What an app prints can be anything it has read, a message too. Only that of the apps built into the
+//! bench image goes to the log. Of an app from the card the log has the number of bytes and the kind of
+//! its end, never its output, its name or the text of its error.
 //!
 //! # Memory
 //!
@@ -78,7 +79,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, with_timeout};
 use esp_alloc::MemoryCapability;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use meshcore::rng::Rng as _;
 
 use super::app_times::{self, What};
@@ -147,6 +148,8 @@ pub struct OpenRequest {
     pub name: heapless::String<32>,
     /// What the log calls it.
     pub label: &'static str,
+    /// It is from the card: what it prints, and the text of its error, can hold what it has read.
+    pub from_card: bool,
     /// Its sources: names (`main.lua` and what it requires) and text.
     pub files: Vec<(String, Vec<u8>)>,
     /// Its memory in KiB: 0 for the default, at most 1024.
@@ -772,6 +775,8 @@ struct Space {
 pub struct Session {
     /// What the log calls the app.
     label: &'static str,
+    /// Its output goes to the log. Else it is only counted.
+    prints: bool,
     /// The user has allowed it the screen.
     pub(super) may_draw: bool,
     thread: Thread,
@@ -860,6 +865,7 @@ impl Session {
         app_times::note(What::Load, began);
         Ok(Self {
             label: request.label,
+            prints: cfg!(feature = "lua-bench") && !request.from_card,
             may_draw: request.permissions.fullscreen,
             thread,
             space: ManuallyDrop::new(Space {
@@ -907,7 +913,7 @@ impl Session {
 
     /// Moves at most `max` bytes of the app's output to the log.
     pub(super) fn drain(&mut self, max: usize) {
-        drain(&mut self.lines, max);
+        drain(self.prints.then_some(&mut self.lines), max);
     }
 
     /// Stops the app and gives its memory back.
@@ -929,6 +935,7 @@ impl Session {
     fn delete(self, why: Why, end: Option<End>) -> Closed {
         let Self {
             label,
+            prints,
             may_draw: _,
             thread,
             mut space,
@@ -942,7 +949,7 @@ impl Session {
         JOB.lock(|j| *j.borrow_mut() = None);
         forget_queues();
         // Not before: an app that prints without end would never let this finish.
-        drain(&mut lines, LOG);
+        drain(prints.then_some(&mut lines), LOG);
         lines.flush(log_line);
         if !gone {
             // It may still run, in memory that the WiFi or the next app would get.
@@ -969,19 +976,19 @@ fn forget_queues() {
     EVENTS.lock(|q| q.borrow_mut().clear());
 }
 
-/// A line of an app's output.
+/// A line of the output of an app that is built in.
 fn log_line(line: &str) {
-    if cfg!(feature = "lua-bench") {
-        info!("app| {line}");
-    }
+    info!("app| {line}");
 }
 
-/// Moves at most `max` bytes of the app's output to the log.
-fn drain(lines: &mut Lines, max: usize) {
+/// Takes at most `max` bytes of the app's output: to the log, or only counted without `lines`.
+fn drain(mut lines: Option<&mut Lines>, max: usize) {
     // What was lost came before all that is left.
     let lost = OUTPUT.lock(|o| o.borrow_mut().take_lost());
     if lost > 0 {
-        lines.flush(log_line);
+        if let Some(lines) = &mut lines {
+            lines.flush(log_line);
+        }
         info!("apps: {lost} bytes of output lost");
     }
     let mut buf = [0; 64];
@@ -993,8 +1000,13 @@ fn drain(lines: &mut Lines, max: usize) {
             break;
         }
         left -= n;
-        for &b in &buf[..n] {
-            lines.push(b, log_line);
+        if let Some(lines) = &mut lines {
+            for &b in &buf[..n] {
+                lines.push(b, log_line);
+            }
         }
+    }
+    if lines.is_none() && left < max {
+        debug!("apps: {} bytes of output", max - left);
     }
 }

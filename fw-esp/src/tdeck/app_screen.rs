@@ -95,6 +95,8 @@ pub async fn turn(
         return (strips, Turned::NotOpened);
     }
     let fullscreen = app.request.permissions.fullscreen;
+    #[cfg(feature = "lua-bench")]
+    let from_card = app.request.from_card;
     let session = match Session::open(app.request).await {
         Ok(session) => session,
         Err(e) => {
@@ -125,7 +127,7 @@ pub async fn turn(
     ui.prompt_drop();
     let closed = app.session.close(why).await;
     #[cfg(feature = "lua-bench")]
-    super::app_bench::note(&closed);
+    super::app_bench::note(&closed, from_card);
     ui.app_ended(&name, end_page(why, &closed), now_ms());
     node.port.apps.poll();
     sync_or_tick(ui, node, &UI_BRIDGE, now_ms());
@@ -201,6 +203,7 @@ fn from_card(app: StartApp) -> Opening {
         // An app's name is shorter than that.
         name: heapless::String::try_from(cfg.name.as_str()).unwrap_or_default(),
         label: "an app from the card",
+        from_card: true,
         block_kib: cfg.memory_kib,
         permissions: Permissions {
             fullscreen: perms.has(Perms::FULLSCREEN),

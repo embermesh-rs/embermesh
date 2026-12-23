@@ -26,7 +26,7 @@ use core::alloc::Layout;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use em_lua::vm::Permissions;
+use em_lua::vm::{End, Permissions};
 use em_ui::{InputEvent, Key};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
@@ -136,6 +136,7 @@ impl Script {
         OpenRequest {
             name,
             label: self.name,
+            from_card: false,
             files: Vec::from([("main.lua".into(), text.into_bytes())]),
             block_kib,
             permissions: Permissions { fullscreen },
@@ -177,13 +178,21 @@ fn external_free() -> usize {
     esp_alloc::HEAP.free_caps(MemoryCapability::External.into())
 }
 
-/// Notes and logs an app's figures after it is closed.
-pub(super) fn note(closed: &Closed) {
+/// Notes and logs an app's figures after it is closed. The text of an error of an app from the card can
+/// hold what the app has read, so it is left out.
+pub(super) fn note(closed: &Closed, from_card: bool) {
+    let end = match &closed.end {
+        Some(End::Error(_)) if from_card => "an error",
+        Some(End::Error(text)) => text.as_str(),
+        Some(End::Finished) => "finished",
+        Some(End::Stopped) => "stopped",
+        Some(End::NoMemory) => "no memory",
+        None => "none",
+    };
     let left = closed.stack_left.unwrap_or(usize::MAX);
     let least = LEAST_LEFT.fetch_min(left, Ordering::Relaxed).min(left);
     info!(
-        "bench: end {:?}, forced {}, stack left {left} (least {least}), internal {} external {}",
-        closed.end,
+        "bench: end: {end}, forced {}, stack left {left} (least {least}), internal {} external {}",
         closed.forced,
         internal_free(),
         external_free()
