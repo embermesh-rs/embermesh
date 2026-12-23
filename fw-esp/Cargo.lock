@@ -2065,6 +2065,7 @@ dependencies = [
  "ed25519-dalek",
  "em-age",
  "em-app",
+ "em-appkit",
  "em-lua",
  "em-radio",
  "em-sdstore",

@@ -827,9 +827,10 @@ settings-probe = ["tdeck-ui", "verbose-logs"]
 # bench can make a new image fail its boots and roll back.
 ota-bench = ["handheld-ota", "verbose-logs"]
 # Lua apps on the T-Deck (`tdeck::apps`): one app at a time from memory, on a thread that can always
-# be deleted, with the WiFi off. In no image for use yet: users cannot open an app before there are
-# permissions and loading from the card, so only `lua-bench` turns it on.
-lua-apps = ["handheld-ota", "dep:em-lua", "em-ui/apps"]
+# be deleted, with the WiFi off; and the apps on the card (`tdeck::app_card`, `tdeck::app_shelf`):
+# the list, the approvals and the saved data. In no image for use yet: an app from the card is read
+# and approved, but not run, so only `lua-bench` turns it on.
+lua-apps = ["handheld-ota", "dep:em-lua", "dep:em-appkit", "em-ui/apps"]
 # Bench only, never in an image for use (built only by `cargo xtask build lilygo-tdeck companion
 # --lua-bench`, as `lilygo_tdeck_companion-lua-bench`; never in `build all`, a release or a signed
 # image; marks the image a bench image, which `cargo xtask sign` refuses): `lua ...` lines on the
@@ -846,6 +847,8 @@ em-app = { path = "../em-app", features = ["ble", "serial"] }
 em-ui = { path = "../em-ui", optional = true }
 # Feature `lua-apps`: the Lua interpreter (C, built with the Espressif GCC).
 em-lua = { path = "../em-lua", optional = true }
+# Feature `lua-apps`: the rules for apps on the card (already in the tree through em-ui).
+em-appkit = { path = "../em-appkit", optional = true }
 # Feature `tdeck-ui`: the microSD card store (format, journal, snapshots, backup export) and the
 # age writer for its backups.
 em-sdstore = { path = "../em-sdstore", optional = true }

@@ -1,5 +1,5 @@
-//! The firmware's pure logic: no hardware, no `unsafe`, nothing outside `core`, `heapless` and
-//! `em-app`'s plain types. The firmware crate itself only builds for the chip, so these modules
+//! The firmware's pure logic: no hardware, no `unsafe`, nothing outside `core`, `heapless` and the
+//! plain types of the crates it serves (`em-app`, `em-ui`, `em-lua`, `em-appkit`). The firmware crate itself only builds for the chip, so these modules
 //! are also compiled into the host test crate (`fw-esp/host-tests`) with `#[path]`, which runs
 //! their unit tests. Do not `use crate::...` outside this directory from here.
 //!
@@ -12,7 +12,11 @@ pub mod app_events;
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_gate;
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod app_jobs;
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_limit;
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod app_shelf;
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_view;
 // The T-Beam Supreme's power chip, only in its build (feature `axp2101`) and the host tests.
