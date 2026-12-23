@@ -804,7 +804,10 @@ const HELTEC_V3_COMPANION_TARGET: u32 = 1223;
 /// DTR: 1,243,392 bytes keyed against 1,242,992 before (+400).
 /// Raised from 1,215 to 1,216 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v4_companion` 1,245,072 bytes keyed.
-const HELTEC_V4_COMPANION_TARGET: u32 = 1216;
+/// Raised from 1,216 to 1,217 KiB for telling a companion app from the one it replaced (which left
+/// it exactly at 1,216) and the smoltcp patch that sends a lost segment again at once:
+/// `heltec_v4_companion` 1,245,232 bytes keyed.
+const HELTEC_V4_COMPANION_TARGET: u32 = 1217;
 /// Warn target (KiB) of the Heltec V4-R8 companion: the XIAO's companion (BLE, the OTA hotspot and
 /// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
 /// switching, the eFuse PSRAM guard, the battery reading). Measured 1,282,528 bytes (1252.5 KiB),

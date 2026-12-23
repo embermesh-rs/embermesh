@@ -608,5 +608,5 @@ cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-l
 ## Patched crates
 
 Several dependencies are vendored with small patches (littlefs2, embassy-nrf, nrf-mpsl, nrf-sdc,
-trouble-host, p256-cortex-m4, curve25519-dalek). See [`vendor/VENDOR.md`](../vendor/VENDOR.md) and
+trouble-host, p256-cortex-m4, curve25519-dalek, smoltcp). See [`vendor/VENDOR.md`](../vendor/VENDOR.md) and
 the `PATCHES.md` in each directory.
