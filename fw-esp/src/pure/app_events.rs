@@ -9,15 +9,20 @@ use em_ui::{InputEvent, Key, TouchPhase};
 pub const EVENTS: usize = 32;
 
 /// The queue to an app. A full one drops the newest event, but never forgets that the app must send
-/// its picture again, or that a finger was lifted: an app that saw it go down always sees that.
+/// its picture again, that there are new messages, the answer to the app's request to send, or that a
+/// finger was lifted: an app that saw it go down always sees that. What the user does on a page of the
+/// app must not be lost either: whoever sends it asks for [`Events::room`] first.
 #[derive(Clone, Debug, Default)]
 pub struct Events {
     /// The last place is for the lift only.
     queue: heapless::Deque<Event, { EVENTS + 1 }>,
     /// The app was sent a finger that went down, and not yet its lift.
     finger: bool,
-    /// Kept outside the queue, so that it always has room.
+    /// These three are kept outside the queue, so that they always have room.
     redraw: bool,
+    news: bool,
+    /// There is at most one request to send at a time, and so one answer.
+    answer: Option<u8>,
 }
 
 impl Events {
@@ -27,7 +32,14 @@ impl Events {
             queue: heapless::Deque::new(),
             finger: false,
             redraw: false,
+            news: false,
+            answer: None,
         }
+    }
+
+    /// Whether the next event of any kind is taken.
+    pub fn room(&self) -> bool {
+        self.queue.len() < EVENTS
     }
 
     /// Adds an event. A finger's moves with nothing between them become one.
@@ -41,11 +53,22 @@ impl Events {
                 }
             )
         }
-        if ev == Event::Redraw {
-            self.redraw = true;
-            return;
+        match ev {
+            Event::Redraw => {
+                self.redraw = true;
+                return;
+            }
+            Event::News => {
+                self.news = true;
+                return;
+            }
+            Event::Answer { code } => {
+                self.answer = Some(code);
+                return;
+            }
+            _ => {}
         }
-        let mut room = self.queue.len() < EVENTS;
+        let mut room = self.room();
         if let Event::Touch { phase, .. } = ev {
             match phase {
                 Phase::Down => self.finger |= room,
@@ -64,19 +87,23 @@ impl Events {
         }
     }
 
-    /// The next event: a redraw first, then the oldest.
+    /// The next event: a redraw first, then an answer and the news, then the oldest.
     pub fn pop(&mut self) -> Option<Event> {
         if core::mem::take(&mut self.redraw) {
             return Some(Event::Redraw);
+        }
+        if let Some(code) = self.answer.take() {
+            return Some(Event::Answer { code });
+        }
+        if core::mem::take(&mut self.news) {
+            return Some(Event::News);
         }
         self.queue.pop_front()
     }
 
     /// Forgets everything.
     pub fn clear(&mut self) {
-        self.queue.clear();
-        self.finger = false;
-        self.redraw = false;
+        *self = Self::new();
     }
 }
 
@@ -213,6 +240,27 @@ mod tests {
         assert_eq!(q.pop(), None);
         q.push(Event::Click);
         q.push(Event::Redraw);
+        q.clear();
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn news_and_an_answer_are_never_lost() {
+        let mut q = Events::new();
+        for i in 0..40 {
+            assert_eq!(q.room(), i < EVENTS);
+            q.push(Event::Key(1));
+        }
+        q.push(Event::News);
+        q.push(Event::Answer { code: 2 });
+        q.push(Event::News);
+        q.push(Event::Redraw);
+        let got = drain(&mut q);
+        let first = [Event::Redraw, Event::Answer { code: 2 }, Event::News];
+        assert_eq!(got[..3], first);
+        assert_eq!(got.len(), 3 + EVENTS, "the news once");
+        q.push(Event::News);
+        q.push(Event::Answer { code: 0 });
         q.clear();
         assert_eq!(q.pop(), None);
     }

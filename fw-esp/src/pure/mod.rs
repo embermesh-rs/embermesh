@@ -8,6 +8,8 @@
 
 // Apps against the WiFi (`lua-apps`), only in that build and the host tests (as `sd_policy` below).
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod app_call;
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_events;
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_gate;

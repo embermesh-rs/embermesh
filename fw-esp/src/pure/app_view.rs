@@ -10,6 +10,17 @@
 //! not seen; an app that takes longer than [`WAKE_MS`] gets the firmware's page instead.
 //!
 //! A command to the panel, or a picture, that failed is tried again every [`RETRY_MS`].
+//!
+//! # Pages and dialogs
+//!
+//! An app can also describe a page or a dialog, which the firmware draws ([`Widgets`]). They are on
+//! the firmware's page, and the user acts on them there. A dialog alone lies over the app's picture,
+//! if that is on the panel. The picture is the app's memory, which the firmware reads only while the
+//! app waits for that. So when the panel loses what is under the dialog, the firmware's page takes the
+//! picture's place until the dialog is over and the app sends its picture again.
+
+use em_ui::Rect;
+use em_ui::paint::Cell;
 
 /// How long a panel that wakes waits for the app's picture, ms.
 pub const WAKE_MS: u32 = 500;
@@ -107,6 +118,25 @@ impl Turned {
     }
 }
 
+/// What the app has on the screen that the firmware draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Widgets {
+    /// Nothing.
+    #[default]
+    None,
+    /// A dialog, over whatever is there.
+    Dialog,
+    /// A page, with or without a dialog. It takes the picture's place.
+    Page,
+}
+
+/// Whether a dialog that is painted as `new` leaves something of what it was painted as before: then
+/// what is under it is to be painted again.
+pub fn uncovers(old: &[Cell], new: &[Cell]) -> bool {
+    let covered = |o: &Rect| new.iter().any(|n| n.rect.intersect(o) == Some(*o));
+    !old.iter().all(|o| covered(&o.rect))
+}
+
 /// What the panel's memory holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shown {
@@ -128,7 +158,8 @@ pub enum Step {
     /// Take the panel out of its sleep with the light off, report it with [`View::woke`], and ask
     /// the app for its whole picture.
     Wake,
-    /// Draw the firmware's page.
+    /// Draw the firmware's page, all of it, with the app's page or dialog on it, and report it with
+    /// [`View::painted`].
     Page,
     /// Light the panel and report it with [`View::lit`].
     Light,
@@ -147,6 +178,9 @@ pub struct View {
     wake: Retry,
     light: Retry,
     picture: Retry,
+    /// The firmware's page is to be drawn again.
+    page: Retry,
+    widgets: Widgets,
 }
 
 impl View {
@@ -159,14 +193,25 @@ impl View {
             wake: Retry::default(),
             light: Retry::default(),
             picture: Retry::default(),
+            page: Retry::default(),
+            widgets: Widgets::None,
         }
+    }
+
+    /// What the app has on the screen now that the firmware draws.
+    pub fn set_widgets(&mut self, w: Widgets) {
+        self.widgets = w;
     }
 
     /// The screen is to be on or off, at `now_ms`. The next step this needs, if any: call it until
     /// there is none.
     pub fn follow(&mut self, on: bool, now_ms: u32) -> Option<Step> {
         if !on {
-            let was = core::mem::replace(self, Self::new(false));
+            let dark = Self {
+                widgets: self.widgets,
+                ..Self::new(false)
+            };
+            let was = core::mem::replace(self, dark);
             // `began` ends with it: the next picture on a lit panel is a new beginning.
             return (was.shown != Shown::Dark).then_some(Step::Sleep);
         }
@@ -177,12 +222,22 @@ impl View {
                 Some(Step::Wake)
             }
             Shown::Dark => None,
-            Shown::Waking(since) if now_ms.wrapping_sub(since) >= WAKE_MS => {
+            // No picture comes while there is a page or a dialog.
+            Shown::Waking(since)
+                if self.widgets != Widgets::None || now_ms.wrapping_sub(since) >= WAKE_MS =>
+            {
                 self.shown = Shown::Page;
                 Some(Step::Page)
             }
+            Shown::App if self.widgets == Widgets::Page => {
+                self.shown = Shown::Page;
+                Some(Step::Page)
+            }
+            Shown::Page if self.page.due(now_ms) => Some(Step::Page),
             Shown::Page | Shown::App if !self.lit && ready(self.light) => Some(Step::Light),
-            Shown::Waking(_) | Shown::Page if self.picture.due(now_ms) => {
+            Shown::Waking(_) | Shown::Page
+                if self.widgets == Widgets::None && self.picture.due(now_ms) =>
+            {
                 self.picture.tried(false, now_ms);
                 Some(Step::Ask)
             }
@@ -222,6 +277,23 @@ impl View {
         }
     }
 
+    /// Something of the firmware's page was painted, `whole` or a part; `ok` if it got through.
+    pub fn painted(&mut self, whole: bool, ok: bool, now_ms: u32) {
+        // A part that got through does not repair what is missing elsewhere.
+        if whole || !ok {
+            self.page.tried(ok, now_ms);
+        }
+    }
+
+    /// What is on the panel is spoiled, or uncovered with nobody to paint it: the firmware's page is to
+    /// be drawn, in place of the picture too.
+    pub fn spoiled(&mut self, now_ms: u32) {
+        if matches!(self.shown, Shown::Page | Shown::App) {
+            self.shown = Shown::Page;
+            self.page = Retry::at_once(now_ms);
+        }
+    }
+
     /// The panel sleeps: nobody would see a picture.
     pub fn dark(&self) -> bool {
         self.shown == Shown::Dark
@@ -237,12 +309,18 @@ impl View {
         self.shown == Shown::Page
     }
 
-    /// The user sees the app's picture: the input is the app's.
+    /// The user sees the app: its picture, or its page or dialog. The input is the app's, or its
+    /// page's.
     pub fn app(&self) -> bool {
-        self.shown == Shown::App && self.lit
+        let drawn = match self.shown {
+            Shown::App => self.widgets != Widgets::Page,
+            Shown::Page => self.widgets != Widgets::None && !self.page.pending(),
+            Shown::Dark | Shown::Waking(_) => false,
+        };
+        drawn && self.lit
     }
 
-    /// Whether the user sees the app's picture for the first time, or again, since the last call:
+    /// Whether the user sees something of the app for the first time, or again, since the last call:
     /// what was typed until now was not meant for it. Call it before any input is taken.
     pub fn begins(&mut self) -> bool {
         let app = self.app();
@@ -461,5 +539,107 @@ mod tests {
         assert!(!Turned::Nothing.repaint() && !Turned::Nothing.discard());
         assert!(Turned::NotOpened.repaint() && !Turned::NotOpened.discard());
         assert!(Turned::Closed.repaint() && Turned::Closed.discard());
+    }
+
+    /// Does all the steps that are due, each with success, and returns them.
+    fn done(v: &mut View, on: bool, now: u32) -> std::vec::Vec<Step> {
+        let mut out = std::vec::Vec::new();
+        while let Some(s) = v.follow(on, now) {
+            match s {
+                Step::Wake => v.woke(true, now),
+                Step::Page => v.painted(true, true, now),
+                Step::Light => v.lit(true, now),
+                Step::Sleep | Step::Ask => {}
+            }
+            out.push(s);
+            assert!(out.len() < 10, "no end: {out:?}");
+        }
+        out
+    }
+
+    #[test]
+    fn a_page_of_the_app_takes_the_place_of_its_picture() {
+        let mut v = View::new(true);
+        v.sent(true, true, 0);
+        assert!(v.app() && v.begins());
+        v.set_widgets(Widgets::Page);
+        assert!(!v.app(), "it is not painted yet");
+        assert_eq!(done(&mut v, true, 10), [Step::Page]);
+        assert!(v.app() && v.page() && v.needs_full());
+        // The picture comes back.
+        v.set_widgets(Widgets::None);
+        assert!(!v.app());
+        v.sent(true, true, 20);
+        assert!(v.app() && !v.page());
+        assert_eq!(done(&mut v, true, 20), []);
+    }
+
+    #[test]
+    fn a_dialog_lies_over_the_picture_until_that_is_lost() {
+        let mut v = View::new(true);
+        v.sent(true, true, 0);
+        v.begins();
+        v.set_widgets(Widgets::Dialog);
+        assert_eq!(done(&mut v, true, 0), []);
+        assert!(v.app() && !v.page() && !v.begins());
+        // A smaller one took its place.
+        v.spoiled(5);
+        assert!(!v.app());
+        assert_eq!(done(&mut v, true, 5), [Step::Page]);
+        assert!(v.app() && v.page());
+        // After the dark nothing waits for a picture that cannot come.
+        v.sent(true, true, 6);
+        assert_eq!(done(&mut v, false, 10), [Step::Sleep]);
+        assert_eq!(
+            done(&mut v, true, 20),
+            [Step::Wake, Step::Page, Step::Light]
+        );
+        assert!(v.app() && v.begins());
+    }
+
+    #[test]
+    fn a_page_that_did_not_get_through_is_painted_again() {
+        let mut v = View::new(true);
+        v.set_widgets(Widgets::Page);
+        assert!(v.app() && v.begins());
+        v.painted(false, false, 0);
+        assert!(!v.app(), "nobody acts on half a page");
+        assert_eq!(v.follow(true, RETRY_MS - 1), None);
+        // A part does not repair it.
+        v.painted(false, true, 100);
+        assert_eq!(done(&mut v, true, RETRY_MS), [Step::Page]);
+        assert!(v.app());
+        // Half a picture lies over it.
+        v.spoiled(RETRY_MS);
+        assert_eq!(done(&mut v, true, RETRY_MS), [Step::Page]);
+        // In the dark there is nothing to spoil.
+        done(&mut v, false, 600);
+        v.spoiled(600);
+        assert!(v.dark());
+    }
+
+    #[test]
+    fn a_picture_is_not_asked_for_under_a_page() {
+        let mut v = View::new(true);
+        v.sent(false, true, 0);
+        v.set_widgets(Widgets::Page);
+        assert_eq!(v.follow(true, RETRY_MS), None);
+        v.set_widgets(Widgets::None);
+        assert_eq!(v.follow(true, RETRY_MS), Some(Step::Ask));
+    }
+
+    #[test]
+    fn a_smaller_dialog_uncovers_what_is_under_the_last_one() {
+        let cell = |x, w, hash| Cell {
+            rect: Rect::new(x, 50, w, 60),
+            hash,
+        };
+        let large = [cell(40, 240, 1)];
+        assert!(!uncovers(&[], &large));
+        assert!(!uncovers(&large, &[cell(40, 240, 2)]));
+        assert!(!uncovers(&large, &[cell(20, 280, 2)]));
+        assert!(uncovers(&large, &[cell(60, 200, 2)]));
+        assert!(uncovers(&large, &[cell(60, 240, 2)]));
+        assert!(uncovers(&large, &[]));
     }
 }
