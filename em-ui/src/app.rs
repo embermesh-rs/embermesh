@@ -202,6 +202,8 @@ pub enum HomeFocus {
     Strip(usize),
 }
 
+#[cfg(feature = "apps")]
+pub mod app_api;
 #[cfg(any(test, feature = "apps"))]
 pub mod app_page;
 #[cfg(feature = "apps")]
