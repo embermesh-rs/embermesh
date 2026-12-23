@@ -1,11 +1,22 @@
 name: CI
 
-# Format, lint and the host tests, on every push and pull request. The firmware images are built
-# by Firmware (firmware.yml), the weekly advisory check is Advisories (advisories.yml).
+# Format, lint and the host tests, on every pull request and on pushes to dev and main, all jobs in
+# parallel. The firmware images are built by Firmware (firmware.yml), the weekly advisory check is
+# Advisories (advisories.yml).
 # The firmware needs the sibling repository ember-meshcore (.github/ember-meshcore-ref).
 on:
-  push:
+  # Not for a change to the documentation alone: no job here reads docs/ or the root *.md files.
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+  push:
+    branches: [dev, main]
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+  # For a branch without a pull request.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -61,9 +72,12 @@ jobs:
 
   test:
     name: Host tests (includes the conformance vectors)
-    needs: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      # Optimised a little, the build takes longer but the tests finish several times sooner. Debug
+      # assertions and overflow checks stay on.
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
     defaults:
       run:
         working-directory: embermesh
@@ -88,6 +102,33 @@ jobs:
         run: .github/scripts/fetch-zephcore.sh "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: cargo test
         run: cargo test --locked --workspace
+      # The xtask unit tests ran above (it is a workspace member); this checks the image table loads.
+      - name: cargo xtask list
+        run: cargo --locked xtask list
+
+  test-features:
+    name: Host tests with optional features
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: embermesh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: embermesh
+          persist-credentials: false
+      - uses: ./embermesh/.github/actions/ember-meshcore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-root-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-root-
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
       # The experimental crypto v2 policy (never in a shipped image): its companion and two-node
       # tests only run with the feature.
       - name: cargo test (crypto-v2)
@@ -97,17 +138,13 @@ jobs:
       # with their features.
       - name: cargo test (handheld-pin, handheld-cli)
         run: cargo test --locked -p embermesh --features handheld-pin,handheld-cli
-      # The storage tests (power cuts included) run once without the read cache, above, and once with
-      # it, as the T-Deck image has it.
+      # The storage tests (power cuts included) run once without the read cache, in Host tests, and
+      # once with it, as the T-Deck image has it.
       - name: cargo test (ble-ota, lfs-cache)
         run: cargo test --locked -p em-app --features ble,ble-ota,lfs-cache
-      # The xtask unit tests ran above (it is a workspace member); this checks the image table loads.
-      - name: cargo xtask list
-        run: cargo --locked xtask list
 
   windows:
     name: xtask on Windows (clippy, tests, one nRF52840 image)
-    needs: lint
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -147,7 +184,6 @@ jobs:
 
   em-web:
     name: em-web (wasm build and Node tests)
-    needs: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -178,7 +214,7 @@ jobs:
         run: node --test em-web/js-tests/*.test.mjs
 
   release-scripts:
-    name: Release scripts (manifest and board tests, collect-assets and manifest agree)
+    name: Release and build scripts (unit tests, collect-assets and manifest agree)
     runs-on: ubuntu-24.04
     # Builds the xtask for its board table (`xtask list --json`).
     timeout-minutes: 20
@@ -203,6 +239,9 @@ jobs:
         run: python3 -I .github/scripts/test_release_manifest.py
       - name: Unit tests of check-release-boards.py
         run: python3 -I .github/scripts/test_check_release_boards.py
+      # The split of build.yml's image jobs.
+      - name: Unit tests of image_shards.py
+        run: python3 -I .github/scripts/test_image_shards.py
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       # The board table the release reads: each board's status and which images are released.
@@ -216,7 +255,6 @@ jobs:
 
   thumb:
     name: no_std build (thumbv8m.main-none-eabihf)
-    needs: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -243,7 +281,6 @@ jobs:
 
   fw-nrf-host:
     name: fw-nrf host tests, P-256 vectors and flashing-tool tests
-    needs: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -284,7 +321,6 @@ jobs:
 
   fw-esp-host:
     name: fw-esp host tests (pure logic and partition tables)
-    needs: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
