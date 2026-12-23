@@ -15,6 +15,7 @@ local turn      -- {dx, dy} for the next step
 local timer_id  -- nil while nothing moves
 local over      -- the game is lost
 local score
+local lost_best -- why the device did not take the best score, or nil
 
 -- Nothing saved, or no way to read it: both give nil here, and the best score is 0.
 local best = tonumber(store.get("best") or "") or 0
@@ -26,7 +27,11 @@ end
 local function show_score()
   gfx.rect(0, 0, 320, TOP - 1, GREY)
   gfx.text(6, 1, "Score " .. score, WHITE)
-  gfx.text(220, 1, "Best " .. best, WHITE)
+  if lost_best then
+    gfx.text(130, 1, "Best " .. best .. ", not kept: " .. lost_best, WHITE)
+  else
+    gfx.text(220, 1, "Best " .. best, WHITE)
+  end
 end
 
 -- In place of the score, so that it covers nothing of the field.
@@ -81,9 +86,11 @@ local function step()
     score = score + 1
     if score > best then
       best = score
-      -- Save at once: nothing tells an app that it is about to be closed. This is cheap, because
-      -- the device writes to the card only now and then.
-      store.set("best", tostring(best))
+      -- Do it at once: nothing tells an app that it is about to be closed. True means that the
+      -- device has the value in its memory. It writes it to the card within some seconds, if there
+      -- is one then; store.saved() tells whether it has.
+      local ok, why = store.set("best", tostring(best))
+      lost_best = not ok and why or nil
     end
     show_score()
     if #body == COLS * ROWS then return lose() end  -- no room is left

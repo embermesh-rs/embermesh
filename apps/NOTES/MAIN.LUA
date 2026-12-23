@@ -1,11 +1,13 @@
 -- Notes: a list of short texts. An example of an app made of ready-made pages, without any drawing.
 -- Each note is one entry of `store`; its key is a number that grows, so the newest is the last.
+-- `store` is in the memory of the device, which writes it to the card a few seconds after a change.
 
 local MAX_NOTES = 100  -- as many rows as a list can have
 local MAX_TEXT = 64    -- as much as a field can hold
 local ROW = 40         -- as much as a row can show
 
 local show_list  -- the functions below call each other
+local waiting    -- the timer that runs while the list says "Not on the card yet"
 
 -- The keys in the order the notes were made; nil and a word when there is no way to read them.
 local function sorted_keys()
@@ -15,7 +17,8 @@ local function sorted_keys()
   return keys
 end
 
--- Changes one note (nil removes it) and goes back to the list, or says why not.
+-- Changes one note (nil removes it) and goes back to the list, or says why not. True from
+-- `store.set` means that the device has it, not that it is on the card: the list shows that.
 local function change(key, text)
   local ok, why = store.set(key, text)
   if ok then
@@ -27,12 +30,13 @@ end
 
 -- The page of one note. `old` is its text, nil for a new one.
 local function show_note(key, old)
+  if waiting then timer.cancel(waiting) end
   local function save()
     local text = ui.value("text")
     if text == "" then
       ui.dialog{text = "Type something first.", buttons = {"OK"}}
     else
-      -- Save when the user says so, not at the end: nothing tells an app that it is closed.
+      -- Store it when the user says so, not at the end: nothing tells an app that it is closed.
       change(key, text)
     end
   end
@@ -62,8 +66,17 @@ local function show_note(key, old)
   end}
 end
 
+-- Looks again until everything is on the card. Without a card that is never, and the notes are gone
+-- when the app is closed.
+local function wait_for_card()
+  waiting = timer.after(3000, function()
+    if store.saved() then show_list() else wait_for_card() end
+  end)
+end
+
 -- The first page. It has no `back`, so Backspace closes the app.
 function show_list()
+  if waiting then timer.cancel(waiting) end
   local keys, why = sorted_keys()
   if not keys then
     ui.page{items = {ui.label{text = "Your notes cannot be read: " .. why .. "."}}}
@@ -82,6 +95,10 @@ function show_list()
     items[1] = ui.button{id = "new", text = "New note", on_click = function()
       show_note(next_key)
     end}
+  end
+  if not store.saved() then
+    items[#items + 1] = ui.label{text = "Not on the card yet", style = "small"}
+    wait_for_card()
   end
   if #keys == 0 then
     items[#items + 1] = ui.label{text = "No notes yet.", style = "small"}

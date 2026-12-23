@@ -280,6 +280,57 @@ fn notes_says_what_did_not_work() {
     assert_eq!(kept, b"damaged");
 }
 
+#[test]
+fn notes_says_what_is_not_on_the_card_yet() {
+    let dir = Dir::new("notes-card");
+    let p = dir.sample(
+        "NOTES",
+        &[
+            "card out",
+            "click",
+            "type Buy milk",
+            "enter",
+            "shot out",
+            "wait 20000",
+            "shot still",
+            "card in",
+            "wait 9000",
+            "shot in",
+            "wait 9000",
+            "shot later",
+        ],
+    );
+    assert_eq!((&p.end, p.saves), (&End::Stopped, 1), "{}", p.log);
+    assert!(shot(&p, "out") == shot(&p, "still"));
+    assert!(
+        shot(&p, "still") != shot(&p, "in"),
+        "the line goes by itself"
+    );
+    assert!(shot(&p, "in") == shot(&p, "later"));
+    // Without the line it is the list as the next run shows it.
+    let again = dir.sample("NOTES", &["shot in"]);
+    assert!(shot(&again, "in") == shot(&p, "in"));
+
+    // The card stays away: all of it is gone.
+    let dir = Dir::new("notes-no-card");
+    let steps = ["card out", "click", "type x", "enter", "wait 20000"];
+    assert_eq!(dir.sample("NOTES", &steps).saves, 0);
+    assert!(!dir.0.join("NOTES.DAT").exists());
+}
+
+#[test]
+fn snake_says_when_its_best_score_is_not_kept() {
+    let dir = Dir::new("snake-damaged");
+    std::fs::write(dir.0.join("SNAKE.DAT"), b"damaged").expect("written");
+    let damaged = dir.sample("SNAKE", &EATS);
+    assert_eq!((&damaged.end, damaged.saves), (&End::Stopped, 0));
+    let good = Dir::new("snake-good").sample("SNAKE", &EATS);
+    // The same game, but for the top line.
+    let (a, b) = (shot(&damaged, "eaten"), shot(&good, "eaten"));
+    let top = usize::from(WIDTH) * 2 * 20;
+    assert!(a[..top] != b[..top] && a[top..] == b[top..]);
+}
+
 // ---- around an app ----------------------------------------------------------------------------
 
 #[test]
