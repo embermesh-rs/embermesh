@@ -915,6 +915,12 @@ impl FakeNode {
         self.refresh_counts();
     }
 
+    /// The contacts or the channels were changed from outside.
+    pub fn tables_moved(&mut self) {
+        self.revs.contacts += 1;
+        self.revs.channels += 1;
+    }
+
     fn refresh_counts(&mut self) {
         self.status.unread_total = self.convs.iter().map(|c| c.unread).sum();
         self.revs.status += 1;

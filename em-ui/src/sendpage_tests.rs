@@ -966,7 +966,10 @@ fn send_bound_failing_is_a_result_not_a_hang() {
 fn tables_change(change: impl Fn(&mut FakeNode)) {
     // Seen by the poll before anyone presses.
     let (mut n, mut ui, t) = on_send();
+    assert_eq!(ui.prompt_poll(&n, t + 50), None);
+    assert_eq!(status(&ui), None);
     change(&mut n);
+    n.tables_moved();
     assert_eq!(ui.prompt_poll(&n, t + 100), None);
     assert_eq!(
         status(&ui).as_deref(),
@@ -1002,6 +1005,28 @@ fn a_renamed_contact_is_not_sent_to() {
 #[test]
 fn a_contact_with_another_key_is_not_sent_to() {
     tables_change(|n| n.keys.push((SAMPLE_PREFIX_AMELIE, [0xEE; 32])));
+}
+
+#[test]
+fn the_tables_are_read_again_only_when_they_moved_and_at_send() {
+    let (mut n, mut ui, t) = on_send();
+    ui.prompt_poll(&n, t + 10);
+    // A node that did not say so: the page does not look, but nothing goes out.
+    n.contacts[1].name = Name::try_from("Mallory").unwrap();
+    ui.prompt_poll(&n, t + 20);
+    assert_eq!(status(&ui), None);
+    ui.prompt_input(ENTER, &mut n, t + QUIET_MS);
+    assert_eq!(sent(&n), 0);
+    assert_eq!(
+        status(&ui).as_deref(),
+        Some("Not sent. The contact list changed.")
+    );
+    // A message moves them too, and changes nothing here.
+    let (mut n, mut ui, t) = on_send();
+    ui.prompt_poll(&n, t + 10);
+    n.arrive(AMELIE, "Am\u{e9}lie", "hi", SAMPLE_NOW + 1);
+    ui.prompt_poll(&n, t + 20);
+    assert_eq!(status(&ui), None);
 }
 
 #[test]

@@ -122,6 +122,13 @@ impl SendDraft {
     pub fn has_twin(&self) -> bool {
         self.twin
     }
+
+    /// Whether the node's tables still say what the page shows. This draws the name of every contact
+    /// and channel, so not in every turn.
+    pub fn still_true(&self, node: &dyn UiNode) -> bool {
+        node.send_target(self.to.conv).as_ref() == Some(&self.to)
+            && has_twin(node, &self.to) == self.twin
+    }
 }
 
 // ---- the draft ---------------------------------------------------------------------------------------
@@ -285,6 +292,8 @@ struct Finger {
 pub struct Prompt {
     title: String,
     draft: SendDraft,
+    /// The revisions of the contacts and the channels at the last look at them.
+    tables: Option<(u32, u32)>,
     name: String,
     /// Lines of the key in hex, or none for a channel.
     key: Vec<String>,
@@ -421,6 +430,7 @@ impl Prompt {
             via: via_lines(&d.to),
             lines,
             draft: d,
+            tables: None,
             phase: Phase::Asking,
             gate: Gate::new(now),
             seen: false,
@@ -629,7 +639,8 @@ impl Prompt {
 
     /// Sends what the owner confirmed, if it is still what the owner saw.
     fn send(&mut self, node: &mut dyn UiNode, now: u32) {
-        if !self.still_true(node) {
+        // Whatever the revisions say.
+        if !self.draft.still_true(node) {
             self.result(
                 "Not sent. The contact list changed.",
                 PromptEnd::Changed,
@@ -651,10 +662,16 @@ impl Prompt {
         }
     }
 
-    /// Whether the node's tables still say what the page shows.
-    fn still_true(&self, node: &dyn UiNode) -> bool {
-        node.send_target(self.draft.to.conv).as_ref() == Some(&self.draft.to)
-            && has_twin(node, &self.draft.to) == self.draft.twin
+    /// Whether the tables may have changed since they last said what the page shows, and do not say that
+    /// any more. The contacts and channels have revisions for that.
+    fn tables_changed(&mut self, node: &dyn UiNode) -> bool {
+        let r = node.revisions();
+        let now = Some((r.contacts, r.channels));
+        if self.tables == now {
+            return false;
+        }
+        self.tables = now;
+        !self.draft.still_true(node)
     }
 
     fn result(&mut self, text: &str, end: PromptEnd, now: u32) {
@@ -672,7 +689,7 @@ impl Prompt {
             Phase::Asking => {
                 if now.wrapping_sub(self.opened) >= PROMPT_MS {
                     self.phase = Phase::Done(PromptEnd::TimedOut);
-                } else if !self.still_true(node) {
+                } else if self.tables_changed(node) {
                     self.result(
                         "Not sent. The contact list changed.",
                         PromptEnd::Changed,

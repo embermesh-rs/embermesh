@@ -545,6 +545,42 @@ mod tests {
     }
 
     #[test]
+    fn every_change_of_a_name_or_a_key_moves_the_revisions() {
+        // The page that asks reads the tables again only then.
+        let changes: [Change; 7] = [
+            ("contact renamed", |t| {
+                t.contact(&bob(), b"Robert", ADV_TYPE_CHAT);
+            }),
+            ("contact with another key", |t| {
+                t.forget(&bob());
+                t.contact(&twin(), b"Bob", ADV_TYPE_CHAT);
+            }),
+            ("contact gone", |t| t.forget(&bob())),
+            ("a second contact", |t| {
+                t.contact(&twin(), b"Bob", ADV_TYPE_CHAT);
+            }),
+            ("channel renamed", |t| t.channel(1, b"crew", &SECRET)),
+            ("channel with another secret", |t| {
+                t.channel(1, b"team", &[0x22; 16]);
+            }),
+            ("a second channel", |t| t.channel(2, b"team", &[0x33; 16])),
+        ];
+        for (what, change) in changes {
+            let mut t = T::new();
+            let at = |t: &T| {
+                let r = t.ui.revisions();
+                (r.contacts, r.channels)
+            };
+            let before = at(&t);
+            t.x();
+            assert_eq!(at(&t), before, "{what}: nothing changed yet");
+            change(&mut t);
+            t.x();
+            assert_ne!(at(&t), before, "{what}");
+        }
+    }
+
+    #[test]
     fn two_contacts_with_one_prefix_are_no_target() {
         let mut t = T::new();
         t.contact(&twin(), b"Eve", ADV_TYPE_CHAT);
