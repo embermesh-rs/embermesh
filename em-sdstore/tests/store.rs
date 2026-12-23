@@ -953,3 +953,73 @@ fn a_write_that_fails_after_it_took_clusters_keeps_the_count_right() {
         );
     }
 }
+
+#[test]
+fn records_in_a_partly_prepared_segment_survive_a_power_cut() {
+    let base = {
+        let card = Card::new(fat32_image(40));
+        let (s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+        s.close().1.unwrap();
+        card.image()
+    };
+    let mut partly = 0;
+    for count in [false, true] {
+        // From hardly any room to room for the whole segment (17 blocks).
+        for left in 1..=24 {
+            let mut img = base.clone();
+            leave_free(&mut img, left);
+            let card = Card::new(img);
+            let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+            if count {
+                s.usage().unwrap();
+            }
+            if s.append(&[rec(0)]).is_err() {
+                continue;
+            }
+            // The segment is prepared as far as there is room.
+            let r = loop {
+                match s.step() {
+                    Ok(true) => {}
+                    r => break r,
+                }
+            };
+            assert!(matches!(r, Ok(false) | Err(SdError::Full)), "{r:?}");
+            let mut n = 1;
+            while s.append_in_place() {
+                s.append(&[rec(n)]).unwrap();
+                n += 1;
+            }
+            partly += usize::from(r.is_err() && n > 1);
+            // The power goes: nothing is closed or flushed any more.
+            card.faults.dead.set(true);
+            drop(s);
+            let card = Card::new(card.image());
+            let (mut s, _) = open(&card, 1, 3, false, 0, 16).unwrap();
+            let want: Vec<u64> = (0..n).collect();
+            assert_eq!(all(&mut s).unwrap(), want, "{left} clusters, count {count}");
+        }
+    }
+    assert!(partly > 4, "{partly}");
+}
+
+#[test]
+fn a_free_count_that_is_too_high_ends_in_full_after_one_reopen() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    let known = s.usage().unwrap().free_bytes;
+    // The clusters go behind the store's back.
+    leave_free(&mut card.img.borrow_mut(), 6);
+    assert_eq!(s.usage().unwrap().free_bytes, known);
+    let work = |s: &mut Store| -> Result<(), SdError> {
+        s.put_snapshot(SnapKind::Contacts, &[7; 8192])?;
+        while s.step()? {}
+        Ok(())
+    };
+    // There should be room, so it looks like a failed card: the caller opens the store again.
+    assert_eq!(work(&mut s), Err(SdError::Card));
+    drop(s);
+    let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+    let left = u64::from(Pc::mount(&card.image()).free_clusters()) * 512;
+    assert_eq!(s.usage().unwrap().free_bytes, left);
+    assert_eq!(work(&mut s), Err(SdError::Full));
+}

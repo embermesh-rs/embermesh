@@ -433,7 +433,8 @@ impl<D: BlockDevice> Io<D> {
 
     /// Writes `data` at `off`, zero-filling any gap. `len` tracks the file length, also when the
     /// write fails halfway; with `persist`, a write that grows the file updates its directory entry
-    /// at once.
+    /// at once, also then: a later write inside `len` does not, and without the entry a power cut
+    /// would lose it.
     fn write_at(
         &mut self,
         raw: RawFile,
@@ -464,6 +465,12 @@ impl<D: BlockDevice> Io<D> {
                 *f = f.saturating_sub(grown);
             }
         }
+        let flushed = if *len > before && persist {
+            self.vm.flush_file(raw).map_err(sd_err)
+        } else {
+            Ok(())
+        };
+        // The error of the write counts, whatever came of the flush.
         if let Err(mut e) = r {
             // embedded-sdmmc calls every failed allocation a full card. With room left, it was
             // the card that failed.
@@ -473,10 +480,7 @@ impl<D: BlockDevice> Io<D> {
             self.forget_free_after(e);
             return Err(e);
         }
-        if *len > before && persist {
-            self.vm.flush_file(raw).map_err(sd_err)?;
-        }
-        Ok(())
+        flushed
     }
 
     /// Writes `data` at `at` and moves `len` to where the write came, also when it fails.
