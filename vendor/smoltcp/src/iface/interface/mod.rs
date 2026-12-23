@@ -132,6 +132,10 @@ pub struct InterfaceInner {
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     neighbor_cache: NeighborCache,
+    /// EmberMesh patch: while the reply to a received frame is sent, the hardware address that the
+    /// frame came from.
+    #[cfg(feature = "medium-ethernet")]
+    reply_to: Option<EthernetAddress>,
     hardware_addr: HardwareAddress,
     #[cfg(feature = "medium-ieee802154")]
     sequence_no: u8,
@@ -266,6 +270,8 @@ impl Interface {
                 routes: Routes::new(),
                 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
                 neighbor_cache: NeighborCache::new(),
+                #[cfg(feature = "medium-ethernet")]
+                reply_to: None,
                 #[cfg(feature = "multicast")]
                 multicast: multicast::State::new(),
                 #[cfg(feature = "medium-ieee802154")]
@@ -649,10 +655,15 @@ impl Interface {
                     if let Some(packet) =
                         self.inner
                             .process_ethernet(sockets, rx_meta, frame, &mut self.fragments)
-                        && let Err(err) =
-                            self.inner.dispatch(tx_token, packet, &mut self.fragmenter)
                     {
-                        net_debug!("Failed to send response: {:?}", err);
+                        // EmberMesh patch: see `lookup_hardware_addr`.
+                        self.inner.reply_to = Some(EthernetFrame::new_unchecked(frame).src_addr());
+                        if let Err(err) =
+                            self.inner.dispatch(tx_token, packet, &mut self.fragmenter)
+                        {
+                            net_debug!("Failed to send response: {:?}", err);
+                        }
+                        self.inner.reply_to = None;
                     }
                 }
                 #[cfg(feature = "medium-ip")]
@@ -1109,6 +1120,15 @@ impl InterfaceInner {
 
         match self.neighbor_cache.lookup(&dst_addr, self.now) {
             NeighborAnswer::Found(hardware_addr) => return Ok((hardware_addr, tx_token)),
+            // EmberMesh patch: the reply to a received frame (a TCP reset, a ping reply) is sent
+            // once and never kept, so an ARP request in its place would lose it. Send it back to
+            // where the frame came from. This does not touch the cache.
+            #[cfg(feature = "medium-ethernet")]
+            _ if let Some(addr) = self.reply_to
+                && addr.is_unicast() =>
+            {
+                return Ok((addr.into(), tx_token));
+            }
             NeighborAnswer::RateLimited => return Err(DispatchError::NeighborPending),
             _ => (), // XXX
         }

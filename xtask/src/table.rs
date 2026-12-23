@@ -776,7 +776,9 @@ const ESP_BASE: u32 = 0x10000;
 /// Raised from 1,253 to 1,254 KiB for the second TCP socket that lets an app's new connection
 /// replace a quiet one from its address: `rak3112_companion` 1,283,408 bytes keyed
 /// against 1,282,192.
-const ESP_COMPANION_TARGET: u32 = 1254;
+/// Raised from 1,254 to 1,255 KiB for the smoltcp patch that sends a reset or ping reply when the
+/// neighbor is unknown: `rak3112_companion` 1,284,144 bytes keyed against 1,283,936.
+const ESP_COMPANION_TARGET: u32 = 1255;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
 // larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
