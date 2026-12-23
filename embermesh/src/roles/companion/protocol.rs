@@ -1215,11 +1215,15 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
 
     fn cmd_sync_next(&mut self, sys: &mut Sys<'_>) {
         let now = sys.env.ms.millis();
+        let client = sys.link.reply_target();
         let h = self.h();
         h.last_sync_req_ms = now;
-        // Asking for the next one acknowledges the previous one.
+        // Asking for the next one acknowledges the previous one, unless the client that got it
+        // has left: nobody can say that it arrived, so this client gets it again.
         if h.sync_pending {
-            h.offline.confirm();
+            if crate::link::has_client(&mut *sys.link, h.sync_client) {
+                h.offline.confirm();
+            }
             h.sync_pending = false;
         }
         let mut buf = [0u8; MAX_FRAME_SIZE];
@@ -1231,6 +1235,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             Some(n) => {
                 if h.reply(&buf[..n]) {
                     h.sync_pending = true; // confirmed by the next request, kept on disconnect
+                    h.sync_client = client;
                 }
             }
             None => {

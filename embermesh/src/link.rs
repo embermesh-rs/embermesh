@@ -34,23 +34,36 @@ pub enum LinkTrust {
 
 /// One client of a companion link: a path through nested fan-outs (`MultiLink`) to the leaf link
 /// (USB, Bluetooth, TCP) a frame came from. Opaque to the companion, which only hands back what
-/// [`CompanionLink::reply_target`] gave it. A plain link has one client, the default.
+/// [`CompanionLink::reply_target`] gave it. A plain link has one client, the default. A link
+/// whose client can be replaced by another also numbers its [sessions](Self::with_session), so
+/// that the new client is not taken for the old one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct ClientId(u16);
+pub struct ClientId(u32);
 
 impl ClientId {
+    /// The path is in the low half, the session in the high half.
+    const PATH: u32 = 0xFFFF;
+
     /// This client seen one fan-out up, on the fan-out's `second` branch or its first. Paths
     /// deeper than 16 fan-outs lose their outermost branches.
     #[must_use]
     pub const fn via(self, second: bool) -> Self {
-        Self((self.0 << 1) | second as u16)
+        let path = ((self.0 << 1) | second as u32) & Self::PATH;
+        Self((self.0 & !Self::PATH) | path)
+    }
+
+    /// This client in session `session` of its leaf link.
+    #[must_use]
+    pub const fn with_session(self, session: u16) -> Self {
+        Self((self.0 & Self::PATH) | ((session as u32) << 16))
     }
 
     /// The inverse of [`via`](Self::via): the branch of the outermost fan-out and the path below
     /// it.
     #[must_use]
     pub const fn split(self) -> (bool, Self) {
-        (self.0 & 1 != 0, Self(self.0 >> 1))
+        let path = (self.0 & Self::PATH) >> 1;
+        (self.0 & 1 != 0, Self((self.0 & !Self::PATH) | path))
     }
 }
 
@@ -120,7 +133,8 @@ pub trait CompanionLink {
     }
     /// Sends the following replies to `to` (a value [`reply_target`](Self::reply_target) gave),
     /// until the next received frame or call. `None`: no client asked, so a reply goes to every
-    /// client as a push does. Default: nothing (a plain link has one client).
+    /// client as a push does. A client that has left, or that another replaced on its leaf link,
+    /// counts as none. Default: nothing (a plain link has one client).
     fn set_reply_target(&mut self, _to: Option<ClientId>) {}
     /// The next received frame, if any.
     fn try_recv(&mut self) -> Option<Frame>;
@@ -138,6 +152,16 @@ pub trait CompanionLink {
     /// uses it to request its relaxed connection parameters once per connection (ZephCore
     /// `zephcore_ble_conn_params_ready`). Default: nothing.
     fn sync_finished(&mut self) {}
+}
+
+/// Whether `client` is still connected to `link`, in the same session. The reply target stays as
+/// it is. A function rather than a method, so that an image holds it once, not per link type.
+pub(crate) fn has_client(link: &mut dyn CompanionLink, client: Option<ClientId>) -> bool {
+    let target = link.reply_target();
+    link.set_reply_target(client);
+    let here = link.is_connected() && link.reply_target().is_some();
+    link.set_reply_target(target);
+    here
 }
 
 /// A byte console (USB CDC or stdin).
