@@ -263,6 +263,9 @@ impl Running {
 /// What the page of an app says that has not drawn yet, or not since the screen was dark.
 const WAITING: &str = "Waiting for the app to draw.";
 
+/// What the user reads about saved data that was damaged. It fits a toast.
+pub(crate) const DAMAGED: (&str, &str) = ("Data damaged", "An older copy may be in use.");
+
 /// What the page says before a full-screen app takes the screen.
 const NOTICE: &str = "Hold the trackball for 2 seconds to close.";
 
@@ -325,6 +328,14 @@ impl Ui {
     pub fn app_put_off(&mut self, now_ms: u32) {
         self.set_now(now_ms);
         self.show_toast(None, "App not opened", "Finish or close this first.", true);
+        self.refresh();
+    }
+
+    /// The app that has just started goes on from an older copy of its saved data, because some of it was
+    /// damaged. The user reads it when the app is gone.
+    pub fn app_data_damaged(&mut self, now_ms: u32) {
+        self.set_now(now_ms);
+        self.show_toast(None, DAMAGED.0, DAMAGED.1, true);
         self.refresh();
     }
 
