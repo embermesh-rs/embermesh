@@ -107,27 +107,37 @@ enum Flash {
     Taken,
 }
 
+/// What an allowed app may find of saved data. It is not kept over a restart of the node.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MayFind {
+    /// Whatever is there.
+    Anything,
+    /// Nothing: the user was told that there is none. It has not started since.
+    Nothing,
+    /// Nothing, and the start with this ticket has to show that there is none.
+    NothingAt(u64),
+}
+
 #[derive(Debug)]
 struct Slot {
     approval: Option<Approval>,
+    may_find: MayFind,
     /// What was here before an approval that is not in the flash yet: a failed write brings it back.
-    before: Option<Option<Approval>>,
+    before: Option<(Option<Approval>, MayFind)>,
     /// An app that is not allowed here any more, but may still be in the slot's file.
     stale: Option<AppId>,
     revision: u32,
     flash: Flash,
-    /// The user was told that there is no saved data, and no start has shown yet that this is so.
-    expects_no_data: bool,
 }
 
 impl Slot {
     const EMPTY: Self = Self {
         approval: None,
+        may_find: MayFind::Anything,
         before: None,
         stale: None,
         revision: 0,
         flash: Flash::Rest,
-        expects_no_data: false,
     };
 
     fn is_for(&self, id: &AppId) -> bool {
@@ -243,7 +253,8 @@ impl Approvals {
     pub fn put(&mut self, a: Approval) -> Result<usize, Full> {
         let i = self.slot_for(&a.id).ok_or(Full)?;
         let slot = self.slots.get_mut(i).ok_or(Full)?;
-        let old = slot.approval.replace(a);
+        let may_find = core::mem::replace(&mut slot.may_find, MayFind::Anything);
+        let old = (slot.approval.replace(a), may_find);
         // After a change that is not written either, what was before that one counts.
         slot.before.get_or_insert(old);
         slot.changed();
@@ -261,22 +272,22 @@ impl Approvals {
         slot.approval = None;
         slot.before = None;
         slot.stale = Some(*id);
-        slot.expects_no_data = false;
+        slot.may_find = MayFind::Anything;
         slot.changed();
         Some(i)
     }
 
-    /// Notes for an allowed app whether it may only start without saved data. It is not kept over a
-    /// restart of the node.
-    pub(crate) fn expect_no_data(&mut self, id: &AppId, expected: bool) {
+    /// Notes what an allowed app may find.
+    pub(crate) fn set_may_find(&mut self, id: &AppId, may_find: MayFind) {
         if let Some(slot) = self.slots.iter_mut().find(|s| s.is_for(id)) {
-            slot.expects_no_data = expected;
+            slot.may_find = may_find;
         }
     }
 
-    /// What [`Approvals::expect_no_data`] noted.
-    pub(crate) fn expects_no_data(&self, id: &AppId) -> bool {
-        self.slots.iter().any(|s| s.is_for(id) && s.expects_no_data)
+    /// What [`Approvals::set_may_find`] noted.
+    pub(crate) fn may_find(&self, id: &AppId) -> MayFind {
+        let slot = self.slots.iter().find(|s| s.is_for(id));
+        slot.map_or(MayFind::Anything, |s| s.may_find)
     }
 
     /// Moves with every [`Approvals::forget`].
@@ -337,11 +348,11 @@ impl Approvals {
         if w.ok {
             slot.stale = None;
         } else if let Some(before) = before {
-            let refused = core::mem::replace(&mut slot.approval, before);
+            let refused = slot.approval.take();
+            (slot.approval, slot.may_find) = before;
             if slot.approval.is_none() {
                 // The file may hold it all the same.
                 slot.stale = slot.stale.or(refused.map(|a| a.id));
-                slot.expects_no_data = false;
             }
             slot.revision = slot.revision.wrapping_add(1);
         }
@@ -352,6 +363,15 @@ impl Approvals {
     ///
     /// A [`Shelf`](crate::shelf::Shelf) notices it by itself at its next step, whatever that is, and
     /// drops what it was opening: nothing the user allowed before is saved or started afterwards.
+    ///
+    /// The caller has to see to the rest:
+    ///
+    /// - A write that [`Approvals::take_write`] gave out before can still reach the flash. The task that
+    ///   writes must finish or drop it before it erases the files.
+    /// - A [`ShelfOut::Start`](crate::shelf::ShelfOut::Start) that was returned before must be dropped,
+    ///   or its app closed.
+    /// - Keep this object, and do not put a new one in its place: revisions would start over, so an old
+    ///   result could count, and the shelf could miss the reset.
     pub fn forget(&mut self) {
         self.resets = self.resets.wrapping_add(1);
         for slot in &mut self.slots {
