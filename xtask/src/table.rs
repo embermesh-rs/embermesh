@@ -769,7 +769,10 @@ const ESP_BASE: u32 = 0x10000;
 /// bytes keyed against 1,279,680 before (+352), the RAK3112's 1,280,128 against 1,279,760 (+368).
 /// Raised from 1,251 to 1,253 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `rak3112_companion` 1,282,192 bytes keyed.
-const ESP_COMPANION_TARGET: u32 = 1253;
+/// Raised from 1,253 to 1,254 KiB for the second TCP socket that lets an app's new connection
+/// replace a quiet one from its address: `rak3112_companion` 1,283,408 bytes keyed
+/// against 1,282,192.
+const ESP_COMPANION_TARGET: u32 = 1254;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
 // larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
@@ -811,7 +814,10 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1216;
 /// DTR: 1,286,160 bytes keyed against 1,285,728 before (+432).
 /// Raised from 1,257 to 1,258 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v4r8_companion` 1,287,744 bytes keyed.
-const HELTEC_V4R8_COMPANION_TARGET: u32 = 1258;
+/// Raised from 1,258 to 1,259 KiB for the second TCP socket that lets an app's new connection
+/// replace a quiet one from its address: `heltec_v4r8_companion` 1,288,912 bytes keyed
+/// against 1,287,744.
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1259;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
 /// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
 /// server 870,592 bytes (850.2 KiB).
@@ -1193,7 +1199,10 @@ const ESP_TDECK_TARGET: u32 = 2115;
 /// DTR: 1,293,488 bytes keyed against 1,293,024 before (+464).
 /// Raised from 1,264 to 1,265 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_companion` 1,295,232 bytes keyed.
-const TBEAM_1W_COMPANION_TARGET: u32 = 1265;
+/// Raised from 1,265 to 1,267 KiB for the second TCP socket that lets an app's new connection
+/// replace a quiet one from its address: `lilygo_tbeam_1w_companion` 1,296,656 bytes keyed
+/// against 1,295,232.
+const TBEAM_1W_COMPANION_TARGET: u32 = 1267;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.
 /// Raised from 877 to 878 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the repeater 898,112 bytes keyed against 897,920 (+192).
