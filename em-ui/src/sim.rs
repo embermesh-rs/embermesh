@@ -84,6 +84,14 @@ pub struct FakeNode {
     pub storage: StorageStatus,
     /// Storage commands received, oldest first.
     pub storage_cmds: Vec<StorageCommand>,
+    /// The card's folders, for [`StorageCommand::ListFolder`]; a folder not in it is damaged.
+    pub folders: Vec<(FolderId, Result<FolderRows, FolderError>)>,
+    /// The list that waits for the UI to take it.
+    pub folder_out: Option<FolderList>,
+    /// The list of a request that is not answered yet, while `folder_hold` is set.
+    pub folder_held: Option<FolderList>,
+    /// Keeps the answer to the next `ListFolder` back until [`FakeNode::release_folder`].
+    pub folder_hold: bool,
     /// Refuses every storage command with this error, when set.
     pub storage_error: Option<StorageError>,
     /// The passphrase of the backup in progress, until the UI takes it.
@@ -247,6 +255,10 @@ impl FakeNode {
             adverts: Vec::new(),
             storage: StorageStatus::default(),
             storage_cmds: Vec::new(),
+            folders: Vec::new(),
+            folder_out: None,
+            folder_held: None,
+            folder_hold: false,
             storage_error: None,
             pending_passphrase: None,
             packets: Vec::new(),
@@ -768,6 +780,14 @@ impl FakeNode {
             };
         });
         n
+    }
+
+    /// Delivers the held answer to a `ListFolder`.
+    pub fn release_folder(&mut self) {
+        if let Some(l) = self.folder_held.take() {
+            self.folder_out = Some(l);
+            self.set_storage(|_| {});
+        }
     }
 
     /// Edits the card state, moves the storage revision and queues the event.
@@ -1373,8 +1393,37 @@ impl UiNode for FakeNode {
             }
             StorageCommand::DeleteOtherIds => self.set_storage(|s| s.other_ids = 0),
             StorageCommand::SetOverflow(on) => self.set_storage(|s| s.overflow = on),
+            StorageCommand::ListFolder(f) => {
+                match self.storage.state {
+                    StorageState::Ready => {}
+                    StorageState::Working { .. } => {
+                        self.storage_cmds.pop();
+                        return Err(StorageError::Busy);
+                    }
+                    _ => {
+                        self.storage_cmds.pop();
+                        return Err(StorageError::Unavailable);
+                    }
+                }
+                let result = self
+                    .folders
+                    .iter()
+                    .find(|(id, _)| *id == f)
+                    .map_or(Err(FolderError::Damaged), |(_, r)| r.clone());
+                let list = FolderList { folder: f, result };
+                if self.folder_hold {
+                    self.folder_held = Some(list);
+                } else {
+                    self.folder_out = Some(list);
+                    self.set_storage(|_| {});
+                }
+            }
         }
         Ok(())
+    }
+
+    fn take_folder(&mut self) -> Option<FolderList> {
+        self.folder_out.take()
     }
 
     fn take_backup_passphrase(&mut self, out: &mut Passphrase) -> bool {
