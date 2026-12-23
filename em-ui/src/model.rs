@@ -631,6 +631,8 @@ pub enum StorageState {
     Ready,
     /// The card stopped answering; the node keeps retrying.
     Lost,
+    /// The card can be read, but writes fail; the node keeps retrying.
+    NotWritable,
     /// The card cannot be used.
     NotReadable(NotReadable),
     /// A long job is running.

@@ -263,6 +263,7 @@ pub fn storage_state_word(st: &StorageStatus) -> &'static str {
         StorageState::NeedsConsent => "Not set up",
         StorageState::Ready => "Ready",
         StorageState::Lost => "Card lost",
+        StorageState::NotWritable => "Not writable",
         StorageState::NotReadable(_) => "Not usable",
         StorageState::Working { what, .. } => match what {
             StorageJob::Opening => "Opening",

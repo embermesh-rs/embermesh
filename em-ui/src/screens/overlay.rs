@@ -164,6 +164,8 @@ pub enum DialogKind {
     RebuiltRollback,
     /// The card stopped answering.
     Lost,
+    /// The card takes no writes.
+    NotWritable,
     /// The card cannot be used.
     Unreadable(NotReadable),
     /// Delete the folders of other identities?
@@ -180,7 +182,9 @@ impl DialogKind {
         match self {
             DialogKind::FirstUse => &["Use this card", "Not now"],
             DialogKind::Rollback | DialogKind::RebuiltRollback => &["Use anyway", "Not now"],
-            DialogKind::Lost | DialogKind::Unreadable(_) => &["Open Storage", "Close"],
+            DialogKind::Lost | DialogKind::NotWritable | DialogKind::Unreadable(_) => {
+                &["Open Storage", "Close"]
+            }
             DialogKind::DeleteOld { .. } => &["Delete", "Cancel"],
             DialogKind::AbortBackup => &["Delete backup", "Keep backup", "Show words"],
         }
@@ -194,6 +198,7 @@ impl DialogKind {
             | DialogKind::RebuiltRollback
             | DialogKind::DeleteOld { .. }
             | DialogKind::Lost
+            | DialogKind::NotWritable
             | DialogKind::Unreadable(_) => 1,
             DialogKind::AbortBackup => 2,
         }
@@ -203,7 +208,9 @@ impl DialogKind {
         match (self, i) {
             (DialogKind::FirstUse, 0) => Action::UseCard,
             (DialogKind::Rollback | DialogKind::RebuiltRollback, 0) => Action::AcceptRollback,
-            (DialogKind::Lost | DialogKind::Unreadable(_), 0) => Action::OpenStorage,
+            (DialogKind::Lost | DialogKind::NotWritable | DialogKind::Unreadable(_), 0) => {
+                Action::OpenStorage
+            }
             (DialogKind::DeleteOld { .. }, 0) => Action::DeleteOldData,
             (DialogKind::AbortBackup, 0) => Action::DeleteBackup,
             (DialogKind::AbortBackup, 1) => Action::KeepBackup,
@@ -216,6 +223,7 @@ impl DialogKind {
             DialogKind::FirstUse => "Use this card?",
             DialogKind::Rollback | DialogKind::RebuiltRollback => "Older card",
             DialogKind::Lost => "Card lost",
+            DialogKind::NotWritable => "Card not writable",
             DialogKind::Unreadable(_) => "Card not usable",
             DialogKind::DeleteOld { .. } => "Delete old data?",
             DialogKind::AbortBackup => "Cancel backup?",
@@ -236,6 +244,10 @@ impl DialogKind {
             DialogKind::Lost => {
                 "The card was removed or stopped answering. New messages stay in memory only \
                  until it is back."
+            }
+            DialogKind::NotWritable => {
+                "New messages stay in memory only. Check the lock switch if the card is in an \
+                 adapter, or try another card."
             }
             DialogKind::Unreadable(NotReadable::NotFat) => {
                 "This card is not FAT32. Cards over 32 GB need a FAT32 tool to format them."
@@ -907,7 +919,9 @@ impl Sheet {
                     sel: *sel,
                     accent: match kind {
                         DialogKind::AbortBackup | DialogKind::DeleteOld { .. } => theme::ERROR,
-                        DialogKind::Lost | DialogKind::Unreadable(_) => theme::CONTACTS,
+                        DialogKind::Lost | DialogKind::NotWritable | DialogKind::Unreadable(_) => {
+                            theme::CONTACTS
+                        }
                         _ => theme::INFO,
                     },
                 }

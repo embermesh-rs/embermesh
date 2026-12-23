@@ -181,6 +181,7 @@ fn the_splash_waits_while_the_card_is_opened_but_not_past_three_seconds() {
         StorageState::NoCard,
         StorageState::NeedsConsent,
         StorageState::Lost,
+        StorageState::NotWritable,
         StorageState::Working {
             what: StorageJob::Backup,
             pct: 1,

@@ -2988,12 +2988,13 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     out.push(("home-storage-working", booted(&mut n)));
 
     // The Storage screen in each state.
-    let screens: [(&'static str, StorageState); 9] = [
+    let screens: [(&'static str, StorageState); 10] = [
         ("storage-no-card", StorageState::NoCard),
         ("storage-starting", StorageState::Starting),
         ("storage-first-use", StorageState::NeedsConsent),
         ("storage-ready", StorageState::Ready),
         ("storage-lost", StorageState::Lost),
+        ("storage-not-writable", StorageState::NotWritable),
         (
             "storage-not-fat",
             StorageState::NotReadable(NotReadable::NotFat),
@@ -3068,7 +3069,7 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     out.push(("storage-overflow-on", ui));
 
     // Dialogs over Home.
-    let dialogs: [(&'static str, StorageState); 4] = [
+    let dialogs: [(&'static str, StorageState); 5] = [
         ("dialog-first-use", StorageState::NeedsConsent),
         (
             "dialog-rolled-back",
@@ -3079,6 +3080,7 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
             StorageState::NotReadable(NotReadable::NotFat),
         ),
         ("dialog-card-lost", StorageState::Lost),
+        ("dialog-card-not-writable", StorageState::NotWritable),
     ];
     for (name, state) in dialogs {
         let mut n = FakeNode::with_card();

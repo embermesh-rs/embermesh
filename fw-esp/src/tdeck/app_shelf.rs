@@ -261,10 +261,11 @@ impl Platform for Tdeck<'_> {
         }
         match UI_BRIDGE.handle().storage().state {
             StorageState::NoCard => CardView::None,
-            // The store opens a moment after `Ready`.
-            StorageState::Starting | StorageState::Ready | StorageState::Working { .. } => {
-                CardView::Starting
-            }
+            // The store opens a moment after `Ready`, and again after a failed write.
+            StorageState::Starting
+            | StorageState::Ready
+            | StorageState::NotWritable
+            | StorageState::Working { .. } => CardView::Starting,
             StorageState::NeedsConsent | StorageState::Lost | StorageState::NotReadable(_) => {
                 CardView::Unusable
             }

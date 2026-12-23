@@ -1087,6 +1087,7 @@ impl Ui {
                 {
                     Some(DialogKind::Lost)
                 }
+                StorageState::NotWritable => Some(DialogKind::NotWritable),
                 _ => None,
             };
             // The Storage screen says the same in its own words.
