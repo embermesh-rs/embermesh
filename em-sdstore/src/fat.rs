@@ -147,8 +147,8 @@ impl Geom {
         let end = if self.fat32 { 0x0FFF_FFF8 } else { 0xFFF8 };
         match v {
             0 => Link::Free,
-            // Entry 1 ends a chain, as in embedded-sdmmc.
-            1 => Link::End,
+            // As in embedded-sdmmc: 1 ends a chain on FAT32, and is no valid link on FAT16.
+            1 if self.fat32 => Link::End,
             v if v >= end => Link::End,
             v if self.valid_cluster(v) => Link::Next(v),
             _ => Link::Bad,

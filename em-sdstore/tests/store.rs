@@ -888,3 +888,68 @@ fn an_append_that_allocates_is_announced_and_starts_the_count_over() {
     );
     assert_eq!(all(&mut s).unwrap(), (0..next).collect::<Vec<_>>());
 }
+
+#[test]
+fn a_write_that_fails_after_it_took_clusters_keeps_the_count_right() {
+    let base = {
+        let card = Card::new(fat32_image(40));
+        let (s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+        s.close().1.unwrap();
+        card.image()
+    };
+    let free = |card: &Card| u64::from(Pc::mount(&card.image()).free_clusters()) * 512;
+    // A card that gets full in the middle of a file: of a snapshot, and of a backup's one write.
+    for left in [3, 6, 9] {
+        let mut img = base.clone();
+        leave_free(&mut img, left);
+        for backup in [false, true] {
+            let card = Card::new(img.clone());
+            let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+            s.usage().unwrap();
+            if backup {
+                let mut f = s.backup_create().unwrap();
+                assert_eq!(s.backup_write(&mut f, &[7; 8192]), Err(SdError::Full));
+            } else {
+                let r = s.put_snapshot(SnapKind::Contacts, &[7; 8192]);
+                let r = r.and_then(|()| {
+                    while s.step()? {}
+                    Ok(())
+                });
+                assert_eq!(r, Err(SdError::Full));
+            }
+            let reads = card.faults.reads.get();
+            let got = s.usage().unwrap().free_bytes;
+            assert_eq!(card.faults.reads.get(), reads, "still known");
+            assert_eq!(got, free(&card), "{left} {backup}");
+        }
+    }
+    // A card that fails at any write and then answers again.
+    let work = |s: &mut Store| -> Result<(), SdError> {
+        s.append(&(0..20).map(rec).collect::<Vec<_>>())?;
+        s.put_snapshot(SnapKind::Contacts, &[7; 3000])?;
+        while s.step()? {}
+        Ok(())
+    };
+    let session = |cut: Option<u64>| {
+        let card = Card::new(base.clone());
+        let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+        s.usage().unwrap();
+        let start = card.faults.writes.get();
+        card.faults.cut_at.set(cut.map(|n| start + n));
+        let r = work(&mut s);
+        (card.faults.writes.get() - start, r, card, s)
+    };
+    let (writes, r, ..) = session(None);
+    r.unwrap();
+    for n in 0..writes {
+        let (_, r, card, mut s) = session(Some(n));
+        assert_eq!(r, Err(SdError::Card), "{n}: there is room");
+        card.faults.dead.set(false);
+        card.faults.cut_at.set(None);
+        assert_eq!(
+            s.usage().unwrap().free_bytes,
+            free(&card),
+            "write {n} of {writes}"
+        );
+    }
+}

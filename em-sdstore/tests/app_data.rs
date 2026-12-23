@@ -240,14 +240,22 @@ struct Script {
     journal: bool,
 }
 
-/// Runs it from what is on the card; `done` counts the parts that are complete.
-fn run(card: &Card, sc: &Script, count: bool, done: &mut usize) -> Result<(), SdError> {
+/// What a run of the script got done before it ended.
+#[derive(Default)]
+struct Done {
+    /// Saves and deletions.
+    parts: usize,
+    /// Journal records whose append returned.
+    records: u64,
+}
+
+/// Runs it from what is on the card.
+fn run(card: &Card, sc: &Script, count: bool, done: &mut Done) -> Result<(), SdError> {
     let (mut s, _) = open(card, 1, 7, false, 0, 16).map_err(|_| SdError::Card)?;
     if count {
         s.usage()?;
     }
     let mut slot = load(card, &mut s)?.1.unwrap();
-    let mut n = 0;
     for t in &sc.tables {
         let mut d = s.app_data_save(slot, Zeroizing::new(t.clone()))?;
         let mut m = Meter::default();
@@ -256,16 +264,16 @@ fn run(card: &Card, sc: &Script, count: bool, done: &mut usize) -> Result<(), Sd
                 break next;
             }
             if sc.journal {
-                s.append(&[rec(n)])?;
-                n += 1;
+                s.append(&[rec(done.records)])?;
+                done.records += 1;
                 s.step()?;
             }
         };
-        *done += 1;
+        done.parts += 1;
     }
     if sc.delete {
         delete(card, &mut s, APP)?;
-        *done += 1;
+        done.parts += 1;
     }
     let left = s.usage()?.free_bytes;
     assert_eq!(left, free_bytes(&card.image()));
@@ -281,7 +289,7 @@ fn cut_everywhere(base: &Image, sc: &Script) {
         card.faults.writes.get()
     };
     let card = Card::new(base.clone());
-    run(&card, sc, true, &mut 0).unwrap();
+    run(&card, sc, true, &mut Done::default()).unwrap();
     let total = card.faults.writes.get();
     assert!(total > writes + 10);
     for n in writes..=total {
@@ -290,7 +298,7 @@ fn cut_everywhere(base: &Image, sc: &Script) {
             let card = Card::new(base.clone());
             card.faults.cut_at.set(Some(n));
             card.faults.tear.set(tear);
-            let mut done = 0;
+            let mut done = Done::default();
             // The count is complete in one run and starts over in the other.
             let r = run(&card, sc, tear, &mut done);
             assert_eq!(r.is_ok(), n == total, "{ctx}");
@@ -305,12 +313,20 @@ fn cut_everywhere(base: &Image, sc: &Script) {
             };
             // The state before the part that was cut, or the one after it.
             assert!(
-                got == state(done) || got == state(done + 1),
-                "{ctx}: after {done} parts"
+                got == state(done.parts) || got == state(done.parts + 1),
+                "{ctx}: after {} parts",
+                done.parts
             );
             let records = all(&mut s).unwrap();
             let want: Vec<u64> = (0..records.len() as u64).collect();
             assert_eq!(records, want, "{ctx}");
+            // Every record whose append returned, and at most the one that was cut.
+            let n = records.len() as u64;
+            assert!(
+                (done.records..=done.records + 1).contains(&n),
+                "{ctx}: {n} of {} records",
+                done.records
+            );
             // The store goes on: a save, and the free count with it.
             s.usage().unwrap();
             let t = table(5000, 0x77);
@@ -377,7 +393,7 @@ fn a_cut_while_the_folder_grows_leaves_the_old_or_the_new_table() {
         journal: false,
     };
     let card = Card::new(img.clone());
-    run(&card, &sc, true, &mut 0).unwrap();
+    run(&card, &sc, true, &mut Done::default()).unwrap();
     let grown = get_fat(&card.image(), folder);
     assert!(grown < 0x0FFF_FFF8, "the folder has grown");
     cut_everywhere(&img, &sc);
@@ -1120,9 +1136,17 @@ fn saves_and_deletions_during_the_free_space_count_keep_it_right() {
         (fatfs::FatType::Fat16, 2048, 40),
     ] {
         let card = Card::new(fat_image(mib, kind, cluster));
-        let (mut s, _) = open(&card, 1, 5, true, 0, 16).unwrap();
-        // Before the count, in the middle of it, near its end, and after it.
-        for skip in [0u32, 1, 7, 38, 300, 1000] {
+        let (s, _) = open(&card, 1, 5, true, 0, 16).unwrap();
+        s.close().1.unwrap();
+        let mut img = card.image();
+        let blocks = layout(&img)
+            .clusters
+            .div_ceil(512 / layout(&img).fat_entry(0).2 as u32);
+        // From the start of the count, in the middle of it, near its end, and after it.
+        for skip in [1, blocks / 2, blocks - 1, blocks + 1] {
+            // Opened again, so that nothing is counted yet.
+            let (card, mut s) = reopen(&img);
+            assert_eq!(s.usage_step(skip).unwrap(), skip > blocks, "{skip}");
             let mut slot = load(&card, &mut s).unwrap().1.unwrap();
             for (i, n) in [900, 20_000, 30].into_iter().enumerate() {
                 let _ = s.usage_step(skip).unwrap();
@@ -1142,6 +1166,8 @@ fn saves_and_deletions_during_the_free_space_count_keep_it_right() {
             while !s.usage_step(50).unwrap() {}
             let got = s.usage().unwrap().free_bytes;
             assert_eq!(got, free_bytes(&card.image()), "{kind:?} {skip}");
+            s.close().1.unwrap();
+            img = card.image();
         }
     }
 }
@@ -1230,5 +1256,116 @@ fn a_folder_that_becomes_a_loop_during_a_save_ends_it() {
             }
         };
         assert_eq!(r, if grown { Ok(()) } else { Err(SdError::Fs) }, "{before}");
+    }
+}
+
+/// Cuts the power at each write of one save of `t`, which ends as `ends` without a cut, and gives
+/// `check` the card opened again.
+fn cut_a_save(
+    img: &Image,
+    t: &[u8],
+    ends: Result<(), SdError>,
+    mut check: impl FnMut(&str, &Card, &mut Store),
+) {
+    let try_save = |cut: Option<u64>, tear: bool| {
+        // The count stays unknown: a known one would refuse a save for lack of room at once.
+        let (card, mut s) = reopen(img);
+        let slot = load(&card, &mut s).unwrap().1.unwrap();
+        let start = card.faults.writes.get();
+        card.faults.cut_at.set(cut.map(|n| start + n));
+        card.faults.tear.set(tear);
+        let r = save(&card, &mut s, slot, t).map(drop);
+        (r, card.faults.writes.get() - start, card.image())
+    };
+    let (r, writes, _) = try_save(None, false);
+    assert_eq!(r, ends);
+    assert!(writes > 4);
+    // The damage alone may count as clusters used twice; a save must not add any.
+    let twice = fat_check(img).crosslinked;
+    for n in 0..writes {
+        for tear in [false, true] {
+            let ctx = format!("write {n} of {writes}, tear {tear}");
+            let (r, _, img) = try_save(Some(n), tear);
+            assert_eq!(r, Err(SdError::Card), "{ctx}");
+            let (card, mut s) = reopen(&img);
+            check(&ctx, &card, &mut s);
+            let left = s.usage().unwrap().free_bytes;
+            assert_eq!(left, free_bytes(&card.image()), "{ctx}");
+            assert!(fat_check(&card.image()).crosslinked <= twice, "{ctx}");
+        }
+    }
+}
+
+#[test]
+fn a_cut_while_clusters_are_given_back_keeps_what_was_saved() {
+    let mut img = saved(&[table(2000, 1)]);
+    // Nine free clusters, each in another block of the FAT, for a table that needs ten.
+    leave_free(&mut img, 0);
+    for i in 0..9 {
+        set_fat(&mut img, 20_000 + 200 * i, 0);
+    }
+    cut_a_save(
+        &img,
+        &table(8 * 472 + 1, 2),
+        Err(SdError::Full),
+        |ctx, card, s| {
+            let (got, slot) = load(card, s).unwrap();
+            assert!(got == Got::Data(table(2000, 1)), "{ctx}");
+            // The cut may have cost clusters, so this one fits or does not.
+            let t = table(900, 3);
+            let r = save(card, s, slot.unwrap(), &t);
+            let want = if r.is_ok() { t } else { table(2000, 1) };
+            assert!(matches!(r, Ok(_) | Err(SdError::Full)), "{ctx}: {r:?}");
+            assert!(load(card, s).unwrap().0 == Got::Data(want), "{ctx}");
+        },
+    );
+}
+
+#[test]
+fn a_cut_while_a_damaged_chain_is_replaced_keeps_what_was_saved() {
+    let base = saved(&[table(3000, 1), table(3000, 2)]);
+    let card = Card::new(base);
+    let (mut s, _) = open(&card, 1, 6, false, 0, 16).unwrap();
+    s.append(&(0..10).map(rec).collect::<Vec<_>>()).unwrap();
+    drain(&mut s);
+    s.close().1.unwrap();
+    let base = card.image();
+    let before = journal(&base);
+    let e = entries(&base, b"SNAKE   AP0")[0];
+    let chain = chain_of(&base, entry_cluster(&base, e));
+    // A bad mark, a link to a free cluster, a loop, a broken header, and the way into the journal.
+    let mut images = vec![];
+    for (c, link) in [(0, 0x0FFF_FFF7), (2, 0x0FFF_FFF7), (2, 0), (2, chain[1])] {
+        let mut img = base.clone();
+        set_fat(&mut img, chain[c], link);
+        images.push(img);
+    }
+    let mut img = base.clone();
+    patch(&mut img, block_of(&base, chain[0]), 0, b"X");
+    images.push(img);
+    for c in [0, 5] {
+        let mut img = base.clone();
+        set_entry_cluster(&mut img, e, before[0].1[c]);
+        images.push(img);
+    }
+    for (i, img) in images.iter().enumerate() {
+        let new = table(5000, 3);
+        cut_a_save(img, &new, Ok(()), |ctx, card, s| {
+            let ctx = format!("image {i}, {ctx}");
+            let (got, slot) = load(card, s).unwrap();
+            let old = table(3000, 2);
+            // `older`: with a broken header, nothing says which file is the newer one.
+            assert!(
+                got == Got::Data(old.clone())
+                    || got == Got::Older(old)
+                    || got == Got::Data(new.clone()),
+                "{ctx}"
+            );
+            assert!(journal(&card.image()) == before, "{ctx}");
+            let t = table(700, 4);
+            save(card, s, slot.unwrap(), &t).unwrap();
+            assert!(load(card, s).unwrap().0 == Got::Data(t), "{ctx}");
+            assert!(journal(&card.image()) == before, "{ctx}");
+        });
     }
 }

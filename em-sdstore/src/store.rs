@@ -431,8 +431,9 @@ impl<D: BlockDevice> Io<D> {
         Ok(v)
     }
 
-    /// Writes `data` at `off`, zero-filling any gap. `len` tracks the file length; with
-    /// `persist`, a write that grows the file updates its directory entry at once.
+    /// Writes `data` at `off`, zero-filling any gap. `len` tracks the file length, also when the
+    /// write fails halfway; with `persist`, a write that grows the file updates its directory entry
+    /// at once.
     fn write_at(
         &mut self,
         raw: RawFile,
@@ -446,16 +447,14 @@ impl<D: BlockDevice> Io<D> {
             .and_then(|n| off.checked_add(n))
             .ok_or(SdError::Full)?;
         let before = *len;
-        while *len < off {
-            let n = (off - *len).min(BLOCK as u32) as usize;
-            self.vm.file_seek_from_start(raw, *len).map_err(sd_err)?;
-            self.vm.write(raw, &[0u8; BLOCK][..n]).map_err(sd_err)?;
-            *len += n as u32;
+        let mut r = Ok(());
+        while r.is_ok() && *len < off {
+            let n = (off - *len).min(BLOCK as u32);
+            r = self.write_part(raw, *len, &[0u8; BLOCK][..n as usize], len);
         }
-        self.vm.file_seek_from_start(raw, off).map_err(sd_err)?;
-        self.vm.write(raw, data).map_err(sd_err)?;
-        if end > *len {
-            *len = end;
+        if r.is_ok() {
+            r = self.write_part(raw, off, data, len);
+            debug_assert!(r.is_err() || *len >= end);
         }
         if *len > before {
             self.restart_scan();
@@ -464,11 +463,38 @@ impl<D: BlockDevice> Io<D> {
                     - self.geom.clusters_for(u64::from(before));
                 *f = f.saturating_sub(grown);
             }
-            if persist {
-                self.vm.flush_file(raw).map_err(sd_err)?;
+        }
+        if let Err(mut e) = r {
+            // embedded-sdmmc calls every failed allocation a full card. With room left, it was
+            // the card that failed.
+            if e == SdError::Full && self.free.is_some_and(|f| f > 0) {
+                e = SdError::Card;
             }
+            self.forget_free_after(e);
+            return Err(e);
+        }
+        if *len > before && persist {
+            self.vm.flush_file(raw).map_err(sd_err)?;
         }
         Ok(())
+    }
+
+    /// Writes `data` at `at` and moves `len` to where the write came, also when it fails.
+    fn write_part(&self, raw: RawFile, at: u32, data: &[u8], len: &mut u32) -> Result<(), SdError> {
+        self.vm.file_seek_from_start(raw, at).map_err(sd_err)?;
+        let r = self.vm.write(raw, data).map_err(sd_err);
+        *len = (*len).max(self.vm.file_offset(raw).map_err(sd_err)?);
+        r
+    }
+
+    /// After a failed write that may have taken a cluster nothing tells of, the free space is not
+    /// known any more. A full card takes none, so there the count stays: it is needed right then, and
+    /// to count again reads the whole FAT.
+    fn forget_free_after(&mut self, e: SdError) {
+        if e != SdError::Full {
+            self.free = None;
+            self.scan = None;
+        }
     }
 
     /// The first cluster of the entry `name` in `parent` (0 if it has none).
@@ -517,7 +543,13 @@ impl<D: BlockDevice> Io<D> {
         };
         let before = len(self)?;
         let r = f(self);
-        let after = len(self)?;
+        let after = match len(self) {
+            Ok(n) => n,
+            Err(e) => {
+                self.forget_free_after(e);
+                return Err(e);
+            }
+        };
         if let Some(free) = self.free.as_mut() {
             *free = free.saturating_sub(u64::from(after.saturating_sub(before)));
         }
