@@ -1075,7 +1075,7 @@ impl Task {
     ) -> Result<core::convert::Infallible, SdError> {
         let mut busy = false;
         // The folder the UI looks at, while it is being read.
-        let mut browse: Option<(FolderId, BrowseCursor)> = None;
+        let mut browse: Option<(FolderId, BrowseCursor, u32)> = None;
         // How long the last pass worked, for the pause after it.
         let mut worked = Duration::from_ticks(0);
         // Answers every request that waits when this function ends, however it does.
@@ -1157,7 +1157,9 @@ impl Task {
             while let Some(c) = SD.take_command() {
                 if let StorageCommand::ListFolder(id) = c {
                     let folder = id.0.map_or(Folder::Root, Folder::At);
-                    browse = Some((id, store.browse_begin(folder)));
+                    // The request number is the newest one: a request taken here is always the
+                    // one waiting, and a newer one replaces it before it is taken.
+                    browse = Some((id, store.browse_begin(folder), SD.folder_request()));
                     continue;
                 }
                 #[cfg(feature = "lua-apps")]
@@ -1652,9 +1654,9 @@ impl Task {
 /// of the user's is no damage of the store.
 fn browse_step(
     store: &mut Store,
-    browse: &mut Option<(FolderId, BrowseCursor)>,
+    browse: &mut Option<(FolderId, BrowseCursor, u32)>,
 ) -> Result<(), SdError> {
-    let Some((id, cursor)) = browse else {
+    let Some((id, cursor, request)) = browse else {
         return Ok(());
     };
     let r = match store.browse_step(cursor) {
@@ -1663,7 +1665,7 @@ fn browse_step(
         Err(e) => Err(e),
     };
     let lost = r.as_ref().err() == Some(&SdError::Card);
-    SD.put_folder(folder_list(*id, r));
+    SD.put_folder(*request, folder_list(*id, r));
     *browse = None;
     if lost { Err(SdError::Card) } else { Ok(()) }
 }

@@ -339,9 +339,13 @@ fn a_refused_request_opens_nothing_and_says_why() {
     let (mut n, mut ui) = storage_screen(StorageState::Ready, |_| {});
     n.folders = sample_folders();
     n.storage_error = Some(StorageError::Busy);
-    for _ in 0..3 {
-        ball(&mut ui, &mut n, 0, 1, 2400);
-    }
+    // "Browse files" is the second row.
+    ball(&mut ui, &mut n, 0, 1, 2400);
+    let sel = ui.storage_view.expect("Storage").sel;
+    let row = crate::screens::storage::layout(&ui.storage, false, sel, crate::tz::Tz::UTC).rows
+        [sel]
+        .action;
+    assert_eq!(row, crate::screens::storage::RowAction::Browse);
     key(&mut ui, &mut n, ENTER, 2700);
     assert!(ui.files.is_none());
     assert!(toast_text(&ui).contains("Busy"), "{}", toast_text(&ui));
@@ -632,4 +636,38 @@ fn a_card_name_cannot_pass_for_a_title_of_the_device() {
     assert_eq!(page(&ui).title().as_str(), "/Storage");
     assert_eq!(page(&ui).back_label().as_str(), "/Settings");
     render_full(&ui);
+}
+
+#[test]
+fn a_tap_that_began_on_try_again_does_not_open_a_folder_that_replaced_it() {
+    let (mut n, mut ui) = files_page();
+    n.storage_error = Some(StorageError::Busy);
+    key(&mut ui, &mut n, ENTER, 2400);
+    assert_eq!(page(&ui).body(), &Body::Stalled);
+    n.storage_error = None;
+    // The finger goes down on the message...
+    touch(&mut ui, &mut n, 100, 60, TouchPhase::Down, 3000);
+    // ...and before it goes up a late answer for the same folder replaces the message.
+    n.folder_out = Some(FolderList {
+        folder: id(APPS),
+        result: Ok(FolderRows {
+            rows: vec![folder_row("NOTES", NOTES, false)],
+            more: false,
+        }),
+    });
+    n.set_storage(|_| {});
+    ui.sync(&mut n, 3050);
+    assert_eq!(names(&ui), ["NOTES"]);
+    let sent = n.storage_cmds.len();
+    touch(&mut ui, &mut n, 100, 60, TouchPhase::Up, 3100);
+    ui.sync(&mut n, 3110);
+    assert_eq!(
+        page(&ui).title().as_str(),
+        "/APPS",
+        "the folder was not opened"
+    );
+    assert_eq!(n.storage_cmds.len(), sent);
+    // A new tap on the row works.
+    tap(&mut ui, &mut n, 100, 60, 4000);
+    assert_eq!(page(&ui).title().as_str(), "/NOTES");
 }

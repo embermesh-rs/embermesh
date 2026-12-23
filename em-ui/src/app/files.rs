@@ -42,6 +42,7 @@ impl Ui {
                     f.asked_ms = Some(now);
                 } else {
                     f.stall();
+                    self.cancel_file_touch();
                 }
             }
         }
@@ -51,6 +52,7 @@ impl Ui {
                 .is_some_and(|d| now.wrapping_sub(d) < u32::MAX / 2)
         {
             f.stall();
+            self.cancel_file_touch();
         }
         while let Some(list) = node.take_folder() {
             self.files_take(list);
@@ -93,8 +95,12 @@ impl Ui {
 
     /// Takes the list the node has, if the page still wants it.
     pub(crate) fn files_take(&mut self, list: FolderList) {
-        if let Some(f) = self.files.as_mut() {
-            f.accept(list);
+        if let Some(f) = self.files.as_mut()
+            && f.accept(list)
+        {
+            // What is under a finger that is down may have changed (the message to try again
+            // became rows): the touch must not act on the new row.
+            self.cancel_file_touch();
         }
     }
 

@@ -14,7 +14,7 @@
 //! | UI -> node | "Keep extra contacts on the card" (`StorageCommand::SetOverflow`): never reaches the storage task; the next mesh exchange sets it on the role (no restart), and the state shows in `StorageStatus::overflow` | |
 //! | task -> bridge | older messages from the journal at boot | [`SdShared::preload_older`] |
 //! | task -> bridge | a backup passphrase, shown once by the UI | [`SdShared::put_passphrase`] |
-//! | task -> bridge | the folder the UI asked for with `StorageCommand::ListFolder` | [`folder_list`], [`SdShared::put_folder`] |
+//! | task -> bridge | the folder the UI asked for with `StorageCommand::ListFolder` | [`folder_list`], [`SdShared::put_folder`] (with the request number) |
 //!
 //! # The storage task's loop
 //!
@@ -156,6 +156,9 @@ pub(super) struct SdSmall {
     overflow_req: Option<bool>,
     /// The folder the UI asked for, until it takes it.
     folder: Option<FolderList>,
+    /// Number of the newest accepted folder request. A scan that began for an older one must not
+    /// answer a newer request for the same folder ([`SdShared::put_folder`]).
+    folder_req: u32,
 }
 
 impl SdSmall {
@@ -177,6 +180,7 @@ impl SdSmall {
             overflow: false,
             overflow_req: None,
             folder: None,
+            folder_req: 0,
         }
     }
 
@@ -481,7 +485,12 @@ impl UiBridge {
                     StorageState::Working { .. } => Err(StorageError::Busy),
                     _ => Err(StorageError::Unavailable),
                 };
-                let old = if r.is_ok() { d.folder.take() } else { None };
+                let old = if r.is_ok() {
+                    d.folder_req = d.folder_req.wrapping_add(1);
+                    d.folder.take()
+                } else {
+                    None
+                };
                 (r, old)
             })
             .unwrap_or((Err(StorageError::Busy), None));
@@ -990,18 +999,35 @@ impl SdShared {
         self.0.with_sd(|d| d.pass.is_some()).unwrap_or(false)
     }
 
+    /// The number of the newest accepted folder request. The storage task reads it when it takes
+    /// a `ListFolder` command, and hands it back with the list ([`put_folder`](Self::put_folder)).
+    pub fn folder_request(&self) -> u32 {
+        self.0.with_sd(|d| d.folder_req).unwrap_or(0)
+    }
+
     /// Hands a folder's list ([`folder_list`]) to the UI, which takes it once
     /// ([`UiNode::take_folder`](em_ui::model::UiNode::take_folder)); it replaces one not taken yet.
-    /// Moves the storage revision and queues [`NodeEvent::Storage`].
-    pub fn put_folder(&self, list: FolderList) {
-        let old = self.0.with_sd(|d| {
+    /// `request` is the number the scan began under ([`folder_request`](Self::folder_request)): a
+    /// list of a scan that a newer request has passed is dropped, because it would answer that
+    /// request (for the same folder, say) with rows read before it. Moves the storage revision
+    /// and queues [`NodeEvent::Storage`] when the list is kept.
+    pub fn put_folder(&self, request: u32, list: FolderList) {
+        let kept = self.0.with_sd(|d| {
+            if d.folder_req != request {
+                return (false, None);
+            }
             bump(&mut d.rev);
-            d.folder.replace(list)
+            (true, d.folder.replace(list))
         });
+        let Some((kept, old)) = kept else {
+            return;
+        };
         // Freed here, outside the lock.
         drop(old);
-        self.0.with(|s| s.event(NodeEvent::Storage));
-        self.0.changed.signal(());
+        if kept {
+            self.0.with(|s| s.event(NodeEvent::Storage));
+            self.0.changed.signal(());
+        }
     }
 
     /// [`UiBridge::preload_older`].

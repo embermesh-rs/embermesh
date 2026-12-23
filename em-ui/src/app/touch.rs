@@ -829,6 +829,17 @@ impl Ui {
             .map_or(Target::Inert, Target::StripRow)
     }
 
+    /// Drops a touch that began on an entry of the Files page: what is drawn there changed.
+    pub(super) fn cancel_file_touch(&mut self) {
+        if self
+            .gesture
+            .as_ref()
+            .is_some_and(|g| matches!(g.target, Target::FileRow(_)))
+        {
+            self.gesture = None;
+        }
+    }
+
     /// What a drag on the Apps list, or a page over it, scrolls.
     fn apps_surface(&self) -> Option<Surface> {
         #[cfg(feature = "apps")]

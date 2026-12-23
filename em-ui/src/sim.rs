@@ -1405,6 +1405,9 @@ impl UiNode for FakeNode {
                         return Err(StorageError::Unavailable);
                     }
                 }
+                // An accepted request replaces whatever answer was there, held or not.
+                self.folder_out = None;
+                self.folder_held = None;
                 let result = self
                     .folders
                     .iter()

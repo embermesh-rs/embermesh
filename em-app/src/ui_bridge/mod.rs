@@ -4121,17 +4121,50 @@ mod tests {
             t.events();
             assert_eq!(t.ui.take_folder(), None);
             let r0 = t.ui.revisions().storage;
-            s.put_folder(list(None, 1));
-            s.put_folder(list(Some(7), 2));
+            s.put_folder(0, list(None, 1));
+            s.put_folder(0, list(Some(7), 2));
             assert!(t.ui.revisions().storage > r0);
             assert_eq!(t.events(), [NodeEvent::Storage; 2]);
             assert_eq!(t.ui.take_folder(), Some(list(Some(7), 2)));
             assert_eq!(t.ui.take_folder(), None);
             // A new request drops a list that was not taken: it may be of another card.
-            s.put_folder(list(None, 3));
+            s.put_folder(0, list(None, 3));
             let ask = StorageCommand::ListFolder(FolderId(None));
             assert_eq!(t.ui.storage_command(ask), Ok(()));
             assert_eq!(t.ui.take_folder(), None);
+        }
+
+        #[test]
+        fn a_scan_that_a_newer_request_passed_does_not_answer_it() {
+            let mut t = T::new();
+            let s = ready(&t);
+            let ask = StorageCommand::ListFolder(FolderId(Some(7)));
+            assert_eq!(t.ui.storage_command(ask), Ok(()));
+            assert_eq!(s.take_command(), Some(ask));
+            let old = s.folder_request();
+            // The user opens the same folder again while that scan is still going on.
+            assert_eq!(t.ui.storage_command(ask), Ok(()));
+            let new = s.folder_request();
+            assert_ne!(old, new);
+            t.events();
+            let r0 = t.ui.revisions().storage;
+            s.put_folder(old, list(Some(7), 1));
+            assert_eq!(
+                t.ui.take_folder(),
+                None,
+                "rows of the older scan are dropped"
+            );
+            assert_eq!(t.ui.revisions().storage, r0, "and nothing is signalled");
+            assert!(t.events().is_empty());
+            // The scan of the newer request answers it.
+            assert_eq!(s.take_command(), Some(ask));
+            s.put_folder(s.folder_request(), list(Some(7), 2));
+            assert_eq!(t.ui.take_folder(), Some(list(Some(7), 2)));
+            // A refused request does not pass a running scan.
+            let running = s.folder_request();
+            s.set_status(status(StorageState::Lost));
+            assert!(t.ui.storage_command(ask).is_err());
+            assert_eq!(s.folder_request(), running);
         }
 
         #[test]
