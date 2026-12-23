@@ -277,6 +277,31 @@ pub trait Storage {
         false
     }
 
+    /// Whether the internal volume is not in use, for whatever reason: every read then reports a
+    /// missing file, and every write and removal reports success and does nothing. A caller to
+    /// which that matters asks here first. The default is [`Storage::unmountable`]; a backend
+    /// that sets a volume aside for another reason as well overrides it.
+    fn discards_writes(&self) -> bool {
+        self.unmountable()
+    }
+
+    /// Calls `visit` with the name (without the directory) of every file directly in `dir`, for
+    /// example `/x`, in no particular order. Directories are left out; one that does not exist
+    /// has no files.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] by default (not supported), on device errors and if the volume is not
+    /// in use ([`Storage::discards_writes`]); some names can have been visited then.
+    async fn list_files(
+        &mut self,
+        dir: &str,
+        visit: &mut dyn FnMut(&str),
+    ) -> Result<(), StoreError> {
+        let _ = (dir, visit);
+        Err(StoreError::Io)
+    }
+
     /// Used and total space of the volume.
     ///
     /// # Errors
@@ -383,6 +408,18 @@ impl<T: Storage> Storage for &mut T {
 
     fn unmountable(&self) -> bool {
         (**self).unmountable()
+    }
+
+    fn discards_writes(&self) -> bool {
+        (**self).discards_writes()
+    }
+
+    async fn list_files(
+        &mut self,
+        dir: &str,
+        visit: &mut dyn FnMut(&str),
+    ) -> Result<(), StoreError> {
+        (**self).list_files(dir, visit).await
     }
 
     async fn usage(&mut self) -> Result<StorageUsage, StoreError> {

@@ -769,6 +769,9 @@ const ESP_BASE: u32 = 0x10000;
 /// bytes keyed against 1,279,680 before (+352), the RAK3112's 1,280,128 against 1,279,760 (+368).
 /// Raised from 1,251 to 1,253 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `rak3112_companion` 1,282,192 bytes keyed.
+/// Raised from 1,253 to 1,254 KiB for the second TCP socket that lets an app's new connection
+/// replace a quiet one from its address: `rak3112_companion` 1,283,408 bytes keyed
+/// against 1,282,192.
 /// Raised from 1,253 to 1,255 KiB for the radio health check (a chip that stops answering or
 /// loses its settings is noticed, reported and restarted): `rak3112_companion`
 /// 1,284,112 bytes keyed against 1,281,648.
@@ -826,6 +829,9 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1220;
 /// DTR: 1,286,160 bytes keyed against 1,285,728 before (+432).
 /// Raised from 1,257 to 1,258 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v4r8_companion` 1,287,744 bytes keyed.
+/// Raised from 1,258 to 1,259 KiB for the second TCP socket that lets an app's new connection
+/// replace a quiet one from its address: `heltec_v4r8_companion` 1,288,912 bytes keyed
+/// against 1,287,744.
 /// Raised from 1,258 to 1,260 KiB for the radio health check (a chip that stops answering or
 /// loses its settings is noticed, reported and restarted): `heltec_v4r8_companion`
 /// 1,289,792 bytes keyed against 1,287,216.
@@ -1284,6 +1290,9 @@ const ESP_TDECK_TARGET: u32 = 2116;
 /// DTR: 1,293,488 bytes keyed against 1,293,024 before (+464).
 /// Raised from 1,264 to 1,265 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_companion` 1,295,232 bytes keyed.
+/// Raised from 1,265 to 1,267 KiB for the second TCP socket that lets an app's new connection
+/// replace a quiet one from its address: `lilygo_tbeam_1w_companion` 1,296,656 bytes keyed
+/// against 1,295,232.
 /// Raised from 1,265 to 1,267 KiB for the radio health check (a chip that stops answering or
 /// loses its settings is noticed, reported and restarted): `lilygo_tbeam_1w_companion`
 /// 1,297,152 bytes keyed against 1,294,816.

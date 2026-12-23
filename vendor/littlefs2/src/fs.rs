@@ -1012,6 +1012,27 @@ pub struct ReadDir<'a, 'b, S: driver::Storage> {
     path: &'b Path,
 }
 
+/// EmberMesh patch: whether an entry read from the volume can become a [`DirEntry`] of `dir`. Its
+/// name must be a null-terminated, non-empty ASCII string without a `/` that fits a [`PathBuf`]
+/// together with `dir`, and its type a file or a directory. [`ReadDir`] relies on all of this and
+/// littlefs checks none of it.
+fn is_listable(info: &ll::lfs_info, dir: &Path) -> bool {
+    let Some(len) = info.name.iter().position(|&c| c == 0) else {
+        return false;
+    };
+    let dir = dir.as_str();
+    let separator = usize::from(!dir.is_empty() && !dir.ends_with('/'));
+    len > 0
+        && dir.len() + separator + len <= PathBuf::MAX_SIZE
+        && info.name[..len]
+            .iter()
+            .all(|&c| (c as u8).is_ascii() && c as u8 != b'/')
+        && matches!(
+            info.type_ as ll::lfs_type,
+            ll::lfs_type_LFS_TYPE_DIR | ll::lfs_type_LFS_TYPE_REG
+        )
+}
+
 impl<S: driver::Storage> Iterator for ReadDir<'_, '_, S> {
     type Item = Result<DirEntry>;
 
@@ -1022,12 +1043,18 @@ impl<S: driver::Storage> Iterator for ReadDir<'_, '_, S> {
         // We need to use addr_of_mut! here instead of & mut since
         // the FFI stores a copy of a pointer to the field state,
         // so we cannot assert unique mutable access.
-        let return_code = unsafe {
-            ll::lfs_dir_read(
-                &mut self.fs.alloc.borrow_mut().state,
-                addr_of_mut!((*(*self.alloc.borrow_mut())).state),
-                &mut info,
-            )
+        // EmberMesh patch: go on to the next entry while `is_listable` refuses one.
+        let return_code = loop {
+            let return_code = unsafe {
+                ll::lfs_dir_read(
+                    &mut self.fs.alloc.borrow_mut().state,
+                    addr_of_mut!((*(*self.alloc.borrow_mut())).state),
+                    &mut info,
+                )
+            };
+            if return_code <= 0 || is_listable(&info, self.path) {
+                break return_code;
+            }
         };
 
         if return_code > 0 {

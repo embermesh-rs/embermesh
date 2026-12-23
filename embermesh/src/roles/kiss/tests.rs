@@ -361,6 +361,24 @@ fn get_random_bounds_and_source() {
 }
 
 #[test]
+fn sign_refuses_the_reserved_prefix() {
+    let mut f = fix();
+    for msg in [&b"embermesh-fleet/"[..], b"embermesh-fleet/change 1"] {
+        f.expect_err(HW_CMD_SIGN_DATA, msg, HW_ERR_INVALID_PARAM);
+    }
+    for msg in [
+        &b"embermesh-fleet"[..],
+        b"xembermesh-fleet/",
+        b"EMBERMESH-FLEET/data",
+        b"normal data",
+    ] {
+        let (code, sig) = f.reply(HW_CMD_SIGN_DATA, msg);
+        assert_eq!(code, hw_resp(HW_CMD_SIGN_DATA), "{msg:?}");
+        assert_eq!(sig, f.id.sign(msg));
+    }
+}
+
+#[test]
 fn sign_and_verify() {
     let mut f = fix();
     f.expect_err(HW_CMD_SIGN_DATA, &[], HW_ERR_INVALID_LENGTH);

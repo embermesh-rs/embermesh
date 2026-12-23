@@ -534,6 +534,28 @@ impl<D: BlockDevice> Slot<D> {
         self.vol.with_fs(|fs| fs.remove(&p)).map_err(store_error)
     }
 
+    fn list_files(&mut self, dir: &str, visit: &mut dyn FnMut(&str)) -> Result<(), StoreError> {
+        if !self.usable() {
+            return Err(StoreError::Io);
+        }
+        let p = lfs_path(dir)?;
+        let r = self.vol.with_fs(|fs| {
+            fs.read_dir_and_then(&p, |entries| {
+                for entry in entries {
+                    let entry = entry?;
+                    if entry.file_type().is_file() {
+                        visit(entry.file_name().as_str());
+                    }
+                }
+                Ok(())
+            })
+        });
+        match r.map_err(store_error) {
+            Err(StoreError::NotFound) => Ok(()),
+            r => r,
+        }
+    }
+
     fn free_blocks(&mut self) -> Result<Option<FreeBlocks>, StoreError> {
         if !self.usable() {
             return Ok(None); // writes are discarded: nothing to run out of
@@ -1014,6 +1036,19 @@ impl<I: BlockDevice, E: BlockDevice> Storage for LfsStore<I, E> {
         )
     }
 
+    fn discards_writes(&self) -> bool {
+        !self.internal.usable()
+    }
+
+    /// The files on the internal volume (no directory is on `/ext`).
+    async fn list_files(
+        &mut self,
+        dir: &str,
+        visit: &mut dyn FnMut(&str),
+    ) -> Result<(), StoreError> {
+        self.internal.list_files(dir, visit)
+    }
+
     async fn read(&mut self, path: &str, offset: u32, buf: &mut [u8]) -> Result<usize, StoreError> {
         on_slot!(self, path, s => s.read(path, offset, buf))
     }
@@ -1098,5 +1133,7 @@ impl<I: BlockDevice, E: BlockDevice> Storage for LfsStore<I, E> {
     }
 }
 
+#[cfg(test)]
+mod hostile_names;
 #[cfg(test)]
 mod tests;

@@ -6,8 +6,10 @@
 //! [`TcpShared`]. [`TcpLink`] is the mesh side. There is no authentication, as upstream.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::time::Duration;
 
 use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent, LinkTrust};
 use meshcore::consts::MAX_FRAME_SIZE;
 
@@ -30,6 +32,20 @@ pub const TX_FRAMES: usize = 8;
 const DUMP_SPARE: usize = 2;
 /// Frames queued from the app.
 pub const RX_FRAMES: usize = 4;
+/// Seconds without a frame from the client after which a new connection from its address may
+/// replace it (see [`replaces_client`]).
+pub const STALE_CLIENT_S: u64 = 30;
+
+/// Whether a new connection takes over from the connected client: only one from the same
+/// address, and only when the client has sent no complete `'<'` frame for [`STALE_CLIENT_S`].
+///
+/// `quiet` is the time since the client's last frame, or since it connected if it sent none.
+/// Keep-alive answers do not count: the client host's kernel still answers them for a socket
+/// that the app has forgotten. The address condition stops another host from displacing the
+/// client on a port that has no authentication.
+pub fn replaces_client<A: PartialEq>(current: &A, newcomer: &A, quiet: Duration) -> bool {
+    current == newcomer && quiet >= Duration::from_secs(STALE_CLIENT_S)
+}
 
 /// The header of a frame to the app: `'>'`, then the length, least significant byte first.
 ///
@@ -154,6 +170,8 @@ pub struct TcpShared {
     /// by level through `is_connected`.
     pub events: Channel<Cs, LinkEvent, 4>,
     connected: AtomicBool,
+    /// The mesh side has taken the last `Disconnected` event.
+    released: Signal<Cs, ()>,
     /// Frames dropped because [`tx`](Self::tx) was full (the client is not reading).
     dropped: AtomicU32,
 }
@@ -172,6 +190,7 @@ impl TcpShared {
             tx: Channel::new(),
             events: Channel::new(),
             connected: AtomicBool::new(false),
+            released: Signal::new(),
             dropped: AtomicU32::new(0),
         }
     }
@@ -218,8 +237,20 @@ impl TcpShared {
         let was_up = self.connected.swap(false, Ordering::AcqRel);
         self.purge();
         if was_up {
+            self.released.reset();
             let _ = self.events.try_send(LinkEvent::Disconnected);
         }
+    }
+
+    /// Socket side: waits until the mesh side has taken the `Disconnected` event of the session
+    /// that [`on_disconnect`](Self::on_disconnect) just ended. Call it before the next
+    /// [`on_connect`](Self::on_connect): a `MultiLink` reports changes of state, so a client
+    /// that left and another that came between two of its looks would be one session to the
+    /// companion, and the old client's replies and contact dump would go to the new one.
+    ///
+    /// Call it once, and only after a session that was up.
+    pub async fn disconnect_taken(&self) {
+        self.released.wait().await;
     }
 }
 
@@ -283,7 +314,11 @@ impl CompanionLink for TcpLink {
     }
 
     fn take_event(&mut self) -> Option<LinkEvent> {
-        self.0.events.try_receive().ok()
+        let event = self.0.events.try_receive().ok();
+        if event == Some(LinkEvent::Disconnected) {
+            self.0.released.signal(());
+        }
+        event
     }
 }
 
@@ -557,6 +592,59 @@ mod tests {
         // A second disconnect raises nothing.
         s.on_disconnect();
         assert_eq!(l.take_event(), None);
+    }
+
+    #[test]
+    fn only_a_quiet_client_is_replaced_and_only_from_its_address() {
+        let ms = Duration::from_millis;
+        let limit = STALE_CLIENT_S * 1000;
+        let app = [192, 168, 1, 20];
+        let other = [192, 168, 1, 21];
+        assert!(!replaces_client(&app, &app, ms(0)));
+        assert!(!replaces_client(&app, &app, ms(limit - 1)));
+        assert!(replaces_client(&app, &app, ms(limit)));
+        assert!(replaces_client(&app, &app, ms(limit + 1)));
+        assert!(!replaces_client(&app, &other, ms(limit)));
+        assert!(!replaces_client(&app, &other, ms(u64::MAX)));
+    }
+
+    fn poll_once(f: core::pin::Pin<&mut impl core::future::Future<Output = ()>>) -> bool {
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        f.poll(&mut cx).is_ready()
+    }
+
+    /// Without the wait, a client swapped between two looks of the mesh side goes unnoticed.
+    #[test]
+    fn a_back_to_back_reconnect_is_unnoticed_without_the_wait() {
+        let s = shared();
+        let mut m = MultiLink::new(Fake::default(), TcpLink(s));
+        s.on_connect();
+        assert_eq!(m.take_event(), Some(LinkEvent::Connected));
+        s.on_disconnect();
+        s.on_connect();
+        assert_eq!(m.take_event(), None);
+    }
+
+    #[test]
+    fn disconnect_taken_holds_the_next_client_until_the_mesh_side_saw_the_end() {
+        let s = shared();
+        let mut m = MultiLink::new(MultiLink::new(Fake::default(), Fake::default()), TcpLink(s));
+        // Twice: the second session must not see the first one's signal.
+        for _ in 0..2 {
+            s.on_connect();
+            assert_eq!(m.take_event(), Some(LinkEvent::Connected));
+            s.on_disconnect();
+            let mut wait = core::pin::pin!(s.disconnect_taken());
+            assert!(!poll_once(wait.as_mut()));
+            assert_eq!(m.take_event(), Some(LinkEvent::Disconnected));
+            assert!(poll_once(wait.as_mut()));
+        }
+        // Also when the mesh side had not yet taken the `Connected` event.
+        s.on_connect();
+        s.on_disconnect();
+        let mut wait = core::pin::pin!(s.disconnect_taken());
+        assert_eq!(m.take_event(), None);
+        assert!(poll_once(wait.as_mut()));
     }
 
     #[test]
