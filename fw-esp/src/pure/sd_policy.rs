@@ -203,10 +203,14 @@ impl WriteRetry {
         }
     }
 
-    /// The card does not even answer to a read. It was taken out, or put in again, or it is another
-    /// one: what comes next starts afresh.
-    pub fn gone(&mut self) {
-        self.failed = None;
+    /// The card failed when it was started or read. `silent`: nothing answered. Then it was taken
+    /// out, or put in again, or it is another one, and what comes next starts afresh. Any other
+    /// error, such as a card still busy with the write that failed, is of the same card, and the
+    /// pauses go on.
+    pub fn card_failed(&mut self, silent: bool) {
+        if silent {
+            self.failed = None;
+        }
     }
 
     /// Whether to ask the card now if it still answers. Nothing else would, during a pause.
@@ -387,7 +391,9 @@ mod tests {
         r.opened([2; 16]);
         assert!(!r.is_failing());
         r.failed(Write::Index, 0);
-        r.gone();
+        r.card_failed(false);
+        assert!(r.is_failing(), "busy, not gone");
+        r.card_failed(true);
         assert!(!r.is_failing());
     }
 
@@ -425,6 +431,8 @@ mod tests {
         app: bool,
         /// The card was put in again: it answers to nothing until the store is opened again.
         reseated: bool,
+        /// The card stays busy after a failed write, and the read after it times out.
+        busy: bool,
         /// Passes with the store open.
         open_passes: u32,
     }
@@ -443,6 +451,7 @@ mod tests {
                 app_losses: 0,
                 app,
                 reseated: false,
+                busy: false,
                 open_passes: 0,
             }
         }
@@ -472,7 +481,6 @@ mod tests {
                 self.open_passes += 1;
                 let app_waits = self.app && self.app_losses < 2;
                 if self.retry.look(self.now) && self.reseated {
-                    self.retry.gone();
                     return Err(());
                 }
                 if self.now < counted {
@@ -511,6 +519,10 @@ mod tests {
             while self.now < end {
                 // A lost card is looked for after 2 s.
                 if self.session(count_ms, end).is_err() {
+                    // The task reads a block to learn why.
+                    if self.reseated || self.busy {
+                        self.retry.card_failed(self.reseated);
+                    }
                     self.now += 2_000;
                     self.reseated = false;
                 }
@@ -551,6 +563,37 @@ mod tests {
         s.run(1_500, 10_000);
         assert_eq!(s.card, [1]);
         assert!(!s.retry.is_failing());
+    }
+
+    #[test]
+    fn the_pauses_grow_for_a_card_that_stays_busy() {
+        let mut s = Sim::new(true, false, false);
+        s.busy = true;
+        s.run(1_500, 3_600_000);
+        assert!(s.failed_at.len() <= 4 + 12, "{:?}", s.failed_at);
+        assert!(s.retry.is_failing());
+        // Pulled and put in again.
+        (s.busy, s.records_fail, s.commits_fail) = (false, false, false);
+        s.reseated = true;
+        s.run(1_500, 10_000);
+        assert_eq!(s.card, [1]);
+        assert!(!s.retry.is_failing());
+    }
+
+    #[test]
+    fn a_write_to_a_card_put_in_again_does_not_count() {
+        let mut s = Sim::new(true, false, false);
+        s.run(1_500, 400_000);
+        // It is put in just before the next try, which fails on it before anything looked.
+        s.now += u64::from(s.retry.wait_ms(s.now));
+        s.reseated = true;
+        let tries = s.failed_at.len();
+        s.run(0, 100);
+        assert_eq!(s.failed_at.len(), tries + 1);
+        assert!(!s.retry.is_failing());
+        (s.records_fail, s.commits_fail) = (false, false);
+        s.run(1_500, 5_000);
+        assert_eq!(s.card, [1]);
     }
 
     #[test]

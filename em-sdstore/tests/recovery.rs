@@ -617,9 +617,9 @@ fn a_record_that_arrived_with_an_error_is_known_after_the_next_open() {
 fn a_probe_asks_the_card_every_time() {
     let (card, c) = card_with(3);
     let (s, _) = open(&card, 1, 2, false, c, 16).unwrap();
-    assert_eq!(s.probe(), Ok(()));
+    assert!(s.probe().is_ok());
     card.faults.read_only.set(true);
-    assert_eq!(s.probe(), Ok(()), "it can be read");
+    assert!(s.probe().is_ok(), "it can be read");
     card.faults.dead.set(true);
-    assert_eq!(s.probe(), Err(SdError::Card));
+    assert!(s.probe().is_err());
 }

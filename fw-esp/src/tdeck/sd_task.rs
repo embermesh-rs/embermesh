@@ -58,8 +58,9 @@
 //!   until a pause is over that grows with each failure (`pure::sd_policy::WriteRetry`). The card
 //!   can be read meanwhile, records wait as for a lost card, and the state is `NotWritable` until a
 //!   write works. During a pause a block is read every 5 s: a card that was put in again does not
-//!   answer. That, or another card, ends the pauses. The saves of apps have their own limit, and
-//!   one that waits goes before the next try.
+//!   answer. That, or another card, ends the pauses; a card that answers with an error, or is still
+//!   busy, does not. The saves of apps have their own limit, and one that waits goes before the
+//!   next try.
 //!
 //! Every store call is blocking and bounded (a command and a few blocks, or one unit of
 //! background work); the task yields or sleeps between them, and the radio's interrupt executor
@@ -88,8 +89,8 @@ use em_age::{AgeWriter, CHUNK_SIZE, DEFAULT_WRITE_LOG_N};
 use em_app::ui_bridge::{HISTORY_CAP, SD, Snapshot, UI_BRIDGE};
 use em_app::{CryptoHwRng, MESH};
 use em_sdstore::{
-    BackupFile, Export, ExportMeta, LogRecord, OpenError, OpenReport, RecordKind, Retention,
-    SdCard, SdError, SdStore, SnapKind,
+    BackupFile, CardError, Export, ExportMeta, LogRecord, OpenError, OpenReport, RecordKind,
+    Retention, SdCard, SdError, SdStore, SnapKind,
 };
 use em_ui::model::{
     NotReadable, StorageCommand, StorageJob, StorageState, StorageStatus, UiNode as _,
@@ -614,11 +615,14 @@ impl Task {
                     }
                 }
                 Err((_, e)) => {
-                    self.retry.gone();
-                    if self.status.state == StorageState::NotWritable {
+                    self.retry.card_failed(e == CardError::NoCard);
+                    if self.status.state == StorageState::NotWritable && !self.retry.is_failing() {
                         self.set_state(StorageState::Lost);
                     }
-                    if self.status.state == StorageState::Lost {
+                    if matches!(
+                        self.status.state,
+                        StorageState::Lost | StorageState::NotWritable
+                    ) {
                         LOST_PROBE
                     } else {
                         if self.status.state != StorageState::NoCard {
@@ -683,10 +687,8 @@ impl Task {
             Err(e) => {
                 warn!("sd: open failed: {e}");
                 let nr = match e {
-                    OpenError::Card => {
-                        self.retry.gone();
-                        return End::Lost;
-                    }
+                    // Why is not known here. The next start tells whether the card is gone.
+                    OpenError::Card => return End::Lost,
                     OpenError::NotFat => NotReadable::NotFat,
                     OpenError::HeaderDamaged => NotReadable::HeaderDamaged,
                     OpenError::Fs | OpenError::NoFolder => NotReadable::CardError,
@@ -753,13 +755,19 @@ impl Task {
         );
     }
 
+    /// Reads a block, to learn whether the card is still the one that was started.
+    fn probe(&mut self, store: &Store) -> Result<(), SdError> {
+        store.probe().map_err(|e| {
+            self.retry.card_failed(e == CardError::NoCard);
+            SdError::Card
+        })
+    }
+
     fn fail(&mut self, store: &Store, e: SdError) -> End {
         warn!("sd: store error: {e}");
         if fatal(e) {
             // A write also fails on a card that was put in again.
-            if store.probe().is_err() {
-                self.retry.gone();
-            }
+            let _ = self.probe(store);
             End::Lost
         } else {
             self.set_state(StorageState::NotReadable(NotReadable::CardError));
@@ -1174,7 +1182,7 @@ impl Task {
             #[cfg(not(feature = "lua-apps"))]
             let app_waits = false;
             if self.retry.look(now_ms()) {
-                store.probe().inspect_err(|_| self.retry.gone())?;
+                self.probe(store)?;
             }
             let mut did = false;
             busy = false;

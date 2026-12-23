@@ -1826,16 +1826,17 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
 
     /// Whether the card still answers: reads one block, always from the card. One that was taken out
     /// and put back does not answer until it is initialised again.
-    pub fn probe(&self) -> Result<(), SdError> {
-        self.io
-            .vm
-            .device(|d| {
-                d.read(
-                    &mut [embedded_sdmmc::Block::new()],
-                    embedded_sdmmc::BlockIdx(0),
-                )
-            })
-            .map_err(|_| SdError::Card)
+    ///
+    /// # Errors
+    ///
+    /// The card's own error: a card that is still busy with a write is not one that is gone.
+    pub fn probe(&self) -> Result<(), D::Error> {
+        self.io.vm.device(|d| {
+            d.read(
+                &mut [embedded_sdmmc::Block::new()],
+                embedded_sdmmc::BlockIdx(0),
+            )
+        })
     }
 
     /// Starts a walk over up to `max` journal records, newest first, as committed (plus the
