@@ -99,9 +99,14 @@ struct Node {
 impl Node {
     /// USB, Bluetooth and TCP all connected.
     fn new() -> Box<Self> {
+        Self::with_v_contact(0)
+    }
+
+    /// [`new`](Self::new) with `v_contact_enabled` set to `v_contact`.
+    fn with_v_contact(v_contact: u8) -> Box<Self> {
         let b = BuildDefaults::default();
         let mut prefs = NodePrefs::companion(&b);
-        prefs.v_contact_enabled = 0;
+        prefs.v_contact_enabled = v_contact;
         prefs.ble_pin = PIN;
         let mut store = Store::new();
         block_on(CompanionStore::new(&mut store, b).save_prefs(&prefs)).expect("seed prefs");
@@ -454,6 +459,61 @@ fn a_busy_usb_app_does_not_keep_the_old_clients_dump_alive() {
         let tcp = codes(&n.got(App::Tcp));
         assert!(tcp.iter().all(|c| !dump.contains(c)), "{tcp:02x?}");
     }
+}
+
+/// A node with one message stored for the apps: the v-contact's answer to a command.
+fn with_message() -> Box<Node> {
+    let mut n = Node::with_v_contact(1);
+    n.send(App::Usb, &[CMD_GET_CONTACTS]);
+    let contacts = n.got(App::Usb);
+    let v = contacts
+        .iter()
+        .find(|f| f[0] == RESP_CODE_CONTACT)
+        .expect("the v-contact is listed");
+    let mut f = vec![CMD_SEND_TXT_MSG, 0, 0];
+    f.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+    f.extend_from_slice(&v[1..7]);
+    f.extend_from_slice(b"get name");
+    n.send(App::Usb, &f);
+    n.t += 1000;
+    n.step();
+    n.clear();
+    n
+}
+
+/// `app` asks for the next message; the answer it got.
+fn sync_next(n: &mut Node, app: App) -> Vec<u8> {
+    n.clear();
+    n.send(app, &[CMD_SYNC_NEXT_MESSAGE]);
+    n.got(app)
+        .into_iter()
+        .find(|f| f[0] < 0x80)
+        .expect("an answer")
+}
+
+#[test]
+fn a_new_tcp_client_gets_the_message_the_old_one_never_confirmed() {
+    let mut n = with_message();
+    let first = sync_next(&mut n, App::Tcp);
+    assert_ne!(first, [RESP_CODE_NO_MORE_MESSAGES]);
+    n.tcp.on_disconnect();
+    n.t += 20;
+    n.step();
+    n.tcp.on_connect();
+    assert_eq!(sync_next(&mut n, App::Tcp), first, "sent again");
+    // The new client's own request confirms it.
+    assert_eq!(sync_next(&mut n, App::Tcp), [RESP_CODE_NO_MORE_MESSAGES]);
+}
+
+#[test]
+fn usb_gets_the_message_a_bluetooth_app_left_with_unconfirmed() {
+    let mut n = with_message();
+    let first = sync_next(&mut n, App::Ble);
+    assert_ne!(first, [RESP_CODE_NO_MORE_MESSAGES]);
+    n.link.a.b.up = false;
+    n.link.a.b.events.push_back(LinkEvent::Disconnected);
+    assert_eq!(sync_next(&mut n, App::Usb), first, "sent again");
+    assert_eq!(sync_next(&mut n, App::Usb), [RESP_CODE_NO_MORE_MESSAGES]);
 }
 
 impl Node {

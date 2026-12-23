@@ -1099,6 +1099,8 @@ What differs from ZephCore:
   message confirms the one before, whichever app asks, as in ZephCore. But if the app that got it
   left, or another TCP client replaced it, before anyone asked again, the node sends that message
   again and does not delete it. ZephCore does so only when the last app has left.
+  A USB or Bluetooth app that left and came back counts as the same app until its `CMD_APP_START`,
+  which clears the pending confirmation, as in ZephCore.
 - **A push no app can take waits.** ZephCore drops a push for every app whose link is full. EmberMesh
   sends it to every app with room, and waits only while no connected app has room, so a lone app
   loses no push. An app that is short of room while another takes the push misses it, as in
