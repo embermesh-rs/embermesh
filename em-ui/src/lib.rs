@@ -16,6 +16,8 @@ mod app_page_tests;
 mod apps_tests;
 pub mod canvas;
 pub mod dirty;
+#[cfg(test)]
+mod files_tests;
 pub mod font;
 #[cfg(feature = "fontgen")]
 pub mod fontgen;

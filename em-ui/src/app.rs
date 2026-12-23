@@ -208,6 +208,7 @@ pub mod app_api;
 pub mod app_page;
 #[cfg(feature = "apps")]
 pub(crate) mod cards;
+mod files;
 pub mod fw;
 #[cfg(feature = "apps")]
 mod prompt;
@@ -299,6 +300,8 @@ pub struct Ui {
     pub(crate) fw: fw::Fw,
     pub(crate) storage: StorageStatus,
     pub(crate) storage_view: Option<StorageView>,
+    /// The Files page over the Storage section, while it is open.
+    pub(crate) files: Option<crate::screens::files::Files>,
     storage_back: Screen,
     pub(crate) pass: PassFlow,
     /// The page about an app that ended, while it is up.
@@ -525,6 +528,7 @@ impl Ui {
             fw: fw::Fw::default(),
             storage: StorageStatus::default(),
             storage_view: None,
+            files: None,
             storage_back: Screen::Home,
             pass: PassFlow::new(),
             #[cfg(any(test, feature = "apps"))]
@@ -566,6 +570,7 @@ impl Ui {
         if changed(|r| r.storage) {
             self.reload_storage(node);
         }
+        self.files_service(node);
         if changed(|r| r.contacts) {
             self.reload_contacts(node);
         }
@@ -1789,6 +1794,7 @@ impl Ui {
         self.quick = None;
         self.screen = Screen::Section(Section::Storage);
         self.storage_view = Some(StorageView::default());
+        self.files = None;
         self.dialog_pending = None;
         self.clamp_storage_sel();
     }
@@ -1796,6 +1802,7 @@ impl Ui {
     /// Leaves the Storage section for the screen it was opened from.
     fn leave_storage(&mut self) {
         self.storage_view = None;
+        self.files = None;
         self.screen = self.storage_back;
         if self.screen == Screen::Home {
             self.focus_tile(Section::Storage.index());
@@ -1837,6 +1844,7 @@ impl Ui {
         } else {
             match self.screen {
                 Screen::Home => {}
+                Screen::Section(Section::Storage) if self.files.is_some() => self.files_back(),
                 Screen::Section(Section::Storage) => self.leave_storage(),
                 Screen::Section(Section::Settings) if self.settings_page.is_some() => {
                     self.close_settings_page()
@@ -1894,6 +1902,10 @@ impl Ui {
     }
 
     fn storage_input(&mut self, ev: InputEvent, node: &mut dyn UiNode) {
+        if self.files.is_some() {
+            self.files_input(ev, node);
+            return;
+        }
         let Some(view) = self.storage_view else {
             return;
         };
@@ -1954,6 +1966,7 @@ impl Ui {
                 let on = !self.storage.overflow;
                 self.storage_cmd(node, StorageCommand::SetOverflow(on));
             }
+            RowAction::Browse => self.files_open_root(node),
             RowAction::DeleteOld => {
                 let kind = DialogKind::DeleteOld {
                     count: self.storage.other_ids,
@@ -2032,6 +2045,7 @@ impl Ui {
             }
             if s == Section::Storage {
                 self.storage_view = None;
+                self.files = None;
             }
             if s == Section::Apps {
                 self.apps.open = None;
