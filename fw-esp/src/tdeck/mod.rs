@@ -16,8 +16,13 @@
 // Lua apps (`lua-apps`), their screen, and the test apps on the console (bench only).
 #[cfg(feature = "lua-bench")]
 pub mod app_bench;
+// The apps on the card: the storage task's side, and the list and the approvals for the UI.
+#[cfg(feature = "lua-apps")]
+pub mod app_card;
 #[cfg(feature = "lua-apps")]
 pub mod app_screen;
+#[cfg(feature = "lua-apps")]
+pub mod app_shelf;
 #[cfg(feature = "lua-apps")]
 pub mod apps;
 pub mod backlight;

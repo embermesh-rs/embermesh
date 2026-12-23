@@ -378,14 +378,27 @@ mod normal {
             } else {
                 panel.left(now_ms()).map_or(wait_ms, |ms| wait_ms.min(ms))
             };
+            #[cfg(feature = "lua-apps")]
+            let wait_ms = wait_ms.min(node.port.apps.wait_ms().unwrap_or(IDLE_MS));
             let timer = Timer::after_millis(u64::from(wait_ms));
             #[cfg(feature = "lua-apps")]
-            let timer = select(timer, super::super::apps::wake());
+            let timer = select(
+                timer,
+                select(super::super::apps::wake(), super::super::app_shelf::wake()),
+            );
             if !repaint {
                 match select3(INPUT.receive(), UI_BRIDGE.changed(), timer).await {
                     Either3::First(ev) => take_input(ui, node, ev),
-                    Either3::Second(()) => sync_or_tick(ui, node, &UI_BRIDGE, now_ms()),
+                    Either3::Second(()) => {
+                        // The state of the card comes this way.
+                        #[cfg(feature = "lua-apps")]
+                        node.port.apps.poll();
+                        sync_or_tick(ui, node, &UI_BRIDGE, now_ms());
+                    }
                     Either3::Third(_) => {
+                        // The UI reads the apps on the card in every turn.
+                        #[cfg(feature = "lua-apps")]
+                        node.port.apps.poll();
                         ui.tick(node, now_ms());
                         // Reads the update view (and so runs the controller's timeout).
                         if polling {

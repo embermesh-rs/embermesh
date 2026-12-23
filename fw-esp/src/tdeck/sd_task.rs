@@ -104,7 +104,7 @@ use crate::chip::shared_spi::SdPort;
 use crate::pure::sd_policy::{self, CtrTable, FILE_MAX};
 
 type Card = SdCard<SdPort>;
-type Store = SdStore<Card, SdRng>;
+pub(super) type Store = SdStore<Card, SdRng>;
 
 /// How often a lost card is probed again.
 const LOST_PROBE: Duration = Duration::from_secs(2);
@@ -460,6 +460,12 @@ pub fn bench(b: Bench) -> bool {
 
 /// Wakes the ready loop for a halt or a bench request.
 static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Has the ready loop look at the requests of the apps ([`super::app_card`]).
+#[cfg(feature = "lua-apps")]
+pub(super) fn nudge() {
+    WAKE.signal(());
+}
 
 // --- the task ----------------------------------------------------------------------------------
 
@@ -947,10 +953,16 @@ impl Task {
         let mut busy = false;
         // How long the last pass worked, for the pause after it.
         let mut worked = Duration::from_ticks(0);
+        // Answers every request that waits when this function ends, however it does.
+        #[cfg(feature = "lua-apps")]
+        let mut apps = super::app_card::Runner::new(self.card_id);
         loop {
             // A halt beats everything, checked at the top of every pass (busy or not).
             if HALT.try_take().is_some() {
+                #[cfg(not(feature = "lua-apps"))]
                 return self.halt(store).await;
+                #[cfg(feature = "lua-apps")]
+                return self.halt(store, apps).await;
             }
             // Until the free space is known only records that fit in place are written (anything
             // else starts the count over). Commands and other records wait for it, so it hurries
@@ -960,11 +972,20 @@ impl Task {
                 if self.flush(store, false)? {
                     self.refresh(store)?;
                 }
+                let worked = t0.elapsed();
+                #[cfg(feature = "lua-apps")]
+                let worked = worked + app_step(&mut apps, store, false).await?;
                 match sd_policy::count_pause_us(
-                    t0.elapsed().as_micros(),
+                    worked.as_micros(),
                     crate::chip::shared_spi::display_idle_ms(),
                     sd_policy::count_awaited(
-                        SD.command_waiting(),
+                        {
+                            let waits = SD.command_waiting();
+                            // An app's data is written only after the count, too.
+                            #[cfg(feature = "lua-apps")]
+                            let waits = waits || apps.count_awaited();
+                            waits
+                        },
                         self.records_waiting(),
                         store.append_in_place(),
                     ),
@@ -1000,7 +1021,20 @@ impl Task {
                 continue;
             }
             while let Some(c) = SD.take_command() {
+                #[cfg(feature = "lua-apps")]
+                let long = matches!(
+                    c,
+                    StorageCommand::Backup { .. } | StorageCommand::DeleteOtherIds
+                );
+                #[cfg(feature = "lua-apps")]
+                if long {
+                    apps.begin_work(store).await?;
+                }
                 self.command(store, c).await?;
+                #[cfg(feature = "lua-apps")]
+                if long {
+                    apps.end_work();
+                }
                 if HALT.signaled() {
                     break;
                 }
@@ -1030,18 +1064,31 @@ impl Task {
                 self.refresh(store)?;
             }
             worked = t0.elapsed();
+            #[cfg(feature = "lua-apps")]
+            {
+                worked += app_step(&mut apps, store, true).await?;
+                busy |= apps.has_work(true);
+            }
         }
     }
 
     /// The halt: the journal first (append everything waiting, commit), then the last snapshot
     /// the mesh loop produced, within [`HALT_SNAPSHOT_MS`]. Reports done and then waits for the
     /// reset.
-    async fn halt(&mut self, store: &mut Store) -> Result<core::convert::Infallible, SdError> {
+    async fn halt(
+        &mut self,
+        store: &mut Store,
+        #[cfg(feature = "lua-apps")] apps: super::app_card::Runner,
+    ) -> Result<core::convert::Infallible, SdError> {
         let t0 = Instant::now();
         match self.halt_writes(store, t0).await {
             Ok(()) => info!("sd: halt work done in {} ms", t0.elapsed().as_millis()),
             Err(e) => warn!("sd: halt work failed: {e}"),
         }
+        // What an app has saved last, in the time that is left.
+        #[cfg(feature = "lua-apps")]
+        apps.halt(store, t0 + Duration::from_millis(HALT_SNAPSHOT_MS))
+            .await;
         STORE_OPEN.store(false, Ordering::Release);
         HALT_DONE.store(true, Ordering::Release);
         loop {
@@ -1421,6 +1468,23 @@ impl Task {
         out.clear();
         Ok(true)
     }
+}
+
+/// One step for the apps on the card, if something waits. The other tasks run before it, so that it
+/// does not add to the step of the storage task's own work. Returns how long it took.
+#[cfg(feature = "lua-apps")]
+async fn app_step(
+    apps: &mut super::app_card::Runner,
+    store: &mut Store,
+    counted: bool,
+) -> Result<Duration, SdError> {
+    if !apps.has_work(counted) {
+        return Ok(Duration::from_ticks(0));
+    }
+    embassy_futures::yield_now().await;
+    let t0 = Instant::now();
+    apps.step(store, counted)?;
+    Ok(t0.elapsed())
 }
 
 /// Opens the store on `card` with this task's RNG.

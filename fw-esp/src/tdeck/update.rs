@@ -42,6 +42,9 @@ pub struct TdeckUpdate {
     confirmed: Cell<bool>,
     /// When the confirmation was last read (ms since boot).
     confirm_read_ms: Cell<Option<u64>>,
+    /// The apps on the card, which the UI reads through the same node.
+    #[cfg(feature = "lua-apps")]
+    pub(super) apps: super::app_shelf::CardApps,
 }
 
 impl core::fmt::Debug for TdeckUpdate {
@@ -63,6 +66,8 @@ impl TdeckUpdate {
             revs: RefCell::new(Revs::new()),
             confirmed: Cell::new(false),
             confirm_read_ms: Cell::new(None),
+            #[cfg(feature = "lua-apps")]
+            apps: super::app_shelf::CardApps::default(),
         }
     }
 
@@ -165,6 +170,16 @@ impl UpdatePort for TdeckUpdate {
     fn cmd(&mut self, c: UpdateCmd) -> Result<(), UpdateErr> {
         let mut ctl = self.ctl().ok_or(UpdateErr::Unavailable)?;
         ui_view::run(&mut ctl, c)
+    }
+
+    #[cfg(feature = "lua-apps")]
+    fn apps(&self) -> Option<&dyn em_ui::update_node::AppPort> {
+        Some(&self.apps)
+    }
+
+    #[cfg(feature = "lua-apps")]
+    fn apps_mut(&mut self) -> Option<&mut dyn em_ui::update_node::AppPort> {
+        Some(&mut self.apps)
     }
 }
 
