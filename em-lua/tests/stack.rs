@@ -7,8 +7,8 @@
 use std::hint::black_box;
 
 use em_lua::gfx::{Changed, Region};
-use em_lua::host::{Host, PresentErr, Wait};
-use em_lua::vm::{App, End, Source, StackLimits, StopFlag};
+use em_lua::host::{Host, PresentErr, REQUEST_MAX, Reply, Stopped, Wait};
+use em_lua::vm::{App, End, Mailbox, Source, StackLimits, StopFlag};
 
 /// Bytes of stack above the soft limit, as on a small device.
 const ABOVE: usize = 20 * 1024;
@@ -17,7 +17,15 @@ const BELOW: usize = 64 * 1024;
 /// No byte pattern a program is likely to write all over the place.
 const PAINT: u8 = 0xA7;
 
-struct Quiet;
+/// The reply to every call: an array of two arrays, each with an array of maps, which is as deep as
+/// it goes. (`contacts.list` returns two values.)
+const REPLY: &[u8] = &[
+    5, 2, 0, 5, 1, 0, 5, 1, 0, 6, 1, 1, b'k', 4, 1, 0, b'v', 5, 1, 0, 5, 1, 0, 6, 1, 1, b'k', 3, 1,
+    0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Its field is the mailbox's memory.
+struct Quiet(std::ptr::NonNull<u8>);
 
 impl Host for Quiet {
     fn now_ms(&self) -> u64 {
@@ -32,6 +40,17 @@ impl Host for Quiet {
     }
     fn present(&mut self, _: &[u8], _: bool, _: &Changed) -> Result<u32, PresentErr> {
         Err(PresentErr::Screen)
+    }
+    fn call(&mut self, op: u16, len: usize) -> Result<Reply, Stopped> {
+        // SAFETY: the memory `measure` gave the app as its mailbox. The call is open, on this thread.
+        let (_, reply) = unsafe { Mailbox::sides(self.0, len) };
+        reply[..REPLY.len()].copy_from_slice(REPLY);
+        // The operation chooses a refusal: `node.info` is one the app may not use.
+        let status = u8::from(op == 0x0401);
+        Ok(Reply {
+            status,
+            len: REPLY.len(),
+        })
     }
 }
 
@@ -71,7 +90,20 @@ fn measure(app: App, above: usize) -> (End, usize) {
         soft,
         hard: soft - 2048,
     };
-    let end = app.run(&mut Quiet, None, limits, &StopFlag::new(), None);
+    let mut memory = vec![0u8; REQUEST_MAX + em_lua::host::REPLY_MAX].into_boxed_slice();
+    let at = std::ptr::NonNull::from(&mut *memory).cast();
+    // SAFETY: that many zeroed bytes, which only the app and `Quiet::call` use, and which are freed
+    // after the app has ended.
+    let mailbox = unsafe { Mailbox::new(at) };
+    let end = app.run(
+        &mut Quiet(at),
+        None,
+        Some(mailbox),
+        limits,
+        &StopFlag::new(),
+        None,
+    );
+    drop(memory);
     let clean = bytes()
         // SAFETY: the same; every byte was written.
         .take_while(|p| unsafe { p.read_volatile() } == PAINT)
@@ -94,7 +126,7 @@ fn leaf(call: &str) -> usize {
                    local f = start
                    start = function() table.sort({{1, 2}}, function() f() return false end) end
                  end
-                 start()"
+                 start() ui.close()"
             );
             let (end, used) = used_below(&src, ABOVE);
             assert_eq!(end, End::Finished, "{call}");
@@ -130,6 +162,18 @@ fn leaf_functions_stay_within_the_margin() {
         "return timer.after(-1, 2)",
         "return coroutine.wrap(leaf)()",
         "return require('none')",
+        // Calls to the firmware: the deepest value there and back, the errors at the deepest place,
+        // and the page, whose items are read by a function of their own.
+        "return contacts.list({{{k = 'v'}}})",
+        "return store.get({{{{}}}})",
+        "return store.get({{k = {1.5}}})",
+        "return store.get({{k = {print}}})",
+        "return node.info()",
+        "return messages.since()",
+        "return ui.page{items = {ui.list{items = {'a', 'b'}, on_pick = print}}, back = print}",
+        "return ui.page{items = {ui.list{items = {{}}}}}",
+        "return ui.dialog{text = 'a', buttons = {'b'}, on_pick = print}",
+        "return send.ask{chat = 'a', text = 'b', done = print}",
     ] {
         let used = leaf(call);
         println!("{used:6} bytes: {call}");

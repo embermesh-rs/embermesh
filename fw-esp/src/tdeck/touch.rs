@@ -286,7 +286,7 @@ pub async fn emit(ev: TouchEvent) {
         phase,
     };
     if ev.phase == Phase::Move {
-        if input::INPUT.try_send(msg).is_err() {
+        if !input::queue(msg) {
             debug!("touch: queue full, move dropped");
         }
         return;
@@ -297,5 +297,8 @@ pub async fn emit(ev: TouchEvent) {
     );
     if wait.await.is_err() {
         info!("touch: queue full, {:?} dropped", ev.phase);
+    } else {
+        #[cfg(feature = "lua-apps")]
+        input::made();
     }
 }

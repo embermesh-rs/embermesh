@@ -12,7 +12,9 @@ release-manifest.py over what it collected, and checks that
   - every listed file exists: directly in dist, or as a member of the tools bundle;
   - the manifest and SHA256SUMS cover the same files;
   - with --boards (the output of `cargo xtask list --json`), check-release-boards.py accepts the
-    collected files, as the release workflow runs it: only released and untested boards.
+    collected files, as the release workflow runs it: only released and untested boards; and
+    release-notes.sh names Lua's licence file.
+  - Lua's licence is published unchanged, on its own and in the tools bundle.
 A file that collect-assets.sh starts to publish, or that the manifest table starts to list, without
 the other side changing makes this fail. Standard library only; no key, no network.
 """
@@ -36,6 +38,7 @@ NOT_LISTED = ["*.elf", "embermesh-nrf54-tools-*.tar.gz", f"embermesh-tools-{TAG}
 ROLES = ["repeater", "companion", "room_server", "sensor", "kiss"]
 LOCK = os.path.join(HERE, "..", "otafix.lock")
 GDFU_LOCK = os.path.join(HERE, "..", "gdfu.lock")
+LUA_LICENSE = os.path.join(HERE, "..", "..", "vendor", "lua", "LICENSE")
 SD_REQ = {"S140 6.1.1": 0x00B6, "S140 7.3.0": 0x0123}
 
 
@@ -117,6 +120,20 @@ def stub_inputs(root):
     return out, tools, esp, maint, emweb, otafix, gdfu
 
 
+def release_notes(root, boards):
+    """What release-notes.sh prints for the tag, in a throwaway repository that has it."""
+    repo = os.path.join(root, "notes")
+    # No configuration of the user's or the system's: it could ask to sign.
+    env = {"PATH": os.environ.get("PATH", ""), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    for name in ("AUTHOR", "COMMITTER"):
+        env[f"GIT_{name}_NAME"], env[f"GIT_{name}_EMAIL"] = "test", "test@example.invalid"
+    for args in (["init", "-q", repo], ["-C", repo, "commit", "-q", "--allow-empty", "-m", "test: x"],
+                 ["-C", repo, "tag", TAG]):
+        subprocess.run(["git", *args], env=env, check=True)
+    return subprocess.run(["bash", "--noprofile", "--norc", os.path.join(HERE, "release-notes.sh"), TAG,
+                           os.path.abspath(boards)], cwd=repo, env=env, capture_output=True, text=True, check=True).stdout
+
+
 def main():
     ap = argparse.ArgumentParser(description="Pin release-manifest.py to collect-assets.sh.")
     ap.add_argument("--boards", help="the output of `cargo xtask list --json`, for check-release-boards.py")
@@ -139,6 +156,10 @@ def main():
                            for d, _, names in os.walk(dist) for n in names)
         with tarfile.open(os.path.join(dist, f"embermesh-tools-{TAG}.tar.gz")) as t:
             members = {m.name for m in t.getmembers()}
+            bundled = t.extractfile("tools/LICENSE-lua.txt").read()
+        with open(LUA_LICENSE, "rb") as f, open(os.path.join(dist, "LICENSE-lua.txt"), "rb") as g:
+            if not f.read() == g.read() == bundled:
+                failures.append("LICENSE-lua.txt is not vendor/lua/LICENSE")
 
         for c in collected:
             if c not in listed and not any(fnmatch.fnmatchcase(c, p) for p in NOT_LISTED):
@@ -166,6 +187,8 @@ def main():
                                 args.boards, dist, TAG], capture_output=True, text=True, check=False)
             if r.returncode != 0:
                 failures.append(f"check-release-boards.py refused the collected files:\n{r.stdout}{r.stderr}")
+            if "`LICENSE-lua.txt`" not in release_notes(root, args.boards):
+                failures.append("release-notes.sh does not name LICENSE-lua.txt")
         else:
             print("no --boards: check-release-boards.py was not run over the collected files")
 

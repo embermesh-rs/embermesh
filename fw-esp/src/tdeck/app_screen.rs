@@ -1,33 +1,66 @@
-//! A running app and the screen: the part of the UI task that opens an app, shows its pictures,
-//! hands it the input, and closes it.
+//! A running app and the screen: the part of the UI task that opens an app, shows its pictures and
+//! pages, answers its calls, hands it the input, and closes it.
 //!
 //! An app has the screen from its opening to its end, and [`turn`] does not return before. Until
-//! the app has shown its first picture the UI draws a page with its name; the UI itself is covered,
-//! but goes on reading the node and keeps the screen's timeout ([`em_ui::app::app_page`]). Input
-//! goes to the app only while the user sees its picture ([`crate::pure::app_view`]).
+//! the app has shown something the UI draws a page with its name; the UI itself is covered, but goes
+//! on reading the node and keeps the screen's timeout ([`em_ui::app::app_page`]). Then the user sees
+//! either the app's picture, or a page that the app describes and the firmware draws under its own
+//! bar ([`AppUi`]). Input goes to the app or its page only while the user sees that
+//! ([`crate::pure::app_view`]).
 //!
-//! Every turn first asks whether the app has to be closed, and only then does something for it. So
-//! an app that shows pictures or prints without pause cannot put off its own end.
+//! An app that may take the whole screen shows nothing before the notice about it was up for a moment
+//! ([`Ui::app_notice_over`]).
+//!
+//! Every turn first asks whether the app has to be closed, and only then does something for it: at most
+//! one picture is shown and one call served. So an app that shows pictures, prints or asks without
+//! pause cannot put off its own end, nor hold up the other tasks for longer than one of these takes.
+//!
+//! # Asking to send
+//!
+//! An app sends nothing itself. When it asks to, it is held back from the answer to its call on
+//! ([`apps::pause`]), and the UI's page asks the user ([`em_ui::app::prompt`]). That page covers all of
+//! the app and has all input but the hold of the trackball. Before each input it is asked again
+//! whether the app has to be closed, so nothing can be confirmed for an app that is over. When the app
+//! is closed the page goes, and nothing is sent that the user has not confirmed.
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
 
 use em_app::ui_bridge::UI_BRIDGE;
+use em_appkit::cfg::{AppId, Perms};
 use em_lua::gfx::Region;
 use em_lua::host::Event;
-use em_lua::vm::{End, LoadErr};
-use em_ui::app::app_page::AppEnd;
-use em_ui::{DirtyList, InputEvent, Ui};
-use embassy_futures::select::{Either4, select4};
-use embassy_time::Timer;
+use em_lua::vm::{End, LoadErr, Permissions};
+use em_ui::app::app_api::DataState;
+use em_ui::app::app_page::{AppEnd, EndCause};
+use em_ui::paint::{self, Cell, Paint};
+use em_ui::screens::appui::{AppUi, Outcome};
+use em_ui::screens::sendpage::SendDraft;
+use em_ui::update_node::WithUpdate;
+use em_ui::{Canvas, DirtyList, InputEvent, Key, Rect, StripPlan, Ui};
+use embassy_futures::select::{Either4, select, select4};
+use embassy_time::{Instant, Timer};
 use esp_hal::dma::DmaTxBuf;
 use log::{info, warn};
 
-use super::apps::{self, Closed, OpenErr, Request, Session, Why};
+use super::app_card;
+use super::app_shelf::{SERVED, Tasks};
+use super::app_times::{self, What};
+use super::apps::{self, Closed, OpenErr, OpenRequest, Request, Session, Why};
 use super::backlight::Backlight;
-use super::input::INPUT;
+use super::input::{INPUT, waits_since_ms};
 use super::st7789::St7789;
-use super::ui_task::{Node, Pace, now_ms, paint, sync_or_tick, update_poll};
+use super::ui_task::{Node, now_ms, sync_or_tick, update_poll};
 use crate::chip::shared_spi::{STRIP_PIXELS, Window};
-use crate::pure::app_events::{Input, plain_name};
-use crate::pure::app_view::{Retry, Step, Turned, View};
+use crate::pure::app_call::Call;
+use crate::pure::app_events::{Input, is_late, plain_name};
+use crate::pure::app_run::{Mail, Running, Saved};
+use crate::pure::app_shelf::{StartApp, StartData};
+use crate::pure::app_view::{Retry, Step, Turned, View, Widgets, uncovers};
 use crate::pure::tdeck_power::is_dark_touch;
 
 /// How often the UI task looks after a running app, at the least, ms.
@@ -39,10 +72,31 @@ const DARK_MS: u64 = 20;
 /// How often the update flow is read while it wants to be, ms (as the UI loop does).
 const UPDATE_POLL_MS: u32 = 1_000;
 
-/// Opens the app that was asked for, if any, and gives it the screen until it is closed. Returns
-/// the strip buffer and what came of it. `light` is pending while the panel is awake but does not
-/// show its memory; the UI then has to light it, before and after an app.
-pub async fn turn(
+/// The app that was asked for, if any, as a future that opens it, gives it the screen until it is
+/// closed, and returns the strip buffer and what came of it. Without one the strip buffer comes back at
+/// once. `light` is pending while the panel is awake but does not show its memory; the UI then has to
+/// light it, before and after an app.
+///
+/// The future is about 5 KiB, and in the UI task it would take that much internal memory for good. It
+/// is on the heap, whose first region is the PSRAM, and only while there is an app. No DMA reaches it:
+/// the panel's commands and pixels go through internal buffers.
+pub fn turn<'a>(
+    lcd: &'a mut St7789,
+    ui: &'a mut Ui,
+    node: &'a mut Node,
+    strips: DmaTxBuf,
+    backlight: &'a mut Backlight,
+    light: &'a mut Retry,
+) -> Result<Pin<Box<impl Future<Output = (DmaTxBuf, Turned)> + use<'a>>>, DmaTxBuf> {
+    match take_app(node) {
+        Some(app) => Ok(Box::pin(run(app, lcd, ui, node, strips, backlight, light))),
+        None => Err(strips),
+    }
+}
+
+/// See [`turn`].
+async fn run(
+    app: Opening,
     lcd: &mut St7789,
     ui: &mut Ui,
     node: &mut Node,
@@ -50,33 +104,51 @@ pub async fn turn(
     backlight: &mut Backlight,
     light: &mut Retry,
 ) -> (DmaTxBuf, Turned) {
-    #[cfg(feature = "lua-bench")]
-    super::app_bench::turn().await;
-    let Some(request) = apps::take_open() else {
-        return (strips, Turned::Nothing);
-    };
-    let name: heapless::String<32> = plain_name(&request.name);
-    if !ui.app_may_open() {
-        info!("apps: \"{name}\" did not open: the user enters something");
+    let label = app.request.label;
+    let name = shown_name(&app.request.name);
+    // The PIN of a pairing is looked up in the settings.
+    if !ui.app_may_open() || pairing() {
+        info!("apps: \"{label}\" did not open: the user is at something else");
+        node.port.apps.not_begun();
         ui.app_put_off(now_ms());
         return (strips, Turned::NotOpened);
     }
-    let mut session = match Session::open(request) {
+    let fullscreen = app.request.permissions.fullscreen;
+    #[cfg(feature = "lua-bench")]
+    let from_card = app.request.from_card;
+    let session = match Session::open(app.request).await {
         Ok(session) => session,
         Err(e) => {
-            info!("apps: \"{name}\" did not open: {e:?}");
+            info!("apps: \"{label}\" did not open: {e:?}");
+            node.port.apps.not_begun();
             ui.app_ended(&name, AppEnd::NotOpened(refusal(e)), now_ms());
             return (strips, Turned::NotOpened);
         }
     };
-    info!("apps: \"{name}\" opened");
-    ui.app_started(&name, now_ms());
-    let why;
-    (strips, why) = screen(&mut session, lcd, ui, node, strips, backlight, light).await;
-    let closed = session.close(why).await;
+    info!("apps: \"{label}\" opened");
+    node.port.apps.began(app.run);
     #[cfg(feature = "lua-bench")]
-    super::app_bench::note(&closed);
+    app_times::reset();
+    ui.app_started_with(&name, fullscreen, now_ms());
+    if app.older_data {
+        ui.app_data_damaged(now_ms());
+    }
+    let mut app = App {
+        session,
+        pages: Pages::new(&name, fullscreen),
+        name: name.clone(),
+    };
+    let why;
+    (strips, why) = screen(&mut app, lcd, ui, node, strips, backlight, light).await;
+    // Before anything waits: the last changes are saved, no call is answered any more, and nothing can
+    // be confirmed for the app.
+    node.port.apps.ended();
+    ui.prompt_drop();
+    let closed = app.session.close(why).await;
+    #[cfg(feature = "lua-bench")]
+    super::app_bench::note(&closed, from_card);
     ui.app_ended(&name, end_page(why, &closed), now_ms());
+    node.port.apps.poll();
     sync_or_tick(ui, node, &UI_BRIDGE, now_ms());
     // One that came while this app had the screen must not open now, unexpectedly.
     if apps::take_open().is_some() {
@@ -85,11 +157,97 @@ pub async fn turn(
     (strips, Turned::Closed)
 }
 
+/// The app's name on the firmware's pages. In an image that cannot transmit it says that too, so that
+/// nobody takes a message for sent there.
+fn shown_name(name: &str) -> heapless::String<32> {
+    if em_radio::TX_LOCKED {
+        let mut out = heapless::String::new();
+        // What does not fit is cut off.
+        let _ = out.push_str("TX off - ");
+        for c in plain_name::<32>(name).chars() {
+            let _ = out.push(c);
+        }
+        out
+    } else {
+        plain_name(name)
+    }
+}
+
+/// An app that is to open.
+struct Opening {
+    request: OpenRequest,
+    run: Running,
+    /// Some of its saved data was damaged, and it goes on from an older copy.
+    older_data: bool,
+}
+
+/// The app that is to open, if any: one from the card, or one that was asked for with [`apps::open`].
+fn take_app(node: &mut Node) -> Option<Opening> {
+    if let Some(app) = node.port.apps.take_start() {
+        return Some(from_card(app));
+    }
+    // Not over the last app's saving, as with one from the card.
+    if node.port.apps.running().is_some() {
+        return None;
+    }
+    let request = apps::take_open()?;
+    let perms = if request.permissions.fullscreen {
+        SERVED
+    } else {
+        Perms::NONE
+    };
+    Some(Opening {
+        // It has no folder on the card, and nothing saved.
+        run: Running::new(AppId::new(b"BUILT-IN")?, perms, None, app_card::losses()),
+        request,
+        older_data: false,
+    })
+}
+
+fn from_card(app: StartApp) -> Opening {
+    let StartApp {
+        package,
+        perms,
+        data,
+        store,
+    } = app;
+    let cfg = package.cfg();
+    let (data, older_data) = match data {
+        StartData::Table { data, older } => (DataState::loaded(data.map(|d| d.0)), older),
+        StartData::Damaged => (DataState::Damaged, false),
+    };
+    let saved = Some(Saved { data, store });
+    let run = Running::new(cfg.id, perms, saved, app_card::losses());
+    let request = OpenRequest {
+        // An app's name is shorter than that.
+        name: heapless::String::try_from(cfg.name.as_str()).unwrap_or_default(),
+        label: "an app from the card",
+        from_card: true,
+        block_kib: cfg.memory_kib,
+        permissions: Permissions {
+            fullscreen: perms.has(Perms::FULLSCREEN),
+        },
+        files: package.into_sources(),
+    };
+    Opening {
+        request,
+        run,
+        older_data,
+    }
+}
+
+/// A phone is being paired: the user may need the PIN from the settings.
+fn pairing() -> bool {
+    crate::BLE.pairing_active(now_ms())
+}
+
 /// What the user reads about an app that did not open.
 fn refusal(e: OpenErr) -> &'static str {
     match e {
         OpenErr::WifiOn => "Apps cannot run while the WiFi is on. Turn the WiFi off first.",
-        OpenErr::NoMemory => "There is not enough free memory now.",
+        OpenErr::NoMemory => {
+            "There is not enough free memory now. Restart the T-Deck and try again."
+        }
         OpenErr::Load(LoadErr::NoMain) => "It has no main.lua.",
         OpenErr::Load(LoadErr::TooBig) => "It is too big.",
         OpenErr::Load(LoadErr::BadName) => "One of its files has a name that cannot be used.",
@@ -98,20 +256,89 @@ fn refusal(e: OpenErr) -> &'static str {
 
 /// What the user reads about an app that is closed.
 fn end_page(why: Why, closed: &Closed) -> AppEnd<'_> {
-    match (why, &closed.end) {
-        (Why::Ended, Some(End::Error(text))) => AppEnd::Error(text),
-        (Why::Ended, Some(End::NoMemory)) => AppEnd::Ended("It needed more memory than it has."),
-        (Why::TimeLimit, _) => AppEnd::Ended("It was busy for too long."),
-        (Why::Wifi, _) => AppEnd::Ended("The WiFi was turned on. Apps cannot run while it is on."),
-        (Why::Ui, _) => AppEnd::Ended("The device had something to show that could not wait."),
+    AppEnd::Cause(match (why, &closed.end) {
+        (Why::Ended, Some(End::Error(text))) => return AppEnd::Error(text),
+        (Why::Ended, Some(End::NoMemory)) => EndCause::NoMemory,
+        (Why::TimeLimit, _) => EndCause::TooLong,
+        (Why::Wifi, _) => EndCause::WifiOn,
+        (Why::Ui, _) => EndCause::NeededScreen,
+        (Why::Pairing, _) => EndCause::Pairing,
         // Its own end, or the user's wish.
-        (Why::Ended | Why::Held, _) => AppEnd::Quiet,
+        (Why::Ended | Why::Held, _) => return AppEnd::Quiet,
+    })
+}
+
+/// The app that has the screen.
+struct App {
+    session: Session,
+    pages: Pages,
+    /// Its name on the firmware's pages.
+    name: heapless::String<32>,
+}
+
+/// The app's page and dialog, and what of them is painted.
+struct Pages {
+    ui: AppUi,
+    /// They may be shown: the notice about a full-screen app is over.
+    open: bool,
+    /// `open` has changed since they were painted.
+    opened: bool,
+    /// What was painted.
+    cells: Vec<Cell>,
+    /// The message the user is to be asked about, until the page for that opens.
+    draft: Option<SendDraft>,
+    /// That page is up: nothing of the app is shown.
+    covered: bool,
+}
+
+impl Pages {
+    fn new(name: &str, fullscreen: bool) -> Self {
+        Self {
+            ui: AppUi::new(name, fullscreen),
+            open: false,
+            opened: false,
+            cells: Vec::new(),
+            draft: None,
+            covered: false,
+        }
+    }
+
+    /// Whether something may look different than when this was last asked.
+    fn take_redraw(&mut self) -> bool {
+        self.ui.take_redraw() | core::mem::take(&mut self.opened)
+    }
+
+    /// What of it is to be on the screen.
+    fn widgets(&self) -> Widgets {
+        if !self.open || self.covered {
+            Widgets::None
+        } else if self.ui.has_page() {
+            Widgets::Page
+        } else if self.ui.has_dialog() {
+            Widgets::Dialog
+        } else {
+            Widgets::None
+        }
+    }
+
+    /// Paints it, over whatever is there.
+    fn paint(&self, p: &mut Paint<'_, '_>) {
+        if self.open && !self.covered {
+            self.ui.paint(p);
+        }
+    }
+
+    /// The cells it consists of now, and those before.
+    fn renew(&mut self) -> Vec<Cell> {
+        let mut new = Vec::with_capacity(self.cells.len() + 4);
+        self.paint(&mut Paint::Collect(&mut new));
+        core::mem::replace(&mut self.cells, new)
     }
 }
 
 /// Gives the app the screen until it has to be closed. Returns the strip buffer and why.
 async fn screen(
-    app: &mut Session,
+    app: &mut App,
     lcd: &mut St7789,
     ui: &mut Ui,
     node: &mut Node,
@@ -119,17 +346,20 @@ async fn screen(
     backlight: &mut Backlight,
     light: &mut Retry,
 ) -> (DmaTxBuf, Why) {
+    let App {
+        session: app,
+        pages,
+        name,
+    } = app;
     // Meant for what was on the screen before.
     discard_input();
     let mut input = Input::default();
     let mut view = View::new(ui.screen_on() && !lcd.is_asleep() && !light.pending());
+    let mut call = None;
     let (mut drained, mut polled) = (now_ms(), now_ms());
     loop {
         // Before anything is done for the app.
-        let why = app
-            .over()
-            .or_else(|| ui.app_must_yield().then_some(Why::Ui));
-        if let Some(why) = why {
+        if let Some(why) = must_close(app, ui) {
             // An unlit panel is lit when the UI is on it.
             *light = if view.is_lit() || lcd.is_asleep() {
                 Retry::default()
@@ -138,30 +368,37 @@ async fn screen(
             };
             return (strips, why);
         }
-        strips = follow(&mut view, &mut input, lcd, ui, strips, backlight).await;
-        // Drawn while the app's page is up; everything is drawn again when the app is closed.
-        let dirty = ui.take_dirty();
-        if view.page() {
-            strips = paint(lcd, ui, strips, &dirty, Pace::Yield).await.0;
+        // The answers of the card, and what is to be saved.
+        node.port.apps.poll();
+        if !pages.open && ui.app_notice_over(now_ms()) {
+            pages.open = true;
+            pages.opened = true;
         }
-        if let Some(request) = apps::take_request() {
-            if !app.may_draw {
-                // The runtime asks for nothing then. This does not rely on it.
-                apps::answer(&request, None);
-            } else if view.dark() {
-                Timer::after_millis(DARK_MS).await;
-                apps::answer(&request, Some(0));
-            } else {
-                let full = request.full || view.needs_full();
-                let sent;
-                (strips, sent) = show(app, lcd, strips, &request, full).await;
-                view.sent(sent, full, now_ms());
-                strips = follow(&mut view, &mut input, lcd, ui, strips, backlight).await;
-            }
+
+        // One picture or one call. An app waits in one of them, so there is never both.
+        if let Some(request) = pages.open.then(apps::take_request).flatten() {
+            strips = present(app, pages, &mut view, lcd, strips, &request).await;
+        } else {
+            serve(app, pages, node, &mut call);
         }
+        ask_user(name, pages, &mut view, ui, node);
+        if (pages.ui.grabs_input() || apps::paused())
+            && let Some(lift) = input.cancel()
+        {
+            // The finger is the page's from now on.
+            apps::send(lift);
+        }
+        view.set_widgets(pages.widgets());
+
+        strips = follow(&mut view, &mut input, lcd, ui, pages, strips, backlight).await;
+        strips = refresh(&mut view, lcd, ui, pages, strips).await;
         if view.begins() {
-            // Typed while the picture was on its way, before the user could see it.
+            // Typed while the picture or page was on its way, before the user could see it.
             discard_input();
+        }
+        if view.question() && ui.prompt_unseen() {
+            // From now on the time runs after which input counts.
+            ui.prompt_seen(now_ms());
         }
         if view.is_lit() {
             backlight.set_pct(UI_BRIDGE.backlight_pct());
@@ -171,21 +408,34 @@ async fn screen(
             drained = now;
             app.drain(LOG_PER_TURN);
         }
-        // A picture that is asked for wakes this at once.
+        // What is asked for, and the card's answers, wake this at once.
         match select4(
             INPUT.receive(),
             UI_BRIDGE.changed(),
-            apps::wake(),
-            Timer::after_millis(TURN_MS.into()),
+            select(apps::wake(), super::app_shelf::wake()),
+            Timer::after_millis(wait_ms(ui, node)),
         )
         .await
         {
-            Either4::First(ev) => take_input(&mut input, &view, ui, node, ev),
-            Either4::Second(()) => sync_or_tick(ui, node, &UI_BRIDGE, now_ms()),
-            Either4::Third(()) | Either4::Fourth(()) => {}
+            Either4::First(ev) => take_input(app, &mut input, &view, pages, ui, node, ev),
+            Either4::Second(()) => {
+                sync_or_tick(ui, node, &UI_BRIDGE, now_ms());
+                tell_news(node);
+            }
+            Either4::Third(_) | Either4::Fourth(()) => {}
         }
         while let Ok(ev) = INPUT.try_receive() {
-            take_input(&mut input, &view, ui, node, ev);
+            take_input(app, &mut input, &view, pages, ui, node, ev);
+        }
+        // What the user did on a page is not dropped: it waits there while the app's queue is full.
+        while apps::has_room()
+            && let Some(e) = pages.ui.take_event()
+        {
+            apps::send(Event::Ui {
+                page: e.page,
+                item: e.item,
+                arg: e.arg,
+            });
         }
         let now = now_ms();
         if update_poll(ui, node) && now.wrapping_sub(polled) >= UPDATE_POLL_MS {
@@ -200,12 +450,149 @@ async fn screen(
     }
 }
 
+/// Why the app has to be closed now, if it has to.
+fn must_close(app: &Session, ui: &Ui) -> Option<Why> {
+    app.over()
+        .or_else(|| ui.app_must_yield().then_some(Why::Ui))
+        .or_else(|| pairing().then_some(Why::Pairing))
+}
+
+/// Opens the page about a message the app wants to send, moves it on, and lets the app go on when it
+/// has ended.
+fn ask_user(name: &str, pages: &mut Pages, view: &mut View, ui: &mut Ui, node: &mut Node) {
+    let now = Instant::now().as_millis();
+    // The clock of the UI, which wraps.
+    let ui_now = now as u32;
+    // Not over the notice about a full-screen app, which the user has to see.
+    if pages.open
+        && let Some(draft) = pages.draft.take()
+    {
+        info!("apps: the user is asked about a message of the app");
+        ui.prompt_open(name, draft, ui_now);
+        // Meant for what was on the screen before.
+        discard_input();
+    }
+    if let Some(end) = ui.prompt_poll(node, ui_now) {
+        info!("apps: the question about the message has ended: {end:?}");
+        // After a factory reset there is nobody to tell; the app is closed in the next turn.
+        let code = node
+            .port
+            .apps
+            .running()
+            .and_then(|run| run.prompt_ended(end, now));
+        if let Some(code) = code {
+            apps::send(Event::Redraw);
+            apps::send(Event::Answer { code });
+        }
+        apps::pause(false);
+    }
+    pages.covered = ui.prompt_active();
+    view.ask(pages.covered, ui_now);
+}
+
+/// Tells the app when there are new messages, if it wants to know.
+fn tell_news(node: &mut Node) {
+    let WithUpdate { node, port } = node;
+    if port.apps.running().is_some_and(|run| run.news(node)) {
+        apps::send(Event::News);
+    }
+}
+
+/// How long to wait for something to happen, ms.
+fn wait_ms(ui: &Ui, node: &Node) -> u64 {
+    let now = now_ms();
+    let question = ui.prompt_deadline().map(|at| {
+        let left = at.wrapping_sub(now);
+        // One that has passed is due now.
+        if left > u32::MAX / 2 { 0 } else { left }
+    });
+    [node.port.apps.wait_ms(), question]
+        .into_iter()
+        .flatten()
+        .fold(TURN_MS, u32::min)
+        .into()
+}
+
+/// Shows a picture that the app has asked for, if anybody would see it, and answers.
+async fn present(
+    app: &Session,
+    pages: &mut Pages,
+    view: &mut View,
+    lcd: &mut St7789,
+    mut strips: DmaTxBuf,
+    request: &Request,
+) -> DmaTxBuf {
+    if !app.may_draw {
+        // The runtime asks for nothing then. This does not rely on it.
+        apps::answer(request, None);
+    } else if view.dark() || apps::paused() {
+        // Nobody sees it, or the user is asked something.
+        Timer::after_millis(DARK_MS).await;
+        apps::answer(request, Some(0));
+    } else {
+        let full = request.full || view.needs_full();
+        let sent;
+        (strips, sent) = show(app, lcd, strips, request, full).await;
+        view.sent(sent, full, now_ms());
+        if sent {
+            pages.ui.clear();
+            pages.cells.clear();
+        } else if pages.ui.grabs_input() {
+            // A part of it may lie over the page.
+            view.spoiled(now_ms());
+        }
+    }
+    strips
+}
+
+/// Goes on with the call that is open, or takes the next one.
+fn serve(app: &mut Session, pages: &mut Pages, node: &mut Node, open: &mut Option<Call>) {
+    let WithUpdate { node, port } = node;
+    // After a factory reset nobody answers; the app is closed in the next turn.
+    let Some(run) = port.apps.running() else {
+        return;
+    };
+    if open.is_none() {
+        *open = apps::take_call();
+        if open.is_some() {
+            run.called();
+        }
+    }
+    let began = Instant::now();
+    let now = began.as_millis();
+    let Some(call) = open.as_ref().filter(|_| run.due(now)) else {
+        return;
+    };
+    let (request, reply) = app.mailbox(call);
+    let mail = Mail {
+        op: call.op,
+        request,
+        reply,
+    };
+    let reply = run.serve(mail, node, &mut pages.ui, &mut Tasks, now);
+    app_times::note(What::Call, began);
+    if reply.is_some()
+        && let Some(draft) = run.take_prompt()
+    {
+        // Before the app hears of it, so that nothing gets to it until the user has answered.
+        apps::pause(true);
+        pages.ui.let_go();
+        pages.draft = Some(draft);
+    }
+    if let Some(reply) = reply
+        && let Some(call) = open.take()
+    {
+        apps::answer_call(call, reply);
+    }
+}
+
 /// Does what the panel needs now. Returns the strip buffer.
 async fn follow(
     view: &mut View,
     input: &mut Input,
     lcd: &mut St7789,
-    ui: &Ui,
+    ui: &mut Ui,
+    pages: &mut Pages,
     mut strips: DmaTxBuf,
     backlight: &mut Backlight,
 ) -> DmaTxBuf {
@@ -234,9 +621,13 @@ async fn follow(
                 }
             }
             Step::Page => {
-                strips = paint(lcd, ui, strips, &DirtyList::full(), Pace::Yield)
-                    .await
-                    .0;
+                // All of both is painted, so no change is left over.
+                let _ = ui.take_dirty();
+                let _ = pages.take_redraw();
+                pages.renew();
+                let failed;
+                (strips, failed) = paint_page(lcd, ui, pages, strips, &DirtyList::full()).await;
+                view.painted(true, failed == 0, now_ms());
             }
             Step::Light => {
                 let lit = lcd.display_on().await;
@@ -253,6 +644,85 @@ async fn follow(
     strips
 }
 
+/// Paints what has changed of the firmware's page (the battery and the clock in the bar, too) and of the
+/// app's page or dialog on it. Of the app's picture nothing: a dialog alone is painted over it.
+async fn refresh(
+    view: &mut View,
+    lcd: &mut St7789,
+    ui: &mut Ui,
+    pages: &mut Pages,
+    strips: DmaTxBuf,
+) -> DmaTxBuf {
+    // Under a picture or in the dark nothing of the UI is painted. Its page is painted whole, when it
+    // comes.
+    let mut dirty = ui.take_dirty();
+    if !view.page() {
+        dirty.clear();
+    }
+    if (view.page() || pages.widgets() == Widgets::Dialog)
+        && !view.dark()
+        && (pages.take_redraw() || !dirty.is_empty())
+    {
+        let old = pages.renew();
+        if !view.page() && uncovers(&old, &pages.cells) {
+            // What was under it is the app's, and not to be had now.
+            view.spoiled(now_ms());
+            apps::nudge();
+            return strips;
+        }
+        paint::diff(&old, &pages.cells, &mut dirty);
+    }
+    if dirty.is_empty() {
+        return strips;
+    }
+    let (strips, failed) = paint_page(lcd, ui, pages, strips, &dirty).await;
+    if view.page() {
+        view.painted(false, failed == 0, now_ms());
+    } else if failed > 0 {
+        view.spoiled(now_ms());
+    }
+    strips
+}
+
+/// Draws the rectangles of `dirty`, strip by strip: the firmware's page, and the app's page or dialog on
+/// it. Returns the buffer and the number of strips that failed to send.
+async fn paint_page(
+    lcd: &mut St7789,
+    ui: &Ui,
+    pages: &Pages,
+    mut strips: DmaTxBuf,
+    dirty: &DirtyList,
+) -> (DmaTxBuf, u32) {
+    let began = Instant::now();
+    let mut failed = 0;
+    for r in StripPlan::new(dirty, STRIP_PIXELS) {
+        draw(ui, pages, r, &mut strips);
+        let window = Window {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+        };
+        let (buf, result) = lcd.write_window(window, strips).await;
+        strips = buf;
+        failed += u32::from(result.is_err());
+        // The bus is free here: let the other tasks run between strips.
+        embassy_futures::yield_now().await;
+    }
+    app_times::note(What::Page, began);
+    (strips, failed)
+}
+
+/// Renders a strip of the page.
+fn draw(ui: &Ui, pages: &Pages, r: Rect, buf: &mut DmaTxBuf) {
+    let len = r.area() as usize * 2;
+    if let Some(bytes) = buf.as_mut_slice().get_mut(..len) {
+        let mut canvas = Canvas::new(r, bytes);
+        ui.draw(&mut canvas);
+        pages.paint(&mut Paint::Draw(&mut canvas));
+    }
+}
+
 /// Drops what is queued.
 pub(super) fn discard_input() {
     #[cfg(feature = "lua-bench")]
@@ -261,22 +731,59 @@ pub(super) fn discard_input() {
     INPUT.clear();
 }
 
-/// Hands an input to the app if the user sees the app's picture. In every case it counts as the
-/// user's doing for the screen's timeout, and wakes a dark screen.
-fn take_input(input: &mut Input, view: &View, ui: &mut Ui, node: &mut Node, ev: InputEvent) {
+/// Hands an input to the app, or to its page or dialog, if the user sees that. In every case it counts
+/// as the user's doing for the screen's timeout, and wakes a dark screen. While the user is asked about a
+/// message, all of it is for that.
+fn take_input(
+    app: &Session,
+    input: &mut Input,
+    view: &View,
+    pages: &mut Pages,
+    ui: &mut Ui,
+    node: &mut Node,
+    ev: InputEvent,
+) {
     if is_dark_touch(&ev, ui.screen_on()) {
         // From before the screen went dark.
         return;
     }
     super::note_input();
-    let mine = ui.app_input(node, now_ms()) && view.app();
+    if ui.prompt_active() {
+        let now = now_ms();
+        let late = is_late(now, waits_since_ms());
+        #[cfg(feature = "lua-bench")]
+        super::app_bench::to_ui(&ev);
+        if must_close(app, ui).is_some() {
+            // Nothing is confirmed for an app that is over.
+        } else if ui.screen_on() && (late || !view.question()) {
+            // It waited, or the user does not see the page as it is now.
+            ui.prompt_ignore(now);
+        } else {
+            // On a dark screen it only wakes that.
+            ui.prompt_input(ev, node, now);
+        }
+        return;
+    }
+    let now = now_ms();
+    let lit = ui.app_input(node, now);
+    let bksp = ev == InputEvent::Key(Key::Backspace);
+    if bksp && lit && !app.may_draw && view.bksp_closes(now) {
+        // An app that shows nothing, such as one that only waits for messages.
+        apps::hold();
+    }
+    let mine = lit && view.takes(bksp, now) && pages.open;
     #[cfg(feature = "lua-bench")]
     if mine {
         super::app_bench::to_app(&ev);
     } else {
         super::app_bench::dropped([ev]);
     }
-    if let Some(ev) = input.event(ev, mine) {
+    let on_page = pages.ui.grabs_input();
+    if mine && on_page && pages.ui.input(ev, now_ms()) == Outcome::Close {
+        // As when the trackball is held.
+        apps::hold();
+    }
+    if let Some(ev) = input.event(ev, mine && !on_page) {
         apps::send(ev);
     }
 }

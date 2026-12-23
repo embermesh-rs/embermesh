@@ -41,6 +41,9 @@ pub(crate) struct Entry {
     pub(crate) rx: Option<RxPath>,
     /// Outgoing: the packet hash of the flooded packet last sent for it (all zero: none).
     pub(crate) sent_hash: [u8; 8],
+    /// Outgoing: whether an app on the card proposed it, and to whom exactly.
+    #[cfg(feature = "apps")]
+    pub(crate) card_app: super::card_apps::CardApp,
     /// The journal uid of a message preloaded from the card (an earlier boot's); `None` for a
     /// message of this boot, whose uid is the boot nonce and its id.
     #[cfg(any(test, feature = "sd"))]
@@ -113,6 +116,8 @@ impl Entry {
             prev_ack: self.prev_ack,
             rx: self.rx,
             sent_hash: self.sent_hash,
+            #[cfg(feature = "apps")]
+            card_app: self.card_app,
             old_uid: self.old_uid,
         };
         self.wipe();
@@ -133,6 +138,8 @@ impl Entry {
             snr_x4: self.snr_x4,
             sent_as_flood: self.sent_as_flood,
             via_app: self.via_app,
+            #[cfg(feature = "apps")]
+            by_card_app: self.card_app != super::card_apps::CardApp::No,
         }
     }
 }
@@ -226,6 +233,13 @@ impl History {
         self.next_id.wrapping_sub(self.entries.len() as u32)
     }
 
+    /// The ids of the oldest and the newest message held.
+    #[cfg(feature = "apps")]
+    pub(crate) fn range(&self) -> Option<(MsgId, MsgId)> {
+        (!self.entries.is_empty())
+            .then(|| (MsgId(self.first_id()), MsgId(self.next_id.wrapping_sub(1))))
+    }
+
     /// Logical position of `id`, if held.
     fn pos(&self, id: MsgId) -> Option<usize> {
         let off = id.0.wrapping_sub(self.first_id()) as usize;
@@ -256,6 +270,8 @@ impl History {
             prev_ack: 0,
             rx: None,
             sent_hash: [0; 8],
+            #[cfg(feature = "apps")]
+            card_app: super::card_apps::CardApp::No,
             #[cfg(any(test, feature = "sd"))]
             old_uid: None,
         };

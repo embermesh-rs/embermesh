@@ -218,5 +218,6 @@ To share the position with other nodes, set what adverts carry with `set advert.
 - [flashing.md](../flashing.md): restore a backup, recover a node, flash other firmware.
 - [companion-wifi.md](../companion-wifi.md): the phone app over WiFi on the XIAO ESP32-S3.
 - [observer.md](../observer.md) and [bridges.md](../bridges.md): the extra ESP32-S3 roles.
+- [lua-apps.md](lua-apps.md): small Lua apps from the microSD card of a LilyGo T-Deck.
 - [Architecture](../develop/architecture.md), [Porting to a new board](../develop/porting.md) and
   [Contributing](../develop/contributing.md), if you want to change the firmware.

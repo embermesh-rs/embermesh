@@ -310,6 +310,17 @@ fn build(st: &StorageStatus, include_identity: bool, tz: Tz) -> (Layout, u16) {
             head(&mut l, y, "Card lost", ERROR);
             para(&mut l, y, DialogKind::Lost.body(), TEXT2);
         }
+        // No actions: a backup and a deletion write to the card too.
+        StorageState::NotWritable => {
+            head(&mut l, y, "Card not writable", ERROR);
+            para(&mut l, y, DialogKind::NotWritable.body(), TEXT);
+            para(
+                &mut l,
+                y,
+                "What is on the card can still be read. A backup can't be made.",
+                TEXT2,
+            );
+        }
         StorageState::NotReadable(NotReadable::RolledBack) => {
             head(&mut l, y, "Older card", CONTACTS);
             let kind = if st.rebuilt {

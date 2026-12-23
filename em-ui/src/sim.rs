@@ -128,6 +128,25 @@ pub struct FakeNode {
     pub update_cmds: Vec<UpdateCmd>,
     /// Refuses every update command with this error, when set.
     pub update_error: Option<UpdateErr>,
+    /// The apps of the card, behind the real state machine.
+    #[cfg(feature = "apps")]
+    pub shelf: crate::sim_shelf::SimShelf,
+    /// The node opens apps from a card (off: the Apps list is as it was without the feature).
+    #[cfg(feature = "apps")]
+    pub shelf_on: bool,
+    /// Full keys of contacts by 6-byte prefix; a contact without an entry has the key made of its
+    /// 8 shown bytes, repeated.
+    #[cfg(feature = "apps")]
+    pub keys: Vec<([u8; 6], [u8; 32])>,
+    /// What makes a channel's tag besides its index and name (its secret, in the real node).
+    #[cfg(feature = "apps")]
+    pub salts: Vec<(u8, u8)>,
+    /// Messages of apps that wait for the mesh step: the message, the recipient, the text.
+    #[cfg(feature = "apps")]
+    pub bound_pending: Vec<(MsgId, crate::model::SendTarget, String)>,
+    /// What went on air for apps, oldest first.
+    #[cfg(feature = "apps")]
+    pub on_air: Vec<(crate::model::SendTarget, String)>,
     next_id: u32,
 }
 
@@ -249,6 +268,18 @@ impl FakeNode {
             update: None,
             update_cmds: Vec::new(),
             update_error: None,
+            #[cfg(feature = "apps")]
+            shelf: crate::sim_shelf::SimShelf::new(),
+            #[cfg(feature = "apps")]
+            shelf_on: false,
+            #[cfg(feature = "apps")]
+            keys: Vec::new(),
+            #[cfg(feature = "apps")]
+            salts: Vec::new(),
+            #[cfg(feature = "apps")]
+            bound_pending: Vec::new(),
+            #[cfg(feature = "apps")]
+            on_air: Vec::new(),
             next_id: 1,
         };
         n.status.last_heard = None;
@@ -543,6 +574,82 @@ impl FakeNode {
         id
     }
 
+    /// The full key of the contact with this 6-byte prefix at `shown` (8 bytes).
+    #[cfg(feature = "apps")]
+    fn key_of(&self, prefix: [u8; 6], shown: [u8; 8]) -> [u8; 32] {
+        if let Some((_, k)) = self.keys.iter().find(|(p, _)| *p == prefix) {
+            return *k;
+        }
+        let mut k = [0u8; 32];
+        for (i, b) in k.iter_mut().enumerate() {
+            *b = shown[i % 8];
+        }
+        k[..6].copy_from_slice(&prefix);
+        k
+    }
+
+    /// The recipient behind `conv` as the live tables say: one contact with the prefix, or the
+    /// channel.
+    #[cfg(feature = "apps")]
+    pub fn mesh_target(&self, conv: ConvId) -> Option<crate::model::SendTarget> {
+        use crate::model::{ConvKind, SendTarget};
+        match conv {
+            ConvId::Dm(p) => {
+                let mut same = self.contacts.iter().filter(|c| c.prefix == p);
+                let c = same.next()?;
+                if same.next().is_some() {
+                    return None;
+                }
+                Some(SendTarget {
+                    conv,
+                    kind: ConvKind::Dm(c.kind),
+                    name: c.name.clone(),
+                    bind: self.key_of(p, c.key_prefix8),
+                })
+            }
+            ConvId::Channel(i) => {
+                let c = self.channels.iter().find(|c| c.idx == i)?;
+                let salt = self.salts.iter().find(|(s, _)| *s == i).map_or(0, |s| s.1);
+                // A stand-in for the SHA-256 of the secret and the name: it moves with both.
+                let mut bind = [0u8; 32];
+                let mut h: u32 = 0x811C_9DC5 ^ u32::from(salt) ^ (u32::from(i) << 8);
+                for (n, b) in bind.iter_mut().enumerate() {
+                    let ch = c
+                        .name
+                        .as_bytes()
+                        .get(n % c.name.len().max(1))
+                        .copied()
+                        .unwrap_or(0);
+                    h = (h ^ u32::from(ch) ^ n as u32).wrapping_mul(0x0100_0193);
+                    *b = (h >> 24) as u8;
+                }
+                Some(SendTarget {
+                    conv,
+                    kind: ConvKind::Channel(c.kind),
+                    name: c.name.clone(),
+                    bind,
+                })
+            }
+        }
+    }
+
+    /// The mesh step: right before a message of an app goes out, the live tables must still hold
+    /// exactly the recipient. Otherwise the message fails and nothing goes on air.
+    #[cfg(feature = "apps")]
+    pub fn mesh_step(&mut self) {
+        for (id, to, body) in core::mem::take(&mut self.bound_pending) {
+            let ok = self.mesh_target(to.conv).as_ref() == Some(&to)
+                && body.len() <= self.max_text_bytes(to.conv);
+            if let Some(m) = self.msgs.iter_mut().find(|m| m.id == id) {
+                m.delivery = Some(if ok { Delivery::Sent } else { Delivery::Failed });
+            }
+            if ok {
+                self.on_air.push((to, body));
+            }
+            self.revs.messages += 1;
+        }
+    }
+
     /// Adds an incoming message (no event, no unread bump).
     pub fn push_in(
         &mut self,
@@ -565,6 +672,8 @@ impl FakeNode {
             snr_x4,
             sent_as_flood: false,
             via_app: false,
+            #[cfg(feature = "apps")]
+            by_card_app: false,
         })
     }
 
@@ -589,6 +698,8 @@ impl FakeNode {
             snr_x4: None,
             sent_as_flood: flood,
             via_app: false,
+            #[cfg(feature = "apps")]
+            by_card_app: false,
         })
     }
 
@@ -804,6 +915,12 @@ impl FakeNode {
         self.refresh_counts();
     }
 
+    /// The contacts or the channels were changed from outside.
+    pub fn tables_moved(&mut self) {
+        self.revs.contacts += 1;
+        self.revs.channels += 1;
+    }
+
     fn refresh_counts(&mut self) {
         self.status.unread_total = self.convs.iter().map(|c| c.unread).sum();
         self.revs.status += 1;
@@ -961,7 +1078,8 @@ impl UiNode for FakeNode {
     ) -> usize {
         let all: Vec<&Message> = self.msgs.iter().filter(|m| m.conv == conv).collect();
         let end = match before {
-            Some(b) => all.iter().position(|m| m.id == b).unwrap_or(all.len()),
+            // Also an id of another chat, as in the node.
+            Some(b) => all.iter().position(|m| m.id >= b).unwrap_or(all.len()),
             None => all.len(),
         };
         let start = end.saturating_sub(max);
@@ -971,6 +1089,47 @@ impl UiNode for FakeNode {
 
     fn message(&self, id: MsgId) -> Option<Message> {
         self.msgs.iter().find(|m| m.id == id).cloned()
+    }
+
+    #[cfg(feature = "apps")]
+    fn message_range(&self) -> Option<(MsgId, MsgId)> {
+        Some((self.msgs.first()?.id, self.msgs.last()?.id))
+    }
+
+    #[cfg(feature = "apps")]
+    fn send_target(&self, conv: ConvId) -> Option<crate::model::SendTarget> {
+        self.mesh_target(conv)
+    }
+
+    #[cfg(feature = "apps")]
+    fn send_bound(
+        &mut self,
+        to: &crate::model::SendTarget,
+        body: &str,
+    ) -> Result<MsgId, SendError> {
+        if body.is_empty() || body.contains('\0') {
+            return Err(SendError::Empty);
+        }
+        if matches!(to.conv, ConvId::Dm(p) if p[..] != to.bind[..6]) {
+            return Err(SendError::NotFound);
+        }
+        // Like the node's queue: a chat that is not in the tables cannot be queued to.
+        if self.mesh_target(to.conv).is_none() {
+            return Err(SendError::NotFound);
+        }
+        if let Some(e) = self.send_error {
+            return Err(e);
+        }
+        if body.len() > self.max_text_bytes(to.conv) {
+            return Err(SendError::TooLong);
+        }
+        let id = self.push_out(to.conv, body, SAMPLE_NOW, Delivery::Sending, false);
+        if let Some(m) = self.msgs.iter_mut().find(|m| m.id == id) {
+            m.by_card_app = true;
+        }
+        self.bound_pending
+            .push((id, to.clone(), String::from(body)));
+        Ok(id)
     }
 
     fn max_text_bytes(&self, conv: ConvId) -> usize {
@@ -1070,6 +1229,39 @@ impl UiNode for FakeNode {
 
     fn update_view(&self) -> Option<UpdateView> {
         self.update.clone()
+    }
+
+    #[cfg(feature = "apps")]
+    fn card_apps(&self) -> Option<(u32, CardState)> {
+        self.shelf_on.then(|| self.shelf.card_apps())
+    }
+
+    #[cfg(feature = "apps")]
+    fn for_each_card_app(&self, f: &mut dyn FnMut(&CardApp)) {
+        self.shelf.card_list().iter().for_each(f);
+    }
+
+    #[cfg(feature = "apps")]
+    fn for_each_allowed_app(&self, f: &mut dyn FnMut(&AllowedApp)) {
+        self.shelf.allowed_list().iter().for_each(f);
+    }
+
+    #[cfg(feature = "apps")]
+    fn opening(&self) -> Opening {
+        self.shelf.opening()
+    }
+
+    #[cfg(feature = "apps")]
+    fn app_cmd(&mut self, c: AppCmd) -> Result<(), AppCmdErr> {
+        if !self.shelf_on {
+            return Err(AppCmdErr::Unsupported);
+        }
+        self.shelf.cmd(c)
+    }
+
+    #[cfg(feature = "apps")]
+    fn take_app_result(&mut self) -> Option<AppResult> {
+        self.shelf.results.pop_front()
     }
 
     fn update_cmd(&mut self, c: UpdateCmd) -> Result<(), UpdateErr> {
@@ -2796,12 +2988,13 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     out.push(("home-storage-working", booted(&mut n)));
 
     // The Storage screen in each state.
-    let screens: [(&'static str, StorageState); 9] = [
+    let screens: [(&'static str, StorageState); 10] = [
         ("storage-no-card", StorageState::NoCard),
         ("storage-starting", StorageState::Starting),
         ("storage-first-use", StorageState::NeedsConsent),
         ("storage-ready", StorageState::Ready),
         ("storage-lost", StorageState::Lost),
+        ("storage-not-writable", StorageState::NotWritable),
         (
             "storage-not-fat",
             StorageState::NotReadable(NotReadable::NotFat),
@@ -2876,7 +3069,7 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     out.push(("storage-overflow-on", ui));
 
     // Dialogs over Home.
-    let dialogs: [(&'static str, StorageState); 4] = [
+    let dialogs: [(&'static str, StorageState); 5] = [
         ("dialog-first-use", StorageState::NeedsConsent),
         (
             "dialog-rolled-back",
@@ -2887,6 +3080,7 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
             StorageState::NotReadable(NotReadable::NotFat),
         ),
         ("dialog-card-lost", StorageState::Lost),
+        ("dialog-card-not-writable", StorageState::NotWritable),
     ];
     for (name, state) in dialogs {
         let mut n = FakeNode::with_card();
@@ -3031,6 +3225,24 @@ pub fn write_all(dir: &std::path::Path, big: bool) -> std::io::Result<Vec<String
     let mut names = Vec::new();
     for (name, ui) in scenarios() {
         let px = render_full(&ui);
+        std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
+        if big {
+            std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;
+        }
+        names.push(String::from(name));
+    }
+    // The apps of the card.
+    #[cfg(feature = "apps")]
+    for (name, px) in crate::sim_shelf::captures() {
+        std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
+        if big {
+            std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;
+        }
+        names.push(String::from(name));
+    }
+    // The send page.
+    #[cfg(feature = "apps")]
+    for (name, px) in crate::sim_send::captures() {
         std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
         if big {
             std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;

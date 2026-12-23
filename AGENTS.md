@@ -8,13 +8,15 @@ not obvious.
 
 - Check out `ember-meshcore` beside this repo: `<workspace>/embermesh` and `<workspace>/ember-meshcore`.
   The crates depend on `../../ember-meshcore`. CI uses the ref in `.github/ember-meshcore-ref`.
-- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `em-sensors`, `em-lua`, `xtask`.
+- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `em-sensors`, `em-lua`, `em-appkit`, `xtask`.
   `em-lua` (the runtime for untrusted Lua apps: patched Lua in C from `vendor/lua`, with its
   `unsafe` kept in `src/ffi.rs`) must also build for the ESP32-S3 (below). On the T-Deck,
-  `fw-esp/src/tdeck/apps.rs` runs it (feature `lua-apps`), so far only in the bench image. Its fuzzer
+  `fw-esp/src/tdeck/apps.rs` runs it (feature `lua-apps`, in the T-Deck companion only). Its fuzzer
   is `em-lua/fuzz/run.sh`; run it after a change to the C code, also in 32 bits as on the chip
   (`EM_FUZZ_TARGET=i686-unknown-linux-gnu`), and then the crate's tests too: `cargo +nightly test
   -Zbuild-std --target i686-unknown-linux-gnu -p em-lua` (needs the nightly's `rust-src`).
+  `em-appkit` (the rules for Lua apps on the card: `APP.CFG`, hash, approvals, saved data, call
+  numbers) must stay `no_std` without `unsafe`, hardware or UI, and build for the ESP32-S3 too.
   `em-flashrules` (the rules for flashing foreign images) must stay `no_std` and do no I/O, so it
   can build for the web flasher (`wasm32-unknown-unknown`, built in CI).
 - `fw-nrf/` is a separate workspace on the nightly pinned in `fw-nrf/rust-toolchain.toml`. Run
@@ -43,7 +45,7 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   `xiao-esp32s3` (`xiaos3`), `rak3112`, `rak4631` (no alias: `rak` is the RAK3401; WisBlock core, nRF52840, all five roles with feature
   `env-sensors`; released, tested on hardware as a repeater), `heltec-t096`
   (`t096`; nRF52840 with a KCT8103L PA, all five roles, the T1's features; released), `lilygo-tdeck`
-  (`tdeck`; companion only, with the on-device UI, features `tdeck-ui` and `handheld-hotspot` (the
+  (`tdeck`; companion only, with the on-device UI, features `tdeck-ui`, `lua-apps` and `handheld-hotspot` (the
   on-demand WiFi and the update controller with its web upload, and the live WPA2 hotspot that a
   local `start ota` or the device opens; a mesh contact never reaches `start ota`)),
   `heltec-v3` (`hv3`), `heltec-v4` (`hv4`; one image for the V4.2 with a GC1109 FEM and the V4.3 with a
@@ -164,7 +166,7 @@ cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64
 cargo test --locked --manifest-path fw-nrf/tools/p256-vectors/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
 cargo test --locked -p embermesh --features handheld-pin,handheld-cli
-cargo test --locked -p em-app --features ble,ble-ota,lfs-cache
+cargo test --locked -p em-app --features ble,ble-ota,lfs-cache,apps
 python3 -I fw-nrf/tools/tests/test_tools.py
 cargo build --locked -p em-flashrules --target wasm32-unknown-unknown
 cargo xtask build all 2>&1 | tee /tmp/xtask.log; ! grep WARN /tmp/xtask.log
@@ -230,6 +232,7 @@ cargo clippy --locked --release --bin lilygo_tdeck_companion --features ota-benc
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-apps -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-bench -- -D warnings
 cargo clippy --locked --release --manifest-path ../em-lua/Cargo.toml --target xtensa-esp32s3-none-elf -- -D warnings
+cargo clippy --locked --release --manifest-path ../em-appkit/Cargo.toml --target xtensa-esp32s3-none-elf -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
 cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask build all` builds the rest
 ```
@@ -255,7 +258,9 @@ cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask b
 - A release holds the firmware images, the nRF54 tools, `SHA256SUMS`, the signed manifest and the
   tools bundle `embermesh-tools-<tag>.tar.gz`: the nRF52840 `maint` and `wipe` tools, `em-web`, and
   the bootloader updaters pinned in `.github/otafix.lock` and `.github/gdfu.lock` (with
-  `.github/gdfu-LICENSE.txt`). A wrong bootloader pin can leave a board that only an SWD probe
+  `.github/gdfu-LICENSE.txt`). Lua's licence (`vendor/lua/LICENSE`; Lua is in the T-Deck image) is
+  published as `LICENSE-lua.txt`, on its own and in the bundle.
+- A wrong bootloader pin can leave a board that only an SWD probe
   recovers: change a lock only from the released files, and have it reviewed.
 - Firmware version: `<upstream MeshCore version>.<EmberMesh revision>`, for example `1.19.0.1`,
   defined once in `embermesh/src/version.rs`. Bump it there only. The tag must match it.
@@ -366,8 +371,8 @@ A mistake here can brick a board or flash someone else's.
   hardware tests" and uses throwaway OTA keys only; `lua-bench` is the Lua bench:
   its USB console opens built-in test apps, hostile ones among them, and only `cargo xtask build
   lilygo-tdeck companion --lua-bench` builds it, as a `-lua-bench` image, never in `build all`, a
-  release or a signed image. The feature `lua-apps` itself stays out of the shipped image until users
-  can choose an app and its permissions; permissions come from the user, never from an app's files). The same goes for `dmg-test` on nRF52840: only
+  release or a signed image. The companion itself has `lua-apps`: an app's permissions come from the
+  user, never from the app's files, and nothing an app prints goes into its log). The same goes for `dmg-test` on nRF52840: only
   `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
   `build all`), for the bench. The experimental `crypto-v2` companion is kept out the same way:
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840

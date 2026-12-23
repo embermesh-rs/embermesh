@@ -1,10 +1,13 @@
 //! What the C layer asks of an app's surroundings, as safe Rust: `ffi` turns the C calls into
 //! these.
 
-use crate::ffi::{Block, Picture};
+use crate::ffi::{Block, Mailbox, Picture};
 use crate::gfx::{self, Changed, Region};
 use crate::heap::Heap;
-use crate::host::{Event, Host, Phase, PresentErr, Wait};
+use crate::host::{
+    BUSY, Event, Host, Phase, PresentErr, REPLY_MAX, REQUEST_MAX, Reply, SEND_ASK, Stopped,
+    UNSUPPORTED, Wait,
+};
 use crate::timers::Timers;
 use crate::vm::{Permissions, Sources};
 
@@ -61,8 +64,56 @@ pub enum Next {
     Stop,
     /// A timer's handler; `last`: it does not fire again.
     Timer { id: u32, last: bool },
-    /// The input handler. Never [`Event::Redraw`].
-    Input(Event),
+    /// The handler for this event: of a page or a dialog, of new messages, of the answer to a
+    /// request to send, or else of input. Never [`Event::Redraw`].
+    Event(Event),
+}
+
+/// The item number that stands for a dialog.
+const DIALOG: u8 = 255;
+
+/// The app's page of widgets and the dialog over it, by their numbers. The firmware puts the number
+/// into each event, so that one meant for something that is gone does not reach what is there now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pages {
+    /// 0: none.
+    page: u8,
+    /// 0: none.
+    dialog: u8,
+    last: u8,
+}
+
+impl Pages {
+    /// A number for the next one, 1 to 255; not one in use.
+    pub fn next_number(&mut self) -> u8 {
+        loop {
+            self.last = self.last.wrapping_add(1);
+            if ![0, self.page, self.dialog].contains(&self.last) {
+                return self.last;
+            }
+        }
+    }
+
+    /// Whether either is there.
+    fn any(self) -> bool {
+        self.page != 0 || self.dialog != 0
+    }
+
+    /// Whether an event is for what is there now. One for the dialog ends it.
+    fn take(&mut self, page: u8, item: u8) -> bool {
+        let of = if item == DIALOG {
+            &mut self.dialog
+        } else {
+            &mut self.page
+        };
+        if page == 0 || *of != page {
+            return false;
+        }
+        if item == DIALOG {
+            self.dialog = 0;
+        }
+        true
+    }
 }
 
 /// Why a drawing call did nothing.
@@ -87,6 +138,7 @@ pub struct Rt<'r> {
     pub sources: Sources<'r>,
     pub permissions: Permissions,
     pub picture: Option<Picture>,
+    pub mailbox: Option<Mailbox>,
     pub changed: Changed,
     /// The app has asked to show its picture, whether that worked or not: the host may ask for it
     /// again.
@@ -99,6 +151,12 @@ pub struct Rt<'r> {
     pub event_first: bool,
     /// It has an input handler.
     pub listens: bool,
+    /// It has a page or a dialog.
+    pub pages: Pages,
+    /// It has a handler for new messages.
+    pub news: bool,
+    /// It has asked to send a message, and the answer has not come.
+    pub asking: bool,
     pub random: u64,
     pub error: heapless::String<{ crate::vm::ERROR_MAX }>,
 }
@@ -150,12 +208,15 @@ impl Rt<'_> {
     pub fn next(&mut self) -> Next {
         loop {
             let due = self.timers.next_due();
-            if due.is_none() && !self.listens {
+            let waits = self.listens || self.pages.any() || self.news || self.asking;
+            if due.is_none() && !waits {
                 return Next::End;
             }
             // The host gives an event before a due timer. Both get their turn: after an event, a
-            // timer whose time has come is next, however many events are waiting.
+            // timer whose time has come is next, however many events are waiting. Not while the user is
+            // asked whether to send a message: the host holds everything back then, timers too.
             if core::mem::take(&mut self.event_first)
+                && !self.asking
                 && let Some(t) = self.fire()
             {
                 return t;
@@ -164,14 +225,32 @@ impl Rt<'_> {
             self.event_first = matches!(wait, Wait::Event(_));
             match wait {
                 Wait::Stop => return Next::Stop,
-                Wait::Event(Event::Redraw) => {
-                    self.needs_full = true;
-                    if self.shown && self.present(true) == Err(GfxErr::Stopped) {
-                        return Next::Stop;
+                Wait::Event(e) => {
+                    let mine = match e {
+                        Event::Redraw => {
+                            if self.restore().is_err() {
+                                return Next::Stop;
+                            }
+                            false
+                        }
+                        Event::Ui { page, item, .. } => {
+                            let mine = self.pages.take(page, item);
+                            // The dialog lay over the picture.
+                            if mine && item == DIALOG && self.restore().is_err() {
+                                return Next::Stop;
+                            }
+                            mine
+                        }
+                        Event::News => self.news,
+                        Event::Answer { .. } => core::mem::take(&mut self.asking),
+                        Event::Key(_) | Event::Ball { .. } | Event::Click | Event::Touch { .. } => {
+                            self.listens
+                        }
+                    };
+                    if mine {
+                        return Next::Event(e);
                     }
                 }
-                Wait::Event(e) if self.listens => return Next::Input(e),
-                Wait::Event(_) => {}
                 Wait::Due => {
                     if let Some(t) = self.fire() {
                         return t;
@@ -187,6 +266,29 @@ impl Rt<'_> {
             id: f.id,
             last: f.last,
         })
+    }
+
+    /// The panel no longer shows the picture: sends all of it again, unless something else of the
+    /// app has the screen.
+    fn restore(&mut self) -> Result<(), Stopped> {
+        self.needs_full = true;
+        if self.shown && !self.pages.any() && self.present(true) == Err(GfxErr::Stopped) {
+            return Err(Stopped);
+        }
+        Ok(())
+    }
+
+    /// The firmware shows a page of the app with this number, or a dialog over what was there.
+    pub fn page_shown(&mut self, number: u8, dialog: bool) {
+        if dialog {
+            self.pages.dialog = number;
+        } else {
+            self.pages.page = number;
+            self.pages.dialog = 0;
+            // The picture comes back only when the app shows one again.
+            self.shown = false;
+        }
+        self.needs_full = true;
     }
 
     fn canvas(&mut self) -> Result<&mut [u8], GfxErr> {
@@ -254,12 +356,39 @@ impl Rt<'_> {
             Ok(n) => {
                 self.changed.clear();
                 self.needs_full = false;
+                // The picture has the screen now.
+                self.pages.page = 0;
+                self.pages.dialog = 0;
                 Ok(n)
             }
             // What changed, and that all of it is due, stays noted for the next try.
             Err(PresentErr::Screen) => Err(GfxErr::Screen),
             Err(PresentErr::Stopped) => Err(GfxErr::Stopped),
         }
+    }
+
+    /// Hands over the first `len` bytes of the mailbox's request and waits for the answer. Without a
+    /// mailbox there are no operations.
+    pub fn call(&mut self, op: u16, len: usize) -> Result<Reply, Stopped> {
+        if self.mailbox.is_none() {
+            return Ok(Reply {
+                status: UNSUPPORTED,
+                len: 0,
+            });
+        }
+        // The answer to the last request may wait in the host already, which then takes another one:
+        // `done` of this one would get that answer.
+        if op == SEND_ASK && self.asking {
+            return Ok(Reply {
+                status: BUSY,
+                len: 0,
+            });
+        }
+        let reply = self.host.call(op, len.min(REQUEST_MAX))?;
+        Ok(Reply {
+            len: reply.len.min(REPLY_MAX),
+            ..reply
+        })
     }
 }
 
@@ -269,5 +398,48 @@ pub fn phase_code(p: Phase) -> i32 {
         Phase::Down => 0,
         Phase::Move => 1,
         Phase::Up => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_of_pages_skip_none_and_those_in_use() {
+        let mut pages = Pages {
+            page: 1,
+            dialog: 255,
+            last: 253,
+        };
+        let numbers: [u8; 4] = core::array::from_fn(|_| pages.next_number());
+        assert_eq!(numbers, [254, 2, 3, 4]);
+    }
+
+    #[test]
+    fn events_of_earlier_pages_are_dropped() {
+        let mut pages = Pages {
+            page: 7,
+            dialog: 8,
+            last: 8,
+        };
+        for (page, item, mine) in [
+            (6, 1, false),
+            (0, 1, false),
+            (8, 1, false),
+            (7, 1, true),
+            (7, 254, true),
+            (7, DIALOG, false),
+            (8, DIALOG, true),
+            (8, DIALOG, false),
+            (0, DIALOG, false),
+            (7, 1, true),
+        ] {
+            assert_eq!(pages.take(page, item), mine, "{page} {item}");
+        }
+        assert!(pages.any());
+        pages.page = 0;
+        assert!(!pages.any());
+        assert!(!pages.take(0, 1), "0 is no page");
     }
 }

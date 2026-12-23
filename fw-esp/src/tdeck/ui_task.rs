@@ -38,6 +38,9 @@
 //! saved for the next boot, so the node does not transmit until its radio is set back and it
 //! restarts) and the TX power (+1 dB). Set the radio and power back over the console afterwards.
 
+extern crate alloc;
+
+use alloc::boxed::Box;
 #[cfg(not(feature = "handheld-ota"))]
 use em_app::ui_bridge::UiHandle;
 use em_app::ui_bridge::{UI_BRIDGE, UiBridge};
@@ -205,8 +208,9 @@ pub async fn ui_task(parts: DisplayParts) {
     };
     #[cfg(not(feature = "handheld-ota"))]
     let mut node: Node = UI_BRIDGE.handle();
-    // A new UI shows the splash; it needs no node data to draw.
-    let mut ui = Ui::new();
+    // A new UI shows the splash; it needs no node data to draw. On the heap, whose first region is the
+    // PSRAM: in this task's future its 2.7 KiB would be internal memory. Only this task uses it.
+    let mut ui = Box::new(Ui::new());
     let _ = ui.take_dirty();
     let (strips, failed) = paint(&mut lcd, &ui, buf, &DirtyList::full(), Pace::Yield).await;
     // Light only a drawn picture (at full brightness until the settings were read).
@@ -238,7 +242,7 @@ mod normal {
     use super::super::app_screen;
     use super::*;
     #[cfg(feature = "lua-apps")]
-    use crate::pure::app_view::{RETRY_MS, Retry, UiPanel};
+    use crate::pure::app_view::{RETRY_MS, Retry, Turned, UiPanel};
     use crate::pure::tdeck_power::is_dark_touch;
 
     /// The longest wait without a deadline.
@@ -301,8 +305,13 @@ mod normal {
             let turned;
             #[cfg(feature = "lua-apps")]
             {
+                #[cfg(feature = "lua-bench")]
+                super::super::app_bench::turn().await;
                 (strips, turned) =
-                    app_screen::turn(lcd, ui, node, strips, backlight, &mut panel.light).await;
+                    match app_screen::turn(lcd, ui, node, strips, backlight, &mut panel.light) {
+                        Ok(app) => app.await,
+                        Err(strips) => (strips, Turned::Nothing),
+                    };
             }
             #[cfg(feature = "lua-apps")]
             let repaint = turned.repaint();
@@ -378,14 +387,27 @@ mod normal {
             } else {
                 panel.left(now_ms()).map_or(wait_ms, |ms| wait_ms.min(ms))
             };
+            #[cfg(feature = "lua-apps")]
+            let wait_ms = wait_ms.min(node.port.apps.wait_ms().unwrap_or(IDLE_MS));
             let timer = Timer::after_millis(u64::from(wait_ms));
             #[cfg(feature = "lua-apps")]
-            let timer = select(timer, super::super::apps::wake());
+            let timer = select(
+                timer,
+                select(super::super::apps::wake(), super::super::app_shelf::wake()),
+            );
             if !repaint {
                 match select3(INPUT.receive(), UI_BRIDGE.changed(), timer).await {
                     Either3::First(ev) => take_input(ui, node, ev),
-                    Either3::Second(()) => sync_or_tick(ui, node, &UI_BRIDGE, now_ms()),
+                    Either3::Second(()) => {
+                        // The state of the card comes this way.
+                        #[cfg(feature = "lua-apps")]
+                        node.port.apps.poll();
+                        sync_or_tick(ui, node, &UI_BRIDGE, now_ms());
+                    }
                     Either3::Third(_) => {
+                        // The UI reads the apps on the card in every turn.
+                        #[cfg(feature = "lua-apps")]
+                        node.port.apps.poll();
                         ui.tick(node, now_ms());
                         // Reads the update view (and so runs the controller's timeout).
                         if polling {

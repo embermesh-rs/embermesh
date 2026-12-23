@@ -126,6 +126,39 @@ pub struct Message {
     pub sent_as_flood: bool,
     /// Outgoing: it was typed in the phone app, not on this device.
     pub via_app: bool,
+    /// Outgoing: an app on the card proposed it and the owner confirmed it here.
+    #[cfg(feature = "apps")]
+    pub by_card_app: bool,
+}
+
+/// Exactly one recipient of a message that an app on the card proposed, as
+/// [`UiNode::send_target`] found it: what the confirmation page shows, and what
+/// [`UiNode::send_bound`] then holds the node to. `Debug` hides [`Self::bind`].
+#[cfg(feature = "apps")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct SendTarget {
+    /// Conversation the message goes to.
+    pub conv: ConvId,
+    /// Its kind. Only a contact that can chat ([`ContactKind::Companion`]) or a channel may be
+    /// offered: a room server hands a direct message on to its members.
+    pub kind: ConvKind,
+    /// The name, as it came from the mesh or the phone: untrusted text.
+    pub name: Name,
+    /// What tells it from any other recipient. A contact: its full public key, whose first bytes
+    /// the page shows. A channel: a SHA-256 over its secret and its name, which is never shown,
+    /// logged or given to an app.
+    pub bind: [u8; 32],
+}
+
+#[cfg(feature = "apps")]
+impl core::fmt::Debug for SendTarget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SendTarget")
+            .field("conv", &self.conv)
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A row of the conversation list.
@@ -598,6 +631,8 @@ pub enum StorageState {
     Ready,
     /// The card stopped answering; the node keeps retrying.
     Lost,
+    /// The card can be read, but writes fail; the node keeps retrying.
+    NotWritable,
     /// The card cannot be used.
     NotReadable(NotReadable),
     /// A long job is running.
@@ -2005,6 +2040,242 @@ pub trait UiNode {
     fn update_cmd(&mut self, _c: crate::update::UpdateCmd) -> Result<(), crate::update::UpdateErr> {
         Err(crate::update::UpdateErr::Unavailable)
     }
+
+    // ---- apps on the card (feature `apps`) ---------------------------------------------------
+
+    /// A counter that moves whenever anything the methods below report may have changed, and the
+    /// state of the list. The default (`None`) means the node opens no apps from a card: the Apps
+    /// list has no rows for them.
+    #[cfg(feature = "apps")]
+    fn card_apps(&self) -> Option<(u32, CardState)> {
+        None
+    }
+    /// The apps on the card, at most [`CARD_APPS_MAX`], by name. The default has none.
+    #[cfg(feature = "apps")]
+    fn for_each_card_app(&self, _f: &mut dyn FnMut(&CardApp)) {}
+    /// The apps the user has allowed, also those that are not on the card. The default has none.
+    #[cfg(feature = "apps")]
+    fn for_each_allowed_app(&self, _f: &mut dyn FnMut(&AllowedApp)) {}
+    /// Where the opening of an app is.
+    #[cfg(feature = "apps")]
+    fn opening(&self) -> Opening {
+        Opening::None
+    }
+    /// Asks for something about apps; the outcome shows in the methods above and, for some, in
+    /// [`UiNode::take_app_result`]. The default refuses every command.
+    #[cfg(feature = "apps")]
+    fn app_cmd(&mut self, _c: AppCmd) -> Result<(), AppCmdErr> {
+        Err(AppCmdErr::Unsupported)
+    }
+    /// The outcome of a command that has one, once. Only this may be reported to the user as done.
+    #[cfg(feature = "apps")]
+    fn take_app_result(&mut self) -> Option<AppResult> {
+        None
+    }
+
+    // ---- messages for apps on the card (feature `apps`) --------------------------------------
+
+    /// The recipient behind `conv` now, to show and to confirm. `None` (the default): there is no
+    /// such contact or channel, or more than one contact has the key prefix.
+    #[cfg(feature = "apps")]
+    fn send_target(&self, _conv: ConvId) -> Option<SendTarget> {
+        None
+    }
+    /// Queues `text` to exactly the recipient the owner confirmed. It appears at once as Sending,
+    /// marked [`Message::by_card_app`]. Right before it goes out the node looks at its live
+    /// tables: if `to` is no longer exactly what they hold, the message becomes Failed and
+    /// nothing is sent. [`UiNode::retry`] and [`UiNode::resend`] of a direct message check the
+    /// same again. `text` is sent as it is or refused, never cut. The default refuses.
+    ///
+    /// # Errors
+    ///
+    /// As [`UiNode::send_text`]; a text with a NUL is [`SendError::Empty`].
+    #[cfg(feature = "apps")]
+    fn send_bound(&mut self, _to: &SendTarget, _text: &str) -> Result<MsgId, SendError> {
+        Err(SendError::NotFound)
+    }
+    /// The ids of the oldest and the newest message kept, over all conversations; every id
+    /// between them is kept too. `None` (the default) while there is none. The newest grows with
+    /// each message, sent or received; the oldest moves up when the history is full, and down
+    /// once, when older messages are read from the card after a start.
+    #[cfg(feature = "apps")]
+    fn message_range(&self) -> Option<(MsgId, MsgId)> {
+        None
+    }
+}
+
+/// The most apps of the card the list shows.
+#[cfg(feature = "apps")]
+pub const CARD_APPS_MAX: usize = 32;
+
+#[cfg(feature = "apps")]
+pub use em_appkit::{
+    approval::Written,
+    cfg::{AppId, Broken, Perms},
+    shelf::OpenFail,
+};
+
+/// State of the list of apps on the card.
+#[cfg(feature = "apps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardState {
+    /// The card is being read.
+    Reading,
+    /// No card in the slot.
+    NoCard,
+    /// The card cannot be used, or not yet; the Storage screen says why.
+    Unreadable,
+    /// The list is complete.
+    Ready {
+        /// The card has more apps than the list shows.
+        more: bool,
+    },
+}
+
+/// An app on the card.
+#[cfg(feature = "apps")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardApp {
+    /// Its id: the name of its folder.
+    pub id: heapless::String<8>,
+    /// Its name; empty when its `APP.CFG` cannot be read.
+    pub name: heapless::String<24>,
+    /// Its version, likewise.
+    pub version: heapless::String<12>,
+    /// Whether it can be opened.
+    pub state: CardAppState,
+}
+
+/// Whether an app can be opened.
+#[cfg(feature = "apps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardAppState {
+    /// Yes, after the user was asked.
+    New,
+    /// Yes: id, version and permissions are those of an approval. The files are compared only when
+    /// the app is opened, so the user may be asked all the same.
+    Allowed,
+    /// Yes, after the user was asked again: the version or the permissions differ from the approval.
+    Changed,
+    /// No.
+    Broken(Broken),
+}
+
+/// An app the user has allowed.
+#[cfg(feature = "apps")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedApp {
+    /// Its id.
+    pub id: heapless::String<8>,
+    /// Its name when it was allowed.
+    pub name: heapless::String<24>,
+    /// Its version when it was allowed.
+    pub version: heapless::String<12>,
+    /// What it may do.
+    pub perms: Perms,
+    /// The first 8 bytes of its hash, for the user to compare. Never compare apps by it.
+    pub fingerprint: [u8; 8],
+    /// The card has an app with this id.
+    pub on_card: bool,
+    /// Bytes it has saved; `None` while that is not known ([`AppCmd::DataSize`]).
+    pub data_bytes: Option<u32>,
+}
+
+/// What the approval pages show.
+#[cfg(feature = "apps")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskInfo {
+    /// The app; its state is [`CardAppState::New`] or [`CardAppState::Changed`].
+    pub app: CardApp,
+    /// What it asks for.
+    pub perms: Perms,
+    /// The first 8 bytes of its hash.
+    pub fingerprint: [u8; 8],
+    /// The version and permissions that were allowed before, for a changed app.
+    pub before: Option<(heapless::String<12>, Perms)>,
+    /// Bytes an earlier app with this id has saved; `None` when there is nothing. A new app would
+    /// read them, whoever wrote it: the page asks whether to delete them (the default) or to keep
+    /// them. For a changed app it says that the app can read them.
+    pub saved_data: Option<u32>,
+}
+
+/// Where the opening of an app is.
+#[cfg(feature = "apps")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Opening {
+    /// Nothing is being opened.
+    #[default]
+    None,
+    /// The app is being read and checked.
+    Reading,
+    /// The user has to decide.
+    Ask(AskInfo),
+    /// The decision is being carried out: saved data deleted, the approval written.
+    Saving,
+    /// The app did not open. Stays until the next [`AppCmd::Open`] or [`AppCmd::Cancel`].
+    Failed(OpenFail),
+}
+
+/// A request about apps.
+#[cfg(feature = "apps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppCmd {
+    /// Read the list again.
+    Rescan,
+    /// Open an app of the card.
+    Open(AppId),
+    /// Allow the app of [`Opening::Ask`] and open it. Refused in any other state.
+    Allow {
+        /// Delete what an earlier app with this id has saved, before this one starts. Only for a new
+        /// app with [`AskInfo::saved_data`].
+        delete_data: bool,
+    },
+    /// Do not open the app, or forget why it did not open.
+    Cancel,
+    /// Stop allowing an app. Ends in [`AppResult::Revoked`].
+    Revoke(AppId),
+    /// Delete what an app has saved. Ends in [`AppResult::DataDeleted`].
+    DeleteData(AppId),
+    /// Find out [`AllowedApp::data_bytes`].
+    DataSize(AppId),
+}
+
+/// Why a command about apps was refused.
+#[cfg(feature = "apps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppCmdErr {
+    /// This node opens no apps from a card.
+    Unsupported,
+    /// Something else is being done; try again.
+    Busy,
+    /// There is no such app, or nothing to allow.
+    NotFound,
+}
+
+/// The outcome of a command about an app.
+#[cfg(feature = "apps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppResult {
+    /// An app is not allowed any more in this run. It stays so after a restart only when the write
+    /// worked: say "No longer allowed" only then.
+    Revoked {
+        /// The app.
+        id: AppId,
+        /// The slot, its revision, and whether it was written.
+        write: Written,
+    },
+    /// What an app had saved was to be deleted.
+    DataDeleted {
+        /// The app.
+        id: AppId,
+        /// Nothing is left.
+        ok: bool,
+    },
+    /// An app has ended, and what it changed last is not on the card. No command asks for this.
+    ChangesLost,
+    /// A backup did not begin: the card failed while it ended an app's save before. No command asks for
+    /// this.
+    BackupFailed,
 }
 
 #[cfg(test)]

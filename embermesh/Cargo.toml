@@ -41,6 +41,10 @@ contacts-split = []
 # in a small ring, UI commands through the role's send paths, read-only table views. Only the
 # T-Deck image enables it (through em-app's `ui`); the unit tests always build it.
 ui-tap = ["dep:hkdf"]
+# Sending for an app from the T-Deck's card: `UiCommand::SendBound`, which the role runs only when
+# its live tables still hold exactly the recipient the owner was shown. Only the T-Deck image that
+# runs such apps enables it (through em-app's `apps`); the unit tests always build it.
+ui-apps = ["ui-tap"]
 # The handheld's Bluetooth PIN rule: `CMD_SET_DEVICE_PIN` is refused (`RESP_CODE_DISABLED`) on
 # every link and `CMD_DEVICE_QUERY` reports the PIN as 0, so only the device's own screen sets or
 # shows it. Its Bluetooth update trusts bonds made under a PIN of the user's, which a peer must not

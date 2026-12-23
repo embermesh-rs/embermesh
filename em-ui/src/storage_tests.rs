@@ -202,12 +202,13 @@ fn tapping_the_storage_tile_or_the_settings_row_opens_storage() {
 #[test]
 fn every_state_has_only_the_actions_it_allows() {
     use RowAction::*;
-    let cases: [(StorageState, &[RowAction]); 10] = [
+    let cases: [(StorageState, &[RowAction]); 11] = [
         (StorageState::NoCard, &[]),
         (StorageState::Starting, &[]),
         (StorageState::NeedsConsent, &[UseCard]),
         (StorageState::Ready, &[Backup, ToggleKey, ToggleOverflow]),
         (StorageState::Lost, &[]),
+        (StorageState::NotWritable, &[]),
         (StorageState::NotReadable(NotReadable::NotFat), &[]),
         (StorageState::NotReadable(NotReadable::CardError), &[]),
         (StorageState::NotReadable(NotReadable::HeaderDamaged), &[]),
@@ -252,6 +253,7 @@ fn layouts_fit_the_content_area_and_touch_targets_are_28_px() {
         StorageState::NeedsConsent,
         StorageState::Ready,
         StorageState::Lost,
+        StorageState::NotWritable,
         StorageState::NotReadable(NotReadable::NotFat),
         StorageState::NotReadable(NotReadable::RolledBack),
         StorageState::Working {
@@ -528,6 +530,11 @@ fn problem_dialogs_say_what_is_wrong_and_open_the_storage_screen() {
             "Card is older than expected. Use anyway?",
         ),
         (StorageState::Lost, DialogKind::Lost, "stopped answering"),
+        (
+            StorageState::NotWritable,
+            DialogKind::NotWritable,
+            "lock switch",
+        ),
     ];
     for (state, kind, text) in cases {
         let mut n = FakeNode::with_card();
@@ -578,6 +585,9 @@ fn the_screen_texts_match_the_guidance() {
             .contains("Card is older than expected. Use anyway?")
     );
     assert!(text(StorageState::NeedsConsent).contains("can never be read again"));
+    let t = text(StorageState::NotWritable);
+    assert!(t.contains("Card not writable") && t.contains("lock switch"));
+    assert!(t.contains("another card") && !t.contains("lost"));
 }
 
 #[test]
@@ -1025,6 +1035,7 @@ fn random_input_with_storage_never_panics_wipes_the_passphrase_and_strips_match(
         StorageState::NeedsConsent,
         StorageState::Ready,
         StorageState::Lost,
+        StorageState::NotWritable,
         StorageState::NotReadable(NotReadable::NotFat),
         StorageState::NotReadable(NotReadable::CardError),
         StorageState::NotReadable(NotReadable::HeaderDamaged),

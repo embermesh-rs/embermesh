@@ -395,6 +395,25 @@ fn no_app_opens_while_the_user_enters_something() {
 }
 
 #[test]
+fn the_user_reads_about_damaged_data_after_the_app() {
+    let mut n = FakeNode::sample();
+    let mut ui = booted(&mut n);
+    ui.app_started("Game", T);
+    let running = render_full(&ui);
+    ui.app_data_damaged(T);
+    assert!(render_full(&ui) == running, "not over the app's page");
+    ui.tick(&mut n, T + 50_000);
+    ui.app_ended("Game", AppEnd::Quiet, T + 60_000);
+    ui.sync(&mut n, T + 60_000);
+    assert!(ui.toast_open());
+    // As wide as a toast without a button: nothing of it is cut off.
+    let (title, text) = crate::app::app_page::DAMAGED;
+    let width = |f: crate::text::Face, s| crate::text::width(&f.font(), s);
+    let title = width(crate::text::Face::BodyBold, title);
+    assert!(title <= 200 && title + 8 + width(crate::text::Face::Small, text) <= 300);
+}
+
+#[test]
 fn being_put_off_does_not_get_in_the_way() {
     let mut n = FakeNode::sample();
     let mut ui = open_setting(&mut n, Page::Bluetooth, SettingId::BlePin, T);

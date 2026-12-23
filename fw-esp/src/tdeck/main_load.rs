@@ -17,6 +17,12 @@ pub(super) fn with<R>(f: impl FnOnce(&Meter, u64) -> R) -> R {
     METER.lock(|m| f(&m.borrow(), Instant::now().as_micros()))
 }
 
+/// The longest the main thread was busy without a break since the last call, microseconds.
+#[cfg(feature = "lua-bench")]
+pub(super) fn take_longest() -> u64 {
+    METER.lock(|m| m.borrow_mut().take_longest())
+}
+
 /// Counts for the main thread's executor.
 #[derive(Debug)]
 pub struct Hooks;

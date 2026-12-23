@@ -51,7 +51,7 @@ def boards_doc():
 GOOD = ["xiao_nrf52840_repeater.uf2", "xiao_nrf52840_repeater-ota.zip", "rak4631_companion.uf2",
         "rak4631_companion-ota.zip", "xiao_nrf54l15_kiss.hex", "xiao_nrf54l15_kiss.elf",
         "rak3112_observer-merged.bin", "rak3112_observer.ota", "rak3112_sensor-merged.bin",
-        f"embermesh-nrf54-tools-{TAG}.tar.gz", f"embermesh-tools-{TAG}.tar.gz"]
+        "LICENSE-lua.txt", f"embermesh-nrf54-tools-{TAG}.tar.gz", f"embermesh-tools-{TAG}.tar.gz"]
 
 
 class Base(unittest.TestCase):
@@ -109,7 +109,7 @@ class Check(Base):
     def test_tool_and_debug_images_are_refused(self):
         for name in ("xiao_nrf52840_maint-ota.zip", "xiao_nrf52840_WIPE-identity-and-contacts.uf2",
                      "xiao_nrf54l15_kiss-dev.hex", "p256_selftest.uf2", "rak3112_observer.bin",
-                     "rak3112_observer.elf", "manifest.json", "notes.md"):
+                     "rak3112_observer.elf", "manifest.json", "notes.md", "gdfu-LICENSE.txt"):
             with self.subTest(name=name):
                 self.refused(name)
                 os.remove(os.path.join(self.dist, name))
