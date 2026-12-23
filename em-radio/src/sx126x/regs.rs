@@ -56,6 +56,8 @@ pub const PA_LUT: u8 = 0x01;
 
 /// GetStatus chip-mode field (bits 6:4) values.
 pub const MODE_STBY_RC: u8 = 2;
+/// STDBY_XOSC.
+pub const MODE_STBY_XOSC: u8 = 3;
 /// FS: the mode `SetRxTxFallbackMode(FALLBACK_FS)` leaves a duty-cycled chip in after a packet.
 pub const MODE_FS: u8 = 4;
 pub const MODE_RX: u8 = 5;

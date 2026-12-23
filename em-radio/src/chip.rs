@@ -42,6 +42,13 @@ pub trait LoRaChip {
         false
     }
 
+    /// What a [`configure`](Self::configure) error says about the chip itself: other than `Good`,
+    /// it did not answer, or lost what [`init`](Self::init) set, so that only a reset and a new
+    /// `init` can help.
+    fn error_health(_e: &Self::Error) -> ChipHealth {
+        ChipHealth::Good
+    }
+
     /// Enter continuous receive.
     async fn start_rx_continuous(&mut self) -> Result<(), Self::Error>;
 

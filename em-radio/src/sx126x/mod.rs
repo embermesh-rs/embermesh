@@ -122,7 +122,7 @@ pub enum Error<S> {
     EmptyFrame,
     /// A read came back with a status byte no chip sends (attached): nothing answered.
     NoAnswer(u8),
-    /// The chip does not hold what was just written to it: the OCP register read instead.
+    /// The chip lost what `init` wrote: the OCP register read instead.
     SettingsLost(u8),
 }
 
@@ -892,9 +892,14 @@ where
             &[pa.duty_cycle, pa.hp_max, pa.device_sel, PA_LUT],
         )
         .await?;
-        // SetPaConfig does not update OCP; the HP PA needs 140 mA.
-        self.write_register(REG_OCP, pa.ocp).await?;
         self.command(SET_TX_PARAMS, &[pa.power.to_be_bytes()[0], RAMP_800_US])
+            .await
+    }
+
+    /// SetPaConfig does not update OCP; the HP PA needs 140 mA. Not written by `configure`, whose
+    /// readback of it would else hide that the chip was reset since `init`.
+    async fn write_ocp(&mut self, kind: LoraChipKind) -> Res<(), SPI::Error> {
+        self.write_register(REG_OCP, tables::pa_setting(kind, 0).ocp)
             .await
     }
 
@@ -977,6 +982,7 @@ where
         // Re-assert PA, OCP and power: the chip keeps them in retention RAM,
         // which a disturbed bus can corrupt silently.
         self.apply_pa(info.kind, cfg.tx_power_dbm).await?;
+        self.write_ocp(info.kind).await?;
         if info.kind != LoraChipKind::Sx1261 {
             // DS §15.2: TX clamp workaround for the high-power PA.
             self.update_register(REG_TX_CLAMP_CFG, 0, 0x1E).await?;
@@ -1007,6 +1013,14 @@ where
 
     fn is_config_refused(e: &Self::Error) -> bool {
         matches!(e, Error::InvalidConfig(_))
+    }
+
+    fn error_health(e: &Self::Error) -> ChipHealth {
+        match e {
+            Error::NoAnswer(_) => ChipHealth::NoAnswer,
+            Error::SettingsLost(_) => ChipHealth::Reset,
+            _ => ChipHealth::Good,
+        }
     }
 
     /// Reset pulse (a GPIO, not a bus write), then GetStatus and the version
@@ -1092,8 +1106,7 @@ where
         let [d_hi, d_lo] = DIO1_MASK.to_be_bytes();
         self.command(SET_DIO_IRQ_PARAMS, &[m_hi, m_lo, d_hi, d_lo, 0, 0, 0, 0])
             .await?;
-        self.write_register(REG_OCP, tables::pa_setting(info.kind, 0).ocp)
-            .await?;
+        self.write_ocp(info.kind).await?;
         self.install_retention_list().await?;
         self.clear_irq_raw(IRQ_ALL).await?;
         self.set_rf_path(RfPath::Off)?;
@@ -1152,6 +1165,8 @@ where
         self.write_rx_gain().await?;
         self.apply_rx_strong_signal_fix().await?;
         // Every write above succeeds on a silent bus too: only an answer proves the chip took them.
+        // OCP is as `init` left it unless the chip was reset since, at any point: then the TCXO, the
+        // RF switch and the IRQ routing are gone too.
         let mut ocp = [0u8; 1];
         self.read_answered(REG_OCP, &mut ocp).await?;
         if ocp[0] != tables::pa_setting(info.kind, 0).ocp {
@@ -1402,8 +1417,8 @@ where
         self.set_rx_boosted_gain(on).await
     }
 
-    /// One register read: the status byte must name a chip mode, and OCP must hold what `init` and
-    /// `configure` wrote. A cold reset puts OCP back to 60 mA (0x18, ZephCore
+    /// One register read: the status byte must name a chip mode, and OCP must hold what `init`
+    /// wrote. A cold reset puts OCP back to 60 mA (0x18, ZephCore
     /// `sx126x_hal_configure_tx_params`), which on the SX1262 and SX1268 is not our 0x38. In
     /// continuous RX the chip must also report RX: a reset chip sits in STBY_RC. A sleeping chip
     /// is woken and put back into its cycle, as by any other read.
@@ -1414,10 +1429,15 @@ where
         let status = self.read_registers_unchecked(REG_OCP, &mut ocp).await?;
         self.dc_resume(woke).await?;
         let mode = tables::status_chip_mode(status);
-        let receiving = self.mode != Mode::Rx || self.dc_args.is_some() || mode == MODE_RX;
+        // The driver never puts the chip into STBY_XOSC; a bus stuck at the OCP value reads as it.
+        let expected = if self.mode == Mode::Rx && self.dc_args.is_none() {
+            mode == MODE_RX
+        } else {
+            mode != MODE_STBY_XOSC
+        };
         Ok(if !tables::is_valid_chip_mode(mode) {
             ChipHealth::NoAnswer
-        } else if receiving && ocp[0] == tables::pa_setting(info.kind, 0).ocp {
+        } else if expected && ocp[0] == tables::pa_setting(info.kind, 0).ocp {
             ChipHealth::Good
         } else {
             ChipHealth::Reset

@@ -62,6 +62,8 @@ struct State {
     /// Bits only visible to a status read (PREAMBLE_DETECTED).
     polled: Irq,
     dio1_broken: bool,
+    /// DIO1 stuck high while transmitting, with these IRQs to read every time.
+    stuck: Irq,
     probe_ok: bool,
     /// The next N probes fail; the one after them finds a sound chip.
     probe_faults: u32,
@@ -132,6 +134,7 @@ impl Default for State {
             empty_reads: 0,
             polled: Irq::empty(),
             dio1_broken: false,
+            stuck: Irq::empty(),
             probe_ok: true,
             probe_faults: 0,
             probed_at: Vec::new(),
@@ -305,7 +308,7 @@ impl LoRaChip for Fake {
             let st = self.st();
             if st.dio1_broken {
                 Poll::Ready(Err(FakeErr::Bus))
-            } else if st.irq.is_empty() {
+            } else if st.irq.is_empty() && (st.stuck.is_empty() || st.mode != Mode::Tx) {
                 Poll::Pending
             } else {
                 Poll::Ready(Ok(()))
@@ -315,7 +318,10 @@ impl LoRaChip for Fake {
     }
     async fn take_irq(&mut self) -> Result<Irq, FakeErr> {
         let mut st = self.st();
-        let irq = st.irq | st.polled;
+        let mut irq = st.irq | st.polled;
+        if st.mode == Mode::Tx {
+            irq |= st.stuck;
+        }
         st.irq = Irq::empty();
         if st.empty_reads > 0 {
             // A chip whose answer the driver could not trust: DIO1 was high, the read is empty.
@@ -4295,8 +4301,10 @@ fn events_without_an_irq_restart_only_a_chip_that_fails_its_check() {
             let (fake, mut port) = (r.fake, r.port);
             drive(r.service, async {
                 live(&fake, &mut port, 2).await;
-                for i in 0..3 {
-                    assert_eq!(port.control().restarts().0, 0, "event {i}");
+                // Three to doubt the chip, and three failed checks from the third on.
+                for i in 0..5 {
+                    // A sample adds its own failed check before the last one.
+                    assert!(i == 4 || port.control().restarts().0 == 0, "event {i}");
                     if i == 2 {
                         fake.st().health = health;
                     }
@@ -4309,6 +4317,57 @@ fn events_without_an_irq_restart_only_a_chip_that_fails_its_check() {
             });
         });
     }
+}
+
+/// A glitch while the check after three empty reads runs.
+#[test]
+fn one_failed_check_among_empty_reads_restarts_nothing() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            live(&fake, &mut port, 2).await;
+            for i in 0..9 {
+                let bad = i % 3 == 2;
+                fake.st().health = if bad {
+                    ChipHealth::NoAnswer
+                } else {
+                    ChipHealth::Good
+                };
+                fake.st().empty_reads = 1;
+                fake.raise(Irq::RX_DONE);
+                advance_ms(1);
+                settle().await;
+                let mut buf = [0u8; MAX_TRANS_UNIT];
+                while port.recv_raw(&mut buf).is_some() {}
+                settle().await;
+            }
+            assert!(fake.count("check") >= 4);
+            fake.st().health = ChipHealth::Good;
+            live(&fake, &mut port, 60).await;
+            assert_eq!(port.control().restarts().0, 0);
+        });
+    });
+}
+
+/// The samples space the restarts by themselves, whether or not each counts as a relapse.
+#[test]
+fn a_relapsing_chip_is_not_restarted_in_quick_succession_at_the_longest_interval() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| {
+        s.incurable = true;
+        s.health = ChipHealth::Reset;
+    });
+    port.control().set_cad_config(probe_cfg(255));
+    drive(service, live(&fake, &mut port, 8_000));
+    let st = fake.st();
+    let gaps: Vec<u64> = st.probed_at[2..].windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.len() > 10);
+    assert!(gaps.iter().all(|g| *g >= 255_000), "{gaps:?}");
 }
 
 #[test]
@@ -4360,5 +4419,23 @@ fn a_healthy_chip_is_never_restarted() {
         });
         assert_eq!(fake.count("probe"), 1);
         assert!(fake.count("check") > 200);
+    });
+}
+
+/// DIO1 stuck high while a frame goes out: the wait for its end is over at once, not at the
+/// deadline, which a transmit that always has an event to serve would never look at.
+#[test]
+fn events_without_end_do_not_hold_a_transmit() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            until("rx", || port.is_in_recv_mode()).await;
+            port.start_send_raw(&[1, 2, 3]).unwrap();
+            until("tx", || fake.mode() == Mode::Tx).await;
+            fake.st().stuck = Irq::HEADER_ERR;
+            until("the end", || fake.mode() != Mode::Tx).await;
+            settle().await;
+            assert_eq!(port.take_send_outcome(), Some(TxOutcome::Failed));
+        });
     });
 }

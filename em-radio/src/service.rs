@@ -29,7 +29,8 @@
 //!   the frame to the chip. A frame the chip has, its own CAD included, finishes on the
 //!   configuration it started with, and a newer one is applied right after.
 //! - **Chip health:** [`FAULT_MISSES`] failures of one kind in a row mean the chip is not usable:
-//!   [`LoRaChip::check`] at a noise-floor sample, DIO1 with no IRQ to read (confirmed by a check),
+//!   [`LoRaChip::check`] at a noise-floor sample or among many events, DIO1 with no IRQ to read
+//!   (confirmed by as many checks),
 //!   a calibration CAD that does not finish, or an RX start error. The chip is then reset and
 //!   brought up again as after a failed configuration, for as long as it takes, and nothing is
 //!   transmitted meanwhile. A chip that does not answer at boot is treated the same.
@@ -119,8 +120,20 @@ const RESET_AFTER: u8 = 3;
 /// Failures of one kind in a row that condemn the chip. One or two can be a glitch.
 const FAULT_MISSES: u8 = 3;
 
+/// Events with an IRQ to read between two checks of the chip. A bus stuck at a byte that looks like
+/// a received frame raises them without end, perhaps too fast for a noise-floor sample to get a turn.
+const EVENTS_PER_CHECK: u8 = 8;
+
+/// Events other than its end that a transmit puts up with. IRQs are cleared before it, so a sound
+/// chip raises none.
+const TX_STRAY_EVENTS: u8 = 8;
+
 /// A chip condemned again within this time of its last restart waits before the next one, with the
-/// pauses of a failed configuration (250 ms doubling to 32 s). Longer than it takes to condemn it.
+/// pauses of a failed configuration (250 ms doubling to 32 s). Three failed checks at noise-floor
+/// samples take up to twice the sample interval plus 10 s: about 40 s at the default
+/// `probe.interval` of 15 s, about 520 s at 255 s. From about 140 s on, a relapse found that way can
+/// come later than this and restart the chip without a pause. The samples then keep the restarts
+/// minutes apart by themselves. Other failures do not depend on the interval.
 const RELAPSE: Duration = Duration::from_secs(300);
 
 /// CAD detMin used with the chip's base detPeak.
@@ -204,6 +217,8 @@ enum Applied {
     Refused,
     /// A bus or chip fault.
     Failed,
+    /// Only a chip reset can help ([`LoRaChip::error_health`]).
+    Lost(RadioFault),
 }
 
 /// How far bring-up got.
@@ -233,6 +248,19 @@ struct Misses {
     irq: u8,
     cad: u8,
     rx_start: u8,
+    /// Events with an IRQ since the last good check.
+    events: u8,
+    /// Why the last check failed; `None` after a good one.
+    doubt: Option<RadioFault>,
+}
+
+/// The fault behind a failed check, if it failed.
+fn chip_fault(health: ChipHealth) -> Option<RadioFault> {
+    match health {
+        ChipHealth::Good | ChipHealth::Unsupported => None,
+        ChipHealth::Reset => Some(RadioFault::ChipReset),
+        ChipHealth::NoAnswer => Some(RadioFault::NoAnswer),
+    }
 }
 
 /// Counts one more failure; true once there were [`FAULT_MISSES`] in a row.
@@ -573,16 +601,15 @@ impl<C: LoRaChip> RadioService<C> {
 
     /// Checks the chip's health. False: not to be used now.
     async fn check_chip(&mut self) -> bool {
-        let fault = match self.chip.check().await {
-            Ok(ChipHealth::Good | ChipHealth::Unsupported) => {
-                self.misses.check = 0;
-                return true;
-            }
-            Ok(ChipHealth::Reset) => RadioFault::ChipReset,
-            Ok(ChipHealth::NoAnswer) | Err(_) => RadioFault::NoAnswer,
-        };
+        let health = self.chip.check().await.unwrap_or(ChipHealth::NoAnswer);
+        self.misses.doubt = chip_fault(health);
+        if self.misses.doubt.is_none() {
+            self.misses.check = 0;
+            self.misses.events = 0;
+            return true;
+        }
         if missed(&mut self.misses.check) {
-            self.fault = Some(fault);
+            self.fault = self.misses.doubt;
         }
         false
     }
@@ -604,12 +631,12 @@ impl<C: LoRaChip> RadioService<C> {
                 // or answering with a status the driver could not trust): the frame, if any, is
                 // gone, but the receiver must not be: re-enter RX and count it.
                 let rearm = read.is_ok() && self.dc_active_now();
-                // Such a chip does that now and then, so a row of them only counts if the chip
-                // fails a check too.
+                // Such a chip does that now and then, so a row of them only has the chip checked, at
+                // each further one until it passes. A stuck DIO1 brings those at once.
                 if missed(&mut self.misses.irq) {
-                    self.misses.irq = 0;
-                    self.misses.check = FAULT_MISSES;
-                    if !self.check_chip().await {
+                    if self.check_chip().await {
+                        self.misses.irq = 0;
+                    } else if self.fault.is_some() {
                         self.fault = Some(RadioFault::NoIrq);
                     }
                 }
@@ -638,6 +665,11 @@ impl<C: LoRaChip> RadioService<C> {
         }
         if irq.contains(Irq::RX_DONE) {
             self.receive().await;
+        }
+        // Not after a probe's RX, which has ended: the chip is not receiving then.
+        self.misses.events = self.misses.events.saturating_add(1);
+        if self.misses.events >= EVENTS_PER_CHECK && !probing {
+            self.check_chip().await;
         }
         if timed_out && was_dc && !probing {
             self.shared.dc_restarts.fetch_add(1, Ordering::Relaxed);
@@ -992,13 +1024,16 @@ impl<C: LoRaChip> RadioService<C> {
         let started = Instant::now();
         let budget = u64::from(tx_wait_budget_ms(&self.cfg, len));
         let deadline = started + Duration::from_millis(budget);
+        let mut strays = 0;
         let sent = loop {
             match select(self.chip.wait_dio1(), Timer::at(deadline)).await {
                 Either::First(Ok(())) => match self.chip.take_irq().await {
                     Ok(irq) if irq.contains(Irq::TX_DONE) => break true,
                     Ok(irq) if irq.is_empty() || irq.contains(Irq::TIMEOUT) => break false,
-                    // Anything else is not this transmit's end.
-                    Ok(_) => {}
+                    // Anything else is not this transmit's end. With DIO1 stuck high it would keep
+                    // the deadline from being looked at.
+                    Ok(_) if strays < TX_STRAY_EVENTS => strays += 1,
+                    Ok(_) => break false,
                     Err(_) => break false,
                 },
                 Either::First(Err(_)) | Either::Second(()) => break false,
@@ -1083,7 +1118,7 @@ impl<C: LoRaChip> RadioService<C> {
         let result = match self.chip.configure(cfg).await {
             Ok(()) => Applied::Yes,
             Err(e) if C::is_config_refused(&e) => Applied::Refused,
-            Err(_) => Applied::Failed,
+            Err(e) => chip_fault(C::error_health(&e)).map_or(Applied::Failed, Applied::Lost),
         };
         let ok = result == Applied::Yes;
         if ok {
@@ -1157,6 +1192,14 @@ impl<C: LoRaChip> RadioService<C> {
         s.resting.store(false, Ordering::Release);
         self.retry_at = None;
         self.leave_rx();
+        // A chip in doubt may have been reset: configured without a bring-up it would pass the next
+        // check, but run without what only `init` sets.
+        let doubt = self.misses.doubt.take();
+        if let Some(why) = self.fault.take().or(doubt)
+            && !self.reset
+        {
+            self.condemn(why);
+        }
         while let Some(cfg) = self.target {
             let end = *self
                 .burst_until
@@ -1164,6 +1207,7 @@ impl<C: LoRaChip> RadioService<C> {
             if self.reset {
                 s.restarts.fetch_add(1, Ordering::Relaxed);
                 self.reset = !self.bring_up().await;
+                self.misses = Misses::default();
             }
             let applied = if self.reset {
                 Applied::Failed
@@ -1186,7 +1230,10 @@ impl<C: LoRaChip> RadioService<C> {
                     self.target = (self.ran && self.cfg != cfg).then_some(self.cfg);
                     log::warn!("radio settings refused, transmit off");
                 }
-                Applied::Failed => {
+                Applied::Failed | Applied::Lost(_) => {
+                    if let Applied::Lost(why) = applied {
+                        self.condemn(why);
+                    }
                     let now = Instant::now();
                     let mut ms = RETRY_PAUSE_MS;
                     // A chip that is not there gets one reset per pause: no signal on the air
@@ -1215,17 +1262,26 @@ impl<C: LoRaChip> RadioService<C> {
     async fn sample_noise_floor(&mut self) {
         let seq = self.shared.floor_requested.load(Ordering::Acquire);
         // A probe RX is running on a signal: no floor from it.
-        if self.stage != Stage::Configured || !self.rx_armed || self.probe_deadline.is_some() {
+        if self.stage != Stage::Configured || self.probe_deadline.is_some() {
+            return;
+        }
+        if !self.rx_armed {
+            // RX was lost, perhaps because the chip is.
+            self.check_chip().await;
             return;
         }
         let from_dc = self.shared.dc_active.load(Ordering::Acquire);
-        // In duty cycle the chip may sleep: the burst checks it once it is awake. Before the busy
-        // check, because a bus that reads all ones looks busy for ever.
+        // In duty cycle the chip may sleep: the burst checks it once it is awake. Otherwise before
+        // the busy check, because a stuck bus can look busy for ever.
         if !from_dc && !self.check_chip().await {
             return;
         }
         // No signal energy in the floor.
         if self.receiving_now().await {
+            // A chip that says so in duty cycle is awake, and a stuck bus says so for ever.
+            if from_dc {
+                self.check_chip().await;
+            }
             return;
         }
         let burst = self.floor_burst(from_dc).await;
