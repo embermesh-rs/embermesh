@@ -38,16 +38,16 @@ shows a new public key to its host after the upgrade.
 
 1. **Back up.** Nothing here is meant to lose data, but it is a firmware swap.
    - XIAO nRF54L15: run `cargo xtask backup xiao54 <dir>` (or `tools/nrf54-backup.sh`). See [flashing.md](flashing.md#1-back-up).
-   - nRF52840 boards (XIAO nRF52840, Heltec T1, Heltec T096, RAK3401, LilyGo T-Echo): back up the
-     node while it still runs ZephCore (this builds the `maint` tool image if you have none). `<board>` is `xiao`, `t1`, `rak` or
-     `techo`, and `<SERIAL>` is in the board's `/dev/serial/by-id/` name (see
+   - nRF52840 boards (XIAO nRF52840, Heltec T1, Heltec T096, RAK3401, LilyGo T-Echo, ThinkNode M1): back up the
+     node while it still runs ZephCore (this builds the `maint` tool image if you have none). `<board>` is `xiao`, `t1`, `t096`, `rak`,
+     `techo` or `m1`, and `<SERIAL>` is in the board's `/dev/serial/by-id/` name (see
      [flashing.md](flashing.md#the-quick-way-cargo-xtask-flash)):
 
      ```sh
      cargo xtask backup <board> --serial <SERIAL> ~/em-backup/<board>
      ```
 
-     The backup holds the ZephCore app, the identity, settings, bonds and (XIAO, T-Echo) the
+     The backup holds the ZephCore app, the identity, settings, bonds and (XIAO, T-Echo, ThinkNode M1) the
      contacts. It is bound to this node. See
      [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) for the details.
      It also helps to export your contacts from the app and to save the node's private key
@@ -147,7 +147,7 @@ EmberMesh keeps ZephCore's on-disk format, including the filesystem's own versio
 ZephCore can read the volume again.
 
 - **nRF52840 boards.** With a backup of stock ZephCore, one command puts back its app, identity,
-  settings, bonds and (XIAO, T-Echo) contacts:
+  settings, bonds and (XIAO, T-Echo, ThinkNode M1) contacts:
 
   ```sh
   cargo xtask restore <board> --serial <SERIAL> ~/em-backup/<board>

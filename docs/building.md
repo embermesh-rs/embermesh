@@ -159,6 +159,8 @@ nRF52840 images (43):
 | Seeed Wio Tracker L1 (untested) | `seeed_wio_tracker_l1_{repeater,companion,room_server,sensor,kiss}` | `0x27000` |
 | RAK WisMesh Tag (untested) | `rak_wismesh_tag_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 | Elecrow ThinkNode M3 (untested) | `elecrow_thinknode_m3_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
+| Elecrow ThinkNode M1 (untested) | `elecrow_thinknode_m1_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
+| LilyGo T-Echo Lite (untested) | `lilygo_techo_lite_{repeater,companion,room_server,sensor,kiss}` | `0x26000` |
 
 The RAK4631 images are built (also by `build all`) and released. They carry the
 `env-sensors` feature. The T1000-E's companion and repeater are built the same way and released.
@@ -183,6 +185,10 @@ KISS. The L1 images are not for the Wio Tracker L1 1W.
 The ThinkNode M3 images are released, marked Untested, with the same role set and size targets (its
 `maint` and `wipe` go into the tools bundle). They carry `lr1110` and, but for KISS, `gps`. It has
 no screen, so its companion is the display-less one.
+
+The ThinkNode M1 and T-Echo Lite images are released, marked Untested, with the T-Echo's role set and
+size targets. The M1's have the T-Echo's features. The T-Echo Lite's add `epd-192x176`, its screen
+size, and have no `qspi`: its flash is not used, so contacts and channels are in the chip's own flash.
 
 The `repeater_bridge_rs232` images are the repeater with an RS232 bridge: see
 [bridges.md](bridges.md). They are enabled in the image table (`BRIDGE_RELEASED`) but not yet collected into releases: build them yourself.
@@ -327,7 +333,7 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask sign <file.ota>... [--key-file <path> \| --key-stdin]` | Sign ESP32-S3 OTA packages in place. See [OTA packages](#ota-packages). |
 | `cargo xtask ota-keygen <dir>` | Make an OTA signing key in `<dir>` and print its public key. |
 
-Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `heltec-t096` (`t096`), `rak3401-1w` (`rak`), `rak4631` (no alias: `rak` is the RAK3401), `seeed-t1000e` (`t1000e`), `seeed-sensecap-solar` (`solar-p1`), `heltec-t114` (`t114`), `seeed-wio-tracker-l1` (`wio-l1`), `rak-wismesh-tag` (`wismesh-tag`), `elecrow-thinknode-m3` (`m3`), `lilygo-techo` (`techo`),
+Boards: `xiao-nrf52840` (`xiao`), `heltec-t1` (`t1`), `heltec-t096` (`t096`), `rak3401-1w` (`rak`), `rak4631` (no alias: `rak` is the RAK3401), `seeed-t1000e` (`t1000e`), `seeed-sensecap-solar` (`solar-p1`), `heltec-t114` (`t114`), `seeed-wio-tracker-l1` (`wio-l1`), `rak-wismesh-tag` (`wismesh-tag`), `elecrow-thinknode-m3` (`m3`), `elecrow-thinknode-m1` (`m1`), `lilygo-techo-lite` (`techo-lite`), `lilygo-techo` (`techo`),
 `xiao-nrf54l15` (`xiao54`), `ablabs-xiao-nrf54l15-lr2021` (`xiao54lr`), `xiao-esp32s3` (`xiaos3`), `rak3112`, `lilygo-tdeck` (`tdeck`), `lilygo-tbeam-1w` (`tbeam1w`), `station-g2` (`g2`), `lilygo-tbeam-supreme` (`tbeams3`). Roles: `companion`, `repeater`, `room-server`, `sensor`, `kiss`, `observer` and the uplink images `repeater-uplink` and `room-server-uplink` (short name `room-uplink`) (ESP32-S3 boards only), the bridge repeaters
 `repeater-bridge-rs232` (XIAO nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow`
 (ESP32-S3 boards only), and the debug-only `bringup` and `p256-selftest`.
@@ -340,7 +346,7 @@ both, so there too the board name and `--serial` are the guard.
 
 Two tool images exist per nRF52840 board and are never nodes: `maint` (the backup and restore
 server) and `wipe`. The `wipe` image erases `/lfs` (identity and contacts), then the bond store and,
-on the XIAO, the T-Echo, the SenseCAP Solar Node and the Wio Tracker L1, the external flash, reads every byte back, and
+on the XIAO, the T-Echo, the ThinkNode M1, the SenseCAP Solar Node and the Wio Tracker L1, the external flash, reads every byte back, and
 resets into the UF2 bootloader; it does this on every boot, so it only ever leaves a blank node. If
 a board's external flash cannot be opened (it does not answer with the board's JEDEC id), the wipe
 stops before the bootloader and no drive appears: it did not finish. `build <board> wipe` writes `<image>.uf2`, `-ota.zip` and
@@ -400,7 +406,7 @@ Two kinds of update package come out of a build. How to use them is in [ota.md](
 - **nRF52840: `<name>-ota.zip`.** A BLE DFU package for the Adafruit bootloader, made for every
   shipped nRF52840 image. It holds the application at the board's app base and the SoftDevice ID
   of the board's bootloader: `0x0123` (S140 7.3.0) on the XIAO, SenseCAP Solar Node P1 and Wio Tracker L1, `0x00B6` (S140 6.1.1) on the Heltec T1,
-  Heltec T096, Heltec T114, T-Echo, RAK3401, RAK4631, WisMesh Tag and ThinkNode M3. The same input gives the same file.
+  Heltec T096, Heltec T114, T-Echo, RAK3401, RAK4631, WisMesh Tag, ThinkNode M3, ThinkNode M1 and T-Echo Lite. The same input gives the same file.
 - **ESP32-S3: `<name>.ota`.** A 160-byte header plus the app image, for the companion, repeater,
   room server and observer images. `build` writes it **unsigned**. A node built with a key refuses
   an unsigned package; sign it with `cargo xtask sign`.
@@ -450,7 +456,7 @@ It warns when an image goes over its target, and CI fails on any `WARN` line.
 
 | Role | Flash target | Free RAM before the stack |
 |---|---|---|
-| companion | 560 KiB (600 KiB for `heltec_t1_companion` and `lilygo_techo_companion`) | at least 16 KiB |
+| companion | 560 KiB (600 KiB with a screen: `heltec_t1_companion`, `heltec_t096_companion`, `lilygo_techo_companion`, `elecrow_thinknode_m1_companion`, `lilygo_techo_lite_companion`) | at least 16 KiB |
 | repeater (also the RS232 bridge repeater) | 450 KiB | at least 64 KiB |
 | room server, sensor | 360 KiB | at least 64 KiB |
 | KISS | 240 KiB | at least 64 KiB |
@@ -478,14 +484,15 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `lr2021` | Radio: the LR2021 driver in place of the SX126x one. nRF54L15 only; set by `cargo xtask` for the `xiao54lr` images. | `xiao54lr` images |
 | `lr1110` | Radio: the LR1110 driver in place of the SX126x one. nRF52840 only; set by `cargo xtask` for the `seeed-t1000e` companion and repeater and the `elecrow-thinknode-m3` node roles. | `seeed_t1000e_{companion,repeater}`, `bringup_t1000e`, the five `elecrow_thinknode_m3_*` role images |
 | `nrf54l15` | Chip: nRF54L15 (no bootloader, SWD only, UARTE20 link, GRTC time driver). Build with `--no-default-features --target thumbv8m.main-none-eabihf`. | all nRF54L15 images |
-| `qspi` | Driver for the external QSPI flash (`/ext`). The build refuses a board that has the flash but not this feature. | XIAO, SenseCAP Solar Node P1, Wio Tracker L1 and T-Echo only |
+| `qspi` | Driver for the external QSPI flash (`/ext`). The build refuses a board that has the flash but not this feature. | XIAO, SenseCAP Solar Node P1, Wio Tracker L1, T-Echo and ThinkNode M1 only |
 | `stack-logs` | Log records from the BLE stack crates. | repeater, room server, sensor, KISS |
 | `quiet-logs` | Compile out every log record in release builds. | companions |
 | `info-logs` | Compile out DEBUG and TRACE records in release builds. | repeater, room server, sensor, KISS |
 | `verbose-logs` | Keep all records and the DEBUG level. Do not combine with `quiet-logs`. | only with `VERBOSE=1` |
-| `display` | Display driver and UI (Heltec T1 and T096 TFT). | `heltec_t1_companion`, `heltec_t096_companion`, `lilygo_techo_*` (repeater, companion) |
-| `epd` | The T-Echo's e-paper in place of the TFT. Implies `display`. | `lilygo_techo_repeater`, `lilygo_techo_companion` |
-| `gps` | GPS receiver driver and duty cycle. | T1, T096, T114, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag and T-Echo images except KISS; `seeed_t1000e_{companion,repeater}`; ThinkNode M3 images except KISS |
+| `display` | Display driver and UI (Heltec T1 and T096 TFT). | `heltec_t1_companion`, `heltec_t096_companion`, `lilygo_techo_*`, `elecrow_thinknode_m1_*` and `lilygo_techo_lite_*` (repeater, companion) |
+| `epd` | The 200x200 e-paper of the T-Echo in place of the TFT. Implies `display`. | `lilygo_techo_{repeater,companion}`, `elecrow_thinknode_m1_{repeater,companion}` |
+| `epd-192x176` | The T-Echo Lite's e-paper size in place of 200x200. Implies `epd`. The build refuses a board with the other size. | `lilygo_techo_lite_{repeater,companion}` |
+| `gps` | GPS receiver driver and duty cycle. | T1, T096, T114, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag, T-Echo, ThinkNode M1 and T-Echo Lite images except KISS; `seeed_t1000e_{companion,repeater}`; ThinkNode M3 images except KISS |
 | `uart-companion` | nRF54L15 only: the companion also answers on the UART. | `-dev` images only |
 | `debug-awake` | A power-off ends in an awake loop so a probe can attach. | `-dev` images only |
 | `rtt` | nRF54L15 only: mirrors the log and the panic cause to RTT. | `-dev` images only |
@@ -568,7 +575,8 @@ windows). The third covers the hardware-free logic of `fw-esp` (`fw-esp/src/pure
 partition tables in `fw-esp/partitions/`. Run it from the root, not from `fw-esp`. The ESP32-S3
 firmware itself is checked inside `fw-esp`, with the Espressif toolchain ready:
 `cargo fmt --check`, `cargo clippy --locked --release --bins -- -D warnings` and
-`cargo build --locked --release`. CI also runs `cargo fmt --all --check` and
+`cargo build --locked --release` (CI builds only `bringup_esp` and `chiptest_esp` this way, and the
+images with `cargo xtask build all`). CI also runs `cargo fmt --all --check` and
 `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` on the workspace,
 and, in `fw-nrf`, `cargo clippy --locked --lib --bins -- -D warnings` once per chip. `fw-nrf` has no
 `--all-targets` or `--all-features` run: its lib and bins have no test targets (they only build for
@@ -582,7 +590,8 @@ before a commit.
 
 ### Screen simulator
 
-The T1 / T096 (160x80 colour TFT) and T-Echo (200x200 e-paper) screens can be rendered to PNG on a
+The T1 / T096 (160x80 colour TFT), T-Echo / ThinkNode M1 (200x200 e-paper) and T-Echo Lite (192x176
+e-paper) screens can be rendered to PNG on a
 Linux host with the firmware's own drawing code, for the website and for review. Each screen is
 written at 1x and at 4x (`@4x`):
 
@@ -591,6 +600,8 @@ cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-l
   --example render_screens -- <out-dir>                    # t1-*.png
 cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu \
   --features epd --example render_screens -- <out-dir>     # techo-*.png
+cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu \
+  --features epd-192x176 --example render_screens -- <out-dir>     # techo-lite-*.png
 ```
 
 ## Patched crates

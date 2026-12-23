@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 WisBlock, Heltec Mesh Node T096, Seeed SenseCAP Solar Node P1, Heltec Mesh Node T114, Seeed Wio Tracker L1, RAK WisMesh Tag, Elecrow ThinkNode M3); nRF54L15 in progress"
+description = "EmberMesh firmware for the nRF52840 boards (XIAO nRF52840, Heltec Mesh Node T1, RAK3401 1 W, LilyGo T-Echo, RAK4631 WisBlock, Heltec Mesh Node T096, Seeed SenseCAP Solar Node P1, Heltec Mesh Node T114, Seeed Wio Tracker L1, RAK WisMesh Tag, Elecrow ThinkNode M3, Elecrow ThinkNode M1, LilyGo T-Echo Lite); nRF54L15 in progress"
 autobins = false
 
 # Separate firmware workspace: not a member of the embermesh workspace.
@@ -628,6 +628,110 @@ test = false
 bench = false
 required-features = ["nrf52840"]
 
+# Elecrow ThinkNode M1. cargo xtask turns the screen (`epd`) and `gps` on for the roles that have them.
+[[bin]]
+name = "elecrow_thinknode_m1_companion"
+path = "src/bin/elecrow_thinknode_m1_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "elecrow_thinknode_m1_repeater"
+path = "src/bin/elecrow_thinknode_m1_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "elecrow_thinknode_m1_room_server"
+path = "src/bin/elecrow_thinknode_m1_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "elecrow_thinknode_m1_sensor"
+path = "src/bin/elecrow_thinknode_m1_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "elecrow_thinknode_m1_kiss"
+path = "src/bin/elecrow_thinknode_m1_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool images, not nodes: the backup and restore server and the wipe image for it
+# (with the external flash).
+[[bin]]
+name = "elecrow_thinknode_m1_maint"
+path = "src/bin/elecrow_thinknode_m1_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "elecrow_thinknode_m1_wipe"
+path = "src/bin/elecrow_thinknode_m1_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# LilyGo T-Echo Lite. cargo xtask turns the screen (`epd`) and `gps` on for the roles that have them.
+[[bin]]
+name = "lilygo_techo_lite_companion"
+path = "src/bin/lilygo_techo_lite_companion.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "lilygo_techo_lite_repeater"
+path = "src/bin/lilygo_techo_lite_repeater.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "lilygo_techo_lite_room_server"
+path = "src/bin/lilygo_techo_lite_room_server.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "lilygo_techo_lite_sensor"
+path = "src/bin/lilygo_techo_lite_sensor.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "lilygo_techo_lite_kiss"
+path = "src/bin/lilygo_techo_lite_kiss.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+# Tool images, not nodes: the backup and restore server and the wipe image for it
+# (no external flash).
+[[bin]]
+name = "lilygo_techo_lite_maint"
+path = "src/bin/lilygo_techo_lite_maint.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
+[[bin]]
+name = "lilygo_techo_lite_wipe"
+path = "src/bin/lilygo_techo_lite_wipe.rs"
+test = false
+bench = false
+required-features = ["nrf52840"]
+
 # Dev only, not shipped: hardware bring-up.
 [[bin]]
 name = "bringup"
@@ -726,7 +830,7 @@ default = ["nrf52840", "stack-logs", "qspi"]
 # `--no-default-features --features nrf52840,...`; repeaters and plain `cargo build` keep it.
 stack-logs = ["trouble-host/log", "nrf-mpsl/log", "nrf-sdc/log"]
 # The external QSPI flash (/ext): the QSPI driver, `QspiExt` and the second littlefs volume
-# instantiation. Boards with the flash (XIAO nRF52840, T-Echo) need it, and the build refuses an image
+# instantiation. Boards with the flash (XIAO nRF52840, T-Echo, ThinkNode M1) need it, and the build refuses an image
 # without it (`ext_flash_needs_qspi` in lib.rs). The Heltec T1 and RAK3401 have no
 # external flash: cargo xtask builds them without it, and `Store` then has no `/ext` type at all.
 # On by default so a plain `cargo build` of any board is complete.
@@ -789,6 +893,8 @@ env-sensors = ["dep:em-sensors"]
 # The T-Echo's SSD1681 e-paper (200x200, 1 bpp) in place of the T1's TFT: the UI draws into a 200x200
 # frame buffer, refreshes are partial with a periodic full one. Implies `display`.
 epd = ["display"]
+# The 1.22" 192x176 glass of the T-Echo Lite instead of the 200x200 one; the same controller.
+epd-192x176 = ["epd"]
 # The chip: exactly one of `nrf52840` and `nrf54l15` (chip/mod.rs refuses anything else).
 # nrf52840 (the shipped boards: nRF52 UF2 bootloader, USB CDC ACM wired link, RTC1 time driver).
 # `em-app/ble-dfu`: the buttonless DFU GATT service, since the Adafruit bootloader has a BLE DFU

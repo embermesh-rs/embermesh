@@ -14,10 +14,23 @@
 use super::font5x7::{CELL_H, CELL_W, GLYPH_W, glyph};
 use super::theme::{BLACK, Color, WHITE};
 
-/// Width in pixels (200 on the T-Echo's e-paper, feature `epd`; 160 on the T1's TFT).
-pub const WIDTH: usize = if cfg!(feature = "epd") { 200 } else { 160 };
-/// Height in pixels (200 or 80).
-pub const HEIGHT: usize = if cfg!(feature = "epd") { 200 } else { 80 };
+/// Width in pixels: 200 on the T-Echo's e-paper (feature `epd`), 192 on the T-Echo Lite's
+/// (feature `epd-192x176`), 160 on the T1's TFT.
+pub const WIDTH: usize = if cfg!(feature = "epd-192x176") {
+    192
+} else if cfg!(feature = "epd") {
+    200
+} else {
+    160
+};
+/// Height in pixels (200, 176 or 80, as [`WIDTH`]).
+pub const HEIGHT: usize = if cfg!(feature = "epd-192x176") {
+    176
+} else if cfg!(feature = "epd") {
+    200
+} else {
+    80
+};
 /// Bytes per row.
 pub const ROW_BYTES: usize = WIDTH / 8;
 /// Bytes per expanded RGB565 row.

@@ -405,7 +405,11 @@ impl<'a> Job<'a> {
         }
         if !known {
             if !self.allow_unknown {
-                let next = if self.foreign {
+                let next = if self.foreign && self.board == Board::LilygoTechoLite {
+                    "flash --foreign takes only a known one: this board's own, as LilyGo ships it. \
+                     OTAFIX has no build for the T-Echo Lite, and the T-Echo's is not for it"
+                        .to_owned()
+                } else if self.foreign {
                     "flash --foreign takes only a known one: install the board's OTAFIX \
                      bootloader with a backup before and a data restore after (docs/ota.md), \
                      then retry"
@@ -1232,6 +1236,8 @@ mod tests {
             (Board::SeeedWioTrackerL1, "TRACKER L1"),
             (Board::RakWismeshTag, "WisMesh-Tag"),
             (Board::ElecrowThinkNodeM3, "nRF52840-ThinkNode-M3-v1"),
+            (Board::ElecrowThinkNodeM1, "nRF52840-ThinkNodeM1-v1"),
+            (Board::LilygoTechoLite, "T-Echo-Lite-nRF52840"),
         ];
         for (own, id) in ids {
             let info = BootInfo {

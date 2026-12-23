@@ -145,8 +145,8 @@ pub struct BoardSpec {
     pub app: Region,
     /// EmberMesh's data windows on this board: the bond store, then `/lfs`.
     pub data: &'static [Region],
-    /// The external QSPI flash (2 MiB, on the XIAO nRF52840, the T-Echo and the SenseCAP Solar
-    /// Node), which holds `/ext`;
+    /// The external QSPI flash (2 MiB, on the XIAO nRF52840, the T-Echo, the ThinkNode M1, the
+    /// SenseCAP Solar Node and the Wio Tracker L1), which holds `/ext`;
     /// `None` on boards without one. The addresses are in the part's own space, from 0.
     pub ext: Option<Region>,
     /// ESP32-S3 boards that share a partition table with another board, and the Heltec V3: the
@@ -374,6 +374,15 @@ pub const BOARDS: &[BoardSpec] = &[
     },
     // The Elecrow ThinkNode M3: the RAK4631's layout (S140 6.1.1, app at 0x26000).
     nrf52("elecrow-thinknode-m3", "m3", 0x2_6000),
+    // The Elecrow ThinkNode M1: the T-Echo's layout (S140 6.1.1, app at 0x26000) and external
+    // flash.
+    BoardSpec {
+        ext: Some(EXT_QSPI),
+        ..nrf52("elecrow-thinknode-m1", "m1", 0x2_6000)
+    },
+    // The LilyGo T-Echo Lite: the T1's layout (S140 6.1.1, app at 0x26000; its QSPI flash is not
+    // used).
+    nrf52("lilygo-techo-lite", "techo-lite", 0x2_6000),
 ];
 
 /// The board with canonical name or alias `name`.
@@ -974,11 +983,15 @@ mod tests {
                 assert!(d.end() <= u64::from(b.flash_size), "{}", b.name);
             }
         }
-        assert_eq!(BOARDS.len(), 23);
+        assert_eq!(BOARDS.len(), 25);
         for b in BOARDS {
             let want = matches!(
                 b.name,
-                "xiao-nrf52840" | "lilygo-techo" | "seeed-sensecap-solar" | "seeed-wio-tracker-l1"
+                "xiao-nrf52840"
+                    | "lilygo-techo"
+                    | "seeed-sensecap-solar"
+                    | "seeed-wio-tracker-l1"
+                    | "elecrow-thinknode-m1"
             );
             assert_eq!(b.ext, want.then(|| Region::new(0, 0x20_0000)), "{}", b.name);
         }
@@ -1173,7 +1186,28 @@ mod tests {
             (rak.chip, rak.flash_size, rak.app, rak.data, rak.ext)
         );
         assert_eq!(m3.app.addr, 0x2_6000);
-        for near in ["thinknode", "thinknode-m3", "m1", "M3"] {
+        for near in ["thinknode", "thinknode-m3", "m6", "M3"] {
+            assert_eq!(board(near), None, "{near}");
+        }
+    }
+
+    #[test]
+    fn the_thinknode_m1_has_the_techo_layout_and_the_techo_lite_the_t1s() {
+        for (name, alias, like) in [
+            ("elecrow-thinknode-m1", "m1", "lilygo-techo"),
+            ("lilygo-techo-lite", "techo-lite", "heltec-t1"),
+        ] {
+            let b = board(name).unwrap();
+            let s = board(like).unwrap();
+            assert_eq!(board(alias), Some(b));
+            assert_eq!(
+                (b.chip, b.flash_size, b.app, b.data, b.ext),
+                (s.chip, s.flash_size, s.app, s.data, s.ext),
+                "{name}"
+            );
+            assert_eq!(b.app.addr, 0x2_6000);
+        }
+        for near in ["thinknode-m1", "M1", "lite", "t-echo-lite"] {
             assert_eq!(board(near), None, "{near}");
         }
     }

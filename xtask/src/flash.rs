@@ -794,6 +794,13 @@ mod tests {
                 "ELECROW ThinkNode-M3",
                 "nRF52840-ThinkNode-M3-v1",
             ),
+            (
+                Board::ElecrowThinkNodeM1,
+                "ELECROW ThinkNodeM1",
+                "nRF52840-ThinkNodeM1-v1",
+            ),
+            (Board::LilygoTechoLite, "Lilygo", "T-Echo-Lite-nRF52840"),
+            (Board::Techo, "LilyGo T-Echo", "nRF52840-TEcho-v1"),
             // A factory Tag has the RAK4631's bootloader.
             (
                 Board::RakWismeshTag,
@@ -849,6 +856,20 @@ mod tests {
                 "ELECROW ThinkNodeM6",
                 "nRF52840-ThinkNodeM6-v1",
             ),
+            (
+                Board::ElecrowThinkNodeM1,
+                "ELECROW ThinkNode-M3",
+                "nRF52840-ThinkNode-M3-v1",
+            ),
+            (
+                Board::ElecrowThinkNodeM1,
+                "LilyGo T-Echo",
+                "nRF52840-TEcho-v1",
+            ),
+            // The T-Echo and the T-Echo Lite, both ways.
+            (Board::Techo, "Lilygo", "T-Echo-Lite-nRF52840"),
+            (Board::LilygoTechoLite, "LilyGo T-Echo", "nRF52840-TEcho-v1"),
+            (Board::LilygoTechoLite, "LilyGo T-Echo", "LilyGo-T-Echo-v1"),
             (
                 Board::SeeedWioTrackerL1,
                 "Seeed TRACKER L1",

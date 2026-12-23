@@ -1,11 +1,22 @@
 name: Firmware
 
 # The firmware: fw-nrf clippy on the pinned nightly (nRF52840 and nRF54L15); fw-esp format, clippy
-# and build on the Espressif toolchain (ESP32-S3); and every image built by build.yml
-# (cargo xtask build all: all UF2, nRF54 and ESP32-S3 images, with the size gates).
+# and debug binaries on the Espressif toolchain (ESP32-S3); and every image built by build.yml
+# (cargo xtask build all: all UF2, nRF54 and ESP32-S3 images, with the size gates). The three run in
+# parallel, on every pull request and on pushes to dev and main.
 on:
-  push:
+  # Not for a change to the documentation alone: no job here reads docs/ or the root *.md files.
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+  push:
+    branches: [dev, main]
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+  # For a branch without a pull request.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -69,6 +80,9 @@ jobs:
       # The Seeed T1000-E images carry the LR1110 driver (`lr1110`) and the GPS.
       - name: clippy (lib and bins, nRF52840 LR1110 and gps)
         run: cargo clippy --locked --lib --bins --features nrf52840,lr1110,gps -- -D warnings
+      # The T-Echo Lite's 192x176 e-paper.
+      - name: clippy (lib and bins, 192x176 e-paper and gps)
+        run: cargo clippy --locked --lib --bins --features epd-192x176,gps -- -D warnings
       # nRF54L15: a different chip feature and target (the chips cannot be built together, so there is
       # no --all-features here).
       - name: clippy (nRF54L15, lib and bins)
@@ -202,12 +216,12 @@ jobs:
       # The T-Deck UI stress bench bin needs `ui-stress` (bench only, never shipped).
       - name: clippy (the T-Deck UI stress bench image, ui-stress)
         run: cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
-      - name: Build every binary
-        run: cargo build --locked --release
+      # The two debug binaries that build with the default features; the `images` job builds the rest.
+      - name: Build the debug binaries (bringup_esp, chiptest_esp)
+        run: cargo build --locked --release --bin bringup_esp --bin chiptest_esp
 
   images:
     name: UF2 and nRF54 images, size gates
-    needs: clippy
     uses: ./.github/workflows/build.yml
     with:
       selftest: true

@@ -87,7 +87,8 @@ Notes:
   the package, and do not leave a node in DFU mode.
 - **Install the OTAFIX bootloader before relying on BLE updates.** It is a build of the Adafruit
   bootloader that falls back to OTA DFU when there is no valid app, so a failed update does not
-  leave a node that cannot be reached over the air. Get the `update-*.uf2` for your board from
+  leave a node that cannot be reached over the air. **Not on a LilyGo T-Echo Lite:** there is no
+  OTAFIX build for it, and the T-Echo's is not for it; keep its stock bootloader. Get the `update-*.uf2` for your board from
   [github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX](https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX)
   (on a XIAO nRF52840, use the Sense build if `INFO_UF2.TXT` shows a Sense Board-ID) and copy it to
   the board's UF2 drive. Back up first

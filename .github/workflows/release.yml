@@ -12,7 +12,7 @@ name: Release
 # that tag). Only -rc.<n> tags are accepted: a final release is a decision for a later change here.
 # Boards whose status is `untested` (Board::status in xtask/src/table.rs; `xtask list --json`: the
 # RAK3112, the LilyGo T-Deck, the Heltec WiFi LoRa 32 V3, V4 and V4-R8, the
-# B&Q Station G2, the LilyGo T-Beam Supreme, the Seeed SenseCAP Solar Node P1, the Heltec T114, the Seeed Wio Tracker L1, the RAK WisMesh Tag and the Elecrow ThinkNode M3) are published too, marked Untested in the notes and
+# B&Q Station G2, the LilyGo T-Beam Supreme, the Seeed SenseCAP Solar Node P1, the Heltec T114, the Seeed Wio Tracker L1, the RAK WisMesh Tag, the Elecrow ThinkNode M3 and M1 and the LilyGo T-Echo Lite) are published too, marked Untested in the notes and
 # by the web flasher; `unreleased` boards (the AB Labs LR2021 carrier) never are.
 #
 # Signing keys. Two keys, both made offline with `cargo xtask ota-keygen <dir>` (the dir outside any
@@ -576,9 +576,9 @@ jobs:
             exit 1
           fi
           expected="$({
-            printf 'tools/%s_maint-ota.zip\n' heltec_t1 heltec_t096 heltec_t114 lilygo_techo rak3401_1w rak4631 seeed_sensecap_solar seeed_t1000e xiao_nrf52840 seeed_wio_tracker_l1 rak_wismesh_tag elecrow_thinknode_m3
-            printf 'tools/%s_wipe-ota.zip\n' heltec_t1 heltec_t096 heltec_t114 lilygo_techo rak3401_1w rak4631 seeed_sensecap_solar seeed_t1000e xiao_nrf52840 seeed_wio_tracker_l1 rak_wismesh_tag elecrow_thinknode_m3
-            printf 'tools/%s_WIPE-identity-and-contacts.uf2\n' heltec_t1 heltec_t096 heltec_t114 lilygo_techo rak3401_1w rak4631 seeed_sensecap_solar seeed_t1000e xiao_nrf52840 seeed_wio_tracker_l1 rak_wismesh_tag elecrow_thinknode_m3
+            printf 'tools/%s_maint-ota.zip\n' heltec_t1 heltec_t096 heltec_t114 lilygo_techo rak3401_1w rak4631 seeed_sensecap_solar seeed_t1000e xiao_nrf52840 seeed_wio_tracker_l1 rak_wismesh_tag elecrow_thinknode_m3 elecrow_thinknode_m1 lilygo_techo_lite
+            printf 'tools/%s_wipe-ota.zip\n' heltec_t1 heltec_t096 heltec_t114 lilygo_techo rak3401_1w rak4631 seeed_sensecap_solar seeed_t1000e xiao_nrf52840 seeed_wio_tracker_l1 rak_wismesh_tag elecrow_thinknode_m3 elecrow_thinknode_m1 lilygo_techo_lite
+            printf 'tools/%s_WIPE-identity-and-contacts.uf2\n' heltec_t1 heltec_t096 heltec_t114 lilygo_techo rak3401_1w rak4631 seeed_sensecap_solar seeed_t1000e xiao_nrf52840 seeed_wio_tracker_l1 rak_wismesh_tag elecrow_thinknode_m3 elecrow_thinknode_m1 lilygo_techo_lite
             python3 -I .github/scripts/otafix_lock.py --names .github/otafix.lock | sed 's|^|tools/|'
             python3 -I .github/scripts/gdfu_lock.py --names .github/gdfu.lock | sed 's|^|tools/|'
             echo tools/gdfu-LICENSE.txt

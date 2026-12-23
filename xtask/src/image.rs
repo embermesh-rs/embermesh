@@ -1034,6 +1034,8 @@ mod tests {
                 "seeed_wio_tracker_l1_WIPE-identity-and-contacts.uf2",
                 "rak_wismesh_tag_WIPE-identity-and-contacts.uf2",
                 "elecrow_thinknode_m3_WIPE-identity-and-contacts.uf2",
+                "elecrow_thinknode_m1_WIPE-identity-and-contacts.uf2",
+                "lilygo_techo_lite_WIPE-identity-and-contacts.uf2",
                 "lilygo_techo_WIPE-identity-and-contacts.uf2",
             ]
         );
@@ -1216,6 +1218,36 @@ mod tests {
         assert_eq!(
             feats(Board::ElecrowThinkNodeM3, Role::Kiss, false, false),
             "nrf52840,lr1110,stack-logs,info-logs"
+        );
+    }
+
+    #[test]
+    fn thinknode_m1_and_techo_lite_images_carry_their_own_screen() {
+        for role in [
+            Role::Companion,
+            Role::Repeater,
+            Role::RoomServer,
+            Role::Kiss,
+            Role::Wipe,
+        ] {
+            assert_eq!(
+                feats(Board::ElecrowThinkNodeM1, role, false, false),
+                feats(Board::Techo, role, false, false),
+                "{role}"
+            );
+        }
+        let lite = feats(Board::LilygoTechoLite, Role::Companion, false, false);
+        for f in ["display", "epd", "epd-192x176", "gps"] {
+            assert!(lite.split(',').any(|g| g == f), "{f}: {lite}");
+        }
+        assert!(!lite.contains("qspi"), "{lite}");
+        assert_eq!(
+            feats(Board::LilygoTechoLite, Role::Sensor, false, false),
+            "nrf52840,gps,stack-logs,info-logs"
+        );
+        assert_eq!(
+            feats(Board::LilygoTechoLite, Role::Kiss, false, false),
+            "nrf52840,stack-logs,info-logs"
         );
     }
 
