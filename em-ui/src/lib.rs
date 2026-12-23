@@ -34,6 +34,8 @@ mod polish_tests;
 pub mod presets;
 pub mod qr;
 pub mod screens;
+#[cfg(all(test, feature = "apps"))]
+mod sendpage_tests;
 pub mod setting;
 #[cfg(test)]
 mod settings_tests;
