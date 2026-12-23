@@ -92,6 +92,10 @@ impl Ui {
     /// handled says nothing about when it was made. It does nothing but restart the quiet time.
     pub fn prompt_ignore(&mut self, now_ms: u32) {
         self.set_now(now_ms);
+        self.expire();
+        if self.screen_on {
+            self.last_input_ms = now_ms;
+        }
         if let Some(p) = self.prompt.as_mut() {
             p.ignore(now_ms);
         }

@@ -1030,6 +1030,21 @@ fn the_tables_are_read_again_only_when_they_moved_and_at_send() {
 }
 
 #[test]
+fn input_that_waited_keeps_the_screen_on() {
+    let (n, mut ui, t) = on_send();
+    let dark = dark_after(&ui, t);
+    ui.prompt_ignore(dark - 100);
+    ui.prompt_poll(&n, dark);
+    assert!(ui.screen_on());
+    let dark = dark_after(&ui, dark - 100);
+    ui.prompt_poll(&n, dark);
+    assert!(!ui.screen_on());
+    // It does not light a dark one.
+    ui.prompt_ignore(dark + 10);
+    assert!(!ui.screen_on());
+}
+
+#[test]
 fn a_contact_that_went_away_is_not_sent_to() {
     tables_change(|n| {
         n.contacts.remove(1);
@@ -1215,6 +1230,7 @@ fn a_panel_that_is_dark_cannot_see_the_page() {
     let dark = dark_after(&ui, t);
     ui.prompt_poll(&n, dark);
     ui.prompt_seen(dark + 10);
+    assert!(ui.prompt_unseen());
     // Painted on a dark panel: it does not count as lit.
     let mut n = n;
     ui.prompt_input(ENTER, &mut n, dark + 10 + 20_000);
