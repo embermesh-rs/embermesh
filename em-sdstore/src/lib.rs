@@ -43,6 +43,7 @@ extern crate alloc;
 
 pub mod app_data;
 pub mod apps;
+pub mod browse;
 mod crypto;
 mod export;
 mod fat;
