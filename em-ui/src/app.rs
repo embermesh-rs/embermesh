@@ -1645,8 +1645,19 @@ impl Ui {
                             };
                             if kind == AskKind::Trace || overlay::needs_ask(&msg, detail.as_deref())
                             {
-                                // Cancel is the highlighted button: a stray Enter sends nothing.
-                                self.sheet = Some(Sheet::Ask { kind, msg, sel: 1 });
+                                #[cfg(feature = "apps")]
+                                let to = overlay::is_failed_app_msg(&msg).then(|| {
+                                    self.reload_convs(node);
+                                    self.conv_name(msg.conv)
+                                });
+                                self.sheet = Some(Sheet::Ask {
+                                    kind,
+                                    msg,
+                                    // Cancel is highlighted: a stray Enter sends nothing.
+                                    sel: 1,
+                                    #[cfg(feature = "apps")]
+                                    to,
+                                });
                             } else if kind == AskKind::Resend {
                                 self.do_resend(node, &msg);
                             } else {

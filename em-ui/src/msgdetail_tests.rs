@@ -562,3 +562,47 @@ fn what_the_sheet_says_when_there_is_nothing_to_show() {
         assert!(detail_body(&m(false), Some(&d)).starts_with(text));
     }
 }
+
+/// A message of an app on the card that failed, in the Public channel.
+#[cfg(feature = "apps")]
+fn failed_app_msg() -> FakeNode {
+    let (mut n, id) = sent(Delivery::Failed, 0);
+    let m = n.msgs.iter_mut().find(|m| m.id == id).expect("pushed");
+    m.by_card_app = true;
+    n.refresh_for_test();
+    n
+}
+
+#[cfg(feature = "apps")]
+#[test]
+fn sending_a_failed_message_of_an_app_again_asks_and_names_the_recipient_of_now() {
+    for (down, kind) in [(false, AskKind::Resend), (true, AskKind::SendNew)] {
+        let mut n = failed_app_msg();
+        let mut ui = msg_sheet(&mut n, chan(), if down { &[DOWN] } else { &[] });
+        // The slot gets another channel while the sheet is open.
+        let c = n.convs.iter_mut().find(|c| c.id == chan()).expect("listed");
+        c.name = Name::try_from("Another one").expect("fits");
+        key(&mut ui, &mut n, ENTER, T);
+        let Some(Sheet::Ask { kind: k, to, .. }) = ui.sheet_ref() else {
+            panic!("no question");
+        };
+        assert_eq!(
+            (*k, to.as_ref().map(|t| t.as_str())),
+            (kind, Some("Another one"))
+        );
+        // Cancel is lit: a stray Enter sends nothing.
+        key(&mut ui, &mut n, ENTER, T);
+        assert_eq!(page(&ui), Some(MsgPage::Info));
+        assert!(n.sent.is_empty() && n.resent.is_empty());
+    }
+}
+
+#[cfg(feature = "apps")]
+#[test]
+fn the_owners_own_failed_message_is_sent_again_without_a_question() {
+    let (mut n, _) = sent(Delivery::Failed, 0);
+    let mut ui = msg_sheet(&mut n, chan(), &[DOWN]);
+    key(&mut ui, &mut n, ENTER, T);
+    assert_eq!(ask(&ui), None);
+    assert_eq!(n.sent, ["meet at nine"]);
+}

@@ -99,6 +99,10 @@ pub enum Sheet {
         msg: Box<Message>,
         /// Highlighted button.
         sel: usize,
+        /// For a failed message that an app on the card proposed: the name its conversation has
+        /// now.
+        #[cfg(feature = "apps")]
+        to: Option<Name>,
     },
     /// Read-only details of a contact.
     Contact {
@@ -529,8 +533,19 @@ pub(crate) fn detail_body(msg: &Message, detail: Option<&MsgDetail>) -> HString<
 /// Whether an action on `msg` that sends it again must ask first: it was delivered, or a
 /// repeater was heard carrying it.
 pub(crate) fn needs_ask(msg: &Message, detail: Option<&MsgDetail>) -> bool {
+    #[cfg(feature = "apps")]
+    if is_failed_app_msg(msg) {
+        return true;
+    }
     matches!(msg.delivery, Some(Delivery::Acked | Delivery::Repeated))
         || detail.is_some_and(|d| !d.repeats.is_empty())
+}
+
+/// Whether `msg` was proposed by an app on the card and failed. Its contact or channel may be
+/// another one now than the owner confirmed, so sending it again asks first and names who it is.
+#[cfg(feature = "apps")]
+pub(crate) fn is_failed_app_msg(msg: &Message) -> bool {
+    msg.by_card_app && msg.delivery == Some(Delivery::Failed)
 }
 
 /// The buttons of a message sheet page with what each does.
@@ -614,6 +629,24 @@ fn ask_texts(kind: AskKind) -> (&'static str, &'static str, &'static str) {
             "This transmits on air. The result shows on the Path page.",
             "Send trace",
         ),
+    }
+}
+
+/// [`ask_texts`] for a message with [`is_failed_app_msg`].
+#[cfg(feature = "apps")]
+fn app_ask_texts(kind: AskKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        AskKind::Resend => (
+            "Send it again?",
+            "An app wrote it and it failed. It goes out only if this is still who you confirmed.",
+            "Send again",
+        ),
+        AskKind::SendNew => (
+            "Send as new?",
+            "An app wrote it and it failed. This may not be who you confirmed then.",
+            "Send as new",
+        ),
+        AskKind::Trace => ask_texts(kind),
     }
 }
 
@@ -790,9 +823,25 @@ impl Sheet {
                     accent: theme::CHATS,
                 }
             }
-            Sheet::Ask { kind, msg, sel } => {
+            Sheet::Ask {
+                kind,
+                msg,
+                sel,
+                #[cfg(feature = "apps")]
+                to,
+            } => {
+                #[cfg(not(feature = "apps"))]
                 let (title, body, yes) = ask_texts(*kind);
+                #[cfg(feature = "apps")]
+                let (title, body, yes) = match to {
+                    Some(_) => app_ask_texts(*kind),
+                    None => ask_texts(*kind),
+                };
                 let mut lines = Vec::new();
+                #[cfg(feature = "apps")]
+                if let Some(to) = to {
+                    lines.push(("To", fmt!(40, "{to}")));
+                }
                 if *kind == AskKind::Trace {
                     lines.push(("To", fmt!(40, "{}", msg.sender)));
                 }

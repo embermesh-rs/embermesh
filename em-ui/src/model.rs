@@ -126,8 +126,7 @@ pub struct Message {
     pub sent_as_flood: bool,
     /// Outgoing: it was typed in the phone app, not on this device.
     pub via_app: bool,
-    /// Outgoing: an app on the card proposed it and the owner confirmed it here. Kept in memory
-    /// only: after a restart the message has no such mark.
+    /// Outgoing: an app on the card proposed it and the owner confirmed it here.
     #[cfg(feature = "apps")]
     pub by_card_app: bool,
 }
