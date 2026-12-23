@@ -385,13 +385,24 @@ pub(crate) fn first_cluster<D: BlockDevice>(
     Ok((hi << 16) | lo)
 }
 
-/// The length of the cluster chain that starts at `first` (bounded like [`free_chain`]).
-pub(crate) fn chain_len<D: BlockDevice>(dev: &D, g: &Geom, first: u32) -> Result<u32, D::Error> {
+/// The length of the cluster chain that starts at `first`, or `None` when it has more than `max`
+/// clusters, as a looped one has. Reads at most `max` blocks: the caller passes what the file or
+/// directory can validly have, because a crafted chain can be as long as the volume and lie in
+/// another FAT block with every link.
+pub(crate) fn chain_len<D: BlockDevice>(
+    dev: &D,
+    g: &Geom,
+    first: u32,
+    max: u32,
+) -> Result<Option<u32>, D::Error> {
     let mut n = 0u32;
     let mut c = first;
     // The FAT block last read: a chain mostly stays within one.
     let mut cur: Option<(u32, Block)> = None;
-    while g.valid_cluster(c) && n < g.cluster_count {
+    while g.valid_cluster(c) {
+        if n == max {
+            return Ok(None);
+        }
         let Some((blk, at)) = g.locate_in_fat(c) else {
             break;
         };
@@ -403,7 +414,7 @@ pub(crate) fn chain_len<D: BlockDevice>(dev: &D, g: &Geom, first: u32) -> Result
         c = g.get(&b, at);
         cur = Some((blk, b));
     }
-    Ok(n)
+    Ok(Some(n))
 }
 
 /// Frees the cluster chain that starts at `first` (see [`flush_fat`] for the FAT copies) and

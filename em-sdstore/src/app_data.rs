@@ -74,7 +74,7 @@ use crate::apps::id_base;
 use crate::crypto::{self, AppSave, BLOCK, Key, Opened, PAYLOAD, app_ad};
 use crate::fat::{Geom, Link};
 use crate::keys;
-use crate::store::{SdError, SdStore};
+use crate::store::{FOLDER_BLOCKS_MAX, SdError, SdStore};
 use crate::walk::{ChainPos, DirScan, Entry, Next, Search, Walk};
 
 /// The largest table, bytes.
@@ -82,9 +82,6 @@ pub const MAX: usize = 65_536;
 /// The most blocks read or written in one step.
 pub const DATA_STEP: u32 = 8;
 
-/// The most blocks of the identity folder that are searched, 8 in a step: room for 8192 files, twice
-/// the most journal segments a manifest lists.
-const FOLDER_BLOCKS_MAX: u32 = 512;
 const MAGIC: &[u8; 8] = b"EMAPD1\0\0";
 
 /// Where the next save of an app's data goes: the app, the file, and the generation, which follows an

@@ -7,7 +7,7 @@ mod common;
 use std::ops::ControlFlow;
 
 use common::*;
-use em_sdstore::{FixedTime, OpenError};
+use em_sdstore::{FixedTime, OpenError, SdError};
 use embedded_sdmmc::{Mode, VolumeIdx, VolumeManager};
 
 /// A card with this node's folder and a few records.
@@ -346,4 +346,236 @@ fn other_folders_with_odd_short_names_are_deleted() {
     let pc = Pc::mount(&img);
     assert_eq!(pc.list("EMBER").into_iter().filter(|e| e.2).count(), 1);
     assert_eq!(fat_check(&img), FatCheck::default());
+}
+
+/// 6000 free clusters of an image (40 MiB, one block each), no two that follow each other in one
+/// block of the FAT.
+fn scattered() -> Vec<u32> {
+    (0..6000)
+        .map(|i| 10_000 + (i % 300) * 128 + i / 300)
+        .collect()
+}
+
+/// The chain of the first journal segment of an image.
+fn segment_chain(img: &Image) -> Vec<u32> {
+    let path = emb_files(img)[0].path.clone();
+    let mut raw = [b' '; 11];
+    raw[..8].copy_from_slice(&path.as_bytes()[path.len() - 12..path.len() - 4]);
+    raw[8..].copy_from_slice(b"EMB");
+    chain_of(img, entry_cluster(img, entries(img, &raw)[0]))
+}
+
+/// The first cluster of the identity folder.
+fn identity_folder(img: &Image) -> u32 {
+    let mut raw = [b' '; 11];
+    raw[..8].copy_from_slice(folder_name(img).as_bytes());
+    entry_cluster(img, entries(img, &raw)[0])
+}
+
+fn free_on(card: &Card) -> u64 {
+    u64::from(Pc::mount(&card.image()).free_clusters()) * 512
+}
+
+#[test]
+fn a_segment_whose_chain_does_not_end_is_read_but_not_written() {
+    let (good, c) = {
+        let card = Card::new(fat32_image(40));
+        let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+        s.append(&(0..4).map(rec).collect::<Vec<_>>()).unwrap();
+        drain(&mut s);
+        let c = s.checkpoint().unwrap();
+        // Two more after the last commit.
+        s.append(&[rec(4), rec(5)]).unwrap();
+        (card.image(), c)
+    };
+    let usual = {
+        let card = Card::new(good.clone());
+        let (_, rep) = open(&card, 1, 2, false, c, 16).unwrap();
+        assert!(!rep.corrupt);
+        card.faults.reads.get()
+    };
+    let chain = segment_chain(&good);
+    assert_eq!(chain.len(), 17);
+    // A loop at the end of the file and one right behind the last record, and a chain that goes on
+    // for longer than the largest segment (2048 blocks).
+    for (at, long) in [(16, false), (7, false), (16, true)] {
+        let mut img = good.clone();
+        if long {
+            let more = scattered();
+            put_chain(&mut img, &more, &[]);
+            set_fat(&mut img, chain[at], more[0]);
+        } else {
+            set_fat(&mut img, chain[at], chain[2]);
+        }
+        let card = Card::new(img);
+        let (mut s, rep) = open(&card, 1, 2, false, c, 16).unwrap();
+        let reads = card.faults.reads.get();
+        assert!(
+            reads <= usual + 2048,
+            "{reads} reads, {usual} without damage"
+        );
+        assert!(rep.corrupt, "the user is told");
+        assert_eq!(all(&mut s).unwrap(), (0..6).collect::<Vec<_>>());
+        s.usage().unwrap();
+        // New records go elsewhere, and none of the old ones is lost.
+        assert!(!s.append_in_place());
+        s.append(&(6..30).map(rec).collect::<Vec<_>>()).unwrap();
+        drain(&mut s);
+        assert_eq!(all(&mut s).unwrap(), (0..30).collect::<Vec<_>>());
+        assert_eq!(s.message_count(), Some(30));
+        assert_eq!(s.usage().unwrap().free_bytes, free_on(&card));
+        let c = s.checkpoint().unwrap();
+        drop(s);
+        let (mut s, rep) = open(&Card::new(card.image()), 1, 3, false, c, 16).unwrap();
+        assert!(!rep.corrupt, "the damaged segment is not the last one now");
+        assert_eq!(all(&mut s).unwrap(), (0..30).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn an_identity_folder_that_does_not_end_is_refused_soon_and_left_alone() {
+    // The FSInfo hint is settled by an open.
+    let card = store_card();
+    drop(open(&card, 1, 2, false, 0, 16).unwrap());
+    let good = card.image();
+    let first = identity_folder(&good);
+    for full in [false, true] {
+        for long in [false, true] {
+            let mut img = good.clone();
+            if full {
+                // No end mark, so that a search goes on behind the first cluster.
+                unterminated_dir(&mut img, first, 0x0FFF_FFFF);
+            }
+            if long {
+                let more = scattered();
+                let entry = raw_entry(b"\xE5          ", 0x20, 0, 0);
+                put_chain(&mut img, &more[..600], &entry.repeat(16 * 600));
+                set_fat(&mut img, first, more[0]);
+            } else {
+                set_fat(&mut img, first, first);
+            }
+            let card = Card::new(img.clone());
+            for create in [false, true] {
+                let start = card.faults.reads.get();
+                let r = open(&card, 1, 2, create, 0, 16).map(drop);
+                assert_eq!(r, Err(OpenError::Fs), "{full} {long}");
+                let reads = card.faults.reads.get() - start;
+                assert!(reads < 560, "{reads} reads");
+            }
+            assert_eq!(card.image(), img, "nothing is written");
+            // Repaired on a PC, everything is there.
+            set_fat(&mut img, first, 0x0FFF_FFFF);
+            let (mut s, _) = open(&Card::new(img), 1, 2, false, 0, 16).unwrap();
+            assert_eq!(all(&mut s).unwrap(), (0..4).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn an_identity_folder_of_the_largest_size_works() {
+    // 511 blocks, so that one is left to grow by; every entry in them is taken but the last few.
+    let card = store_card();
+    let mut img = card.image();
+    let first = identity_folder(&img);
+    unterminated_dir(&mut img, first, 0x0FFF_FFFF);
+    let mut rest = raw_entry(b"FILLER  TXT", 0x20, 0, 0).repeat(510 * 16);
+    let end = rest.len();
+    rest[end - 64..].fill(0);
+    let more = &scattered()[..510];
+    put_chain(&mut img, more, &rest);
+    set_fat(&mut img, first, more[0]);
+    // The entries at the front are taken too.
+    let blk = block_of(&img, first);
+    let mut b = img.get(blk);
+    for e in b.as_chunks_mut::<32>().0 {
+        if e[0] == 0xE5 {
+            *e = raw_entry(b"FILLER  TXT", 0x20, 0, 0);
+        }
+    }
+    img.put(blk, &b);
+    let card = Card::new(img);
+    let (mut s, rep) = open(&card, 1, 2, false, 0, 16).unwrap();
+    assert!(!rep.corrupt);
+    s.usage().unwrap();
+    s.append(&(4..70).map(rec).collect::<Vec<_>>()).unwrap();
+    assert_eq!(chain_of(&card.image(), first).len(), 512, "it has grown");
+    assert_eq!(all(&mut s).unwrap(), (0..70).collect::<Vec<_>>());
+    assert_eq!(s.usage().unwrap().free_bytes, free_on(&card));
+    drop(s);
+    let (mut s, _) = open(&Card::new(card.image()), 1, 3, false, 0, 16).unwrap();
+    assert_eq!(all(&mut s).unwrap(), (0..70).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_folder_that_loses_its_end_while_the_store_is_open_stops_new_files_soon() {
+    for long in [false, true] {
+        let card = store_card();
+        let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+        s.usage().unwrap();
+        drain(&mut s);
+        let first = identity_folder(&card.image());
+        let more = scattered();
+        {
+            let mut img = card.img.borrow_mut();
+            put_chain(&mut img, &more[..600], &[]);
+            let to = if long { more[0] } else { first };
+            set_fat(&mut img, first, to);
+        }
+        let start = card.faults.reads.get();
+        // Up to the end of the segment, whose successor needs a new file.
+        let mut n = 4;
+        let e = loop {
+            match s.append(&[rec(n)]) {
+                Ok(()) => n += 1,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!((e, n), (SdError::Fs, 16));
+        let reads = card.faults.reads.get() - start;
+        assert!(reads < 600, "{reads} reads");
+        assert_eq!(all(&mut s).unwrap(), (0..16).collect::<Vec<_>>());
+        drop(s);
+        set_fat(&mut card.img.borrow_mut(), first, 0x0FFF_FFFF);
+        let (mut s, _) = open(&card, 1, 3, false, 0, 16).unwrap();
+        assert_eq!(all(&mut s).unwrap(), (0..16).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_backup_folder_that_does_not_end_only_stops_backups() {
+    let good = {
+        let card = store_card();
+        let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+        let mut f = s.backup_create().unwrap();
+        s.backup_write(&mut f, b"age").unwrap();
+        s.backup_close(f).unwrap();
+        s.close().1.unwrap();
+        card.image()
+    };
+    let first = entry_cluster(&good, entries(&good, b"BACKUPS    ")[0]);
+    for full in [false, true] {
+        for long in [false, true] {
+            let mut img = good.clone();
+            if full {
+                unterminated_dir(&mut img, first, 0x0FFF_FFFF);
+            }
+            let more = scattered();
+            put_chain(&mut img, &more[..600], &[]);
+            set_fat(&mut img, first, if long { more[0] } else { first });
+            let card = Card::new(img);
+            let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+            for count in [false, true] {
+                if count {
+                    s.usage().unwrap();
+                }
+                let (reads, writes) = (card.faults.reads.get(), card.faults.writes.get());
+                assert_eq!(s.backup_create().err(), Some(SdError::Fs));
+                let reads = card.faults.reads.get() - reads;
+                assert!(reads < 560, "{reads} reads");
+                assert_eq!(card.faults.writes.get(), writes);
+            }
+            s.append(&(4..30).map(rec).collect::<Vec<_>>()).unwrap();
+            assert_eq!(all(&mut s).unwrap(), (0..30).collect::<Vec<_>>());
+        }
+    }
 }

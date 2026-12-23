@@ -7,7 +7,7 @@ use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{KeyInit, Tag, XChaCha20Poly1305, XNonce};
 use common::*;
 use em_sdstore::app_data::*;
-use em_sdstore::{SdError, SnapKind};
+use em_sdstore::{OpenError, SdError, SnapKind};
 use hmac::Mac;
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -809,6 +809,7 @@ fn a_large_folder_is_searched_in_steps_and_a_larger_one_is_an_error() {
     // More entries than the most journal segments; the app's file is behind them all.
     for (blocks, ok) in [(300u32, true), (600, false)] {
         let mut img = saved(&[table(50, 1)]);
+        let small = img.clone();
         let dir = folder_name(&img);
         let mut raw = [b' '; 11];
         raw[..8].copy_from_slice(dir.as_bytes());
@@ -830,7 +831,11 @@ fn a_large_folder_is_searched_in_steps_and_a_larger_one_is_an_error() {
         let chain: Vec<u32> = (30_000..30_000 + blocks).collect();
         put_chain(&mut img, &chain, &rest);
         set_fat(&mut img, first, chain[0]);
-        let (card, mut s) = reopen(&img);
+        // A store does not open with the larger one, so it gets that large afterwards.
+        let refused = open(&Card::new(img.clone()), 1, 99, false, 0, 16).err();
+        assert_eq!(refused, (!ok).then_some(OpenError::Fs));
+        let (card, mut s) = reopen(if ok { &img } else { &small });
+        *card.img.borrow_mut() = img;
         let got = load(&card, &mut s);
         if ok {
             let (got, slot) = got.unwrap();

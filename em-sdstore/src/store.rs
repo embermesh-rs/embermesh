@@ -30,6 +30,9 @@ type Vm<D> = VolumeManager<D, FixedTime, MAX_DIRS, MAX_FILES, 1>;
 
 /// Record slots in a full 1 MiB journal segment (block 0 is the plaintext file header).
 pub const SEGMENT_SLOTS: u16 = 2047;
+/// The most blocks of the identity folder or of `BACKUPS`: room for 8192 files, twice the most
+/// journal segments a manifest lists. A longer one is damaged or crafted.
+pub(crate) const FOLDER_BLOCKS_MAX: u32 = 512;
 /// Blocks written per [`SdStore::step`] unit (preallocation, snapshot chunks).
 const UNIT: u32 = 8;
 /// Largest snapshot, in bytes.
@@ -515,17 +518,32 @@ impl<D: BlockDevice> Io<D> {
 
     /// The bytes of the open file `raw` (the entry `name` in the folder) that have clusters: its
     /// size, or less if the card is damaged and the cluster chain ends early. A write past them
-    /// allocates, whatever the size in the directory says.
-    fn backed_len(&self, raw: RawFile, name: &[u8]) -> Result<u32, SdError> {
+    /// allocates, whatever the size in the directory says. Also whether the chain ends within the
+    /// clusters of the largest segment: if not, it is a loop or leads into something else, and
+    /// nothing may be written to it.
+    fn backed_len(&self, raw: RawFile, name: &[u8]) -> Result<(u32, bool), SdError> {
         let len = self.len(raw)?;
         let g = self.geom;
         let first = self.first_cluster(self.dir, name)?;
+        let max = (u32::from(SEGMENT_SLOTS) + 1).div_ceil(g.blocks_per_cluster);
         let clusters = self
             .vm
-            .device(|d| fat::chain_len(d, &g, first))
+            .device(|d| fat::chain_len(d, &g, first, max))
             .map_err(|_| SdError::Card)?;
-        let backed = u64::from(clusters) * g.cluster_bytes();
-        Ok(u32::try_from(backed).map_or(len, |b| b.min(len)))
+        let backed = u64::from(clusters.unwrap_or(max)) * g.cluster_bytes();
+        let backed = u32::try_from(backed).map_or(len, |b| b.min(len));
+        Ok((backed, clusters.is_some()))
+    }
+
+    /// The clusters of the directory that starts at `first`. One with more than
+    /// [`FOLDER_BLOCKS_MAX`] blocks, looped or not, is [`SdError::Fs`].
+    fn dir_len(&self, first: u32) -> Result<u32, SdError> {
+        let g = self.geom;
+        let max = FOLDER_BLOCKS_MAX.div_ceil(g.blocks_per_cluster);
+        self.vm
+            .device(|d| fat::chain_len(d, &g, first, max))
+            .map_err(|_| SdError::Card)?
+            .ok_or(SdError::Fs)
     }
 
     /// Runs `f`, which may add an entry to the directory starting at `dir_first`, and charges
@@ -539,16 +557,15 @@ impl<D: BlockDevice> Io<D> {
             self.restart_scan();
             return f(self);
         }
-        let g = self.geom;
-        let len = |io: &Self| {
-            io.vm
-                .device(|d| fat::chain_len(d, &g, dir_first))
-                .map_err(|_| SdError::Card)
-        };
-        let before = len(self)?;
+        let before = self.dir_len(dir_first)?;
         let r = f(self);
-        let after = match len(self) {
+        let after = match self.dir_len(dir_first) {
             Ok(n) => n,
+            // It has just grown past the most: `f` did its work, only its cost is not known.
+            Err(SdError::Fs) => {
+                self.forget_free_after(SdError::Fs);
+                return r;
+            }
             Err(e) => {
                 self.forget_free_after(e);
                 return Err(e);
@@ -901,6 +918,9 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             alloc_at,
         };
         io.dir_first = io.first_cluster(ember, &did).map_err(open_err)?;
+        // Before anything walks through the folder: embedded-sdmmc follows a looped chain for as
+        // many clusters as the volume has.
+        io.dir_len(io.dir_first).map_err(open_err)?;
         if create && !has_readme {
             io.write_file(ember, b"README.TXT", README)
                 .map_err(open_err)?;
@@ -1074,6 +1094,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             }
             Err(e) => return Err(e),
         };
+        let (len, sound) = self.io.backed_len(raw, &emb_name(last.file_id))?;
         let mut seg = SegFile {
             raw,
             seg_no: last.seg_no,
@@ -1081,7 +1102,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             key: keys::file_key(&self.dek, last.file_id, last.seg_no),
             // Not the size alone: on a damaged card a slot past the chain's end counts as growth,
             // so the free count sees the cluster it takes.
-            len: self.io.backed_len(raw, &emb_name(last.file_id))?,
+            len,
             append: last.committed,
             msgs: last.msgs,
         };
@@ -1108,6 +1129,16 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
                 }
                 seg.append += 1;
             }
+        }
+        if !sound {
+            // What is there stays listed and readable, but in a loop a new record would overwrite
+            // an older one: the next record starts a new segment.
+            report.corrupt = true;
+            if let Some(l) = self.man.segs.last_mut() {
+                l.committed = seg.append;
+                l.msgs = seg.msgs;
+            }
+            return self.io.close(raw);
         }
         self.open = Some(seg);
         Ok(())
@@ -2319,13 +2350,20 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             Err(e) => return Err(sd_err(e)),
         };
         let mut used = [false; 100];
-        let r = self.io.vm.iterate_dir(dir, |e| {
-            if let Some(n) = backup_number(e.name.base_name(), e.name.extension()) {
-                used[usize::from(n)] = true;
-            }
-            ControlFlow::Continue(())
+        // The length first: embedded-sdmmc would follow a loop for a long time.
+        let first = self.io.first_cluster(root, b"BACKUPS");
+        let r = first.and_then(|c| self.io.dir_len(c)).and_then(|_| {
+            self.io
+                .vm
+                .iterate_dir(dir, |e| {
+                    if let Some(n) = backup_number(e.name.base_name(), e.name.extension()) {
+                        used[usize::from(n)] = true;
+                    }
+                    ControlFlow::Continue(())
+                })
+                .map_err(sd_err)
         });
-        let pick = r.map_err(sd_err).and_then(|()| {
+        let pick = r.and_then(|()| {
             let max = (1..100).rev().find(|&i| used[i]).unwrap_or(0);
             if max < 99 {
                 Ok((max + 1) as u8)
@@ -2337,9 +2375,8 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             }
         });
         let opened = pick.and_then(|n| {
-            let first = self.io.first_cluster(root, b"BACKUPS")?;
             self.io
-                .tracking_dir(first, |io| {
+                .tracking_dir(first?, |io| {
                     io.open(dir, &backup_name(n), Mode::ReadWriteCreate)
                 })
                 .map(|raw| (n, raw))
