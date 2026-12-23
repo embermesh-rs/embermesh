@@ -684,6 +684,48 @@ fn button_and_list_text_at_and_beyond_the_edge() {
 }
 
 #[test]
+fn all_lists_of_a_page_have_at_most_200_rows_together() {
+    let rows = |n: usize| list(&vec!["r"; n], false);
+    for (lists, ok) in [
+        (vec![100, 100], true),
+        (vec![100, 100, 0], true),
+        (vec![100, 100, 1], false),
+        (vec![67, 67, 67], false),
+        (vec![100; 20], false),
+    ] {
+        let r = ui().set_page(&page(1, false, lists.iter().map(|n| rows(*n)).collect()));
+        assert_eq!(
+            r,
+            if ok { Ok(()) } else { Err(Refused::TooBig) },
+            "{lists:?}"
+        );
+    }
+    // Rows on an item that is no list count too.
+    let odd = |n: usize| {
+        V::Map(vec![
+            ("kind", s("label")),
+            ("items", V::Arr(vec![s("r"); n])),
+        ])
+    };
+    let r = ui().set_page(&page(1, false, vec![odd(100), odd(100), rows(1)]));
+    assert_eq!(r, Err(Refused::TooBig));
+}
+
+#[test]
+fn debug_shows_nothing_of_the_app_or_the_user() {
+    let mut u = ui();
+    shown(
+        &mut u,
+        vec![label("secret-1"), field("f", "secret-2", 20, true)],
+    );
+    u.set_dialog(&dialog(2, "secret-3", &["secret-4"]), 0)
+        .expect("a dialog");
+    let text = alloc::format!("{u:?}");
+    assert!(!text.contains("secret") && !text.contains("115"), "{text}");
+    assert_eq!(Refused::NoMemory.status(), Status::Full);
+}
+
+#[test]
 fn ids_at_and_beyond_the_edge() {
     for (n, ok) in [(1, true), (32, true), (33, false), (255, false)] {
         let r = ui().set_page(&page(1, false, vec![field(&x(n), "", 5, false)]));
@@ -888,7 +930,7 @@ fn a_refused_page_leaves_the_old_one() {
         Err(Refused::TooBig)
     );
     assert_eq!(u.set_page(&[1, 2, 3]), Err(Refused::BadArgument));
-    assert_eq!(*page_of(&u), before);
+    assert!(*page_of(&u) == before);
     assert!(!u.take_redraw(), "nothing changed, nothing to paint");
     assert_eq!(
         u.set_dialog(&dialog(0, "t", &["a"]), 0),
@@ -1304,19 +1346,12 @@ fn a_hundred_rows_are_all_reachable_and_the_last_row_sends_100() {
     // One more press shows the 4 px above the first row.
     up(&mut u);
     assert_eq!(page_of(&u).scroll, 0);
-    // Thirty lists of a hundred rows are as many units as the 8 KiB of a request allows to ask for;
-    // the page holds what a request can carry, and moving through it costs one step per press.
+    // As many rows as a page can have.
     let one = list(&refs, true);
-    let items: Vec<V> = (0..30).map(|_| one.clone()).collect();
-    let big = page(1, false, items);
-    assert!(
-        big.len() > 8192,
-        "more than a request holds, so the C side never sends it"
-    );
     let mut u = ui();
-    u.set_page(&big)
-        .expect("the decoder has no 8 KiB limit of its own");
-    assert_eq!(page_of(&u).total, PAD * 2 + 30 * 100 * ROW_H + 29 * GAP);
+    u.set_page(&page(1, false, vec![one.clone(), one]))
+        .expect("a page");
+    assert_eq!(page_of(&u).total, PAD * 2 + 200 * ROW_H + GAP);
 }
 
 #[test]
@@ -1693,7 +1728,7 @@ fn no_cell_leaves_the_screen_and_the_page_stays_in_the_body() {
     let items: Vec<V> = (0..30)
         .map(|i| match i % 3 {
             0 => button(&"b".repeat(40), true),
-            1 => list(&["row"; 100], true),
+            1 => list(&["row"; 20], true),
             _ => label(&"word ".repeat(38)),
         })
         .collect();

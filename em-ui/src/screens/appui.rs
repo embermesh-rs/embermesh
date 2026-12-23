@@ -95,6 +95,7 @@
 //! 6. **Refusals**: the types and shapes above are [`Refused::BadArgument`] (status 2, which raises
 //!    an error in the app, with a message naming nothing: the dispatcher may add one). A text,
 //!    name, list or page beyond a limit below is [`Refused::TooBig`] (status 4, `nil, "too big"`).
+//!    Without memory for it, it is [`Refused::NoMemory`] (status 5, `nil, "full"`).
 //!    Nothing is cut: the user sees exactly what the app wrote, or the request is refused.
 //!    Text is counted in characters after [`crate::text::plain`]'s replacements.
 //! 7. **Depth**: items need the array of the call (1), the items (2), an item (3) and a list's
@@ -110,6 +111,7 @@
 //! | field text | at most its `max` characters | too big |
 //! | button text | [`BUTTON_TEXT_MAX`] = 40 characters | too big |
 //! | list rows | [`LIST_ROWS_MAX`] = 100, each at most [`ROW_TEXT_MAX`] = 40 characters | too big |
+//! | rows of all lists of a page | [`PAGE_ROWS_MAX`] = 200 | too big |
 //! | `id` | 1 to [`ID_MAX`] = 32 bytes, unique on the page | bad argument |
 //! | dialog text | [`DIALOG_TEXT_MAX`] = 200 characters | too big |
 //! | dialog buttons | 1 to [`DIALOG_BUTTONS_MAX`] = 3, each 1 to [`DIALOG_BUTTON_MAX`] = 16 characters | 0: bad argument; more: too big |
@@ -127,10 +129,10 @@
 //!
 //! Nothing here panics on any input, and no `unsafe` is used.
 
-use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{TryReserveError, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 use em_appkit::call::Status;
 use em_appkit::value::{BadValue, Reader, Value};
@@ -160,6 +162,8 @@ pub const BUTTON_TEXT_MAX: usize = 40;
 pub const LIST_ROWS_MAX: usize = 100;
 /// The longest text of a row of a list, in characters.
 pub const ROW_TEXT_MAX: usize = 40;
+/// The most rows in all lists of a page together.
+pub const PAGE_ROWS_MAX: usize = 200;
 /// The longest `id`, in bytes.
 pub const ID_MAX: usize = 32;
 /// The longest text of a dialog, in characters.
@@ -231,6 +235,8 @@ pub enum Refused {
     BadArgument,
     /// Something is longer or more than allowed.
     TooBig,
+    /// There is no memory for it now.
+    NoMemory,
 }
 
 impl Refused {
@@ -239,7 +245,14 @@ impl Refused {
         match self {
             Refused::BadArgument => Status::BadArgument,
             Refused::TooBig => Status::TooBig,
+            Refused::NoMemory => Status::Full,
         }
+    }
+}
+
+impl From<TryReserveError> for Refused {
+    fn from(_: TryReserveError) -> Self {
+        Refused::NoMemory
     }
 }
 
@@ -296,7 +309,7 @@ impl Style {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Body {
     Label {
         text: String,
@@ -320,9 +333,9 @@ enum Body {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Item {
-    id: Option<Box<[u8]>>,
+    id: Option<heapless::Vec<u8, ID_MAX>>,
     body: Body,
     /// Distance from the top of the page, px.
     top: i32,
@@ -371,8 +384,8 @@ impl Body {
     }
 }
 
-/// The page of widgets.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The page of widgets. It has no `Debug`, nor has anything in it: it holds what the user typed.
+#[derive(Clone, PartialEq, Eq)]
 struct Page {
     number: u8,
     back: bool,
@@ -536,7 +549,7 @@ impl Page {
 
     /// The focus of a page that replaces this one: on the item with the same id, else the first
     /// unit that is in view at the top.
-    fn carry_over_from(&mut self, old: &Page) {
+    fn carry_over_from(&mut self, old: &Page) -> Result<(), Refused> {
         // Typed text stays in a field that the app did not give a text.
         for it in &mut self.items {
             let Body::Field {
@@ -553,7 +566,10 @@ impl Page {
                 _ => None,
             });
             if let Some(typed) = typed {
-                *text = typed.chars().take(*max).collect();
+                let end = typed.char_indices().nth(*max).map_or(typed.len(), |c| c.0);
+                text.clear();
+                text.try_reserve(end)?;
+                text.push_str(&typed[..end]);
             }
         }
         let kept = old.focus.and_then(|u| {
@@ -580,6 +596,7 @@ impl Page {
                 self.focus = self.first_unit().filter(|u| self.visible(*u));
             }
         }
+        Ok(())
     }
 }
 
@@ -593,11 +610,13 @@ fn bounded(bytes: &[u8], keep: &str, max: usize) -> Result<String, Refused> {
     if bytes.len() > max.saturating_mul(4) {
         return Err(Refused::TooBig);
     }
-    let mut out = String::with_capacity(bytes.len().min(max.saturating_mul(4)));
+    let mut out = String::new();
+    out.try_reserve(bytes.len())?;
     for (n, c) in text::plain_chars(bytes, keep).enumerate() {
         if n >= max {
             return Err(Refused::TooBig);
         }
+        // What is replaced becomes one byte, so this fits already.
         out.push(c);
     }
     Ok(out)
@@ -634,7 +653,8 @@ fn strings(r: &mut Reader<'_>, rows: usize, each: usize) -> Result<Vec<String>, 
     if usize::from(n) > rows {
         return Err(Refused::TooBig);
     }
-    let mut v = Vec::with_capacity(usize::from(n));
+    let mut v = Vec::new();
+    v.try_reserve_exact(usize::from(n))?;
     for _ in 0..n {
         let Value::Str(s) = r.value()? else {
             return Err(Refused::BadArgument);
@@ -658,7 +678,8 @@ struct Raw<'a> {
     on_pick: Option<bool>,
 }
 
-fn read_item(r: &mut Reader<'_>) -> Result<Item, Refused> {
+/// `rows_left`: the rows that lists may still have on this page.
+fn read_item(r: &mut Reader<'_>, rows_left: &mut usize) -> Result<Item, Refused> {
     let Value::Map(n) = r.value()? else {
         return Err(Refused::BadArgument);
     };
@@ -687,7 +708,11 @@ fn read_item(r: &mut Reader<'_>) -> Result<Item, Refused> {
                 Value::Nil => {}
                 _ => return Err(Refused::BadArgument),
             },
-            b"items" => once(&mut raw.rows, strings(r, LIST_ROWS_MAX, ROW_TEXT_MAX)?)?,
+            b"items" => {
+                let rows = strings(r, LIST_ROWS_MAX.min(*rows_left), ROW_TEXT_MAX)?;
+                *rows_left -= rows.len();
+                once(&mut raw.rows, rows)?;
+            }
             b"on_enter" => once(&mut raw.on_enter, flag(r)?)?,
             b"on_click" => once(&mut raw.on_click, flag(r)?)?,
             b"on_pick" => once(&mut raw.on_pick, flag(r)?)?,
@@ -697,8 +722,7 @@ fn read_item(r: &mut Reader<'_>) -> Result<Item, Refused> {
     let id = match raw.id {
         None => None,
         Some([]) => return Err(Refused::BadArgument),
-        Some(id) if id.len() > ID_MAX => return Err(Refused::BadArgument),
-        Some(id) => Some(Box::from(id)),
+        Some(id) => Some(heapless::Vec::from_slice(id).map_err(|_| Refused::BadArgument)?),
     };
     let text = raw.text.unwrap_or_default();
     let body = match raw.kind.ok_or(Refused::BadArgument)? {
@@ -779,9 +803,11 @@ impl Page {
         if usize::from(n) > PAGE_ITEMS_MAX {
             return Err(Refused::TooBig);
         }
-        let mut items: Vec<Item> = Vec::with_capacity(usize::from(n));
+        let mut items: Vec<Item> = Vec::new();
+        items.try_reserve_exact(usize::from(n))?;
+        let mut rows_left = PAGE_ROWS_MAX;
         for _ in 0..n {
-            let item = read_item(&mut r)?;
+            let item = read_item(&mut r, &mut rows_left)?;
             if let Some(id) = &item.id
                 && items.iter().any(|o| o.id.as_ref() == Some(id))
             {
@@ -809,7 +835,8 @@ impl Page {
 
 // ---- the dialog --------------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The dialog. No `Debug`, as for [`Page`].
+#[derive(Clone, PartialEq, Eq)]
 struct Dialog {
     number: u8,
     text: String,
@@ -847,7 +874,8 @@ impl Dialog {
             n if n > DIALOG_BUTTONS_MAX => return Err(Refused::TooBig),
             _ => {}
         }
-        let mut buttons = Vec::with_capacity(usize::from(n));
+        let mut buttons = Vec::new();
+        buttons.try_reserve_exact(usize::from(n))?;
         for _ in 0..n {
             let Value::Str(s) = r.value()? else {
                 return Err(Refused::BadArgument);
@@ -967,7 +995,7 @@ enum Target {
 /// The page and the dialog of one running app, with what the user does to them.
 ///
 /// See the [module documentation](self) for the interface and the wire form.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AppUi {
     /// The app's name as shown: plain, without quotes.
     name: String,
@@ -977,6 +1005,17 @@ pub struct AppUi {
     events: VecDeque<UiEvent>,
     gesture: Option<Gesture>,
     redraw: bool,
+}
+
+impl fmt::Debug for AppUi {
+    /// Without what the app shows and what the user typed.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppUi")
+            .field("page", &self.page.is_some())
+            .field("dialog", &self.dialog.is_some())
+            .field("events", &self.events.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// An app's name as it is shown: plain, a quote inside it a `'`, at most [`NAME_MAX`] characters (a
@@ -1023,7 +1062,7 @@ impl AppUi {
     pub fn set_page(&mut self, request: &[u8]) -> Result<(), Refused> {
         let mut page = Page::decode(request)?;
         match &self.page {
-            Some(old) => page.carry_over_from(old),
+            Some(old) => page.carry_over_from(old)?,
             None => page.focus = page.first_unit().filter(|u| page.visible(*u)),
         }
         self.page = Some(page);
@@ -1100,7 +1139,7 @@ impl AppUi {
     }
 
     fn push(&mut self, e: UiEvent) -> bool {
-        if self.events.len() >= EVENTS_MAX {
+        if self.events.len() >= EVENTS_MAX || self.events.try_reserve(1).is_err() {
             return false;
         }
         self.events.push_back(e);
@@ -1172,6 +1211,7 @@ impl AppUi {
                 let focus = p.focus;
                 if let Some((text, max)) = p.focused_field()
                     && text.chars().count() < max
+                    && text.try_reserve(1).is_ok()
                 {
                     text.push(char::from(b));
                     if let Some(u) = focus {
