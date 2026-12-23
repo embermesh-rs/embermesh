@@ -11,6 +11,7 @@
 //! | `lua kill <app or all> <n>` | `n` times: opens it and deletes its thread at a random moment without telling the app |
 //! | `lua key <character>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | an input event |
 //! | `lua stat` | memory, the arbiter's state and the stacks' lowest marks |
+//! | `lua times` | logs the longest times since the last report ([`super::app_times`]); so does the end of an app |
 //! | `lua reset` | forgets the lowest mark of the app's stack |
 
 extern crate alloc;
@@ -94,6 +95,10 @@ const SCRIPTS: &[Script] = scripts![
     "collect",
     "gc",
     "spoof",
+    "pages",
+    "dialogs",
+    "calls",
+    "flood",
 ];
 
 impl Script {
@@ -120,6 +125,7 @@ impl Script {
         let _ = name.push_str(self.name);
         OpenRequest {
             name,
+            label: self.name,
             files: Vec::from([("main.lua".into(), text.into_bytes())]),
             block_kib,
             permissions: Permissions { fullscreen },
@@ -172,6 +178,7 @@ pub(super) fn note(closed: &Closed) {
         internal_free(),
         external_free()
     );
+    super::app_times::report();
 }
 
 /// The UI task's turn: does what `lua kill` asked for.
@@ -183,7 +190,7 @@ pub(super) async fn turn() {
     let (mut done, mut ended, mut low, mut least) = (0, 0, usize::MAX, usize::MAX);
     for i in 0..rounds {
         let script = &SCRIPTS[which.unwrap_or(i as usize % SCRIPTS.len())];
-        let session = match Session::open(script.request(0, true)) {
+        let session = match Session::open(script.request(0, true)).await {
             Ok(s) => s,
             Err(e) => {
                 warn!("bench: round {i} did not open: {e:?}");
@@ -284,6 +291,10 @@ pub fn command(cmd: &str) -> heapless::String<240> {
             }
             r.write_str("OK")
         }
+        "times" => {
+            super::app_times::report();
+            r.write_str("OK (see the log)")
+        }
         "reset" => {
             LEAST_LEFT.store(usize::MAX, Ordering::Relaxed);
             KEYS.iter().for_each(|k| k.store(0, Ordering::Relaxed));
@@ -306,7 +317,7 @@ pub fn command(cmd: &str) -> heapless::String<240> {
             )
         }
         _ => r.write_str(
-            "ERR lua: list, open, deny, hold, kill, key, click, ball, touch, keys, stat, reset",
+            "ERR lua: list, open, deny, hold, kill, key, click, ball, touch, keys, stat, times, reset",
         ),
     };
     r

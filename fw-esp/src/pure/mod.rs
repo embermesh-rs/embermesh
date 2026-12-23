@@ -18,6 +18,8 @@ pub mod app_jobs;
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_limit;
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod app_run;
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_shelf;
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_view;

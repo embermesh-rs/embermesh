@@ -8,14 +8,20 @@
 //! ([`take_file`]) and says how the write went ([`file_written`]).
 //!
 //! They are shared by the UI task and the mesh loop, which run on one thread and never in the middle of
-//! each other. Checking an app hashes up to 256 KiB, far too long for a critical section, so
-//! [`with_approvals`] takes them out of their cell while they are used.
+//! each other. What is done with them (hashing a piece of an app, for example) is too long for a
+//! critical section, so [`with_approvals`] takes them out of their cell while they are used.
+//!
+//! # A run of an app
+//!
+//! [`CardApps`] holds the app that may start until the UI task takes it ([`CardApps::take_start`]), and
+//! then its [`Running`]: until the app has ended and its last changes are on the card. Every answer of
+//! the storage task goes to the running app first, and to the shelf if it is not its own.
 //!
 //! # A factory reset
 //!
 //! [`forget`] is called on the mesh loop's task, which also writes the files: no write is on its way
-//! then. It closes an app that runs, drops everything the owner had allowed, and with it a start that is
-//! still to come. The caller erases the flash after that.
+//! then. It stops an app that runs, whose last changes are not saved any more, drops everything the owner
+//! had allowed, and with it a start that is still to come. The caller erases the flash after that.
 
 extern crate alloc;
 
@@ -25,7 +31,7 @@ use core::cell::RefCell;
 use em_app::MESH;
 use em_app::mesh_task::PLATFORM_FILE_MAX;
 use em_app::ui_bridge::UI_BRIDGE;
-use em_appkit::approval::{Approvals, RECORD, SLOTS, Written};
+use em_appkit::approval::{Approvals, Check, RECORD, SLOTS, Written};
 use em_appkit::cfg::Perms;
 use em_appkit::shelf::OpenFail;
 use em_ui::model::{
@@ -43,9 +49,11 @@ use heapless::Deque;
 use log::{info, warn};
 
 use super::app_card;
+use super::app_times::{self, What};
 use super::apps;
 use crate::pure::app_gate::State;
-use crate::pure::app_jobs::{CardErr, Done, Request};
+use crate::pure::app_jobs::{CardErr, Done, Request, Store};
+use crate::pure::app_run::{Card, Running};
 use crate::pure::app_shelf::{AppShelf, CardView, Platform, StartApp};
 
 /// The permissions this firmware can serve. An app that asks for another one needs a newer firmware.
@@ -179,7 +187,7 @@ pub fn file_written(ok: bool) {
 /// A factory reset: nothing is allowed any more, and nothing from before is written or started. Call it
 /// on the mesh loop's task, before the flash is erased.
 pub fn forget() {
-    apps::hold();
+    apps::stop();
     shared(|s| {
         s.resets = s.resets.wrapping_add(1);
         s.written.clear();
@@ -191,32 +199,39 @@ pub fn forget() {
     nudge();
 }
 
-// --- starting an app -------------------------------------------------------------------------------------
-
-/// NOT CONNECTED YET. Everything before this is done: the files are the ones that were checked, the
-/// owner has allowed them with these permissions, the app's saved data is loaded, and the WiFi does not
-/// have the memory. What is missing is running the app and serving its calls: this drops it.
-///
-/// Whoever connects it opens the app here. It may call [`app_card::ask`] with [`Request::Save`] and
-/// [`Request::Asset`] while the app runs, and calls [`app_card::app_closed`] when it has ended.
-///
-/// # Errors
-///
-/// Why the app did not start.
-fn start(app: StartApp) -> Result<(), OpenFail> {
-    info!("apps: an app from the card is ready to start; that is not connected yet");
-    drop(app);
-    app_card::app_closed();
-    Ok(())
-}
-
 // --- the UI ----------------------------------------------------------------------------------------------
 
-struct Tdeck;
+/// The storage task.
+pub(super) struct Tasks;
 
-impl Platform for Tdeck {
+impl Card for Tasks {
+    fn ask(&mut self, r: Request) -> Result<u32, CardErr> {
+        app_card::ask(r)
+    }
+
+    fn cancel(&mut self, ticket: u32) {
+        app_card::cancel(ticket);
+    }
+
+    fn store(&self) -> Option<(Store, bool)> {
+        app_card::store()
+    }
+
+    fn app_closed(&mut self) {
+        app_card::app_closed();
+    }
+}
+
+/// The firmware around the shelf, for one call of it.
+struct Tdeck<'a> {
+    run: &'a mut Option<Running>,
+    start: &'a mut Option<StartApp>,
+}
+
+impl Platform for Tdeck<'_> {
     fn card(&self) -> CardView {
-        if let Some((epoch, working)) = app_card::store() {
+        if let Some((store, working)) = app_card::store() {
+            let epoch = store.epoch;
             return CardView::Open { epoch, working };
         }
         match UI_BRIDGE.handle().storage().state {
@@ -240,11 +255,23 @@ impl Platform for Tdeck {
     }
 
     fn take_done(&mut self) -> Option<Done> {
-        app_card::take_done()
+        loop {
+            let done = app_card::take_done()?;
+            let Some(run) = self.run.as_mut() else {
+                return Some(done);
+            };
+            if let Some(done) = run.answer(done, now_ms()) {
+                return Some(done);
+            }
+        }
     }
 
     fn app_closed(&mut self) {
         app_card::app_closed();
+    }
+
+    fn app_busy(&self) -> bool {
+        self.run.is_some() || self.start.is_some()
     }
 
     fn wifi_on(&self) -> bool {
@@ -263,57 +290,174 @@ impl Platform for Tdeck {
         shared(|s| s.resets)
     }
 
+    /// The UI task opens it in its next turn. What can fail there has its own page.
     fn start(&mut self, app: StartApp) -> Result<(), OpenFail> {
-        start(app)
+        *self.start = Some(app);
+        apps::nudge();
+        Ok(())
     }
+}
+
+fn now_ms() -> u64 {
+    Instant::now().as_millis()
 }
 
 /// The apps on the card, for the UI task's node.
 #[derive(Debug)]
-pub struct CardApps(AppShelf);
+pub struct CardApps {
+    shelf: AppShelf,
+    /// The app that is to start.
+    start: Option<StartApp>,
+    /// The app that runs, or still saves what it has changed.
+    run: Option<Running>,
+    /// [`Shared::resets`] as of the last look.
+    resets: u32,
+    /// Since when an app is being hashed.
+    hashing: Option<Instant>,
+    /// Since when a save is at the card.
+    saving: Option<Instant>,
+}
 
 impl Default for CardApps {
     fn default() -> Self {
-        Self(AppShelf::new(SERVED))
+        Self {
+            shelf: AppShelf::new(SERVED),
+            start: None,
+            run: None,
+            resets: 0,
+            hashing: None,
+            saving: None,
+        }
     }
 }
 
 impl CardApps {
     /// Takes in what has come. Call it before the UI reads the node, whenever [`wake`] completes, and
-    /// after [`CardApps::wait_ms`].
+    /// after [`CardApps::wait_ms`]; also in every turn while an app runs.
     pub(super) fn poll(&mut self) {
-        let now = Instant::now().as_millis();
-        with_approvals(|a| self.0.poll(now, a, &mut Tdeck));
+        let resets = shared(|s| s.resets);
+        if self.resets != resets {
+            self.resets = resets;
+            // Nothing from before is started or saved.
+            if self.start.take().is_some() {
+                app_card::app_closed();
+            }
+            if let Some(run) = self.run.take() {
+                run.finish(&mut Tasks);
+            }
+        }
+        self.poll_shelf();
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        run.keep(&mut Tasks, now_ms());
+        measure(&mut self.saving, run.is_saving(), What::Save);
+        if let Some(run) = self.run.take_if(|r| r.is_over()) {
+            run.finish(&mut Tasks);
+            info!("apps: the app is done with the card");
+            // Another one may wait for that.
+            self.poll_shelf();
+        }
+    }
+
+    fn poll_shelf(&mut self) {
+        let (hashed, began) = (self.shelf.is_hashing(), Instant::now());
+        self.with_shelf(|shelf, a, p| shelf.poll(now_ms(), a, p));
+        if hashed {
+            app_times::note(What::HashPiece, began);
+        }
+        measure(&mut self.hashing, self.shelf.is_hashing(), What::Hash);
+    }
+
+    /// Runs `f` with the approvals and the firmware. `None` before [`load`].
+    fn with_shelf<T>(
+        &mut self,
+        f: impl FnOnce(&mut AppShelf, &mut Approvals, &mut Tdeck<'_>) -> T,
+    ) -> Option<T> {
+        let Self {
+            shelf, start, run, ..
+        } = self;
+        with_approvals(|a| f(shelf, a, &mut Tdeck { run, start }))
     }
 
     /// When to call [`CardApps::poll`] at the latest, ms.
     pub(super) fn wait_ms(&self) -> Option<u32> {
-        self.0.wait_ms()
+        let now = now_ms();
+        let run = self.run.as_ref().and_then(|r| r.next_due(now));
+        let run = run.map(|at| u32::try_from(at.saturating_sub(now)).unwrap_or(u32::MAX));
+        self.shelf.wait_ms().into_iter().chain(run).min()
+    }
+
+    /// The app that is to start now, if the owner still allows it. Then call [`CardApps::began`], or
+    /// [`CardApps::not_begun`].
+    pub(super) fn take_start(&mut self) -> Option<StartApp> {
+        let app = self.start.take()?;
+        let allowed = with_approvals(|a| a.check(&app.package) == Check::Allowed(app.perms));
+        if allowed != Some(true) {
+            info!("apps: the app that was to open is not allowed any more");
+            self.not_begun();
+            return None;
+        }
+        Some(app)
+    }
+
+    /// The app runs.
+    pub(super) fn began(&mut self, run: Running) {
+        self.run = Some(run);
+    }
+
+    /// The app that was to start does not run.
+    pub(super) fn not_begun(&mut self) {
+        app_card::app_closed();
+        nudge();
+    }
+
+    /// The app that runs. `None` after a factory reset.
+    pub(super) fn running(&mut self) -> Option<&mut Running> {
+        self.run.as_mut()
+    }
+
+    /// The app has ended: its last changes are saved, with [`CardApps::poll`].
+    pub(super) fn ended(&mut self) {
+        if let Some(run) = &mut self.run {
+            run.end(&mut Tasks);
+        }
+        self.poll();
+    }
+}
+
+/// Follows something that goes on over several turns, for its time.
+fn measure(since: &mut Option<Instant>, going_on: bool, what: What) {
+    if going_on {
+        since.get_or_insert_with(Instant::now);
+    } else if let Some(at) = since.take() {
+        app_times::note(what, at);
     }
 }
 
 impl AppPort for CardApps {
     fn card_apps(&self) -> Option<(u32, CardState)> {
-        Some(self.0.card_apps())
+        Some(self.shelf.card_apps())
     }
 
     fn for_each_card_app(&self, f: &mut dyn FnMut(&CardApp)) {
-        with_approvals(|a| self.0.for_each_app(a, f));
+        with_approvals(|a| self.shelf.for_each_app(a, f));
     }
 
     fn for_each_allowed_app(&self, f: &mut dyn FnMut(&AllowedApp)) {
-        with_approvals(|a| self.0.for_each_allowed(a, f));
+        with_approvals(|a| self.shelf.for_each_allowed(a, f));
     }
 
     fn opening(&self) -> Opening {
-        self.0.opening()
+        self.shelf.opening()
     }
 
     fn app_cmd(&mut self, c: AppCmd) -> Result<(), AppCmdErr> {
-        with_approvals(|a| self.0.cmd(c, a, &mut Tdeck)).unwrap_or(Err(AppCmdErr::Busy))
+        self.with_shelf(|shelf, a, p| shelf.cmd(c, a, p))
+            .unwrap_or(Err(AppCmdErr::Busy))
     }
 
     fn take_app_result(&mut self) -> Option<AppResult> {
-        self.0.take_result()
+        self.shelf.take_result()
     }
 }

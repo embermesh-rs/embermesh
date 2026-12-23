@@ -14,13 +14,20 @@
 //! stands still, wherever it is, and an app that never waits delays nobody.
 //!
 //! The thread owns nothing of the firmware's: no lock outside a critical section, no allocation of
-//! the shared heap, no waker. All its memory is one block and the picture, in PSRAM, and its
-//! stack. That is why it can be deleted at any instruction.
+//! the shared heap, no waker. All its memory is one block, the picture and the mailbox, in PSRAM, and
+//! its stack. That is why it can be deleted at any instruction.
+//!
+//! # Calls
+//!
+//! What an app asks the firmware goes through the mailbox, and [`CALLS`] says whose turn it is there:
+//! the app's thread gives it away with a call and waits; the UI task has it as long as it has the
+//! [`Call`], and gives it back with the answer. What an app may ask is decided on the UI task
+//! ([`crate::pure::app_run`]). Waiting counts as the app's own time.
 //!
 //! # Stopping
 //!
 //! Only the UI task stops an app ([`Session::close`]), and it is also the only reader of the app's
-//! picture. It sets the stop flag, waits [`GRACE_MS`] for the app to end by itself, and then
+//! picture and mailbox. It sets the stop flag, waits [`GRACE_MS`] for the app to end by itself, and then
 //! deletes the thread. Nothing the app does can make that take longer: its requests to show a
 //! picture are not served any more, and its output is not taken before the thread is gone.
 //!
@@ -30,8 +37,13 @@
 //! included. So it can imitate any page of the device, one that asks for a PIN for example. The
 //! firmware does not prevent that: whoever allows an app the screen must be told. Without the
 //! permission the runtime refuses every drawing, and the UI task shows none. The page before the
-//! first picture, the page about an app's end and the log are the firmware's, and mark what comes
-//! from the app.
+//! first picture, the frame of a page or dialog that the app describes, the page about an app's end
+//! and the log are the firmware's, and mark what comes from the app.
+//!
+//! # The log
+//!
+//! What an app prints can be anything it has read. It goes to the log in bench builds only
+//! (`lua-bench`); in others it is dropped. The names of apps from the card are never logged.
 //!
 //! # Memory
 //!
@@ -56,10 +68,10 @@ use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use em_lua::gfx::{self, Changed, Region};
-use em_lua::host::{Event, Host, LogRing, PresentErr, Wait};
+use em_lua::host::{Event, Host, LogRing, PresentErr, Reply, Stopped, Wait};
 use em_lua::vm::{
-    App, DEFAULT_BLOCK, End, LoadErr, MAX_BLOCK, Permissions, Picture, Source, StackLimits,
-    StopFlag,
+    App, DEFAULT_BLOCK, End, LoadErr, MAX_BLOCK, Mailbox, Permissions, Picture, Source,
+    StackLimits, StopFlag,
 };
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -69,9 +81,11 @@ use esp_alloc::MemoryCapability;
 use log::{error, info, warn};
 use meshcore::rng::Rng as _;
 
+use super::app_times::{self, What};
 use super::main_load;
 use crate::handheld::wifi::GUARD_OFFSET;
-use crate::pure::app_events::{Events, Lines, plain_name};
+use crate::pure::app_call::{Call, Line};
+use crate::pure::app_events::{Events, Lines};
 use crate::pure::app_gate::{Gate, State};
 use crate::pure::app_limit::Turn;
 use crate::pure::net_limits;
@@ -113,6 +127,11 @@ const GRACE_MS: u64 = 200;
 const WAIT_STEP_MS: u64 = 10;
 /// How often an app looks whether its picture was shown.
 const PRESENT_STEP_US: u32 = 200;
+/// The same for the answer to a call: at first, and at most. Most calls are answered at once; the card
+/// and an app that asks too fast take longer.
+const CALL_STEP_US: (u32, u32) = (200, 5_000);
+/// The most memory for an app that is cleared in one go, bytes: the main thread does it.
+const CLEAR_PIECE: usize = 64 * 1024;
 /// Bytes of output kept for the log.
 const LOG: usize = 1024;
 
@@ -121,8 +140,10 @@ const LOG: usize = 1024;
 /// An app to open.
 #[derive(Clone, Debug)]
 pub struct OpenRequest {
-    /// Its name, for the user and the log.
+    /// Its name, for the user.
     pub name: heapless::String<32>,
+    /// What the log calls it.
+    pub label: &'static str,
     /// Its sources: names (`main.lua` and what it requires) and text.
     pub files: Vec<(String, Vec<u8>)>,
     /// Its memory in KiB: 0 for the default, at most 1024.
@@ -193,8 +214,13 @@ pub fn hold() {
     WAKE.signal(());
 }
 
+/// Closes the app that runs, if any, and has it do nothing more until then. On the main thread.
+pub(super) fn stop() {
+    STOP.flag().set();
+    hold();
+}
+
 /// Has the UI task look after the apps now.
-#[cfg(feature = "lua-bench")]
 pub(super) fn nudge() {
     WAKE.signal(());
 }
@@ -226,11 +252,17 @@ impl Block {
         Some(Self { ptr, layout })
     }
 
-    /// `size` zero bytes of PSRAM, for an app: it never sees what was in them before.
-    fn for_app(size: usize) -> Option<Self> {
+    /// `size` zero bytes of PSRAM, for an app: it never sees what was in them before. Lets the other
+    /// tasks run in between.
+    async fn for_app(size: usize) -> Option<Self> {
         let block = Self::new(MemoryCapability::External, size)?;
-        // SAFETY: just allocated with this size, and nobody else has it.
-        unsafe { block.ptr.write_bytes(0, size) };
+        for at in (0..size).step_by(CLEAR_PIECE) {
+            let n = CLEAR_PIECE.min(size - at);
+            // SAFETY: `at + n` is at most `size`, with which it was just allocated, and nobody else
+            // has it.
+            unsafe { block.ptr.add(at).write_bytes(0, n) };
+            embassy_futures::yield_now().await;
+        }
         Some(block)
     }
 }
@@ -352,10 +384,11 @@ fn app_closed() {
 
 // --- what the two threads share ------------------------------------------------------------------------
 
-/// The app and its picture, on their way to its thread.
+/// The app, its picture and its mailbox, on their way to its thread.
 struct Job {
     app: App<'static>,
     picture: Picture,
+    mailbox: Mailbox,
 }
 
 static JOB: Mutex<CriticalSectionRawMutex, RefCell<Option<Job>>> = Mutex::new(RefCell::new(None));
@@ -384,6 +417,9 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 static SERVED: AtomicU32 = AtomicU32::new(0);
 /// ... and the pixels sent, or -1 for a failure.
 static SENT: AtomicI32 = AtomicI32::new(0);
+
+/// What the app asks the firmware.
+static CALLS: Line = Line::new();
 
 /// The app's stop flag. Each app gets a new one: a flag has no way back.
 struct Stop(UnsafeCell<StopFlag>);
@@ -443,6 +479,21 @@ pub(super) fn answer(request: &Request, sent: Option<u32>) {
     let sent = sent.map_or(-1, |n| i32::try_from(n).unwrap_or(i32::MAX));
     SENT.store(sent, Ordering::Relaxed);
     SERVED.store(request.id, Ordering::Release);
+}
+
+/// Whether the queue to the app takes one more of [`Event::Ui`].
+pub(super) fn has_room() -> bool {
+    EVENTS.lock(|q| q.borrow().room())
+}
+
+/// The call the app has made, once.
+pub(super) fn take_call() -> Option<Call> {
+    CALLS.take()
+}
+
+/// Answers a call, whose reply is in the mailbox.
+pub(super) fn answer_call(call: Call, reply: Reply) {
+    CALLS.answer(call, reply);
 }
 
 // --- the app's thread --------------------------------------------------------------------------------------
@@ -518,6 +569,24 @@ impl Host for Device {
             esp_radio_rtos_driver::usleep(PRESENT_STEP_US);
         }
     }
+
+    fn call(&mut self, op: u16, len: usize) -> Result<Reply, Stopped> {
+        let id = CALLS.ask(op, len);
+        WAKE.signal(());
+        let (mut step, most) = CALL_STEP_US;
+        // There is no time limit but that for the app's own time: the mailbox is the UI task's until
+        // it answers. After a stop nothing of the app runs that would touch it.
+        loop {
+            if STOP.flag().is_set() {
+                return Err(Stopped);
+            }
+            if let Some(reply) = CALLS.answer_to(id) {
+                return Ok(reply);
+            }
+            esp_radio_rtos_driver::usleep(step);
+            step = (step + step / 4).min(most);
+        }
+    }
 }
 
 /// The app's thread. Its own frame stays small, which [`END_GAP`] counts on: everything large is in
@@ -559,14 +628,26 @@ unsafe fn paint_stack(low: usize) {
 /// Runs the app that is waiting in [`JOB`], on a stack whose usable part begins at `low`.
 #[inline(never)]
 fn run_job(low: usize) {
-    let Some(Job { app, picture }) = JOB.lock(|j| j.borrow_mut().take()) else {
+    let Some(job) = JOB.lock(|j| j.borrow_mut().take()) else {
         return;
     };
+    let Job {
+        app,
+        picture,
+        mailbox,
+    } = job;
     let limits = StackLimits {
         soft: low + SOFT_MARGIN,
         hard: low + HARD_MARGIN,
     };
-    let end = app.run(&mut Device, Some(picture), None, limits, STOP.flag(), None);
+    let end = app.run(
+        &mut Device,
+        Some(picture),
+        Some(mailbox),
+        limits,
+        STOP.flag(),
+        None,
+    );
     turn_ends();
     END.signal(end);
     WAKE.signal(());
@@ -645,12 +726,14 @@ struct Space {
     _block: Block,
     /// Its picture. The app draws into it; the UI task reads it while the app waits for that.
     picture: Block,
+    /// Its calls to the firmware. The app uses it, except while a call waits for its answer.
+    mailbox: Block,
 }
 
 /// An app that runs, or has ended and is not closed yet. Belongs to the UI task.
 pub struct Session {
-    /// The app's name, made plain.
-    pub name: heapless::String<32>,
+    /// What the log calls the app.
+    label: &'static str,
     /// The user has allowed it the screen.
     pub(super) may_draw: bool,
     thread: Thread,
@@ -666,24 +749,33 @@ impl Session {
     /// # Errors
     ///
     /// See [`OpenErr`]. Everything is given back then.
-    pub fn open(request: OpenRequest) -> Result<Self, OpenErr> {
+    pub async fn open(request: OpenRequest) -> Result<Self, OpenErr> {
         if !MEMORY.lock(|m| m.borrow_mut().gate.app_open()) {
             return Err(OpenErr::WifiOn);
         }
-        let made = Self::make(request);
+        let made = Self::make(request).await;
         if made.is_err() {
             app_closed();
         }
         made
     }
 
-    fn make(request: OpenRequest) -> Result<Self, OpenErr> {
+    async fn make(request: OpenRequest) -> Result<Self, OpenErr> {
+        // SAFETY: there is no other session, so no app's thread, and the references to the flag on
+        // this thread are used up at once.
+        unsafe { STOP.renew() };
+        // From here on whatever ends an app ends this one, also before it runs.
+        HELD.store(false, Ordering::Release);
         let size = match usize::from(request.block_kib) * 1024 {
             0 => DEFAULT_BLOCK,
             n => n.min(MAX_BLOCK),
         };
-        let block = Block::for_app(size).ok_or(OpenErr::NoMemory)?;
-        let picture = Block::for_app(gfx::BYTES).ok_or(OpenErr::NoMemory)?;
+        let block = Block::for_app(size).await.ok_or(OpenErr::NoMemory)?;
+        let picture = Block::for_app(gfx::BYTES).await.ok_or(OpenErr::NoMemory)?;
+        let mailbox = Block::for_app(Mailbox::BYTES)
+            .await
+            .ok_or(OpenErr::NoMemory)?;
+        let began = Instant::now();
         let sources: Vec<Source> = request
             .files
             .iter()
@@ -701,20 +793,20 @@ impl Session {
         // SAFETY: `gfx::BYTES` zeroed bytes that live as long as the block (see above). Besides the
         // app only `Session::picture` reads them, while the app waits in `present`.
         let picture_ptr = unsafe { Picture::new(picture.ptr) };
+        // SAFETY: `Mailbox::BYTES` zeroed bytes that live as long as the block (see above). Besides the
+        // app only `Session::mailbox` gives access to them, while a call waits for its answer.
+        let mailbox_ptr = unsafe { Mailbox::new(mailbox.ptr) };
 
-        // SAFETY: there is no other session, so no app's thread, and the references to the flag on
-        // this thread are used up at once.
-        unsafe { STOP.renew() };
         forget_queues();
         OUTPUT.lock(|o| *o.borrow_mut() = LogRing::new());
         END.reset();
-        HELD.store(false, Ordering::Release);
         STACK_LOW.store(0, Ordering::Release);
         turn_starts();
         JOB.lock(|j| {
             *j.borrow_mut() = Some(Job {
                 app,
                 picture: picture_ptr,
+                mailbox: mailbox_ptr,
             });
         });
         // Everything on this thread above the app: this is the main thread.
@@ -724,13 +816,15 @@ impl Session {
             JOB.lock(|j| *j.borrow_mut() = None);
             return Err(OpenErr::NoMemory);
         };
+        app_times::note(What::Load, began);
         Ok(Self {
-            name: plain_name(&request.name),
+            label: request.label,
             may_draw: request.permissions.fullscreen,
             thread,
             space: ManuallyDrop::new(Space {
                 _block: block,
                 picture,
+                mailbox,
             }),
             lines: Lines::default(),
         })
@@ -760,6 +854,16 @@ impl Session {
         unsafe { core::slice::from_raw_parts(self.space.picture.ptr.as_ptr(), gfx::BYTES) }
     }
 
+    /// The request of `call`, and the room for its reply.
+    pub(super) fn mailbox<'a>(&'a mut self, call: &'a Call) -> (&'a [u8], &'a mut [u8]) {
+        // SAFETY: `Mailbox::BYTES` bytes, written before they were handed out and freed in `close`,
+        // which needs the session. The call is open: it is one of this app's, because
+        // `forget_queues` drops those of others, and answering it takes it away, which cannot
+        // happen while it is borrowed here. The app does not touch the mailbox before that. Nobody
+        // else has a slice of it, as the session is borrowed too.
+        unsafe { Mailbox::sides(self.space.mailbox.ptr, call.len) }
+    }
+
     /// Moves at most `max` bytes of the app's output to the log.
     pub(super) fn drain(&mut self, max: usize) {
         drain(&mut self.lines, max);
@@ -783,7 +887,7 @@ impl Session {
 
     fn delete(self, why: Why, end: Option<End>) -> Closed {
         let Self {
-            name,
+            label,
             may_draw: _,
             thread,
             mut space,
@@ -798,7 +902,7 @@ impl Session {
         forget_queues();
         // Not before: an app that prints without end would never let this finish.
         drain(&mut lines, LOG);
-        lines.flush(|line| info!("app| {line}"));
+        lines.flush(log_line);
         if !gone {
             // It may still run, in memory that the WiFi or the next app would get.
             error!("apps: a thread was not deleted; restarting");
@@ -808,7 +912,7 @@ impl Session {
         unsafe { ManuallyDrop::drop(&mut space) };
         app_closed();
         let forced = end.is_none();
-        info!("apps: \"{name}\" closed ({why:?}, thread deleted while it ran: {forced})");
+        info!("apps: \"{label}\" closed ({why:?}, thread deleted while it ran: {forced})");
         Closed {
             end,
             forced,
@@ -820,7 +924,15 @@ impl Session {
 /// Clears what is on its way between the app and the UI task. There is no app's thread.
 fn forget_queues() {
     REQUEST.reset();
+    CALLS.forget();
     EVENTS.lock(|q| q.borrow_mut().clear());
+}
+
+/// A line of an app's output.
+fn log_line(line: &str) {
+    if cfg!(feature = "lua-bench") {
+        info!("app| {line}");
+    }
 }
 
 /// Moves at most `max` bytes of the app's output to the log.
@@ -828,7 +940,7 @@ fn drain(lines: &mut Lines, max: usize) {
     // What was lost came before all that is left.
     let lost = OUTPUT.lock(|o| o.borrow_mut().take_lost());
     if lost > 0 {
-        lines.flush(|line| info!("app| {line}"));
+        lines.flush(log_line);
         info!("apps: {lost} bytes of output lost");
     }
     let mut buf = [0; 64];
@@ -841,7 +953,7 @@ fn drain(lines: &mut Lines, max: usize) {
         }
         left -= n;
         for &b in &buf[..n] {
-            lines.push(b, |line| info!("app| {line}"));
+            lines.push(b, log_line);
         }
     }
 }

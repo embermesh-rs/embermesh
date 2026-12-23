@@ -10,7 +10,9 @@
 //!
 //! - An answer counts only with the ticket of the request it was asked for with; every request that
 //!   nobody waits for any more is cancelled.
-//! - The saved data is loaded before a start. An app that was allowed when there was none does not
+//! - The files of an app are hashed a piece at a time, [`HASH_PIECE`] bytes in a turn: all of them at
+//!   once would hold up the radio's packets, Bluetooth and the screen.
+//! - The saved data is loaded before a start, and not before the last app has saved its own. An app that was allowed when there was none does not
 //!   start when there is some: the owner is asked again. When the card cannot say, no app starts.
 //! - Right before a start the approvals and the WiFi are looked at once more.
 //! - After a factory reset of the approvals nothing from before goes on.
@@ -23,17 +25,21 @@ use alloc::vec::Vec;
 
 use em_appkit::approval::{Approvals, Check, Written};
 use em_appkit::cfg::{AppId, Perms};
-use em_appkit::package::Package;
-use em_appkit::shelf::{OldData, OpenFail, Shelf, ShelfIn, ShelfOut, ShelfState};
+use em_appkit::package::{Hashing, Package};
+use em_appkit::shelf::{
+    OldData, OpenFail, ReadApp, ReadFail, Shelf, ShelfIn, ShelfOut, ShelfState,
+};
 use em_ui::model::{
     AllowedApp, AppCmd, AppCmdErr, AppResult, AskInfo, CARD_APPS_MAX, CardApp, CardAppState,
     CardState, Opening,
 };
 
-use super::app_jobs::{Answer, CardErr, Done, Listed, Loaded, Request, SecretBytes};
+use super::app_jobs::{Answer, CardErr, Done, Listed, Loaded, Request, SecretBytes, Store};
 
 /// How often [`AppShelf::poll`] wants to be called while an approval is being written, ms.
 const SAVE_POLL_MS: u32 = 500;
+/// The most of an app that is hashed in one [`AppShelf::poll`], bytes.
+pub const HASH_PIECE: usize = 8 * 1024;
 
 /// The card, as far as apps are concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +73,22 @@ pub enum StartData {
     Damaged,
 }
 
+impl From<Loaded> for StartData {
+    fn from(l: Loaded) -> Self {
+        match l {
+            Loaded::Nothing => Self::Table {
+                data: None,
+                older: false,
+            },
+            Loaded::Table { data, older } => Self::Table {
+                data: Some(data),
+                older,
+            },
+            Loaded::Damaged => Self::Damaged,
+        }
+    }
+}
+
 /// A checked app that the owner has allowed.
 #[derive(Debug)]
 pub struct StartApp {
@@ -76,6 +98,8 @@ pub struct StartApp {
     pub perms: Perms,
     /// Its data.
     pub data: StartData,
+    /// The store the data came from.
+    pub store: Store,
 }
 
 /// What the shelf needs of the firmware.
@@ -94,6 +118,8 @@ pub trait Platform {
     fn take_done(&mut self) -> Option<Done>;
     /// The app whose data was loaded last does not run (any more).
     fn app_closed(&mut self);
+    /// The last app is still there, or saves what it has changed: no data may be loaded for another.
+    fn app_busy(&self) -> bool;
     /// The WiFi has the memory that an app needs.
     fn wifi_on(&self) -> bool;
     /// An approval has to be written: whoever writes the flash should look.
@@ -113,7 +139,8 @@ pub trait Platform {
 /// A start that waits for the app's saved data.
 #[derive(Debug)]
 struct Starting {
-    ticket: u32,
+    /// `None`: not asked for yet, because the last app is still there.
+    ticket: Option<u32>,
     package: Package,
     perms: Perms,
     old: OldData,
@@ -152,6 +179,8 @@ pub struct AppShelf {
     list: List,
     /// The storage task's ticket and the shelf's, for the app being read.
     read: Option<(u32, u64)>,
+    /// The app that was read is being hashed: the shelf's ticket, and how much it has saved.
+    hashing: Option<(u64, Hashing, Option<u32>)>,
     /// The deletion the shelf waits for.
     deletion: Option<u32>,
     starting: Option<Starting>,
@@ -178,6 +207,7 @@ impl AppShelf {
             card: CardView::None,
             list: List::default(),
             read: None,
+            hashing: None,
             deletion: None,
             starting: None,
             refused: None,
@@ -201,7 +231,15 @@ impl AppShelf {
 
     /// When to call [`AppShelf::poll`] at the latest, ms; `None`: only when something has come.
     pub fn wait_ms(&self) -> Option<u32> {
+        if self.is_hashing() {
+            return Some(0);
+        }
         matches!(self.shelf.state(), ShelfState::Saving(_)).then_some(SAVE_POLL_MS)
+    }
+
+    /// An app is being hashed: every [`AppShelf::poll`] does a piece of it.
+    pub fn is_hashing(&self) -> bool {
+        self.hashing.is_some()
     }
 
     // ---- what comes ----------------------------------------------------------------------------------
@@ -210,12 +248,15 @@ impl AppShelf {
     pub fn poll(&mut self, now_ms: u64, a: &mut Approvals, p: &mut dyn Platform) {
         self.follow_reset(a, p);
         self.follow_card(p.card());
+        // Before the answers: at most a piece in a turn.
+        self.hash(a, p);
         while let Some(w) = p.take_written() {
             self.written(w, a, p);
         }
         while let Some((ticket, result)) = p.take_done() {
             self.answered(ticket, result, a, p);
         }
+        self.load(p);
         if matches!(self.shelf.state(), ShelfState::Saving(_)) {
             self.drive(ShelfIn::Tick(now_ms), a, p);
         }
@@ -319,16 +360,18 @@ impl AppShelf {
             });
         } else if let Some((_, shelf)) = self.read.take_if(|r| r.0 == ticket) {
             let result = match result {
-                Ok(Answer::App(app)) => Ok(app),
+                Ok(Answer::App(app)) => self.check(shelf, app),
                 Ok(_) => Err(CardErr::Card.read_fail()),
                 Err(e) => Err(e.read_fail()),
             };
-            let ticket = shelf;
-            self.drive(ShelfIn::Read { ticket, result }, a, p);
+            if let Err(e) = result {
+                let (ticket, result) = (shelf, Err(e));
+                self.drive(ShelfIn::Read { ticket, result }, a, p);
+            }
         } else if self.deletion.take_if(|t| *t == ticket).is_some() {
             self.sizes.clear();
             self.drive(ShelfIn::Deleted(result == Ok(Answer::Deleted)), a, p);
-        } else if let Some(s) = self.starting.take_if(|s| s.ticket == ticket) {
+        } else if let Some(s) = self.starting.take_if(|s| s.ticket == Some(ticket)) {
             self.loaded(s, result, a, p);
         } else if let Some((_, id)) = self.user_deletion.take_if(|d| d.0 == ticket) {
             self.sizes.retain(|s| s.0 != id);
@@ -348,6 +391,48 @@ impl AppShelf {
 
     // ---- opening -------------------------------------------------------------------------------------
 
+    /// Checks an app that was read, and has it hashed.
+    fn check(&mut self, ticket: u64, app: ReadApp) -> Result<(), ReadFail> {
+        let ShelfState::Reading(id) = self.shelf.state() else {
+            // The shelf waits for nothing, so this is not asked for.
+            return Ok(());
+        };
+        let h = Package::begin(id, app.files, self.served).map_err(ReadFail::Broken)?;
+        self.hashing = Some((ticket, h, app.saved_data));
+        Ok(())
+    }
+
+    /// Hashes a piece of the app that was read. The shelf gets it when it is done.
+    fn hash(&mut self, a: &mut Approvals, p: &mut dyn Platform) {
+        let Some((_, h, _)) = &mut self.hashing else {
+            return;
+        };
+        if h.step(HASH_PIECE) {
+            return;
+        }
+        if let Some((ticket, h, saved_data)) = self.hashing.take() {
+            let app = (h.finish(), saved_data);
+            self.drive(ShelfIn::Checked { ticket, app }, a, p);
+        }
+    }
+
+    /// Asks for the saved data of the app that is to start, once the last one is gone.
+    fn load(&mut self, p: &mut dyn Platform) {
+        let Some(s) = self.starting.as_mut().filter(|s| s.ticket.is_none()) else {
+            return;
+        };
+        if p.app_busy() {
+            return;
+        }
+        match p.ask(Request::Load(s.package.cfg().id)) {
+            Ok(ticket) => s.ticket = Some(ticket),
+            Err(e) => {
+                self.starting = None;
+                self.refuse(e.open_fail());
+            }
+        }
+    }
+
     /// Hands `i` to the shelf and does what it says, until there is something to wait for.
     fn drive(&mut self, i: ShelfIn, a: &mut Approvals, p: &mut dyn Platform) {
         let mut next = Some(i);
@@ -366,19 +451,14 @@ impl AppShelf {
                 },
                 ShelfOut::Save { .. } => p.write_waits(),
                 ShelfOut::Start(package, perms, old) => {
-                    let id = package.cfg().id;
                     self.learn(&package);
-                    match p.ask(Request::Load(id)) {
-                        Ok(ticket) => {
-                            self.starting = Some(Starting {
-                                ticket,
-                                package,
-                                perms,
-                                old,
-                            });
-                        }
-                        Err(e) => self.refused = Some(e.open_fail()),
-                    }
+                    self.starting = Some(Starting {
+                        ticket: None,
+                        package,
+                        perms,
+                        old,
+                    });
+                    self.load(p);
                 }
                 ShelfOut::Nothing => {}
             }
@@ -400,16 +480,8 @@ impl AppShelf {
         p: &mut dyn Platform,
     ) {
         let id = s.package.cfg().id;
-        let data = match result {
-            Ok(Answer::Loaded(Loaded::Nothing)) => StartData::Table {
-                data: None,
-                older: false,
-            },
-            Ok(Answer::Loaded(Loaded::Table { data, older })) => StartData::Table {
-                data: Some(data),
-                older,
-            },
-            Ok(Answer::Loaded(Loaded::Damaged)) => StartData::Damaged,
+        let (data, store) = match result {
+            Ok(Answer::Loaded(l, store)) => (l.into(), store),
             other => {
                 // Whether there is old data is not known, so the shelf gets no answer either.
                 p.app_closed();
@@ -439,6 +511,7 @@ impl AppShelf {
                 package: s.package,
                 perms: s.perms,
                 data,
+                store,
             })
         };
         self.decided = false;
@@ -459,8 +532,9 @@ impl AppShelf {
         if let Some((ticket, _)) = self.read.take() {
             p.cancel(ticket);
         }
-        if let Some(s) = self.starting.take() {
-            p.cancel(s.ticket);
+        self.hashing = None;
+        if let Some(ticket) = self.starting.take().and_then(|s| s.ticket) {
+            p.cancel(ticket);
             p.app_closed();
         }
         self.refused = None;

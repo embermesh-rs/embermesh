@@ -828,8 +828,7 @@ settings-probe = ["tdeck-ui", "verbose-logs"]
 ota-bench = ["handheld-ota", "verbose-logs"]
 # Lua apps on the T-Deck (`tdeck::apps`): one app at a time from memory, on a thread that can always
 # be deleted, with the WiFi off; and the apps on the card (`tdeck::app_card`, `tdeck::app_shelf`):
-# the list, the approvals and the saved data. In no image for use yet: an app from the card is read
-# and approved, but not run, so only `lua-bench` turns it on.
+# the list, the approvals and the saved data. In no image for use yet: only `lua-bench` turns it on.
 lua-apps = ["handheld-ota", "dep:em-lua", "dep:em-appkit", "em-ui/apps"]
 # Bench only, never in an image for use (built only by `cargo xtask build lilygo-tdeck companion
 # --lua-bench`, as `lilygo_tdeck_companion-lua-bench`; never in `build all`, a release or a signed

@@ -44,6 +44,8 @@ struct Fake {
     resets: u32,
     started: Vec<StartApp>,
     start_fails: Option<OpenFail>,
+    /// The last app is still there.
+    busy: bool,
     /// Requests that ran.
     ran: Vec<&'static str>,
 }
@@ -63,6 +65,9 @@ impl Platform for Fake {
     }
     fn app_closed(&mut self) {
         self.jobs.app_closed();
+    }
+    fn app_busy(&self) -> bool {
+        self.busy
     }
     fn wifi_on(&self) -> bool {
         self.wifi
@@ -143,7 +148,8 @@ impl Fake {
                     },
                     Some(Saved::Damaged) => Loaded::Damaged,
                 };
-                ("load", Ok(Answer::Loaded(l)))
+                let (store, _) = self.jobs.store().unwrap();
+                ("load", Ok(Answer::Loaded(l, store)))
             }
             Request::Size(id) => ("size", Ok(Answer::Size(size(id)))),
             Request::Delete(id) => {
@@ -190,6 +196,7 @@ impl Bench {
             resets: 0,
             started: Vec::new(),
             start_fails: None,
+            busy: false,
             ran: Vec::new(),
         };
         for (i, name) in [("SNAKE", "snake"), ("DICE", "Dice")] {
@@ -277,7 +284,7 @@ impl Bench {
     fn settle(&mut self) {
         for _ in 0..50 {
             self.poll();
-            let ran = self.p.run();
+            let ran = self.p.run() | self.s.is_hashing();
             if !(self.write() | ran) {
                 return;
             }
@@ -763,7 +770,10 @@ fn an_app_revoked_while_its_data_is_read_does_not_start() {
     let mut b = Bench::allowed();
     b.cmd(AppCmd::Open(id("DICE"))).unwrap();
     b.p.run();
+    // The answer, and the hashing.
     b.poll();
+    b.poll();
+    assert!(!b.s.is_hashing());
     b.cmd(AppCmd::Revoke(id("DICE"))).unwrap();
     b.settle();
     assert!(b.p.started.is_empty());
@@ -875,4 +885,97 @@ fn a_busy_card_refuses() {
     assert_eq!(b.cmd(AppCmd::DataSize(id("DICE"))), Err(AppCmdErr::Busy));
     b.open("DICE");
     assert_eq!(b.s.opening(), Opening::Failed(OpenFail::Busy));
+}
+
+/// How many turns the hashing of an app with this much code takes, from the turn it was read in.
+fn hash_turns(b: &mut Bench) -> usize {
+    let mut n = 0;
+    while b.s.is_hashing() {
+        assert_eq!(b.s.wait_ms(), Some(0), "nothing else wakes the UI task");
+        assert!(matches!(b.s.opening(), Opening::Reading | Opening::Saving));
+        b.poll();
+        n += 1;
+    }
+    n
+}
+
+/// Dice with 100 KiB of code, read and not hashed yet.
+fn long_dice() -> Bench {
+    let mut b = Bench::listed();
+    b.edit("DICE", &"-".repeat(100 * 1024));
+    b.cmd(AppCmd::Open(id("DICE"))).unwrap();
+    b.poll();
+    assert!(b.p.run());
+    b.poll();
+    assert!(b.s.is_hashing());
+    b
+}
+
+#[test]
+fn an_app_is_hashed_in_pieces() {
+    let mut b = long_dice();
+    assert_eq!(hash_turns(&mut b), (100 * 1024) / HASH_PIECE + 1);
+    b.settle();
+    let print = b.ask().fingerprint;
+    let files = b.p.files(id("DICE")).unwrap();
+    let whole = Package::build(id("DICE"), files, Perms::FULLSCREEN).unwrap();
+    assert_eq!(print[..], whole.hash()[..8]);
+    b.allow(false);
+    b.settle();
+    assert_eq!(b.p.started.len(), 1);
+}
+
+#[test]
+fn hashing_stops_when_the_opening_does() {
+    let mut b = long_dice();
+    b.poll();
+    b.cmd(AppCmd::Cancel).unwrap();
+    assert!(!b.s.is_hashing());
+    b.settle();
+    assert_eq!(b.s.opening(), Opening::None);
+    // Another app instead.
+    let mut b = long_dice();
+    b.open("SNAKE");
+    assert_eq!(b.ask().app.id.as_str(), "SNAKE");
+    // The approvals are forgotten.
+    let mut b = long_dice();
+    b.a.forget();
+    b.p.resets += 1;
+    b.settle();
+    assert_eq!(b.s.opening(), Opening::None);
+    assert!(!b.s.is_hashing() && b.p.started.is_empty());
+    // The card goes: everything that was read is in memory.
+    let mut b = long_dice();
+    b.eject();
+    b.settle();
+    assert_eq!(b.ask().app.id.as_str(), "DICE");
+}
+
+#[test]
+fn a_start_waits_until_the_last_app_has_saved() {
+    let mut b = Bench::allowed();
+    b.p.busy = true;
+    b.open("DICE");
+    assert!(b.p.started.is_empty());
+    assert_eq!(b.s.opening(), Opening::Reading);
+    assert_ne!(b.p.ran.last(), Some(&"load"));
+    b.p.busy = false;
+    b.settle();
+    assert_eq!(b.p.started.len(), 1);
+    b.p.started.clear();
+    // Or the owner does not want to wait.
+    b.p.busy = true;
+    b.open("DICE");
+    b.cmd(AppCmd::Cancel).unwrap();
+    b.p.busy = false;
+    b.settle();
+    assert_eq!(b.s.opening(), Opening::None);
+    // Or there is no card any more.
+    b.p.busy = true;
+    b.open("DICE");
+    b.eject();
+    b.p.busy = false;
+    b.settle();
+    assert_eq!(b.s.opening(), Opening::Failed(OpenFail::CardStopped));
+    assert!(b.p.started.is_empty());
 }

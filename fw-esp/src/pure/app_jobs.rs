@@ -38,6 +38,15 @@ pub const ASSET_READ_MAX: u16 = 16 * 1024;
 /// The id of a store on a card.
 pub type CardId = [u8; 16];
 
+/// One opening of a store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Store {
+    /// Moves with every opening.
+    pub epoch: u32,
+    /// The store.
+    pub card: CardId,
+}
+
 /// What to do on the card.
 #[derive(Debug)]
 pub enum Request {
@@ -110,8 +119,8 @@ pub enum Answer {
     App(ReadApp),
     /// A part of an asset; shorter than asked for only at the asset's end.
     Asset(Vec<u8>),
-    /// What an app has saved.
-    Loaded(Loaded),
+    /// What an app has saved, and in which store.
+    Loaded(Loaded, Store),
     /// The data is on the card.
     Saved,
     /// Bytes an app has saved.
@@ -289,6 +298,8 @@ struct Bound {
 pub struct Jobs {
     /// The card in use; `None` while the store is closed.
     card: Option<CardId>,
+    /// Counts the openings.
+    epoch: u32,
     /// A long job runs.
     working: bool,
     last_ticket: u32,
@@ -314,6 +325,7 @@ impl Jobs {
     pub const fn new() -> Self {
         Self {
             card: None,
+            epoch: 0,
             working: false,
             last_ticket: 0,
             waiting: heapless::Vec::new(),
@@ -391,9 +403,20 @@ impl Jobs {
     // ---- the storage task --------------------------------------------------------------------------
 
     /// The store on this card is open.
-    pub fn opened(&mut self, card: CardId) {
+    pub fn opened(&mut self, card: CardId) -> Store {
         self.card = Some(card);
+        self.epoch = self.epoch.wrapping_add(1);
         self.working = false;
+        Store {
+            epoch: self.epoch,
+            card,
+        }
+    }
+
+    /// The open store, and whether a long job runs on it.
+    pub fn store(&self) -> Option<(Store, bool)> {
+        let epoch = self.epoch;
+        self.card.map(|card| (Store { epoch, card }, self.working))
     }
 
     /// The store is closed. What waits is answered, except the saves of an app that is still open.
@@ -483,7 +506,7 @@ impl Jobs {
         if let (Kind::Load(id), false) = (r.kind, r.cancelled) {
             let good = matches!(
                 result,
-                Ok(Answer::Loaded(Loaded::Nothing | Loaded::Table { .. }))
+                Ok(Answer::Loaded(Loaded::Nothing | Loaded::Table { .. }, _))
             );
             // One app at a time: whatever was loaded before is over.
             self.bound = self.card.filter(|_| good).map(|card| Bound {
@@ -590,6 +613,11 @@ mod tests {
 
     const A: CardId = [1; 16];
     const B: CardId = [2; 16];
+    const STORE: Store = Store { epoch: 1, card: A };
+
+    fn nothing() -> Result<Answer, CardErr> {
+        Ok(Answer::Loaded(Loaded::Nothing, STORE))
+    }
 
     fn id(s: &str) -> AppId {
         AppId::new(s.as_bytes()).unwrap()
@@ -615,7 +643,7 @@ mod tests {
     fn load(j: &mut Jobs, app: &str) {
         let t = j.ask(Request::Load(id(app))).unwrap();
         assert!(matches!(j.next(false), Some(Request::Load(_))));
-        j.finish(Ok(Answer::Loaded(Loaded::Nothing)));
+        j.finish(nothing());
         assert_eq!(j.take_done().unwrap().0, t);
     }
 
@@ -623,6 +651,21 @@ mod tests {
         core::iter::from_fn(|| j.take_done())
             .map(|(t, r)| (t, r.unwrap_err()))
             .collect()
+    }
+
+    #[test]
+    fn every_opening_of_a_store_has_its_number() {
+        let mut j = Jobs::new();
+        assert_eq!(j.store(), None);
+        let first = j.opened(A);
+        assert_eq!(j.store(), Some((first, false)));
+        j.set_working(true);
+        assert_eq!(j.store(), Some((first, true)));
+        j.closed();
+        assert_eq!(j.store(), None);
+        let second = j.opened(A);
+        assert!(second.card == A && second.epoch != first.epoch);
+        assert_eq!(j.store(), Some((second, false)));
     }
 
     #[test]
@@ -804,7 +847,7 @@ mod tests {
     #[test]
     fn a_load_that_gave_nothing_to_go_on_from_allows_no_save() {
         for bad in [
-            Ok(Answer::Loaded(Loaded::Damaged)),
+            Ok(Answer::Loaded(Loaded::Damaged, STORE)),
             Err(CardErr::Card),
             Err(CardErr::NoMemory),
         ] {
@@ -875,7 +918,9 @@ mod tests {
                     6 => {
                         j.closed();
                     }
-                    7 => j.opened(if rnd(2) == 0 { A } else { B }),
+                    7 => {
+                        j.opened(if rnd(2) == 0 { A } else { B });
+                    }
                     8 => {
                         j.set_working(rnd(3) == 0);
                     }
@@ -886,7 +931,7 @@ mod tests {
                         let had = j.has_next(true);
                         assert_eq!(j.next(true).is_some(), had);
                     }
-                    12 => j.finish(Ok(Answer::Loaded(Loaded::Nothing))),
+                    12 => j.finish(nothing()),
                     _ => answered.extend(j.take_done().map(|d| d.0)),
                 }
             }

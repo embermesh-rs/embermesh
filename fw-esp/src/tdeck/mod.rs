@@ -24,6 +24,8 @@ pub mod app_screen;
 #[cfg(feature = "lua-apps")]
 pub mod app_shelf;
 #[cfg(feature = "lua-apps")]
+pub mod app_times;
+#[cfg(feature = "lua-apps")]
 pub mod apps;
 pub mod backlight;
 pub mod battery;

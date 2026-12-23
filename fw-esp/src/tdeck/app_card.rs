@@ -33,39 +33,14 @@ use log::warn;
 
 use super::sd_task::Store;
 use crate::pure::app_jobs::{
-    ASSET_READ_MAX, Answer, CardErr, CardId, Done, Folder, Jobs, Listed, Loaded, Request, SaveTo,
-    SecretBytes, Slots,
+    self, ASSET_READ_MAX, Answer, CardErr, CardId, Done, Folder, Jobs, Listed, Loaded, Request,
+    SaveTo, SecretBytes, Slots,
 };
 
 static JOBS: Mutex<CriticalSectionRawMutex, RefCell<Jobs>> = Mutex::new(RefCell::new(Jobs::new()));
 
-/// Where the store is, for the list of apps.
-#[derive(Clone, Copy, Debug, Default)]
-struct Now {
-    open: bool,
-    /// Counts the openings.
-    epoch: u32,
-    working: bool,
-}
-
-static NOW: Mutex<CriticalSectionRawMutex, core::cell::Cell<Now>> =
-    Mutex::new(core::cell::Cell::new(Now {
-        open: false,
-        epoch: 0,
-        working: false,
-    }));
-
 fn with<T>(f: impl FnOnce(&mut Jobs) -> T) -> T {
     JOBS.lock(|j| f(&mut j.borrow_mut()))
-}
-
-fn note(f: impl FnOnce(&mut Now)) {
-    NOW.lock(|n| {
-        let mut now = n.get();
-        f(&mut now);
-        n.set(now);
-    });
-    super::app_shelf::nudge();
 }
 
 // --- the UI task's side ------------------------------------------------------------------------------
@@ -101,11 +76,9 @@ pub fn app_closed() {
     super::app_shelf::nudge();
 }
 
-/// The open store, if there is one: a number that moves with every opening, and whether a long job
-/// runs on it.
-pub fn store() -> Option<(u32, bool)> {
-    let now = NOW.lock(core::cell::Cell::get);
-    now.open.then_some((now.epoch, now.working))
+/// The open store, if there is one, and whether a long job runs on it.
+pub fn store() -> Option<(app_jobs::Store, bool)> {
+    with(|j| j.store())
 }
 
 // --- the storage task's side -------------------------------------------------------------------------
@@ -174,6 +147,8 @@ impl From<AppReadErr> for Fail {
 
 /// Runs the requests while a store is open.
 pub(super) struct Runner {
+    /// This opening of the store.
+    here: app_jobs::Store,
     job: Option<Job>,
     slots: Slots<DataSlot>,
     asset: Option<OpenAsset>,
@@ -184,16 +159,17 @@ impl Drop for Runner {
         // Before the answers say that it is over.
         self.job = None;
         drop(with(Jobs::closed));
-        note(|n| (n.open, n.working) = (false, false));
+        super::app_shelf::nudge();
     }
 }
 
 impl Runner {
     /// The store on this card is open.
     pub(super) fn new(card: CardId) -> Self {
-        with(|j| j.opened(card));
-        note(|n| (n.open, n.working, n.epoch) = (true, false, n.epoch.wrapping_add(1)));
+        let here = with(|j| j.opened(card));
+        super::app_shelf::nudge();
         Self {
+            here,
             job: None,
             slots: Slots::default(),
             asset: None,
@@ -252,14 +228,14 @@ impl Runner {
             with(|j| j.finish(Err(CardErr::Busy)));
         }
         drop(with(|j| j.set_working(true)));
-        note(|n| n.working = true);
+        super::app_shelf::nudge();
         Ok(())
     }
 
     /// The long job is over.
     pub(super) fn end_work(&mut self) {
         drop(with(|j| j.set_working(false)));
-        note(|n| n.working = false);
+        super::app_shelf::nudge();
     }
 
     /// The node halts: ends the write that runs and the saves that wait, until `deadline`. A save cut
@@ -400,14 +376,14 @@ impl Runner {
                 None => self.later(Job::Load(id, c)),
                 Some(app_data::Loaded::None(slot)) => {
                     self.slots.found(id, slot);
-                    Some(Answer::Loaded(Loaded::Nothing))
+                    Some(Answer::Loaded(Loaded::Nothing, self.here))
                 }
                 Some(app_data::Loaded::Data { table, older, slot }) => {
                     self.slots.found(id, slot);
                     let data = SecretBytes(table);
-                    Some(Answer::Loaded(Loaded::Table { data, older }))
+                    Some(Answer::Loaded(Loaded::Table { data, older }, self.here))
                 }
-                Some(app_data::Loaded::Damaged) => Some(Answer::Loaded(Loaded::Damaged)),
+                Some(app_data::Loaded::Damaged) => Some(Answer::Loaded(Loaded::Damaged, self.here)),
             },
             Job::SaveLoad(id, data, mut c) => match self.load_step(store, id, &mut c)? {
                 None => self.later(Job::SaveLoad(id, data, c)),
