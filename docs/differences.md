@@ -888,8 +888,9 @@ from it:
     `80`) runs the CPU slower, for less power at the cost of slower drawing.
 - **Firmware updates.** The T-Deck takes updates only through its own "Firmware update" app:
   the user turns on Web upload, which joins the saved WiFi and shows the upload page's address
-  with a one-window code (`http://<address>/u#K7QM-2XPA`: eight letters and digits, easy to
-  type, and a QR code of the address on request) on the screen. Five wrong codes from one
+  with a one-window code (the address `http://<address>/u` and, on its own row in large type,
+  the code `K7QM-2XPA`: eight letters and digits that cannot be mistaken for each other, easy
+  to type; a QR code of both on request) on the screen. Five wrong codes from one
   address shut that address out for the rest of the window; twenty from all addresses together
   close the window as if turned off on the device (an upload already running with the right
   code finishes first), and the device and the page then say that someone on the network may
