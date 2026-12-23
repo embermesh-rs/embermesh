@@ -260,6 +260,8 @@ impl State {
         r.route = route_byte(e.route);
         r.snr_x4 = e.snr_x4.unwrap_or(0);
         r.delivery = jdelivery(e.delivery);
+        #[cfg(feature = "apps")]
+        super::card_apps::hide_unsent(e, &mut r);
         let s = e.sender.as_bytes();
         // Both fit by construction (names are 32 bytes, texts 160, as in the record).
         let _ = r.set_sender(&s[..s.len().min(SENDER_MAX)]);
@@ -283,6 +285,8 @@ impl State {
         r.outgoing = e.outgoing;
         r.sent_as_flood = e.sent_as_flood;
         r.delivery = jdelivery(e.delivery);
+        #[cfg(feature = "apps")]
+        super::card_apps::hide_unsent(e, &mut r);
         self.journal.push(r);
     }
 
@@ -598,6 +602,8 @@ impl UiBridge {
                     e.old_uid = Some(r.uid);
                     e.sent_as_flood = r.sent_as_flood;
                     e.via_app = r.via_app;
+                    #[cfg(feature = "apps")]
+                    super::card_apps::restore_unsent(e);
                 }
                 let unread = u16::from(!p.read);
                 match convs.iter().position(|c| c.id == conv) {

@@ -15,6 +15,7 @@ microSD card, and the test apps built into it. What is missing is [below](#what-
 | `em-sdstore/src/apps.rs`, `app_data.rs` | Reads apps from the card and saves their data there, in small steps |
 | `em-ui/src/app/app_api.rs` | The dispatcher: answers what an app asks the firmware, says when its data is to be saved. Its first table is the interface for the firmware |
 | `em-ui/src/screens/appui.rs` | The pages and dialogs that apps describe |
+| `em-app/src/ui_bridge/card_apps.rs` | Messages an app proposed and the user confirmed: sent only while the node's tables still hold exactly the recipient the user saw |
 | `em-ui/src/sim_app` | The simulated device for [running an app on a PC](#run-an-app-on-a-pc) |
 | `apps` | Sample apps, to copy from |
 | `em-ui/src/app/app_page.rs` | The UI's side: the page before an app draws, the page about its end, what waits meanwhile |
@@ -297,7 +298,10 @@ A new test app is a file in `app_scripts` and its name in the list in `app_bench
    needs a newer firmware.
 3. **Sending.** If apps are to send messages, the app may only ask. The user confirms each message
    outside the app, on a page of the device. `em_lua::host::Host` has no function that sends, on
-   purpose; an operation of `Host::call` may only ask.
+   purpose; an operation of `Host::call` may only ask. The node's side is there
+   (`UiNode::send_target` and `send_bound`); the page that asks is not. After a restart a message of an
+   app that had not gone out shows as failed and cannot be retried, because who the user confirmed is
+   not written to the card.
 
 Only after the first of these can `lua-apps` go into the released image. Then it also leaves the list
 of bench features in `fw-esp/build.rs` and the test in `xtask/src/image.rs`.

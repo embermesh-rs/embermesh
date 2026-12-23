@@ -575,6 +575,8 @@ impl FakeNode {
             snr_x4,
             sent_as_flood: false,
             via_app: false,
+            #[cfg(feature = "apps")]
+            by_card_app: false,
         })
     }
 
@@ -599,6 +601,8 @@ impl FakeNode {
             snr_x4: None,
             sent_as_flood: flood,
             via_app: false,
+            #[cfg(feature = "apps")]
+            by_card_app: false,
         })
     }
 

@@ -126,6 +126,10 @@ pub struct Message {
     pub sent_as_flood: bool,
     /// Outgoing: it was typed in the phone app, not on this device.
     pub via_app: bool,
+    /// Outgoing: an app on the card proposed it and the owner confirmed it here. Kept in memory
+    /// only: after a restart the message has no such mark.
+    #[cfg(feature = "apps")]
+    pub by_card_app: bool,
 }
 
 /// Exactly one recipient of a message that an app on the card proposed, as
@@ -2076,8 +2080,8 @@ pub trait UiNode {
     fn send_target(&self, _conv: ConvId) -> Option<SendTarget> {
         None
     }
-    /// Queues `text` to exactly the recipient the owner confirmed. It appears at once as Sending.
-    /// Right before it goes out the node looks at its live
+    /// Queues `text` to exactly the recipient the owner confirmed. It appears at once as Sending,
+    /// marked [`Message::by_card_app`]. Right before it goes out the node looks at its live
     /// tables: if `to` is no longer exactly what they hold, the message becomes Failed and
     /// nothing is sent. [`UiNode::retry`] and [`UiNode::resend`] of a direct message check the
     /// same again. `text` is sent as it is or refused, never cut. The default refuses.

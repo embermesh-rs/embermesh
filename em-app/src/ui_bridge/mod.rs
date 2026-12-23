@@ -22,6 +22,9 @@
 //! row of the Settings pages, [`em_ui::model::SettingId`]) is in the `settings` submodule; it
 //! shares that single slot.
 //!
+//! Messages that an app on the card proposed and the owner confirmed (feature `apps`) are in the
+//! `card_apps` submodule: they go out only to exactly the recipient the owner saw.
+//!
 //! The state lives behind a critical-section mutex (the mesh task and the UI task may run on
 //! different executors, and the radio's interrupt executor must not wait long), so every lock is
 //! short and bounded:
@@ -43,6 +46,8 @@
 //! them (its cached rows, its draw buffers). History and unread counts live in RAM only and are lost on reboot; reading on the
 //! device does not touch the phone's offline queue.
 
+#[cfg(feature = "apps")]
+mod card_apps;
 mod convert;
 mod history;
 mod repeats;
@@ -58,6 +63,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+#[cfg(feature = "apps")]
+use em_ui::model::SendTarget;
 use em_ui::model::{
     AdvertKind, Battery, BleInfo, ChannelKind, ChannelSummary, ContactKind, ContactSummary, ConvId,
     ConvKind, ConvSummary, Delivery, GpsStatus, Heard, Message, MsgId, Name, NodeEvent, NodeStatus,
@@ -169,6 +176,9 @@ struct CContact {
     /// When we last heard it, by our clock (0: never).
     lastmod: u32,
     path: PathInfo,
+    /// The whole public key.
+    #[cfg(feature = "apps")]
+    key: [u8; 32],
 }
 
 /// A channel as copied from the role's table.
@@ -176,6 +186,9 @@ struct CChannel {
     idx: u8,
     name: Name,
     kind: ChannelKind,
+    /// [`embermesh::ui_tap::channel_tag`]. Never shown or logged.
+    #[cfg(feature = "apps")]
+    tag: [u8; 32],
 }
 
 /// A queued UI command. The text stays in the history entry `id`.
@@ -203,6 +216,15 @@ enum Pending {
     Trace {
         id: MsgId,
         to: [u8; 6],
+    },
+    /// A `Dm` or `Channel` whose message an app on the card proposed. Never queued:
+    /// [`State::next_command`] makes it, from what the history holds about the message.
+    #[cfg(feature = "apps")]
+    Bound {
+        id: MsgId,
+        to: embermesh::ui_tap::UiBound,
+        attempt: u8,
+        ts: Option<u32>,
     },
 }
 
@@ -413,6 +435,8 @@ impl State {
                 | Pending::Channel { id, .. }
                 | Pending::Resend { id, .. }
                 | Pending::Trace { id, .. } => *id != old,
+                #[cfg(feature = "apps")]
+                Pending::Bound { id, .. } => *id != old,
                 Pending::Advert { .. } => true,
             });
             self.repeats.forget(old);
@@ -583,6 +607,8 @@ impl State {
                 Pending::Advert { .. } | Pending::Resend { .. } | Pending::Trace { .. } => {
                     return Some((p, 0));
                 }
+                #[cfg(feature = "apps")]
+                Pending::Bound { id, .. } => id,
             };
             // Gone from the history (evicted): nothing to send.
             let Some(e) = self.hist.get(id) else { continue };
@@ -591,6 +617,11 @@ impl State {
             if e.delivery == Some(Delivery::Acked) {
                 continue;
             }
+            #[cfg(feature = "apps")]
+            let Some(p) = p.bind(e) else {
+                self.set_delivery(id, Delivery::Failed);
+                continue;
+            };
             let t = e.text().as_bytes();
             let n = t.len().min(MAX_TEXT_LEN);
             buf[..n].copy_from_slice(&t[..n]);
@@ -820,6 +851,9 @@ impl State {
 
     /// Records what the role did with a command.
     fn apply(&mut self, p: Pending, r: UiReply, now: u32) {
+        // From here on it is a message like any other.
+        #[cfg(feature = "apps")]
+        let p = p.unbind();
         match (p, r) {
             (
                 Pending::Dm { id, attempt, .. },
@@ -853,6 +887,8 @@ impl State {
             (Pending::Dm { id, .. } | Pending::Channel { id, .. }, _) => {
                 self.set_delivery(id, Delivery::Failed);
             }
+            #[cfg(feature = "apps")]
+            (Pending::Bound { id, .. }, _) => self.set_delivery(id, Delivery::Failed),
             // The same packet went out again: nothing about the message changes.
             (Pending::Resend { .. }, _) => {}
             (Pending::Trace { id, .. }, UiReply::TraceSent { tag, timeout_ms }) => {
@@ -1210,6 +1246,15 @@ impl UiBridge {
                 Pending::Advert { flood } => UiCommand::Advert { flood },
                 Pending::Resend { hash, .. } => UiCommand::Resend { hash },
                 Pending::Trace { to, .. } => UiCommand::Trace { to },
+                #[cfg(feature = "apps")]
+                Pending::Bound {
+                    to, attempt, ts, ..
+                } => UiCommand::SendBound {
+                    to,
+                    attempt,
+                    ts,
+                    text,
+                },
             };
             let r = role.ui_command(&cmd, sys);
             buf.zeroize();
@@ -1325,6 +1370,8 @@ impl UiBridge {
                 kind: convert::contact_kind(c.adv_type),
                 lastmod: c.lastmod,
                 path: convert::path_info(c.out_path_len),
+                #[cfg(feature = "apps")]
+                key: c.id.pub_key,
             });
         });
         if !ok {
@@ -1338,6 +1385,8 @@ impl UiBridge {
                     idx: i,
                     name: convert::name(&d.name),
                     kind: convert::channel_kind(d),
+                    #[cfg(feature = "apps")]
+                    tag: embermesh::ui_tap::channel_tag(d),
                 });
             }
         });
@@ -1489,6 +1538,12 @@ impl UiHandle {
                 if !e.outgoing || !may {
                     return Err(SendError::NotFound);
                 }
+                // Proposed by an app before a restart: who the owner confirmed is not known any
+                // more.
+                #[cfg(feature = "apps")]
+                if e.card_app == card_apps::CardApp::Lost {
+                    return Err(SendError::NotFound);
+                }
                 let attempt = if e.ts_known {
                     e.attempt.saturating_add(1)
                 } else {
@@ -1515,7 +1570,14 @@ impl UiHandle {
         r
     }
 
-    fn queue_send(&self, conv: ConvId, text: &str) -> Result<MsgId, SendError> {
+    /// Stores `text` as a message to `conv` and queues it for the mesh task. `bind`: an app on the
+    /// card proposed it, and it may go to this confirmed recipient only.
+    fn queue_send(
+        &self,
+        conv: ConvId,
+        text: &str,
+        #[cfg(feature = "apps")] bind: Option<[u8; 32]>,
+    ) -> Result<MsgId, SendError> {
         let text = core::str::from_utf8(convert::c_str(text.as_bytes())).unwrap_or("");
         if text.is_empty() {
             return Err(SendError::Empty);
@@ -1565,6 +1627,12 @@ impl UiHandle {
                     route: em_ui::model::Route::Unknown,
                     snr_x4: None,
                 });
+                #[cfg(feature = "apps")]
+                if let Some(b) = bind
+                    && let Some(e) = s.hist.get_mut(id)
+                {
+                    e.card_app = card_apps::CardApp::Bound(b);
+                }
                 #[cfg(any(test, feature = "sd"))]
                 s.journal_msg(id);
                 let pending = match pending {
@@ -1724,8 +1792,14 @@ impl UiNode for UiHandle {
         self.0.with(|s| s.events.pop_front()).flatten()
     }
 
+    #[cfg(not(feature = "apps"))]
     fn send_text(&mut self, conv: ConvId, text: &str) -> Result<MsgId, SendError> {
         self.queue_send(conv, text)
+    }
+
+    #[cfg(feature = "apps")]
+    fn send_text(&mut self, conv: ConvId, text: &str) -> Result<MsgId, SendError> {
+        self.queue_send(conv, text, None)
     }
 
     fn retry(&mut self, id: MsgId) -> Result<(), SendError> {
@@ -1937,6 +2011,21 @@ impl UiNode for UiHandle {
             None => {}
         }
     }
+
+    #[cfg(feature = "apps")]
+    fn send_target(&self, conv: ConvId) -> Option<SendTarget> {
+        self.0.with(|s| s.send_target(conv)).flatten()
+    }
+
+    #[cfg(feature = "apps")]
+    fn send_bound(&mut self, to: &SendTarget, text: &str) -> Result<MsgId, SendError> {
+        self.queue_bound(to, text)
+    }
+
+    #[cfg(feature = "apps")]
+    fn message_range(&self) -> Option<(MsgId, MsgId)> {
+        self.0.with(|s| s.hist.range()).flatten()
+    }
 }
 
 #[cfg(test)]
@@ -2043,6 +2132,10 @@ mod tests {
                 }
                 UiCommand::Resend { hash } => self.ran.push(("resend", 0, None, hash.to_vec())),
                 UiCommand::Trace { to } => self.ran.push(("trace", 0, None, to.to_vec())),
+                #[cfg(feature = "apps")]
+                UiCommand::SendBound {
+                    attempt, ts, text, ..
+                } => self.ran.push(("bound", attempt, ts, text.to_vec())),
             }
             self.replies
                 .pop_front()
