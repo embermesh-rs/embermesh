@@ -56,9 +56,10 @@
 //!   meanwhile (up to 256).
 //! - **Failing writes**: after a failed write the store is opened again, but nothing is written
 //!   until a pause is over that grows with each failure (`pure::sd_policy::WriteRetry`). The card
-//!   can be read meanwhile, records wait as for a lost card, and the state stays `Lost`, whose text
-//!   says that new messages are in memory only, until a write works. The saves of apps have their
-//!   own limit, and one that waits goes before the next try.
+//!   can be read meanwhile, records wait as for a lost card, and the state is `NotWritable` until a
+//!   write works. During a pause a block is read every 5 s: a card that was put in again does not
+//!   answer. That, or another card, ends the pauses. The saves of apps have their own limit, and
+//!   one that waits goes before the next try.
 //!
 //! Every store call is blocking and bounded (a command and a few blocks, or one unit of
 //! background work); the task yields or sleeps between them, and the radio's interrupt executor
@@ -599,7 +600,11 @@ impl Task {
                     match self.session(card).await {
                         End::Lost => {
                             self.status = StorageStatus {
-                                state: StorageState::Lost,
+                                state: if self.retry.is_failing() {
+                                    StorageState::NotWritable
+                                } else {
+                                    StorageState::Lost
+                                },
                                 ..StorageStatus::default()
                             };
                             SD.set_status(self.status);
@@ -609,8 +614,10 @@ impl Task {
                     }
                 }
                 Err((_, e)) => {
-                    // The card is out. The next one, or this one put in again, starts afresh.
-                    self.retry = WriteRetry::new();
+                    self.retry.gone();
+                    if self.status.state == StorageState::NotWritable {
+                        self.set_state(StorageState::Lost);
+                    }
                     if self.status.state == StorageState::Lost {
                         LOST_PROBE
                     } else {
@@ -623,7 +630,10 @@ impl Task {
                     }
                 }
             };
-            if self.status.state != StorageState::Lost {
+            if !matches!(
+                self.status.state,
+                StorageState::Lost | StorageState::NotWritable
+            ) {
                 self.drop_commands();
             }
             Timer::after(wait).await;
@@ -673,7 +683,10 @@ impl Task {
             Err(e) => {
                 warn!("sd: open failed: {e}");
                 let nr = match e {
-                    OpenError::Card => return End::Lost,
+                    OpenError::Card => {
+                        self.retry.gone();
+                        return End::Lost;
+                    }
                     OpenError::NotFat => NotReadable::NotFat,
                     OpenError::HeaderDamaged => NotReadable::HeaderDamaged,
                     OpenError::Fs | OpenError::NoFolder => NotReadable::CardError,
@@ -698,30 +711,31 @@ impl Task {
             warn!("sd: stored data was damaged or rebuilt; some history may be missing");
         }
         self.card_id = rep.card_id;
+        self.retry.opened(rep.card_id);
         self.status.other_ids = rep.other_ids;
         self.status.damaged = rep.corrupt;
         self.status.rebuilt = rep.rebuilt;
         if rep.rolled_back {
             match self.await_rollback(&mut store).await {
                 Ok(()) => {}
-                Err(e) => return self.fail(e),
+                Err(e) => return self.fail(&store, e),
             }
         }
         self.counter = store.counter();
         note_counter(&self.card_id, self.counter);
         match self.start(&mut store, &rep).await {
             Ok(()) => {}
-            Err(e) => return self.fail(e),
+            Err(e) => return self.fail(&store, e),
         }
         match self.ready(&mut store).await {
-            Err(e) => self.fail(e),
+            Err(e) => self.fail(&store, e),
         }
     }
 
-    /// The state of an open store. While writes fail the owner is told that messages stay in memory.
+    /// The state of an open store.
     fn open_state(&self) -> StorageState {
         if self.retry.is_failing() {
-            StorageState::Lost
+            StorageState::NotWritable
         } else {
             StorageState::Ready
         }
@@ -733,20 +747,19 @@ impl Task {
             return;
         }
         self.retry.failed(what, now_ms());
-        if what == Write::Index {
-            // One that was being written is gone with the store. It is also what the next try
-            // writes when nothing else waits.
-            SD.request_snapshot();
-        }
         warn!(
             "sd: a write failed; the next one in {} s at the earliest",
             self.retry.wait_ms(now_ms()) / 1000
         );
     }
 
-    fn fail(&mut self, e: SdError) -> End {
+    fn fail(&mut self, store: &Store, e: SdError) -> End {
         warn!("sd: store error: {e}");
         if fatal(e) {
+            // A write also fails on a card that was put in again.
+            if store.probe().is_err() {
+                self.retry.gone();
+            }
             End::Lost
         } else {
             self.set_state(StorageState::NotReadable(NotReadable::CardError));
@@ -788,6 +801,14 @@ impl Task {
     /// After an open: the contacts snapshot to the bridge, the history preload, the status. Both
     /// reads go in bounded steps with a yield between them, or a pause when an app may run.
     async fn start(&mut self, store: &mut Store, rep: &OpenReport) -> Result<(), SdError> {
+        // The record whose write failed may have arrived: the open has then recovered it, and it
+        // must not be written twice.
+        if let Some(r) = self.pending.first()
+            && store.is_newest(r)?
+        {
+            self.pending.remove(0);
+            self.appended = true;
+        }
         let t0 = Instant::now();
         let mut cur = store.snapshot_begin(SnapKind::Contacts);
         // Reserved once for the whole snapshot: no reallocation leaves copies behind.
@@ -886,7 +907,10 @@ impl Task {
 
     /// Refreshes the card figures in the status, and whether writes fail.
     fn refresh(&mut self, store: &mut Store) -> Result<(), SdError> {
-        if matches!(self.status.state, StorageState::Ready | StorageState::Lost) {
+        if matches!(
+            self.status.state,
+            StorageState::Ready | StorageState::NotWritable
+        ) {
             self.status.state = self.open_state();
         }
         if self.counted {
@@ -1027,6 +1051,9 @@ impl Task {
         STORE_OPEN.store(true, Ordering::Release);
         let r = self.ready_loop(store).await;
         STORE_OPEN.store(false, Ordering::Release);
+        // A snapshot that was being written is gone with the store, whatever has failed. It is also
+        // what the next try writes when nothing else waits.
+        SD.request_snapshot();
         r
     }
 
@@ -1084,7 +1111,7 @@ impl Task {
                     crate::chip::shared_spi::display_idle_ms(),
                 )))
             } else if self.retry.wait_ms(now_ms()) > 0 {
-                Duration::from_millis(u64::from(self.retry.wait_ms(now_ms()).max(10)))
+                Duration::from_millis(u64::from(self.retry.idle_ms(now_ms()).max(10)))
             } else {
                 let ckpt = if self.appended {
                     sd_policy::CHECKPOINT_MS
@@ -1146,6 +1173,9 @@ impl Task {
             let app_waits = apps.count_awaited();
             #[cfg(not(feature = "lua-apps"))]
             let app_waits = false;
+            if self.retry.look(now_ms()) {
+                store.probe().inspect_err(|_| self.retry.gone())?;
+            }
             let mut did = false;
             busy = false;
             if self.retry.may_write(app_waits, now_ms()) {

@@ -161,6 +161,9 @@ pub fn checkpoint_due(appended: bool, last_ms: u64, now_ms: u64) -> bool {
 /// store, and to open and count it again takes many reads. The last one stays.
 pub const WRITE_RETRY_MS: [u32; 4] = [2_000, 10_000, 60_000, 5 * 60_000];
 
+/// While writes pause, the card is asked this often whether it still answers, ms.
+pub const LOOK_MS: u32 = 5_000;
+
 /// What the storage task writes on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Write {
@@ -177,12 +180,49 @@ pub enum Write {
 pub struct WriteRetry {
     /// What failed last, how often in a row, and when it may be tried again.
     failed: Option<(Write, usize, u64)>,
+    /// The card of the last opening.
+    card: Option<[u8; 16]>,
+    /// When the card was last asked, or failed.
+    looked: u64,
 }
 
 impl WriteRetry {
     /// No write has failed.
     pub const fn new() -> Self {
-        Self { failed: None }
+        Self {
+            failed: None,
+            card: None,
+            looked: 0,
+        }
+    }
+
+    /// The store on this card is open. Another card starts afresh.
+    pub fn opened(&mut self, card: [u8; 16]) {
+        if self.card.replace(card) != Some(card) {
+            self.failed = None;
+        }
+    }
+
+    /// The card does not even answer to a read. It was taken out, or put in again, or it is another
+    /// one: what comes next starts afresh.
+    pub fn gone(&mut self) {
+        self.failed = None;
+    }
+
+    /// Whether to ask the card now if it still answers. Nothing else would, during a pause.
+    /// `true` once every [`LOOK_MS`].
+    pub fn look(&mut self, now_ms: u64) -> bool {
+        let due = self.wait_ms(now_ms) > 0 && since(self.looked, now_ms) >= LOOK_MS;
+        if due {
+            self.looked = now_ms;
+        }
+        due
+    }
+
+    /// How long nothing is to be done during a pause, ms: until its end or the next look.
+    pub fn idle_ms(&self, now_ms: u64) -> u32 {
+        let look = LOOK_MS.saturating_sub(since(self.looked, now_ms));
+        self.wait_ms(now_ms).min(look)
     }
 
     /// A write failed, and none like it has worked since.
@@ -207,6 +247,7 @@ impl WriteRetry {
         let pause = WRITE_RETRY_MS[n.min(WRITE_RETRY_MS.len() - 1)];
         let at = now_ms.saturating_add(u64::from(pause));
         self.failed = Some((what, n.saturating_add(1), at));
+        self.looked = now_ms;
     }
 
     /// A write worked. It ends the pauses if it is of the kind that failed: on a card with one bad
@@ -336,6 +377,37 @@ mod tests {
         assert!(!r.is_failing());
     }
 
+    #[test]
+    fn another_card_starts_afresh() {
+        let mut r = WriteRetry::new();
+        r.opened([1; 16]);
+        r.failed(Write::Record, 0);
+        r.opened([1; 16]);
+        assert!(r.is_failing(), "the same card");
+        r.opened([2; 16]);
+        assert!(!r.is_failing());
+        r.failed(Write::Index, 0);
+        r.gone();
+        assert!(!r.is_failing());
+    }
+
+    #[test]
+    fn the_card_is_asked_now_and_then_during_a_pause() {
+        let mut r = WriteRetry::new();
+        assert!(!r.look(1_000_000), "no pause");
+        for _ in 0..3 {
+            r.failed(Write::Record, 1_000_000);
+        }
+        assert!(!r.look(1_004_999));
+        assert_eq!(r.idle_ms(1_004_000), 1_000);
+        assert!(r.look(1_005_000) && !r.look(1_005_001));
+        assert_eq!(r.idle_ms(1_005_000), LOOK_MS);
+        assert_eq!(r.idle_ms(1_059_000), 0, "overdue");
+        assert!(r.look(1_059_000));
+        assert_eq!(r.idle_ms(1_059_500), 500, "the pause ends first");
+        assert!(!r.look(1_066_000), "the pause is over");
+    }
+
     /// The storage task's loop as far as writes go, on a clock and a card of the test.
     struct Sim {
         now: u64,
@@ -351,6 +423,8 @@ mod tests {
         app_losses: u32,
         /// An app has something to save, until it was lost twice.
         app: bool,
+        /// The card was put in again: it answers to nothing until the store is opened again.
+        reseated: bool,
         /// Passes with the store open.
         open_passes: u32,
     }
@@ -368,6 +442,7 @@ mod tests {
                 failed_at: std::vec![],
                 app_losses: 0,
                 app,
+                reseated: false,
                 open_passes: 0,
             }
         }
@@ -396,6 +471,10 @@ mod tests {
                 self.now += 100;
                 self.open_passes += 1;
                 let app_waits = self.app && self.app_losses < 2;
+                if self.retry.look(self.now) && self.reseated {
+                    self.retry.gone();
+                    return Err(());
+                }
                 if self.now < counted {
                     if !self.retry.is_failing() {
                         self.flush()?;
@@ -433,6 +512,7 @@ mod tests {
                 // A lost card is looked for after 2 s.
                 if self.session(count_ms, end).is_err() {
                     self.now += 2_000;
+                    self.reseated = false;
                 }
             }
         }
@@ -460,6 +540,17 @@ mod tests {
                 assert!(!s.appended && !s.retry.is_failing(), "{what}");
             }
         }
+    }
+
+    #[test]
+    fn a_good_card_put_in_during_a_pause_is_used_soon() {
+        let mut s = Sim::new(true, false, false);
+        s.run(1_500, 400_000);
+        assert!(s.retry.wait_ms(s.now) > 120_000, "a long pause");
+        (s.records_fail, s.commits_fail, s.reseated) = (false, false, true);
+        s.run(1_500, 10_000);
+        assert_eq!(s.card, [1]);
+        assert!(!s.retry.is_failing());
     }
 
     #[test]
