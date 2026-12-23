@@ -31,6 +31,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let played = play(card, steps?.concat(), Play::default())?;
     println!("allowed: {:?}", played.perms);
     print!("{}", played.log);
+    for (chat, _) in &played.sent {
+        println!("a message went to {chat}");
+    }
     println!("the end: {:?}; saved {} times", played.end, played.saves);
     for (name, picture) in &played.shots {
         for (at, scale) in [("", 1), ("@3x", 3)] {

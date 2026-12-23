@@ -1,4 +1,4 @@
-//! Whole apps on the simulated device: the two samples in `apps/`, and small ones for what can go
+//! Whole apps on the simulated device: the samples in `apps/`, and small ones for what can go
 //! wrong around them.
 
 use std::format;
@@ -13,6 +13,7 @@ use em_lua::vm::End;
 use super::card::Card;
 use super::device::{Play, Played, Step, play};
 use crate::geom::WIDTH;
+use crate::model::ConvId;
 
 /// A directory of its own that is removed at the end of the test.
 struct Dir(PathBuf);
@@ -331,6 +332,247 @@ fn snake_says_when_its_best_score_is_not_kept() {
     assert!(a[..top] != b[..top] && a[top..] == b[top..]);
 }
 
+// ---- messages and sending ---------------------------------------------------------------------
+
+/// Asks to send with each click, and prints everything it gets.
+const ASKS: &str = r##"
+    local function done(how) print(how, gfx.present(true)) end
+    input.on(function(kind, a, _, phase)
+      if kind ~= "click" then return print(kind, phase or a) end
+      print(send.ask{chat = "#0", text = "hello", done = done})
+      gfx.clear(0xF800)
+      print(gfx.present(true))
+    end)
+    messages.on(function() print("news") end)
+    gfx.clear(0x07E0)
+    gfx.present()
+"##;
+
+const ALL: &str = "fullscreen,contacts,channels,messages.read,messages.send";
+
+impl Dir {
+    fn run_all(&self, main: &str, steps: &[&str]) -> Played {
+        self.play(self.app(ALL, main), steps, Play::default())
+            .expect("it opens")
+    }
+}
+
+/// The log of an app whose request ended like `how`.
+fn asked(how: &str) -> String {
+    format!("true\n0\n{how}\t76800\n")
+}
+
+#[test]
+fn an_app_reads_what_the_node_has() {
+    let dir = Dir::new("reads");
+    let main = r##"
+        local list, next = contacts.list()
+        print(#list, next, contacts.list("@ffffffffffff") ~= nil)
+        for _, c in ipairs(list) do
+          if c.name == "Amélie" then print(c.chat, c.kind, c.can_chat) end
+        end
+        for _, c in ipairs(channels.list()) do print(c.chat, c.name) end
+        local none, last, lost = messages.since()
+        print(#none, last, lost)
+        local all, id = 0, 0
+        repeat
+          local some
+          some, id = messages.since(id)
+          all = all + #some
+        until #some == 0
+        print(all == last, id == last)
+        local page = messages.list("#0")
+        print(#page, page[#page].out, page[#page].state, #messages.list("#0", page[1].id))
+        print(pcall(messages.list, "Public"))
+    "##;
+    let p = dir.run_all(main, &["wait 1"]);
+    let want = "10\tnil\ttrue\n@025806112209\tcompanion\ttrue\n\
+        #0\tPublic\n#1\t#trailcrew\n#2\tOps Net\n#3\t#emergency\n\
+        0\t18\tfalse\ntrue\ttrue\n7\ttrue\tsent\t0\n";
+    assert!(p.log.starts_with(want), "{}", p.log);
+    assert!(p.log[want.len()..].starts_with("false\t"));
+    assert_eq!(p.end, End::Finished);
+}
+
+#[test]
+fn an_app_stands_still_while_the_user_is_asked() {
+    let dir = Dir::new("held");
+    let main = format!("{ASKS} timer.every(50, function() print(\"timer\") end)");
+    let mut steps = vec![
+        "click",
+        "type ab",
+        "message #0 hi",
+        "message #1 hi",
+        "tap 5 5",
+    ];
+    steps.extend(["shot asked", "cancel"]);
+    let p = dir.run_all(&main, &steps);
+    // Two answers of the first click, then nothing more before `done`.
+    let (_, from) = p.log.split_once("true\n0\n").expect("it has asked");
+    assert!(from.starts_with("cancelled\t76800\n"), "{}", p.log);
+    assert!(
+        !p.log.contains("key") && !p.log.contains("touch"),
+        "{}",
+        p.log
+    );
+    assert_eq!(p.log.matches("news").count(), 1, "once for two");
+    assert_eq!(p.sent, []);
+    // The page of the device was up, and then all of the picture the app drew meanwhile.
+    let red = |pic: &[u8]| pic.chunks(2).all(|c| c == [0xF8, 0]);
+    assert!(!red(shot(&p, "asked")) && red(shot(&p, "end")));
+}
+
+#[test]
+fn every_answer_of_the_user_gets_to_the_app() {
+    let dir = Dir::new("answers");
+    let play = |steps: &[&str]| {
+        let p = dir.run_all(ASKS, steps);
+        (p.log.replace("news\n", ""), p.sent.len())
+    };
+    assert_eq!(play(&["click", "send"]), (asked("sent"), 1));
+    assert_eq!(play(&["click", "cancel"]), (asked("cancelled"), 0));
+    assert_eq!(
+        play(&["click", "wait 2500", "bksp"]),
+        (asked("cancelled"), 0)
+    );
+    // By touch, on both buttons of the page.
+    assert_eq!(
+        play(&["click", "wait 2500", "tap 80 205"]),
+        (asked("cancelled"), 0)
+    );
+    let send = ["click", "wait 2500", "tap 240 205", "wait 1500"];
+    assert_eq!(play(&send), (asked("sent"), 1));
+    // The screen is dark by then: nothing is drawn, and what lights it is not for the app.
+    let (log, sent) = play(&["click", "wait 60000", "type a", "wait 100", "type b"]);
+    assert_eq!((log.as_str(), sent), ("true\n0\ntimeout\t0\nkey\tb\n", 0));
+}
+
+#[test]
+fn a_request_does_not_light_the_screen_and_waits_for_the_user_there() {
+    let dir = Dir::new("asks-dark");
+    let main = r##"
+        timer.after(70000, function()
+          send.ask{chat = "#0", text = "hello", done = function(how) print(how) end}
+        end)
+        gfx.present(true)
+    "##;
+    // The first key only lights the page, and the next one comes too early to press "Cancel".
+    let steps = [
+        "wait 75000",
+        "shot dark",
+        "enter",
+        "shot lit",
+        "enter",
+        "send",
+    ];
+    let p = dir.run_all(main, &steps);
+    assert!(shot(&p, "dark").iter().all(|b| *b == 0));
+    assert!(shot(&p, "lit").iter().any(|b| *b != 0));
+    assert_eq!((p.log.as_str(), p.sent.len()), ("sent\n", 1));
+}
+
+#[test]
+fn a_finger_that_is_down_is_lifted_for_the_app() {
+    let dir = Dir::new("finger");
+    let main = r##"
+        input.on(function(kind, x, _, phase)
+          print(phase, x)
+          if phase == "down" then
+            send.ask{chat = "#0", text = "hello", done = function(how) print(how) end}
+          end
+        end)
+        gfx.present(true)
+    "##;
+    // The finger goes up on the device's page, and later comes back there, and leaves after it.
+    let p = dir.run_all(main, &["tap 9 9", "cancel", "wait 6000"]);
+    assert_eq!(p.log, "down\t9\ncancelled\nup\t9\n");
+}
+
+#[test]
+fn an_app_that_ends_while_the_user_is_asked_sends_nothing() {
+    let dir = Dir::new("ends-asked");
+    for (then, error) in [("ui.close()", false), ("error(\"no\")", true)] {
+        let ask = format!("send.ask{{chat = \"#0\", text = \"hello\"}} {then}");
+        let p = dir.run_all(&ask, &["send"]);
+        assert_eq!(matches!(p.end, End::Error(_)), error, "{then}");
+        assert_eq!(p.sent, [], "{then}");
+    }
+    // The user closes it. Once the user has pressed "Send" the message goes out all the same.
+    let press = ["click", "wait 1500", "right", "wait 700"];
+    let p = dir.run_all(ASKS, &[&press[..], &["hold"]].concat());
+    assert_eq!((p.end, p.sent.len()), (End::Stopped, 0));
+    let p = dir.run_all(ASKS, &[&press[..], &["enter", "hold"]].concat());
+    assert_eq!((p.end, p.sent.len()), (End::Stopped, 1));
+    assert!(!p.log.contains("sent"), "nobody is there to be told");
+    // Without the card it is the same as with it.
+    let p = dir.run_all(ASKS, &["click", "card out", "send"]);
+    assert_eq!(p.sent.len(), 1);
+}
+
+#[test]
+fn an_app_that_asks_again_and_again_is_stopped_from_it() {
+    let dir = Dir::new("again");
+    let main = r##"
+        local function ask()
+          print(send.ask{chat = "#0", text = "hello", done = function(how) print(how) ask() end})
+        end
+        ask()
+        print(send.ask{chat = "#1", text = "other"})
+        input.on(function() ask() end)
+        gfx.present(true)
+    "##;
+    // After "Send" at once; after "Cancel" not for 5 seconds, and after three not at all.
+    let steps = [
+        "send",
+        "cancel",
+        "wait 5000",
+        "click",
+        "cancel",
+        "wait 5000",
+        "click",
+        "cancel",
+        "wait 60000",
+        "click",
+        "click",
+        "send",
+    ];
+    let p = dir.run_all(main, &steps);
+    let refused = "true\ncancelled\nnil\t";
+    let want =
+        format!("true\nnil\tbusy\nsent\n{refused}wait\n{refused}wait\n{refused}off\nnil\toff\n");
+    assert!(p.log.starts_with(&want), "{}", p.log);
+    assert_eq!(p.sent.len(), 1);
+}
+
+/// The handler goes on while the user answers: it waits for a slow card.
+#[test]
+fn a_busy_app_gets_its_answer_and_the_news_afterwards() {
+    let dir = Dir::new("busy");
+    let main = r##"
+        messages.on(function() print("news") end)
+        print(send.ask{chat = "#0", text = "one", done = function(how)
+          print("one", how)
+          print(send.ask{chat = "#0", text = "three", done = function(how) print("three", how) end})
+        end})
+        for _ = 1, 8 do assets.read("A") end
+        -- The first answer waits by now. It must not get to this one.
+        print(send.ask{chat = "#0", text = "two", done = function(how) print("two", how) end})
+        gfx.present(true)
+    "##;
+    let app = dir.app(ALL, main);
+    std::fs::write(app.join("A"), "a").expect("written");
+    let how = Play {
+        card_ms: 1_500,
+        ..Play::default()
+    };
+    let steps = ["message #0 a", "send", "message #0 b", "wait 9000", "send"];
+    let p = dir.play(app, &steps, how).expect("it opens");
+    let want = "true\nnil\tbusy\none\tsent\ntrue\nthree\tsent\nnews\n";
+    assert_eq!(p.log, want);
+    let sent: Vec<_> = p.sent.iter().map(|s| s.1.as_str()).collect();
+    assert_eq!(sent, ["one", "three"]);
+}
+
 // ---- around an app ----------------------------------------------------------------------------
 
 #[test]
@@ -442,8 +684,10 @@ fn an_app_gets_only_what_was_allowed() {
     let p = dir.play(dir.app("", main), &["wait 1"], Play::default());
     let p = p.expect("it opens");
     assert_eq!(p.log, "false\nfalse\nfalse\nfalse\ntrue\ttrue\n");
-    // One that asks for what the firmware does not serve does not open at all.
-    let app = dir.app("messages.read", main);
+    // One made for a newer firmware does not open at all.
+    let app = dir.app("", main);
+    let cfg = "api=2\nid=TEST\nname=Test\nversion=1\n";
+    std::fs::write(app.join("app.cfg"), cfg).expect("written");
     let e = dir.play(app, &[], Play::default()).expect_err("too new");
     assert!(e.contains("NeedsNewer"), "{e}");
 }
@@ -479,9 +723,26 @@ fn folders_that_are_no_apps_are_refused() {
 #[test]
 fn steps_are_read_from_words() {
     for bad in [
-        "", "jump", "tap 1", "tap a b", "wait", "wait x", "shot", "shot a/b", "up x", "type",
+        "",
+        "jump",
+        "tap 1",
+        "tap a b",
+        "wait",
+        "wait x",
+        "shot",
+        "shot a/b",
+        "up x",
+        "type",
+        "message",
+        "message #0",
+        "message #0 ",
+        "message Bob hi",
     ] {
         assert!(Step::parse(bad).is_err(), "{bad:?}");
     }
     assert_eq!(steps_of(&["up 3", "type ab", "tap 1 2", "wait 5"]).len(), 8);
+    let want = Step::Message(ConvId::Channel(12), "hi there".into());
+    assert_eq!(steps_of(&["message #12 hi there"]), [want]);
+    let long = format!("message #0 {}", "x".repeat(161));
+    assert!(Step::parse(&long).is_err());
 }

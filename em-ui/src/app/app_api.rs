@@ -139,6 +139,8 @@ mod mesh;
 mod tests;
 
 pub use mesh::{CONTACTS_MAX, MESSAGES_MAX};
+#[cfg(any(test, feature = "sim"))]
+pub(crate) use mesh::{chat_id, parse_chat};
 
 /// The most bytes of an asset in one answer, and as many as an app gets that names no number.
 pub const ASSET_READ_MAX: u16 = 16_384;

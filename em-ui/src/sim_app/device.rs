@@ -1,6 +1,9 @@
 //! A T-Deck around one app: the clock, the input, the screen and the card, with the real shelf,
 //! dispatcher, widgets and interpreter between them. The user is a list of [`Step`]s.
 //!
+//! While the user is asked whether to send a message, the app is held back as [`crate::app::app_api`]
+//! says. What the user confirms goes on air at once, to nobody.
+//!
 //! What is not as on the device: the clock moves only while the app waits, so an app is never too
 //! slow; the only limit is on the real time of a run. The app's memory fills sooner here, because its
 //! values take more room with 64 bits.
@@ -19,15 +22,18 @@ use em_lua::vm::{End, Permissions, Source, StopFlag};
 
 use super::card::Card;
 use crate::app::Ui;
-use crate::app::app_api::{ASSET_WAIT_MS, Answer, AppApi, AssetErr, DataState, Served};
+use crate::app::app_api::{
+    ASSET_WAIT_MS, Answer, AppApi, AssetErr, DataState, Served, chat_id, parse_chat,
+};
 use crate::app::app_page::{AppEnd, EndCause, NOTICE_MS, draw_app_text};
 use crate::canvas::Canvas;
 use crate::geom::Rect;
 use crate::input::{InputEvent, Key, TouchPhase};
-use crate::model::{AppCmd, UiNode};
+use crate::model::{AppCmd, ConvId, TEXT_MAX, UiNode};
 use crate::paint::Paint;
 use crate::screens::appui::{AppUi, Outcome};
-use crate::sim::{FakeNode, render_full};
+use crate::screens::sendpage::{LIT_MS, QUIET_MS, RESULT_MS, SendDraft};
+use crate::sim::{FakeNode, SAMPLE_NOW, render_full};
 use crate::sim_shelf::Folder;
 
 /// When the app starts, ms.
@@ -36,8 +42,14 @@ const START_MS: u64 = 10_000;
 const STEP_MS: u64 = 100;
 /// The one card there is.
 const CARD: [u8; 16] = [1; 16];
-/// How long the device takes to refuse a picture while the screen is dark.
+/// How long the device takes to refuse a picture while the app does not have the screen.
 const DARK_MS: u64 = 20;
+/// All that an app can be allowed.
+const SERVED: Perms = Perms::FULLSCREEN
+    .with(Perms::CONTACTS)
+    .with(Perms::CHANNELS)
+    .with(Perms::MSG_READ)
+    .with(Perms::MSG_SEND);
 
 /// Something the user does, or that happens.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +60,8 @@ pub enum Step {
     Wait(u64),
     /// Keeps the picture on the screen under this name.
     Shot(String),
+    /// A message comes in.
+    Message(ConvId, String),
     /// Holds the trackball for 2 seconds, which closes the app.
     Hold,
     /// Takes the card out.
@@ -66,6 +80,16 @@ impl Step {
         let bad = || std::format!("no such step: {s:?}\n{}", Self::HELP);
         let (word, rest) = s.split_once(' ').unwrap_or((s, ""));
         let key = |k| Self::Input(InputEvent::Key(k));
+        // Turns to a button of the page that asks whether to send, and presses it, as soon as the page
+        // takes it.
+        let answer = |dx| {
+            std::vec![
+                Self::Wait(LIT_MS.into()),
+                Self::Input(InputEvent::Ball { dx, dy: 0 }),
+                Self::Wait(QUIET_MS.into()),
+                key(Key::Enter),
+            ]
+        };
         let ball = |dx, dy| {
             let times = match rest {
                 "" => Ok(1),
@@ -91,12 +115,26 @@ impl Step {
                 let touch = |phase| Self::Input(InputEvent::Touch { x, y, phase });
                 return Ok(std::vec![touch(TouchPhase::Down), touch(TouchPhase::Up)]);
             }
+            "message" => {
+                let (chat, text) = rest.split_once(' ').ok_or_else(bad)?;
+                let chat = parse_chat(chat.as_bytes()).ok_or_else(bad)?;
+                if !(1..=TEXT_MAX).contains(&text.len()) {
+                    return Err(bad());
+                }
+                Self::Message(chat, text.into())
+            }
             "wait" => Self::Wait(rest.parse().map_err(|_| bad())?),
             "shot" if !rest.is_empty() && !rest.contains(['/', '\\']) => Self::Shot(rest.into()),
             _ => match s {
                 "click" => Self::Input(InputEvent::Click),
                 "enter" => key(Key::Enter),
                 "bksp" => key(Key::Backspace),
+                "cancel" => return Ok(answer(-1)),
+                "send" => {
+                    // Then the page shows for a moment how it went.
+                    let shown = Self::Wait(RESULT_MS.into());
+                    return Ok([answer(1), std::vec![shown]].concat());
+                }
                 "hold" => Self::Hold,
                 "card out" => Self::CardOut,
                 "card in" => Self::CardIn,
@@ -112,6 +150,8 @@ impl Step {
   click, enter, bksp          a key
   type TEXT                   types it
   tap X Y                     touches the screen
+  cancel, send                answers the page that asks whether to send a message
+  message CHAT TEXT           a message comes in; CHAT is as apps know it, such as #0
   wait MS                     lets time pass; the screen is dark after a minute
   shot NAME                   keeps a picture
   card out, card in           takes the card out, puts it back
@@ -131,6 +171,8 @@ pub struct Played {
     pub log: String,
     /// How often the app's data was saved.
     pub saves: u32,
+    /// What went on air: the chat, as apps know it, and the text.
+    pub sent: Vec<(String, String)>,
 }
 
 /// The device, on the app's thread.
@@ -139,6 +181,14 @@ struct Device {
     steps: VecDeque<(u64, Step)>,
     /// What the app gets next.
     events: VecDeque<Event>,
+    /// These come before all others.
+    redraw: bool,
+    answer: Option<u8>,
+    news: bool,
+    /// Where the finger is that the app saw touch its picture.
+    finger: Option<(u16, u16)>,
+    /// The app's name.
+    name: String,
     ui: Ui,
     node: FakeNode,
     app_ui: AppUi,
@@ -166,6 +216,9 @@ impl Device {
         if !self.ui.screen_on() {
             return std::vec![0; BYTES];
         }
+        if self.ui.prompt_active() {
+            return render_full(&self.ui);
+        }
         let mut pic = match &self.picture {
             Some(p) => p.clone(),
             None => render_full(&self.ui),
@@ -181,17 +234,73 @@ impl Device {
     fn pass_until(&mut self, to: u64) {
         while !self.stop.is_set() {
             let step = self.steps.front().map(|s| s.0).filter(|at| *at <= to);
-            self.now = self.now.max(step.unwrap_or(to));
-            let now = self.ui_now();
-            self.ui.tick(&mut self.node, now);
-            self.save();
+            let next = step.unwrap_or(to);
+            let prompt = self.prompt_due().filter(|at| *at < next);
+            self.now = self.now.max(prompt.unwrap_or(next));
+            self.turn();
+            if prompt.is_some() {
+                continue;
+            }
             if step.is_none() {
                 return;
             }
             if let Some((_, step)) = self.steps.pop_front() {
                 self.step(step);
+                self.turn();
             }
         }
+    }
+
+    /// What the device does in every turn of its loop.
+    fn turn(&mut self) {
+        let now = self.ui_now();
+        self.node.mesh_step();
+        self.ui.tick(&mut self.node, now);
+        if let Some(end) = self.ui.prompt_poll(&self.node, now)
+            && let Some(code) = self.api.prompt_ended(end, self.now)
+        {
+            self.redraw = true;
+            self.answer = Some(code);
+        }
+        self.news |= self.api.news(&self.node);
+        self.save();
+    }
+
+    /// What the app gets now, if there is something.
+    fn next_event(&mut self) -> Option<Event> {
+        if std::mem::take(&mut self.redraw) {
+            return Some(Event::Redraw);
+        }
+        if let Some(code) = self.answer.take() {
+            return Some(Event::Answer { code });
+        }
+        if std::mem::take(&mut self.news) {
+            return Some(Event::News);
+        }
+        self.events.pop_front()
+    }
+
+    /// Asks the user whether to send this.
+    fn ask(&mut self, draft: SendDraft) {
+        // The finger is not the app's any more.
+        self.app_ui.let_go();
+        if let Some((x, y)) = self.finger.take() {
+            let phase = Phase::Up;
+            self.events.push_back(Event::Touch { x, y, phase });
+        }
+        let now = self.ui_now();
+        self.ui.prompt_open(&self.name, draft, now);
+        if self.ui.screen_on() {
+            self.ui.prompt_seen(now);
+        }
+    }
+
+    /// When the page that asks the user has something to do.
+    fn prompt_due(&self) -> Option<u64> {
+        let left = self.ui.prompt_deadline()?.wrapping_sub(self.ui_now());
+        // One that has passed is due now.
+        let left = if left > u32::MAX / 2 { 0 } else { left };
+        Some(self.now + u64::from(left))
     }
 
     /// Saves what is due.
@@ -211,6 +320,15 @@ impl Device {
                 let pic = self.screen();
                 self.shots.push((name, pic));
             }
+            Step::Message(chat, text) => {
+                let known = match chat {
+                    ConvId::Dm(p) => self.node.contacts.iter().find(|c| c.prefix == p),
+                    ConvId::Channel(_) => None,
+                };
+                let from = known.map_or("Bob".into(), |c| c.name.to_string());
+                let time = SAMPLE_NOW + (self.now / 1000) as u32;
+                self.node.arrive(chat, &from, &text, time);
+            }
             Step::Hold => self.stop.set(),
             Step::CardOut => {
                 self.card_in = false;
@@ -225,11 +343,17 @@ impl Device {
 
     fn input(&mut self, ev: InputEvent) {
         let now = self.ui_now();
+        if self.ui.prompt_active() {
+            let dark = !self.ui.screen_on();
+            self.ui.prompt_input(ev, &mut self.node, now);
+            if dark {
+                self.ui.prompt_seen(now);
+            }
+            return;
+        }
         if !self.ui.app_input(&mut self.node, now) {
             // It only lights the screen, which has lost the picture.
-            if self.picture.is_some() {
-                self.events.push_back(Event::Redraw);
-            }
+            self.redraw |= self.picture.is_some();
             return;
         }
         if !self.ui.app_notice_over(now) {
@@ -247,6 +371,14 @@ impl Device {
                 });
             }
         } else if self.picture.is_some() {
+            if let InputEvent::Touch { x, y, phase } = ev {
+                let goes_on = phase != TouchPhase::Down;
+                if goes_on && self.finger.is_none() {
+                    // It did not go down in the app.
+                    return;
+                }
+                self.finger = (phase != TouchPhase::Up).then_some((x, y));
+            }
             self.events.push_back(match ev {
                 InputEvent::Key(Key::Char(b) | Key::Other(b)) => Event::Key(b),
                 InputEvent::Key(Key::Enter) => Event::Key(b'\r'),
@@ -281,7 +413,9 @@ impl Host for Device {
             if self.stop.is_set() {
                 return Wait::Stop;
             }
-            if let Some(e) = self.events.pop_front() {
+            // The app is held back while the user is asked something about it.
+            let held = self.ui.prompt_active();
+            if !held && let Some(e) = self.next_event() {
                 return Wait::Event(e);
             }
             // The next step, or a moment for the saving and the screen.
@@ -289,8 +423,9 @@ impl Host for Device {
                 self.stop.set();
                 return Wait::Stop;
             };
-            let next = self.api.next_due(self.now).map_or(step, |at| at.min(step));
-            if let Some(until) = until_ms.filter(|u| *u < next) {
+            let due = [self.api.next_due(self.now), self.prompt_due()];
+            let next = due.into_iter().flatten().fold(step, u64::min);
+            if let Some(until) = until_ms.filter(|u| !held && *u < next) {
                 self.pass_until(until);
                 return Wait::Due;
             }
@@ -310,7 +445,7 @@ impl Host for Device {
         if self.stop.is_set() {
             return Err(PresentErr::Stopped);
         }
-        if !self.ui.screen_on() {
+        if !self.ui.screen_on() || self.ui.prompt_active() {
             self.pass_until(self.now + DARK_MS);
             return Ok(0);
         }
@@ -373,6 +508,9 @@ impl Serve for Device {
         if op == em_appkit::call::UI_PAGE && answer.status == em_appkit::call::Status::Ok {
             self.picture = None;
         }
+        if let Some(draft) = self.api.take_prompt() {
+            self.ask(draft);
+        }
         Reply {
             status: answer.status.code(),
             len: answer.len,
@@ -411,6 +549,7 @@ pub fn play(card: Card, steps: Vec<Step>, how: Play) -> Result<Played, String> {
         .load()
         .map_err(|e| std::format!("the saved data: {e}"))?;
     node.shelf_on = true;
+    node.shelf.serve(SERVED);
     node.shelf.put(
         id,
         match card.files() {
@@ -450,6 +589,11 @@ pub fn play(card: Card, steps: Vec<Step>, how: Play) -> Result<Played, String> {
         now: START_MS,
         steps: steps.collect(),
         events: VecDeque::new(),
+        redraw: false,
+        answer: None,
+        news: false,
+        finger: None,
+        name: name.clone(),
         ui,
         node,
         app_ui: AppUi::new(&name, fullscreen),
@@ -479,8 +623,15 @@ pub fn play(card: Card, steps: Vec<Step>, how: Play) -> Result<Played, String> {
         .map_err(|e| std::format!("the app does not load: {e:?}"))?;
 
     let mut d = ran.host;
+    if ran.end != End::Stopped {
+        // It ended by itself.
+        d.ui.prompt_drop();
+    }
     let last = d.screen();
     d.api.end();
+    d.ui.prompt_drop();
+    // What the user has confirmed goes out all the same.
+    d.node.mesh_step();
     d.save();
     debug_assert!(d.api.is_over(), "this card answers at once");
     let end = match &ran.end {
@@ -502,5 +653,8 @@ pub fn play(card: Card, steps: Vec<Step>, how: Play) -> Result<Played, String> {
         end: ran.end,
         log: String::from_utf8_lossy(&log).into_owned(),
         saves: d.saves,
+        sent: (d.node.on_air.iter())
+            .map(|(to, text)| (chat_id(to.conv).to_string(), text.clone()))
+            .collect(),
     })
 }
