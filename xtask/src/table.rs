@@ -777,7 +777,9 @@ const ESP_BASE: u32 = 0x10000;
 /// 1,284,112 bytes keyed against 1,281,648.
 /// Raised from 1,255 to 1,256 KiB for the OCP retention and repeated reads of the radio health check:
 /// `rak3112_companion` 1,285,440 bytes keyed against 1,284,864.
-const ESP_COMPANION_TARGET: u32 = 1256;
+/// Raised from 1,256 to 1,258 KiB for the repeated radio health check beside the second TCP socket:
+/// `rak3112_companion` 1,287,488 bytes keyed.
+const ESP_COMPANION_TARGET: u32 = 1258;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
 // larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
@@ -797,7 +799,9 @@ const ESP_COMPANION_TARGET: u32 = 1256;
 /// 1,253,760 bytes keyed against 1,251,168.
 /// Raised from 1,225 to 1,226 KiB for the stuck-bus and reset handling of the radio health check:
 /// `heltec_v3_companion` 1,254,512 bytes keyed against 1,253,760.
-const HELTEC_V3_COMPANION_TARGET: u32 = 1226;
+/// Raised from 1,226 to 1,227 KiB for the repeated radio health check:
+/// `heltec_v3_companion` 1,255,328 bytes keyed.
+const HELTEC_V3_COMPANION_TARGET: u32 = 1227;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
 /// with the transmit-start signal and the fan prefs keys every board now carries.
@@ -839,7 +843,9 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1220;
 /// `heltec_v4r8_companion` 1,290,528 bytes keyed against 1,289,792.
 /// Raised from 1,261 to 1,262 KiB for the OCP retention and repeated reads of the radio health check:
 /// `heltec_v4r8_companion` 1,291,120 bytes keyed against 1,290,528.
-const HELTEC_V4R8_COMPANION_TARGET: u32 = 1262;
+/// Raised from 1,262 to 1,263 KiB for the repeated radio health check beside the second TCP socket:
+/// `heltec_v4r8_companion` 1,293,088 bytes keyed.
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1263;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
 /// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
 /// server 870,592 bytes (850.2 KiB).
@@ -891,7 +897,9 @@ const HELTEC_V4_OTA_TARGET: u32 = 871;
 /// 460,160 bytes keyed against 456,960.
 /// Raised from 450 to 451 KiB for the stuck-bus and reset handling of the radio health check:
 /// `heltec_v3_sensor` 460,672 bytes keyed against 460,160.
-const HELTEC_V3_TARGET: u32 = 451;
+/// Raised from 451 to 452 KiB for the repeated radio health check:
+/// `heltec_v3_sensor` 461,712 bytes keyed.
+const HELTEC_V3_TARGET: u32 = 452;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 sensor and KISS modem (no WiFi, as
 /// [`ESP_TARGET`]). Measured: the sensors 449,296 bytes (V4, 438.8 KiB, which sets it) and
 /// 448,960 bytes (V4-R8), the KISS modems 303,760 and 303,504 bytes.
@@ -1300,7 +1308,9 @@ const ESP_TDECK_TARGET: u32 = 2116;
 /// `lilygo_tbeam_1w_companion` 1,297,904 bytes keyed against 1,297,152.
 /// Raised from 1,268 to 1,269 KiB for the OCP retention and repeated reads of the radio health check:
 /// `lilygo_tbeam_1w_companion` 1,298,480 bytes keyed against 1,297,904.
-const TBEAM_1W_COMPANION_TARGET: u32 = 1269;
+/// Raised from 1,269 to 1,271 KiB for the repeated radio health check beside the second TCP socket:
+/// `lilygo_tbeam_1w_companion` 1,300,592 bytes keyed.
+const TBEAM_1W_COMPANION_TARGET: u32 = 1271;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.
 /// Raised from 877 to 878 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the repeater 898,112 bytes keyed against 897,920 (+192).
@@ -1393,7 +1403,9 @@ const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 898;
 /// 922,048 bytes keyed against 919,440.
 /// Raised from 901 to 902 KiB for the stuck-bus and reset handling of the radio health check:
 /// `lilygo_tbeam_1w_repeater_bridge_espnow` 922,736 bytes keyed against 922,048.
-const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 902;
+/// Raised from 902 to 903 KiB for the repeated radio health check:
+/// `lilygo_tbeam_1w_repeater_bridge_espnow` 923,600 bytes keyed.
+const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 903;
 
 // The Station G2 and T-Beam Supreme targets (KiB) are those of the closest older image. The first
 // keyed builds measured 3 to 32 KiB below them.
