@@ -13,7 +13,7 @@
 //! | `lua deny <app>` | opens one that may do nothing that needs the user's permission |
 //! | `lua hold` | what holding the trackball for two seconds does: raises the same signal |
 //! | `lua kill <app or all> <n>` | `n` times: opens it and deletes its thread at a random moment without telling the app |
-//! | `lua key <character>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | an input event |
+//! | `lua key <character>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | an input event; the touch is a tap that goes the way of a real one |
 //! | `lua stat` | memory, the arbiter's state and the stacks' lowest marks |
 //! | `lua times` | logs the longest times since the last report ([`super::app_times`]); so does the end of an app |
 //! | `lua reset` | forgets the lowest mark of the app's stack |
@@ -27,7 +27,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use em_lua::vm::Permissions;
-use em_ui::{InputEvent, Key, TouchPhase};
+use em_ui::{InputEvent, Key};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::Timer;
@@ -36,7 +36,7 @@ use log::{info, warn};
 use meshcore::rng::Rng as _;
 
 use super::apps::{self, Closed, OpenRequest, Session, internal_free};
-use super::input::INPUT;
+use super::input;
 
 /// A built-in app: its name, the start of its source, and what follows how often.
 struct Script {
@@ -261,8 +261,7 @@ pub fn command(cmd: &str) -> heapless::String<240> {
         if !em_radio::TX_LOCKED && apps::paused() {
             // Only the user's own hand may press "Send" where that sends something.
             "ERR the user is asked, and this image can transmit"
-        } else if INPUT.try_send(ev).is_ok() {
-            super::input::made();
+        } else if input::queue(ev) {
             "OK"
         } else {
             "ERR input queue full"
@@ -299,12 +298,8 @@ pub fn command(cmd: &str) -> heapless::String<240> {
         }
         "touch" => {
             let at = |w, max| number(w).unwrap_or(0).clamp(0, max) as u16;
-            let (x, y) = (at(a, 319), at(b, 239));
-            let mut said = "OK";
-            for phase in [TouchPhase::Down, TouchPhase::Move, TouchPhase::Up] {
-                said = input(InputEvent::Touch { x, y, phase });
-            }
-            r.write_str(said)
+            input::BENCH_TAP.signal((at(a, 319), at(b, 239)));
+            r.write_str("OK")
         }
         "times" => {
             super::app_times::report();

@@ -399,8 +399,8 @@ These apps ask to send, always to the first channel:
 | `askloop`, `askend` | Asks, and then never comes back or fails: the page goes, and nothing is sent |
 | `askagain` | Asks again all the time: `"wait"`, and `"off"` after three refusals |
 
-To press "Send": `lua ball 1 0` two seconds after the page came, and `lua click` a second later. `lua
-touch` presses nothing there, because its three events come at once. `news` shows nothing and prints how
+To press "Send": `lua ball 1 0` two seconds after the page came, and `lua click` a second later; or
+`lua touch 240 208`, which taps the button as a finger does. `news` shows nothing and prints how
 many new messages there are.
 
 A new test app is a file in `app_scripts` and its name in the list in `app_bench.rs`.

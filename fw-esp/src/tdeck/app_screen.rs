@@ -49,7 +49,7 @@ use super::app_shelf::{SERVED, Tasks};
 use super::app_times::{self, What};
 use super::apps::{self, Closed, OpenErr, OpenRequest, Request, Session, Why};
 use super::backlight::Backlight;
-use super::input::{INPUT, last_made_ms};
+use super::input::{INPUT, waits_since_ms};
 use super::st7789::St7789;
 use super::ui_task::{Node, now_ms, sync_or_tick, update_poll};
 use crate::chip::shared_spi::{STRIP_PIXELS, Window};
@@ -726,7 +726,7 @@ fn take_input(
     super::note_input();
     if ui.prompt_active() {
         let now = now_ms();
-        let late = is_late(now, last_made_ms(), !INPUT.is_empty());
+        let late = is_late(now, waits_since_ms());
         #[cfg(feature = "lua-bench")]
         super::app_bench::to_ui(&ev);
         if must_close(app, ui).is_some() {

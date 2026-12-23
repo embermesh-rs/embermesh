@@ -176,11 +176,16 @@ impl Input {
 /// The most time between an input and its handling in which it still counts as made then, ms.
 pub const LATE_MS: u32 = 100;
 
+/// Since when the queue of inputs has not been empty, after one was put in at `now_ms`: `waiting` are in
+/// it now, with that one. `before` is the last answer.
+pub fn waits_since(before: u32, now_ms: u32, waiting: usize) -> u32 {
+    if waiting <= 1 { now_ms } else { before }
+}
+
 /// Whether an input that is handled at `now_ms` may have waited, where the time of an input decides
-/// something. `last_ms` is when the last one was made, `more` whether others wait behind this one: then
-/// it is older than that.
-pub fn is_late(now_ms: u32, last_ms: u32, more: bool) -> bool {
-    more || now_ms.wrapping_sub(last_ms) > LATE_MS
+/// something. `since_ms` is the last answer of [`waits_since`]: it is no younger than that.
+pub fn is_late(now_ms: u32, since_ms: u32) -> bool {
+    now_ms.wrapping_sub(since_ms) > LATE_MS
 }
 
 /// The longest line of an app's output in the log.
@@ -448,14 +453,56 @@ mod tests {
         assert_eq!(input.event(touch(5, TouchPhase::Up), true), None);
     }
 
+    /// The queue of inputs: when each was made, and what [`waits_since`] says.
+    #[derive(Default)]
+    struct Queue {
+        made: std::collections::VecDeque<u32>,
+        since: u32,
+    }
+
+    impl Queue {
+        fn put(&mut self, now: u32) {
+            self.made.push_back(now);
+            self.since = waits_since(self.since, now, self.made.len());
+        }
+
+        /// Handles all of them: whether each was late.
+        fn handle(&mut self, now: u32) -> Vec<bool> {
+            let made = core::mem::take(&mut self.made);
+            made.iter().map(|_| is_late(now, self.since)).collect()
+        }
+    }
+
+    #[test]
+    fn a_finger_is_not_late_when_each_event_is_handled_as_it_comes() {
+        for start in [0, 5_000, u32::MAX - 60] {
+            let mut q = Queue::default();
+            // Down, some moves and up, long after the last input.
+            for ms in [0, 20, 40, 60, 400] {
+                q.put(start.wrapping_add(ms));
+                assert_eq!(q.handle(start.wrapping_add(ms + 5)), [false]);
+            }
+            // A short stall holds up two of them.
+            let at = |ms| start.wrapping_add(10_000 + ms);
+            q.put(at(0));
+            q.put(at(50));
+            assert_eq!(q.handle(at(LATE_MS)), [false, false]);
+        }
+    }
+
     #[test]
     fn input_that_waited_is_late() {
-        for last in [0, 5_000, u32::MAX - 50] {
-            let at = |ms| last.wrapping_add(ms);
-            assert!(!is_late(last, last, false));
-            assert!(!is_late(at(LATE_MS), last, false));
-            assert!(is_late(at(LATE_MS + 1), last, false));
-            assert!(is_late(last, last, true), "another came after it");
+        for start in [0, u32::MAX - 60] {
+            let at = |ms| start.wrapping_add(ms);
+            let mut q = Queue::default();
+            q.put(at(0));
+            assert_eq!(q.handle(at(LATE_MS + 1)), [true]);
+            // A young one behind an old one does not make that young.
+            q.put(at(1_000));
+            q.put(at(2_500));
+            assert_eq!(q.handle(at(2_501)), [true, true]);
+            q.put(at(2_600));
+            assert_eq!(q.handle(at(2_610)), [false]);
         }
     }
 
