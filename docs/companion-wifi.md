@@ -163,6 +163,10 @@ across reboots, and a node that never had it set has it off.
   a program that keeps the USB port open without reading; close it or unplug USB. A TCP client
   cannot cause it: a full TCP queue drops frames and closes the client after 10 seconds. Only the
   contact list waits for room in that queue, so a long list arrives whole.
+- **It sends small packets.** A weak WiFi link loses large packets first, and a long contact list
+  could then stall until the app gave up. The node sends no IP packet longer than 576 bytes, so it
+  does not answer a ping with more than 548 bytes of data. A signal of about -76 dBm is weak: if
+  the list still fails, bring the node and the access point closer together.
 - **The node answers ping.** If ping works but port 5000 does not, check the network: client
   isolation on the access point, or a firewall between VLANs, can drop the node's replies.
 

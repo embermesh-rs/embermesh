@@ -26,9 +26,13 @@ pub const TCP_RX_BUF: usize = 1024;
 /// The socket's transmit buffer: also the most data that can wait for the client's
 /// acknowledgement, so it sets how fast the contact dump goes. With modem sleep an acknowledgement
 /// can take until a later beacon, a few hundred milliseconds. A full dump (350 contacts) is
-/// 53 KB, and a common client library gives up 10 seconds after it asked: 2 KB, less than two
-/// segments, was too slow for that.
-pub const TCP_TX_BUF: usize = 8192;
+/// 53 KB, and a common client library gives up 10 seconds after it asked.
+pub const TCP_TX_BUF: usize = 16_384;
+/// The largest IP packet the companion's station sends (the size every IPv4 host must accept).
+/// On a weak WiFi link the loss grows with the packet size, and TCP waits a second or more for a
+/// segment that is lost again and again: measured at -76 dBm, 7 % of 500-byte and 23 % of
+/// 1372-byte pings were lost, and full-size segments could not carry a contact dump in time.
+pub const MAX_TX_PACKET: usize = 576;
 /// Seconds between keep-alive probes on an idle connection.
 pub const KEEPALIVE_S: u64 = 10;
 /// Seconds without anything from the client (keep-alive answers count) before the connection
@@ -60,6 +64,7 @@ mod hw {
     use em_app::signals::MESH;
     use embassy_executor::Spawner;
     use embassy_futures::select::{Either, Either4, select, select4};
+    use embassy_net::driver::{Capabilities, Driver, HardwareAddress, LinkState};
     use embassy_net::tcp::{State, TcpReader, TcpSocket, TcpWriter};
     use embassy_net::{Config, DhcpConfig, IpAddress, Runner, StackResources};
     use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -73,7 +78,8 @@ mod hw {
     use zeroize::Zeroize as _;
 
     use super::{
-        IDLE_TIMEOUT_S, KEEPALIVE_S, SEND_STALL_MS, STALL_POLL_MS, TCP_RX_BUF, TCP_TX_BUF,
+        IDLE_TIMEOUT_S, KEEPALIVE_S, MAX_TX_PACKET, SEND_STALL_MS, STALL_POLL_MS, TCP_RX_BUF,
+        TCP_TX_BUF,
     };
     use crate::net::wifi::{companion_wifi_task, field, set_companion_creds};
     use crate::net::{NetStack, StartError, sta_addr_task, try_leak};
@@ -129,7 +135,7 @@ mod hw {
         crate::net::apply_max_tx_power(&mut controller, true);
         let station = Interface::try_station().ok_or(StartError::Wifi)?;
         let (stack, runner) = embassy_net::new(
-            station,
+            SmallPackets(station),
             Config::dhcpv4(DhcpConfig::default()),
             resources,
             seed,
@@ -162,9 +168,46 @@ mod hw {
         ])
     }
 
+    /// Bytes of an Ethernet header, which the driver's packet size includes.
+    const ETHERNET_HEADER: usize = 14;
+
+    /// The station, sending no IP packet longer than [`MAX_TX_PACKET`]. It still receives
+    /// full-size packets. The access point of `start ota` is not affected.
+    struct SmallPackets(Interface);
+
+    impl Driver for SmallPackets {
+        type RxToken<'a> = <Interface as Driver>::RxToken<'a>;
+        type TxToken<'a> = <Interface as Driver>::TxToken<'a>;
+
+        fn receive(
+            &mut self,
+            cx: &mut core::task::Context<'_>,
+        ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            Driver::receive(&mut self.0, cx)
+        }
+
+        fn transmit(&mut self, cx: &mut core::task::Context<'_>) -> Option<Self::TxToken<'_>> {
+            Driver::transmit(&mut self.0, cx)
+        }
+
+        fn link_state(&mut self, cx: &mut core::task::Context<'_>) -> LinkState {
+            self.0.link_state(cx)
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            let mut caps = self.0.capabilities();
+            caps.max_transmission_unit = MAX_TX_PACKET + ETHERNET_HEADER;
+            caps
+        }
+
+        fn hardware_address(&self) -> HardwareAddress {
+            self.0.hardware_address()
+        }
+    }
+
     /// Runs the TCP/IP stack.
     #[embassy_executor::task]
-    async fn runner_task(mut runner: Runner<'static, Interface>) -> ! {
+    async fn runner_task(mut runner: Runner<'static, SmallPackets>) -> ! {
         runner.run().await
     }
 
