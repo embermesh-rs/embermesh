@@ -23,17 +23,35 @@
 //! - When the newer file's header is not zero and a block fails, the older data is given with
 //!   [`Loaded::Data`]`::older`, and the user is told.
 //! - A file whose header is neither zero nor valid may be the newer one, so it counts as that.
+//! - A file with a zero header is a save that was cut: the other one is given, and it is not `older`.
+//!   A damaged directory entry that leads to a zero block looks the same.
 //! - Without `.AP1`, an `.AP0` that is empty or has a zero header is a first save that was cut:
 //!   nothing is saved.
 //!
 //! # Saving
 //!
-//! Into the file that was not loaded, the first time into `.AP0`: its header is zeroed and flushed, the
-//! blocks are written and flushed, then the header. A cut at any point leaves the other file as it
-//! was. A save needs the [`DataSlot`] of a load that worked, so after an error of the card or with
-//! damaged data there is nothing to save with.
+//! Into the file that was not loaded, the first time into `.AP0`: all the clusters it needs are taken,
+//! then its header is zeroed and flushed, the blocks are written and flushed, then the header. A cut at
+//! any point leaves the other file as it was. A save needs the [`DataSlot`] of a load that worked, so
+//! after an error of the card or with damaged data there is nothing to save with.
 //!
 //! That an older pair of files was put back is not noticed.
+//!
+//! # Whose clusters
+//!
+//! A damaged directory entry or FAT can make a file of ours lead into another one, for example into the
+//! journal. So a save writes over the clusters of the file, and a deletion frees them, only when the
+//! first block has the magic and the id of the app. A save also leaves them alone when the header has
+//! the generation of the file that was loaded: then both entries lead to that one. Otherwise the save
+//! takes new clusters and the deletion removes only the directory entry; the old clusters stay taken
+//! until the card is checked on a PC. A zero block is not enough, because the prepared part of a journal
+//! segment is zero as well. The price: a save that was cut after its header was zeroed, or a first one
+//! that was cut, costs the clusters of one file.
+//!
+//! What this cannot see is a link damaged further on in the chain: only decryption could tell a block
+//! of ours, and not one left over from a longer table. So a chain that starts well and then leads into
+//! another file can still damage that: a save writes over at most 139 blocks of it, and a deletion frees
+//! at most the clusters that the largest file takes (140 blocks).
 //!
 //! # Steps
 //!
@@ -71,6 +89,10 @@ const MAGIC: &[u8; 8] = b"EMAPD1\0\0";
 
 /// Where the next save of an app's data goes: the app, the file, and the generation, which follows an
 /// authenticated one. Only a load that worked or a finished save gives one.
+///
+/// It is good only for the open store it came from, and only until the app's data is deleted. Never
+/// carry it across a reopening of the store or a deletion: load again first. The files may be other ones
+/// by then, and a save would go into the wrong one or with a wrong generation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DataSlot {
     id: [u8; 8],
@@ -88,7 +110,9 @@ pub enum Loaded {
     Data {
         /// The table.
         table: Zeroizing<Vec<u8>>,
-        /// It is an older one, because the newest is damaged.
+        /// The other file is damaged and may have been the newer one. Mostly this table is an older
+        /// one then. But when it is the header that is damaged, nothing says which file was newer: the
+        /// flag is also set when the newest table was loaded and only the older file is broken.
         older: bool,
         /// For the next save.
         slot: DataSlot,
@@ -137,6 +161,22 @@ fn header(s: &AppSave) -> [u8; BLOCK] {
     h[24..28].copy_from_slice(&s.len.to_le_bytes());
     h[28..44].copy_from_slice(&s.save_id);
     h
+}
+
+/// The generation in the header of the file `e`, if the first block has the magic and this `id`: only
+/// then are its clusters taken for the app's own.
+fn own_generation<D: BlockDevice>(
+    w: &Walk<'_, D>,
+    e: &Entry,
+    id: &[u8; 8],
+) -> Result<Option<u64>, SdError> {
+    let Some(at) = w.geom().cluster_block(e.cluster(w.geom())) else {
+        return Ok(None);
+    };
+    let b = w.read(at)?;
+    let mut generation = [0; 8];
+    generation.copy_from_slice(&b[16..24]);
+    Ok((b[..8] == *MAGIC && b[8..16] == *id).then_some(u64::from_le_bytes(generation)))
 }
 
 /// What one of the two files looks like, from its size and its header, which nothing has
@@ -388,7 +428,8 @@ impl Reading {
     }
 }
 
-/// A save in progress ([`SdStore::app_data_save`]). Dropped before its end, it is a save that was cut.
+/// A save in progress ([`SdStore::app_data_save`]). Dropped before its end, it is a save that was cut,
+/// which can leave clusters taken that no file has.
 pub struct DataSave {
     name: [u8; 11],
     /// The slot of the save after this one.
@@ -400,6 +441,8 @@ pub struct DataSave {
     dir: u32,
     /// The clusters of the file, from the first, as far as they are known.
     chain: Vec<u32>,
+    /// The chain is a new one, which the directory entry does not have yet.
+    fresh: bool,
     at: SaveAt,
 }
 
@@ -419,13 +462,19 @@ enum SaveAt {
     Join {
         new: u32,
         last: u32,
+        /// Links that may still be followed: the folder may have become a loop.
+        left: u32,
     },
-    /// Zeroes the file's header.
-    Clear(Entry),
+    /// Looks whether the file's clusters are the app's own.
+    Check(Entry),
     /// Follows the file's chain.
     Follow(Entry),
     /// Makes the chain longer.
     Extend(Entry, Search),
+    /// Gives back the new clusters, from this one on: there are too few.
+    Release(Option<u32>),
+    /// Zeroes the file's header.
+    Clear(Entry),
     /// Writes sealed blocks from this one on.
     Blocks(Entry, u32),
     /// Writes the size and the header.
@@ -461,6 +510,14 @@ impl DataSave {
             .ok_or(SdError::Fs)
     }
 
+    /// What comes when the card has no room.
+    fn no_room(&self) -> SaveAt {
+        match self.chain.first() {
+            Some(&c) if self.fresh => SaveAt::Release(Some(c)),
+            _ => SaveAt::Over(SdError::Full),
+        }
+    }
+
     fn step<D: BlockDevice, R: CryptoRng>(
         &mut self,
         w: &mut Walk<'_, D>,
@@ -472,7 +529,7 @@ impl DataSave {
             SaveAt::Find(mut scan) => loop {
                 match scan.next(w)? {
                     Next::Entry(e) if e.name() == self.name && e.is_file() => {
-                        break SaveAt::Clear(e);
+                        break SaveAt::Check(e);
                     }
                     Next::Entry(e) if e.name() == self.name && e.is_dir() => {
                         return Err(SdError::Fs);
@@ -509,16 +566,27 @@ impl DataSave {
                     blk += 1;
                 }
                 if blk == g.blocks_per_cluster {
-                    SaveAt::Join { new, last }
+                    SaveAt::Join {
+                        new,
+                        last,
+                        left: FOLDER_BLOCKS_MAX,
+                    }
                 } else {
                     SaveAt::Blank { new, blk, last }
                 }
             }
-            SaveAt::Join { new, mut last } => loop {
+            SaveAt::Join {
+                new,
+                mut last,
+                mut left,
+            } => loop {
                 // The folder may have grown since.
                 match w.follow(last)? {
-                    None => break SaveAt::Join { new, last },
-                    Some(Link::Next(c)) => last = c,
+                    None => break SaveAt::Join { new, last, left },
+                    Some(Link::Next(c)) => {
+                        last = c;
+                        left = left.checked_sub(1).ok_or(SdError::Fs)?;
+                    }
                     Some(Link::End) => {
                         w.set_link(last, new)?;
                         break SaveAt::Find(DirScan::dir(self.dir, FOLDER_BLOCKS_MAX));
@@ -526,49 +594,75 @@ impl DataSave {
                     Some(Link::Free | Link::Bad) => return Err(SdError::Fs),
                 }
             },
-            SaveAt::Clear(e) => {
-                let first = e.cluster(&g);
-                if first != 0 {
-                    w.entry_block(&e)?.ok_or(SdError::Fs)?;
-                    self.chain.push(first);
-                    w.write(self.block(&g, 0)?, &[0; BLOCK])?;
+            SaveAt::Check(e) => {
+                w.entry_block(&e)?.ok_or(SdError::Fs)?;
+                let has = own_generation(w, &e, &self.save.id)?;
+                // The generation before this one is that of the file that was loaded.
+                if has.is_some_and(|n| n.checked_add(1) != Some(self.save.generation)) {
+                    self.chain.push(e.cluster(&g));
+                    self.fresh = false;
                 }
                 SaveAt::Follow(e)
             }
             SaveAt::Follow(e) => loop {
-                if self.chain.len() >= self.clusters(&g) {
-                    break SaveAt::Blocks(e, 1);
-                }
                 let Some(&last) = self.chain.last() else {
                     break SaveAt::Extend(e, Search::new(&g, *alloc_at));
                 };
+                // The last cluster that is needed is looked at too: it may be marked bad.
                 match w.follow(last)? {
                     None => break SaveAt::Follow(e),
+                    Some(Link::Next(_) | Link::End) if self.chain.len() >= self.clusters(&g) => {
+                        break SaveAt::Clear(e);
+                    }
                     // In a looped chain, one block would overwrite another.
                     Some(Link::Next(c)) if !self.chain.contains(&c) => self.chain.push(c),
                     Some(Link::End) => break SaveAt::Extend(e, Search::new(&g, *alloc_at)),
-                    Some(_) => return Err(SdError::Fs),
+                    // The chain is broken: nothing of it is used.
+                    Some(_) => {
+                        self.chain.clear();
+                        self.fresh = true;
+                    }
                 }
             },
-            SaveAt::Extend(mut e, mut s) => {
+            SaveAt::Extend(e, mut s) => {
                 w.entry_block(&e)?.ok_or(SdError::Fs)?;
                 let old = self.chain.len();
                 let want = self.clusters(&g) - old;
-                let found = w.claim(&mut s, want, &mut self.chain)?;
+                let found = w.claim(&mut s, want, &mut self.chain);
                 *alloc_at = s.at();
-                if !found {
-                    SaveAt::Extend(e, s)
-                } else {
-                    match old.checked_sub(1) {
-                        Some(last) => w.set_link(self.chain[last], self.chain[old])?,
-                        None => {
-                            // The cluster may hold an old header: zero it before the entry shows it.
-                            w.write(self.block(&g, 0)?, &[0; BLOCK])?;
-                            w.update_entry(&mut e, self.chain[0], BLOCK as u32)?;
+                match found {
+                    Err(SdError::Full) => self.no_room(),
+                    Err(e) => return Err(e),
+                    Ok(false) => SaveAt::Extend(e, s),
+                    Ok(true) => {
+                        if let Some(last) = old.checked_sub(1) {
+                            w.set_link(self.chain[last], self.chain[old])?;
+                        }
+                        if self.chain.len() < self.clusters(&g) {
+                            SaveAt::Extend(e, s)
+                        } else {
+                            SaveAt::Clear(e)
                         }
                     }
-                    SaveAt::Follow(e)
                 }
+            }
+            SaveAt::Release(mut at) => {
+                // Only clusters of this save are in the chain.
+                let mut most = self.chain.len() as u32;
+                w.free_chain(&mut at, &mut most)?;
+                match at {
+                    Some(_) => SaveAt::Release(at),
+                    None => SaveAt::Over(SdError::Full),
+                }
+            }
+            SaveAt::Clear(mut e) => {
+                w.entry_block(&e)?.ok_or(SdError::Fs)?;
+                // A new cluster may hold an old header: it is zeroed before the entry shows it.
+                w.write(self.block(&g, 0)?, &[0; BLOCK])?;
+                if self.fresh {
+                    w.update_entry(&mut e, self.chain[0], BLOCK as u32)?;
+                }
+                SaveAt::Blocks(e, 1)
             }
             SaveAt::Blocks(e, first) => {
                 w.entry_block(&e)?.ok_or(SdError::Fs)?;
@@ -617,8 +711,13 @@ pub struct DataDelete {
 #[derive(Clone, Copy, Debug)]
 enum DeleteAt {
     Look(Lookup),
-    /// Frees the clusters of a deleted file from this one on; then it looks again.
-    Free(Option<u32>, Lookup),
+    /// Frees the clusters of a deleted file, then looks again.
+    Free {
+        at: Option<u32>,
+        /// Clusters that may still be freed.
+        most: u32,
+        again: Lookup,
+    },
     Done,
     Over(SdError),
 }
@@ -648,13 +747,18 @@ impl DataDelete {
                 if !e.is_file() {
                     return Err(SdError::Fs);
                 }
+                let own = own_generation(w, &e, &look.id)?.is_some();
                 w.delete_entry(e)?;
-                let first = Some(e.cluster(w.geom())).filter(|&c| c != 0);
-                self.at = DeleteAt::Free(first, Lookup::new(look.id, look.dir));
+                let g = w.geom();
+                self.at = DeleteAt::Free {
+                    at: own.then(|| e.cluster(g)),
+                    most: (blocks_for(MAX as u32) + 1).div_ceil(g.blocks_per_cluster),
+                    again: Lookup::new(look.id, look.dir),
+                };
                 Ok(true)
             }
-            DeleteAt::Free(at, again) => {
-                w.free_chain(at)?;
+            DeleteAt::Free { at, most, again } => {
+                w.free_chain(at, most)?;
                 if at.is_none() {
                     self.at = DeleteAt::Look(*again);
                 }
@@ -729,6 +833,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             data,
             dir,
             chain: Vec::new(),
+            fresh: true,
             at: SaveAt::Find(DirScan::dir(dir, FOLDER_BLOCKS_MAX)),
         })
     }
@@ -744,7 +849,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         if let (SaveAt::Extend(..), Some(free)) = (&s.at, self.io.free)
             && free < (s.clusters(&self.io.geom) - s.chain.len()) as u64
         {
-            s.at = SaveAt::Over(SdError::Full);
+            s.at = s.no_room();
         }
         let mut alloc_at = self.io.alloc_at;
         let rng = &mut self.rng;

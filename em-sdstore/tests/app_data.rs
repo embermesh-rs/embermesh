@@ -236,6 +236,8 @@ fn ids_that_are_none_are_refused() {
 struct Script {
     tables: Vec<Vec<u8>>,
     delete: bool,
+    /// Writes a record to the journal after every step of a save.
+    journal: bool,
 }
 
 /// Runs it from what is on the card; `done` counts the parts that are complete.
@@ -245,8 +247,20 @@ fn run(card: &Card, sc: &Script, count: bool, done: &mut usize) -> Result<(), Sd
         s.usage()?;
     }
     let mut slot = load(card, &mut s)?.1.unwrap();
+    let mut n = 0;
     for t in &sc.tables {
-        slot = save(card, &mut s, slot, t)?;
+        let mut d = s.app_data_save(slot, Zeroizing::new(t.clone()))?;
+        let mut m = Meter::default();
+        slot = loop {
+            if let Some(next) = m.step(card, || s.app_data_save_step(&mut d))? {
+                break next;
+            }
+            if sc.journal {
+                s.append(&[rec(n)])?;
+                n += 1;
+                s.step()?;
+            }
+        };
         *done += 1;
     }
     if sc.delete {
@@ -294,6 +308,9 @@ fn cut_everywhere(base: &Image, sc: &Script) {
                 got == state(done) || got == state(done + 1),
                 "{ctx}: after {done} parts"
             );
+            let records = all(&mut s).unwrap();
+            let want: Vec<u64> = (0..records.len() as u64).collect();
+            assert_eq!(records, want, "{ctx}");
             // The store goes on: a save, and the free count with it.
             s.usage().unwrap();
             let t = table(5000, 0x77);
@@ -313,8 +330,29 @@ fn a_cut_at_any_write_leaves_the_old_or_the_new_table() {
     let sc = Script {
         tables: vec![table(1000, 1), table(3, 2), table(9000, 3), table(700, 4)],
         delete: true,
+        journal: false,
     };
     cut_everywhere(&saved(&[]), &sc);
+}
+
+#[test]
+fn a_cut_on_fat16_with_journal_writes_in_between_leaves_the_old_or_the_new_table() {
+    // One and four blocks in a cluster.
+    for (mib, cluster) in [(4, 512), (11, 2048)] {
+        let card = Card::new(fat_image(mib, fatfs::FatType::Fat16, cluster));
+        let (s, _) = open(&card, 1, 5, true, 0, 16).unwrap();
+        s.close().1.unwrap();
+        let img = card.image();
+        assert!(!layout(&img).fat32);
+        for journal in [false, true] {
+            let sc = Script {
+                tables: vec![table(1000, 1), table(3, 2), table(5000, 3)],
+                delete: true,
+                journal,
+            };
+            cut_everywhere(&img, &sc);
+        }
+    }
 }
 
 #[test]
@@ -336,6 +374,7 @@ fn a_cut_while_the_folder_grows_leaves_the_old_or_the_new_table() {
     let sc = Script {
         tables: vec![table(1000, 1), table(2000, 2)],
         delete: false,
+        journal: false,
     };
     let card = Card::new(img.clone());
     run(&card, &sc, true, &mut 0).unwrap();
@@ -602,11 +641,12 @@ fn a_cut_deletion_never_brings_older_data_back() {
     patch_file(&mut damaged, &ap(&two, 1), 700, &[1, 2, 3]);
     let mut no_header = two.clone();
     patch_file(&mut no_header, &ap(&two, 1), 0, &[1, 2, 3]);
-    for (img, ok) in [
-        (&two, Got::Data(new.clone())),
-        (&three, Got::Data(new)),
-        (&damaged, Got::Damaged),
-        (&no_header, Got::Damaged),
+    // Without its header, nothing says that the clusters (8, one block each) are the app's.
+    for (img, ok, leaked) in [
+        (&two, Got::Data(new.clone()), 0),
+        (&three, Got::Data(new), 0),
+        (&damaged, Got::Damaged, 0),
+        (&no_header, Got::Damaged, 8),
     ] {
         let (card, mut s) = reopen(img);
         let start = card.faults.writes.get();
@@ -614,7 +654,11 @@ fn a_cut_deletion_never_brings_older_data_back() {
         delete(&card, &mut s, APP).unwrap();
         let end = card.faults.writes.get();
         assert_eq!(s.usage().unwrap().free_bytes, free_bytes(&card.image()));
-        assert_eq!(fat_check(&card.image()), FatCheck::default());
+        let want = FatCheck {
+            leaked,
+            ..FatCheck::default()
+        };
+        assert_eq!(fat_check(&card.image()), want);
         // From the second write on: the first one takes the older file away.
         for n in start + 1..end {
             let (card, mut s) = reopen(img);
@@ -836,4 +880,355 @@ fn random_damage_never_panics_or_stretches_a_step() {
         let _ = delete(&card, &mut s, APP);
     }
     assert!(loaded > 100);
+}
+
+/// Every journal file of the image: its name, its clusters, and the blocks in them.
+type Journal = Vec<([u8; 11], Vec<u32>, Vec<[u8; 512]>)>;
+
+fn journal(img: &Image) -> Journal {
+    let mut v = vec![];
+    for f in emb_files(img) {
+        let name = f.path.as_bytes();
+        let mut raw = [b' '; 11];
+        raw[..8].copy_from_slice(&name[name.len() - 12..name.len() - 4]);
+        raw[8..].copy_from_slice(b"EMB");
+        let chain = chain_of(img, entry_cluster(img, entries(img, &raw)[0]));
+        let blocks = chain.iter().map(|&c| img.get(block_of(img, c))).collect();
+        v.push((raw, chain, blocks));
+    }
+    v
+}
+
+#[test]
+fn a_file_that_leads_into_the_journal_does_not_harm_it() {
+    let base = saved(&[table(3000, 1), table(3000, 2)]);
+    // One closed segment, one in use, and the next one prepared: that one is all zero after its
+    // first block, and so is the rest of the one in use.
+    let session = || {
+        let (card, mut s) = reopen(&base);
+        s.usage().unwrap();
+        s.append(&(0..30).map(rec).collect::<Vec<_>>()).unwrap();
+        drain(&mut s);
+        s.checkpoint().unwrap();
+        (card, s)
+    };
+    let img = session().0.image();
+    let mut targets = vec![];
+    let mut blank = 0;
+    for (_, chain, blocks) in journal(&img) {
+        for i in [0, 1, chain.len() / 2, chain.len() - 1] {
+            targets.push(chain[i]);
+            blank += usize::from(blocks[i] == [0; 512]);
+        }
+    }
+    assert!(targets.len() >= 12 && blank >= 3, "{blank}");
+    for target in targets {
+        for file in [b"SNAKE   AP0", b"SNAKE   AP1"] {
+            let (card, mut s) = session();
+            let before = journal(&card.image());
+            let e = entries(&card.image(), file)[0];
+            set_entry_cluster(&mut card.img.borrow_mut(), e, target);
+            let same = |what: &str| {
+                assert!(journal(&card.image()) == before, "{what}, {target}");
+            };
+            let (got, slot) = load(&card, &mut s).unwrap();
+            let zero = card.image().get(block_of(&img, target)) == [0; 512];
+            let want = if *file == *b"SNAKE   AP0" {
+                // The older file; its broken header may as well be a newer one.
+                [Got::Data(table(3000, 2)), Got::Older(table(3000, 2))][usize::from(!zero)].clone()
+            } else {
+                // A zero header is that of a save that was cut.
+                [Got::Data(table(3000, 1)), Got::Older(table(3000, 1))][usize::from(!zero)].clone()
+            };
+            assert!(got == want, "{target}");
+            same("load");
+            let mut slot = slot.unwrap();
+            for t in [table(20_000, 3), table(9, 4)] {
+                slot = save(&card, &mut s, slot, &t).unwrap();
+                same("save");
+                assert!(load(&card, &mut s).unwrap() == (Got::Data(t), Some(slot)));
+            }
+            let fc = fat_check(&card.image());
+            assert_eq!((fc.crosslinked, fc.short_chains), (0, 0));
+
+            // And a deletion with the damage still there.
+            let (card, mut s) = session();
+            let e = entries(&card.image(), file)[0];
+            set_entry_cluster(&mut card.img.borrow_mut(), e, target);
+            delete(&card, &mut s, APP).unwrap();
+            assert!(journal(&card.image()) == before, "delete, {target}");
+            assert_eq!(load(&card, &mut s).unwrap().0, Got::None);
+            assert_eq!(all(&mut s).unwrap(), (0..30).collect::<Vec<_>>());
+            assert_eq!(s.usage().unwrap().free_bytes, free_bytes(&card.image()));
+        }
+    }
+}
+
+#[test]
+fn a_file_that_leads_to_the_loaded_one_does_not_overwrite_it() {
+    // Both entries point to the newest file. A save that is cut must not have touched it.
+    let mut img = saved(&[table(3000, 1), table(3000, 2)]);
+    let newest = entry_cluster(&img, entries(&img, b"SNAKE   AP1")[0]);
+    let e = entries(&img, b"SNAKE   AP0")[0];
+    set_entry_cluster(&mut img, e, newest);
+    let (card, mut s) = reopen(&img);
+    let slot = load(&card, &mut s).unwrap().1.unwrap();
+    // The slot is for the other file, whichever of the two equal ones was loaded.
+    let mut steps = 0;
+    loop {
+        let (card, mut s) = reopen(&img);
+        let slot = load(&card, &mut s).unwrap().1.unwrap();
+        let mut d = s
+            .app_data_save(slot, Zeroizing::new(table(4000, 3)))
+            .unwrap();
+        let mut over = false;
+        for _ in 0..steps {
+            over = s.app_data_save_step(&mut d).unwrap().is_some();
+        }
+        let (card, mut s) = reopen(&card.image());
+        let got = load(&card, &mut s).unwrap().0;
+        if over {
+            assert!(got == Got::Data(table(4000, 3)));
+            break;
+        }
+        assert!(got == Got::Data(table(3000, 2)), "after {steps} steps");
+        steps += 1;
+    }
+    save(&card, &mut s, slot, &table(4000, 3)).unwrap();
+    assert_eq!(fat_check(&card.image()).crosslinked, 0);
+}
+
+#[test]
+fn a_deletion_frees_no_more_than_the_largest_file_takes() {
+    // A link in the middle of the file leads into something much longer.
+    for (kind, cluster, mib, most) in [
+        (fatfs::FatType::Fat32, 512, 40, 140),
+        (fatfs::FatType::Fat16, 4096, 40, 18),
+    ] {
+        let card = Card::new(fat_image(mib, kind, cluster));
+        let (mut s, _) = open(&card, 1, 5, true, 0, 16).unwrap();
+        let slot = load(&card, &mut s).unwrap().1.unwrap();
+        save(&card, &mut s, slot, &table(9000, 1)).unwrap();
+        s.close().1.unwrap();
+        let mut img = card.image();
+        let long: Vec<u32> = (3000..3500).collect();
+        put_chain(&mut img, &long, &[7; 512]);
+        // In a FAT16 image the entry has the same place.
+        let e = entries(&img, b"SNAKE   AP0")[0];
+        let first = entry_cluster(&img, e);
+        set_fat(&mut img, first, long[0]);
+        let before = free_bytes(&img);
+        let (card, mut s) = reopen(&img);
+        s.usage().unwrap();
+        delete(&card, &mut s, APP).unwrap();
+        let after = free_bytes(&card.image());
+        assert_eq!((after - before) / u64::from(cluster), most);
+        assert_eq!(s.usage().unwrap().free_bytes, after);
+        assert_eq!(load(&card, &mut s).unwrap().0, Got::None);
+    }
+}
+
+#[test]
+fn a_bad_cluster_mark_is_kept_and_its_cluster_not_written() {
+    const BAD: u32 = 0x0FFF_FFF7;
+    let fat32 = fatfs::FatType::Fat32;
+    let fat16 = fatfs::FatType::Fat16;
+    // With large clusters, the first one is all that a small table needs.
+    for (kind, cluster, mib) in [(fat32, 512, 40), (fat16, 2048, 11)] {
+        let card = Card::new(fat_image(mib, kind, cluster));
+        let (mut s, _) = open(&card, 1, 5, true, 0, 16).unwrap();
+        let mut slot = load(&card, &mut s).unwrap().1.unwrap();
+        for i in 1..3 {
+            slot = save(&card, &mut s, slot, &table(3000, i)).unwrap();
+        }
+        s.close().1.unwrap();
+        let img = card.image();
+        let mark = if kind == fat32 { BAD } else { BAD & 0xFFFF };
+        let chain = chain_of(&img, entry_cluster(&img, entries(&img, b"SNAKE   AP0")[0]));
+        assert!(chain.len() > 1);
+        for (i, &bad) in chain.iter().enumerate() {
+            let mut img = img.clone();
+            set_fat(&mut img, bad, BAD);
+            let at = block_of(&img, bad);
+            let blocks = |img: &Image| -> Vec<[u8; 512]> {
+                (at..at + cluster / 512).map(|b| img.get(b)).collect()
+            };
+            let kept = |new: &Image| {
+                assert_eq!(get_fat(new, bad), mark, "{i}");
+                assert!(blocks(new) == blocks(&img), "{i}");
+            };
+            // Into the damaged chain, with more or less of it needed.
+            for n in [9, 1000, 6000] {
+                let (card, mut s) = reopen(&img);
+                s.usage().unwrap();
+                let slot = load(&card, &mut s).unwrap().1.unwrap();
+                save(&card, &mut s, slot, &table(n, 3)).unwrap();
+                assert!(load(&card, &mut s).unwrap().0 == Got::Data(table(n, 3)));
+                kept(&card.image());
+                assert_eq!(s.usage().unwrap().free_bytes, free_bytes(&card.image()));
+            }
+
+            let (card, mut s) = reopen(&img);
+            delete(&card, &mut s, APP).unwrap();
+            kept(&card.image());
+            // What was before it is free, what was behind it stays taken.
+            for (k, &c) in chain.iter().enumerate() {
+                assert_eq!(get_fat(&card.image(), c) == 0, k < i, "{i} {k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_full_card_loses_nothing_to_saves_that_do_not_fit() {
+    for count in [false, true] {
+        let mut img = saved(&[table(2000, 1)]);
+        // 9 blocks: a table of 8 * 472 bytes fits and takes the last cluster of the volume.
+        let left = leave_free(&mut img, 9);
+        assert_eq!(left[8], layout(&img).clusters + 1);
+        let tail = fat_tail(&img);
+        let (card, mut s) = reopen(&img);
+        if count {
+            s.usage().unwrap();
+        }
+        let slot = load(&card, &mut s).unwrap().1.unwrap();
+        for _ in 0..3 {
+            let r = save(&card, &mut s, slot, &table(8 * 472 + 1, 3));
+            assert_eq!(r, Err(SdError::Full));
+            assert_eq!(Pc::mount(&card.image()).free_clusters(), 9);
+            assert!(load(&card, &mut s).unwrap().0 == Got::Data(table(2000, 1)));
+        }
+        let t = table(8 * 472, 4);
+        let slot = save(&card, &mut s, slot, &t).unwrap();
+        assert_eq!(Pc::mount(&card.image()).free_clusters(), 0);
+        // Now everything that needs a cluster is refused, here and in embedded-sdmmc.
+        let r = save(&card, &mut s, slot, &table(9000, 5));
+        assert_eq!(r, Err(SdError::Full));
+        assert!(s.put_snapshot(SnapKind::Contacts, &table(1500, 1)).is_err());
+        assert!(load(&card, &mut s).unwrap().0 == Got::Data(t));
+        assert_eq!(s.usage().unwrap().free_bytes, 0);
+        let img = card.image();
+        assert!(fat_tail(&img) == tail, "no entry past the end is used");
+        assert_eq!(fat_check(&img).crosslinked, 0);
+    }
+}
+
+#[test]
+fn saves_and_deletions_during_the_free_space_count_keep_it_right() {
+    for (kind, cluster, mib) in [
+        (fatfs::FatType::Fat32, 512, 40),
+        (fatfs::FatType::Fat16, 2048, 40),
+    ] {
+        let card = Card::new(fat_image(mib, kind, cluster));
+        let (mut s, _) = open(&card, 1, 5, true, 0, 16).unwrap();
+        // Before the count, in the middle of it, near its end, and after it.
+        for skip in [0u32, 1, 7, 38, 300, 1000] {
+            let mut slot = load(&card, &mut s).unwrap().1.unwrap();
+            for (i, n) in [900, 20_000, 30].into_iter().enumerate() {
+                let _ = s.usage_step(skip).unwrap();
+                let t = table(n, i as u8);
+                let mut d = s.app_data_save(slot, Zeroizing::new(t)).unwrap();
+                slot = loop {
+                    if let Some(next) = s.app_data_save_step(&mut d).unwrap() {
+                        break next;
+                    }
+                    let _ = s.usage_step(1).unwrap();
+                };
+            }
+            let mut d = s.app_data_delete(APP).unwrap();
+            while s.app_data_delete_step(&mut d).unwrap() {
+                let _ = s.usage_step(1).unwrap();
+            }
+            while !s.usage_step(50).unwrap() {}
+            let got = s.usage().unwrap().free_bytes;
+            assert_eq!(got, free_bytes(&card.image()), "{kind:?} {skip}");
+        }
+    }
+}
+
+#[test]
+fn fat_copies_are_written_as_the_library_does() {
+    for (kind, cluster, mib) in [
+        (fatfs::FatType::Fat32, 512, 40),
+        (fatfs::FatType::Fat16, 2048, 40),
+    ] {
+        for fats in 1..=3u8 {
+            let mut blank = fat_image_with(mib, kind, cluster, fats.min(2));
+            if fats == 3 {
+                add_third_fat(&mut blank);
+            }
+            let copy = |img: &Image, i: u32| -> Vec<[u8; 512]> {
+                let l = layout(img);
+                let from = l.fat_start + i * l.fat_size;
+                (from..from + l.fat_size).map(|b| img.get(b)).collect()
+            };
+            let card = Card::new(blank.clone());
+            let (mut s, _) = open(&card, 1, 5, true, 0, 16).unwrap();
+            let mut slot = load(&card, &mut s).unwrap().1.unwrap();
+            for (i, n) in [9000, 100, 30_000].into_iter().enumerate() {
+                slot = save(&card, &mut s, slot, &table(n, i as u8)).unwrap();
+                s.append(&(0..20).map(rec).collect::<Vec<_>>()).unwrap();
+                s.put_snapshot(SnapKind::Contacts, &table(3000, i as u8))
+                    .unwrap();
+                drain(&mut s);
+            }
+            let check = |img: &Image| {
+                let first = copy(img, 0);
+                assert!(first != copy(&blank, 0));
+                if fats == 2 {
+                    assert!(copy(img, 1) == first, "{kind:?}");
+                }
+                // Of three, embedded-sdmmc and this crate write only the first.
+                if fats == 3 {
+                    assert!(copy(img, 1) == copy(&blank, 1), "{kind:?}");
+                    assert!(copy(img, 2) == copy(&blank, 2), "{kind:?}");
+                }
+            };
+            check(&card.image());
+            assert!(load(&card, &mut s).unwrap().0 == Got::Data(table(30_000, 2)));
+            delete(&card, &mut s, APP).unwrap();
+            check(&card.image());
+            assert_eq!(s.usage().unwrap().free_bytes, free_bytes(&card.image()));
+            s.close().1.unwrap();
+            assert_eq!(fat_check(&card.image()), FatCheck::default());
+        }
+    }
+}
+
+#[test]
+fn a_folder_that_becomes_a_loop_during_a_save_ends_it() {
+    // No free entry in the folder, so the save makes it larger.
+    let mut img = saved(&[]);
+    let mut raw = [b' '; 11];
+    raw[..8].copy_from_slice(folder_name(&img).as_bytes());
+    let folder = entry_cluster(&img, entries(&img, &raw)[0]);
+    let blk = block_of(&img, folder);
+    let mut b = img.get(blk);
+    for (i, e) in b.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        if matches!(e[0], 0 | 0xE5) {
+            *e = raw_entry(&[b'A' + i as u8; 11], 0x20, 0, 0);
+        }
+    }
+    img.put(blk, &b);
+    for before in 0..5 {
+        let (card, mut s) = reopen(&img);
+        let slot = load(&card, &mut s).unwrap().1.unwrap();
+        let mut d = s.app_data_save(slot, Zeroizing::new(table(9, 1))).unwrap();
+        for _ in 0..before {
+            assert!(s.app_data_save_step(&mut d).unwrap().is_none());
+        }
+        let now = get_fat(&card.image(), folder);
+        let grown = now < 0x0FFF_FFF8;
+        if !grown {
+            set_fat(&mut card.img.borrow_mut(), folder, folder);
+        }
+        let mut m = Meter::default();
+        let r = loop {
+            match m.step(&card, || s.app_data_save_step(&mut d)) {
+                Ok(None) => {}
+                r => break r.map(drop),
+            }
+        };
+        assert_eq!(r, if grown { Ok(()) } else { Err(SdError::Fs) }, "{before}");
+    }
 }

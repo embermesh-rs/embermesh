@@ -446,12 +446,19 @@ impl<'a, D: BlockDevice> Walk<'a, D> {
     }
 
     /// Frees the chain from `*at` on, as far as the step's budget goes; `None` in `*at` at its end.
-    /// A chain that runs into a free cluster (a looped one does) ends there.
-    pub(crate) fn free_chain(&mut self, at: &mut Option<u32>) -> Result<(), SdError> {
+    /// A chain that runs into a free cluster (a looped one does), a bad one or one with a link out
+    /// of the volume ends before it: that one is not changed. `most` counts down the clusters that
+    /// may still be freed; what the chain has after them stays taken.
+    pub(crate) fn free_chain(
+        &mut self,
+        at: &mut Option<u32>,
+        most: &mut u32,
+    ) -> Result<(), SdError> {
         let g = self.g;
         let mut dirty: Option<u32> = None;
         while let Some(c) = *at {
-            let Some((blk, pos)) = self.locate(c) else {
+            let place = self.locate(c).filter(|_| *most > 0);
+            let Some((blk, pos)) = place else {
                 *at = None;
                 break;
             };
@@ -465,13 +472,14 @@ impl<'a, D: BlockDevice> Walk<'a, D> {
             }
             let b = self.load_fat(blk)?;
             let link = g.link(g.get(b, pos));
-            if link == Link::Free {
+            if matches!(link, Link::Free | Link::Bad) {
                 *at = None;
                 break;
             }
             g.set(b, pos, 0);
             dirty = Some(blk);
             self.freed += 1;
+            *most -= 1;
             *at = match link {
                 Link::Next(n) => Some(n),
                 _ => None,
