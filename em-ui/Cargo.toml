@@ -26,7 +26,7 @@ fontdue = { version = "=0.9.5", optional = true }
 png = { version = "0.17", optional = true }
 # Feature `apps`: ids, permissions and failures of the apps on the card.
 em-appkit = { path = "../em-appkit", optional = true }
-# Runs the simulator's sample app.
+# Runs the apps in the simulator.
 em-lua = { path = "../em-lua", optional = true }
 # The web-upload address as a QR code: Nayuki's encoder, no_std, no allocation, no unsafe (MIT).
 qrcodegen-no-heap = "1.8.1"
@@ -50,6 +50,10 @@ required-features = ["logogen"]
 
 [[example]]
 name = "render_all"
+required-features = ["sim"]
+
+[[example]]
+name = "run_app"
 required-features = ["sim"]
 
 [lints]

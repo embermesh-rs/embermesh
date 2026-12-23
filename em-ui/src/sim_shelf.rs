@@ -50,6 +50,8 @@ pub struct SimShelf {
     pub forced: Option<Opening>,
     /// Apps started, oldest first.
     pub started: Vec<(AppId, Perms)>,
+    /// The last one of them, until [`SimShelf::take_start`].
+    start: Option<(Package, Perms)>,
     /// Commands received, oldest first (also those that were refused).
     pub cmds: Vec<AppCmd>,
     /// Outcomes waiting for the UI.
@@ -115,6 +117,7 @@ impl SimShelf {
             busy: false,
             forced: None,
             started: Vec::new(),
+            start: None,
             cmds: Vec::new(),
             results: VecDeque::new(),
             rev: 1,
@@ -141,7 +144,8 @@ impl SimShelf {
         self.put(app_id(id), Folder::Broken(why));
     }
 
-    fn put(&mut self, id: AppId, f: Folder) {
+    /// Adds (or replaces) the folder of the app `id`.
+    pub fn put(&mut self, id: AppId, f: Folder) {
         self.folders.retain(|(i, _)| *i != id);
         self.folders.push((id, f));
         self.rev += 1;
@@ -209,6 +213,11 @@ impl SimShelf {
         }
     }
 
+    /// The app that is to run now, once, with what the owner allowed.
+    pub fn take_start(&mut self) -> Option<(Package, Perms)> {
+        self.start.take()
+    }
+
     /// Answers what was held back.
     pub fn release(&mut self) {
         let was = core::mem::replace(&mut self.hold, false);
@@ -261,6 +270,7 @@ impl SimShelf {
                         }
                     }
                     self.started.push((id, perms));
+                    self.start = Some((pkg, perms));
                     break;
                 }
                 ShelfOut::Nothing => break,

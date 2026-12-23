@@ -1,5 +1,6 @@
-//! A sample Lua app in the simulator: run with the real interpreter, drawn with the UI's font as
-//! on the device.
+//! Lua apps in the simulator: run with the real interpreter, drawn with the UI's font as on the
+//! device. [`play`] runs one source without anything around it, `device` an app's folder with
+//! all that the firmware does for it.
 
 use std::string::{String, ToString};
 use std::sync::Arc;
@@ -11,6 +12,13 @@ use em_lua::std_run::{Options, Script, run};
 use em_lua::vm::{End, Source, StopFlag};
 
 use crate::app::app_page::draw_app_text;
+
+#[cfg(feature = "apps")]
+pub mod card;
+#[cfg(feature = "apps")]
+pub mod device;
+#[cfg(all(test, feature = "apps"))]
+mod tests;
 
 /// The sample app's source.
 pub const SAMPLE: &str = include_str!("bouncer.lua");
