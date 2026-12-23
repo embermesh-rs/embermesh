@@ -601,13 +601,13 @@ fn init_sequence() {
     assert_eq!(u16::from_be_bytes([irq[3], irq[4]]), DIO1_MASK);
     assert_eq!(DIO1_MASK & (IRQ_PREAMBLE_DETECTED | IRQ_HEADER_ERR), 0);
     assert_eq!(fk.reg(REG_OCP), OCP_SX1262);
-    // Retention list: three entries, 0x08AC, 0x0889 then 0x08B5 (SX1262 only).
-    assert_eq!(fk.reg(REG_RETENTION_LIST), 3);
+    // Retention list, full: 0x08AC, 0x0889, 0x08B5 (SX1262 only) and OCP.
+    assert_eq!(fk.reg(REG_RETENTION_LIST), 4);
     assert_eq!(
-        (1..=6)
+        (1..=8)
             .map(|i| fk.reg(REG_RETENTION_LIST + i))
             .collect::<Vec<_>>(),
-        [0x08, 0xAC, 0x08, 0x89, 0x08, 0xB5]
+        [0x08, 0xAC, 0x08, 0x89, 0x08, 0xB5, 0x08, 0xE7]
     );
 }
 
@@ -618,7 +618,7 @@ fn init_is_idempotent_on_retention_list() {
     block_on(d.probe()).unwrap();
     block_on(d.init(&HW)).unwrap();
     block_on(d.init(&HW)).unwrap();
-    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 3);
+    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 4);
 }
 
 #[test]
@@ -628,7 +628,7 @@ fn retention_list_corrupt_count_is_reset() {
     let mut d = dut(&f);
     block_on(d.probe()).unwrap();
     block_on(d.init(&HW)).unwrap();
-    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 3);
+    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 4);
 }
 
 /// The 0x08B5 accesses in the SPI log, in order: `true` for a write.
@@ -708,7 +708,7 @@ fn other_chips_leave_the_strong_signal_register_alone() {
     block_on(d.agc_reset()).unwrap();
     let fk = f.borrow();
     assert!(strong_signal_accesses(&fk).is_empty());
-    assert_eq!(fk.reg(REG_RETENTION_LIST), 2);
+    assert_eq!(fk.reg(REG_RETENTION_LIST), 3);
 }
 
 #[test]
@@ -1487,7 +1487,7 @@ fn dc_start_sequence() {
     assert!(!ops.contains(&SET_RX), "no continuous SetRx");
     assert_eq!(d.mode(), Mode::Rx);
     // The retention list installed by init keeps the RX gain across the cycle's sleeps.
-    assert_eq!(fk.reg(REG_RETENTION_LIST), 3);
+    assert_eq!(fk.reg(REG_RETENTION_LIST), 4);
     assert_eq!(
         [
             fk.reg(REG_RETENTION_LIST + 1),

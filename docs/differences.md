@@ -69,16 +69,17 @@ illegal where you are, so it listens but does not transmit.
   per `probe.interval`, so that takes up to about 40 s at the default of 15 s and up to about 520 s
   at 255 s. Three radio events in a row without a cause to read have the chip checked at each
   further one, which is faster. Three calibration channel checks in a row that do not finish, or
-  three failed starts of receive, count as well. New settings that reach a chip in doubt also begin
-  with a reset. The node then resets the chip and sets it up again. If that fails it tries again
-  after 250 ms, and the pause doubles up to 32 s, for as long as it takes. Until the chip works,
-  nothing is sent and `get radio.active` shows `settings not applied`. Afterwards it shows
-  `restarts=<n> (<reason>)`, and the repeater, room server, sensor and companion set the error flag
-  for a radio that is not receiving. A chip that does not answer at boot is retried the same way. A
-  reset does not cure every chip: one that the supply dip left locked up needs its power removed,
-  and until then the node keeps trying. When settings are applied to an SX126x, the register is read
-  back, so a silent chip no longer counts as configured. ZephCore does not check its radio chip this
-  way.
+  three failed starts of receive, count as well. New settings begin with a reset if the last check
+  failed and a second one fails too. The node then resets the chip and sets it up again. If that
+  fails it tries again after 250 ms, and the pause doubles up to 32 s, for as long as it takes.
+  Until the chip works, nothing is sent and `get radio.active` shows `settings not applied`.
+  Afterwards it shows `restarts=<n> (<reason>)`, and the repeater, room server, sensor and companion
+  set the error flag for a radio that is not receiving. A chip that does not answer at boot is
+  retried the same way. A reset does not cure every chip: one that the supply dip left locked up
+  needs its power removed, and until then the node keeps trying. When settings are applied to an
+  SX126x, the register is read back, so a silent chip no longer counts as configured. The register
+  (the PA's current limit) is also on the list of those the chip keeps while it sleeps, which
+  ZephCore's is not. ZephCore does not check its radio chip this way.
 - A KISS modem has no stored preset. The host must send `SET_RADIO` after every boot, or `DATA`
   frames get `TX_DONE 0`.
 

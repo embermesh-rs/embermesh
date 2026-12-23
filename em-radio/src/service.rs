@@ -1193,7 +1193,10 @@ impl<C: LoRaChip> RadioService<C> {
         self.retry_at = None;
         self.leave_rx();
         // A chip in doubt may have been reset: configured without a bring-up it would pass the next
-        // check, but run without what only `init` sets.
+        // check, but run without what only `init` sets. One failed check can be a glitch: ask again.
+        if self.misses.doubt.is_some() && self.fault.is_none() && !self.reset {
+            self.check_chip().await;
+        }
         let doubt = self.misses.doubt.take();
         if let Some(why) = self.fault.take().or(doubt)
             && !self.reset

@@ -534,13 +534,18 @@ where
     }
 
     /// Reads registers that are written back changed: an error unless the chip answered, so that
-    /// the zeros or ones of a silent bus never end up in a register.
+    /// the zeros or ones of a silent bus never end up in a register. One bad answer can be a
+    /// glitch: the read is repeated once.
     async fn read_answered(&mut self, addr: u16, out: &mut [u8]) -> Res<(), SPI::Error> {
-        let status = self.read_registers_unchecked(addr, out).await?;
-        if tables::is_valid_chip_mode(tables::status_chip_mode(status)) {
-            Ok(())
-        } else {
-            Err(Error::NoAnswer(status))
+        let mut again = true;
+        loop {
+            let status = self.read_registers_unchecked(addr, out).await?;
+            if tables::is_valid_chip_mode(tables::status_chip_mode(status)) {
+                return Ok(());
+            }
+            if !core::mem::take(&mut again) {
+                return Err(Error::NoAnswer(status));
+            }
         }
     }
 
@@ -838,7 +843,9 @@ where
             self.retain_register(REG_RX_STRONG_SIGNAL).await?;
             self.apply_rx_strong_signal_fix().await?;
         }
-        Ok(())
+        // The last free slot. ZephCore says the chip keeps OCP across warm sleep by itself; were that
+        // wrong, `check` would take every duty-cycled chip for a reset one.
+        self.retain_register(REG_OCP).await
     }
 
     /// SX1262 receive fix for strong nearby signals: set bit 0 of the undocumented register
@@ -896,11 +903,25 @@ where
             .await
     }
 
-    /// SetPaConfig does not update OCP; the HP PA needs 140 mA. Not written by `configure`, whose
-    /// readback of it would else hide that the chip was reset since `init`.
+    /// The HP PA needs 140 mA. Written after SetPaConfig, which may put OCP to a default of its
+    /// own: RadioLib saves and restores OCP around that command, while ZephCore says it leaves OCP
+    /// alone. Not written by `configure`, where it would hide that the chip was reset since `init`.
     async fn write_ocp(&mut self, kind: LoraChipKind) -> Res<(), SPI::Error> {
         self.write_register(REG_OCP, tables::pa_setting(kind, 0).ocp)
             .await
+    }
+
+    /// An error unless OCP is as `init` left it: a chip reset since then has lost its TCXO, RF
+    /// switch and IRQ routing too. A wrong value is read once more before it counts.
+    async fn verify_ocp(&mut self, kind: LoraChipKind) -> Res<(), SPI::Error> {
+        let mut ocp = [0u8; 1];
+        for _ in 0..2 {
+            self.read_answered(REG_OCP, &mut ocp).await?;
+            if ocp[0] == tables::pa_setting(kind, 0).ocp {
+                return Ok(());
+            }
+        }
+        Err(Error::SettingsLost(ocp[0]))
     }
 
     async fn set_packet_params(&mut self, preamble: u16, len: u8) -> Res<(), SPI::Error> {
@@ -1161,17 +1182,13 @@ where
         self.set_packet_params(cfg.preamble_len, 0xFF).await?;
         // DS §15.4: with standard IQ, bit 2 of 0x0736 must be set.
         self.update_register(REG_IQ_POLARITY, 0, 0x04).await?;
+        // Every write succeeds on a silent bus and on a reset chip too: only a readback tells. Before
+        // SetPaConfig, which may set OCP and so hide an earlier reset, and at the end.
+        self.verify_ocp(info.kind).await?;
         self.apply_pa(info.kind, cfg.tx_power_dbm).await?;
         self.write_rx_gain().await?;
         self.apply_rx_strong_signal_fix().await?;
-        // Every write above succeeds on a silent bus too: only an answer proves the chip took them.
-        // OCP is as `init` left it unless the chip was reset since, at any point: then the TCXO, the
-        // RF switch and the IRQ routing are gone too.
-        let mut ocp = [0u8; 1];
-        self.read_answered(REG_OCP, &mut ocp).await?;
-        if ocp[0] != tables::pa_setting(info.kind, 0).ocp {
-            return Err(Error::SettingsLost(ocp[0]));
-        }
+        self.verify_ocp(info.kind).await?;
         self.cfg = Some(*cfg);
         Ok(())
     }
