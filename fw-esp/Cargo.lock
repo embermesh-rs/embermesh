@@ -997,6 +997,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "em-appkit"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.4",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "em-lua"
 version = "0.1.0"
 dependencies = [
@@ -1034,6 +1043,7 @@ dependencies = [
 name = "em-ui"
 version = "0.1.0"
 dependencies = [
+ "em-appkit",
  "embedded-graphics-core",
  "heapless 0.9.4",
  "qrcodegen-no-heap",
@@ -2055,6 +2065,7 @@ dependencies = [
  "ed25519-dalek",
  "em-age",
  "em-app",
+ "em-appkit",
  "em-lua",
  "em-radio",
  "em-sdstore",

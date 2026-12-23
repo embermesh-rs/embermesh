@@ -773,7 +773,9 @@ impl RadioControl {
     /// [`TxStartError::Blocked`] and counts it in [`tx_blocked`](Self::tx_blocked); receive is
     /// unaffected. The gate starts closed.
     pub fn set_tx_open(&self, open: bool) {
-        self.shared.tx_open.store(open, Ordering::Release);
+        self.shared
+            .tx_open
+            .store(open && !crate::TX_LOCKED, Ordering::Release);
     }
 
     /// Whether the transmit gate is open.
@@ -1143,6 +1145,23 @@ mod tests {
         assert_eq!(p.shared.take_requests(), Request::empty());
         assert_eq!(p.start_send_raw(&[4]), Ok(()));
         assert_eq!(ctl.tx_blocked(), 2);
+    }
+
+    #[cfg(feature = "tx-lock")]
+    #[test]
+    fn a_locked_gate_never_opens() {
+        let shared: &'static RadioShared = Box::leak(Box::new(RadioShared::new(
+            &NO_WAKE,
+            Box::leak(Box::default()),
+        )));
+        shared.ready.store(true, Ordering::Release);
+        let mut p = RadioPort::new(shared);
+        let ctl = p.control();
+        ctl.set_tx_open(true);
+        assert!(!ctl.tx_open());
+        assert_eq!(p.start_send_raw(&[1]), Err(TxStartError::Blocked));
+        assert_eq!(ctl.tx_blocked(), 1);
+        assert_eq!(p.shared.take_requests(), Request::empty());
     }
 
     #[test]

@@ -15,6 +15,8 @@ pub struct Meter {
     total: u64,
     /// When the stretch began that is not over yet.
     since: Option<u64>,
+    /// The longest stretch that is over.
+    longest: u64,
 }
 
 impl Meter {
@@ -23,6 +25,7 @@ impl Meter {
         Self {
             total: 0,
             since: None,
+            longest: 0,
         }
     }
 
@@ -33,8 +36,15 @@ impl Meter {
 
     /// The thread has none and will sleep.
     pub fn end(&mut self, now: u64) {
+        let before = self.total;
         self.total = self.busy(now);
+        self.longest = self.longest.max(self.total - before);
         self.since = None;
+    }
+
+    /// The longest stretch that ended since the last call.
+    pub fn take_longest(&mut self) -> u64 {
+        core::mem::take(&mut self.longest)
     }
 
     /// The time it was busy until now, with the stretch that is not over.
@@ -97,6 +107,7 @@ mod tests {
         m.end(20 * S);
         m.end(21 * S);
         assert_eq!(m.busy(30 * S), 18 * S);
+        assert_eq!((m.take_longest(), m.take_longest()), (15 * S, 0));
         // One second before the work, four after it.
         assert!(!t.overdue(&m, 24 * S));
         assert!(t.overdue(&m, 24 * S + 1));

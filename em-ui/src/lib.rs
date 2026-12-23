@@ -34,17 +34,25 @@ mod polish_tests;
 pub mod presets;
 pub mod qr;
 pub mod screens;
+#[cfg(all(test, feature = "apps"))]
+mod sendpage_tests;
 pub mod setting;
 #[cfg(test)]
 mod settings_tests;
 #[cfg(test)]
 mod shade_tests;
+#[cfg(all(test, feature = "apps"))]
+mod shelf_tests;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim_app;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim_fw;
+#[cfg(all(feature = "apps", any(test, feature = "sim")))]
+pub mod sim_send;
+#[cfg(all(feature = "apps", any(test, feature = "sim")))]
+pub mod sim_shelf;
 #[cfg(test)]
 mod storage_tests;
 #[cfg(test)]

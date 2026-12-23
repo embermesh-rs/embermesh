@@ -8,7 +8,9 @@
 //!     HEADER, HEADER.BAK  132-byte plaintext header with the wrapped DEK (identical copies)
 //!     MANIFA.BIN, MANIFB.BIN  sealed manifests, written alternately
 //!     <8 hex>.EMB         journal segments and snapshots
+//!     <ID>.AP0, <ID>.AP1  what the Lua app <ID> has saved (module [`app_data`])
 //! BACKUPS/BACKUPnn.AGE    backups (age files the caller encrypts)
+//! APPS/<ID>/              Lua apps, plain files the user puts there (module [`apps`])
 //! ```
 //!
 //! Every `.EMB` file is 512-byte blocks: block 0 is a plaintext header
@@ -39,6 +41,8 @@
 
 extern crate alloc;
 
+pub mod app_data;
+pub mod apps;
 mod crypto;
 mod export;
 mod fat;
@@ -50,6 +54,7 @@ mod record;
 pub mod sdspi;
 mod small_sort;
 mod store;
+mod walk;
 
 pub use export::{CHANNEL_ENTRY_LEN, CONTACT_RECORD_LEN, Export, ExportMeta};
 pub use passphrase::{

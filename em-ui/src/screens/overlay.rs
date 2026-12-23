@@ -99,6 +99,10 @@ pub enum Sheet {
         msg: Box<Message>,
         /// Highlighted button.
         sel: usize,
+        /// For a failed message that an app on the card proposed: the name its conversation has
+        /// now.
+        #[cfg(feature = "apps")]
+        to: Option<Name>,
     },
     /// Read-only details of a contact.
     Contact {
@@ -116,6 +120,14 @@ pub enum Sheet {
     Confirm {
         /// The change.
         change: Change,
+        /// Highlighted button.
+        sel: usize,
+    },
+    /// A question or a word about apps of the card.
+    #[cfg(feature = "apps")]
+    Card {
+        /// Which one.
+        dialog: Box<crate::screens::card_apps::CardDialog>,
         /// Highlighted button.
         sel: usize,
     },
@@ -152,6 +164,8 @@ pub enum DialogKind {
     RebuiltRollback,
     /// The card stopped answering.
     Lost,
+    /// The card takes no writes.
+    NotWritable,
     /// The card cannot be used.
     Unreadable(NotReadable),
     /// Delete the folders of other identities?
@@ -168,7 +182,9 @@ impl DialogKind {
         match self {
             DialogKind::FirstUse => &["Use this card", "Not now"],
             DialogKind::Rollback | DialogKind::RebuiltRollback => &["Use anyway", "Not now"],
-            DialogKind::Lost | DialogKind::Unreadable(_) => &["Open Storage", "Close"],
+            DialogKind::Lost | DialogKind::NotWritable | DialogKind::Unreadable(_) => {
+                &["Open Storage", "Close"]
+            }
             DialogKind::DeleteOld { .. } => &["Delete", "Cancel"],
             DialogKind::AbortBackup => &["Delete backup", "Keep backup", "Show words"],
         }
@@ -182,6 +198,7 @@ impl DialogKind {
             | DialogKind::RebuiltRollback
             | DialogKind::DeleteOld { .. }
             | DialogKind::Lost
+            | DialogKind::NotWritable
             | DialogKind::Unreadable(_) => 1,
             DialogKind::AbortBackup => 2,
         }
@@ -191,7 +208,9 @@ impl DialogKind {
         match (self, i) {
             (DialogKind::FirstUse, 0) => Action::UseCard,
             (DialogKind::Rollback | DialogKind::RebuiltRollback, 0) => Action::AcceptRollback,
-            (DialogKind::Lost | DialogKind::Unreadable(_), 0) => Action::OpenStorage,
+            (DialogKind::Lost | DialogKind::NotWritable | DialogKind::Unreadable(_), 0) => {
+                Action::OpenStorage
+            }
             (DialogKind::DeleteOld { .. }, 0) => Action::DeleteOldData,
             (DialogKind::AbortBackup, 0) => Action::DeleteBackup,
             (DialogKind::AbortBackup, 1) => Action::KeepBackup,
@@ -204,6 +223,7 @@ impl DialogKind {
             DialogKind::FirstUse => "Use this card?",
             DialogKind::Rollback | DialogKind::RebuiltRollback => "Older card",
             DialogKind::Lost => "Card lost",
+            DialogKind::NotWritable => "Card not writable",
             DialogKind::Unreadable(_) => "Card not usable",
             DialogKind::DeleteOld { .. } => "Delete old data?",
             DialogKind::AbortBackup => "Cancel backup?",
@@ -224,6 +244,10 @@ impl DialogKind {
             DialogKind::Lost => {
                 "The card was removed or stopped answering. New messages stay in memory only \
                  until it is back."
+            }
+            DialogKind::NotWritable => {
+                "New messages stay in memory only. Check the lock switch if the card is in an \
+                 adapter, or try another card."
             }
             DialogKind::Unreadable(NotReadable::NotFat) => {
                 "This card is not FAT32. Cards over 32 GB need a FAT32 tool to format them."
@@ -282,6 +306,9 @@ pub enum Action {
     AskYes,
     /// Nothing: the sheet stays as it is.
     Keep,
+    /// Button `i` of a [`Sheet::Card`].
+    #[cfg(feature = "apps")]
+    Card(usize),
 }
 
 struct Button {
@@ -299,6 +326,26 @@ impl Button {
         }
         Self { label: l }
     }
+}
+
+/// The words of the Status line of an own message: how far it got, and how it travelled.
+pub(crate) fn status_words(msg: &Message) -> HString<40> {
+    let mut st = fmt!(40, "");
+    if let Some(dv) = msg.delivery {
+        let _ = st.push_str(delivery_word(dv));
+    }
+    if msg.sent_as_flood {
+        let _ = st.push_str(", as flood");
+    }
+    if msg.via_app {
+        let _ = st.push_str(", phone");
+    }
+    // An app on the card proposed it, and the owner confirmed it on this page.
+    #[cfg(feature = "apps")]
+    if msg.by_card_app {
+        let _ = st.push_str(", app");
+    }
+    st
 }
 
 struct View {
@@ -498,8 +545,19 @@ pub(crate) fn detail_body(msg: &Message, detail: Option<&MsgDetail>) -> HString<
 /// Whether an action on `msg` that sends it again must ask first: it was delivered, or a
 /// repeater was heard carrying it.
 pub(crate) fn needs_ask(msg: &Message, detail: Option<&MsgDetail>) -> bool {
+    #[cfg(feature = "apps")]
+    if is_failed_app_msg(msg) {
+        return true;
+    }
     matches!(msg.delivery, Some(Delivery::Acked | Delivery::Repeated))
         || detail.is_some_and(|d| !d.repeats.is_empty())
+}
+
+/// Whether `msg` was proposed by an app on the card and failed. Its contact or channel may be
+/// another one now than the owner confirmed, so sending it again asks first and names who it is.
+#[cfg(feature = "apps")]
+pub(crate) fn is_failed_app_msg(msg: &Message) -> bool {
+    msg.by_card_app && msg.delivery == Some(Delivery::Failed)
 }
 
 /// The buttons of a message sheet page with what each does.
@@ -586,6 +644,24 @@ fn ask_texts(kind: AskKind) -> (&'static str, &'static str, &'static str) {
     }
 }
 
+/// [`ask_texts`] for a message with [`is_failed_app_msg`].
+#[cfg(feature = "apps")]
+fn app_ask_texts(kind: AskKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        AskKind::Resend => (
+            "Send it again?",
+            "An app wrote it and it failed. It goes out only if this is still who you confirmed.",
+            "Send again",
+        ),
+        AskKind::SendNew => (
+            "Send as new?",
+            "An app wrote it and it failed. This may not be who you confirmed then.",
+            "Send as new",
+        ),
+        AskKind::Trace => ask_texts(kind),
+    }
+}
+
 impl Sheet {
     /// Whether a message sheet offers Retry.
     pub fn can_retry(m: &Message) -> bool {
@@ -600,6 +676,8 @@ impl Sheet {
             | Sheet::Ask { sel, .. }
             | Sheet::Dialog { sel, .. }
             | Sheet::Confirm { sel, .. } => *sel,
+            #[cfg(feature = "apps")]
+            Sheet::Card { sel, .. } => *sel,
             Sheet::Contact { .. } => 0,
         }
     }
@@ -613,6 +691,10 @@ impl Sheet {
             | Sheet::Ask { sel, .. }
             | Sheet::Dialog { sel, .. }
             | Sheet::Confirm { sel, .. } => {
+                *sel = sel.saturating_add_signed(d).min(n.saturating_sub(1));
+            }
+            #[cfg(feature = "apps")]
+            Sheet::Card { sel, .. } => {
                 *sel = sel.saturating_add_signed(d).min(n.saturating_sub(1));
             }
             Sheet::Contact { .. } => {}
@@ -629,6 +711,8 @@ impl Sheet {
             Sheet::Contact { .. } => 1,
             Sheet::Dialog { kind, .. } => kind.buttons().len(),
             Sheet::Confirm { change, .. } => change.buttons().len(),
+            #[cfg(feature = "apps")]
+            Sheet::Card { dialog, .. } => dialog.buttons().len(),
         }
     }
 
@@ -655,6 +739,8 @@ impl Sheet {
             Sheet::Dialog { kind, sel } => kind.action(*sel),
             Sheet::Confirm { sel: 0, .. } => Action::Confirm,
             Sheet::Confirm { .. } => Action::Close,
+            #[cfg(feature = "apps")]
+            Sheet::Card { sel, .. } => Action::Card(*sel),
         }
     }
 
@@ -694,16 +780,7 @@ impl Sheet {
                 if *page == MsgPage::Info {
                     lines.push(("Time", fmt!(40, "{}", format::date_time(msg.time, *tz))));
                     if msg.outgoing {
-                        let mut st = fmt!(40, "");
-                        if let Some(dv) = msg.delivery {
-                            let _ = st.push_str(delivery_word(dv));
-                        }
-                        if msg.sent_as_flood {
-                            let _ = st.push_str(", as flood");
-                        }
-                        if msg.via_app {
-                            let _ = st.push_str(", phone");
-                        }
+                        let st = status_words(msg);
                         lines.push(("Status", st));
                     } else {
                         let route = match msg.route {
@@ -758,9 +835,25 @@ impl Sheet {
                     accent: theme::CHATS,
                 }
             }
-            Sheet::Ask { kind, msg, sel } => {
+            Sheet::Ask {
+                kind,
+                msg,
+                sel,
+                #[cfg(feature = "apps")]
+                to,
+            } => {
+                #[cfg(not(feature = "apps"))]
                 let (title, body, yes) = ask_texts(*kind);
+                #[cfg(feature = "apps")]
+                let (title, body, yes) = match to {
+                    Some(_) => app_ask_texts(*kind),
+                    None => ask_texts(*kind),
+                };
                 let mut lines = Vec::new();
+                #[cfg(feature = "apps")]
+                if let Some(to) = to {
+                    lines.push(("To", fmt!(40, "{to}")));
+                }
                 if *kind == AskKind::Trace {
                     lines.push(("To", fmt!(40, "{}", msg.sender)));
                 }
@@ -826,7 +919,9 @@ impl Sheet {
                     sel: *sel,
                     accent: match kind {
                         DialogKind::AbortBackup | DialogKind::DeleteOld { .. } => theme::ERROR,
-                        DialogKind::Lost | DialogKind::Unreadable(_) => theme::CONTACTS,
+                        DialogKind::Lost | DialogKind::NotWritable | DialogKind::Unreadable(_) => {
+                            theme::CONTACTS
+                        }
                         _ => theme::INFO,
                     },
                 }
@@ -848,6 +943,26 @@ impl Sheet {
                         .collect(),
                     sel: *sel,
                     accent: theme::INFO,
+                }
+            }
+            #[cfg(feature = "apps")]
+            Sheet::Card { dialog, sel } => {
+                let body = dialog.body();
+                let n = body_rows_dialog(&body);
+                View {
+                    w: DIALOG_W,
+                    body: bstr(&body),
+                    body_h: n * BODY_LH,
+                    title: dialog.title(),
+                    lines: dialog.lines(),
+                    note: None,
+                    buttons: dialog
+                        .buttons()
+                        .iter()
+                        .map(|&label| Button::new(label))
+                        .collect(),
+                    sel: *sel,
+                    accent: dialog.accent(),
                 }
             }
         }
@@ -879,6 +994,10 @@ impl Sheet {
             | Sheet::Ask { sel, .. }
             | Sheet::Dialog { sel, .. }
             | Sheet::Confirm { sel, .. } => {
+                *sel = i.min(n.saturating_sub(1));
+            }
+            #[cfg(feature = "apps")]
+            Sheet::Card { sel, .. } => {
                 *sel = i.min(n.saturating_sub(1));
             }
             Sheet::Contact { .. } => {}

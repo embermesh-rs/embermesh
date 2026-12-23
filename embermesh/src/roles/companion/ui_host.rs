@@ -10,6 +10,8 @@
 //! So the checks, the saving and the restart rule are the CLI's, with no second copy here; the
 //! effects the CLI asks for (saves, a reboot) are done at the role's next step.
 
+#[cfg(any(test, feature = "ui-apps"))]
+use meshcore::advert::ADV_TYPE_CHAT;
 use meshcore::advert::ADV_TYPE_NONE;
 use meshcore::chat::ChatHandler as _;
 use meshcore::chat::{
@@ -31,6 +33,8 @@ use crate::ui_tap::{
     CONTACT_RECORD_SIZE, NodeFacts, TapSink, UiCommand, UiPref, UiPrefRead, UiPrefReply, UiPrefVal,
     UiRefusal, UiReply, UiRole, UiSetting, UiSettingReply,
 };
+#[cfg(any(test, feature = "ui-apps"))]
+use crate::ui_tap::{UiBound, channel_tag};
 
 /// The lowest power `set tx` takes (its range is -9 dBm to the board's cap); for the screen's
 /// stepper only: the CLI checks the value again.
@@ -95,7 +99,7 @@ fn milli(x: f32) -> u32 {
 impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     fn ui_send_dm(
         &mut self,
-        to: &[u8; 6],
+        to: &[u8],
         attempt: u8,
         ts: Option<u32>,
         text: &[u8],
@@ -168,6 +172,61 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 Err(e) => UiReply::Refused(refusal(e)),
             }
         })
+    }
+}
+
+#[cfg(any(test, feature = "ui-apps"))]
+impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
+    /// Sends `text` to `to` if the tables hold exactly that recipient
+    /// ([`UiCommand::SendBound`]). Nothing can change the tables between the check and the send:
+    /// both run in this call.
+    fn ui_send_bound(
+        &mut self,
+        to: &UiBound,
+        attempt: u8,
+        ts: Option<u32>,
+        text: &[u8],
+        sys: &mut Sys<'_>,
+    ) -> UiReply {
+        match to {
+            UiBound::Contact(key) => {
+                if !self.ui_holds_contact(key) {
+                    return UiReply::Refused(UiRefusal::NotFound);
+                }
+                // By the whole key, so the send cannot find another contact than the check did.
+                self.ui_send_dm(key, attempt, ts, text, sys)
+            }
+            UiBound::Channel { idx, tag } => {
+                let t = self.zc.inner_mut().tables();
+                if !t
+                    .channel(usize::from(*idx))
+                    .is_some_and(|d| !d.is_empty_slot() && channel_tag(d) == *tag)
+                {
+                    return UiReply::Refused(UiRefusal::NotFound);
+                }
+                // The send cuts what does not fit behind "name: ".
+                let name = meshcore::txt::c_str(&self.prefs().node_name).len();
+                if name + 2 + text.len() > MAX_TEXT_LEN {
+                    return UiReply::Refused(UiRefusal::TooLong);
+                }
+                self.ui_send_channel(*idx, text, sys)
+            }
+        }
+    }
+
+    /// Whether the contact with `key` is in the table, is a person's node and is the only one with
+    /// the first six bytes of its key. Slots of `ADV_TYPE_NONE` count for the last: an anonymous
+    /// request of the app makes one for any key.
+    fn ui_holds_contact(&mut self, key: &[u8; 32]) -> bool {
+        let t = self.zc.inner_mut().tables();
+        let mut same = t
+            .contacts()
+            .iter()
+            .filter(|c| !c.is_empty_slot() && c.id.pub_key[..6] == key[..6]);
+        match (same.next(), same.next()) {
+            (Some(c), None) => c.id.pub_key == *key && c.adv_type == ADV_TYPE_CHAT,
+            _ => false,
+        }
     }
 }
 
@@ -306,6 +365,13 @@ impl<R: Radio, const C: usize, const CH: usize> UiRole for CompanionRole<R, C, C
             UiCommand::SendChannel { idx, text } => self.ui_send_channel(idx, text, sys),
             UiCommand::Resend { hash } => self.ui_resend(&hash, sys),
             UiCommand::Trace { to } => self.ui_trace(&to, sys),
+            #[cfg(any(test, feature = "ui-apps"))]
+            UiCommand::SendBound {
+                to,
+                attempt,
+                ts,
+                text,
+            } => self.ui_send_bound(&to, attempt, ts, text, sys),
             UiCommand::Advert { flood } => {
                 if self.send_self_advert(flood, sys) {
                     UiReply::AdvertSent
@@ -3058,5 +3124,135 @@ mod tests {
             None,
             "five bytes do not fit in four"
         );
+    }
+
+    /// The contact `to`, as the bound command names it.
+    fn bound(to: UiBound, attempt: u8, ts: Option<u32>, text: &[u8]) -> UiCommand<'_> {
+        UiCommand::SendBound {
+            to,
+            attempt,
+            ts,
+            text,
+        }
+    }
+
+    /// The tag of channel slot `idx` as it is now.
+    fn tag_of(n: &mut Node, idx: u8) -> [u8; 32] {
+        let mut tag = None;
+        n.role.ui_for_each_channel(&mut |i, d| {
+            if i == idx {
+                tag = Some(channel_tag(d));
+            }
+        });
+        tag.expect("configured")
+    }
+
+    #[test]
+    fn a_bound_message_is_the_same_packet_as_an_ordinary_one() {
+        let (mut a, b) = pair();
+        sent_frames(&mut a, 3000);
+        for attempt in [0, 1] {
+            let ts = Some(T0_RTC + 50);
+            let plain = UiCommand::SendDm {
+                to: b.prefix(),
+                attempt,
+                ts,
+                text: b"to b",
+            };
+            assert!(matches!(a.ui(&plain), UiReply::DmSent { .. }));
+            let one = one_packet(sent_frames(&mut a, 3000));
+            let c = bound(UiBound::Contact(b.key()), attempt, ts, b"to b");
+            assert!(matches!(a.ui(&c), UiReply::DmSent { .. }));
+            assert!(one == one_packet(sent_frames(&mut a, 3000)));
+        }
+    }
+
+    #[test]
+    fn a_bound_channel_message_goes_to_that_channel_only() {
+        let (mut a, _b) = pair();
+        sent_frames(&mut a, 3000);
+        let tag = tag_of(&mut a, 0);
+        let to = UiBound::Channel { idx: 0, tag };
+        assert!(matches!(
+            a.ui(&bound(to, 0, None, b"all")),
+            UiReply::ChannelSent { .. }
+        ));
+        one_packet(sent_frames(&mut a, 3000));
+        let mut other = tag;
+        other[31] ^= 1;
+        for to in [
+            UiBound::Channel { idx: 0, tag: other },
+            UiBound::Channel { idx: 1, tag },
+            UiBound::Channel { idx: 255, tag },
+            UiBound::Channel {
+                idx: 1,
+                tag: channel_tag(&ChannelDetails::default()),
+            },
+        ] {
+            assert_eq!(
+                a.ui(&bound(to, 0, None, b"all")),
+                UiReply::Refused(UiRefusal::NotFound)
+            );
+        }
+        // One byte more than fits behind the name: refused, not cut.
+        let name = meshcore::txt::c_str(&a.role.prefs().node_name).len();
+        let text = [b'x'; MAX_TEXT_LEN];
+        let max = MAX_TEXT_LEN - name - 2;
+        assert_eq!(
+            a.ui(&bound(to, 0, None, &text[..=max])),
+            UiReply::Refused(UiRefusal::TooLong)
+        );
+        assert!(sent_frames(&mut a, 3000).is_empty());
+        assert!(matches!(
+            a.ui(&bound(to, 0, None, &text[..max])),
+            UiReply::ChannelSent { .. }
+        ));
+    }
+
+    #[test]
+    fn a_bound_message_needs_the_whole_key_and_a_prefix_of_its_own() {
+        let (mut a, b) = pair();
+        sent_frames(&mut a, 3000);
+        let mut twin = LocalIdentity::from_seed(&[0x77; 32]).identity().pub_key;
+        twin[..6].copy_from_slice(&b.prefix());
+        // Same prefix, another key.
+        assert_eq!(
+            a.ui(&bound(UiBound::Contact(twin), 0, None, b"x")),
+            UiReply::Refused(UiRefusal::NotFound)
+        );
+        assert!(sent_frames(&mut a, 3000).is_empty());
+        // The app's request to an unknown key takes a slot that no list shows.
+        let mut f = vec![CMD_SEND_ANON_REQ];
+        f.extend_from_slice(&twin);
+        f.push(1);
+        a.cmd(&f);
+        let mut listed = 0;
+        a.role.ui_for_each_contact(&mut |_| listed += 1);
+        assert_eq!(listed, 1);
+        sent_frames(&mut a, 3000);
+        for key in [b.key(), twin, [0; 32]] {
+            assert_eq!(
+                a.ui(&bound(UiBound::Contact(key), 0, None, b"x")),
+                UiReply::Refused(UiRefusal::NotFound)
+            );
+        }
+        assert!(sent_frames(&mut a, 3000).is_empty());
+    }
+
+    #[test]
+    fn a_bound_message_is_refused_while_transmit_is_off_and_prints_no_key() {
+        let (mut a, b) = pair();
+        a.rig.radio.gate = TxGate::Unconfigured;
+        let to = UiBound::Contact(b.key());
+        assert_eq!(
+            a.ui(&bound(to, 0, None, b"x")),
+            UiReply::Refused(UiRefusal::TxOff)
+        );
+        assert_eq!(std::format!("{to:?}"), "Contact(..)");
+        let to = UiBound::Channel {
+            idx: 2,
+            tag: [9; 32],
+        };
+        assert_eq!(std::format!("{to:?}"), "Channel(2, ..)");
     }
 }

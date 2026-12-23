@@ -59,12 +59,12 @@ fn slot_center(ui: &Ui, slot: Slot) -> (u16, u16) {
 
 #[test]
 fn the_open_app_is_reported() {
-    use crate::screens::apps::AppId;
+    use crate::screens::apps::BuiltIn;
     let mut n = node_with(UpdateState::Idle);
     let mut ui = home_ui(&mut n);
     assert_eq!(ui.app_open(), None);
     open_update(&mut ui, &mut n, T);
-    assert_eq!(ui.app_open(), Some(AppId::Firmware));
+    assert_eq!(ui.app_open(), Some(BuiltIn::Firmware));
 }
 
 #[test]

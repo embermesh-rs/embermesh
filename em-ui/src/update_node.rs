@@ -8,6 +8,9 @@
 //!
 //! Every [`UiNode`] method is forwarded here, the defaulted ones too: a method added to the trait
 //! must be added here as well, or the wrapper would answer with the trait's default.
+//!
+//! With feature `apps`, the port can also answer for the apps on the card ([`UpdatePort::apps`]).
+//! One that does not leaves them to the wrapped node.
 
 use crate::model::{
     AdvertKind, ChannelSummary, ContactSummary, ConvId, ConvSummary, DisplayPrefs, KeyPrefix,
@@ -15,7 +18,32 @@ use crate::model::{
     SetError, SettingId, SettingResult, SettingState, SettingValue, SettingsCommand, SettingsError,
     SettingsLimits, StorageCommand, StorageError, StorageStatus, SystemInfo, UiNode,
 };
+#[cfg(feature = "apps")]
+use crate::model::{
+    AllowedApp, AppCmd, AppCmdErr, AppResult, CardApp, CardState, Opening, SendTarget,
+};
 use crate::update::{UpdateCmd, UpdateErr, UpdateView};
+
+/// The apps on the card of a [`WithUpdate`] node: the methods of [`UiNode`] with these names.
+#[cfg(feature = "apps")]
+pub trait AppPort {
+    /// See [`UiNode::card_apps`].
+    fn card_apps(&self) -> Option<(u32, CardState)>;
+    /// See [`UiNode::for_each_card_app`].
+    fn for_each_card_app(&self, f: &mut dyn FnMut(&CardApp));
+    /// See [`UiNode::for_each_allowed_app`].
+    fn for_each_allowed_app(&self, f: &mut dyn FnMut(&AllowedApp));
+    /// See [`UiNode::opening`].
+    fn opening(&self) -> Opening;
+    /// See [`UiNode::app_cmd`].
+    ///
+    /// # Errors
+    ///
+    /// Why it was refused.
+    fn app_cmd(&mut self, c: AppCmd) -> Result<(), AppCmdErr>;
+    /// See [`UiNode::take_app_result`].
+    fn take_app_result(&mut self) -> Option<AppResult>;
+}
 
 /// The update flow of a [`WithUpdate`] node.
 pub trait UpdatePort {
@@ -27,6 +55,16 @@ pub trait UpdatePort {
     ///
     /// Why it was refused.
     fn cmd(&mut self, c: UpdateCmd) -> Result<(), UpdateErr>;
+    /// The apps on the card, if this port has them instead of the node.
+    #[cfg(feature = "apps")]
+    fn apps(&self) -> Option<&dyn AppPort> {
+        None
+    }
+    /// The same, for the methods that change something.
+    #[cfg(feature = "apps")]
+    fn apps_mut(&mut self) -> Option<&mut dyn AppPort> {
+        None
+    }
 }
 
 /// `node`, with its update flow from `port`.
@@ -150,6 +188,60 @@ impl<N: UiNode, P: UpdatePort> UiNode for WithUpdate<N, P> {
     fn update_cmd(&mut self, c: UpdateCmd) -> Result<(), UpdateErr> {
         self.port.cmd(c)
     }
+    #[cfg(feature = "apps")]
+    fn card_apps(&self) -> Option<(u32, CardState)> {
+        match self.port.apps() {
+            Some(p) => p.card_apps(),
+            None => self.node.card_apps(),
+        }
+    }
+    #[cfg(feature = "apps")]
+    fn for_each_card_app(&self, f: &mut dyn FnMut(&CardApp)) {
+        match self.port.apps() {
+            Some(p) => p.for_each_card_app(f),
+            None => self.node.for_each_card_app(f),
+        }
+    }
+    #[cfg(feature = "apps")]
+    fn for_each_allowed_app(&self, f: &mut dyn FnMut(&AllowedApp)) {
+        match self.port.apps() {
+            Some(p) => p.for_each_allowed_app(f),
+            None => self.node.for_each_allowed_app(f),
+        }
+    }
+    #[cfg(feature = "apps")]
+    fn opening(&self) -> Opening {
+        match self.port.apps() {
+            Some(p) => p.opening(),
+            None => self.node.opening(),
+        }
+    }
+    #[cfg(feature = "apps")]
+    fn app_cmd(&mut self, c: AppCmd) -> Result<(), AppCmdErr> {
+        match self.port.apps_mut() {
+            Some(p) => p.app_cmd(c),
+            None => self.node.app_cmd(c),
+        }
+    }
+    #[cfg(feature = "apps")]
+    fn take_app_result(&mut self) -> Option<AppResult> {
+        match self.port.apps_mut() {
+            Some(p) => p.take_app_result(),
+            None => self.node.take_app_result(),
+        }
+    }
+    #[cfg(feature = "apps")]
+    fn send_target(&self, conv: ConvId) -> Option<SendTarget> {
+        self.node.send_target(conv)
+    }
+    #[cfg(feature = "apps")]
+    fn send_bound(&mut self, to: &SendTarget, text: &str) -> Result<MsgId, SendError> {
+        self.node.send_bound(to, text)
+    }
+    #[cfg(feature = "apps")]
+    fn message_range(&self) -> Option<(MsgId, MsgId)> {
+        self.node.message_range()
+    }
 }
 
 #[cfg(test)]
@@ -215,5 +307,164 @@ mod tests {
         n.for_each_contact(&mut |_| a += 1);
         n.node.for_each_contact(&mut |_| b += 1);
         assert_eq!(a, b);
+    }
+
+    #[cfg(feature = "apps")]
+    struct Apps(Vec<AppCmd>);
+
+    #[cfg(feature = "apps")]
+    impl AppPort for Apps {
+        fn card_apps(&self) -> Option<(u32, CardState)> {
+            Some((77, CardState::NoCard))
+        }
+        fn for_each_card_app(&self, _f: &mut dyn FnMut(&CardApp)) {}
+        fn for_each_allowed_app(&self, _f: &mut dyn FnMut(&AllowedApp)) {}
+        fn opening(&self) -> Opening {
+            Opening::Saving
+        }
+        fn app_cmd(&mut self, c: AppCmd) -> Result<(), AppCmdErr> {
+            self.0.push(c);
+            Err(AppCmdErr::Busy)
+        }
+        fn take_app_result(&mut self) -> Option<AppResult> {
+            None
+        }
+    }
+
+    #[cfg(feature = "apps")]
+    struct AppsToo(Apps);
+
+    #[cfg(feature = "apps")]
+    impl UpdatePort for AppsToo {
+        fn view(&self) -> Option<UpdateView> {
+            None
+        }
+        fn cmd(&mut self, _c: UpdateCmd) -> Result<(), UpdateErr> {
+            Err(UpdateErr::Busy)
+        }
+        fn apps(&self) -> Option<&dyn AppPort> {
+            Some(&self.0)
+        }
+        fn apps_mut(&mut self) -> Option<&mut dyn AppPort> {
+            Some(&mut self.0)
+        }
+    }
+
+    #[cfg(feature = "apps")]
+    #[test]
+    fn the_apps_come_from_the_port_if_it_has_them_and_else_from_the_node() {
+        fn count(n: &dyn UiNode) -> (usize, usize) {
+            let (mut apps, mut allowed) = (0, 0);
+            n.for_each_card_app(&mut |_| apps += 1);
+            n.for_each_allowed_app(&mut |_| allowed += 1);
+            (apps, allowed)
+        }
+        let mut n = WithUpdate {
+            node: crate::sim_shelf::sample_node(),
+            port: AppsToo(Apps(Vec::new())),
+        };
+        assert_eq!(n.card_apps(), Some((77, CardState::NoCard)));
+        assert_eq!(count(&n), (0, 0));
+        assert_eq!(n.opening(), Opening::Saving);
+        assert_eq!(n.app_cmd(AppCmd::Rescan), Err(AppCmdErr::Busy));
+        assert_eq!(n.take_app_result(), None);
+        assert_eq!(n.port.0.0, [AppCmd::Rescan]);
+
+        let mut n = WithUpdate {
+            node: n.node,
+            port: Port::default(),
+        };
+        assert_eq!(n.card_apps(), n.node.card_apps());
+        assert!(n.card_apps().is_some());
+        assert_eq!(count(&n), count(&n.node));
+        assert_ne!(count(&n), (0, 0));
+        assert_eq!(n.opening(), Opening::None);
+        assert_eq!(n.app_cmd(AppCmd::Rescan), Ok(()));
+        assert_eq!(n.node.shelf.cmds, [AppCmd::Rescan]);
+    }
+
+    #[cfg(feature = "apps")]
+    #[test]
+    fn the_messages_of_apps_go_to_the_node() {
+        /// Answers the three methods; the rest is the fake node's business.
+        struct Sender(FakeNode, Vec<(SendTarget, alloc::string::String)>);
+        impl Sender {
+            fn target(conv: ConvId) -> SendTarget {
+                SendTarget {
+                    conv,
+                    kind: crate::model::ConvKind::Channel(crate::model::ChannelKind::Private),
+                    name: crate::model::Name::new(),
+                    bind: [0xA5; 32],
+                }
+            }
+        }
+        impl UiNode for Sender {
+            fn revisions(&self) -> Revisions {
+                self.0.revisions()
+            }
+            fn status(&self) -> NodeStatus {
+                self.0.status()
+            }
+            fn for_each_conversation(&self, _f: &mut dyn FnMut(&ConvSummary)) {}
+            fn for_each_contact(&self, _f: &mut dyn FnMut(&ContactSummary)) {}
+            fn for_each_channel(&self, _f: &mut dyn FnMut(&ChannelSummary)) {}
+            fn messages(
+                &self,
+                _conv: ConvId,
+                _before: Option<MsgId>,
+                _max: usize,
+                _f: &mut dyn FnMut(&Message),
+            ) -> usize {
+                0
+            }
+            fn message(&self, _id: MsgId) -> Option<Message> {
+                None
+            }
+            fn max_text_bytes(&self, _conv: ConvId) -> usize {
+                0
+            }
+            fn take_event(&mut self) -> Option<NodeEvent> {
+                None
+            }
+            fn send_text(&mut self, _conv: ConvId, _text: &str) -> Result<MsgId, SendError> {
+                Err(SendError::Busy)
+            }
+            fn retry(&mut self, _id: MsgId) -> Result<(), SendError> {
+                Err(SendError::Busy)
+            }
+            fn mark_read(&mut self, _conv: ConvId) {}
+            fn send_advert(&mut self, _kind: AdvertKind) {}
+            fn send_target(&self, conv: ConvId) -> Option<SendTarget> {
+                Some(Self::target(conv))
+            }
+            fn send_bound(&mut self, to: &SendTarget, text: &str) -> Result<MsgId, SendError> {
+                self.1.push((to.clone(), text.into()));
+                Ok(MsgId(5))
+            }
+            fn message_range(&self) -> Option<(MsgId, MsgId)> {
+                Some((MsgId(1), MsgId(5)))
+            }
+        }
+        let mut n = WithUpdate {
+            node: Sender(FakeNode::with_update(), Vec::new()),
+            port: Port::default(),
+        };
+        let conv = ConvId::Channel(3);
+        let to = n.send_target(conv).expect("the node's");
+        assert_eq!(to, Sender::target(conv));
+        assert_eq!(n.send_bound(&to, "x"), Ok(MsgId(5)));
+        assert_eq!(n.node.1, [(to, "x".into())]);
+        assert_eq!(n.message_range(), Some((MsgId(1), MsgId(5))));
+        // The fake node answers from its own tables: a chat that is not in them is refused, and
+        // nothing prints what the recipient is bound to.
+        let mut plain = FakeNode::with_update();
+        let absent = ConvId::Channel(9);
+        assert_eq!(plain.send_target(absent), None);
+        let to = Sender::target(absent);
+        assert_eq!(plain.send_bound(&to, "x"), Err(SendError::NotFound));
+        assert_eq!(plain.message_range(), Some((MsgId(1), MsgId(18))));
+        plain.msgs.clear();
+        assert_eq!(plain.message_range(), None);
+        assert!(!alloc::format!("{to:?}").contains("165"));
     }
 }

@@ -130,6 +130,39 @@ pub(crate) fn file_ad(
     ad
 }
 
+/// The block kind of app data in the AD (1 to 3 are the kinds of `.EMB` files).
+const KIND_APP_DATA: u8 = 4;
+/// Length of an app data AD.
+pub(crate) const APP_AD_LEN: usize = 48;
+
+/// What all blocks of one save of an app's data have in common.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct AppSave {
+    /// The app the caller asked for, NUL padded; never read from the card.
+    pub id: [u8; 8],
+    pub generation: u64,
+    /// Bytes in the table.
+    pub len: u32,
+    /// Random, new for every save.
+    pub save_id: [u8; 16],
+}
+
+/// The AD of a block of an app data file:
+/// `"EMSDv1" | kind u8 = 4 | id[8] | generation u64 LE | len u32 LE | save_id[16] | index u32 LE |
+/// final u8`.
+pub(crate) fn app_ad(s: &AppSave, index: u32, last: bool) -> [u8; APP_AD_LEN] {
+    let mut ad = [0u8; APP_AD_LEN];
+    ad[..6].copy_from_slice(b"EMSDv1");
+    ad[6] = KIND_APP_DATA;
+    ad[7..15].copy_from_slice(&s.id);
+    ad[15..23].copy_from_slice(&s.generation.to_le_bytes());
+    ad[23..27].copy_from_slice(&s.len.to_le_bytes());
+    ad[27..43].copy_from_slice(&s.save_id);
+    ad[43..47].copy_from_slice(&index.to_le_bytes());
+    ad[47] = u8::from(last);
+    ad
+}
+
 #[cfg(test)]
 pub(crate) mod test_rng {
     use core::convert::Infallible;
@@ -208,6 +241,22 @@ mod tests {
             );
         }
         assert!(matches!(open(&key, &ad, &[0u8; BLOCK]), Opened::Empty));
+    }
+
+    #[test]
+    fn the_app_data_ad_has_every_field_in_its_place() {
+        let s = AppSave {
+            id: *b"SNAKE\0\0\0",
+            generation: 0x1122_3344_5566_7788,
+            len: 0x0001_0000,
+            save_id: *b"0123456789abcdef",
+        };
+        assert_eq!(
+            &app_ad(&s, 0x0A0B_0C0D, true),
+            b"EMSDv1\x04SNAKE\0\0\0\x88\x77\x66\x55\x44\x33\x22\x11\0\0\x01\0\
+              0123456789abcdef\x0D\x0C\x0B\x0A\x01"
+        );
+        assert_eq!(app_ad(&s, 1, false)[47], 0);
     }
 
     #[test]

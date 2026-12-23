@@ -5,8 +5,8 @@ name: Release
 # ESP32-S3 signed OTA packages (.ota) and merged images (-merged.bin), the nRF54 flashing tools,
 # the tools bundle (embermesh-tools-<tag>.tar.gz: the nRF52 maint and wipe tools, the pinned
 # OTAFIX bootloader updaters (.github/otafix.lock), the pinned GDFU bootloader updaters
-# (.github/gdfu.lock) with GDFU's licence, and em-web.tar.gz, the web flasher's wasm package),
-# SHA256SUMS and the signed
+# (.github/gdfu.lock) with GDFU's licence, Lua's licence, and em-web.tar.gz, the web flasher's wasm
+# package), Lua's licence (LICENSE-lua.txt: Lua is part of the T-Deck images), SHA256SUMS and the signed
 # manifest.json (+ manifest.json.sig), with notes generated from the commits since the previous tag. The Prerelease
 # workflow starts it by hand on the tag it makes (Run workflow, on a tag, does the same as pushing
 # that tag). Only -rc.<n> tags are accepted: a final release is a decision for a later change here.
@@ -563,7 +563,7 @@ jobs:
       # *update-gdfu*, with gdfu-LICENSE.txt) are published only inside embermesh-tools-<tag>.tar.gz.
       # The collect script lists the release files by name; this refuses one that slips into dist or
       # SHA256SUMS on its own, and checks that the bundle holds exactly the maint and wipe packages,
-      # the wipe UF2s, the updaters the locks name, GDFU's licence and em-web.tar.gz.
+      # the wipe UF2s, the updaters the locks name, GDFU's and Lua's licences and em-web.tar.gz.
       - name: Tool images only inside the tools bundle
         run: |
           set -euo pipefail
@@ -582,19 +582,20 @@ jobs:
             python3 -I .github/scripts/otafix_lock.py --names .github/otafix.lock | sed 's|^|tools/|'
             python3 -I .github/scripts/gdfu_lock.py --names .github/gdfu.lock | sed 's|^|tools/|'
             echo tools/gdfu-LICENSE.txt
+            echo tools/LICENSE-lua.txt
             echo tools/em-web.tar.gz
           } | LC_ALL=C sort)"
           actual="$(tar -tzf "dist/embermesh-tools-$TAG.tar.gz" | LC_ALL=C sort)"
           if [ "$actual" != "$expected" ]; then
-            echo "::error::embermesh-tools-$TAG.tar.gz must hold exactly the maint and wipe packages, the wipe UF2s, the OTAFIX and GDFU updaters, gdfu-LICENSE.txt and em-web.tar.gz, has: $actual"
+            echo "::error::embermesh-tools-$TAG.tar.gz must hold exactly the maint and wipe packages, the wipe UF2s, the OTAFIX and GDFU updaters, gdfu-LICENSE.txt, LICENSE-lua.txt and em-web.tar.gz, has: $actual"
             exit 1
           fi
 
       # Only images of released and untested boards (Board::status in xtask/src/table.rs), of
       # roles with `release: true`, and not the `repeater_bridge_*` images (BRIDGE_RELEASED allows
-      # them, but the collect script does not publish them yet); besides those only SHA256SUMS and
-      # the two tool bundles. The collect script lists the files by name; this refuses one that
-      # slips into dist or SHA256SUMS, an unreleased board's image (the AB Labs LR2021 carrier), or
+      # them, but the collect script does not publish them yet); besides those only SHA256SUMS,
+      # Lua's licence and the two tool bundles. The collect script lists the files by name; this
+      # refuses one that slips into dist or SHA256SUMS, an unreleased board's image (the AB Labs LR2021 carrier), or
       # a board status the script does not know.
       - name: Only released and untested boards in the release
         run: python3 -I .github/scripts/check-release-boards.py "$RUNNER_TEMP/boards.json" dist "$TAG"

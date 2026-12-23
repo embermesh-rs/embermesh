@@ -9,15 +9,22 @@ use em_ui::{InputEvent, Key, TouchPhase};
 pub const EVENTS: usize = 32;
 
 /// The queue to an app. A full one drops the newest event, but never forgets that the app must send
-/// its picture again, or that a finger was lifted: an app that saw it go down always sees that.
+/// its picture again, that there are new messages, the answer to the app's request to send, or that a
+/// finger was lifted: an app that saw it go down always sees that. What the user does on a page of the
+/// app must not be lost either: whoever sends it asks for [`Events::room`] first.
 #[derive(Clone, Debug, Default)]
 pub struct Events {
     /// The last place is for the lift only.
     queue: heapless::Deque<Event, { EVENTS + 1 }>,
     /// The app was sent a finger that went down, and not yet its lift.
     finger: bool,
-    /// Kept outside the queue, so that it always has room.
+    /// These three are kept outside the queue, so that they always have room.
     redraw: bool,
+    news: bool,
+    /// There is at most one request to send at a time, and so one answer.
+    answer: Option<u8>,
+    /// The app is held back: it gets nothing.
+    held: bool,
 }
 
 impl Events {
@@ -27,7 +34,25 @@ impl Events {
             queue: heapless::Deque::new(),
             finger: false,
             redraw: false,
+            news: false,
+            answer: None,
+            held: false,
         }
+    }
+
+    /// Holds the app back, or lets it go on. What comes meanwhile waits here.
+    pub fn hold(&mut self, on: bool) {
+        self.held = on;
+    }
+
+    /// Whether the app is held back. No timer that is due may get to it either.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Whether the next event of any kind is taken.
+    pub fn room(&self) -> bool {
+        self.queue.len() < EVENTS
     }
 
     /// Adds an event. A finger's moves with nothing between them become one.
@@ -41,11 +66,22 @@ impl Events {
                 }
             )
         }
-        if ev == Event::Redraw {
-            self.redraw = true;
-            return;
+        match ev {
+            Event::Redraw => {
+                self.redraw = true;
+                return;
+            }
+            Event::News => {
+                self.news = true;
+                return;
+            }
+            Event::Answer { code } => {
+                self.answer = Some(code);
+                return;
+            }
+            _ => {}
         }
-        let mut room = self.queue.len() < EVENTS;
+        let mut room = self.room();
         if let Event::Touch { phase, .. } = ev {
             match phase {
                 Phase::Down => self.finger |= room,
@@ -64,19 +100,27 @@ impl Events {
         }
     }
 
-    /// The next event: a redraw first, then the oldest.
+    /// The next event: a redraw first, then an answer and the news, then the oldest. None while the
+    /// app is held back.
     pub fn pop(&mut self) -> Option<Event> {
+        if self.held {
+            return None;
+        }
         if core::mem::take(&mut self.redraw) {
             return Some(Event::Redraw);
+        }
+        if let Some(code) = self.answer.take() {
+            return Some(Event::Answer { code });
+        }
+        if core::mem::take(&mut self.news) {
+            return Some(Event::News);
         }
         self.queue.pop_front()
     }
 
-    /// Forgets everything.
+    /// Forgets everything. Nobody is held back any more.
     pub fn clear(&mut self) {
-        self.queue.clear();
-        self.finger = false;
-        self.redraw = false;
+        *self = Self::new();
     }
 }
 
@@ -127,6 +171,21 @@ impl Input {
             phase: Phase::Up,
         })
     }
+}
+
+/// The most time between an input and its handling in which it still counts as made then, ms.
+pub const LATE_MS: u32 = 100;
+
+/// Since when the queue of inputs has not been empty, after one was put in at `now_ms`: `waiting` are in
+/// it now, with that one. `before` is the last answer.
+pub fn waits_since(before: u32, now_ms: u32, waiting: usize) -> u32 {
+    if waiting <= 1 { now_ms } else { before }
+}
+
+/// Whether an input that is handled at `now_ms` may have waited, where the time of an input decides
+/// something. `since_ms` is the last answer of [`waits_since`]: it is no younger than that.
+pub fn is_late(now_ms: u32, since_ms: u32) -> bool {
+    now_ms.wrapping_sub(since_ms) > LATE_MS
 }
 
 /// The longest line of an app's output in the log.
@@ -215,6 +274,61 @@ mod tests {
         q.push(Event::Redraw);
         q.clear();
         assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn news_and_an_answer_are_never_lost() {
+        let mut q = Events::new();
+        for i in 0..40 {
+            assert_eq!(q.room(), i < EVENTS);
+            q.push(Event::Key(1));
+        }
+        q.push(Event::News);
+        q.push(Event::Answer { code: 2 });
+        q.push(Event::News);
+        q.push(Event::Redraw);
+        let got = drain(&mut q);
+        let first = [Event::Redraw, Event::Answer { code: 2 }, Event::News];
+        assert_eq!(got[..3], first);
+        assert_eq!(got.len(), 3 + EVENTS, "the news once");
+        q.push(Event::News);
+        q.push(Event::Answer { code: 0 });
+        q.clear();
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn an_app_that_is_held_back_gets_all_of_it_later() {
+        let ev = |phase| Event::Touch { x: 1, y: 1, phase };
+        let mut q = Events::new();
+        q.push(ev(Phase::Down));
+        q.hold(true);
+        // The lift that the firmware puts there, and what goes on without the user.
+        q.push(ev(Phase::Up));
+        q.push(Event::News);
+        for _ in 0..EVENTS + 5 {
+            q.push(Event::Click);
+        }
+        assert!(q.held() && q.pop().is_none());
+        q.push(Event::Answer { code: 2 });
+        q.push(Event::Redraw);
+        assert_eq!(q.pop(), None);
+        q.hold(false);
+        let got = drain(&mut q);
+        let first = [
+            Event::Redraw,
+            Event::Answer { code: 2 },
+            Event::News,
+            ev(Phase::Down),
+            ev(Phase::Up),
+        ];
+        assert_eq!(got[..5], first);
+        assert_eq!(got.len(), 3 + EVENTS);
+        // The next app is not held back.
+        q.hold(true);
+        q.clear();
+        q.push(Event::Click);
+        assert_eq!(q.pop(), Some(Event::Click));
     }
 
     #[test]
@@ -337,6 +451,59 @@ mod tests {
         assert_eq!(input.cancel(), Some(up));
         assert_eq!(input.cancel(), None);
         assert_eq!(input.event(touch(5, TouchPhase::Up), true), None);
+    }
+
+    /// The queue of inputs: when each was made, and what [`waits_since`] says.
+    #[derive(Default)]
+    struct Queue {
+        made: std::collections::VecDeque<u32>,
+        since: u32,
+    }
+
+    impl Queue {
+        fn put(&mut self, now: u32) {
+            self.made.push_back(now);
+            self.since = waits_since(self.since, now, self.made.len());
+        }
+
+        /// Handles all of them: whether each was late.
+        fn handle(&mut self, now: u32) -> Vec<bool> {
+            let made = core::mem::take(&mut self.made);
+            made.iter().map(|_| is_late(now, self.since)).collect()
+        }
+    }
+
+    #[test]
+    fn a_finger_is_not_late_when_each_event_is_handled_as_it_comes() {
+        for start in [0, 5_000, u32::MAX - 60] {
+            let mut q = Queue::default();
+            // Down, some moves and up, long after the last input.
+            for ms in [0, 20, 40, 60, 400] {
+                q.put(start.wrapping_add(ms));
+                assert_eq!(q.handle(start.wrapping_add(ms + 5)), [false]);
+            }
+            // A short stall holds up two of them.
+            let at = |ms| start.wrapping_add(10_000 + ms);
+            q.put(at(0));
+            q.put(at(50));
+            assert_eq!(q.handle(at(LATE_MS)), [false, false]);
+        }
+    }
+
+    #[test]
+    fn input_that_waited_is_late() {
+        for start in [0, u32::MAX - 60] {
+            let at = |ms| start.wrapping_add(ms);
+            let mut q = Queue::default();
+            q.put(at(0));
+            assert_eq!(q.handle(at(LATE_MS + 1)), [true]);
+            // A young one behind an old one does not make that young.
+            q.put(at(1_000));
+            q.put(at(2_500));
+            assert_eq!(q.handle(at(2_501)), [true, true]);
+            q.put(at(2_600));
+            assert_eq!(q.handle(at(2_610)), [false]);
+        }
     }
 
     fn lines(text: &[u8]) -> Vec<String> {

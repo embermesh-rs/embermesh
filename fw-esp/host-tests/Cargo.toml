@@ -14,14 +14,16 @@ description = "Host-side unit tests for the pure logic of fw-esp (src/pure)"
 heapless = "0.9"
 # The on-device UI's update contract, which `pure::handheld_ota::ui_view` maps the update
 # controller to (as in the T-Deck firmware).
-em-ui = { path = "../../em-ui" }
+em-ui = { path = "../../em-ui", features = ["apps"] }
 # The events of a running app (`pure::app_events`).
 em-lua = { path = "../../em-lua" }
+# The rules for apps on the card (`pure::app_jobs`, `pure::app_shelf`), and the wiping of their data.
+em-appkit = { path = "../../em-appkit" }
+zeroize = { version = "1.9", default-features = false }
 
 [dev-dependencies]
 # The TRNG conditioning in `src/chip/rng.rs` (same versions as the firmware).
 sha2 = { version = "0.11.1", default-features = false }
-zeroize = { version = "1.9", default-features = false }
 # The battery curve of the T-Deck battery reading in `src/tdeck/battery.rs`, and the OTA package
 # signature check the handheld's trust mapping is tested against.
 embermesh = { path = "../../embermesh" }
