@@ -612,6 +612,16 @@ impl Ui {
 
     /// Handles one key, trackball, click or touch event.
     pub fn input(&mut self, ev: InputEvent, node: &mut dyn UiNode, now_ms: u32) {
+        self.input_event(ev, node, now_ms);
+        // A key or a tap on the Files page may have asked for a list (Back, Enter): it goes out
+        // now, not at the next `sync`, which comes only when the node signals a change.
+        if self.files.is_some() {
+            self.files_service(node);
+            self.refresh();
+        }
+    }
+
+    fn input_event(&mut self, ev: InputEvent, node: &mut dyn UiNode, now_ms: u32) {
         self.set_now(now_ms);
         self.expire();
         #[cfg(any(test, feature = "apps"))]
@@ -693,6 +703,7 @@ impl Ui {
         self.service_apps(node);
         #[cfg(any(test, feature = "apps"))]
         self.read_uncovered(node);
+        self.files_service(node);
         self.refresh();
     }
 
@@ -726,6 +737,9 @@ impl Ui {
             offer(d);
         }
         if let Some(d) = self.fw_deadline() {
+            offer(d);
+        }
+        if let Some(d) = self.files.as_ref().and_then(|f| f.answer_deadline()) {
             offer(d);
         }
         if let Some(r) = self.reveal_until {

@@ -19,19 +19,38 @@ impl Ui {
             return;
         }
         if self.storage_cmd(node, StorageCommand::ListFolder(FolderId(None))) {
-            self.files = Some(Files::new());
+            let mut f = Files::new();
+            f.asked_ms = Some(self.now_ms);
+            self.files = Some(f);
         }
     }
 
-    /// Asks for the list the page is waiting for, if it has not yet. A refusal shows its toast;
-    /// the page keeps saying "Reading..." and Back still works.
+    /// Asks for the list the page is waiting for, if it has not yet, and gives up on one that was
+    /// not answered in [`files::ANSWER_MS`]. A refusal shows its toast; either way the page says
+    /// it could not read the folder and Enter asks again. Back works throughout.
     pub(crate) fn files_service(&mut self, node: &mut dyn UiNode) {
         self.files_check_state();
+        let now = self.now_ms;
+        let ask = self.files.as_mut().and_then(|f| {
+            core::mem::take(&mut f.ask).then(|| StorageCommand::ListFolder(f.current()))
+        });
+        if let Some(cmd) = ask {
+            // A refusal (its toast is shown) leaves the page to offer another try.
+            let sent = self.storage_cmd(node, cmd);
+            if let Some(f) = self.files.as_mut() {
+                if sent {
+                    f.asked_ms = Some(now);
+                } else {
+                    f.stall();
+                }
+            }
+        }
+        // A request nobody answered (the card session restarted, or the queue ate it).
         if let Some(f) = self.files.as_mut()
-            && core::mem::take(&mut f.ask)
+            && f.answer_deadline()
+                .is_some_and(|d| now.wrapping_sub(d) < u32::MAX / 2)
         {
-            let cmd = StorageCommand::ListFolder(f.current());
-            self.storage_cmd(node, cmd);
+            f.stall();
         }
         while let Some(list) = node.take_folder() {
             self.files_take(list);
@@ -43,6 +62,10 @@ impl Ui {
         let Some(f) = self.files.as_mut() else {
             return;
         };
+        if f.retry() {
+            self.files_service(node);
+            return;
+        }
         let Some(row) = f.selected() else {
             return;
         };

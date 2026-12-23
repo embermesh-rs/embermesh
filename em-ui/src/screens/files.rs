@@ -29,6 +29,14 @@ pub const MAX_DEPTH: usize = 8;
 /// Entries of a folder that are kept and shown.
 pub const MAX_ROWS: usize = 200;
 
+/// How long the node may take to answer a request, ms. The first list of a large card waits for
+/// the free-space count, which takes about 10 s and longer while the display is busy, so the wait
+/// is generous. A card session that restarted never answers the request it had; after this the
+/// page offers to ask again.
+pub const ANSWER_MS: u32 = 30_000;
+/// What the page says when the list did not come.
+pub const STALLED: &str = "Could not read this folder. Press Enter to try again.";
+
 /// The title of the root folder.
 pub const ROOT_TITLE: &str = "SD card";
 /// What the page says while it waits for the node.
@@ -36,13 +44,20 @@ pub const READING: &str = "Reading...";
 /// What the page says about a folder without entries.
 pub const EMPTY: &str = "This folder is empty.";
 /// The last line of a list that was cut.
-pub const CUT: &str = "Only the first 200 are shown.";
+pub const CUT: &str = "Not all entries are shown.";
+/// What the page says when the list was cut and nothing of it is left to show.
+pub const CUT_EMPTY: &str = "This folder could not be shown in full.";
 /// What the page says about a folder whose structure is damaged.
 pub const DAMAGED: &str = "This folder is damaged.";
 /// What the page says when the card stopped answering.
 pub const NO_ANSWER: &str = "The card did not answer.";
 /// The word on a folder that cannot be opened because it lies too deep.
 pub const TOO_DEEP: &str = "Too deep to show";
+
+/// A folder name from the card with the mark that says it is not the device's: `/NAME`.
+fn marked(name: &str) -> HString<16> {
+    fmt!(16, "/{name}")
+}
 
 /// A folder name from the card as printable ASCII: every other character is `?`.
 pub fn clean_name(s: &str) -> HString<12> {
@@ -76,6 +91,8 @@ pub enum Body {
     Rows(FolderRows),
     /// Why there are none.
     Failed(FolderError),
+    /// The node refused the request or did not answer in [`ANSWER_MS`]: Enter asks again.
+    Stalled,
 }
 
 /// The Files page: where it is and what it shows.
@@ -92,6 +109,8 @@ pub struct Files {
     /// The list of the folder shown still has to be asked for ([`Ui`] does it at its next step,
     /// because going back has no node at hand).
     pub ask: bool,
+    /// When the request that is not answered yet was sent.
+    pub asked_ms: Option<u32>,
 }
 
 impl Default for Files {
@@ -110,6 +129,7 @@ impl Files {
             top: 0,
             came_from: None,
             ask: false,
+            asked_ms: None,
         }
     }
 
@@ -118,17 +138,22 @@ impl Files {
         self.path.last().map_or(FolderId(None), |l| l.id)
     }
 
-    /// The header title: the folder's name, or "SD card" at the root.
-    pub fn title(&self) -> &str {
-        self.path.last().map_or(ROOT_TITLE, |l| l.name.as_str())
+    /// The header title: the folder's name marked as a card name (`/APPS`, so that it cannot pass
+    /// for a title of the device), or "SD card" at the root.
+    pub fn title(&self) -> HString<16> {
+        match self.path.last() {
+            Some(l) => marked(&l.name),
+            None => fmt!(16, "{ROOT_TITLE}"),
+        }
     }
 
-    /// The header's back label: the folder above, or "Storage" at the root.
-    pub fn back_label(&self) -> &str {
+    /// The header's back label: the folder above (marked), "SD card" above a first-level folder,
+    /// or "Storage" at the root.
+    pub fn back_label(&self) -> HString<16> {
         match self.path.len() {
-            0 => "Storage",
-            1 => ROOT_TITLE,
-            n => self.path[n - 2].name.as_str(),
+            0 => fmt!(16, "Storage"),
+            1 => fmt!(16, "{ROOT_TITLE}"),
+            n => marked(&self.path[n - 2].name),
         }
     }
 
@@ -157,6 +182,7 @@ impl Files {
         self.top = 0;
         self.came_from = None;
         self.ask = true;
+        self.asked_ms = None;
         true
     }
 
@@ -171,6 +197,7 @@ impl Files {
         self.sel = 0;
         self.top = 0;
         self.ask = true;
+        self.asked_ms = None;
         true
     }
 
@@ -179,6 +206,7 @@ impl Files {
         if list.folder != self.current() {
             return false;
         }
+        self.asked_ms = None;
         self.body = match list.result {
             Err(e) => Body::Failed(e),
             Ok(mut r) => {
@@ -271,8 +299,40 @@ impl Files {
         }
     }
 
-    /// The entry under (`x`, `y`) of the screen.
+    /// Gives up waiting: the page offers to ask again.
+    pub fn stall(&mut self) {
+        self.body = Body::Stalled;
+        self.asked_ms = None;
+        self.sel = 0;
+        self.top = 0;
+    }
+
+    /// Asks again after a stall (Enter or a tap). `false` when nothing was stalled.
+    pub fn retry(&mut self) -> bool {
+        if self.body != Body::Stalled {
+            return false;
+        }
+        self.body = Body::Reading;
+        self.ask = true;
+        true
+    }
+
+    /// When the wait for the node's answer ends, if the page is waiting.
+    pub fn answer_deadline(&self) -> Option<u32> {
+        match self.body {
+            Body::Reading => self.asked_ms.map(|t| t.wrapping_add(ANSWER_MS)),
+            _ => None,
+        }
+    }
+
+    /// The entry under (`x`, `y`) of the screen. On a stalled page any touch on the band counts
+    /// as entry 0, which then asks again.
     pub fn entry_at(&self, x: u16, y: u16) -> Option<usize> {
+        if self.body == Body::Stalled {
+            return crate::theme::CONTENT
+                .contains(i32::from(x), i32::from(y))
+                .then_some(0);
+        }
         (0..ROWS)
             .find(|&n| row_rect(n).contains(i32::from(x), i32::from(y)))
             .map(|n| self.top + n)
@@ -297,8 +357,10 @@ pub fn detail(row: &FileRow) -> HString<24> {
 fn message(f: &Files) -> Option<(&'static str, bool)> {
     match &f.body {
         Body::Reading => Some((READING, false)),
+        Body::Stalled => Some((STALLED, true)),
         Body::Failed(FolderError::Damaged) => Some((DAMAGED, true)),
         Body::Failed(FolderError::Card) => Some((NO_ANSWER, true)),
+        Body::Rows(r) if r.rows.is_empty() && r.more => Some((CUT_EMPTY, false)),
         Body::Rows(r) if r.rows.is_empty() => Some((EMPTY, false)),
         Body::Rows(_) => None,
     }
@@ -312,8 +374,8 @@ pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>) {
     section::paint_header(
         p,
         &section::Header {
-            back: f.back_label(),
-            title: f.title(),
+            back: &f.back_label(),
+            title: &f.title(),
             accent: theme::STORAGE,
             right: &f.position(),
             pills: None,

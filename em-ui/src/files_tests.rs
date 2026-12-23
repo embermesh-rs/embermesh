@@ -59,8 +59,8 @@ fn browse_files_opens_the_root_and_asks_for_it() {
     assert_eq!(n.storage_cmds, [list(FolderId(None))]);
     let f = page(&ui);
     assert!(f.at_root());
-    assert_eq!(f.title(), "SD card");
-    assert_eq!(f.back_label(), "Storage");
+    assert_eq!(f.title().as_str(), "SD card");
+    assert_eq!(f.back_label().as_str(), "Storage");
     assert_eq!(f.position().as_str(), "1/10");
     // Folders first, then files, as the node sorted them; hidden ones are listed too.
     assert_eq!(
@@ -89,24 +89,24 @@ fn a_folder_opens_a_file_does_nothing_and_back_goes_up() {
     key(&mut ui, &mut n, ENTER, 2500);
     ui.sync(&mut n, 2510);
     assert_eq!(n.storage_cmds.last(), Some(&list(id(APPS))));
-    assert_eq!(page(&ui).title(), "APPS");
-    assert_eq!(page(&ui).back_label(), "SD card");
+    assert_eq!(page(&ui).title().as_str(), "/APPS");
+    assert_eq!(page(&ui).back_label().as_str(), "SD card");
     assert_eq!(names(&ui), ["NOTES"]);
     key(&mut ui, &mut n, ENTER, 2600);
     ui.sync(&mut n, 2610);
-    assert_eq!(page(&ui).title(), "NOTES");
-    assert_eq!(page(&ui).back_label(), "APPS");
+    assert_eq!(page(&ui).title().as_str(), "/NOTES");
+    assert_eq!(page(&ui).back_label().as_str(), "/APPS");
     assert_eq!(names(&ui), ["ICON.BMP", "INFO.TXT", "MAIN.LUA"]);
     // A file: Enter does nothing and asks for nothing.
     let sent = n.storage_cmds.len();
     key(&mut ui, &mut n, ENTER, 2700);
     ui.sync(&mut n, 2710);
     assert_eq!(n.storage_cmds.len(), sent);
-    assert_eq!(page(&ui).title(), "NOTES");
+    assert_eq!(page(&ui).title().as_str(), "/NOTES");
     // Back, back, and the focus is on the folder just left each time.
     key(&mut ui, &mut n, BKSP, 2800);
     ui.sync(&mut n, 2810);
-    assert_eq!(page(&ui).title(), "APPS");
+    assert_eq!(page(&ui).title().as_str(), "/APPS");
     assert_eq!(page(&ui).selected().map(|r| r.name.as_str()), Some("NOTES"));
     key(&mut ui, &mut n, BKSP, 2900);
     ui.sync(&mut n, 2910);
@@ -128,7 +128,7 @@ fn a_folder_opens_a_file_does_nothing_and_back_goes_up() {
 fn esc_and_the_trackball_go_back_one_folder_at_a_time() {
     let (mut n, mut ui) = files_page();
     files_enter(&mut ui, &mut n, 0, 2400);
-    assert_eq!(page(&ui).title(), "APPS");
+    assert_eq!(page(&ui).title().as_str(), "/APPS");
     key(&mut ui, &mut n, ESC, 2600);
     ui.sync(&mut n, 2610);
     assert!(page(&ui).at_root());
@@ -156,7 +156,7 @@ fn rows_say_folder_size_and_hidden() {
 fn an_empty_folder_says_so() {
     let (mut n, mut ui) = files_page();
     files_enter(&mut ui, &mut n, 3, 2400);
-    assert_eq!(page(&ui).title(), "EMPTY");
+    assert_eq!(page(&ui).title().as_str(), "/EMPTY");
     assert!(page(&ui).entries().is_empty());
     assert!(matches!(page(&ui).body(), Body::Rows(r) if r.rows.is_empty() && !r.more));
     assert_eq!(page(&ui).position().as_str(), "");
@@ -330,7 +330,7 @@ fn nesting_stops_at_eight_levels() {
         toast_text(&ui)
     );
     assert_eq!(n.storage_cmds.len(), sent);
-    assert_eq!(page(&ui).title(), "DEEP");
+    assert_eq!(page(&ui).title().as_str(), "/DEEP");
     assert!(!page(&ui).entries().is_empty());
 }
 
@@ -397,7 +397,7 @@ fn touch_opens_a_folder_scrolls_and_a_tap_on_a_file_does_nothing() {
     // A tap on the first row.
     tap(&mut ui, &mut n, 100, 60, 2600);
     ui.sync(&mut n, 2610);
-    assert_eq!(page(&ui).title(), "APPS");
+    assert_eq!(page(&ui).title().as_str(), "/APPS");
     tap(&mut ui, &mut n, 30, 30, 3000);
     ui.sync(&mut n, 3010);
     assert!(page(&ui).at_root());
@@ -447,4 +447,189 @@ fn the_pages_render_in_strips_like_in_full() {
     {
         assert_eq!(render_via_strips(&ui, 320 * 12), render_full(&ui), "{name}");
     }
+}
+
+#[test]
+fn a_refused_folder_request_offers_another_try_instead_of_reading_for_ever() {
+    for err in [StorageError::Busy, StorageError::Unavailable] {
+        let (mut n, mut ui) = files_page();
+        n.storage_error = Some(err);
+        key(&mut ui, &mut n, ENTER, 2400);
+        ui.sync(&mut n, 2410);
+        assert_eq!(page(&ui).body(), &Body::Stalled, "{err:?}");
+        assert_eq!(page(&ui).title().as_str(), "/APPS");
+        render_full(&ui);
+        // Enter while the node still refuses: stalled again, nothing else happens.
+        key(&mut ui, &mut n, ENTER, 2800);
+        ui.sync(&mut n, 2810);
+        assert_eq!(page(&ui).body(), &Body::Stalled);
+        // The node takes it now: Enter shows the folder.
+        n.storage_error = None;
+        key(&mut ui, &mut n, ENTER, 3200);
+        ui.sync(&mut n, 3210);
+        assert_eq!(names(&ui), ["NOTES"]);
+        assert_eq!(n.storage_cmds.last(), Some(&list(id(APPS))));
+    }
+}
+
+#[test]
+fn a_request_that_is_never_answered_ends_the_same_way() {
+    let (mut n, mut ui) = files_page();
+    n.folder_hold = true;
+    key(&mut ui, &mut n, ENTER, 2400);
+    ui.sync(&mut n, 2410);
+    assert_eq!(page(&ui).body(), &Body::Reading);
+    // The page wakes the owner of the clock at the end of the wait.
+    let due = ui.next_deadline().expect("a deadline");
+    assert_eq!(due, 2400 + files::ANSWER_MS);
+    ui.sync(&mut n, 2400 + files::ANSWER_MS - 100);
+    assert_eq!(page(&ui).body(), &Body::Reading, "not yet");
+    ui.sync(&mut n, 2410 + files::ANSWER_MS + 100);
+    assert_eq!(page(&ui).body(), &Body::Stalled);
+    assert!(ui.next_deadline().is_none_or(|d| d != due));
+    // Enter asks again; this time the node answers.
+    n.folder_hold = false;
+    key(&mut ui, &mut n, ENTER, 12_000);
+    ui.sync(&mut n, 12_010);
+    assert_eq!(names(&ui), ["NOTES"]);
+    // Back from a stalled page still works.
+    n.folder_hold = true;
+    key(&mut ui, &mut n, ENTER, 12_500);
+    ui.sync(&mut n, 12_510);
+    ui.sync(&mut n, 12_510 + files::ANSWER_MS + 100);
+    assert_eq!(page(&ui).body(), &Body::Stalled);
+    key(&mut ui, &mut n, BKSP, 20_000);
+    assert_eq!(page(&ui).title().as_str(), "/APPS");
+}
+
+#[test]
+fn a_tap_on_a_stalled_page_asks_again() {
+    let (mut n, mut ui) = files_page();
+    n.storage_error = Some(StorageError::Busy);
+    key(&mut ui, &mut n, ENTER, 2400);
+    assert_eq!(page(&ui).body(), &Body::Stalled);
+    n.storage_error = None;
+    tap(&mut ui, &mut n, 160, 120, 3000);
+    ui.sync(&mut n, 3010);
+    assert_eq!(names(&ui), ["NOTES"]);
+}
+
+#[test]
+fn back_asks_for_the_folder_above_at_once_without_any_sync() {
+    // The device calls `input` for a key and `tick` for a timer, and `sync` only when the node
+    // signals a change: a quiet node must still be asked.
+    let (mut n, mut ui) = files_page();
+    key(&mut ui, &mut n, ENTER, 2400);
+    assert_eq!(
+        n.storage_cmds.last(),
+        Some(&list(id(APPS))),
+        "Enter asks at once"
+    );
+    n.folder_out = None;
+    key(&mut ui, &mut n, BKSP, 2800);
+    assert_eq!(
+        n.storage_cmds.last(),
+        Some(&list(FolderId(None))),
+        "Back asks at once"
+    );
+    // The same by touch: into a folder and out by the back arrow, with no sync between.
+    let sent = n.storage_cmds.len();
+    tap(&mut ui, &mut n, 100, 60, 3500);
+    assert_eq!(n.storage_cmds.len(), sent + 1);
+    tap(&mut ui, &mut n, 30, 30, 4500);
+    assert_eq!(n.storage_cmds.len(), sent + 2);
+    assert_eq!(n.storage_cmds.last(), Some(&list(FolderId(None))));
+}
+
+#[test]
+fn the_timer_alone_ends_the_wait_and_the_deadline_is_never_in_the_past() {
+    let (mut n, mut ui) = files_page();
+    n.folder_hold = true;
+    key(&mut ui, &mut n, ENTER, 2400);
+    let due = ui.next_deadline().expect("a deadline");
+    // Time passes with no sync and no input: only `tick` runs.
+    let after = 2400 + files::ANSWER_MS - 1;
+    ui.tick(&mut n, after);
+    assert_eq!(page(&ui).body(), &Body::Reading, "30 s are not up yet");
+    let now = due + 50;
+    ui.tick(&mut n, now);
+    assert_eq!(page(&ui).body(), &Body::Stalled);
+    // What is left to wait for lies ahead: the UI task would spin on a past time.
+    if let Some(d) = ui.next_deadline() {
+        let ahead = d.wrapping_sub(now);
+        assert!(ahead > 0 && ahead < u32::MAX / 2, "{d} vs {now}");
+    }
+    // A tick that asks again, as after Back, goes out without a sync too.
+    key(&mut ui, &mut n, BKSP, now + 400);
+    assert_eq!(n.storage_cmds.last(), Some(&list(FolderId(None))));
+}
+
+#[test]
+fn a_cut_list_with_nothing_to_show_does_not_say_empty() {
+    let mut f = files::Files::new();
+    f.accept(FolderList {
+        folder: FolderId(None),
+        result: Ok(FolderRows {
+            rows: Vec::new(),
+            more: true,
+        }),
+    });
+    assert!(f.entries().is_empty() && f.more());
+    let (mut n, mut ui) = files_page();
+    n.folders = vec![(
+        FolderId(None),
+        Ok(FolderRows {
+            rows: Vec::new(),
+            more: true,
+        }),
+    )];
+    key(&mut ui, &mut n, BKSP, 2400);
+    key(&mut ui, &mut n, ENTER, 2700);
+    ui.sync(&mut n, 2710);
+    assert!(page(&ui).more() && page(&ui).entries().is_empty());
+    assert_ne!(files::CUT_EMPTY, files::EMPTY);
+    assert!(files::CUT_EMPTY.contains("in full"));
+    assert!(
+        !files::CUT.contains("200"),
+        "the block limit can cut below 200 too"
+    );
+    render_full(&ui);
+}
+
+#[test]
+fn a_card_name_cannot_pass_for_a_title_of_the_device() {
+    let (mut n, mut ui) = files_page();
+    n.folders = vec![
+        (
+            FolderId(None),
+            Ok(FolderRows {
+                rows: vec![folder_row("Settings", 30, false)],
+                more: false,
+            }),
+        ),
+        (
+            id(30),
+            Ok(FolderRows {
+                rows: vec![folder_row("Storage", 31, false)],
+                more: false,
+            }),
+        ),
+        (
+            id(31),
+            Ok(FolderRows {
+                rows: Vec::new(),
+                more: false,
+            }),
+        ),
+    ];
+    key(&mut ui, &mut n, BKSP, 2400);
+    key(&mut ui, &mut n, ENTER, 2700);
+    ui.sync(&mut n, 2710);
+    key(&mut ui, &mut n, ENTER, 3000);
+    assert_eq!(page(&ui).title().as_str(), "/Settings");
+    assert_eq!(page(&ui).back_label().as_str(), "SD card");
+    key(&mut ui, &mut n, ENTER, 3400);
+    assert_eq!(page(&ui).title().as_str(), "/Storage");
+    assert_eq!(page(&ui).back_label().as_str(), "/Settings");
+    render_full(&ui);
 }
