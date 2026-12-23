@@ -772,9 +772,13 @@ impl Ui {
         !ready
     }
 
-    /// The screen was dark and is lit: a page that decides counts from now on.
+    /// The screen was dark and is lit, by the user or by a message: a page that decides counts from
+    /// now on.
     pub(super) fn card_relight(&mut self) {
         let now = self.now_ms;
+        if let Some(p) = self.prompt.as_mut() {
+            p.woke(now);
+        }
         if let Page::Ask(a) = &mut self.apps.card.page {
             a.gate.relight(now);
         }

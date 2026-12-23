@@ -38,6 +38,11 @@ impl Ui {
         self.prompt.is_some()
     }
 
+    /// Whether the page is up and waits for [`Ui::prompt_seen`]: it is new, or the screen was dark.
+    pub fn prompt_unseen(&self) -> bool {
+        self.prompt.as_ref().is_some_and(|p| !p.was_seen())
+    }
+
     /// When the page needs [`Ui::prompt_poll`] next, if nothing else wakes the loop before.
     pub fn prompt_deadline(&self) -> Option<u32> {
         self.prompt.as_ref().and_then(|p| p.deadline(self.now_ms))

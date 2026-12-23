@@ -653,6 +653,27 @@ fn input_after_a_wake_is_ignored_until_the_page_is_seen_again() {
 }
 
 #[test]
+fn a_screen_that_a_message_lights_makes_the_page_new() {
+    let (mut n, mut ui, t) = on_send();
+    n.status.ble.connected = false;
+    n.put(SettingId::WakeOnMessage, SettingValue::Bool(true));
+    ui.sync(&mut n, t);
+    assert!(!ui.prompt_unseen());
+    let dark = dark_after(&ui, t);
+    ui.prompt_poll(&n, dark);
+    assert!(!ui.screen_on());
+    n.arrive(AMELIE, "Am\u{e9}lie", "hi", SAMPLE_NOW + 1);
+    ui.sync(&mut n, dark + 1_000);
+    assert!(ui.screen_on() && ui.prompt_active() && ui.prompt_unseen());
+    // The user was about to wake the screen, with Send lit.
+    ui.prompt_input(ENTER, &mut n, dark + 1_010);
+    ui.prompt_seen(dark + 1_050);
+    assert!(!ui.prompt_unseen());
+    ui.prompt_input(ENTER, &mut n, dark + 1_050 + LIT_MS - 1);
+    assert_eq!((status(&ui), sent(&n)), (None, 0));
+}
+
+#[test]
 fn the_minute_runs_on_in_the_dark() {
     let (mut n, mut ui) = page(AMELIE, "hi");
     ui.prompt_seen(S);

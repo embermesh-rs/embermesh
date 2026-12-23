@@ -450,6 +450,11 @@ impl Prompt {
         }
     }
 
+    /// Whether [`Prompt::seen`] was called since the page opened or woke.
+    pub fn was_seen(&self) -> bool {
+        self.seen
+    }
+
     /// The screen was dark and is lit again at `now`: the page counts as new, once it is seen.
     pub fn woke(&mut self, now: u32) {
         self.seen = false;
