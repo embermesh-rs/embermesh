@@ -46,17 +46,28 @@ pub fn hash_files(files: &[FileBuf]) -> [u8; 32] {
 
 /// [`hash_files`] for files in the order of their names.
 fn hash_sorted<'a>(files: impl ExactSizeIterator<Item = &'a FileBuf>) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"embermesh/app/v1\0");
-    h.update((files.len() as u32).to_le_bytes());
+    let mut h = hash_start(files.len());
     for f in files {
-        // At most 12 bytes; a file on a FAT card is shorter than 4 GiB.
-        h.update([f.name.len() as u8]);
-        h.update(f.name.as_bytes());
-        h.update((f.data.len() as u32).to_le_bytes());
+        hash_head(&mut h, f);
         h.update(&f.data);
     }
     h.finalize().into()
+}
+
+/// What comes before the first of `count` files.
+fn hash_start(count: usize) -> Sha256 {
+    let mut h = Sha256::new();
+    h.update(b"embermesh/app/v1\0");
+    h.update((count as u32).to_le_bytes());
+    h
+}
+
+/// What comes before the bytes of a file.
+fn hash_head(h: &mut Sha256, f: &FileBuf) {
+    // At most 12 bytes; a file on a FAT card is shorter than 4 GiB.
+    h.update([f.name.len() as u8]);
+    h.update(f.name.as_bytes());
+    h.update((f.data.len() as u32).to_le_bytes());
 }
 
 const CFG_NAME: &str = "APP.CFG";
@@ -77,6 +88,62 @@ pub struct Package {
     hash: [u8; 32],
 }
 
+/// An app whose files are checked and being hashed, a piece at a time: hashing [`CODE_MAX`] bytes at
+/// once can take longer than a device may stand still. It owns the files until it is a [`Package`].
+pub struct Hashing {
+    cfg: Cfg,
+    files: Vec<FileBuf>,
+    hash: Sha256,
+    /// The file that is next, or being hashed.
+    file: usize,
+    /// So many bytes of it are done.
+    at: usize,
+}
+
+impl core::fmt::Debug for Hashing {
+    /// Without the files.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Hashing")
+            .field("file", &self.file)
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Hashing {
+    /// Hashes about `max` bytes more, and one at least. Whether there is more to do.
+    pub fn step(&mut self, max: usize) -> bool {
+        let mut left = max.max(1);
+        while let Some(f) = self.files.get(self.file) {
+            if left == 0 {
+                return true;
+            }
+            if self.at == 0 {
+                hash_head(&mut self.hash, f);
+            }
+            let n = left.min(f.data.len() - self.at);
+            self.hash.update(&f.data[self.at..self.at + n]);
+            self.at += n;
+            left -= n;
+            if self.at == f.data.len() {
+                self.file += 1;
+                self.at = 0;
+            }
+        }
+        false
+    }
+
+    /// The app, with whatever was not hashed yet hashed now.
+    pub fn finish(mut self) -> Package {
+        while self.step(usize::MAX) {}
+        Package {
+            cfg: self.cfg,
+            files: self.files,
+            hash: self.hash.finalize().into(),
+        }
+    }
+}
+
 impl Package {
     /// Checks and hashes the `files` of the app in `folder`: its `APP.CFG` and every `.LUA` file, in
     /// any order. `served` as in [`cfg::parse`](crate::cfg::parse).
@@ -89,6 +156,15 @@ impl Package {
     /// [`Broken::DuplicateFile`], never one of the two. `APP.CFG` comes before the limits, so that an
     /// app for a newer firmware is [`Broken::NeedsNewer`] also when it breaks one of them.
     pub fn build(folder: AppId, files: Vec<FileBuf>, served: Perms) -> Result<Self, Broken> {
+        Self::begin(folder, files, served).map(Hashing::finish)
+    }
+
+    /// Like [`Package::build`], but only checks: the hashing is left to [`Hashing`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Package::build`].
+    pub fn begin(folder: AppId, files: Vec<FileBuf>, served: Perms) -> Result<Hashing, Broken> {
         let mut files = files;
         files.retain(|f| f.name == CFG_NAME || is_source(&f.name));
         files.sort_unstable_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
@@ -116,8 +192,14 @@ impl Package {
         if loaded > usize::from(cfg.memory_kib) * 1024 {
             return Err(Broken::CodeOverMemory);
         }
-        let hash = hash_sorted(files.iter());
-        Ok(Self { cfg, files, hash })
+        let hash = hash_start(files.len());
+        Ok(Hashing {
+            cfg,
+            files,
+            hash,
+            file: 0,
+            at: 0,
+        })
     }
 
     /// What `APP.CFG` says.
@@ -222,6 +304,29 @@ mod tests {
             assert_eq!(names, ["a-1.lua", "main.lua", "util.lua"]);
             assert_eq!(sources[1].1, b"return 1");
             assert_eq!(sources[2].1, b"-- u");
+        }
+    }
+
+    #[test]
+    fn hashing_in_pieces_gives_the_same_hash() {
+        let files = app(vec![file("A.LUA", b""), file("B.LUA", &[b'-'; 300])]);
+        let want = hash_files(&files);
+        for piece in [0, 1, 2, 63, 64, 65, 100, 1000, usize::MAX] {
+            let mut h =
+                Package::begin(snake(), files.clone(), Perms::FULLSCREEN).expect("a good app");
+            let mut steps = 1;
+            while h.step(piece) {
+                steps += 1;
+            }
+            let bytes: usize = files.iter().map(|f| f.data.len()).sum();
+            assert!(steps <= bytes / piece.max(1) + 1, "{piece}: {steps} steps");
+            assert!(!h.step(piece), "it stays done");
+            assert_eq!(h.finish().hash(), &want, "in pieces of {piece}");
+            // Whoever does not wait gets the same.
+            let mut h =
+                Package::begin(snake(), files.clone(), Perms::FULLSCREEN).expect("a good app");
+            h.step(piece);
+            assert_eq!(h.finish().hash(), &want);
         }
     }
 

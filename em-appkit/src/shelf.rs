@@ -107,6 +107,14 @@ pub enum ShelfIn {
         /// What the card gave.
         result: Result<ReadApp, ReadFail>,
     },
+    /// Like [`ShelfIn::Read`], from a caller that has made the package itself, to hash it in pieces
+    /// ([`Package::begin`]) with the permissions this shelf serves.
+    Checked {
+        /// As in [`ShelfIn::Read`].
+        ticket: u64,
+        /// The app, and [`ReadApp::saved_data`].
+        app: (Package, Option<u32>),
+    },
     /// The user allows the app that is asked about.
     Allow {
         /// Delete what an earlier app with this id has saved. It counts only where the page offers
@@ -259,6 +267,13 @@ impl Shelf {
             (ShelfIn::Read { ticket, result }, At::Reading(id)) if ticket == self.ticket => {
                 self.read(id, result, a)
             }
+            (ShelfIn::Checked { ticket, app }, At::Reading(id))
+                if ticket == self.ticket
+                    && app.0.cfg().id == id
+                    && self.served.has(app.0.cfg().perms) =>
+            {
+                self.checked(app.0, app.1, a)
+            }
             (
                 ShelfIn::Allow { delete_data },
                 At::Ask {
@@ -325,6 +340,7 @@ impl Shelf {
             // It does not belong here: a late answer, or a key pressed twice.
             (
                 ShelfIn::Read { .. }
+                | ShelfIn::Checked { .. }
                 | ShelfIn::Allow { .. }
                 | ShelfIn::Deleted(_)
                 | ShelfIn::Tick(_),
@@ -375,10 +391,19 @@ impl Shelf {
             Ok(p) => p,
             Err(b) => return fail(id, OpenFail::Broken(b)),
         };
+        self.checked(package, app.saved_data, a)
+    }
+
+    /// The app that was asked for is read and hashed.
+    fn checked(
+        &mut self,
+        package: Package,
+        saved_data: Option<u32>,
+        a: &mut Approvals,
+    ) -> (At, ShelfOut) {
         match a.check(&package) {
             Check::Allowed(perms) => self.start(package, perms, a),
             check => {
-                let saved_data = app.saved_data;
                 let at = At::Ask {
                     package,
                     check,
@@ -803,6 +828,40 @@ mod tests {
         s.step(ShelfIn::Open(id("A")), &mut a);
         s.card(app("A", "", None), &mut a);
         assert_eq!(failed(&s), Some(OpenFail::Broken(Broken::NeedsNewer)));
+    }
+
+    #[test]
+    fn a_package_made_by_the_caller_counts_like_one_made_here() {
+        let package =
+            |name, served| Package::build(id(name), files(name, ""), served).expect("a good app");
+        let mut a = Approvals::new();
+        let mut s = Shelf::serving(SERVED);
+        s.step(ShelfIn::Open(id("A")), &mut a);
+        let ticket = s.ticket;
+        // An answer to an earlier read, and another app: both are dropped.
+        for (ticket, name) in [(ticket.wrapping_sub(1), "A"), (ticket, "B")] {
+            let app = (package(name, SERVED), None);
+            s.step(ShelfIn::Checked { ticket, app }, &mut a);
+            assert!(matches!(s.state(), ShelfState::Reading(_)), "{name}");
+        }
+        let app = (package("A", SERVED), Some(7));
+        let out = s.step(ShelfIn::Checked { ticket, app }, &mut a);
+        assert!(matches!(out, ShelfOut::Nothing), "it is not allowed yet");
+        let ShelfState::Ask {
+            check: Check::New,
+            saved_data: Some(7),
+            ..
+        } = s.state()
+        else {
+            panic!("a new app is asked about");
+        };
+        // A permission that this shelf does not serve.
+        let mut s = Shelf::new();
+        s.step(ShelfIn::Open(id("A")), &mut a);
+        let ticket = s.ticket;
+        let app = (package("A", SERVED), None);
+        s.step(ShelfIn::Checked { ticket, app }, &mut a);
+        assert!(matches!(s.state(), ShelfState::Reading(_)));
     }
 
     /// Allows the app that is asked about and saves the approval.
