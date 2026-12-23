@@ -312,6 +312,26 @@ impl Button {
     }
 }
 
+/// The words of the Status line of an own message: how far it got, and how it travelled.
+pub(crate) fn status_words(msg: &Message) -> HString<40> {
+    let mut st = fmt!(40, "");
+    if let Some(dv) = msg.delivery {
+        let _ = st.push_str(delivery_word(dv));
+    }
+    if msg.sent_as_flood {
+        let _ = st.push_str(", as flood");
+    }
+    if msg.via_app {
+        let _ = st.push_str(", phone");
+    }
+    // An app on the card proposed it, and the owner confirmed it on this page.
+    #[cfg(feature = "apps")]
+    if msg.by_card_app {
+        let _ = st.push_str(", app");
+    }
+    st
+}
+
 struct View {
     w: i32,
     body: Option<HString<BODY_MAX>>,
@@ -715,16 +735,7 @@ impl Sheet {
                 if *page == MsgPage::Info {
                     lines.push(("Time", fmt!(40, "{}", format::date_time(msg.time, *tz))));
                     if msg.outgoing {
-                        let mut st = fmt!(40, "");
-                        if let Some(dv) = msg.delivery {
-                            let _ = st.push_str(delivery_word(dv));
-                        }
-                        if msg.sent_as_flood {
-                            let _ = st.push_str(", as flood");
-                        }
-                        if msg.via_app {
-                            let _ = st.push_str(", phone");
-                        }
+                        let st = status_words(msg);
                         lines.push(("Status", st));
                     } else {
                         let route = match msg.route {

@@ -209,6 +209,8 @@ pub mod app_page;
 #[cfg(feature = "apps")]
 pub(crate) mod cards;
 pub mod fw;
+#[cfg(feature = "apps")]
+mod prompt;
 pub mod shade;
 pub mod touch;
 
@@ -302,6 +304,9 @@ pub struct Ui {
     /// The page about an app that ended, while it is up.
     #[cfg(any(test, feature = "apps"))]
     app_page: Option<app_page::AppPage>,
+    /// The page that asks the owner to confirm a message an app wants to send.
+    #[cfg(feature = "apps")]
+    prompt: Option<alloc::boxed::Box<crate::screens::sendpage::Prompt>>,
     /// The app that has the screen, while one does: nobody sees the rest of the UI.
     #[cfg(any(test, feature = "apps"))]
     app: Option<app_page::Running>,
@@ -524,6 +529,8 @@ impl Ui {
             pass: PassFlow::new(),
             #[cfg(any(test, feature = "apps"))]
             app_page: None,
+            #[cfg(feature = "apps")]
+            prompt: None,
             #[cfg(any(test, feature = "apps"))]
             app: None,
             #[cfg(any(test, feature = "apps"))]
@@ -3328,6 +3335,12 @@ impl Ui {
             |c| c.fill_rect(Rect::SCREEN, BG),
         );
         self.paint_status_bar(p);
+        // The firmware's own page, over the app that asked.
+        #[cfg(feature = "apps")]
+        if let Some(prompt) = &self.prompt {
+            prompt.paint(p, self.now_ms);
+            return;
+        }
         #[cfg(any(test, feature = "apps"))]
         if let Some(app) = &self.app {
             app.paint(p);

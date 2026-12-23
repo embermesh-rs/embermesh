@@ -17,6 +17,8 @@ pub mod overlay;
 pub mod passphrase;
 pub mod radio;
 pub mod section;
+#[cfg(feature = "apps")]
+pub mod sendpage;
 pub mod settings;
 pub mod splash;
 pub mod storage;

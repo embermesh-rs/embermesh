@@ -455,10 +455,12 @@ mod tests {
         assert_eq!(n.send_bound(&to, "x"), Ok(MsgId(5)));
         assert_eq!(n.node.1, [(to, "x".into())]);
         assert_eq!(n.message_range(), Some((MsgId(1), MsgId(5))));
-        // A node without them refuses, and nothing prints what the recipient is bound to.
+        // The fake node answers from its own tables: a chat that is not in them is refused, and
+        // nothing prints what the recipient is bound to.
         let mut plain = FakeNode::with_update();
-        assert_eq!(plain.send_target(conv), None);
-        let to = Sender::target(conv);
+        let absent = ConvId::Channel(9);
+        assert_eq!(plain.send_target(absent), None);
+        let to = Sender::target(absent);
         assert_eq!(plain.send_bound(&to, "x"), Err(SendError::NotFound));
         assert_eq!(plain.message_range(), None);
         assert!(!alloc::format!("{to:?}").contains("165"));

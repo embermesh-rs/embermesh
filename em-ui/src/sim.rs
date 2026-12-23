@@ -134,6 +134,19 @@ pub struct FakeNode {
     /// The node opens apps from a card (off: the Apps list is as it was without the feature).
     #[cfg(feature = "apps")]
     pub shelf_on: bool,
+    /// Full keys of contacts by 6-byte prefix; a contact without an entry has the key made of its
+    /// 8 shown bytes, repeated.
+    #[cfg(feature = "apps")]
+    pub keys: Vec<([u8; 6], [u8; 32])>,
+    /// What makes a channel's tag besides its index and name (its secret, in the real node).
+    #[cfg(feature = "apps")]
+    pub salts: Vec<(u8, u8)>,
+    /// Messages of apps that wait for the mesh step: the message, the recipient, the text.
+    #[cfg(feature = "apps")]
+    pub bound_pending: Vec<(MsgId, crate::model::SendTarget, String)>,
+    /// What went on air for apps, oldest first.
+    #[cfg(feature = "apps")]
+    pub on_air: Vec<(crate::model::SendTarget, String)>,
     next_id: u32,
 }
 
@@ -259,6 +272,14 @@ impl FakeNode {
             shelf: crate::sim_shelf::SimShelf::new(),
             #[cfg(feature = "apps")]
             shelf_on: false,
+            #[cfg(feature = "apps")]
+            keys: Vec::new(),
+            #[cfg(feature = "apps")]
+            salts: Vec::new(),
+            #[cfg(feature = "apps")]
+            bound_pending: Vec::new(),
+            #[cfg(feature = "apps")]
+            on_air: Vec::new(),
             next_id: 1,
         };
         n.status.last_heard = None;
@@ -551,6 +572,82 @@ impl FakeNode {
         self.msgs.push(m);
         self.revs.messages += 1;
         id
+    }
+
+    /// The full key of the contact with this 6-byte prefix at `shown` (8 bytes).
+    #[cfg(feature = "apps")]
+    fn key_of(&self, prefix: [u8; 6], shown: [u8; 8]) -> [u8; 32] {
+        if let Some((_, k)) = self.keys.iter().find(|(p, _)| *p == prefix) {
+            return *k;
+        }
+        let mut k = [0u8; 32];
+        for (i, b) in k.iter_mut().enumerate() {
+            *b = shown[i % 8];
+        }
+        k[..6].copy_from_slice(&prefix);
+        k
+    }
+
+    /// The recipient behind `conv` as the live tables say: one contact with the prefix, or the
+    /// channel.
+    #[cfg(feature = "apps")]
+    pub fn mesh_target(&self, conv: ConvId) -> Option<crate::model::SendTarget> {
+        use crate::model::{ConvKind, SendTarget};
+        match conv {
+            ConvId::Dm(p) => {
+                let mut same = self.contacts.iter().filter(|c| c.prefix == p);
+                let c = same.next()?;
+                if same.next().is_some() {
+                    return None;
+                }
+                Some(SendTarget {
+                    conv,
+                    kind: ConvKind::Dm(c.kind),
+                    name: c.name.clone(),
+                    bind: self.key_of(p, c.key_prefix8),
+                })
+            }
+            ConvId::Channel(i) => {
+                let c = self.channels.iter().find(|c| c.idx == i)?;
+                let salt = self.salts.iter().find(|(s, _)| *s == i).map_or(0, |s| s.1);
+                // A stand-in for the SHA-256 of the secret and the name: it moves with both.
+                let mut bind = [0u8; 32];
+                let mut h: u32 = 0x811C_9DC5 ^ u32::from(salt) ^ (u32::from(i) << 8);
+                for (n, b) in bind.iter_mut().enumerate() {
+                    let ch = c
+                        .name
+                        .as_bytes()
+                        .get(n % c.name.len().max(1))
+                        .copied()
+                        .unwrap_or(0);
+                    h = (h ^ u32::from(ch) ^ n as u32).wrapping_mul(0x0100_0193);
+                    *b = (h >> 24) as u8;
+                }
+                Some(SendTarget {
+                    conv,
+                    kind: ConvKind::Channel(c.kind),
+                    name: c.name.clone(),
+                    bind,
+                })
+            }
+        }
+    }
+
+    /// The mesh step: right before a message of an app goes out, the live tables must still hold
+    /// exactly the recipient. Otherwise the message fails and nothing goes on air.
+    #[cfg(feature = "apps")]
+    pub fn mesh_step(&mut self) {
+        for (id, to, body) in core::mem::take(&mut self.bound_pending) {
+            let ok = self.mesh_target(to.conv).as_ref() == Some(&to)
+                && body.len() <= self.max_text_bytes(to.conv);
+            if let Some(m) = self.msgs.iter_mut().find(|m| m.id == id) {
+                m.delivery = Some(if ok { Delivery::Sent } else { Delivery::Failed });
+            }
+            if ok {
+                self.on_air.push((to, body));
+            }
+            self.revs.messages += 1;
+        }
     }
 
     /// Adds an incoming message (no event, no unread bump).
@@ -985,6 +1082,42 @@ impl UiNode for FakeNode {
 
     fn message(&self, id: MsgId) -> Option<Message> {
         self.msgs.iter().find(|m| m.id == id).cloned()
+    }
+
+    #[cfg(feature = "apps")]
+    fn send_target(&self, conv: ConvId) -> Option<crate::model::SendTarget> {
+        self.mesh_target(conv)
+    }
+
+    #[cfg(feature = "apps")]
+    fn send_bound(
+        &mut self,
+        to: &crate::model::SendTarget,
+        body: &str,
+    ) -> Result<MsgId, SendError> {
+        if body.is_empty() || body.contains('\0') {
+            return Err(SendError::Empty);
+        }
+        if matches!(to.conv, ConvId::Dm(p) if p[..] != to.bind[..6]) {
+            return Err(SendError::NotFound);
+        }
+        // Like the node's queue: a chat that is not in the tables cannot be queued to.
+        if self.mesh_target(to.conv).is_none() {
+            return Err(SendError::NotFound);
+        }
+        if let Some(e) = self.send_error {
+            return Err(e);
+        }
+        if body.len() > self.max_text_bytes(to.conv) {
+            return Err(SendError::TooLong);
+        }
+        let id = self.push_out(to.conv, body, SAMPLE_NOW, Delivery::Sending, false);
+        if let Some(m) = self.msgs.iter_mut().find(|m| m.id == id) {
+            m.by_card_app = true;
+        }
+        self.bound_pending
+            .push((id, to.clone(), String::from(body)));
+        Ok(id)
     }
 
     fn max_text_bytes(&self, conv: ConvId) -> usize {
@@ -3087,6 +3220,15 @@ pub fn write_all(dir: &std::path::Path, big: bool) -> std::io::Result<Vec<String
     // The apps of the card.
     #[cfg(feature = "apps")]
     for (name, px) in crate::sim_shelf::captures() {
+        std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
+        if big {
+            std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;
+        }
+        names.push(String::from(name));
+    }
+    // The send page.
+    #[cfg(feature = "apps")]
+    for (name, px) in crate::sim_send::captures() {
         std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
         if big {
             std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;
