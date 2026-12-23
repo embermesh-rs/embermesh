@@ -23,6 +23,8 @@ pub struct Events {
     news: bool,
     /// There is at most one request to send at a time, and so one answer.
     answer: Option<u8>,
+    /// The app is held back: it gets nothing.
+    held: bool,
 }
 
 impl Events {
@@ -34,7 +36,18 @@ impl Events {
             redraw: false,
             news: false,
             answer: None,
+            held: false,
         }
+    }
+
+    /// Holds the app back, or lets it go on. What comes meanwhile waits here.
+    pub fn hold(&mut self, on: bool) {
+        self.held = on;
+    }
+
+    /// Whether the app is held back. No timer that is due may get to it either.
+    pub fn held(&self) -> bool {
+        self.held
     }
 
     /// Whether the next event of any kind is taken.
@@ -87,8 +100,12 @@ impl Events {
         }
     }
 
-    /// The next event: a redraw first, then an answer and the news, then the oldest.
+    /// The next event: a redraw first, then an answer and the news, then the oldest. None while the
+    /// app is held back.
     pub fn pop(&mut self) -> Option<Event> {
+        if self.held {
+            return None;
+        }
         if core::mem::take(&mut self.redraw) {
             return Some(Event::Redraw);
         }
@@ -101,7 +118,7 @@ impl Events {
         self.queue.pop_front()
     }
 
-    /// Forgets everything.
+    /// Forgets everything. Nobody is held back any more.
     pub fn clear(&mut self) {
         *self = Self::new();
     }
@@ -154,6 +171,16 @@ impl Input {
             phase: Phase::Up,
         })
     }
+}
+
+/// The most time between an input and its handling in which it still counts as made then, ms.
+pub const LATE_MS: u32 = 100;
+
+/// Whether an input that is handled at `now_ms` may have waited, where the time of an input decides
+/// something. `last_ms` is when the last one was made, `more` whether others wait behind this one: then
+/// it is older than that.
+pub fn is_late(now_ms: u32, last_ms: u32, more: bool) -> bool {
+    more || now_ms.wrapping_sub(last_ms) > LATE_MS
 }
 
 /// The longest line of an app's output in the log.
@@ -263,6 +290,40 @@ mod tests {
         q.push(Event::Answer { code: 0 });
         q.clear();
         assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn an_app_that_is_held_back_gets_all_of_it_later() {
+        let ev = |phase| Event::Touch { x: 1, y: 1, phase };
+        let mut q = Events::new();
+        q.push(ev(Phase::Down));
+        q.hold(true);
+        // The lift that the firmware puts there, and what goes on without the user.
+        q.push(ev(Phase::Up));
+        q.push(Event::News);
+        for _ in 0..EVENTS + 5 {
+            q.push(Event::Click);
+        }
+        assert!(q.held() && q.pop().is_none());
+        q.push(Event::Answer { code: 2 });
+        q.push(Event::Redraw);
+        assert_eq!(q.pop(), None);
+        q.hold(false);
+        let got = drain(&mut q);
+        let first = [
+            Event::Redraw,
+            Event::Answer { code: 2 },
+            Event::News,
+            ev(Phase::Down),
+            ev(Phase::Up),
+        ];
+        assert_eq!(got[..5], first);
+        assert_eq!(got.len(), 3 + EVENTS);
+        // The next app is not held back.
+        q.hold(true);
+        q.clear();
+        q.push(Event::Click);
+        assert_eq!(q.pop(), Some(Event::Click));
     }
 
     #[test]
@@ -385,6 +446,17 @@ mod tests {
         assert_eq!(input.cancel(), Some(up));
         assert_eq!(input.cancel(), None);
         assert_eq!(input.event(touch(5, TouchPhase::Up), true), None);
+    }
+
+    #[test]
+    fn input_that_waited_is_late() {
+        for last in [0, 5_000, u32::MAX - 50] {
+            let at = |ms| last.wrapping_add(ms);
+            assert!(!is_late(last, last, false));
+            assert!(!is_late(at(LATE_MS), last, false));
+            assert!(is_late(at(LATE_MS + 1), last, false));
+            assert!(is_late(last, last, true), "another came after it");
+        }
     }
 
     fn lines(text: &[u8]) -> Vec<String> {

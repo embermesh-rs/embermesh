@@ -77,8 +77,7 @@ draw()
 ### Asking the firmware
 
 These functions ask the firmware, which decides for each call whether the app may. The bench image and
-the simulator answer them, with the same code. **Those of `contacts`, `channels`, `messages` and `send`
-work in the simulator only**: the firmware does not open an app that asks for their permissions yet.
+the simulator answer them, with the same code.
 
 | Function | What it does |
 |---|---|
@@ -214,8 +213,9 @@ The dispatcher, `AppApi`, has no thread and no hardware. The table at the start 
 | When | Call | Then |
 |---|---|---|
 | A call was answered | `AppApi::take_prompt` | A draft: hold the app back, open the page with `Ui::prompt_open` |
-| The page is painted on the lit panel | `Ui::prompt_seen` | Input counts from 1.5 seconds later |
+| The page is painted on the lit panel, and `Ui::prompt_unseen` | `Ui::prompt_seen` | Input counts from 1.5 seconds later |
 | Input, while `Ui::prompt_active` | `Ui::prompt_input` | Nothing of it goes to the app or its page |
+| Input that waited before it was handled | `Ui::prompt_ignore` | It counts for nothing and starts the quiet time anew |
 | In every turn, and at `Ui::prompt_deadline` | `Ui::prompt_poll` | An end: `AppApi::prompt_ended` |
 | The page has ended | `AppApi::prompt_ended` | Let the app go on, with the events `Redraw` and `Answer` with that code |
 | The node has changed | `AppApi::news` | True: the event `News` |
@@ -225,6 +225,8 @@ The dispatcher, `AppApi`, has no thread and no hardware. The table at the start 
   it (`AppUi::let_go`, and an `Up` in its queue). Calls are still served, and `gfx.present` is answered as
   on a dark screen, with 0 pixels after 20 ms.
 - `News` and `Answer` have a place outside the queue of events, which can be full.
+- Before each input the firmware asks again whether the app has to be closed. A click of the trackball
+  counts when it ends, because holding it closes the app and must not press "Send" first.
 - The permissions are those of the user's approval. `AppApi` checks them before it looks at the request
   or at the node.
 
@@ -240,7 +242,8 @@ The dispatcher, `AppApi`, has no thread and no hardware. The table at the start 
 | Log | 1 KiB waits to be read; older text is dropped and counted |
 | WiFi | Not together with an app. Turning the WiFi on closes the app; with it on, none opens |
 
-Holding the trackball for 2 seconds closes any app, whatever it does. The device also closes one when
+Holding the trackball for 2 seconds closes any app, whatever it does. Bksp also closes one that shows
+nothing and may not use the whole screen, such as one that only waits for messages. The device also closes one when
 it has to show something that cannot wait, such as an update to decide on, and when a phone is being
 paired, because the user may need the PIN. A page then says why.
 
@@ -367,11 +370,19 @@ cargo xtask flash lilygo-tdeck companion --lua-bench --serial <MAC>
 
 `flash` uses the image that is there, so build first or add `--build`.
 
+**This image never transmits**: the radio's port refuses every frame (`em-radio/tx-lock`). So the page
+that asks about an app's message can be answered with "Send", and everything runs up to the radio. The
+node itself takes its radio for ready, or the page would not come: it needs a radio preset. It then
+shows the message as sent, and keeps it in its history. `get radio.active` counts the refused frames
+(`tx_blocked`), the log says at the start that the image does not transmit, `lua stat` says so too, and
+the names of apps on the screen begin with "TX off". In an image without the lock no `lua` line gives an
+input while the user is asked.
+
 | Console line | What it does |
 |---|---|
 | `lua list` | Lists the test apps (`fw-esp/src/tdeck/app_scripts`) |
-| `lua open <app> [KiB]` | Opens one, with the screen allowed |
-| `lua deny <app>` | Opens one without that |
+| `lua open <app> [KiB]` | Opens one, with everything allowed |
+| `lua deny <app>` | Opens one with nothing allowed |
 | `lua hold` | Closes the app, as holding the trackball does |
 | `lua key <c>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | An input |
 | `lua kill <app or all> <n>` | Opens an app and deletes its thread at a random moment, `n` times |
@@ -379,20 +390,31 @@ cargo xtask flash lilygo-tdeck companion --lua-bench --serial <MAC>
 | `lua stat`, `lua reset` | Memory and stack figures; starts the counts anew |
 | `lua times` | The longest times since the last call: the main thread's turn, hashing, loading, a call, a save, a page |
 
+These apps ask to send, always to the first channel:
+
+| App | What it is for |
+|---|---|
+| `ask` | A page with a button that asks. Prints the answer, and how often its timer ran meanwhile: 0 |
+| `askpic` | Asks over its picture at a click or a key, and goes on drawing: 0 pixels each |
+| `askloop`, `askend` | Asks, and then never comes back or fails: the page goes, and nothing is sent |
+| `askagain` | Asks again all the time: `"wait"`, and `"off"` after three refusals |
+
+To press "Send": `lua ball 1 0` two seconds after the page came, and `lua click` a second later. `lua
+touch` presses nothing there, because its three events come at once. `news` shows nothing and prints how
+many new messages there are.
+
 A new test app is a file in `app_scripts` and its name in the list in `app_bench.rs`.
 
 ## What is missing
 
-1. **Tests on a device.** Opening apps from the card, approving them, and saving their data is tested on
-   a PC only.
-2. **Contacts, channels, messages and sending in the firmware.** The dispatcher, the page that asks and
-   the node's side are there; what [the firmware has to do](#what-the-firmware-has-to-do) is not. It
-   grants the permission for the whole screen and no other one (`SERVED` in
-   `fw-esp/src/tdeck/app_shelf.rs`). An app that asks for more shows as one that needs a newer firmware.
+**Tests on a device.** Opening apps from the card, approving them, saving their data, and the page that
+asks before a message is sent are tested on a PC only. The permissions the firmware grants are `SERVED`
+in `fw-esp/src/tdeck/app_shelf.rs`; an app that asks for another one shows as one that needs a newer
+firmware.
 
 `em_lua::host::Host` has no function that sends, on purpose; an operation of `Host::call` may only ask.
 After a restart no message of an app can be retried or resent, because the card keeps only that an app
 proposed it, not who the user confirmed.
 
-Only after the first of these can `lua-apps` go into the released image. Then it also leaves the list
+Only after these tests can `lua-apps` go into the released image. Then it also leaves the list
 of bench features in `fw-esp/build.rs` and the test in `xtask/src/image.rs`.

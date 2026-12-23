@@ -523,7 +523,7 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `ui-stress` | Bench only: the T-Deck UI redraws the whole screen without pause and walks through its screens. Includes `tdeck-ui`, `dev-stats`, `verbose-logs` and `sd-bench`. | never |
 | `sd-bench` | Bench only: the T-Deck card store logs every backup passphrase and can hex-dump or delete a backup from the USB console. | never (part of `ui-stress`) |
 | `lua-apps` | Lua apps on the T-Deck ([Lua apps on the T-Deck](develop/lua-apps.md)). Includes `handheld-ota`. Marks the image a bench image, because users cannot choose an app and its permissions yet. | never |
-| `lua-bench` | Bench only: `lua-apps` with a USB console that opens built-in test apps, hostile ones among them (`cargo xtask build lilygo-tdeck companion --lua-bench`). | never |
+| `lua-bench` | Bench only: `lua-apps` with a USB console that opens built-in test apps, hostile ones among them (`cargo xtask build lilygo-tdeck companion --lua-bench`). It never transmits (the radio's `tx-lock`). | never |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
 | `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`, with the upload page on the station. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |
 | `ota` | WiFi OTA updates: the upload page, the signed-package checks and the slot writer. Not for an image by itself. | every image with `ota-ap` or `wifi` |

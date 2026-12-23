@@ -833,8 +833,9 @@ lua-apps = ["handheld-ota", "dep:em-lua", "dep:em-appkit", "em-ui/apps", "em-app
 # Bench only, never in an image for use (built only by `cargo xtask build lilygo-tdeck companion
 # --lua-bench`, as `lilygo_tdeck_companion-lua-bench`; never in `build all`, a release or a signed
 # image; marks the image a bench image, which `cargo xtask sign` refuses): `lua ...` lines on the
-# USB console open built-in test apps, hostile ones among them (`tdeck::app_bench`).
-lua-bench = ["lua-apps", "verbose-logs"]
+# USB console open built-in test apps, hostile ones among them (`tdeck::app_bench`). It never transmits
+# (`em-radio/tx-lock`), so the question about an app's message can be answered with "Send" there.
+lua-bench = ["lua-apps", "verbose-logs", "em-radio/tx-lock"]
 # `radio_test_esp` only (needs `EM_TEST_RADIO`): the dev radio bring-up image. Never in a node image.
 radio-test = []
 # `ota_test_esp` only (needs EM_OTA_TEST_PKG_A and EM_OTA_TEST_PKG_B). Never in a node image.

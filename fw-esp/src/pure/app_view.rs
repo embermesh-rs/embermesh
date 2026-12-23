@@ -18,6 +18,12 @@
 //! if that is on the panel. The picture is the app's memory, which the firmware reads only while the
 //! app waits for that. So when the panel loses what is under the dialog, the firmware's page takes the
 //! picture's place until the dialog is over and the app sends its picture again.
+//!
+//! # The firmware's question
+//!
+//! While the firmware asks the user about a message of the app ([`View::ask`]), its page takes the place
+//! of all of that, and no input is the app's. After it the firmware's page is painted again, so that the
+//! question does not stay on the panel with an app that does not draw.
 
 use em_ui::Rect;
 use em_ui::paint::Cell;
@@ -181,6 +187,8 @@ pub struct View {
     /// The firmware's page is to be drawn again.
     page: Retry,
     widgets: Widgets,
+    /// The firmware asks the user something about the app.
+    asks: bool,
 }
 
 impl View {
@@ -195,6 +203,14 @@ impl View {
             picture: Retry::default(),
             page: Retry::default(),
             widgets: Widgets::None,
+            asks: false,
+        }
+    }
+
+    /// Whether the firmware asks the user something about the app now, on its own page.
+    pub fn ask(&mut self, asks: bool, now_ms: u32) {
+        if core::mem::replace(&mut self.asks, asks) != asks {
+            self.spoiled(now_ms);
         }
     }
 
@@ -209,6 +225,7 @@ impl View {
         if !on {
             let dark = Self {
                 widgets: self.widgets,
+                asks: self.asks,
                 ..Self::new(false)
             };
             let was = core::mem::replace(self, dark);
@@ -222,9 +239,11 @@ impl View {
                 Some(Step::Wake)
             }
             Shown::Dark => None,
-            // No picture comes while there is a page or a dialog.
+            // No picture comes while there is a page, a dialog or a question.
             Shown::Waking(since)
-                if self.widgets != Widgets::None || now_ms.wrapping_sub(since) >= WAKE_MS =>
+                if self.asks
+                    || self.widgets != Widgets::None
+                    || now_ms.wrapping_sub(since) >= WAKE_MS =>
             {
                 self.shown = Shown::Page;
                 Some(Step::Page)
@@ -236,7 +255,7 @@ impl View {
             Shown::Page if self.page.due(now_ms) => Some(Step::Page),
             Shown::Page | Shown::App if !self.lit && ready(self.light) => Some(Step::Light),
             Shown::Waking(_) | Shown::Page
-                if self.widgets == Widgets::None && self.picture.due(now_ms) =>
+                if !self.asks && self.widgets == Widgets::None && self.picture.due(now_ms) =>
             {
                 self.picture.tried(false, now_ms);
                 Some(Step::Ask)
@@ -317,7 +336,22 @@ impl View {
             Shown::Page => self.widgets != Widgets::None && !self.page.pending(),
             Shown::Dark | Shown::Waking(_) => false,
         };
-        drawn && self.lit
+        drawn && self.lit && !self.asks
+    }
+
+    /// The user sees the firmware's question, all of it as it is now. The input is for that.
+    pub fn question(&self) -> bool {
+        self.asks && self.firmware()
+    }
+
+    /// The user sees the firmware's page with nothing of the app on it.
+    pub fn idle(&self) -> bool {
+        !self.asks && self.widgets == Widgets::None && self.firmware()
+    }
+
+    /// The user sees the firmware's page, whatever is on it.
+    fn firmware(&self) -> bool {
+        self.shown == Shown::Page && !self.page.pending() && self.lit
     }
 
     /// Whether the user sees something of the app for the first time, or again, since the last call:
@@ -626,6 +660,92 @@ mod tests {
         assert_eq!(v.follow(true, RETRY_MS), None);
         v.set_widgets(Widgets::None);
         assert_eq!(v.follow(true, RETRY_MS), Some(Step::Ask));
+    }
+
+    #[test]
+    fn a_question_takes_the_place_of_whatever_the_app_has_there() {
+        for widgets in [Widgets::None, Widgets::Dialog, Widgets::Page] {
+            let mut v = View::new(true);
+            v.sent(true, true, 0);
+            v.set_widgets(widgets);
+            done(&mut v, true, 0);
+            assert!(v.app() && v.begins() && !v.question());
+            v.ask(true, 10);
+            assert!(!v.app() && !v.question(), "it is not painted yet");
+            assert_eq!(done(&mut v, true, 10), [Step::Page]);
+            assert!(v.question() && !v.app() && !v.begins() && !v.idle());
+            v.ask(true, 20);
+            assert_eq!(done(&mut v, true, 20), [], "once");
+            // What changed on it did not get through: nobody acts on what is not there.
+            v.painted(false, false, 30);
+            assert!(!v.question());
+            assert_eq!(done(&mut v, true, 30 + RETRY_MS), [Step::Page]);
+            assert!(v.question());
+            // It is over, and goes from the panel although the app does nothing.
+            v.ask(false, 1000);
+            assert!(!v.question() && !v.app());
+            assert_eq!(done(&mut v, true, 1000), [Step::Page]);
+            assert_eq!(v.app(), widgets != Widgets::None);
+            assert_eq!(v.idle(), widgets == Widgets::None);
+            v.set_widgets(Widgets::None);
+            v.sent(true, true, 1100);
+            assert!(v.app() && !v.idle());
+        }
+    }
+
+    #[test]
+    fn what_was_typed_at_a_question_is_not_the_apps() {
+        let mut v = View::new(true);
+        v.sent(true, true, 0);
+        assert_eq!(app_gets(&mut v, 3), 1);
+        v.ask(true, 10);
+        done(&mut v, true, 10);
+        assert_eq!(app_gets(&mut v, 3), 0);
+        v.ask(false, 20);
+        done(&mut v, true, 20);
+        v.sent(true, true, 30);
+        assert_eq!(app_gets(&mut v, 3), 1, "a new beginning");
+    }
+
+    #[test]
+    fn a_question_in_the_dark_waits_for_the_light() {
+        let mut v = View::new(true);
+        v.sent(true, true, 0);
+        done(&mut v, false, 10);
+        v.ask(true, 20);
+        assert_eq!(
+            done(&mut v, false, 20),
+            [],
+            "an app cannot light the screen"
+        );
+        assert!(!v.question());
+        // Its picture is not waited for.
+        let all = [Step::Wake, Step::Page, Step::Light];
+        assert_eq!(done(&mut v, true, 30), all);
+        assert!(v.question() && !v.app());
+        // Dark and lit again.
+        done(&mut v, false, 40);
+        assert!(!v.question());
+        assert_eq!(done(&mut v, true, 50), all);
+        assert!(v.question());
+        // Over in the dark.
+        done(&mut v, false, 60);
+        v.ask(false, 70);
+        assert_eq!(steps(&mut v, true, 80), [Step::Wake]);
+        v.woke(true, 80);
+        v.sent(true, true, 90);
+        assert_eq!(done(&mut v, true, 90), [Step::Light]);
+        assert!(v.app());
+    }
+
+    #[test]
+    fn a_picture_that_failed_is_not_asked_for_at_a_question() {
+        let mut v = View::new(true);
+        v.sent(false, true, 0);
+        v.ask(true, 1);
+        assert_eq!(done(&mut v, true, RETRY_MS), [Step::Page]);
+        v.ask(false, RETRY_MS);
+        assert_eq!(done(&mut v, true, RETRY_MS), [Step::Page, Step::Ask]);
     }
 
     #[test]

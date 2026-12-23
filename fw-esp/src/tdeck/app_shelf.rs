@@ -58,7 +58,11 @@ use crate::pure::app_run::{Card, Running};
 use crate::pure::app_shelf::{AppShelf, CardView, Platform, StartApp};
 
 /// The permissions this firmware can serve. An app that asks for another one needs a newer firmware.
-pub const SERVED: Perms = Perms::FULLSCREEN;
+pub const SERVED: Perms = Perms::FULLSCREEN
+    .with(Perms::CONTACTS)
+    .with(Perms::CHANNELS)
+    .with(Perms::MSG_READ)
+    .with(Perms::MSG_SEND);
 
 /// The files of the approvals, by slot.
 const FILES: [&str; SLOTS] = [

@@ -1,12 +1,16 @@
 //! Bench builds only (feature `lua-bench`, never in an image for use): `lua ...` lines on the USB
-//! console open the built-in test apps, stop them and report figures. None of them can send
-//! anything over the radio: the interpreter has no function for it.
+//! console open the built-in test apps, stop them and report figures.
+//!
+//! Some of the apps ask to send a message, and `lua click` or `lua key` can answer "Send". Nothing goes
+//! out: this image never transmits ([`em_radio::TX_LOCKED`]). The port refuses every frame, and the
+//! node's `get radio.active` counts them. The apps' names on the screen begin with "TX off". Should an
+//! image be built without that lock, no `lua` line gives an input while the user is asked.
 //!
 //! | line | does |
 //! |---|---|
 //! | `lua list` | the built-in apps |
-//! | `lua open <app> [KiB]` | opens one, as if the user had allowed it the screen |
-//! | `lua deny <app>` | opens one that may not have the screen |
+//! | `lua open <app> [KiB]` | opens one, as if the user had allowed it everything |
+//! | `lua deny <app>` | opens one that may do nothing that needs the user's permission |
 //! | `lua hold` | what holding the trackball for two seconds does: raises the same signal |
 //! | `lua kill <app or all> <n>` | `n` times: opens it and deletes its thread at a random moment without telling the app |
 //! | `lua key <character>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | an input event |
@@ -99,6 +103,12 @@ const SCRIPTS: &[Script] = scripts![
     "dialogs",
     "calls",
     "flood",
+    "ask",
+    "askpic",
+    "askloop",
+    "askend",
+    "askagain",
+    "news",
 ];
 
 impl Script {
@@ -248,7 +258,11 @@ pub fn command(cmd: &str) -> heapless::String<240> {
     let mut r = heapless::String::new();
     // What does not fit the reply is cut off.
     let input = |ev: InputEvent| {
-        if INPUT.try_send(ev).is_ok() {
+        if !em_radio::TX_LOCKED && apps::paused() {
+            // Only the user's own hand may press "Send" where that sends something.
+            "ERR the user is asked, and this image can transmit"
+        } else if INPUT.try_send(ev).is_ok() {
+            super::input::made();
             "OK"
         } else {
             "ERR input queue full"
@@ -286,10 +300,11 @@ pub fn command(cmd: &str) -> heapless::String<240> {
         "touch" => {
             let at = |w, max| number(w).unwrap_or(0).clamp(0, max) as u16;
             let (x, y) = (at(a, 319), at(b, 239));
+            let mut said = "OK";
             for phase in [TouchPhase::Down, TouchPhase::Move, TouchPhase::Up] {
-                let _ = input(InputEvent::Touch { x, y, phase });
+                said = input(InputEvent::Touch { x, y, phase });
             }
-            r.write_str("OK")
+            r.write_str(said)
         }
         "times" => {
             super::app_times::report();
@@ -309,7 +324,8 @@ pub fn command(cmd: &str) -> heapless::String<240> {
             let (main_size, main_left) = crate::chip::sysmem::main_stack().unwrap_or((0, 0));
             write!(
                 r,
-                "internal {} largest {} external {} gate {gate:?} reserve {reserve} app stack left at least {} main stack {main_size} left at least {main_left}",
+                "transmit locked off: {} internal {} largest {} external {} gate {gate:?} reserve {reserve} app stack left at least {} main stack {main_size} left at least {main_left}",
+                em_radio::TX_LOCKED,
                 internal_free(),
                 largest_internal(),
                 external_free(),

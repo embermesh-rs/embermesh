@@ -340,6 +340,9 @@ static MEMORY: Mutex<CriticalSectionRawMutex, RefCell<Memory>> = Mutex::new(RefC
 
 /// Sets the memory for an app's thread aside. Call at boot.
 pub fn init() {
+    if em_radio::TX_LOCKED {
+        warn!("apps: BENCH IMAGE: this node never transmits");
+    }
     let ok = MEMORY.lock(|m| m.borrow_mut().reserve.take());
     if ok {
         info!("apps: {STACK_BLOCK} bytes of internal memory set aside");
@@ -488,6 +491,17 @@ pub(super) fn send(ev: Event) {
     EVENTS.lock(|q| q.borrow_mut().push(ev));
 }
 
+/// Holds the app back, or lets it go on: no event and no timer that is due gets to it meanwhile. It
+/// may still run, and make calls. Ends with the app too.
+pub(super) fn pause(on: bool) {
+    EVENTS.lock(|q| q.borrow_mut().hold(on));
+}
+
+/// Whether the app is held back: the user is asked something about it, or is about to be.
+pub(super) fn paused() -> bool {
+    EVENTS.lock(|q| q.borrow().held())
+}
+
 /// The app's next picture, if it asks to show one.
 pub(super) fn take_request() -> Option<Request> {
     REQUEST.try_take()
@@ -527,9 +541,14 @@ impl Device {
             if STOP.flag().is_set() {
                 return Wait::Stop;
             }
-            if let Some(ev) = EVENTS.lock(|q| q.borrow_mut().pop()) {
+            let (ev, held) = EVENTS.lock(|q| {
+                let mut q = q.borrow_mut();
+                (q.pop(), q.held())
+            });
+            if let Some(ev) = ev {
                 return Wait::Event(ev);
             }
+            let until_ms = until_ms.filter(|_| !held);
             let left = match until_ms.map(|t| t.saturating_sub(self.now_ms())) {
                 Some(0) => return Wait::Due,
                 Some(ms) => ms.min(WAIT_STEP_MS),

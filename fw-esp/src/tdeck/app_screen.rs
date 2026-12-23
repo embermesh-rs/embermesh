@@ -14,6 +14,14 @@
 //! Every turn first asks whether the app has to be closed, and only then does something for it: at most
 //! one picture is shown and one call served. So an app that shows pictures, prints or asks without
 //! pause cannot put off its own end, nor hold up the other tasks for longer than one of these takes.
+//!
+//! # Asking to send
+//!
+//! An app sends nothing itself. When it asks to, it is held back from the answer to its call on
+//! ([`apps::pause`]), and the UI's page asks the user ([`em_ui::app::prompt`]). That page covers all of
+//! the app and has all input but the hold of the trackball. Before each input it is asked again
+//! whether the app has to be closed, so nothing can be confirmed for an app that is over. When the app
+//! is closed the page goes, and nothing is sent that the user has not confirmed.
 
 extern crate alloc;
 
@@ -28,24 +36,25 @@ use em_ui::app::app_api::DataState;
 use em_ui::app::app_page::{AppEnd, EndCause};
 use em_ui::paint::{self, Cell, Paint};
 use em_ui::screens::appui::{AppUi, Outcome};
+use em_ui::screens::sendpage::SendDraft;
 use em_ui::update_node::WithUpdate;
-use em_ui::{Canvas, DirtyList, InputEvent, Rect, StripPlan, Ui};
+use em_ui::{Canvas, DirtyList, InputEvent, Key, Rect, StripPlan, Ui};
 use embassy_futures::select::{Either4, select, select4};
 use embassy_time::{Instant, Timer};
 use esp_hal::dma::DmaTxBuf;
 use log::{info, warn};
 
 use super::app_card;
-use super::app_shelf::Tasks;
+use super::app_shelf::{SERVED, Tasks};
 use super::app_times::{self, What};
 use super::apps::{self, Closed, OpenErr, OpenRequest, Request, Session, Why};
 use super::backlight::Backlight;
-use super::input::INPUT;
+use super::input::{INPUT, last_made_ms};
 use super::st7789::St7789;
 use super::ui_task::{Node, now_ms, sync_or_tick, update_poll};
 use crate::chip::shared_spi::{STRIP_PIXELS, Window};
 use crate::pure::app_call::Call;
-use crate::pure::app_events::{Input, plain_name};
+use crate::pure::app_events::{Input, is_late, plain_name};
 use crate::pure::app_run::{Mail, Running, Saved};
 use crate::pure::app_shelf::{StartApp, StartData};
 use crate::pure::app_view::{Retry, Step, Turned, View, Widgets, uncovers};
@@ -77,7 +86,7 @@ pub async fn turn(
         return (strips, Turned::Nothing);
     };
     let label = app.request.label;
-    let name: heapless::String<32> = plain_name(&app.request.name);
+    let name = shown_name(&app.request.name);
     // The PIN of a pairing is looked up in the settings.
     if !ui.app_may_open() || pairing() {
         info!("apps: \"{label}\" did not open: the user is at something else");
@@ -106,11 +115,14 @@ pub async fn turn(
     let mut app = App {
         session,
         pages: Pages::new(&name, fullscreen),
+        name: name.clone(),
     };
     let why;
     (strips, why) = screen(&mut app, lcd, ui, node, strips, backlight, light).await;
-    // Before anything waits: the last changes are saved, and no call is answered any more.
+    // Before anything waits: the last changes are saved, no call is answered any more, and nothing can
+    // be confirmed for the app.
     node.port.apps.ended();
+    ui.prompt_drop();
     let closed = app.session.close(why).await;
     #[cfg(feature = "lua-bench")]
     super::app_bench::note(&closed);
@@ -122,6 +134,22 @@ pub async fn turn(
         warn!("apps: one app at a time; the request is dropped");
     }
     (strips, Turned::Closed)
+}
+
+/// The app's name on the firmware's pages. In an image that cannot transmit it says that too, so that
+/// nobody takes a message for sent there.
+fn shown_name(name: &str) -> heapless::String<32> {
+    if em_radio::TX_LOCKED {
+        let mut out = heapless::String::new();
+        // What does not fit is cut off.
+        let _ = out.push_str("TX off - ");
+        for c in plain_name::<32>(name).chars() {
+            let _ = out.push(c);
+        }
+        out
+    } else {
+        plain_name(name)
+    }
 }
 
 /// An app that is to open.
@@ -143,7 +171,7 @@ fn take_app(node: &mut Node) -> Option<Opening> {
     }
     let request = apps::take_open()?;
     let perms = if request.permissions.fullscreen {
-        Perms::FULLSCREEN
+        SERVED
     } else {
         Perms::NONE
     };
@@ -220,6 +248,8 @@ fn end_page(why: Why, closed: &Closed) -> AppEnd<'_> {
 struct App {
     session: Session,
     pages: Pages,
+    /// Its name on the firmware's pages.
+    name: heapless::String<32>,
 }
 
 /// The app's page and dialog, and what of them is painted.
@@ -231,6 +261,10 @@ struct Pages {
     opened: bool,
     /// What was painted.
     cells: Vec<Cell>,
+    /// The message the user is to be asked about, until the page for that opens.
+    draft: Option<SendDraft>,
+    /// That page is up: nothing of the app is shown.
+    covered: bool,
 }
 
 impl Pages {
@@ -240,6 +274,8 @@ impl Pages {
             open: false,
             opened: false,
             cells: Vec::new(),
+            draft: None,
+            covered: false,
         }
     }
 
@@ -250,7 +286,7 @@ impl Pages {
 
     /// What of it is to be on the screen.
     fn widgets(&self) -> Widgets {
-        if !self.open {
+        if !self.open || self.covered {
             Widgets::None
         } else if self.ui.has_page() {
             Widgets::Page
@@ -263,7 +299,7 @@ impl Pages {
 
     /// Paints it, over whatever is there.
     fn paint(&self, p: &mut Paint<'_, '_>) {
-        if self.open {
+        if self.open && !self.covered {
             self.ui.paint(p);
         }
     }
@@ -289,6 +325,7 @@ async fn screen(
     let App {
         session: app,
         pages,
+        name,
     } = app;
     // Meant for what was on the screen before.
     discard_input();
@@ -298,11 +335,7 @@ async fn screen(
     let (mut drained, mut polled) = (now_ms(), now_ms());
     loop {
         // Before anything is done for the app.
-        let why = app
-            .over()
-            .or_else(|| ui.app_must_yield().then_some(Why::Ui))
-            .or_else(|| pairing().then_some(Why::Pairing));
-        if let Some(why) = why {
+        if let Some(why) = must_close(app, ui) {
             // An unlit panel is lit when the UI is on it.
             *light = if view.is_lit() || lcd.is_asleep() {
                 Retry::default()
@@ -324,7 +357,8 @@ async fn screen(
         } else {
             serve(app, pages, node, &mut call);
         }
-        if pages.ui.grabs_input()
+        ask_user(name, pages, &mut view, ui, node);
+        if (pages.ui.grabs_input() || apps::paused())
             && let Some(lift) = input.cancel()
         {
             // The finger is the page's from now on.
@@ -337,6 +371,10 @@ async fn screen(
         if view.begins() {
             // Typed while the picture or page was on its way, before the user could see it.
             discard_input();
+        }
+        if view.question() && ui.prompt_unseen() {
+            // From now on the time runs after which input counts.
+            ui.prompt_seen(now_ms());
         }
         if view.is_lit() {
             backlight.set_pct(UI_BRIDGE.backlight_pct());
@@ -351,16 +389,19 @@ async fn screen(
             INPUT.receive(),
             UI_BRIDGE.changed(),
             select(apps::wake(), super::app_shelf::wake()),
-            Timer::after_millis(wait_ms(node)),
+            Timer::after_millis(wait_ms(ui, node)),
         )
         .await
         {
-            Either4::First(ev) => take_input(&mut input, &view, pages, ui, node, ev),
-            Either4::Second(()) => sync_or_tick(ui, node, &UI_BRIDGE, now_ms()),
+            Either4::First(ev) => take_input(app, &mut input, &view, pages, ui, node, ev),
+            Either4::Second(()) => {
+                sync_or_tick(ui, node, &UI_BRIDGE, now_ms());
+                tell_news(node);
+            }
             Either4::Third(_) | Either4::Fourth(()) => {}
         }
         while let Ok(ev) = INPUT.try_receive() {
-            take_input(&mut input, &view, pages, ui, node, ev);
+            take_input(app, &mut input, &view, pages, ui, node, ev);
         }
         // What the user did on a page is not dropped: it waits there while the app's queue is full.
         while apps::has_room()
@@ -385,13 +426,66 @@ async fn screen(
     }
 }
 
+/// Why the app has to be closed now, if it has to.
+fn must_close(app: &Session, ui: &Ui) -> Option<Why> {
+    app.over()
+        .or_else(|| ui.app_must_yield().then_some(Why::Ui))
+        .or_else(|| pairing().then_some(Why::Pairing))
+}
+
+/// Opens the page about a message the app wants to send, moves it on, and lets the app go on when it
+/// has ended.
+fn ask_user(name: &str, pages: &mut Pages, view: &mut View, ui: &mut Ui, node: &mut Node) {
+    let now = Instant::now().as_millis();
+    // The clock of the UI, which wraps.
+    let ui_now = now as u32;
+    // Not over the notice about a full-screen app, which the user has to see.
+    if pages.open
+        && let Some(draft) = pages.draft.take()
+    {
+        info!("apps: the user is asked about a message of the app");
+        ui.prompt_open(name, draft, ui_now);
+        // Meant for what was on the screen before.
+        discard_input();
+    }
+    if let Some(end) = ui.prompt_poll(node, ui_now) {
+        info!("apps: the question about the message has ended: {end:?}");
+        // After a factory reset there is nobody to tell; the app is closed in the next turn.
+        let code = node
+            .port
+            .apps
+            .running()
+            .and_then(|run| run.prompt_ended(end, now));
+        if let Some(code) = code {
+            apps::send(Event::Redraw);
+            apps::send(Event::Answer { code });
+        }
+        apps::pause(false);
+    }
+    pages.covered = ui.prompt_active();
+    view.ask(pages.covered, ui_now);
+}
+
+/// Tells the app when there are new messages, if it wants to know.
+fn tell_news(node: &mut Node) {
+    let WithUpdate { node, port } = node;
+    if port.apps.running().is_some_and(|run| run.news(node)) {
+        apps::send(Event::News);
+    }
+}
+
 /// How long to wait for something to happen, ms.
-fn wait_ms(node: &Node) -> u64 {
-    node.port
-        .apps
-        .wait_ms()
-        .unwrap_or(TURN_MS)
-        .min(TURN_MS)
+fn wait_ms(ui: &Ui, node: &Node) -> u64 {
+    let now = now_ms();
+    let question = ui.prompt_deadline().map(|at| {
+        let left = at.wrapping_sub(now);
+        // One that has passed is due now.
+        if left > u32::MAX / 2 { 0 } else { left }
+    });
+    [node.port.apps.wait_ms(), question]
+        .into_iter()
+        .flatten()
+        .fold(TURN_MS, u32::min)
         .into()
 }
 
@@ -407,7 +501,8 @@ async fn present(
     if !app.may_draw {
         // The runtime asks for nothing then. This does not rely on it.
         apps::answer(request, None);
-    } else if view.dark() {
+    } else if view.dark() || apps::paused() {
+        // Nobody sees it, or the user is asked something.
         Timer::after_millis(DARK_MS).await;
         apps::answer(request, Some(0));
     } else {
@@ -452,6 +547,14 @@ fn serve(app: &mut Session, pages: &mut Pages, node: &mut Node, open: &mut Optio
     };
     let reply = run.serve(mail, node, &mut pages.ui, &mut Tasks, now);
     app_times::note(What::Call, began);
+    if reply.is_some()
+        && let Some(draft) = run.take_prompt()
+    {
+        // Before the app hears of it, so that nothing gets to it until the user has answered.
+        apps::pause(true);
+        pages.ui.let_go();
+        pages.draft = Some(draft);
+    }
     if let Some(reply) = reply
         && let Some(call) = open.take()
     {
@@ -605,8 +708,10 @@ pub(super) fn discard_input() {
 }
 
 /// Hands an input to the app, or to its page or dialog, if the user sees that. In every case it counts
-/// as the user's doing for the screen's timeout, and wakes a dark screen.
+/// as the user's doing for the screen's timeout, and wakes a dark screen. While the user is asked about a
+/// message, all of it is for that.
 fn take_input(
+    app: &Session,
     input: &mut Input,
     view: &View,
     pages: &mut Pages,
@@ -619,7 +724,28 @@ fn take_input(
         return;
     }
     super::note_input();
-    let mine = ui.app_input(node, now_ms()) && view.app() && pages.open;
+    if ui.prompt_active() {
+        let now = now_ms();
+        let late = is_late(now, last_made_ms(), !INPUT.is_empty());
+        #[cfg(feature = "lua-bench")]
+        super::app_bench::to_ui(&ev);
+        if must_close(app, ui).is_some() {
+            // Nothing is confirmed for an app that is over.
+        } else if ui.screen_on() && (late || !view.question()) {
+            // It waited, or the user does not see the page as it is now.
+            ui.prompt_ignore(now);
+        } else {
+            // On a dark screen it only wakes that.
+            ui.prompt_input(ev, node, now);
+        }
+        return;
+    }
+    let lit = ui.app_input(node, now_ms());
+    if lit && view.idle() && !app.may_draw && ev == InputEvent::Key(Key::Backspace) {
+        // An app that shows nothing, such as one that only waits for messages.
+        apps::hold();
+    }
+    let mine = lit && view.app() && pages.open;
     #[cfg(feature = "lua-bench")]
     if mine {
         super::app_bench::to_app(&ev);

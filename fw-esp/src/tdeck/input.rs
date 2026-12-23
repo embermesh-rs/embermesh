@@ -95,6 +95,8 @@ fn emit(ev: InputEvent) {
     if INPUT.try_send(ev).is_err() {
         debug!("input: queue full, event dropped");
     }
+    #[cfg(feature = "lua-apps")]
+    made();
 }
 
 /// How long a direction's left-over edges (fewer than a step) are kept without a new edge: a
@@ -187,7 +189,15 @@ async fn click_task(mut pin: Input<'static>) -> ! {
         pin.wait_for_falling_edge().await;
         Timer::after_millis(CLICK_DEBOUNCE_MS).await;
         if pin.is_low() {
-            emit(InputEvent::Click);
+            // While the user is asked about a message of an app, a click counts when it ends: holding
+            // the trackball closes the app, and must not press "Send" before that.
+            #[cfg(feature = "lua-apps")]
+            let asked = super::apps::paused();
+            #[cfg(not(feature = "lua-apps"))]
+            let asked = false;
+            if !asked {
+                emit(InputEvent::Click);
+            }
             // Holding it closes the app that runs, whatever the app does: this task runs above it.
             #[cfg(feature = "lua-apps")]
             if embassy_time::with_timeout(APP_HOLD, pin.wait_for_high())
@@ -195,6 +205,8 @@ async fn click_task(mut pin: Input<'static>) -> ! {
                 .is_err()
             {
                 super::apps::hold();
+            } else if asked && super::apps::paused() {
+                emit(InputEvent::Click);
             }
             pin.wait_for_high().await;
             Timer::after_millis(CLICK_DEBOUNCE_MS).await;
@@ -269,4 +281,23 @@ async fn keyboard_task(mut bus: I2c<'static, Blocking>, touch_int: Input<'static
             emit(InputEvent::Ball { dx, dy });
         }
     }
+}
+
+/// When the last input was put in the queue ([`super::ui_task::now_ms`]).
+#[cfg(feature = "lua-apps")]
+static MADE_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// An input was put in the queue now.
+#[cfg(feature = "lua-apps")]
+pub(super) fn made() {
+    MADE_MS.store(
+        super::ui_task::now_ms(),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// When the last input was put in the queue.
+#[cfg(feature = "lua-apps")]
+pub(super) fn last_made_ms() -> u32 {
+    MADE_MS.load(core::sync::atomic::Ordering::Relaxed)
 }
