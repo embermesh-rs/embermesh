@@ -252,10 +252,10 @@ impl SimShelf {
                 }
                 ShelfOut::Start(pkg, perms, old) => {
                     let id = pkg.cfg().id;
-                    if old == OldData::NoneExpected {
+                    if let OldData::NoneExpected { ticket } = old {
                         // Look before the app runs: the card may be another one by now.
                         let found = self.saved.iter().any(|(i, _)| *i == id);
-                        self.step(ShelfIn::DataChecked { id, found });
+                        self.step(ShelfIn::DataChecked { id, ticket, found });
                         if found {
                             continue;
                         }
