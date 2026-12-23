@@ -33,8 +33,8 @@ pub const WAKE_MS: u32 = 500;
 /// How long after a failure the same is tried again, ms.
 pub const RETRY_MS: u32 = 500;
 
-/// How long after a question Bksp does not close the app, ms: a second press on the question's "Cancel"
-/// is not meant for the app.
+/// How long after a question Bksp is for nobody, ms: a second press that was to cancel the question is
+/// not meant for the app.
 pub const AFTER_QUESTION_MS: u32 = 700;
 
 /// Something that failed, and when it is tried again.
@@ -358,10 +358,20 @@ impl View {
         !self.asks && self.widgets == Widgets::None && self.firmware()
     }
 
-    /// Whether Bksp closes the app at `now_ms`: it shows nothing, and no question was up just before.
-    pub fn bksp_closes(&self, now_ms: u32) -> bool {
+    /// Whether an input at `now_ms` is for nobody: a Bksp (`bksp`) right after a question.
+    fn stray(&self, bksp: bool, now_ms: u32) -> bool {
         let just = |at: u32| now_ms.wrapping_sub(at) < AFTER_QUESTION_MS;
-        self.idle() && !self.asked.is_some_and(just)
+        bksp && self.asked.is_some_and(just)
+    }
+
+    /// Whether an input at `now_ms` is the app's, or its page's. `bksp`: it is that key.
+    pub fn takes(&self, bksp: bool, now_ms: u32) -> bool {
+        self.app() && !self.stray(bksp, now_ms)
+    }
+
+    /// Whether Bksp closes the app at `now_ms`, because it shows nothing.
+    pub fn bksp_closes(&self, now_ms: u32) -> bool {
+        self.idle() && !self.stray(true, now_ms)
     }
 
     /// The user sees the firmware's page, whatever is on it.
@@ -740,6 +750,41 @@ mod tests {
         let mut v = View::new(true);
         v.set_widgets(Widgets::Page);
         assert!(!v.bksp_closes(9_000));
+    }
+
+    #[test]
+    fn a_second_bksp_on_a_question_goes_to_no_app() {
+        let page = |v: &mut View, _| v.set_widgets(Widgets::Page);
+        let dialog = |v: &mut View, _| v.set_widgets(Widgets::Dialog);
+        let picture = |v: &mut View, now| v.sent(true, true, now);
+        let shows: [fn(&mut View, u32); 3] = [page, dialog, picture];
+        for end in [5_000, u32::MAX - 100] {
+            for show in shows {
+                let mut v = View::new(true);
+                show(&mut v, end);
+                done(&mut v, true, end);
+                assert!(v.takes(true, end), "no question yet");
+                v.ask(true, end);
+                done(&mut v, true, end);
+                assert!(!v.takes(true, end) && !v.takes(false, end));
+                v.ask(false, end);
+                show(&mut v, end);
+                done(&mut v, true, end);
+                let last = end.wrapping_add(AFTER_QUESTION_MS - 1);
+                for now in [end, last] {
+                    assert!(!v.takes(true, now) && !v.bksp_closes(now));
+                    assert!(v.takes(false, now), "any other input is the app's");
+                }
+                let over = end.wrapping_add(AFTER_QUESTION_MS);
+                assert!(v.takes(true, over) && v.takes(false, over));
+            }
+        }
+        // An app that shows nothing gets nothing, also later.
+        let mut v = View::new(true);
+        v.ask(true, 0);
+        v.ask(false, 0);
+        done(&mut v, true, 0);
+        assert!(!v.takes(true, AFTER_QUESTION_MS) && !v.takes(false, AFTER_QUESTION_MS));
     }
 
     #[test]

@@ -771,7 +771,7 @@ fn take_input(
         // An app that shows nothing, such as one that only waits for messages.
         apps::hold();
     }
-    let mine = lit && view.app() && pages.open;
+    let mine = lit && view.takes(bksp, now) && pages.open;
     #[cfg(feature = "lua-bench")]
     if mine {
         super::app_bench::to_app(&ev);

@@ -245,7 +245,9 @@ The dispatcher, `AppApi`, has no thread and no hardware. The table at the start 
 | WiFi | Not together with an app. Turning the WiFi on closes the app; with it on, none opens |
 
 Holding the trackball for 2 seconds closes any app, whatever it does. Bksp also closes one that shows
-nothing and may not use the whole screen, such as one that only waits for messages. The device also closes one when
+nothing and may not use the whole screen, such as one that only waits for messages. For 0.7 seconds after
+the page that asks about a message, Bksp does nothing in any app: a second press there is not meant for
+the app. The device also closes one when
 it has to show something that cannot wait, such as an update to decide on, and when a phone is being
 paired, because the user may need the PIN. A page then says why.
 
