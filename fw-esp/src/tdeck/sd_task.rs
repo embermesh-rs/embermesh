@@ -18,10 +18,11 @@
 //! - **Pacing**: work nobody waits for (the count, the snapshots, the preallocation of journal
 //!   segments) sleeps after each step for about as long as the step took, and longer while the
 //!   display draws (`pure::sd_policy::step_pause_us`), so the UI stays at its normal frame time
-//!   and the threads below the main executor get to run. Work the user waits for goes on with
-//!   only a yield between steps: the reads of the start, a backup, the deletion of old folders,
-//!   the halt, and the count itself while a command, or a record that needs new clusters, waits for
-//!   its end.
+//!   and the threads below the main executor get to run; so do the reads of a reopening, during
+//!   which an app may run. The count hurries, with shorter pauses, while a command, or a record that
+//!   needs new clusters, waits for its end; the save of an app does not hurry it, because the app
+//!   would stand still meanwhile. Work the user waits for goes on with only a yield between steps:
+//!   the reads of the first start, a backup, the deletion of old folders, the halt.
 //! - **Journal**: takes the bridge's records 8 at a time and appends them, when 8 wait, when the
 //!   oldest has waited 2 s, or when the UI has been idle 300 ms. Each record leaves the task's
 //!   buffer as soon as its slot is written: after a card error the store is reopened, and the
@@ -53,6 +54,11 @@
 //! - **Lost card**: a card error drops the store; the card is probed again every 2 s and, when it
 //!   answers, opened again in full (with the rollback check). Records wait in the bridge
 //!   meanwhile (up to 256).
+//! - **Failing writes**: after a failed write the store is opened again, but nothing is written
+//!   until a pause is over that grows with each failure (`pure::sd_policy::WriteRetry`). The card
+//!   can be read meanwhile, records wait as for a lost card, and the state stays `Lost`, whose text
+//!   says that new messages are in memory only, until a write works. The saves of apps have their
+//!   own limit, and one that waits goes before the next try.
 //!
 //! Every store call is blocking and bounded (a command and a few blocks, or one unit of
 //! background work); the task yields or sleeps between them, and the radio's interrupt executor
@@ -105,7 +111,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::chip::rng::EspEntropy;
 use crate::chip::shared_spi::SdPort;
-use crate::pure::sd_policy::{self, CtrTable, FILE_MAX};
+use crate::pure::sd_policy::{self, CtrTable, FILE_MAX, Write, WriteRetry};
 
 type Card = SdCard<SdPort>;
 pub(super) type Store = SdStore<Card, SdRng>;
@@ -501,6 +507,10 @@ struct Task {
     waiting_since: Option<u64>,
     appended: bool,
     last_checkpoint: u64,
+    /// When to write again after a failure.
+    retry: WriteRetry,
+    /// The manifest counter seen last: a higher one says that a commit worked.
+    counter: u64,
     preloaded: bool,
     /// The channels snapshot that waits for the contacts snapshot to be written.
     channels: Option<Zeroizing<Vec<u8>>>,
@@ -552,6 +562,8 @@ async fn sd_task() {
         waiting_since: None,
         appended: false,
         last_checkpoint: now_ms(),
+        retry: WriteRetry::new(),
+        counter: 0,
         preloaded: false,
         channels: None,
         last_backup_no: None,
@@ -597,6 +609,8 @@ impl Task {
                     }
                 }
                 Err((_, e)) => {
+                    // The card is out. The next one, or this one put in again, starts afresh.
+                    self.retry = WriteRetry::new();
                     if self.status.state == StorageState::Lost {
                         LOST_PROBE
                     } else {
@@ -618,7 +632,9 @@ impl Task {
 
     /// Opens the store on `card`, then runs it until it fails.
     async fn session(&mut self, card: Card) -> End {
-        self.set_state(StorageState::Starting);
+        if !self.retry.is_failing() {
+            self.set_state(StorageState::Starting);
+        }
         if self.root.is_none() {
             self.root = fetch_root().await;
         }
@@ -691,7 +707,8 @@ impl Task {
                 Err(e) => return self.fail(e),
             }
         }
-        note_counter(&self.card_id, store.counter());
+        self.counter = store.counter();
+        note_counter(&self.card_id, self.counter);
         match self.start(&mut store, &rep).await {
             Ok(()) => {}
             Err(e) => return self.fail(e),
@@ -699,6 +716,32 @@ impl Task {
         match self.ready(&mut store).await {
             Err(e) => self.fail(e),
         }
+    }
+
+    /// The state of an open store. While writes fail the owner is told that messages stay in memory.
+    fn open_state(&self) -> StorageState {
+        if self.retry.is_failing() {
+            StorageState::Lost
+        } else {
+            StorageState::Ready
+        }
+    }
+
+    /// A write of this task failed.
+    fn write_failed(&mut self, what: Write, e: SdError) {
+        if !fatal(e) {
+            return;
+        }
+        self.retry.failed(what, now_ms());
+        if what == Write::Index {
+            // One that was being written is gone with the store. It is also what the next try
+            // writes when nothing else waits.
+            SD.request_snapshot();
+        }
+        warn!(
+            "sd: a write failed; the next one in {} s at the earliest",
+            self.retry.wait_ms(now_ms()) / 1000
+        );
     }
 
     fn fail(&mut self, e: SdError) -> End {
@@ -743,7 +786,7 @@ impl Task {
     }
 
     /// After an open: the contacts snapshot to the bridge, the history preload, the status. Both
-    /// reads go in bounded steps with a yield between them.
+    /// reads go in bounded steps with a yield between them, or a pause when an app may run.
     async fn start(&mut self, store: &mut Store, rep: &OpenReport) -> Result<(), SdError> {
         let t0 = Instant::now();
         let mut cur = store.snapshot_begin(SnapKind::Contacts);
@@ -755,9 +798,17 @@ impl Task {
             warn!("sd: no memory for the contacts snapshot; contacts stay as they are");
         } else {
             loop {
+                let t = Instant::now();
                 match store.snapshot_step(&mut cur, SNAP_READ_CHUNKS, &mut |b| {
                     contacts.extend_from_slice(b)
                 }) {
+                    Ok(true) if self.preloaded => {
+                        Timer::after_micros(u64::from(sd_policy::step_pause_us(
+                            t.elapsed().as_micros(),
+                            crate::chip::shared_spi::display_idle_ms(),
+                        )))
+                        .await;
+                    }
                     Ok(true) => embassy_futures::yield_now().await,
                     Ok(false) => break,
                     Err(SdError::Corrupt) => {
@@ -829,12 +880,15 @@ impl Task {
             self.status.backups,
             if rep.created { ", folder created" } else { "" }
         );
-        self.set_state(StorageState::Ready);
+        self.set_state(self.open_state());
         Ok(())
     }
 
-    /// Refreshes the card figures in the status (the state is left as it is).
+    /// Refreshes the card figures in the status, and whether writes fail.
     fn refresh(&mut self, store: &mut Store) -> Result<(), SdError> {
+        if matches!(self.status.state, StorageState::Ready | StorageState::Lost) {
+            self.status.state = self.open_state();
+        }
         if self.counted {
             let u = store.usage()?;
             self.status.total_mb = sd_policy::mb(u.total_bytes);
@@ -905,14 +959,19 @@ impl Task {
         // One record per append, dropped from the buffer once on the card: if a later one
         // fails, the reopened store recovers the slots already written, and they must not be
         // appended twice.
-        sd_policy::write_waiting(&mut self.pending, |r| {
+        let r = sd_policy::write_waiting(&mut self.pending, |r| {
             if !any && !store.append_in_place() {
                 return Ok(false);
             }
             store.append(core::slice::from_ref(r))?;
             self.appended = true;
+            self.retry.worked(Write::Record);
             Ok(true)
-        })?;
+        });
+        if let Err(e) = r {
+            self.write_failed(Write::Record, e);
+            return Err(e);
+        }
         self.waiting_since = (self.records_waiting() > 0).then_some(now);
         let dropped = SD.take_dropped();
         if dropped > 0 {
@@ -920,10 +979,26 @@ impl Task {
         }
         // Only once the free space is counted: `SdStore::prune` needs it to know how full the
         // card is.
-        if self.counted && store.prune(Retention::default())? > 0 {
-            info!("sd: card over 90% full; oldest journal segments deleted");
+        if self.counted {
+            match store.prune(Retention::default()) {
+                Ok(0) => {}
+                Ok(_) => info!("sd: card over 90% full; oldest journal segments deleted"),
+                Err(e) => {
+                    self.write_failed(Write::Index, e);
+                    return Err(e);
+                }
+            }
         }
         Ok(true)
+    }
+
+    /// Notes the manifest counter; a new one says that a commit worked.
+    fn committed(&mut self, counter: u64) {
+        note_counter(&self.card_id, counter);
+        if counter != self.counter {
+            self.counter = counter;
+            self.retry.worked(Write::Index);
+        }
     }
 
     /// Commits the manifest and notes the counter.
@@ -931,7 +1006,7 @@ impl Task {
         let c = store.checkpoint()?;
         self.appended = false;
         self.last_checkpoint = now_ms();
-        note_counter(&self.card_id, c);
+        self.committed(c);
         Ok(())
     }
 
@@ -978,33 +1053,26 @@ impl Task {
             // while one does.
             let t0 = Instant::now();
             if !self.count_step(store)? {
-                if self.flush(store, false)? {
+                // After a failure the count ends first: another one would start it over, and what
+                // waits for its end, as an app's save does, would never have its turn.
+                let write = !self.retry.is_failing();
+                if write && self.flush(store, false)? {
                     self.refresh(store)?;
                 }
                 let worked = t0.elapsed();
                 #[cfg(feature = "lua-apps")]
                 let worked = worked + app_step(&mut apps, store, false).await?;
-                match sd_policy::count_pause_us(
+                let us = sd_policy::count_pause_us(
                     worked.as_micros(),
                     crate::chip::shared_spi::display_idle_ms(),
                     sd_policy::count_awaited(
-                        {
-                            let waits = SD.command_waiting();
-                            // An app's data is written only after the count, too.
-                            #[cfg(feature = "lua-apps")]
-                            let waits = waits || apps.count_awaited();
-                            waits
-                        },
-                        self.records_waiting(),
+                        SD.command_waiting(),
+                        if write { self.records_waiting() } else { 0 },
                         store.append_in_place(),
                     ),
-                ) {
-                    0 => embassy_futures::yield_now().await,
-                    // A halt ends the sleep; the top of the loop takes it.
-                    us => {
-                        select(Timer::after_micros(u64::from(us)), WAKE.wait()).await;
-                    }
-                }
+                );
+                // A halt ends the sleep; the top of the loop takes it.
+                select(Timer::after_micros(u64::from(us)), WAKE.wait()).await;
                 // The sleep may have used up the wake of a bench request: the first pass after
                 // the count looks at everything at once instead of sleeping until a wake.
                 busy = true;
@@ -1015,6 +1083,8 @@ impl Task {
                     worked.as_micros(),
                     crate::chip::shared_spi::display_idle_ms(),
                 )))
+            } else if self.retry.wait_ms(now_ms()) > 0 {
+                Duration::from_millis(u64::from(self.retry.wait_ms(now_ms()).max(10)))
             } else {
                 let ckpt = if self.appended {
                     sd_policy::CHECKPOINT_MS
@@ -1072,21 +1142,21 @@ impl Task {
                 self.bench(store, b).await?;
             }
             let t0 = Instant::now();
-            let mut did = self.flush(store, false)?;
-            if let Some(snap) = SD.take_snapshot() {
-                self.put_snapshot(store, snap)?;
-                did = true;
-            }
-            busy = store.step()?;
-            if !busy && let Some(ch) = self.channels.take() {
-                store.put_snapshot(SnapKind::Channels, &ch)?;
-                busy = true;
-            }
-            if sd_policy::checkpoint_due(self.appended, self.last_checkpoint, now_ms()) {
-                self.checkpoint(store)?;
-            } else if busy || did {
-                // Snapshot switches and segment rolls commit on their own.
-                note_counter(&self.card_id, store.counter());
+            #[cfg(feature = "lua-apps")]
+            let app_waits = apps.count_awaited();
+            #[cfg(not(feature = "lua-apps"))]
+            let app_waits = false;
+            let mut did = false;
+            busy = false;
+            if self.retry.may_write(app_waits, now_ms()) {
+                did = self.flush(store, false)?;
+                busy = match self.background(store) {
+                    Ok(more) => more,
+                    Err(e) => {
+                        self.write_failed(Write::Index, e);
+                        return Err(e);
+                    }
+                };
             }
             if did || !busy {
                 self.refresh(store)?;
@@ -1098,6 +1168,26 @@ impl Task {
                 busy |= apps.has_work(true);
             }
         }
+    }
+
+    /// One step of the writes besides the journal: a snapshot, a segment, a due commit. Whether
+    /// more is to be done.
+    fn background(&mut self, store: &mut Store) -> Result<bool, SdError> {
+        if let Some(snap) = SD.take_snapshot() {
+            self.put_snapshot(store, snap)?;
+        }
+        let mut busy = store.step()?;
+        if !busy && let Some(ch) = self.channels.take() {
+            store.put_snapshot(SnapKind::Channels, &ch)?;
+            busy = true;
+        }
+        if sd_policy::checkpoint_due(self.appended, self.last_checkpoint, now_ms()) {
+            self.checkpoint(store)?;
+        } else {
+            // Snapshot switches and segment rolls commit on their own.
+            self.committed(store.counter());
+        }
+        Ok(busy)
     }
 
     /// The halt: the journal first (append everything waiting, commit), then the last snapshot
@@ -1258,7 +1348,7 @@ impl Task {
             }
         }
         self.refresh(store)?;
-        self.set_state(StorageState::Ready);
+        self.set_state(self.open_state());
         Ok(())
     }
 
@@ -1370,7 +1460,7 @@ impl Task {
                     // That commit also took the records appended so far.
                     self.appended = false;
                     self.last_checkpoint = now_ms();
-                    note_counter(&self.card_id, c);
+                    self.committed(c);
                 }
                 self.status.last_backup = store.last_backup();
                 info!(
