@@ -174,6 +174,17 @@ pub type KissRoleT = KissRole<PortRadio>;
 /// The stores: internal `/lfs` and the external `/ext` (XIAO companion).
 pub type Store = LfsStore<LfsRegion, chip::ExtStore>;
 
+/// The frame buffer is the size of the board's e-paper: 200x200 with feature `epd`, 192x176 with
+/// `epd-192x176`.
+#[cfg(feature = "epd")]
+const fn epd_size_matches<B: BoardDef>() {
+    if B::SPEC.display.is_some()
+        && (B::EPD_SIZE.0 != pure::mono::WIDTH || B::EPD_SIZE.1 != pure::mono::HEIGHT)
+    {
+        panic!("this board's e-paper has another size: see the feature epd-192x176");
+    }
+}
+
 /// A board with external flash needs the `qspi` feature: an image without it would boot with no
 /// `/ext`, and the contacts there would look lost.
 const fn ext_flash_needs_qspi<B: BoardDef>() {
@@ -753,7 +764,7 @@ fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
         ..CliCaps::repeater()
     };
     // The panel and the buzzer: without them `get buzzer` is `??: buzzer`.
-    pure::cli_caps::with_display(caps, spec.display.as_ref().map(|d| d.buzzer))
+    pure::cli_caps::with_display(caps, spec.display.as_ref().map(|d| d.buzzer.is_some()))
 }
 
 /// Runs the firmware from step 5 of the boot on: never returns. `link` is the companion link
@@ -792,6 +803,10 @@ where
         env_i2c,
     } = board;
     const { ext_flash_needs_qspi::<B>() };
+    #[cfg(feature = "epd")]
+    const {
+        epd_size_matches::<B>()
+    };
     let ChipParts {
         mpsl: mpsl_parts,
         sdc: sdc_parts,
@@ -1098,12 +1113,15 @@ where
         let leds_off = prefs.leds_disabled != 0;
         let msg_light = prefs.msg_light != 0;
         let companion = kind == RoleKind::Companion;
+        let buzzer = ds.buzzer;
         spawn!(
             spawner,
             "display",
             display::display_task(hw, ds, info, companion, buzzer_on, leds_off, msg_light)
         );
-        spawn!(spawner, "buzzer", display::buzzer_task());
+        if let Some(pin) = buzzer {
+            spawn!(spawner, "buzzer", display::buzzer_task(pin));
+        }
         #[cfg(feature = "button-debug")]
         spawn!(spawner, "stall", display::stall_task());
     }

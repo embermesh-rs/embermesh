@@ -69,6 +69,9 @@ jobs:
       # The Seeed T1000-E images carry the LR1110 driver (`lr1110`) and the GPS.
       - name: clippy (lib and bins, nRF52840 LR1110 and gps)
         run: cargo clippy --locked --lib --bins --features nrf52840,lr1110,gps -- -D warnings
+      # The T-Echo Lite's 192x176 e-paper.
+      - name: clippy (lib and bins, 192x176 e-paper and gps)
+        run: cargo clippy --locked --lib --bins --features epd-192x176,gps -- -D warnings
       # nRF54L15: a different chip feature and target (the chips cannot be built together, so there is
       # no --all-features here).
       - name: clippy (nRF54L15, lib and bins)

@@ -2,6 +2,8 @@
 
 // The nRF52840 boards.
 #[cfg(feature = "nrf52840")]
+pub mod elecrow_thinknode_m1;
+#[cfg(feature = "nrf52840")]
 pub mod elecrow_thinknode_m3;
 #[cfg(feature = "nrf52840")]
 pub mod heltec_t096;
@@ -11,6 +13,8 @@ pub mod heltec_t1;
 pub mod heltec_t114;
 #[cfg(feature = "nrf52840")]
 pub mod lilygo_techo;
+#[cfg(feature = "nrf52840")]
+pub mod lilygo_techo_lite;
 #[cfg(feature = "nrf52840")]
 pub mod rak3401_1w;
 #[cfg(feature = "nrf52840")]

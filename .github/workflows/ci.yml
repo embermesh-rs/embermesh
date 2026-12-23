@@ -270,6 +270,11 @@ jobs:
         run: rustup toolchain install
       - name: host-tests
         run: cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
+      # The e-paper screens: the T-Echo's and ThinkNode M1's 200x200, then the T-Echo Lite's.
+      - name: host-tests (200x200 e-paper)
+        run: cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu --features epd
+      - name: host-tests (192x176 e-paper)
+        run: cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu --features epd-192x176
       # Includes the check that the checked-in vectors.rs is not stale.
       - name: p256-vectors tests
         run: cargo test --locked --manifest-path fw-nrf/tools/p256-vectors/Cargo.toml --target x86_64-unknown-linux-gnu

@@ -101,7 +101,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         backlight_timeout_s: 10,
         quarter_turn: false,
         prev_wakes_only: false,
-        buzzer: true,
+        buzzer: Some(9),
         single_button: false,
         manual_light: false,
     }),
@@ -178,7 +178,7 @@ impl BoardDef for HeltecT1 {
             rst: Output::new(p.P0_20, Level::High, OutputDrive::Standard),
             power: Some(Output::new(p.P0_13, Level::High, OutputDrive::Standard)),
             busy: None,
-            backlight: Output::new(p.P0_15, Level::High, OutputDrive::Standard),
+            backlight: Some(Output::new(p.P0_15, Level::High, OutputDrive::Standard)),
             // sw0 = user_button (P1.10, KEY_0: next page) and page_prev_button (P0.14, KEY_LEFT).
             buttons: Some(DisplayButtons {
                 next: GpioInput::new(p.P1_10, Pull::Up),
@@ -204,6 +204,7 @@ impl BoardDef for HeltecT1 {
             busy: p.P0_29.into(),
             dio1: p.P0_31.into(),
             rx_en: None,
+            tx_en: None,
             lna_bypass: None,
         };
         let battery = BatteryHw {

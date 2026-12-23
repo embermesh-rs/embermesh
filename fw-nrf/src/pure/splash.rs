@@ -5,12 +5,14 @@
 //!   (wrapped, as the column is 14 characters wide); the firmware version at the bottom right.
 //! - T-Echo (200x200 e-paper, feature `epd`): the 128 px flame is part of the frame buffer, centred
 //!   at the top; under it the title at 3x, the node name and, at the bottom right, the version.
+//! - T-Echo Lite (192x176 e-paper, feature `epd-192x176`): the same, but the logo leaves only 46
+//!   rows, so the title is at 2x and the version at 1x.
 //!
 //! The splash shows neither the role (it only runs on the companion) nor the board.
 
 use super::font5x7::CELL_W;
 use super::logo_art;
-use super::mono::{FrameBuf, WIDTH};
+use super::mono::{FrameBuf, HEIGHT, WIDTH};
 use super::theme;
 
 /// The panel is the 1-bit e-paper (the logo is drawn in the frame buffer).
@@ -42,9 +44,23 @@ const TX: usize = 72;
 /// Gap kept between text and the right/bottom edge.
 const MARGIN: usize = 4;
 
+/// The e-paper's title under the logo: its top row and its scale. The 200 row glass has room for
+/// 3x.
+const EPD_TITLE: (usize, usize) = if HEIGHT >= 200 { (134, 3) } else { (133, 2) };
+/// Top row of the e-paper's node name.
+const EPD_NAME_Y: usize = if HEIGHT >= 200 { 162 } else { 150 };
+/// The version text: its top row and its scale.
+const VERSION_ROW: (usize, usize) = if !BISTABLE {
+    (70, 1)
+} else if HEIGHT >= 200 {
+    (184, 2)
+} else {
+    (167, 1)
+};
+
 /// Where the version text goes: its top left corner and its scale (bottom right of the screen).
 pub fn version_at(version: &str) -> (usize, usize, usize) {
-    let (scale, y) = if BISTABLE { (2, 184) } else { (1, 70) };
+    let (y, scale) = VERSION_ROW;
     let w = version.chars().count() * CELL_W * scale;
     (WIDTH.saturating_sub(w + MARGIN), y, scale)
 }
@@ -68,11 +84,12 @@ pub fn render(fb: &mut FrameBuf, name: &str, version: &str) {
             fb.fill_rect(lx + x, ly + y, len, 1, true);
         }
         let title = "EmberMesh";
+        let (ty, ts) = EPD_TITLE;
         fb.text(
-            WIDTH.saturating_sub(title.chars().count() * CELL_W * 3) / 2,
-            134,
+            WIDTH.saturating_sub(title.chars().count() * CELL_W * ts) / 2,
+            ty,
             title,
-            3,
+            ts,
         );
         // "Name: " and the name at 2x when they fit, else at 1x (clipped at the edge).
         let line_chars = 6 + name.chars().count();
@@ -81,8 +98,8 @@ pub fn render(fb: &mut FrameBuf, name: &str, version: &str) {
         } else {
             1
         };
-        fb.text(MARGIN, 162, "Name: ", ns);
-        fb.text(MARGIN + 6 * CELL_W * ns, 162, name, ns);
+        fb.text(MARGIN, EPD_NAME_Y, "Name: ", ns);
+        fb.text(MARGIN + 6 * CELL_W * ns, EPD_NAME_Y, name, ns);
         fb.text(vx, vy, version, vs);
         return;
     }
@@ -112,7 +129,7 @@ mod tests {
     use std::string::String;
     use std::vec::Vec;
 
-    use super::super::mono::{HEIGHT, expand_row_attr};
+    use super::super::mono::expand_row_attr;
     use super::*;
 
     /// The bounding box (x0, y0, x1, y1 exclusive) of lit pixels in the rectangle, if any.
@@ -183,9 +200,9 @@ mod tests {
         let fb = drawn("Ember");
         let old: &[(usize, usize, &str, usize)] = if BISTABLE {
             &[
-                (6, 156, "Role: ", 2),
-                (6 + 72, 156, "Companion", 2),
-                (6, 190, "LilyGo T-Echo", 1),
+                (6, HEIGHT - 44, "Role: ", 2),
+                (6 + 72, HEIGHT - 44, "Companion", 2),
+                (6, HEIGHT - 10, "LilyGo T-Echo", 1),
             ]
         } else {
             &[
@@ -206,6 +223,25 @@ mod tests {
                 .filter(|&(xx, yy)| probe.pixel(xx, yy))
                 .count();
             assert!(hits * 2 < total, "{s:?} still drawn ({hits}/{total})");
+        }
+    }
+
+    #[test]
+    fn e_paper_splash_lines_do_not_touch() {
+        if !BISTABLE {
+            return;
+        }
+        let (ty, ts) = EPD_TITLE;
+        let (vy, vs) = VERSION_ROW;
+        // Glyphs are 7 rows high (8 with a descender). The name is at most 2x.
+        assert!(LOGO_AT.1 + LOGO_SIZE.1 < ty);
+        assert!(ty + 8 * ts <= EPD_NAME_Y);
+        assert!(EPD_NAME_Y + 8 * 2 <= vy);
+        assert!(vy + 8 * vs <= HEIGHT);
+        // And in the picture: a blank row above each line, with letters that reach down.
+        let fb = drawn("gjpqy");
+        for y in [ty - 1, EPD_NAME_Y - 1, vy - 1] {
+            assert!(bbox(&fb, 0, y, WIDTH, y + 1).is_none(), "row {y}");
         }
     }
 
@@ -300,7 +336,11 @@ mod tests {
                 y += 1;
             }
         }
-        let name = if BISTABLE { "techo.png" } else { "t1.png" };
+        let name = match (BISTABLE, HEIGHT) {
+            (false, _) => "t1.png",
+            (true, 200) => "techo.png",
+            (true, _) => "techo-lite.png",
+        };
         let path = std::path::Path::new(&dir).join(name);
         std::fs::write(path, png(WIDTH, HEIGHT, &rgb)).expect("write preview");
     }

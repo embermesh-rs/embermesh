@@ -58,7 +58,7 @@ def stub_inputs(root):
     for board in ("xiao_nrf52840", "heltec_t1", "heltec_t096", "lilygo_techo", "rak3401_1w", "rak4631",
                   "seeed_sensecap_solar", "heltec_t114",
                   "seeed_wio_tracker_l1", "rak_wismesh_tag",
-                  "elecrow_thinknode_m3"):
+                  "elecrow_thinknode_m3", "elecrow_thinknode_m1", "lilygo_techo_lite"):
         for role in ROLES:
             put(os.path.join(out, f"{board}_{role}.uf2"))
             dfu(os.path.join(out, f"{board}_{role}-ota.zip"))
