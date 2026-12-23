@@ -974,7 +974,7 @@ from it:
     connected device by its full address.
 - **Apps from the card (feature `lua-apps`).** The T-Deck runs small Lua programs from the microSD
   card, one at a time, each after the user allowed it and its permissions on the device; see
-  [Lua apps on the T-Deck](develop/lua-apps.md). An app can only propose a message: the device
+  [Lua apps on the T-Deck](develop/lua-apps.md) (for users: [guides/lua-apps.md](guides/lua-apps.md)). An app can only propose a message: the device
   shows the recipient and the text, and sends it after the user presses Send. While an app is open the
   WiFi is off. The approvals are in 16 new files in the internal flash, `/lua_ok0` to `/lua_okf`;
   other firmware ignores them. About 25 KiB of internal memory are set aside for an app at boot, and

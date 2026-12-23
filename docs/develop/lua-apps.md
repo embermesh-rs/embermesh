@@ -3,7 +3,8 @@
 How the LilyGo T-Deck runs small Lua programs ("apps"), for whoever adds the next part of it.
 
 The T-Deck's companion image contains the interpreter and opens apps from the microSD card. The bench
-image also has test apps built in. What is missing is [below](#what-is-missing).
+image also has test apps built in. What is missing is [below](#what-is-missing). For owners of a
+T-Deck and for a first app, see the [user guide](../guides/lua-apps.md).
 
 ## The parts
 
