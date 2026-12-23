@@ -1167,7 +1167,8 @@ pub fn hint(ui: &Ui) -> Option<&'static str> {
         Page::None => return None,
         Page::Details(_) => "Up/Down move   Enter choose   Bksp back",
         Page::Allowed(_) => "Enter details   Up/Down move   Bksp back",
-        Page::Checking { .. } => "Please wait",
+        Page::Checking { saving: true, .. } => "Please wait",
+        Page::Checking { saving: false, .. } => "Please wait   Bksp cancel",
         Page::Ask(a) => a.hint(),
     })
 }

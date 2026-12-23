@@ -23,6 +23,9 @@ use crate::screens::card_apps::{
 use crate::screens::overlay::Sheet;
 use crate::update::WifiView;
 
+/// What the user reads when an app's last changes are not on the card. It fits the title of a toast.
+pub(crate) const CHANGES_LOST: &str = "Last changes not saved";
+
 /// What a touch lands on, over the Apps list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hit {
@@ -129,6 +132,10 @@ impl Ui {
                     // What is left, for the page.
                     self.apps.card.queue.push(AppCmd::DataSize(id));
                 }
+                AppResult::ChangesLost => self.show_toast(None, CHANGES_LOST, "", true),
+                AppResult::BackupFailed => {
+                    self.show_toast(None, "Backup failed", "Nothing was saved.", true);
+                }
             }
         }
         if !self.apps.card.queue.is_empty() {
@@ -143,13 +150,6 @@ impl Ui {
             if apps.len() < crate::model::CARD_APPS_MAX {
                 apps.push(a.clone());
             }
-        });
-        apps.sort_by(|a, b| {
-            let (x, y) = (display_name(a), display_name(b));
-            x.bytes()
-                .map(|c| c.to_ascii_lowercase())
-                .cmp(y.bytes().map(|c| c.to_ascii_lowercase()))
-                .then_with(|| a.id.cmp(&b.id))
         });
         let mut allowed = Vec::new();
         node.for_each_allowed_app(&mut |a| allowed.push(a.clone()));
@@ -424,8 +424,15 @@ impl Ui {
                 self.card_allowed_input(ev);
                 true
             }
-            // The node is at work: nothing the user does changes that.
-            Page::Checking { .. } => true,
+            Page::Checking { .. } => {
+                if matches!(
+                    ev,
+                    InputEvent::Key(Key::Backspace) | InputEvent::Ball { dx: ..0, .. }
+                ) {
+                    self.card_back();
+                }
+                true
+            }
             Page::Ask(_) => {
                 self.card_ask_input(ev);
                 true
@@ -595,7 +602,14 @@ impl Ui {
         let now = self.now_ms;
         let c = &mut self.apps.card;
         match &mut c.page {
-            Page::None | Page::Checking { .. } => {}
+            // The choice is being saved: nothing the user does changes that.
+            Page::None | Page::Checking { saving: true, .. } => {}
+            // Reading the app, or waiting for the last one's save, can take long.
+            Page::Checking { saving: false, .. } => {
+                c.page = Page::None;
+                c.trying = None;
+                c.queue.push(AppCmd::Cancel);
+            }
             Page::Details(d) => {
                 c.page = if d.from_allowed {
                     Page::Allowed(AllowedList::default())

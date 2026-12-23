@@ -7,6 +7,7 @@ use std::vec::Vec;
 use crate::app::SCREEN_TIMEOUT_MS;
 use crate::app::Ui;
 use crate::app::app_page::{AppEnd, EndCause};
+use crate::input::{InputEvent, Key};
 use crate::model::*;
 use crate::model::{AppId, Broken, Perms};
 use crate::screens::approve::{AskPage, BTN_Y, LIT_MS, QUIET_MS};
@@ -370,6 +371,59 @@ fn a_firmware_decision_cancels_the_question() {
     assert_eq!(ask_page(&ui), None);
     assert!(count(&n, |c| matches!(c, AppCmd::Cancel)) >= 1);
     assert_eq!(started(&n), 0);
+}
+
+#[test]
+fn back_leaves_the_checking_page_unless_the_choice_is_being_saved() {
+    let left = InputEvent::Ball { dx: -1, dy: 0 };
+    for back in [InputEvent::Key(Key::Backspace), left] {
+        let mut n = sample_node();
+        n.shelf.forced = Some(Opening::Reading);
+        let mut ui = on_apps(&mut n, T0);
+        focus_app(&mut ui, &mut n, "SNAKE", T0);
+        key(&mut ui, &mut n, ENTER, T0 + 10);
+        assert!(matches!(
+            ui.apps.card.page,
+            Page::Checking { saving: false, .. }
+        ));
+        // Nothing else leaves it.
+        key(&mut ui, &mut n, ENTER, T0 + 20);
+        assert!(ui.card_page_active());
+        ui.input(back, &mut n, T0 + 30);
+        assert!(!ui.card_page_active());
+        assert_eq!(count(&n, |c| matches!(c, AppCmd::Cancel)), 1);
+        n.shelf.forced = None;
+        ui.sync(&mut n, T0 + 40);
+        assert!(!ui.card_page_active() && !ui.toast_open());
+        assert_eq!(started(&n), 0);
+
+        let mut n = sample_node();
+        let (mut ui, t) = ready_on_allow(&mut n);
+        n.shelf.forced = Some(Opening::Saving);
+        key(&mut ui, &mut n, ENTER, t + QUIET_MS);
+        ui.input(back, &mut n, t + QUIET_MS + 10);
+        assert!(matches!(
+            ui.apps.card.page,
+            Page::Checking { saving: true, .. }
+        ));
+        assert_eq!(count(&n, |c| matches!(c, AppCmd::Cancel)), 0);
+    }
+}
+
+#[test]
+fn what_did_not_get_to_the_card_is_said() {
+    for (r, title) in [
+        (AppResult::ChangesLost, crate::app::cards::CHANGES_LOST),
+        (AppResult::BackupFailed, "Backup failed"),
+    ] {
+        let mut n = sample_node();
+        let mut ui = on_apps(&mut n, T0);
+        n.shelf.results.push_back(r);
+        ui.sync(&mut n, T0 + 10);
+        assert!(toast_text(&ui).contains(title), "{}", toast_text(&ui));
+        let font = crate::text::Face::BodyBold.font();
+        assert!(crate::text::width(&font, title) <= 200, "it is cut off");
+    }
 }
 
 #[test]
@@ -840,6 +894,7 @@ fn every_end_cause_has_a_page() {
         EndCause::NoMemory,
         EndCause::WifiOn,
         EndCause::NeededScreen,
+        EndCause::Pairing,
         EndCause::SendBlocked,
     ] {
         let mut n = sample_node();

@@ -92,9 +92,15 @@ impl Bench {
     }
 
     fn read(&mut self, values: &[Value<'_>]) -> AssetRead {
-        match self.raw(call::ASSETS_READ, &array(values)) {
-            Served::Read(r) => r,
-            other => panic!("no read: {other:?}"),
+        loop {
+            match self.raw(call::ASSETS_READ, &array(values)) {
+                Served::Read(r) => return r,
+                Served::Again { at_ms } => {
+                    assert!(at_ms > self.now && at_ms - self.now <= ASSET_WAIT_MAX_MS);
+                    self.now = at_ms;
+                }
+                other => panic!("no read: {other:?}"),
+            }
         }
     }
 
@@ -748,7 +754,10 @@ fn there_is_one_save_at_a_time() {
     b.now = T + SAVE_QUIET_MS + 100;
     b.set(b"k", b"2");
     assert_eq!(b.api.take_save(b.now + SAVE_LATEST_MS), None);
-    let card = T + SAVE_QUIET_MS + SAVE_WAIT_MS;
+    let look = b.now + SAVE_LOOK_MS;
+    assert_eq!(b.api.next_due(b.now), Some(look), "has the card begun?");
+    b.api.save_began(first.ticket, b.now);
+    let card = b.now + SAVE_WAIT_MS;
     assert_eq!(b.api.next_due(b.now), Some(card), "it waits for the card");
     b.api.save_done(first.ticket, true, b.now);
     assert!(!b.saved(), "the change since then is not on the card");
@@ -811,7 +820,24 @@ fn without_a_card_the_store_goes_on_in_memory() {
     b.set(b"k", b"3");
     b.api.card_gone();
     b.api.end();
-    assert!(b.api.is_over());
+    assert!(b.api.is_over() && b.api.changes_lost());
+}
+
+#[test]
+fn a_card_that_comes_back_does_not_hurry_the_next_try() {
+    let mut b = Bench::new();
+    b.set(b"k", b"1");
+    let mut now = T + SAVE_QUIET_MS;
+    for _ in 0..3 {
+        let s = b.api.take_save(now).expect("due");
+        // The save itself has closed the store, which is open again soon.
+        b.api.save_done(s.ticket, false, now);
+        b.api.card_gone();
+        b.api.card_back(CARD);
+        assert_eq!(b.api.take_save(now + SAVE_RETRY_MS - 1), None);
+        now += SAVE_RETRY_MS;
+    }
+    assert!(b.api.take_save(now).is_some());
 }
 
 #[test]
@@ -831,9 +857,10 @@ fn the_end_saves_what_is_left() {
     let s = b.api.take_save(T).expect("at once");
     assert!(!b.api.is_over(), "the card still works");
     assert_eq!(b.api.take_save(T), None);
+    b.api.save_began(s.ticket, T);
     assert_eq!(b.api.next_due(T), Some(T + SAVE_WAIT_MS));
     b.api.save_done(s.ticket, true, T);
-    assert!(b.api.is_over());
+    assert!(b.api.is_over() && !b.api.changes_lost());
 
     // During a save, with a newer change: that one first, whatever becomes of it.
     for ok in [true, false] {
@@ -850,8 +877,9 @@ fn the_end_saves_what_is_left() {
         assert_eq!(again.get(b"k"), Some(&b"2"[..]));
         assert_eq!(again.set(b"k", None, 0), Ok(()));
         // One try, and no more.
+        assert!(!b.api.changes_lost(), "not yet");
         b.api.save_done(last.ticket, false, T);
-        assert!(b.api.is_over());
+        assert!(b.api.is_over() && b.api.changes_lost());
         assert_eq!(b.api.take_save(u64::MAX), None);
     }
 }
@@ -892,20 +920,59 @@ fn a_save_without_an_answer_has_failed_after_a_while() {
     b.set(b"k", b"1");
     let from = T + SAVE_QUIET_MS;
     let first = b.api.take_save(from).expect("due");
+    // The card does something else for an hour, and then begins.
+    let from = from + 3_600_000;
+    assert_eq!(b.api.take_save(from), None);
+    b.api.save_began(first.ticket, from);
+    b.api.save_began(first.ticket, from + 1000);
     assert_eq!(b.api.take_save(from + SAVE_WAIT_MS - 1), None);
     let now = from + SAVE_WAIT_MS;
     assert_eq!(b.api.take_save(now), None, "it failed; the next one waits");
     b.api.save_done(first.ticket, true, now);
     assert!(!b.saved(), "too late");
-    assert!(b.api.take_save(now + SAVE_RETRY_MS).is_some());
+    let now = now + SAVE_RETRY_MS;
+    let second = b.api.take_save(now).expect("due again");
+    b.api.save_began(first.ticket, now);
+    assert_eq!(b.api.take_save(now + SAVE_WAIT_MS), None, "not that one");
+    b.api.save_began(second.ticket, now);
 
     // A card that never answers does not hold up the end for ever.
     b.api.end();
-    let now = now + SAVE_RETRY_MS + SAVE_WAIT_MS;
-    assert!(b.api.take_save(now).is_some(), "the last try");
+    let now = now + SAVE_WAIT_MS;
+    let last = b.api.take_save(now).expect("the last try");
+    b.api.save_began(last.ticket, now);
     assert!(!b.api.is_over());
     assert_eq!(b.api.take_save(now + SAVE_WAIT_MS), None);
-    assert!(b.api.is_over());
+    assert!(b.api.is_over() && b.api.changes_lost());
+}
+
+#[test]
+fn an_app_that_reads_without_pause_leaves_the_card_time() {
+    for (len, burst, per_second) in [(1, 2, 47), (1024, 2, 45), (16_384, 1, 19)] {
+        let mut b = Bench::new();
+        let ask = [S(b"A"), Value::Nil, Value::Int(len)];
+        let (mut at_once, mut reads) = (0, 0);
+        while b.now < T + 10_000 {
+            let r = b.read(&ask);
+            assert_eq!(i64::from(r.len), len);
+            at_once += u32::from(b.now == T);
+            reads += 1;
+        }
+        assert_eq!(at_once, burst, "{len}");
+        assert!(
+            (per_second * 10..=per_second * 10 + 10).contains(&reads),
+            "{len}: {reads}"
+        );
+    }
+    // What never gets to the card is free, and so is everything else.
+    let mut b = Bench::new();
+    b.read(&[S(b"A"), Value::Nil, Value::Nil]);
+    for _ in 0..100 {
+        let got = b.call(call::ASSETS_READ, &[S(b"../x"), Value::Nil, Value::Nil]);
+        assert_eq!(got, no(Status::NotFound));
+    }
+    assert_eq!(b.set(b"k", b"1"), Status::Ok);
+    assert_eq!(b.now, T);
 }
 
 #[test]

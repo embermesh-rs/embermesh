@@ -17,11 +17,12 @@
 //! | the card has read an asset, or failed | [`AppApi::asset_done`] | an [`Answer`]: answer the open call. `None`: it came too late, drop it |
 //! | in every turn | [`AppApi::overdue`] | [`Overdue`]: answer the open call with its `answer`, and cancel the read of its ticket at the card |
 //! | in every turn, until [`AppApi::is_over`] | [`AppApi::take_save`] | write the table with the `DataSlot` of the last load or save. If one before it is still at the card, cancel that: it has taken too long |
+//! | the card has begun with a save, which may have waited for a backup or the count of the free space | [`AppApi::save_began`] | |
 //! | the card has saved, or failed | [`AppApi::save_done`] | |
 //! | the card is gone, or its store was opened again but the app's data not loaded | [`AppApi::card_gone`] | |
 //! | a store was opened again and the app's data loaded, not damaged | [`AppApi::card_back`] with its `card_id` | save with the new `DataSlot` only. After another card nothing is saved |
 //! | a picture of the app was accepted | [`AppUi::clear`] | |
-//! | the app has ended or was killed, however that was | [`AppApi::end`], at once | forget its open call with any [`Served::Again`] or [`Served::Read`]: a dead call is never answered. Go on with `take_save` and `save_done` until [`AppApi::is_over`], then drop this. **Start no app before that**: it could load data that is about to be replaced |
+//! | the app has ended or was killed, however that was | [`AppApi::end`], at once | forget its open call with any [`Served::Again`] or [`Served::Read`]: a dead call is never answered. Go on with `take_save` and `save_done` until [`AppApi::is_over`], then ask [`AppApi::changes_lost`] and drop this. **Start no app before that**: it could load data that is about to be replaced |
 //! | before sleeping | [`AppApi::next_due`] | wake up then |
 //!
 //! The input and the painting of pages are between the firmware and [`AppUi`].
@@ -39,7 +40,8 @@
 //! [`SAVE_LATEST_MS`](em_appkit::kv::SAVE_LATEST_MS), and once more at the end of the app. There is
 //! never more than one save under way; what changes during one goes into the next. After a save that
 //! failed the next one waits for [`SAVE_RETRY_MS`]; at the end there is one try. One without an answer
-//! after [`SAVE_WAIT_MS`] has failed.
+//! [`SAVE_WAIT_MS`] after the card has begun with it has failed. Until then it waits, however long the card
+//! does something else.
 //!
 //! - An app that is closed, stopped or fails loses nothing: the table is the firmware's, not the app's.
 //! - When the device loses its power or restarts, what the app changed since the last finished save is
@@ -69,7 +71,12 @@
 //! - `ui.page` and `ui.dialog` together: one in [`PAGE_COST_MS`] ms, and [`PAGE_BURST_MS`] ms of that at
 //!   once. One that is refused counts too.
 //!
-//! Beyond that `serve` says [`Served::Again`], for at most [`SET_WAIT_MAX_MS`] and [`PAGE_COST_MS`] ms.
+//! - `assets.read` takes time at the card, which has the messages to write too: [`asset_cost_ms`] for each,
+//!   and [`ASSET_BURST_MS`] ms of that at once. One that names no possible file never gets to the card, and
+//!   is free.
+//!
+//! Beyond that `serve` says [`Served::Again`], for at most [`SET_WAIT_MAX_MS`], [`PAGE_COST_MS`] and
+//! [`ASSET_WAIT_MAX_MS`] ms.
 //! The app does not notice; it waits, and the wait is to count as its own time.
 //! [`AppApi::take_save`] copies the table, at most once in 2 seconds.
 
@@ -110,6 +117,12 @@ const SET_COST_MIN: usize = 4096;
 pub const PAGE_COST_MS: u64 = 100;
 /// So much of that may be used at once, ms.
 pub const PAGE_BURST_MS: u64 = 300;
+/// What an `assets.read` counts at least, ms.
+const ASSET_COST_MIN_MS: u64 = 20;
+/// So much of that may be used at once, ms.
+pub const ASSET_BURST_MS: u64 = 60;
+/// The longest an `assets.read` is put off, ms: what the largest one costs.
+pub const ASSET_WAIT_MAX_MS: u64 = asset_cost_ms(ASSET_READ_MAX);
 /// The longest a `store.set` is put off, ms: what the most expensive one costs.
 pub const SET_WAIT_MAX_MS: u64 = set_cost_ms(TABLE_MAX, REQUEST_MAX);
 
@@ -118,7 +131,12 @@ const fn set_cost_ms(table: usize, request: usize) -> u64 {
     (SET_COST_MIN + table + request).div_ceil(1024) as u64
 }
 
-/// How much of the main thread an app may take with one kind of call.
+/// What an `assets.read` of `len` bytes counts, ms: 2 more for each KiB.
+pub const fn asset_cost_ms(len: u16) -> u64 {
+    ASSET_COST_MIN_MS + (len as u64).div_ceil(512)
+}
+
+/// How much time an app may take, of the main thread or the card, with one kind of call.
 #[derive(Debug, Default)]
 struct Share {
     /// Until when what was used is paid for.
@@ -287,7 +305,8 @@ struct OpenSave {
     ticket: Ticket,
     /// Of the table that it saves.
     revision: u32,
-    until_ms: u64,
+    /// When it has failed; `None` while the card has not begun.
+    until_ms: Option<u64>,
 }
 
 /// Where the saving of the table is.
@@ -318,6 +337,7 @@ pub struct AppApi {
     saving: Saving,
     sets: Share,
     pages: Share,
+    assets: Share,
     ended: bool,
 }
 
@@ -472,6 +492,7 @@ impl AppApi {
             saving: Saving::default(),
             sets: Share::default(),
             pages: Share::default(),
+            assets: Share::default(),
             ended: false,
         }
     }
@@ -582,7 +603,7 @@ impl AppApi {
                 let saved = self.table()?.is_saved();
                 w.value(Value::Bool(saved))?;
             }
-            call::ASSETS_READ => return self.asset(request, now_ms).map(Did::Read),
+            call::ASSETS_READ => return self.asset(request, now_ms),
             call::NODE_INFO => {
                 let [] = args(request)?;
                 write_node(w, &node.status())?;
@@ -618,7 +639,7 @@ impl AppApi {
 
     // ---- assets ----------------------------------------------------------------------------------
 
-    fn asset(&mut self, request: &[u8], now_ms: u64) -> Result<AssetRead, No> {
+    fn asset(&mut self, request: &[u8], now_ms: u64) -> Result<Did, No> {
         let [Value::Str(name), offset, len] = args(request)? else {
             return Err(BAD);
         };
@@ -637,19 +658,23 @@ impl AppApi {
             _ => return Err(BAD),
         };
         let name = asset_name(name).ok_or(Status::NotFound)?;
+        let cost = asset_cost_ms(len);
+        if let Some(at) = self.assets.take(cost, ASSET_BURST_MS, now_ms) {
+            return Ok(Did::Again(at));
+        }
         let ticket = self.ticket();
         self.read = Some(OpenRead {
             ticket,
             max: len,
             until_ms: now_ms.saturating_add(ASSET_WAIT_MS),
         });
-        Ok(AssetRead {
+        Ok(Did::Read(AssetRead {
             ticket,
             app: self.app,
             name,
             offset,
             len,
-        })
+        }))
     }
 
     /// The card has read an asset: its bytes (none at the end of the file), of which no more count than
@@ -689,10 +714,11 @@ impl AppApi {
     // ---- saving ----------------------------------------------------------------------------------
 
     /// The table, when it is to be saved now. The next one comes only after [`AppApi::save_done`] for
-    /// this one, after [`AppApi::card_gone`], or when this one has taken [`SAVE_WAIT_MS`]: cancel it
-    /// then, if it is still at the card.
+    /// this one, after [`AppApi::card_gone`], or [`SAVE_WAIT_MS`] after [`AppApi::save_began`]: cancel this
+    /// one then, if it is still at the card.
     pub fn take_save(&mut self, now_ms: u64) -> Option<Save> {
-        if let Some(open) = self.saving.open.filter(|open| now_ms >= open.until_ms) {
+        let late = |open: &OpenSave| open.until_ms.is_some_and(|at| now_ms >= at);
+        if let Some(open) = self.saving.open.filter(late) {
             self.save_done(open.ticket, false, now_ms);
         }
         let DataState::Ready(kv) = &self.data else {
@@ -720,9 +746,17 @@ impl AppApi {
         self.saving.open = Some(OpenSave {
             ticket,
             revision,
-            until_ms: now_ms.saturating_add(SAVE_WAIT_MS),
+            until_ms: None,
         });
         Some(Save { ticket, table })
+    }
+
+    /// The card has begun with the save with this ticket: it has [`SAVE_WAIT_MS`] from the first call on.
+    pub fn save_began(&mut self, ticket: Ticket, now_ms: u64) {
+        if let Some(open) = self.saving.open.as_mut().filter(|o| o.ticket == ticket) {
+            open.until_ms
+                .get_or_insert(now_ms.saturating_add(SAVE_WAIT_MS));
+        }
     }
 
     /// The save with this ticket has ended: `ok` when the table is on the card. An answer to any other
@@ -746,12 +780,12 @@ impl AppApi {
 
     /// A store was opened, and the app's data loaded: the one with this `card_id`. When it is that of
     /// [`AppApi::new`], the table in memory goes on, and takes the place of what is there. Any other card
-    /// is as good as none: what the app has saved there is not this table.
+    /// is as good as none: what the app has saved there is not this table. A save that has failed before
+    /// still puts off the next one: it may be the save that closes the store.
     pub fn card_back(&mut self, card: [u8; 16]) {
         self.saving.no_card = card != self.card;
         // It was for the store as it was open before.
         self.saving.open = None;
-        self.saving.not_before = 0;
     }
 
     /// The app has ended. No call of it is open any more, and nothing here answers one from now on. What
@@ -761,14 +795,23 @@ impl AppApi {
         self.read = None;
     }
 
-    /// Whether nothing is left to do after the end of the app.
-    pub fn is_over(&self) -> bool {
-        let unsaved = match &self.data {
+    fn is_unsaved(&self) -> bool {
+        match &self.data {
             DataState::Ready(kv) => !kv.is_saved(),
             DataState::Damaged | DataState::NoCard => false,
-        };
+        }
+    }
+
+    /// Whether nothing is left to do after the end of the app.
+    pub fn is_over(&self) -> bool {
         let s = &self.saving;
-        self.ended && s.open.is_none() && (!unsaved || s.no_card || s.tried_last)
+        self.ended && s.open.is_none() && (!self.is_unsaved() || s.no_card || s.tried_last)
+    }
+
+    /// Whether the app is [over](AppApi::is_over) and its last changes are not on the card. The user is to
+    /// be told.
+    pub fn changes_lost(&self) -> bool {
+        self.is_over() && self.is_unsaved()
     }
 
     /// When to call [`AppApi::overdue`] and [`AppApi::take_save`] again at the latest; `None` when
@@ -776,15 +819,17 @@ impl AppApi {
     pub fn next_due(&self, now_ms: u64) -> Option<u64> {
         let s = &self.saving;
         let read = self.read.map(|open| open.until_ms);
-        let saving = s.open.map(|open| open.until_ms);
-        let unsaved = matches!(&self.data, DataState::Ready(kv) if !kv.is_saved());
-        let save = (unsaved && s.open.is_none() && !s.no_card && !s.tried_last).then(|| {
-            if self.ended {
-                now_ms
-            } else {
-                s.not_before.max(now_ms.saturating_add(SAVE_LOOK_MS))
-            }
-        });
+        let look = now_ms.saturating_add(SAVE_LOOK_MS);
+        // One that waits at the card: whether that has begun.
+        let saving = s.open.map(|open| open.until_ms.unwrap_or(look));
+        let save =
+            (self.is_unsaved() && s.open.is_none() && !s.no_card && !s.tried_last).then(|| {
+                if self.ended {
+                    now_ms
+                } else {
+                    s.not_before.max(look)
+                }
+            });
         read.into_iter().chain(saving).chain(save).min()
     }
 }

@@ -2206,6 +2206,11 @@ pub enum AppResult {
         /// Nothing is left.
         ok: bool,
     },
+    /// An app has ended, and what it changed last is not on the card. No command asks for this.
+    ChangesLost,
+    /// A backup did not begin: the card failed while it ended an app's save before. No command asks for
+    /// this.
+    BackupFailed,
 }
 
 #[cfg(test)]
