@@ -84,13 +84,19 @@ pub fn fat32_image(mib: u32) -> Image {
 
 /// A card image with any kind of FAT and cluster size.
 pub fn fat_image(mib: u32, kind: fatfs::FatType, cluster: u32) -> Image {
+    fat_image_with(mib, kind, cluster, 2)
+}
+
+/// The same with one or two copies of the FAT.
+pub fn fat_image_with(mib: u32, kind: fatfs::FatType, cluster: u32, fats: u8) -> Image {
     let total = mib * 2048;
     let mut part = vec![0u8; ((total - PART_START) * 512) as usize];
     fatfs::format_volume(
         Cursor::new(&mut part[..]),
         fatfs::FormatVolumeOptions::new()
             .fat_type(kind)
-            .bytes_per_cluster(cluster),
+            .bytes_per_cluster(cluster)
+            .fats(fats),
     )
     .unwrap();
     let mut img = Image::from_bytes(&part);
@@ -114,6 +120,28 @@ pub fn fat_image(mib: u32, kind: fatfs::FatType, cluster: u32) -> Image {
     shifted.put(0, &mbr);
     img = shifted;
     img
+}
+
+/// Gives an empty image with two copies of the FAT a third one, which `fatfs` cannot make: what is
+/// behind the FATs moves up, and the volume gets larger by that much.
+pub fn add_third_fat(img: &mut Image) {
+    let l = layout(img);
+    assert_eq!(l.num_fats, 2);
+    let from = l.fat_start + 2 * l.fat_size;
+    let behind = img.blocks.split_off(&from);
+    for i in 0..l.fat_size {
+        let b = img.get(l.fat_start + i);
+        img.put(from + i, &b);
+    }
+    img.blocks
+        .extend(behind.into_iter().map(|(i, b)| (i + l.fat_size, b)));
+    img.num_blocks += l.fat_size;
+    let total = img.num_blocks - PART_START;
+    patch(img, PART_START, 16, &[3]);
+    patch(img, PART_START, 19, &[0, 0]);
+    patch(img, PART_START, 32, &total.to_le_bytes());
+    patch(img, 0, 446 + 12, &total.to_le_bytes());
+    assert_eq!(layout(img).clusters, l.clusters);
 }
 
 /// A card image as a PC sees it.
@@ -376,7 +404,7 @@ pub fn fat_check(img: &Image) -> FatCheck {
         v
     };
     // `None`: the root directory of FAT16, which has no clusters.
-    let mut stack = vec![Some(l.root_cluster).filter(|_| l.fat32)];
+    let mut stack = vec![l.fat32.then_some(l.root_cluster)];
     while let Some(dir) = stack.pop() {
         let runs: Vec<(u32, u32)> = match dir {
             None => vec![(data_start - l.root_blocks, l.root_blocks)],
@@ -640,6 +668,24 @@ pub fn get_fat(img: &Image, cluster: u32) -> u32 {
     } else {
         le16(&b, at)
     }
+}
+
+/// The clusters of the chain that starts at `first`.
+pub fn chain_of(img: &Image, first: u32) -> Vec<u32> {
+    let l = layout(img);
+    let mut v = vec![];
+    let mut c = first;
+    while c >= 2 && c < l.clusters + 2 && v.len() < l.clusters as usize {
+        v.push(c);
+        c = get_fat(img, c);
+    }
+    v
+}
+
+/// The first block of cluster `c`.
+pub fn block_of(img: &Image, c: u32) -> u32 {
+    let l = layout(img);
+    l.data_start + (c - 2) * l.spc
 }
 
 /// Marks every free cluster of an image as taken but the last `n` free ones, and gives those back.

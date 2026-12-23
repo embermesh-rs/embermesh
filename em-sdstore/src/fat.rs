@@ -57,7 +57,7 @@ pub(crate) enum Link {
     Bad,
 }
 
-/// The FAT entry of the last cluster of a chain (cut to 16 bits on FAT16).
+/// The FAT entry of the last cluster of a chain ([`Geom::set`] cuts it to the size of an entry).
 pub(crate) const END_MARK: u32 = 0x0FFF_FFFF;
 
 /// Why the geometry could not be read.
@@ -141,7 +141,8 @@ impl Geom {
         c >= 2 && c - 2 < self.cluster_count
     }
 
-    /// The meaning of the FAT entry `v`.
+    /// The meaning of the FAT entry `v`: 28 bits on FAT32, 16 on FAT16. The mark of a bad cluster
+    /// is the one below the end marks, and is no cluster of any volume.
     pub(crate) fn link(&self, v: u32) -> Link {
         let end = if self.fat32 { 0x0FFF_FFF8 } else { 0xFFF8 };
         match v {
@@ -202,7 +203,9 @@ const FAT32_MAX_CLUSTERS: u32 = 0x0FFF_FFF5;
 /// Reads the layout of partition 1 (the one embedded-sdmmc mounts). Refuses a layout the card
 /// cannot hold: a volume past the card's last block (`BlockDevice::num_blocks`, from the card's
 /// CSD on [`SdCard`](crate::SdCard)), a FAT32 cluster count above `0x0FFF_FFF5` and a FAT32 root
-/// directory cluster outside the volume.
+/// directory cluster outside the volume. Also refused are two FAT32 layouts that embedded-sdmmc
+/// reads in another way: with entries for a fixed root directory, after which the data would start
+/// elsewhere, and with a FAT other than the first as the only one in use.
 pub(crate) fn read_geom<D: BlockDevice>(dev: &D) -> Result<Geom, GeomError<D::Error>> {
     let card_blocks = dev.num_blocks().map_err(GeomError::Device)?.0;
     let mbr = read(dev, 0).map_err(GeomError::Device)?;
@@ -256,6 +259,11 @@ pub(crate) fn read_geom<D: BlockDevice>(dev: &D) -> Result<Geom, GeomError<D::Er
     // No overflow: both are sums of parts of `total`, and `start + total` fits.
     let root_start = start + meta - root_blocks;
     let root = if fat32 {
+        // Bit 7: the FATs are not copies of each other, and bits 0 to 3 say which one counts.
+        let flags = le16(&bpb, 40);
+        if root_entries != 0 || (flags & 0x80 != 0 && flags & 0x0F != 0) {
+            return Err(GeomError::NotFat);
+        }
         let root = le32(&bpb, 44);
         if root < 2 || root - 2 >= cluster_count {
             return Err(GeomError::NotFat);
@@ -399,47 +407,57 @@ pub(crate) fn chain_len<D: BlockDevice>(dev: &D, g: &Geom, first: u32) -> Result
 }
 
 /// Frees the cluster chain that starts at `first` (see [`flush_fat`] for the FAT copies) and
-/// returns how many clusters it freed. Stops at the end mark, an out-of-range link, or after `cluster_count`
-/// steps (a looped chain).
+/// returns how many clusters it freed. Stops after the end mark or after `cluster_count` steps (a
+/// looped chain), and before a cluster that is free already, is marked bad or has a link out of the
+/// volume: that one is not changed.
 pub(crate) fn free_chain<D: BlockDevice>(dev: &D, g: &Geom, first: u32) -> Result<u32, D::Error> {
     let mut freed = 0u32;
     let mut c = first;
-    let mut cur: Option<(u32, Block)> = None;
+    // The FAT block in work, and whether it was changed.
+    let mut cur: Option<(u32, Block, bool)> = None;
     while g.valid_cluster(c) && freed < g.cluster_count {
         let Some((blk, at)) = g.locate_in_fat(c) else {
             break;
         };
-        if cur.as_ref().is_none_or(|(n, _)| *n != blk) {
-            if let Some((n, b)) = cur.take() {
+        if cur.as_ref().is_none_or(|(n, ..)| *n != blk) {
+            if let Some((n, b, true)) = cur.take() {
                 flush_fat(dev, g, n, &b)?;
             }
-            cur = Some((blk, read(dev, g.fat_start + blk)?));
+            cur = Some((blk, read(dev, g.fat_start + blk)?, false));
         }
-        let (_, b) = cur.as_mut().expect("loaded just above");
-        let next = g.get(b, at);
-        if next == 0 {
-            // Already free: the chain was broken; stop rather than free someone else's.
-            break;
-        }
+        let (_, b, dirty) = cur.as_mut().expect("loaded just above");
+        let next = match g.link(g.get(b, at)) {
+            Link::Next(n) => Some(n),
+            Link::End => None,
+            // The chain is broken: stop rather than free someone else's, or a bad cluster.
+            Link::Free | Link::Bad => break,
+        };
         g.set(b, at, 0);
+        *dirty = true;
         freed += 1;
-        c = next;
+        match next {
+            Some(n) => c = n,
+            None => break,
+        }
     }
-    if let Some((n, b)) = cur {
+    if let Some((n, b, true)) = cur {
         flush_fat(dev, g, n, &b)?;
     }
     Ok(freed)
 }
 
-/// Writes block `blk` of the FAT to the first two copies. embedded-sdmmc keeps no more than two in
-/// step either, and the number comes from the card: 255 copies would make every change 255 writes.
+/// Writes block `blk` of the FAT to the first copy, and to the second one when there are exactly two.
+/// embedded-sdmmc does the same: of more copies it only writes the first. To change the others here
+/// alone would leave them half up to date, and the number comes from the card: 255 copies would make
+/// every change 255 writes.
 pub(crate) fn flush_fat<D: BlockDevice>(
     dev: &D,
     g: &Geom,
     blk: u32,
     b: &Block,
 ) -> Result<(), D::Error> {
-    for copy in 0..g.num_fats.min(2) {
+    let copies = if g.num_fats == 2 { 2 } else { 1 };
+    for copy in 0..copies {
         write(dev, g.fat_start + copy * g.fat_size + blk, b)?;
     }
     Ok(())

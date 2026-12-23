@@ -378,6 +378,41 @@ fn both_headers_damaged_is_refused_and_nothing_is_written() {
 }
 
 #[test]
+fn damaged_headers_are_refused_while_an_app_has_data() {
+    // The saved table alone is a reason: with new headers it could never be read again.
+    for name in ["SNAKE.AP0", "SNAKE.AP1"] {
+        let card = Card::new(fat32_image(40));
+        let (s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+        drop(s);
+        let mut img = card.image();
+        for (n, _) in folder(&img) {
+            if n.ends_with(".EMB") || n.starts_with("MANIF") {
+                let p = in_folder(&img, &n);
+                remove_file(&mut img, &p);
+            }
+        }
+        for n in ["HEADER", "HEADER.BAK"] {
+            let p = in_folder(&img, n);
+            patch_file(&mut img, &p, 59, &[0x01]);
+        }
+        let p = in_folder(&img, name);
+        put_files(&mut img, &[(p, [7; 1024])]);
+        let names: Vec<String> = folder(&img).into_iter().map(|f| f.0).collect();
+        assert_eq!(names, ["HEADER", "HEADER.BAK", name]);
+        // Settle the FSInfo hint the store writes on every open.
+        let warm = Card::new(img);
+        let _ = open(&warm, 1, 2, false, 0, 16);
+        let img = warm.image();
+        for create in [false, true] {
+            let card = Card::new(img.clone());
+            let r = open(&card, 1, 2, create, 0, 16).map(drop);
+            assert_eq!(r, Err(OpenError::HeaderDamaged));
+            assert_eq!(card.image(), img, "nothing is written");
+        }
+    }
+}
+
+#[test]
 fn headers_of_a_folder_without_data_are_recreated() {
     let card = Card::new(fat32_image(40));
     let (s, _) = open(&card, 1, 1, true, 0, 16).unwrap();

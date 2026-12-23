@@ -100,6 +100,69 @@ fn more_clusters_than_fat32_can_number_are_refused() {
 }
 
 #[test]
+fn fat32_layouts_that_the_library_reads_in_another_way_are_refused() {
+    let base = store_card().image();
+    let opened = |at: usize, v: u16| {
+        let mut img = base.clone();
+        patch(&mut img, PART_START, at, &v.to_le_bytes());
+        let card = Card::new(img);
+        let r = open(&card, 1, 2, false, 0, 16).map(drop);
+        (r.err(), card.faults.writes.get())
+    };
+    // Entries for a fixed root directory.
+    for n in [1, 16, 512, 0xFFFF] {
+        assert_eq!(opened(17, n), (Some(OpenError::NotFat), 0), "{n}");
+    }
+    // One FAT in use, and not the first one.
+    for flags in [0x81, 0x82, 0x8F, 0xFF81] {
+        assert_eq!(
+            opened(40, flags),
+            (Some(OpenError::NotFat), 0),
+            "{flags:#x}"
+        );
+    }
+    // The first one, or all of them: the number says nothing then.
+    for flags in [0, 0x80, 0x01] {
+        assert_eq!(opened(40, flags).0, None, "{flags:#x}");
+    }
+}
+
+#[test]
+fn deleting_a_file_stops_at_a_bad_cluster_mark() {
+    const BAD: u32 = 0x0FFF_FFF7;
+    let card = Card::new(fat32_image(40));
+    {
+        let (mut o, _) = open(&card, 2, 2, true, 0, 16).unwrap();
+        o.append(&(0..4).map(rec).collect::<Vec<_>>()).unwrap();
+        o.checkpoint().unwrap();
+    }
+    let good = card.image();
+    let mut raw = [b' '; 11];
+    raw[..8].copy_from_slice(&emb_files(&good)[0].path.as_bytes()[15..23]);
+    raw[8..].copy_from_slice(b"EMB");
+    let chain = chain_of(&good, entry_cluster(&good, entries(&good, &raw)[0]));
+    assert!(chain.len() > 4);
+    for i in [0, 1, 4] {
+        let mut img = good.clone();
+        set_fat(&mut img, chain[i], BAD);
+        let card = Card::new(img);
+        let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+        s.usage().unwrap();
+        while s.delete_other_step().unwrap() > 0 {}
+        let img = card.image();
+        for (k, &c) in chain.iter().enumerate() {
+            match k.cmp(&i) {
+                std::cmp::Ordering::Less => assert_eq!(get_fat(&img, c), 0),
+                std::cmp::Ordering::Equal => assert_eq!(get_fat(&img, c), BAD),
+                std::cmp::Ordering::Greater => assert_ne!(get_fat(&img, c), 0),
+            }
+        }
+        let free = u64::from(Pc::mount(&img).free_clusters()) * 512;
+        assert_eq!(s.usage().unwrap().free_bytes, free);
+    }
+}
+
+#[test]
 fn a_full_volume_gives_its_last_cluster_and_none_past_the_end() {
     for (kind, cluster, mib) in [
         (fatfs::FatType::Fat32, 512, 40),
