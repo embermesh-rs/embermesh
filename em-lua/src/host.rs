@@ -59,6 +59,10 @@ pub const REQUEST_MAX: usize = 8192;
 pub const REPLY_MAX: usize = 16_448;
 /// The [`Reply::status`] of a call that this device does not have.
 pub const UNSUPPORTED: u8 = 9;
+/// The status of a reply to a second request to send, while the first is open.
+pub(crate) const BUSY: u8 = 6;
+/// The operation `send.ask`.
+pub(crate) const SEND_ASK: u16 = 0x0801;
 
 /// The answer to a [`Host::call`]. Its bytes are in the session's
 /// [`Mailbox`](crate::vm::Mailbox).

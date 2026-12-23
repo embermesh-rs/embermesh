@@ -5,7 +5,8 @@ use crate::ffi::{Block, Mailbox, Picture};
 use crate::gfx::{self, Changed, Region};
 use crate::heap::Heap;
 use crate::host::{
-    Event, Host, Phase, PresentErr, REPLY_MAX, REQUEST_MAX, Reply, Stopped, UNSUPPORTED, Wait,
+    BUSY, Event, Host, Phase, PresentErr, REPLY_MAX, REQUEST_MAX, Reply, SEND_ASK, Stopped,
+    UNSUPPORTED, Wait,
 };
 use crate::timers::Timers;
 use crate::vm::{Permissions, Sources};
@@ -212,8 +213,10 @@ impl Rt<'_> {
                 return Next::End;
             }
             // The host gives an event before a due timer. Both get their turn: after an event, a
-            // timer whose time has come is next, however many events are waiting.
+            // timer whose time has come is next, however many events are waiting. Not while the user is
+            // asked whether to send a message: the host holds everything back then, timers too.
             if core::mem::take(&mut self.event_first)
+                && !self.asking
                 && let Some(t) = self.fire()
             {
                 return t;
@@ -370,6 +373,14 @@ impl Rt<'_> {
         if self.mailbox.is_none() {
             return Ok(Reply {
                 status: UNSUPPORTED,
+                len: 0,
+            });
+        }
+        // The answer to the last request may wait in the host already, which then takes another one:
+        // `done` of this one would get that answer.
+        if op == SEND_ASK && self.asking {
+            return Ok(Reply {
+                status: BUSY,
                 len: 0,
             });
         }

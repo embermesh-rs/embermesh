@@ -1107,6 +1107,36 @@ fn an_answer_calls_done_once() {
         h.events = at_once(&[Event::Answer { code: 2 }]);
     });
     assert_eq!(ran.host.take_log(), "busy\nfirst cancelled\n");
+    // Also when the host would take it, because the answer to the first is on its way.
+    let mut ran = asking(main, &[yes(), yes()], |h| {
+        h.events = at_once(&[Event::Answer { code: 0 }]);
+    });
+    assert_eq!(ran.host.take_log(), "busy\nfirst sent\n");
+    assert_eq!(ran.end, End::Finished);
+    // From `done` on it may ask again.
+    let main = "send.ask{done = function(how)
+                  log(how) log(send.ask{done = function(how) log('then ' .. how) end})
+                end}";
+    let mut ran = asking(main, &[yes(), yes()], |h| {
+        h.events = at_once(&[Event::Answer { code: 0 }, Event::Answer { code: 2 }]);
+    });
+    assert_eq!(ran.host.take_log(), "sent\ntrue\nthen cancelled\n");
+}
+
+#[test]
+fn no_timer_runs_between_a_request_to_send_and_its_answer() {
+    // The click comes when the timer is due too, and a timer has its turn after an event.
+    let main = "timer.after(50, function() log('timer') end)
+                input.on(function()
+                  input.on(nil)
+                  send.ask{done = function(how) log(how) end}
+                end)";
+    let mut ran = asking(main, &[yes()], |h| {
+        h.callback_ms = 100;
+        h.events = at_once(&[Event::Click, Event::Answer { code: 0 }]);
+    });
+    assert_eq!(ran.host.take_log(), "sent\ntimer\n");
+    assert_eq!(ran.end, End::Finished);
 }
 
 // --- stopping --------------------------------------------------------------------------------------------
