@@ -19,7 +19,9 @@ use crate::model::{
     SettingsLimits, StorageCommand, StorageError, StorageStatus, SystemInfo, UiNode,
 };
 #[cfg(feature = "apps")]
-use crate::model::{AllowedApp, AppCmd, AppCmdErr, AppResult, CardApp, CardState, Opening};
+use crate::model::{
+    AllowedApp, AppCmd, AppCmdErr, AppResult, CardApp, CardState, Opening, SendTarget,
+};
 use crate::update::{UpdateCmd, UpdateErr, UpdateView};
 
 /// The apps on the card of a [`WithUpdate`] node: the methods of [`UiNode`] with these names.
@@ -228,6 +230,18 @@ impl<N: UiNode, P: UpdatePort> UiNode for WithUpdate<N, P> {
             None => self.node.take_app_result(),
         }
     }
+    #[cfg(feature = "apps")]
+    fn send_target(&self, conv: ConvId) -> Option<SendTarget> {
+        self.node.send_target(conv)
+    }
+    #[cfg(feature = "apps")]
+    fn send_bound(&mut self, to: &SendTarget, text: &str) -> Result<MsgId, SendError> {
+        self.node.send_bound(to, text)
+    }
+    #[cfg(feature = "apps")]
+    fn message_range(&self) -> Option<(MsgId, MsgId)> {
+        self.node.message_range()
+    }
 }
 
 #[cfg(test)]
@@ -367,5 +381,86 @@ mod tests {
         assert_eq!(n.opening(), Opening::None);
         assert_eq!(n.app_cmd(AppCmd::Rescan), Ok(()));
         assert_eq!(n.node.shelf.cmds, [AppCmd::Rescan]);
+    }
+
+    #[cfg(feature = "apps")]
+    #[test]
+    fn the_messages_of_apps_go_to_the_node() {
+        /// Answers the three methods; the rest is the fake node's business.
+        struct Sender(FakeNode, Vec<(SendTarget, alloc::string::String)>);
+        impl Sender {
+            fn target(conv: ConvId) -> SendTarget {
+                SendTarget {
+                    conv,
+                    kind: crate::model::ConvKind::Channel(crate::model::ChannelKind::Private),
+                    name: crate::model::Name::new(),
+                    bind: [0xA5; 32],
+                }
+            }
+        }
+        impl UiNode for Sender {
+            fn revisions(&self) -> Revisions {
+                self.0.revisions()
+            }
+            fn status(&self) -> NodeStatus {
+                self.0.status()
+            }
+            fn for_each_conversation(&self, _f: &mut dyn FnMut(&ConvSummary)) {}
+            fn for_each_contact(&self, _f: &mut dyn FnMut(&ContactSummary)) {}
+            fn for_each_channel(&self, _f: &mut dyn FnMut(&ChannelSummary)) {}
+            fn messages(
+                &self,
+                _conv: ConvId,
+                _before: Option<MsgId>,
+                _max: usize,
+                _f: &mut dyn FnMut(&Message),
+            ) -> usize {
+                0
+            }
+            fn message(&self, _id: MsgId) -> Option<Message> {
+                None
+            }
+            fn max_text_bytes(&self, _conv: ConvId) -> usize {
+                0
+            }
+            fn take_event(&mut self) -> Option<NodeEvent> {
+                None
+            }
+            fn send_text(&mut self, _conv: ConvId, _text: &str) -> Result<MsgId, SendError> {
+                Err(SendError::Busy)
+            }
+            fn retry(&mut self, _id: MsgId) -> Result<(), SendError> {
+                Err(SendError::Busy)
+            }
+            fn mark_read(&mut self, _conv: ConvId) {}
+            fn send_advert(&mut self, _kind: AdvertKind) {}
+            fn send_target(&self, conv: ConvId) -> Option<SendTarget> {
+                Some(Self::target(conv))
+            }
+            fn send_bound(&mut self, to: &SendTarget, text: &str) -> Result<MsgId, SendError> {
+                self.1.push((to.clone(), text.into()));
+                Ok(MsgId(5))
+            }
+            fn message_range(&self) -> Option<(MsgId, MsgId)> {
+                Some((MsgId(1), MsgId(5)))
+            }
+        }
+        let mut n = WithUpdate {
+            node: Sender(FakeNode::with_update(), Vec::new()),
+            port: Port::default(),
+        };
+        let conv = ConvId::Channel(3);
+        let to = n.send_target(conv).expect("the node's");
+        assert_eq!(to, Sender::target(conv));
+        assert_eq!(n.send_bound(&to, "x"), Ok(MsgId(5)));
+        assert_eq!(n.node.1, [(to, "x".into())]);
+        assert_eq!(n.message_range(), Some((MsgId(1), MsgId(5))));
+        // A node without them refuses, and nothing prints what the recipient is bound to.
+        let mut plain = FakeNode::with_update();
+        assert_eq!(plain.send_target(conv), None);
+        let to = Sender::target(conv);
+        assert_eq!(plain.send_bound(&to, "x"), Err(SendError::NotFound));
+        assert_eq!(plain.message_range(), None);
+        assert!(!alloc::format!("{to:?}").contains("165"));
     }
 }

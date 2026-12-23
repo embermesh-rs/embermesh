@@ -128,6 +128,36 @@ pub struct Message {
     pub via_app: bool,
 }
 
+/// Exactly one recipient of a message that an app on the card proposed, as
+/// [`UiNode::send_target`] found it: what the confirmation page shows, and what
+/// [`UiNode::send_bound`] then holds the node to. `Debug` hides [`Self::bind`].
+#[cfg(feature = "apps")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct SendTarget {
+    /// Conversation the message goes to.
+    pub conv: ConvId,
+    /// Its kind. Only a contact that can chat ([`ContactKind::Companion`]) or a channel may be
+    /// offered: a room server hands a direct message on to its members.
+    pub kind: ConvKind,
+    /// The name, as it came from the mesh or the phone: untrusted text.
+    pub name: Name,
+    /// What tells it from any other recipient. A contact: its full public key, whose first bytes
+    /// the page shows. A channel: a SHA-256 over its secret and its name, which is never shown,
+    /// logged or given to an app.
+    pub bind: [u8; 32],
+}
+
+#[cfg(feature = "apps")]
+impl core::fmt::Debug for SendTarget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SendTarget")
+            .field("conv", &self.conv)
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A row of the conversation list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConvSummary {
@@ -2035,6 +2065,36 @@ pub trait UiNode {
     /// The outcome of a command that has one, once. Only this may be reported to the user as done.
     #[cfg(feature = "apps")]
     fn take_app_result(&mut self) -> Option<AppResult> {
+        None
+    }
+
+    // ---- messages for apps on the card (feature `apps`) --------------------------------------
+
+    /// The recipient behind `conv` now, to show and to confirm. `None` (the default): there is no
+    /// such contact or channel, or more than one contact has the key prefix.
+    #[cfg(feature = "apps")]
+    fn send_target(&self, _conv: ConvId) -> Option<SendTarget> {
+        None
+    }
+    /// Queues `text` to exactly the recipient the owner confirmed. It appears at once as Sending.
+    /// Right before it goes out the node looks at its live
+    /// tables: if `to` is no longer exactly what they hold, the message becomes Failed and
+    /// nothing is sent. [`UiNode::retry`] and [`UiNode::resend`] of a direct message check the
+    /// same again. `text` is sent as it is or refused, never cut. The default refuses.
+    ///
+    /// # Errors
+    ///
+    /// As [`UiNode::send_text`]; a text with a NUL is [`SendError::Empty`].
+    #[cfg(feature = "apps")]
+    fn send_bound(&mut self, _to: &SendTarget, _text: &str) -> Result<MsgId, SendError> {
+        Err(SendError::NotFound)
+    }
+    /// The ids of the oldest and the newest message kept, over all conversations; every id
+    /// between them is kept too. `None` (the default) while there is none. The newest grows with
+    /// each message, sent or received; the oldest moves up when the history is full, and down
+    /// once, when older messages are read from the card after a start.
+    #[cfg(feature = "apps")]
+    fn message_range(&self) -> Option<(MsgId, MsgId)> {
         None
     }
 }
