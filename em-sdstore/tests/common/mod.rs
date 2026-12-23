@@ -193,6 +193,8 @@ pub struct Faults {
     pub dead: Rc<Cell<bool>>,
     /// Every write fails; reads work.
     pub read_only: Rc<Cell<bool>>,
+    /// Every write arrives and reports an error.
+    pub lies: Rc<Cell<bool>>,
     /// Blocks read so far.
     pub reads: Rc<Cell<u64>>,
     /// The card stops answering at this read.
@@ -277,6 +279,9 @@ impl BlockDevice for Card {
             }
             self.faults.writes.set(n + 1);
             img.put(idx, b);
+        }
+        if self.faults.lies.get() {
+            return Err(CardError);
         }
         Ok(())
     }

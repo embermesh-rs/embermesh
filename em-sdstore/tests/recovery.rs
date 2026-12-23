@@ -573,3 +573,53 @@ fn missing_listed_segment_is_corrupt() {
     let (mut s, _) = open(&Card::new(img), 1, 2, false, c, 16).unwrap();
     assert_eq!(all(&mut s), Err(SdError::Corrupt));
 }
+
+#[test]
+fn a_record_that_arrived_with_an_error_is_known_after_the_next_open() {
+    for arrives in [true, false] {
+        // The slots are there, or are not; the last case starts a segment.
+        for (n, prealloc) in [(5, true), (5, false), (16, true)] {
+            let card = Card::new(fat32_image(40));
+            let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+            s.append(&(0..n).map(rec).collect::<Vec<_>>()).unwrap();
+            if prealloc {
+                drain(&mut s);
+            }
+            s.checkpoint().unwrap();
+            // With the free space known, a failed allocation is not taken for a full card.
+            s.usage().unwrap();
+            assert_eq!(s.is_newest(&rec(n - 1)), Ok(true));
+            assert_eq!(s.is_newest(&rec(n - 2)), Ok(false));
+            let fault = if arrives {
+                &card.faults.lies
+            } else {
+                &card.faults.read_only
+            };
+            fault.set(true);
+            assert_eq!(s.append(&[rec(n)]), Err(SdError::Card));
+            fault.set(false);
+            drop(s);
+            let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+            let there = s.is_newest(&rec(n)).unwrap();
+            assert_eq!(there, arrives && n == 5 && prealloc, "{n} {prealloc}");
+            if !there {
+                s.append(&[rec(n)]).unwrap();
+            }
+            s.checkpoint().unwrap();
+            assert_eq!(all(&mut s).unwrap(), (0..=n).collect::<Vec<_>>());
+        }
+    }
+    let (mut s, _) = open(&Card::new(fat32_image(40)), 1, 1, true, 0, 16).unwrap();
+    assert_eq!(s.is_newest(&rec(0)), Ok(false), "an empty journal");
+}
+
+#[test]
+fn a_probe_asks_the_card_every_time() {
+    let (card, c) = card_with(3);
+    let (s, _) = open(&card, 1, 2, false, c, 16).unwrap();
+    assert_eq!(s.probe(), Ok(()));
+    card.faults.read_only.set(true);
+    assert_eq!(s.probe(), Ok(()), "it can be read");
+    card.faults.dead.set(true);
+    assert_eq!(s.probe(), Err(SdError::Card));
+}

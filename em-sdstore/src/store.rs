@@ -1811,6 +1811,33 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         Ok(cur.read())
     }
 
+    /// Whether `r` is the newest record of the journal. After a failed [`append`](Self::append) and
+    /// a new open this tells whether the record is on the card all the same: a write can arrive and
+    /// still report an error, and the open recovers such a record. Reads up to 8 slots.
+    pub fn is_newest(&mut self, r: &LogRecord) -> Result<bool, SdError> {
+        let mut found = false;
+        let mut cur = self.newest_begin(1);
+        match self.newest_step(&mut cur, &mut |n| found = n == r) {
+            // What cannot be read is not taken for this record.
+            Ok(_) | Err(SdError::Corrupt) => Ok(found),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the card still answers: reads one block, always from the card. One that was taken out
+    /// and put back does not answer until it is initialised again.
+    pub fn probe(&self) -> Result<(), SdError> {
+        self.io
+            .vm
+            .device(|d| {
+                d.read(
+                    &mut [embedded_sdmmc::Block::new()],
+                    embedded_sdmmc::BlockIdx(0),
+                )
+            })
+            .map_err(|_| SdError::Card)
+    }
+
     /// Starts a walk over up to `max` journal records, newest first, as committed (plus the
     /// records appended since) now. Step it with [`newest_step`](Self::newest_step); do not
     /// delete segments (no [`prune`](Self::prune), no segment roll) until it is done.
