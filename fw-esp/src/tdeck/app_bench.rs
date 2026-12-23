@@ -15,6 +15,7 @@
 //! | `lua kill <app or all> <n>` | `n` times: opens it and deletes its thread at a random moment without telling the app |
 //! | `lua key <character>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | an input event; the touch is a tap that goes the way of a real one |
 //! | `lua stat` | memory, the arbiter's state and the stacks' lowest marks |
+//! | `lua check` | how long the page about a message takes to look whether the contacts and channels still say the same, as they are and as for [`FULL`] contacts |
 //! | `lua times` | logs the longest times since the last report ([`super::app_times`]); so does the end of an app |
 //! | `lua reset` | forgets the lowest mark of the app's stack |
 
@@ -26,11 +27,14 @@ use core::alloc::Layout;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use em_app::ui_bridge::UI_BRIDGE;
 use em_lua::vm::{End, Permissions};
+use em_ui::model::{ConvId, UiNode as _};
+use em_ui::screens::sendpage::draft;
 use em_ui::{InputEvent, Key};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
-use embassy_time::Timer;
+use embassy_time::{Instant, Timer};
 use esp_alloc::MemoryCapability;
 use log::{info, warn};
 use meshcore::rng::Rng as _;
@@ -232,6 +236,42 @@ pub(super) async fn turn() {
     );
 }
 
+/// The contacts of a full table, for `lua check`.
+const FULL: usize = 350;
+
+/// `lua check`: times [`SendDraft::still_true`](em_ui::screens::sendpage::SendDraft::still_true), which
+/// draws the name of every contact, on the node's own tables. With fewer than [`FULL`] contacts it is done
+/// as often as it takes to pass that many. Nothing is asked or sent.
+fn check(r: &mut heapless::String<240>) -> core::fmt::Result {
+    let node = UI_BRIDGE.handle();
+    let mut chat = None;
+    node.for_each_channel(&mut |c| {
+        chat.get_or_insert(ConvId::Channel(c.idx));
+    });
+    let mut contacts = 0;
+    node.for_each_contact(&mut |_| contacts += 1);
+    let Some(chat) = chat else {
+        return r.write_str("ERR no channel");
+    };
+    let draft = match draft(&node, chat, b"check") {
+        Ok(d) => d,
+        Err(e) => return write!(r, "ERR {e:?}"),
+    };
+    let times = FULL.div_ceil(contacts.max(1)).min(FULL);
+    let began = Instant::now();
+    let same = draft.still_true(&node);
+    let one = began.elapsed().as_micros();
+    for _ in 1..times {
+        core::hint::black_box(draft.still_true(&node));
+    }
+    let all = began.elapsed().as_micros();
+    write!(
+        r,
+        "check: {contacts} contacts {one} us; {} contacts in {times} checks {all} us; same {same}",
+        contacts * times
+    )
+}
+
 /// The largest block of internal memory, to 1 KiB (0: less).
 #[allow(unsafe_code)] // A heap probe, see the SAFETY comments.
 fn largest_internal() -> usize {
@@ -310,6 +350,7 @@ pub fn command(cmd: &str) -> heapless::String<240> {
             input::BENCH_TAP.signal((at(a, 319), at(b, 239)));
             r.write_str("OK")
         }
+        "check" => check(&mut r),
         "times" => {
             super::app_times::report();
             r.write_str("OK (see the log)")
@@ -337,7 +378,7 @@ pub fn command(cmd: &str) -> heapless::String<240> {
             )
         }
         _ => r.write_str(
-            "ERR lua: list, open, deny, hold, kill, key, click, ball, touch, keys, stat, times, reset",
+            "ERR lua: list, open, deny, hold, kill, key, click, ball, touch, keys, stat, check, times, reset",
         ),
     };
     r

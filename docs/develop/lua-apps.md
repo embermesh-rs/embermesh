@@ -388,6 +388,7 @@ input while the user is asked.
 | `lua kill <app or all> <n>` | Opens an app and deletes its thread at a random moment, `n` times |
 | `lua keys` | How many keys went to the app, to the UI and to nobody |
 | `lua stat`, `lua reset` | Memory and stack figures; starts the counts anew |
+| `lua check` | How long one look takes whether the contacts and channels still say what the page that asks shows, as they are and as for 350 contacts |
 | `lua times` | The longest times since the last call: the main thread's turn, hashing, loading, a call, a save, a page |
 
 These apps ask to send, always to the first channel:
