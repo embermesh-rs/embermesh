@@ -821,7 +821,7 @@ impl Prompt {
                     let bad = matches!(
                         &self.phase,
                         Phase::Result {
-                            end: PromptEnd::Failed,
+                            end: PromptEnd::Failed | PromptEnd::Changed,
                             ..
                         }
                     );
