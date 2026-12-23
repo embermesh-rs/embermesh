@@ -112,7 +112,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         // backlight_btn: KEY_BRIGHTNESSUP, a display wake and nothing else.
         prev_wakes_only: true,
         // No buzzer on the T-Echo (ZephCore board.conf: "no buzzer, e-ink device").
-        buzzer: false,
+        buzzer: None,
         // Two buttons: the user button and the touch pad.
         single_button: false,
         // Messages redraw the e-paper without lighting it; the touch pad lights it.
@@ -195,7 +195,7 @@ impl BoardDef for LilygoTecho {
             // The panel has no supply switch of its own (the board power rail feeds it).
             power: None,
             busy: Some(GpioInput::new(p.P0_03, Pull::None)),
-            backlight: Output::new(p.P1_11, Level::Low, OutputDrive::Standard),
+            backlight: Some(Output::new(p.P1_11, Level::Low, OutputDrive::Standard)),
             // sw0 = user_button (P1.10: next page, taps and holds) and the touch pad (P0.11).
             buttons: Some(DisplayButtons {
                 next: GpioInput::new(p.P1_10, Pull::Up),
@@ -218,6 +218,7 @@ impl BoardDef for LilygoTecho {
             busy: p.P0_17.into(),
             dio1: p.P0_20.into(),
             rx_en: None,
+            tx_en: None,
             lna_bypass: None,
         };
         let battery = BatteryHw {

@@ -463,9 +463,6 @@ pub async fn stall_task() {
 
 // --- buzzer ---------------------------------------------------------------------------------
 
-/// The PAM8904 DIN pin, P0.09 (an NFC pin the board parked low with `park_raw`).
-const BUZZER_PIN: u32 = 1 << 9;
-
 /// The melody the buzzer task plays next (a newer one replaces a pending one).
 static MELODY: Signal<CriticalSectionRawMutex, &'static [Note]> = Signal::new();
 
@@ -491,15 +488,17 @@ fn set_alarm(on: bool) {
     }
 }
 
-/// Plays melodies by toggling the buzzer input (the PAM8904 is a tone-in piezo driver; idle low
-/// it draws under 1 uA). While the find-me alarm is on it repeats the alarm instead, and drops
+/// Plays melodies by toggling the buzzer input, P0 pin `pin` ([`DisplaySpec::buzzer`]), which the
+/// board parked low. The T1's is a PAM8904, a tone-in piezo driver that draws under 1 uA while
+/// idle low; the ThinkNode M1's is a passive buzzer. While the find-me alarm is on it repeats the alarm instead, and drops
 /// any melody asked for meanwhile.
 ///
 /// The tone is made by software: about 5400 timer wakeups a second while a beep sounds, 18% of
 /// the time. Radio events preempt it, so a beep can stutter during a receive; that is accepted
 /// for the alert.
 #[embassy_executor::task]
-pub async fn buzzer_task() {
+pub async fn buzzer_task(pin: u8) {
+    let mask = 1u32 << pin;
     // Whether the last pass sounded the alarm: its exit drops any melody asked for meanwhile.
     let mut alarmed = false;
     loop {
@@ -517,12 +516,12 @@ pub async fn buzzer_task() {
             }
             // One cycle, cut short by a stop or by the alert's end.
             let _ = select3(
-                play_now(&melody::FIND_ALARM),
+                play_now(mask, &melody::FIND_ALARM),
                 ALARM_CHANGED.wait(),
                 Timer::after_millis(u64::from(left)),
             )
             .await;
-            embassy_nrf::pac::P0.outclr().write(|w| w.0 = BUZZER_PIN);
+            embassy_nrf::pac::P0.outclr().write(|w| w.0 = mask);
             continue;
         }
         if alarmed {
@@ -533,8 +532,8 @@ pub async fn buzzer_task() {
             Either::First(notes) => {
                 crate::btrace!("MELODY start {} notes", notes.len());
                 // The alarm starting cuts the melody short.
-                let _ = select(play_now(notes), ALARM_CHANGED.wait()).await;
-                embassy_nrf::pac::P0.outclr().write(|w| w.0 = BUZZER_PIN);
+                let _ = select(play_now(mask, notes), ALARM_CHANGED.wait()).await;
+                embassy_nrf::pac::P0.outclr().write(|w| w.0 = mask);
                 crate::btrace!("MELODY end");
             }
             Either::Second(()) => {}
@@ -542,7 +541,7 @@ pub async fn buzzer_task() {
     }
 }
 
-async fn play_now(notes: &[Note]) {
+async fn play_now(mask: u32, notes: &[Note]) {
     let p0 = embassy_nrf::pac::P0;
     for &note in notes {
         match melody::half_period_us(note.hz) {
@@ -550,16 +549,16 @@ async fn play_now(notes: &[Note]) {
             Some(half) => {
                 for i in 0..melody::toggles(note) {
                     if i % 2 == 0 {
-                        p0.outset().write(|w| w.0 = BUZZER_PIN);
+                        p0.outset().write(|w| w.0 = mask);
                     } else {
-                        p0.outclr().write(|w| w.0 = BUZZER_PIN);
+                        p0.outclr().write(|w| w.0 = mask);
                     }
                     Timer::after_micros(u64::from(half)).await;
                 }
             }
         }
     }
-    p0.outclr().write(|w| w.0 = BUZZER_PIN);
+    p0.outclr().write(|w| w.0 = mask);
 }
 
 // --- drawing ---------------------------------------------------------------------------------
@@ -613,6 +612,13 @@ fn level(active_low: bool, on: bool) -> bool {
 
 fn set(pin: &mut Output<'static>, active_low: bool, on: bool) {
     pin.set_level(level(active_low, on).into());
+}
+
+/// Switches the backlight or front light, on a board that has one.
+fn set_light(pin: &mut Option<Output<'static>>, spec: &DisplaySpec, on: bool) {
+    if let Some(p) = pin {
+        set(p, spec.backlight_active_low, on);
+    }
 }
 
 /// Everything the task tracks between events.
@@ -811,8 +817,9 @@ pub async fn display_task(
             return;
         }
     };
-    // No buzzer on the board: no startup chime or message melodies (the pin is not connected).
-    let buzzer_on = buzzer_on && spec.buzzer;
+    // No buzzer on the board: no startup chime or message melodies, and no buzzer task.
+    let has_buzzer = spec.buzzer.is_some();
+    let buzzer_on = buzzer_on && has_buzzer;
     let timeout_ms = spec.backlight_timeout_s.saturating_mul(1000);
 
     if let Some(p) = power.as_mut() {
@@ -843,13 +850,13 @@ pub async fn display_task(
         SPLASH.as_millis() as u32 + timeout_ms,
     );
     // A manual light stays off at boot.
-    set(&mut backlight, spec.backlight_active_low, light.lit());
+    set_light(&mut backlight, &spec, light.lit());
     if buzzer_on {
         play(&melody::STARTUP).await;
     }
 
     ALIVE.store(true, Ordering::Release);
-    let pages = ui::pages(companion, spec.buzzer);
+    let pages = ui::pages(companion, has_buzzer);
     let mut u = Ui {
         idx: 0,
         light,
@@ -897,7 +904,7 @@ pub async fn display_task(
                 splash_until = None;
                 light_before_find = u.light.lit();
                 // The alarm sounds even when the buzzer is muted, but only where there is one.
-                set_alarm(spec.buzzer);
+                set_alarm(has_buzzer);
             }
             // Hold the light on, waking the panel if it slept (the light was off).
             let was_lit = u.light.lit();
@@ -1009,7 +1016,7 @@ pub async fn display_task(
             log::warn!("display: bus error going to sleep");
         }
         if u.light.tick(now.as_millis() as u32) {
-            set(&mut backlight, spec.backlight_active_low, false);
+            set_light(&mut backlight, &spec, false);
             if lcd.idle().await.is_err() {
                 log::warn!("display: bus error going to sleep");
             }
@@ -1126,8 +1133,11 @@ pub async fn display_task(
             }
             if let Some(b) = woke_by_press {
                 // The light key lights; any other press only keeps a lit light on, unless the
-                // light follows the UI (then it lights too).
-                let cause = if spec.manual_light && b == Btn::Prev {
+                // light follows the UI (then it lights too). On a board with no light, and so no
+                // light key, any press counts as the key: "lit" then only means that the e-paper
+                // controller stays awake for that time. Otherwise it would go to deep sleep after
+                // each redraw, and every page turn would be a slow full refresh.
+                let cause = if spec.manual_light && (b == Btn::Prev || backlight.is_none()) {
                     Cause::Key
                 } else {
                     Cause::Button
@@ -1190,11 +1200,11 @@ pub async fn display_task(
 }
 
 /// Wakes the panel: sleep out, display on, backlight on. The light's state was set by the caller.
-async fn wake(lcd: &mut Lcd, backlight: &mut Output<'static>, spec: &DisplaySpec) {
+async fn wake(lcd: &mut Lcd, backlight: &mut Option<Output<'static>>, spec: &DisplaySpec) {
     if lcd.resume().await.is_err() {
         log::warn!("display: bus error waking");
     }
-    set(backlight, spec.backlight_active_low, true);
+    set_light(backlight, spec, true);
 }
 
 /// Flips "light on message", saves it and shows the new state for a moment.
@@ -1228,7 +1238,7 @@ struct Screen<'a> {
     fb: &'a mut FrameBuf,
     lcd: &'a mut Lcd,
     spec: &'a DisplaySpec,
-    backlight: &'a mut Output<'static>,
+    backlight: &'a mut Option<Output<'static>>,
     power: Option<&'a mut Output<'static>>,
 }
 
@@ -1236,15 +1246,17 @@ struct Screen<'a> {
 async fn act(g: Gesture, u: &mut Ui, pages: &[Page], scr: &mut Screen<'_>) {
     let now = Instant::now();
     match g {
-        Gesture::Taps(n) => match tap_action(n, scr.spec.single_button, scr.spec.buzzer) {
-            Some(TapAction::NextPage) => u.idx = ui::next(u.idx, pages.len()),
-            Some(TapAction::PrevPage) => u.idx = ui::prev(u.idx, pages.len()),
-            Some(TapAction::Leds) => toggle_leds(u).await,
-            Some(TapAction::Buzzer) => toggle_buzzer(u).await,
-            Some(TapAction::Gps) => toggle_gps(u).await,
-            Some(TapAction::FloodAdvert) => send_advert(u, true, now).await,
-            None => {}
-        },
+        Gesture::Taps(n) => {
+            match tap_action(n, scr.spec.single_button, scr.spec.buzzer.is_some()) {
+                Some(TapAction::NextPage) => u.idx = ui::next(u.idx, pages.len()),
+                Some(TapAction::PrevPage) => u.idx = ui::prev(u.idx, pages.len()),
+                Some(TapAction::Leds) => toggle_leds(u).await,
+                Some(TapAction::Buzzer) => toggle_buzzer(u).await,
+                Some(TapAction::Gps) => toggle_gps(u).await,
+                Some(TapAction::FloodAdvert) => send_advert(u, true, now).await,
+                None => {}
+            }
+        }
         Gesture::Long => match pages.get(u.idx).copied() {
             Some(Page::Advert) => {
                 // First press: zero-hop now. A second inside the window: flood as well.
@@ -1363,7 +1375,7 @@ async fn low_battery(u: &mut Ui, scr: &mut Screen<'_>) -> ! {
     if scr.lcd.idle().await.is_err() {
         log::warn!("display: bus error going to sleep");
     }
-    set(scr.backlight, scr.spec.backlight_active_low, false);
+    set_light(scr.backlight, scr.spec, false);
     if let Some(p) = scr.power.as_deref_mut() {
         set(p, scr.spec.power_active_low, false);
     }
@@ -1398,7 +1410,7 @@ async fn confirm(u: &mut Ui, what: Confirm, now: Instant, scr: &mut Screen<'_>) 
     if scr.lcd.idle().await.is_err() {
         log::warn!("display: bus error going to sleep");
     }
-    set(scr.backlight, scr.spec.backlight_active_low, false);
+    set_light(scr.backlight, scr.spec, false);
     if let Some(p) = scr.power.as_deref_mut() {
         set(p, scr.spec.power_active_low, false);
     }

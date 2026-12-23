@@ -4,13 +4,16 @@
 //! writes each as `<board>-<screen>.png` at 1x and `<board>-<screen>@4x.png` (nearest neighbour,
 //! so pixels stay crisp). Without the `epd` feature the board is the Heltec Mesh Node T1 (160x80
 //! colour TFT, also the Heltec T096's UI), prefix `t1-`; with it, the LilyGo T-Echo (200x200
-//! e-paper, black ink on white), prefix `techo-`.
+//! e-paper, black ink on white), prefix `techo-` (also the ThinkNode M1's UI); with
+//! `epd-192x176`, the LilyGo T-Echo Lite (192x176 e-paper), prefix `techo-lite-`.
 //!
 //! ```text
 //! cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu \
 //!     --example render_screens -- <out-dir>
 //! cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu \
 //!     --features epd --example render_screens -- <out-dir>
+//! cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu \
+//!     --features epd-192x176 --example render_screens -- <out-dir>
 //! ```
 //!
 //! The output is deterministic: all data is fixed, there is no clock and no randomness.
@@ -29,10 +32,16 @@ use fw_nrf_host_tests::pure::ui::{
 };
 use heapless::String as HString;
 
-/// The e-paper build (T-Echo); otherwise the T1's colour TFT.
+/// The e-paper build (T-Echo, T-Echo Lite); otherwise the T1's colour TFT.
 const EPD: bool = cfg!(feature = "epd");
 /// File name prefix of the board.
-const BOARD: &str = if EPD { "techo" } else { "t1" };
+const BOARD: &str = if cfg!(feature = "epd-192x176") {
+    "techo-lite"
+} else if EPD {
+    "techo"
+} else {
+    "t1"
+};
 /// Enlargement of the second file of each screen.
 const BIG: usize = 4;
 

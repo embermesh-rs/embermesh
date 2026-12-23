@@ -134,7 +134,7 @@ link, so a program can talk to it as it would to a phone. See
 
 ## Screen simulators
 
-The T1 and T-Echo screens are drawn by host-testable code in `fw-nrf/src/pure/`. The
+The T1, T-Echo and T-Echo Lite screens are drawn by host-testable code in `fw-nrf/src/pure/`. The
 `render_screens` example in `fw-nrf/host-tests` draws every screen to PNG files on a PC, with the
 same code the firmware runs (see [building.md](../building.md#screen-simulator)):
 
@@ -143,6 +143,8 @@ cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-l
   --example render_screens -- out/t1
 cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu \
   --example render_screens --features epd -- out/techo
+cargo run --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu \
+  --example render_screens --features epd-192x176 -- out/techo-lite
 ```
 
 The embermesh.dev website uses these screenshots.

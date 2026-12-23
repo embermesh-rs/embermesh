@@ -652,6 +652,20 @@ fn flash_foreign_does_not_advise_the_flag_it_refuses() {
 }
 
 #[test]
+fn flash_foreign_on_the_techo_lite_does_not_advise_an_otafix_build() {
+    let rig = Rig::new("foreignlite", Board::LilygoTechoLite);
+    lock(&rig.sim).info_uf2 = info_text("Mystery Board", "Mystery_Board_v9");
+    let dir = rig.backup_with("b", true).unwrap();
+    let (r, announced) = rig.foreign(&image_uf2(rig.base(), &noise(77, 0x1100)), &dir);
+    let e = err(r);
+    assert!(
+        e.contains("OTAFIX has no build for the T-Echo Lite") && !e.contains("install"),
+        "{e}"
+    );
+    assert_eq!(announced, 0);
+}
+
+#[test]
 fn a_board_running_maint_or_without_an_app_cannot_be_backed_up() {
     let rig = Rig::new("nomaint", Board::Rak3401);
     let base = rig.base() as usize;

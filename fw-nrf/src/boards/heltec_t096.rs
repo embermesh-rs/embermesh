@@ -144,7 +144,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         quarter_turn: false,
         prev_wakes_only: false,
         // CONFIG_ZEPHCORE_UI_BUZZER=n: no buzzer.
-        buzzer: false,
+        buzzer: None,
         // One button: two taps page back (ZephCore's T096 multi-tap ladder).
         single_button: true,
         manual_light: false,
@@ -245,7 +245,7 @@ impl BoardDef for HeltecT096 {
             // Vext is parked on above.
             power: None,
             busy: None,
-            backlight: Output::new(p.P1_12, Level::High, OutputDrive::Standard),
+            backlight: Some(Output::new(p.P1_12, Level::High, OutputDrive::Standard)),
             // sw0 = user_button (P1.10); there is no second button.
             buttons: Some(DisplayButtons {
                 next: GpioInput::new(p.P1_10, Pull::Up),
@@ -267,6 +267,7 @@ impl BoardDef for HeltecT096 {
             busy: p.P0_19.into(),
             dio1: p.P0_21.into(),
             rx_en: None,
+            tx_en: None,
             // PA_CTX: high in TX (MeshCore `setTxModeEnable`); in RX low with the LNA on, high
             // with it bypassed (`setRxModeEnable`).
             lna_bypass: Some(ctx),

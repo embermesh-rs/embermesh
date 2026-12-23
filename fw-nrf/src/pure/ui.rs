@@ -14,7 +14,7 @@ use super::font5x7::CELL_W;
 use super::mono::{FrameBuf, HEIGHT, WIDTH};
 use super::theme::{self, Color, DIM, ERROR, FAINT, INFO, OK, TX, WARN, WHITE};
 
-/// The e-paper build (200x200): body text is drawn at double size where it fits.
+/// The e-paper build (200x200 or 192x176): body text is drawn at double size where it fits.
 const EPD: bool = cfg!(feature = "epd");
 /// Row pitch of the content area.
 const LINE_H: usize = if EPD { 24 } else { 12 };
@@ -1089,27 +1089,94 @@ mod tests {
         assert!(lit(&fb) > 100);
     }
 
-    /// On the 200x200 e-paper the page body is centred in the taller content area and the short
+    /// On the e-paper the page body is centred in the taller content area and the short
     /// rows are drawn at double size, all inside the buffer.
     #[cfg(feature = "epd")]
     #[test]
     fn epd_pages_use_the_whole_panel() {
-        assert_eq!((WIDTH, HEIGHT), (200, 200));
+        let size = if cfg!(feature = "epd-192x176") {
+            (192, 176)
+        } else {
+            (200, 200)
+        };
+        assert_eq!((WIDTH, HEIGHT), size);
         let (i, l) = (info(), live());
         for idx in 0..pages(true, true).len() {
             let mut fb = FrameBuf::new();
             render(&mut fb, &i, &l, pages(true, true), idx);
-            // Something is lit below the top bar and below row 100.
+            // Something is lit below the top bar and in the lower half.
             assert!(
                 (CONTENT_Y..HEIGHT).any(|y| fb.row(y).is_some_and(|r| r.iter().any(|&b| b != 0)))
             );
             if idx != 1 {
                 assert!(
-                    (100..HEIGHT).any(|y| fb.row(y).is_some_and(|r| r.iter().any(|&b| b != 0))),
+                    (HEIGHT / 2..HEIGHT)
+                        .any(|y| fb.row(y).is_some_and(|r| r.iter().any(|&b| b != 0))),
                     "page {idx}"
                 );
             }
         }
+    }
+
+    /// Nothing is cut or drawn over on the e-paper: the longest row and the most rows fit, with a
+    /// blank gap under the separator and at the bottom, whatever the values are.
+    #[cfg(feature = "epd")]
+    #[test]
+    fn epd_text_fits_the_panel() {
+        // Every row is built in a `String<32>`, and the GPS page has the most rows (5).
+        const { assert!(COLS >= 32 && 5 * LINE_H <= CONTENT_H) };
+        let i = Info {
+            name: String::try_from("gjpqy-a-node-with-a-long-name-31").unwrap(),
+            ..info()
+        };
+        let mut wide = Live {
+            rx: u32::MAX,
+            tx: u32::MAX,
+            rx_err: u32::MAX,
+            noise_floor: -128,
+            uptime_s: u32::MAX,
+            tz_min: -570,
+            freq_khz: 2_400_000,
+            bw_x10: 4_067,
+            sf: 12,
+            cr: 8,
+            tx_dbm: -9,
+            preamble: 65_535,
+            sync_word: 0xFF,
+            battery_pct: 100,
+            gps: GpsStatus {
+                available: true,
+                enabled: true,
+                state: GpsState::Acquiring,
+                sats: 99,
+                last_fix_age_s: Some(u32::MAX),
+                next_search_s: u32::MAX,
+                fix: true,
+                lat_e6: -89_999_999,
+                lon_e6: -179_999_999,
+                utc: 1_780_000_000,
+            },
+            ..live()
+        };
+        for state in [GpsState::Acquiring, GpsState::Standby] {
+            wide.gps.state = state;
+            for (l, companion) in [(live(), true), (wide.clone(), true), (wide.clone(), false)] {
+                let list = pages(companion, true);
+                for idx in 0..list.len() {
+                    let mut fb = FrameBuf::new();
+                    render(&mut fb, &i, &l, list, idx);
+                    for y in (SEP_Y + 1..CONTENT_Y).chain(HEIGHT - 4..HEIGHT) {
+                        assert!(fb.row(y).unwrap().iter().all(|&b| b == 0), "{idx} row {y}");
+                    }
+                }
+            }
+        }
+        // The find-me screen: its two lines clear each other, the edges and the bottom.
+        let mut fb = FrameBuf::new();
+        render_find(&mut fb, None);
+        let blank = |y: usize| fb.row(y).unwrap().iter().all(|&b| b == 0);
+        assert!((HEIGHT / 2 - 20..HEIGHT / 2 + 20).all(blank) && (HEIGHT - 4..HEIGHT).all(blank));
+        assert!((0..HEIGHT).all(|y| !fb.pixel(0, y) && !fb.pixel(WIDTH - 1, y)));
     }
 
     #[test]

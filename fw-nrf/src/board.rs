@@ -118,9 +118,10 @@ pub struct DisplaySpec {
     /// The second button only wakes the screen (the T-Echo's touch pad, which ZephCore maps to
     /// "brightness up": the front light, no page action); otherwise it is the previous page.
     pub prev_wakes_only: bool,
-    /// The board has a buzzer: without one the Buzzer page, the three-tap shortcut and the
-    /// melodies are left out.
-    pub buzzer: bool,
+    /// The buzzer's pin on port 0 (the T1's P0.09, the ThinkNode M1's P0.06), if the board has
+    /// one: without one the Buzzer page, the three-tap shortcut and the melodies are left out, and
+    /// no pin is ever toggled.
+    pub buzzer: Option<u8>,
     /// The board has one button (the T096): two taps are the previous page and the LED toggle
     /// moves to three taps, as ZephCore's T096 (`pure::taps::tap_action`).
     pub single_button: bool,
@@ -128,6 +129,8 @@ pub struct DisplaySpec {
     /// lights it, a message does so only if the user enabled "light on message" (a long press of
     /// the second button toggles that), and boot does not. Otherwise the light follows every
     /// wake of the UI.
+    /// A board with no light at all ([`DisplayHw::backlight`] is `None`) sets this too: every
+    /// button then only keeps the screen awake for the same time.
     pub manual_light: bool,
 }
 
@@ -210,6 +213,10 @@ pub struct LoraPins {
     pub dio1: Peri<'static, AnyPin>,
     /// RF switch RX enable, if the board has one.
     pub rx_en: Option<Peri<'static, AnyPin>>,
+    /// RF switch TX enable (SX126x only), if the board has one: the T-Echo Lite's switch has a
+    /// GPIO for each direction. The driver raises it in TX only. Already an output driven low,
+    /// from `take`, for the reason [`Self::lna_bypass`] gives.
+    pub tx_en: Option<Output<'static>>,
     /// An external FEM's receive-path select (SX126x only; ZephCore's `lna-bypass-gpios`), if the
     /// board has one: the Heltec T096's KCT8103L CTX. The driver holds it high in TX and, while
     /// `radio.fem.rxgain` is off, in every other state; low routes receive through the LNA.
@@ -249,8 +256,8 @@ pub struct DisplayHw {
     pub power: Option<Output<'static>>,
     /// The controller's BUSY line (e-paper), high while it works.
     pub busy: Option<Input<'static>>,
-    /// Backlight switch.
-    pub backlight: Output<'static>,
+    /// Backlight (or front light) switch; `None` on a board with no light (the T-Echo Lite).
+    pub backlight: Option<Output<'static>>,
     /// The two page buttons; taken by the sampler task at boot.
     pub buttons: Option<DisplayButtons>,
 }
@@ -321,6 +328,7 @@ impl core::fmt::Debug for LoraPins {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LoraPins")
             .field("rx_en", &self.rx_en.is_some())
+            .field("tx_en", &self.tx_en.is_some())
             .field("lna_bypass", &self.lna_bypass.is_some())
             .finish_non_exhaustive()
     }
@@ -354,6 +362,10 @@ impl core::fmt::Debug for BoardParts {
 pub trait BoardDef {
     /// The board's description.
     const SPEC: BoardSpec;
+
+    /// The e-paper's width and height, on a board that has one: an image with a frame buffer of
+    /// another size (the wrong `epd` feature) does not build.
+    const EPD_SIZE: (usize, usize) = (200, 200);
 
     /// Takes the pins, parking rails and LEDs first, and returns what is left for the chip layer.
     fn take(p: embassy_nrf::Peripherals) -> (BoardParts, ChipParts);
