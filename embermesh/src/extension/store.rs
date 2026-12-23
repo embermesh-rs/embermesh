@@ -1,0 +1,852 @@
+//! The files of an extension, all under `/x/`.
+//!
+//! | File | Holds |
+//! |---|---|
+//! | `/x/guard` | the guard record, a few bytes the extension counts boots in |
+//! | `/x/iGG` | the index of group `GG`: which slot of each section is current, its length and CRC-32 |
+//! | `/x/sGGNNa`, `/x/sGGNNb` | the two slots of section `NN` of group `GG` |
+//! | `/x/f-<name>` | a plain file |
+//!
+//! A commit writes each changed section of one group to its unused slot and then replaces the
+//! index of the group in one atomic write, so all its sections change together or none does. The
+//! groups share nothing: a lost index loses its own group only.
+//!
+//! Damage is never taken for a first start. The first commit of a group writes an empty index
+//! before any slot, so slots without an index mean that the index was lost.
+
+use core::fmt;
+
+use heapless::{String, Vec};
+
+use crate::storage::{DEFAULT_BLOCK_SIZE, SliceSource, Storage, StoreError};
+
+/// Groups of sections an extension can have; a group number is below this.
+pub const GROUPS_MAX: u8 = 8;
+/// Sections of one group; a [`Section::id`] is below this.
+pub const SECTIONS_MAX: u8 = 16;
+/// Longest guard record. A file system keeps so short a file in its directory, where replacing
+/// it takes no block (littlefs with the caches of this firmware: up to 64 bytes).
+pub const GUARD_MAX: usize = 32;
+/// Longest name of a plain file.
+pub const FILE_NAME_MAX: usize = 24;
+/// Free blocks every write leaves on the volume, so the owner's settings can always be saved.
+/// (Replacing the guard record is exempt, see [`ExtStore::write_guard`].)
+pub const RESERVE_BLOCKS: u32 = 4;
+/// Free blocks a plain file leaves: [`RESERVE_BLOCKS`], and room for a commit of three sections
+/// of one block each, also the first one of a group (the new sections, two copies of the index,
+/// two blocks of metadata). A larger commit can find too little room; delete plain files then.
+pub const FILE_RESERVE_BLOCKS: u32 =
+    RESERVE_BLOCKS + COMMIT_BLOCKS + FIRST_INDEX_COPIES as u32 + METADATA_BLOCKS;
+
+/// Blocks of section data that plain files leave room for.
+const COMMIT_BLOCKS: u32 = 3;
+/// Copies of the index the first commit of a group holds at once: the empty one, and the one that
+/// replaces it. Each takes one block.
+const FIRST_INDEX_COPIES: usize = 2;
+const _: () = assert!(INDEX_LEN <= DEFAULT_BLOCK_SIZE as usize);
+/// Blocks a write may take besides its data: creating `/x`, or splitting it once it is full,
+/// takes a pair.
+const METADATA_BLOCKS: u32 = 2;
+/// Tries for a read that fails or gives damaged data: the fault may be in the transfer.
+const READ_TRIES: u8 = 3;
+
+const DIR: &str = "/x";
+const GUARD: &str = "/x/guard";
+/// What `Storage::write_atomic` adds to the name of a file while it writes the new content. A
+/// power cut can leave such a file.
+const TEMP: &str = ".tmp";
+/// What the name of a plain file starts with on the volume.
+const FILE: &str = "f-";
+
+/// Longest name the store gives a file: `f-`, the name, and `.tmp`.
+const NAME_MAX: usize = FILE.len() + FILE_NAME_MAX + TEMP.len();
+type Name = String<NAME_MAX>;
+type Path = String<{ DIR.len() + 1 + NAME_MAX }>;
+
+/// Files one pass of [`ExtStore::sweep`] removes.
+const SWEEP: usize = 4;
+
+/// What reading the guard record found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardRead<const N: usize> {
+    /// There is no record, on a volume that can be read.
+    NeverWritten,
+    /// The record.
+    Bytes([u8; N]),
+    /// There is, or may be, a record that cannot be read. Its content is lost: do not go on as
+    /// if there were none.
+    Unreadable,
+}
+
+/// Why [`ExtStore::commit`] failed, and what the volume holds now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitError {
+    /// Every section of the group is stored as before the call. Read the sections back, go on
+    /// from them, and drop what the failed change wanted done.
+    Unchanged(StoreError),
+    /// The device failed at the switch and cannot say which side it is on: the group is stored
+    /// as before the call or with the whole change, never a mix. Take no more input, do nothing
+    /// of what the change wanted done, and restart. The boot reads the sections and finds one of
+    /// the two.
+    Unknown(StoreError),
+    /// The index of the group is damaged, missing, or of a format this firmware does not know.
+    /// Nothing was written. Its sections cannot be read either: do not run on the state in
+    /// memory.
+    ///
+    /// Ask [`ExtStore::is_newer`] which it is. The state of a newer firmware is not lost:
+    /// that firmware reads it again once it is reinstalled. For this one only
+    /// [`ExtStore::delete_group`] ends it, which is the owner's choice alone.
+    IndexLost,
+}
+
+impl fmt::Display for CommitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unchanged(e) => write!(f, "not stored, the old state is in place: {e}"),
+            Self::Unknown(e) => write!(f, "the old or the new state is stored: {e}"),
+            Self::IndexLost => f.write_str("the index of the group cannot be read"),
+        }
+    }
+}
+
+impl core::error::Error for CommitError {}
+
+/// One part of an extension's state, for [`ExtStore::commit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Section<'a> {
+    /// Which section, below [`SECTIONS_MAX`].
+    pub id: u8,
+    /// Its whole new content.
+    pub data: &'a [u8],
+}
+
+/// One of the two files of a section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    A,
+    B,
+}
+
+impl Slot {
+    const BOTH: [Self; 2] = [Self::A, Self::B];
+
+    const fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+}
+
+/// Where the current content of a section is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Entry {
+    slot: Slot,
+    len: u32,
+    crc: u32,
+}
+
+const MAGIC: [u8; 3] = *b"XIX";
+/// Format of the index and of the slots it names. Another number is refused, never overwritten. A
+/// later format must keep the magic and count this up, so that [`ExtStore::is_newer`] knows it.
+const VERSION: u8 = 1;
+/// Magic and version.
+const HEAD: [u8; 4] = [MAGIC[0], MAGIC[1], MAGIC[2], VERSION];
+/// Slot (0 none, 1 A, 2 B), length and CRC-32, both little endian.
+const ENTRY_LEN: usize = 9;
+const ENTRIES_LEN: usize = ENTRY_LEN * SECTIONS_MAX as usize;
+/// Magic, version, entries, CRC-32 of all before it.
+const INDEX_LEN: usize = HEAD.len() + ENTRIES_LEN + 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Index([Option<Entry>; SECTIONS_MAX as usize]);
+
+impl Index {
+    const EMPTY: Self = Self([None; SECTIONS_MAX as usize]);
+
+    fn get(&self, id: u8) -> Option<Entry> {
+        self.0.get(usize::from(id)).copied().flatten()
+    }
+
+    fn encode(&self) -> [u8; INDEX_LEN] {
+        let mut out = [0u8; INDEX_LEN];
+        let (body, crc) = out.split_at_mut(INDEX_LEN - 4);
+        let (head, entries) = body.split_at_mut(HEAD.len());
+        head.copy_from_slice(&HEAD);
+        for (raw, entry) in entries
+            .as_chunks_mut::<ENTRY_LEN>()
+            .0
+            .iter_mut()
+            .zip(&self.0)
+        {
+            if let Some(e) = entry {
+                raw[0] = match e.slot {
+                    Slot::A => 1,
+                    Slot::B => 2,
+                };
+                raw[1..5].copy_from_slice(&e.len.to_le_bytes());
+                raw[5..9].copy_from_slice(&e.crc.to_le_bytes());
+            }
+        }
+        crc.copy_from_slice(&crc32(body).to_le_bytes());
+        out
+    }
+
+    /// `None` for anything [`Self::encode`] does not write.
+    fn decode(raw: &[u8; INDEX_LEN]) -> Option<Self> {
+        let (body, crc) = raw.split_last_chunk::<4>()?;
+        let entries = body.strip_prefix(&HEAD)?;
+        if crc32(body) != u32::from_le_bytes(*crc) {
+            return None;
+        }
+        let mut out = Self::EMPTY;
+        for (entry, raw) in out.0.iter_mut().zip(entries.as_chunks::<ENTRY_LEN>().0) {
+            let [slot, l0, l1, l2, l3, c0, c1, c2, c3] = *raw;
+            let slot = match slot {
+                0 if *raw == [0; ENTRY_LEN] => continue,
+                1 => Slot::A,
+                2 => Slot::B,
+                _ => return None,
+            };
+            *entry = Some(Entry {
+                slot,
+                len: u32::from_le_bytes([l0, l1, l2, l3]),
+                crc: u32::from_le_bytes([c0, c1, c2, c3]),
+            });
+        }
+        Some(out)
+    }
+}
+
+/// CRC-32 (IEEE 802.3, reflected, polynomial 0xEDB88320), bit by bit: no table in flash.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// Joins the parts of a path. They always fit: the callers checked the variable one.
+fn path(parts: &[&str]) -> Result<Path, StoreError> {
+    let mut p = Path::new();
+    for s in parts {
+        p.push_str(s).map_err(|_| StoreError::Io)?;
+    }
+    Ok(p)
+}
+
+/// Appends `n` as two digits.
+fn push_two(p: &mut Path, n: u8) -> Result<(), StoreError> {
+    for d in [n / 10 % 10, n % 10] {
+        p.push(char::from(b'0' + d)).map_err(|_| StoreError::Io)?;
+    }
+    Ok(())
+}
+
+/// The path of the index of `group`; refuses a group that does not exist.
+fn index_path(group: u8) -> Result<Path, StoreError> {
+    if group >= GROUPS_MAX {
+        return Err(StoreError::Io);
+    }
+    let mut p = path(&["/x/i"])?;
+    push_two(&mut p, group)?;
+    Ok(p)
+}
+
+fn slot_path(group: u8, id: u8, slot: Slot, suffix: &str) -> Result<Path, StoreError> {
+    let mut p = path(&["/x/s"])?;
+    push_two(&mut p, group)?;
+    push_two(&mut p, id)?;
+    p.push_str(match slot {
+        Slot::A => "a",
+        Slot::B => "b",
+    })
+    .and_then(|()| p.push_str(suffix))
+    .map_err(|_| StoreError::Io)?;
+    Ok(p)
+}
+
+/// The group, section and slot of a file name [`slot_path`] makes (without the directory).
+fn parse_slot(name: &str) -> Option<(u8, u8, Slot)> {
+    let &[b's', g1, g0, i1, i0, ab] = name.as_bytes() else {
+        return None;
+    };
+    let two = |hi: u8, lo: u8| {
+        (hi.is_ascii_digit() && lo.is_ascii_digit()).then(|| (hi - b'0') * 10 + (lo - b'0'))
+    };
+    let slot = match ab {
+        b'a' => Slot::A,
+        b'b' => Slot::B,
+        _ => return None,
+    };
+    let (group, id) = (two(g1, g0)?, two(i1, i0)?);
+    (group < GROUPS_MAX && id < SECTIONS_MAX).then_some((group, id, slot))
+}
+
+/// Whether `name` has only characters the store uses in the names of its files.
+fn own_alphabet(name: &str) -> bool {
+    name.bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+}
+
+/// Whether a plain file can have this name. Not one that ends in `.tmp`: the store writes the
+/// new content of `a` to `a.tmp` first, which would destroy a file of that name.
+fn valid_name(name: &str) -> bool {
+    (1..=FILE_NAME_MAX).contains(&name.len()) && own_alphabet(name) && !name.ends_with(TEMP)
+}
+
+fn file_path(name: &str, suffix: &str) -> Result<Path, StoreError> {
+    if !valid_name(name) {
+        return Err(StoreError::Io);
+    }
+    path(&[DIR, "/", FILE, name, suffix])
+}
+
+/// Most blocks a file of `len` bytes takes. Every block but the first starts with pointers to
+/// earlier ones, less than 8 bytes a block on average.
+fn blocks_for(len: usize, block_size: u32) -> u32 {
+    let usable = block_size.saturating_sub(8).max(1);
+    u32::try_from(len).map_or(u32::MAX, |n| n.div_ceil(usable))
+}
+
+/// Treats a file that is not there as removed.
+fn gone(r: Result<(), StoreError>) -> Result<(), StoreError> {
+    match r {
+        Err(StoreError::NotFound) => Ok(()),
+        r => r,
+    }
+}
+
+/// An extension's view of the node's storage.
+///
+/// Errors mean the same everywhere: [`StoreError::NotFound`] was never written,
+/// [`StoreError::Corrupt`] was written and is lost, [`StoreError::NoSpace`] would not fit or not
+/// leave the reserve, [`StoreError::Io`] is a device error, a volume that is not in use
+/// ([`Storage::discards_writes`]) or an argument that is not valid.
+pub struct ExtStore<'a, S: Storage> {
+    st: &'a mut S,
+    /// A bit per group in which no index and no slot was found, and none was written since:
+    /// spares the search for slots.
+    blank: u32,
+}
+
+const _: () = assert!(GROUPS_MAX as u32 <= u32::BITS);
+
+impl<S: Storage> fmt::Debug for ExtStore<'_, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtStore").finish_non_exhaustive()
+    }
+}
+
+impl<'a, S: Storage> ExtStore<'a, S> {
+    /// The extension's files on `st`. Reads and writes nothing yet.
+    pub fn new(st: &'a mut S) -> Self {
+        Self { st, blank: 0 }
+    }
+
+    /// Reads the guard record, with up to 3 tries. Never writes.
+    ///
+    /// A record of another length than `N` is [`GuardRead::Unreadable`]: a firmware that changes
+    /// the length must convert the old record. `N` is at most [`GUARD_MAX`], checked when the
+    /// caller is compiled.
+    pub async fn read_guard<const N: usize>(&mut self) -> GuardRead<N> {
+        const { assert!(N <= GUARD_MAX) };
+        let mut b = [0u8; N];
+        match self.read_whole(GUARD, &mut b, |_| true).await {
+            Ok(()) => GuardRead::Bytes(b),
+            Err(StoreError::NotFound) => GuardRead::NeverWritten,
+            Err(_) => GuardRead::Unreadable,
+        }
+    }
+
+    /// Replaces the guard record: after a power cut it holds the old bytes or the new ones.
+    ///
+    /// Only the first record needs free blocks and leaves the reserve. Replacing one takes no
+    /// block, so on littlefs it works on a volume that is full to the last block (tested over
+    /// more writes than littlefs makes before it moves a directory). Not when the flash fails:
+    /// a block that wears out can only be replaced while another one is free.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`]; [`StoreError::Io`] for more than [`GUARD_MAX`] bytes. The record may hold
+    /// the old or the new bytes: read it again.
+    pub async fn write_guard(&mut self, b: &[u8]) -> Result<(), StoreError> {
+        if b.len() > GUARD_MAX {
+            return Err(StoreError::Io);
+        }
+        self.in_use()?;
+        if self.st.len(GUARD).await == Err(StoreError::NotFound) {
+            self.make_room(RESERVE_BLOCKS, [b.len()].into_iter())
+                .await?;
+        }
+        self.put(GUARD, b).await
+    }
+
+    /// Deletes the guard record, which then counts as never written. Only on the owner's order.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`]; a record that is not there is no error.
+    pub async fn delete_guard(&mut self) -> Result<(), StoreError> {
+        self.in_use()?;
+        gone(self.st.remove(GUARD).await)
+    }
+
+    /// Replaces the content of the sections of `group` in `dirty`, all or none; the others and
+    /// the other groups stay.
+    ///
+    /// The future is about 1.4 KiB on a Cortex-M4 with the in-memory store (a test bounds it on
+    /// the host): a few copies of the index, on top of what the storage backend needs. No
+    /// section data is copied, it is written from the caller's slices.
+    ///
+    /// After `Ok` the change is stored: the caller carries out everything that was to follow it,
+    /// even if one of these steps fails, because nothing gives them again. After an error it
+    /// carries out none of them; each [`CommitError`] says what to do instead.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitError`]. A group or an id that is too high, or an id given twice, is
+    /// [`CommitError::Unchanged`] with [`StoreError::Io`].
+    pub async fn commit(&mut self, group: u8, dirty: &[Section<'_>]) -> Result<(), CommitError> {
+        let index = index_path(group).map_err(CommitError::Unchanged)?;
+        self.in_use().map_err(CommitError::Unchanged)?;
+        for (i, s) in dirty.iter().enumerate() {
+            if s.id >= SECTIONS_MAX || dirty.iter().take(i).any(|t| t.id == s.id) {
+                return Err(CommitError::Unchanged(StoreError::Io));
+            }
+        }
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        let (old, first) = match self.load_index(group).await {
+            Ok(ix) => (ix, false),
+            Err(StoreError::NotFound) => (Index::EMPTY, true),
+            Err(StoreError::Corrupt) => return Err(CommitError::IndexLost),
+            Err(e) => return Err(CommitError::Unchanged(e)),
+        };
+        // The index is written next to the old one; the first commit writes it twice.
+        let index_copies = if first { FIRST_INDEX_COPIES } else { 1 };
+        let lens = dirty.iter().map(|s| s.data.len());
+        self.make_room(
+            RESERVE_BLOCKS,
+            lens.chain(core::iter::repeat_n(INDEX_LEN, index_copies)),
+        )
+        .await
+        .map_err(CommitError::Unchanged)?;
+        if first {
+            self.put(&index, &Index::EMPTY.encode())
+                .await
+                .map_err(CommitError::Unchanged)?;
+        }
+        self.blank &= !(1 << group);
+
+        let mut new = old;
+        for s in dirty {
+            let slot = old.get(s.id).map_or(Slot::A, |e| e.slot.other());
+            let written = match (
+                slot_path(group, s.id, slot, ""),
+                u32::try_from(s.data.len()),
+            ) {
+                (Ok(p), Ok(len)) => self.put(&p, s.data).await.map(|()| len),
+                _ => Err(StoreError::NoSpace),
+            };
+            match (written, new.0.get_mut(usize::from(s.id))) {
+                (Ok(len), Some(entry)) => {
+                    let crc = crc32(s.data);
+                    *entry = Some(Entry { slot, len, crc });
+                }
+                (r, _) => {
+                    self.drop_slots(group, dirty, &old).await;
+                    return Err(CommitError::Unchanged(r.err().unwrap_or(StoreError::Io)));
+                }
+            }
+        }
+        if let Err(e) = self.put(&index, &new.encode()).await {
+            // A device can fail after the switch. What the volume holds decides.
+            match self.load_index(group).await {
+                Ok(now) if now == new => {}
+                Ok(now) if now == old => {
+                    self.drop_slots(group, dirty, &old).await;
+                    return Err(CommitError::Unchanged(e));
+                }
+                // Keep both copies.
+                _ => return Err(CommitError::Unknown(e)),
+            }
+        }
+        self.drop_slots(group, dirty, &new).await;
+        Ok(())
+    }
+
+    /// Reads section `id` of `group` into the front of `buf` and returns its length. After an
+    /// error `buf` holds nothing of it.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`]; [`StoreError::NoSpace`] if `buf` is too small. After
+    /// [`StoreError::Corrupt`] the section is lost, or with the index the whole group, unless a
+    /// newer firmware wrote it ([`Self::is_newer`]): do not go on as if it had been empty.
+    pub async fn read_section(
+        &mut self,
+        group: u8,
+        id: u8,
+        buf: &mut [u8],
+    ) -> Result<usize, StoreError> {
+        if id >= SECTIONS_MAX {
+            return Err(StoreError::Io);
+        }
+        let e = self
+            .load_index(group)
+            .await?
+            .get(id)
+            .ok_or(StoreError::NotFound)?;
+        let len = usize::try_from(e.len).map_err(|_| StoreError::NoSpace)?;
+        let buf = buf.get_mut(..len).ok_or(StoreError::NoSpace)?;
+        let p = slot_path(group, id, e.slot, "")?;
+        match self.read_whole(&p, buf, |b| crc32(b) == e.crc).await {
+            Ok(()) => Ok(len),
+            Err(err) => {
+                buf.fill(0);
+                Err(match err {
+                    // The index names it, so it was there.
+                    StoreError::NotFound => StoreError::Corrupt,
+                    err => err,
+                })
+            }
+        }
+    }
+
+    /// Whether a newer firmware wrote the index of `group`, in a format this one does not know:
+    /// tells such a group from a lost one after [`StoreError::Corrupt`] or
+    /// [`CommitError::IndexLost`]. Its state is whole, and the newer firmware reads it again once
+    /// it is reinstalled. Tell the owner, who alone may choose [`Self::delete_group`] instead.
+    ///
+    /// Goes by the first bytes of the index only, so damage to just the version byte can look
+    /// like this too.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`]; an index that is not there is not newer.
+    pub async fn is_newer(&mut self, group: u8) -> Result<bool, StoreError> {
+        let index = index_path(group)?;
+        self.in_use()?;
+        let mut head = [0u8; HEAD.len()];
+        match self.st.read(&index, 0, &mut head).await {
+            Ok(n) => Ok(n == head.len() && head.starts_with(&MAGIC) && head[3] > VERSION),
+            Err(StoreError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Deletes every section of `group`, which then counts as never written: for state that is no
+    /// longer wanted, and the way out of a lost index. Only on the owner's order.
+    ///
+    /// One atomic write empties the index first, so after a power cut or an error the group is
+    /// as it was or empty. The one exception is a volume with no block free for that write: the
+    /// index is removed first then, and after a cut or an error the group is as it was, lost as a
+    /// whole ([`StoreError::Corrupt`], [`CommitError::IndexLost`]) or gone. In every case
+    /// calling it again finishes the deletion.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`]; a group that is not there is no error.
+    pub async fn delete_group(&mut self, group: u8) -> Result<(), StoreError> {
+        let index = index_path(group)?;
+        self.in_use()?;
+        if self.load_index(group).await == Err(StoreError::NotFound) {
+            return Ok(());
+        }
+        match self.put(&index, &Index::EMPTY.encode()).await {
+            Ok(()) => {}
+            // No room for the empty index. The old one must not outlive any slot it names, or the
+            // sections that are left would still read as good.
+            Err(StoreError::NoSpace) => gone(self.st.remove(&index).await)?,
+            Err(e) => return Err(e),
+        }
+        let mut r = Ok(());
+        for id in 0..SECTIONS_MAX {
+            for slot in Slot::BOTH {
+                r = r.and(gone(self.st.remove(&slot_path(group, id, slot, "")?).await));
+            }
+        }
+        // The empty index goes last: without it, slots that are left look like a lost index.
+        r?;
+        gone(self.st.remove(&index).await)
+    }
+
+    /// Removes what interrupted writes left behind: slots no index names, and every temporary
+    /// file. Call it once at boot. Without it at most one unused slot per section stays, until
+    /// the next commit of that section.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`], the first one; the other groups are cleaned all the same. No slot of a
+    /// group without a readable index is removed, for it could be the last copy. A backend
+    /// without [`Storage::list_files`] gives [`StoreError::Io`].
+    pub async fn clean_up(&mut self) -> Result<(), StoreError> {
+        self.in_use()?;
+        let mut groups = 0u32;
+        self.sweep(|name| {
+            if let Some((group, ..)) = parse_slot(name) {
+                groups |= 1 << group;
+            }
+            name.ends_with(TEMP)
+        })
+        .await?;
+        let mut r = Ok(());
+        for group in (0..GROUPS_MAX).filter(|g| groups & (1 << g) != 0) {
+            let cleaned = match self.load_index(group).await {
+                Ok(ix) => {
+                    self.sweep(|name| {
+                        parse_slot(name).is_some_and(|(g, id, slot)| {
+                            g == group && ix.get(id).map(|e| e.slot) != Some(slot)
+                        })
+                    })
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            r = r.and(cleaned);
+        }
+        r
+    }
+
+    /// Replaces the plain file `name`: 1 to [`FILE_NAME_MAX`] characters of `a-z`, `0-9`, `_`,
+    /// `.` and `-`, not ending in `.tmp`. After a power cut the file is the old or the new one.
+    ///
+    /// Leaves [`FILE_RESERVE_BLOCKS`] free, more than a commit does, so that plain files do not
+    /// take the room the sections need.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`].
+    pub async fn write_file(&mut self, name: &str, data: &[u8]) -> Result<(), StoreError> {
+        let p = file_path(name, "")?;
+        self.in_use()?;
+        self.make_room(FILE_RESERVE_BLOCKS, [data.len()].into_iter())
+            .await?;
+        self.put(&p, data).await
+    }
+
+    /// Reads up to `buf.len()` bytes of the plain file `name` from offset `at`; returns the
+    /// count, 0 at the end. The content is not checked: a file that matters needs a hash.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`].
+    pub async fn read_file(
+        &mut self,
+        name: &str,
+        at: u32,
+        buf: &mut [u8],
+    ) -> Result<usize, StoreError> {
+        let p = file_path(name, "")?;
+        self.in_use()?;
+        self.st.read(&p, at, buf).await
+    }
+
+    /// Deletes the plain file `name`, and what an interrupted write of it left.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`]; [`StoreError::NotFound`] if there is no such file.
+    pub async fn remove_file(&mut self, name: &str) -> Result<(), StoreError> {
+        let p = file_path(name, "")?;
+        let tmp = file_path(name, ".tmp")?;
+        self.in_use()?;
+        let _ = self.st.remove(&tmp).await;
+        self.st.remove(&p).await
+    }
+
+    /// Removes every plain file whose name `keep` refuses, and what interrupted writes of plain
+    /// files left: the way to get rid of files nobody remembers after a power cut. `keep` must
+    /// know the files of the whole extension, also those of a part whose state could not be
+    /// loaded. It can be asked about a name more than once and must answer the same.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`]; some of the files can be gone then. A backend without
+    /// [`Storage::list_files`] gives [`StoreError::Io`].
+    pub async fn remove_files(
+        &mut self,
+        mut keep: impl FnMut(&str) -> bool,
+    ) -> Result<(), StoreError> {
+        self.in_use()?;
+        self.sweep(|name| {
+            name.strip_prefix(FILE)
+                .is_some_and(|n| n.ends_with(TEMP) || (valid_name(n) && !keep(n)))
+        })
+        .await
+    }
+
+    /// Removes every file in `/x` that `doomed` picks by its name. A listing cannot remove files
+    /// itself, so each pass notes a few names and removes them after it. The last pass shows
+    /// `doomed` every name the store could have made. The others stay, whoever wrote them: too
+    /// long, or with a character the store does not use, like a `/` that leads out of `/x`.
+    async fn sweep(&mut self, mut doomed: impl FnMut(&str) -> bool) -> Result<(), StoreError> {
+        let mut before = Name::new();
+        loop {
+            let mut found = Vec::<Name, SWEEP>::new();
+            self.st
+                .list_files(DIR, &mut |name| {
+                    if !found.is_full()
+                        && own_alphabet(name)
+                        && doomed(name)
+                        && let Ok(name) = Name::try_from(name)
+                    {
+                        let _ = found.push(name);
+                    }
+                })
+                .await?;
+            let Some(first) = found.first() else {
+                return Ok(());
+            };
+            if *first == before {
+                return Err(StoreError::Io); // its removal did nothing: do not go round for ever
+            }
+            before.clone_from(first);
+            for name in &found {
+                gone(self.st.remove(&path(&[DIR, "/", name])?).await)?;
+            }
+        }
+    }
+
+    /// On a volume that is not in use every read reports a missing file, and every write and
+    /// removal reports success, so this comes before each of them.
+    fn in_use(&self) -> Result<(), StoreError> {
+        if self.st.discards_writes() {
+            Err(StoreError::Io)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn put(&mut self, path: &str, data: &[u8]) -> Result<(), StoreError> {
+        self.st
+            .write_atomic(path, &mut SliceSource::new(data))
+            .await
+    }
+
+    /// Fills `buf` with the whole file, which must have that length and pass `check`; up to
+    /// [`READ_TRIES`] tries. [`StoreError::NotFound`] only if the first try says so.
+    async fn read_whole(
+        &mut self,
+        path: &str,
+        buf: &mut [u8],
+        check: impl Fn(&[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        self.in_use()?;
+        let mut last = StoreError::NotFound;
+        for _ in 0..READ_TRIES {
+            match self.try_read_whole(path, buf).await {
+                Ok(()) if check(buf) => return Ok(()),
+                Ok(()) => last = StoreError::Corrupt,
+                Err(StoreError::NotFound) if last == StoreError::NotFound => {
+                    return Err(StoreError::NotFound);
+                }
+                // It was there a moment ago.
+                Err(StoreError::NotFound) => last = StoreError::Corrupt,
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    async fn try_read_whole(&mut self, path: &str, buf: &mut [u8]) -> Result<(), StoreError> {
+        let len = self.st.len(path).await?;
+        if usize::try_from(len) != Ok(buf.len()) {
+            return Err(StoreError::Corrupt);
+        }
+        let mut got = 0;
+        while let Some(rest) = buf.get_mut(got..).filter(|r| !r.is_empty()) {
+            let at = u32::try_from(got).map_err(|_| StoreError::Corrupt)?;
+            match self.st.read(path, at, rest).await {
+                Ok(0) | Err(StoreError::NotFound) => return Err(StoreError::Corrupt),
+                Ok(n) => got += n,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// The index of `group`. [`StoreError::NotFound`] only if there is no slot either; an index
+    /// that is missing next to a slot is [`StoreError::Corrupt`].
+    async fn load_index(&mut self, group: u8) -> Result<Index, StoreError> {
+        let index = index_path(group)?;
+        let mut raw = [0u8; INDEX_LEN];
+        let check =
+            |b: &[u8]| <&[u8; INDEX_LEN]>::try_from(b).is_ok_and(|b| Index::decode(b).is_some());
+        match self.read_whole(&index, &mut raw, check).await {
+            Ok(()) => Index::decode(&raw).ok_or(StoreError::Corrupt),
+            Err(StoreError::NotFound) if self.blank & (1 << group) != 0 => {
+                Err(StoreError::NotFound)
+            }
+            Err(StoreError::NotFound) => {
+                for id in 0..SECTIONS_MAX {
+                    for slot in Slot::BOTH {
+                        match self.st.len(&slot_path(group, id, slot, "")?).await {
+                            Err(StoreError::NotFound) => {}
+                            Ok(_) => return Err(StoreError::Corrupt),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                self.blank |= 1 << group;
+                Err(StoreError::NotFound)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Removes the slot of each section in `dirty` that `keep` does not name. Best effort: what
+    /// stays is overwritten by the next commit of the section or removed by [`Self::clean_up`].
+    async fn drop_slots(&mut self, group: u8, dirty: &[Section<'_>], keep: &Index) {
+        for s in dirty {
+            for slot in Slot::BOTH {
+                if keep.get(s.id).map(|e| e.slot) != Some(slot)
+                    && let Ok(p) = slot_path(group, s.id, slot, "")
+                {
+                    let _ = self.st.remove(&p).await;
+                }
+            }
+        }
+    }
+
+    /// Refuses files of these lengths, all held at once next to what is there now, if they would
+    /// leave fewer than `reserve` free blocks. Looks for leftovers to remove first.
+    async fn make_room(
+        &mut self,
+        reserve: u32,
+        lens: impl Iterator<Item = usize> + Clone,
+    ) -> Result<(), StoreError> {
+        if self.has_room(reserve, lens.clone()).await? {
+            return Ok(());
+        }
+        let _ = self.clean_up().await;
+        if self.has_room(reserve, lens).await? {
+            Ok(())
+        } else {
+            Err(StoreError::NoSpace)
+        }
+    }
+
+    async fn has_room(
+        &mut self,
+        reserve: u32,
+        lens: impl Iterator<Item = usize>,
+    ) -> Result<bool, StoreError> {
+        let Some(f) = self.st.free_blocks(DIR).await? else {
+            return Ok(true);
+        };
+        let need = lens
+            .map(|n| blocks_for(n, f.block_size))
+            .fold(METADATA_BLOCKS + reserve, u32::saturating_add);
+        Ok(f.free >= need)
+    }
+}
+
+#[cfg(test)]
+mod tests;
