@@ -4,6 +4,9 @@
 //! to wait for [`WAIT_MS`]. After [`REFUSALS_MAX`] of those in a row it may not ask again until it is
 //! opened anew. "Send" starts the count over, also when the radio then refuses the message. There is
 //! no limit on messages the user confirms.
+//!
+//! An app that names a chat which is not there waits too, without a count: it could find out by trying
+//! which contacts and channels the user has.
 
 /// How long an app waits after a prompt without "Send", milliseconds.
 pub const WAIT_MS: u32 = 5000;
@@ -24,8 +27,8 @@ pub enum GateErr {
 pub struct SendGate {
     /// Prompts in a row without "Send", up to [`REFUSALS_MAX`].
     refusals: u8,
-    /// When the last of them ended.
-    ended_ms: u32,
+    /// The app has to wait from this time on, if it has to.
+    since_ms: Option<u32>,
 }
 
 impl SendGate {
@@ -42,7 +45,7 @@ impl SendGate {
     pub fn ask(&self, now_ms: u32) -> Result<(), GateErr> {
         if self.refusals >= REFUSALS_MAX {
             Err(GateErr::Off)
-        } else if self.refusals > 0 && now_ms.wrapping_sub(self.ended_ms) < WAIT_MS {
+        } else if (self.since_ms).is_some_and(|since| now_ms.wrapping_sub(since) < WAIT_MS) {
             Err(GateErr::Wait)
         } else {
             Ok(())
@@ -54,11 +57,16 @@ impl SendGate {
         if self.refusals >= REFUSALS_MAX {
             // Off for the rest of the run, whatever ends now.
         } else if sent {
-            self.refusals = 0;
+            *self = Self::new();
         } else {
             self.refusals += 1;
-            self.ended_ms = now_ms;
+            self.since_ms = Some(now_ms);
         }
+    }
+
+    /// The app has named a chat that is not there. No prompt was shown.
+    pub fn missed(&mut self, now_ms: u32) {
+        self.since_ms = Some(now_ms);
     }
 }
 
@@ -77,6 +85,24 @@ mod tests {
             assert_eq!(g.ask(at(WAIT_MS - 1)), Err(GateErr::Wait));
             assert_eq!(g.ask(at(WAIT_MS)), Ok(()));
         }
+    }
+
+    #[test]
+    fn an_app_waits_after_a_chat_that_is_not_there_and_is_never_off_for_it() {
+        let mut g = SendGate::new();
+        for i in 0..10 {
+            let now = i * WAIT_MS;
+            assert_eq!(g.ask(now), Ok(()));
+            g.missed(now);
+            assert_eq!(g.ask(now + WAIT_MS - 1), Err(GateErr::Wait));
+        }
+        // It does not help an app that was refused either.
+        let mut g = SendGate::new();
+        for i in 1..=3 {
+            g.ended(false, i * 20_000);
+            g.missed(i * 20_000 + 10_000);
+        }
+        assert_eq!(g.ask(1_000_000), Err(GateErr::Off));
     }
 
     #[test]
