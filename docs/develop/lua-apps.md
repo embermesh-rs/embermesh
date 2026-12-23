@@ -11,7 +11,8 @@ does, and it runs only the test apps built into it. What is missing is [below](#
 |---|---|
 | `vendor/lua` | Lua 5.4.9 (MIT, Copyright (C) 1994-2026 Lua.org, PUC-Rio), patched for untrusted code. `PATCHES.md` there lists every change |
 | `em-lua` | The runtime: memory, timers, drawing, input and stopping. It knows the device only as the trait `Host`, so it runs the same on a PC |
-| `em-appkit` | The rules for apps on the card: `APP.CFG`, the hash, approvals, saved data, the numbers and permissions of calls. Types and signatures; most of it has no logic yet |
+| `em-appkit` | The rules for apps on the card: `APP.CFG`, the hash, approvals, saved data, the numbers and permissions of calls, and the steps from choosing an app to starting it. No I/O; tested on a PC |
+| `em-sdstore/src/apps.rs`, `app_data.rs` | Reads apps from the card and saves their data there, in small steps |
 | `em-ui/src/app/app_page.rs` | The UI's side: the page before an app draws, the page about its end, what waits meanwhile |
 | `fw-esp/src/tdeck/apps.rs` | The app's thread and memory on the T-Deck, the time limit, closing |
 | `fw-esp/src/tdeck/app_screen.rs` | Pictures and input while an app has the screen |
@@ -126,6 +127,42 @@ seconds, because the user may still be typing into the app.
 An app that may use the screen has all of it, the top bar too. So it can imitate a page of the
 device, one that asks for a PIN for example. The text of the permission must say so.
 
+## Files on the card
+
+**Nothing opens apps from the card yet.** `em-sdstore` can read and save these files and `em-appkit`
+has the rules for them, but no firmware calls either for this.
+
+An app is a folder in `APPS` at the root of the card. The folder's name is the app's id:
+
+| File | What it is |
+|---|---|
+| `APPS/<ID>/APP.CFG` | Required. The id, name, version, permissions and memory, one `key=value` per line; see `em-appkit/src/cfg.rs` |
+| `APPS/<ID>/MAIN.LUA` | Required. Runs first |
+| `APPS/<ID>/<NAME>.LUA` | Further sources, for `require` |
+| `APPS/<ID>/<other>` | Assets, for `assets.read` |
+
+An id and the name of a source have 1 to 8 of `A-Z`, `0-9`, `_` and `-`, and start with a letter or
+digit. An asset may also have an extension of up to 3 of these. Folders inside an app, hidden files
+and long names are passed over.
+
+| Limit | Value |
+|---|---|
+| Entries looked at in `APPS` | 256 |
+| Entries in an app's folder | 128 |
+| Sources | 32 files; with `APP.CFG`, 256 KiB together |
+| `APP.CFG` | 1 KiB |
+| An asset | 1 MiB |
+| Saved data | 64 KiB per app: 256 entries, a key of up to 32 bytes, a value of up to 4 KiB |
+
+These files are not encrypted, and anyone with the card can change them. So the user's approval holds
+for a hash of `APP.CFG` and all sources. It does not cover the assets.
+
+What an app saves is encrypted. It is in the node's own folder, beside the message history, as
+`EMBER/<folder>/<ID>.AP0` and `<ID>.AP1`. The two are written in turns, so a power cut during a save
+leaves the older one. The key comes from the folder's key and the app's id, so neither another node nor
+another app can read the data. The format and the rules for damaged files are in
+`em-sdstore/src/app_data.rs`.
+
 ## Run an app on a PC
 
 The simulator runs its sample app, `em-ui/src/sim_app/bouncer.lua`, with the real interpreter and
@@ -175,7 +212,8 @@ A new test app is a file in `app_scripts` and its name in the list in `app_bench
 
 ## What is missing
 
-1. **Opening apps.** Nothing reads apps from the microSD card and the UI has no list of them.
+1. **Opening apps.** No firmware reads apps from the microSD card, though the code for it exists
+   ([above](#files-on-the-card)), and the UI has no list of them.
    `tdeck::apps::open` takes the files, the size of the block and the permissions.
 2. **Permissions.** `em_lua::vm::Permissions` has one, `fullscreen`, and nothing asks the user for
    it. A permission must come from the user, never from an app's files.
