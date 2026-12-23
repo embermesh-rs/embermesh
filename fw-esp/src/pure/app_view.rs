@@ -33,6 +33,10 @@ pub const WAKE_MS: u32 = 500;
 /// How long after a failure the same is tried again, ms.
 pub const RETRY_MS: u32 = 500;
 
+/// How long after a question Bksp does not close the app, ms: a second press on the question's "Cancel"
+/// is not meant for the app.
+pub const AFTER_QUESTION_MS: u32 = 700;
+
 /// Something that failed, and when it is tried again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Retry(Option<u32>);
@@ -189,6 +193,8 @@ pub struct View {
     widgets: Widgets,
     /// The firmware asks the user something about the app.
     asks: bool,
+    /// When it last stopped asking.
+    asked: Option<u32>,
 }
 
 impl View {
@@ -204,12 +210,14 @@ impl View {
             page: Retry::default(),
             widgets: Widgets::None,
             asks: false,
+            asked: None,
         }
     }
 
     /// Whether the firmware asks the user something about the app now, on its own page.
     pub fn ask(&mut self, asks: bool, now_ms: u32) {
         if core::mem::replace(&mut self.asks, asks) != asks {
+            self.asked = (!asks).then_some(now_ms);
             self.spoiled(now_ms);
         }
     }
@@ -226,6 +234,7 @@ impl View {
             let dark = Self {
                 widgets: self.widgets,
                 asks: self.asks,
+                asked: self.asked,
                 ..Self::new(false)
             };
             let was = core::mem::replace(self, dark);
@@ -345,8 +354,14 @@ impl View {
     }
 
     /// The user sees the firmware's page with nothing of the app on it.
-    pub fn idle(&self) -> bool {
+    fn idle(&self) -> bool {
         !self.asks && self.widgets == Widgets::None && self.firmware()
+    }
+
+    /// Whether Bksp closes the app at `now_ms`: it shows nothing, and no question was up just before.
+    pub fn bksp_closes(&self, now_ms: u32) -> bool {
+        let just = |at: u32| now_ms.wrapping_sub(at) < AFTER_QUESTION_MS;
+        self.idle() && !self.asked.is_some_and(just)
     }
 
     /// The user sees the firmware's page, whatever is on it.
@@ -705,6 +720,26 @@ mod tests {
         done(&mut v, true, 20);
         v.sent(true, true, 30);
         assert_eq!(app_gets(&mut v, 3), 1, "a new beginning");
+    }
+
+    #[test]
+    fn a_second_bksp_on_a_question_does_not_close_the_app() {
+        for end in [5_000, u32::MAX - 100] {
+            let mut v = View::new(true);
+            assert!(v.bksp_closes(end), "an app that shows nothing");
+            v.ask(true, end);
+            done(&mut v, true, end);
+            assert!(!v.bksp_closes(end));
+            v.ask(false, end);
+            done(&mut v, true, end);
+            assert!(v.idle());
+            assert!(!v.bksp_closes(end.wrapping_add(AFTER_QUESTION_MS - 1)));
+            assert!(v.bksp_closes(end.wrapping_add(AFTER_QUESTION_MS)));
+        }
+        // It never closes one that shows something.
+        let mut v = View::new(true);
+        v.set_widgets(Widgets::Page);
+        assert!(!v.bksp_closes(9_000));
     }
 
     #[test]

@@ -743,8 +743,10 @@ fn take_input(
         }
         return;
     }
-    let lit = ui.app_input(node, now_ms());
-    if lit && view.idle() && !app.may_draw && ev == InputEvent::Key(Key::Backspace) {
+    let now = now_ms();
+    let lit = ui.app_input(node, now);
+    let bksp = ev == InputEvent::Key(Key::Backspace);
+    if bksp && lit && !app.may_draw && view.bksp_closes(now) {
         // An app that shows nothing, such as one that only waits for messages.
         apps::hold();
     }
