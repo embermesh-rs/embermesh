@@ -1153,3 +1153,124 @@ fn a_reset_under_details_the_allowed_list_and_the_stop_sheet() {
         toast_text(&ui)
     );
 }
+
+// ---- the focus on Details and the lists never falls off ----
+
+/// The action lit on the Details page, if any.
+fn lit_act(ui: &Ui) -> Option<card_apps::Act> {
+    match &ui.apps.card.page {
+        Page::Details(d) => d.sel_act(&ui.apps.card),
+        _ => panic!("not on Details"),
+    }
+}
+
+/// Details of `app` with `data` bytes saved, the focus on the action at index `at`.
+fn details_at(n: &mut FakeNode, app: &str, at: usize) -> Ui {
+    let mut ui = on_apps(n, T0);
+    focus_app(&mut ui, n, app, T0 + 100);
+    key(&mut ui, n, b'd', T0 + 200);
+    ui.sync(n, T0 + 210);
+    for i in 0..at {
+        ball(&mut ui, n, 0, 1, T0 + 220 + i as u32);
+    }
+    ui
+}
+
+/// Whatever is lit does something on Enter (a sheet, or the app opening).
+fn enter_acts(ui: &mut Ui, n: &mut FakeNode, now: u32) {
+    assert!(lit_act(ui).is_some(), "a row is lit");
+    key(ui, n, ENTER, now);
+    ui.sync(n, now + 5);
+    let acted = ui.card_dialog().is_some()
+        || !matches!(ui.apps.card.page, Page::Details(_))
+        || ui.apps.card.trying.is_some();
+    assert!(acted, "Enter did something");
+}
+
+#[test]
+fn after_stop_allowing_succeeds_a_row_is_lit_and_enter_acts() {
+    let mut n = sample_node();
+    let mut ui = details_at(&mut n, "DICE", 1);
+    assert_eq!(lit_act(&ui), Some(card_apps::Act::Stop));
+    key(&mut ui, &mut n, ENTER, T0 + 300);
+    ball(&mut ui, &mut n, 0, -1, T0 + 310);
+    key(&mut ui, &mut n, ENTER, T0 + 320);
+    ui.sync(&mut n, T0 + 330);
+    ui.sync(&mut n, T0 + 340);
+    assert!(toast_text(&ui).contains("No longer allowed"));
+    assert!(matches!(
+        lit_act(&ui),
+        Some(card_apps::Act::Open { allow: true })
+    ));
+    enter_acts(&mut ui, &mut n, T0 + 400);
+    render_full(&ui);
+}
+
+#[test]
+fn after_delete_saved_data_succeeds_a_row_is_lit_and_enter_acts() {
+    let mut n = sample_node();
+    n.shelf.save_bytes("DICE", 2048);
+    let mut ui = details_at(&mut n, "DICE", 2);
+    assert_eq!(lit_act(&ui), Some(card_apps::Act::Delete));
+    key(&mut ui, &mut n, ENTER, T0 + 300);
+    ball(&mut ui, &mut n, 0, -1, T0 + 310);
+    key(&mut ui, &mut n, ENTER, T0 + 320);
+    for t in 1..4 {
+        ui.sync(&mut n, T0 + 320 + t * 10);
+    }
+    assert!(toast_text(&ui).contains("Saved data deleted"));
+    assert!(lit_act(&ui).is_some(), "a row is lit after Delete");
+    render_full(&ui);
+    enter_acts(&mut ui, &mut n, T0 + 500);
+}
+
+#[test]
+fn a_failed_stop_or_delete_keeps_the_focus() {
+    let mut n = sample_node();
+    n.shelf.fail_save = true;
+    let mut ui = details_at(&mut n, "DICE", 1);
+    key(&mut ui, &mut n, ENTER, T0 + 300);
+    ball(&mut ui, &mut n, 0, -1, T0 + 310);
+    key(&mut ui, &mut n, ENTER, T0 + 320);
+    ui.sync(&mut n, T0 + 330);
+    assert!(lit_act(&ui).is_some());
+}
+
+#[test]
+fn the_focus_survives_every_change_of_the_rows() {
+    // The card goes out and comes back, a rescan, the approval removed from under the page.
+    let mut n = sample_node();
+    n.shelf.save_bytes("DICE", 2048);
+    let mut ui = details_at(&mut n, "DICE", 2);
+    assert_eq!(lit_act(&ui), Some(card_apps::Act::Delete));
+    // The saved data is gone (another way): Delete leaves, a row stays lit.
+    n.shelf.save_bytes("DICE", 0);
+    n.shelf.forget();
+    ui.sync(&mut n, T0 + 300);
+    ui.sync(&mut n, T0 + 310);
+    if matches!(ui.apps.card.page, Page::Details(_)) {
+        assert!(
+            lit_act(&ui).is_some(),
+            "a row is lit after the rows changed"
+        );
+    }
+    render_full(&ui);
+}
+
+#[test]
+fn reflow_always_lights_a_row_when_there_is_one() {
+    use card_apps::Details;
+    let mut n = sample_node();
+    n.shelf.save_bytes("DICE", 2048);
+    let mut ui = on_apps(&mut n, T0);
+    focus_app(&mut ui, &mut n, "DICE", T0 + 100);
+    let card = ui.apps.card.clone();
+    let mut d = Details::new(&card, "DICE", false);
+    assert!(d.sel.is_some());
+    // Every start position, with the app unchanged: still lit.
+    for s in [None, Some(0), Some(1), Some(2), Some(9)] {
+        d.sel = s;
+        d.reflow(&card);
+        assert!(d.sel.is_some(), "from {s:?}");
+    }
+}

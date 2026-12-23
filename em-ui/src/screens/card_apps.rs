@@ -712,8 +712,16 @@ pub fn actions(card: &CardView, id: &str) -> heapless::Vec<(Act, &'static str), 
     v
 }
 
+/// The action to light when there is none lit, or the one that was is gone: the first that does not
+/// remove anything (`Open`), else the one nearest to index `near`. `None` only when there is none.
+fn pick(acts: &[(Act, &'static str)], near: usize) -> Option<usize> {
+    acts.iter()
+        .position(|(a, _)| !matches!(a, Act::Stop | Act::Delete))
+        .or_else(|| (!acts.is_empty()).then(|| near.min(acts.len() - 1)))
+}
+
 impl Details {
-    /// A page for `id`, laid out and with the focus on its first action but "Stop allowing". The
+    /// A page for `id`, laid out and with the focus on `Open`, else on the first action. The
     /// actions come right after the status line, so that they show without scrolling.
     pub fn new(card: &CardView, id: &str, from_allowed: bool) -> Self {
         let mut d = Self {
@@ -725,8 +733,7 @@ impl Details {
             height: 0,
         };
         d.reflow(card);
-        let acts = actions(card, id);
-        d.sel = acts.iter().position(|(a, _)| *a != Act::Stop);
+        d.sel = pick(&actions(card, id), 0);
         d
     }
 
@@ -737,9 +744,15 @@ impl Details {
         self.lines = lines;
         self.height = height;
         let acts = actions(card, &self.id);
+        // Where the focus was if that action is still there; else the nearest sensible one, so
+        // that a row is lit whenever there is one (Enter does something at once).
         self.sel = kept
             .and_then(|k| acts.iter().position(|(a, _)| *a == k))
-            .or_else(|| self.sel.filter(|&i| i < acts.len()));
+            .or_else(|| pick(&acts, self.sel.unwrap_or(0)));
+        // Only a focus that moved is brought into view: a reader who scrolled stays where they are.
+        if let Some(i) = self.sel.filter(|_| kept != self.sel_act(card)) {
+            self.show_act(i);
+        }
         self.top = self.top.clamp(0, (self.height - PAGE_H).max(0));
     }
 
