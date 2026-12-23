@@ -252,6 +252,8 @@ struct Misses {
     events: u8,
     /// Why the last check failed; `None` after a good one.
     doubt: Option<RadioFault>,
+    /// The next check is repeated at once if it fails.
+    ask_twice: bool,
 }
 
 /// The fault behind a failed check, if it failed.
@@ -601,17 +603,22 @@ impl<C: LoRaChip> RadioService<C> {
 
     /// Checks the chip's health. False: not to be used now.
     async fn check_chip(&mut self) -> bool {
-        let health = self.chip.check().await.unwrap_or(ChipHealth::NoAnswer);
-        self.misses.doubt = chip_fault(health);
-        if self.misses.doubt.is_none() {
-            self.misses.check = 0;
-            self.misses.events = 0;
-            return true;
+        loop {
+            let health = self.chip.check().await.unwrap_or(ChipHealth::NoAnswer);
+            self.misses.doubt = chip_fault(health);
+            if self.misses.doubt.is_none() {
+                self.misses.check = 0;
+                self.misses.events = 0;
+                self.misses.ask_twice = false;
+                return true;
+            }
+            if missed(&mut self.misses.check) {
+                self.fault = self.misses.doubt;
+            }
+            if !core::mem::take(&mut self.misses.ask_twice) {
+                return false;
+            }
         }
-        if missed(&mut self.misses.check) {
-            self.fault = self.misses.doubt;
-        }
-        false
     }
 
     // --- RX ---------------------------------------------------------------
@@ -1350,9 +1357,10 @@ impl<C: LoRaChip> RadioService<C> {
             }
             self.rx_entry = Instant::now();
             Timer::after(settle).await;
-            // Asked again at once: in continuous RX a check sees more than in duty cycle, which
-            // follows.
-            failed = !self.check_chip().await && !self.check_chip().await;
+            // Twice, because in continuous RX a check sees more than in duty cycle, which follows.
+            // A flag, because a second call here would compile in a second copy of the check.
+            self.misses.ask_twice = true;
+            failed = !self.check_chip().await;
         } else if Instant::now().saturating_duration_since(self.rx_entry) < settle {
             return Burst::Skipped;
         }
