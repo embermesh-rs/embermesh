@@ -1028,6 +1028,11 @@ MeshCore do not use the card. What this changes:
   you accept it). See [flashing.md](flashing.md#the-t-decks-microsd-card).
 - The message count on the Storage screen counts messages only, not the delivery and mark-read
   records the journal also holds.
+- **The card's folders can be looked at on the device** (Storage screen, "Browse files"): names,
+  sizes and sub-folders, read-only. No file is opened or changed, and nothing of the list is sent
+  anywhere. The names are the 8.3 short names (`UTILIT~1.LUA`), other characters show as `?`, and at
+  most 200 entries of a folder are listed. A damaged folder is reported and does not stop the
+  message history.
 - The card's FAT timestamps are fixed at 2000-01-01 (the node has no reliable calendar).
 
 ### Keeping extra contacts on the card (opt-in, off by default)

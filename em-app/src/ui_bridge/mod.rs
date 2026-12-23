@@ -57,7 +57,7 @@ mod settings;
 mod small_sort;
 
 #[cfg(any(test, feature = "sd"))]
-pub use sd::{SD, SdShared, Snapshot};
+pub use sd::{SD, SdShared, Snapshot, folder_list};
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -1938,6 +1938,11 @@ impl UiNode for UiHandle {
         self.0.sd_take_passphrase(out)
     }
 
+    #[cfg(any(test, feature = "sd"))]
+    fn take_folder(&mut self) -> Option<em_ui::model::FolderList> {
+        self.0.sd_take_folder()
+    }
+
     fn settings_limits(&self) -> Option<SettingsLimits> {
         self.0.with(|s| s.limits).flatten()
     }
@@ -3747,8 +3752,8 @@ mod tests {
 
         use em_sdstore::{Conv as JConv, Delivery as JDelivery, LogRecord, RecordKind};
         use em_ui::model::{
-            NotReadable, Route, StorageCommand, StorageError, StorageJob, StorageState,
-            StorageStatus,
+            FileKind, FileRow, FolderError, FolderId, FolderList, FolderRows, NotReadable, Route,
+            StorageCommand, StorageError, StorageJob, StorageState, StorageStatus,
         };
 
         use super::*;
@@ -4031,6 +4036,147 @@ mod tests {
             s.set_status(status(StorageState::Ready));
             assert_eq!(b.handle().storage().state, StorageState::Ready);
             assert_eq!(s.preload_older(&[]), 0, "no history yet");
+        }
+
+        fn list(folder: Option<u32>, bytes: u32) -> FolderList {
+            FolderList {
+                folder: FolderId(folder),
+                result: Ok(FolderRows {
+                    rows: vec![FileRow {
+                        name: "A.TXT".try_into().unwrap(),
+                        kind: FileKind::File { bytes },
+                        hidden: false,
+                    }],
+                    more: false,
+                }),
+            }
+        }
+
+        #[test]
+        fn a_folder_is_listed_only_on_a_ready_card() {
+            let mut t = T::new();
+            let s = SdShared::new(t.bridge);
+            let ask = StorageCommand::ListFolder(FolderId(None));
+            assert_eq!(t.ui.storage_command(ask), Err(StorageError::Unavailable));
+            let not = StorageState::NotReadable;
+            for (state, want) in [
+                (StorageState::NoCard, StorageError::Unavailable),
+                (StorageState::Starting, StorageError::Unavailable),
+                (StorageState::NeedsConsent, StorageError::Unavailable),
+                (StorageState::Lost, StorageError::Unavailable),
+                (StorageState::NotWritable, StorageError::Unavailable),
+                (not(NotReadable::NotFat), StorageError::Unavailable),
+                (not(NotReadable::RolledBack), StorageError::Unavailable),
+                (
+                    StorageState::Working {
+                        what: StorageJob::Backup,
+                        pct: 1,
+                    },
+                    StorageError::Busy,
+                ),
+            ] {
+                s.set_status(status(state));
+                assert_eq!(t.ui.storage_command(ask), Err(want), "{state:?}");
+                assert!(!s.command_waiting());
+            }
+            s.set_status(status(StorageState::Ready));
+            assert_eq!(t.ui.storage_command(ask), Ok(()));
+            assert_eq!(s.take_command(), Some(ask));
+        }
+
+        #[test]
+        fn a_newer_folder_request_replaces_a_waiting_one() {
+            let mut t = T::new();
+            let s = ready(&t);
+            let ask = |c| StorageCommand::ListFolder(FolderId(c));
+            let other = StorageCommand::DeleteOtherIds;
+            assert_eq!(t.ui.storage_command(ask(None)), Ok(()));
+            for _ in 0..3 {
+                assert_eq!(t.ui.storage_command(other), Ok(()));
+            }
+            // The queue is full, but the request has its place in it.
+            for c in 2..20 {
+                assert_eq!(t.ui.storage_command(ask(Some(c))), Ok(()));
+            }
+            assert_eq!(s.take_command(), Some(ask(Some(19))));
+            assert_eq!(s.take_command(), Some(other));
+            assert_eq!(t.ui.storage_command(other), Ok(()));
+            assert_eq!(t.ui.storage_command(other), Ok(()));
+            assert_eq!(t.ui.storage_command(ask(None)), Err(StorageError::Busy));
+            // One that waits does not outlive the card; the other commands do.
+            while s.take_command().is_some() {}
+            assert_eq!(t.ui.storage_command(other), Ok(()));
+            assert_eq!(t.ui.storage_command(ask(None)), Ok(()));
+            assert_eq!(t.ui.storage_command(StorageCommand::UseCard), Ok(()));
+            s.set_status(status(StorageState::Lost));
+            assert_eq!(s.take_command(), Some(other));
+            assert_eq!(s.take_command(), Some(StorageCommand::UseCard));
+            assert_eq!(s.take_command(), None);
+        }
+
+        #[test]
+        fn a_folder_list_reaches_the_ui_once() {
+            let mut t = T::new();
+            let s = ready(&t);
+            t.events();
+            assert_eq!(t.ui.take_folder(), None);
+            let r0 = t.ui.revisions().storage;
+            s.put_folder(list(None, 1));
+            s.put_folder(list(Some(7), 2));
+            assert!(t.ui.revisions().storage > r0);
+            assert_eq!(t.events(), [NodeEvent::Storage; 2]);
+            assert_eq!(t.ui.take_folder(), Some(list(Some(7), 2)));
+            assert_eq!(t.ui.take_folder(), None);
+            // A new request drops a list that was not taken: it may be of another card.
+            s.put_folder(list(None, 3));
+            let ask = StorageCommand::ListFolder(FolderId(None));
+            assert_eq!(t.ui.storage_command(ask), Ok(()));
+            assert_eq!(t.ui.take_folder(), None);
+        }
+
+        #[test]
+        fn a_list_of_the_card_becomes_one_of_the_ui() {
+            use em_sdstore::browse::{DirKind, DirList, DirRow};
+            let row = |name: &[u8; 12], kind, hidden| DirRow {
+                name: *name,
+                kind,
+                hidden,
+            };
+            let l = folder_list(
+                FolderId(Some(9)),
+                Ok(DirList {
+                    rows: vec![
+                        row(b"APPS\0\0\0\0\0\0\0\0", DirKind::Folder(5), true),
+                        row(b"UTILIT~1.LUA", DirKind::File { bytes: u32::MAX }, false),
+                    ],
+                    more: true,
+                }),
+            );
+            assert_eq!(l.folder, FolderId(Some(9)));
+            let rows = l.result.unwrap();
+            assert!(rows.more);
+            assert_eq!(
+                rows.rows,
+                [
+                    FileRow {
+                        name: "APPS".try_into().unwrap(),
+                        kind: FileKind::Folder(FolderId(Some(5))),
+                        hidden: true,
+                    },
+                    FileRow {
+                        name: "UTILIT~1.LUA".try_into().unwrap(),
+                        kind: FileKind::File { bytes: u32::MAX },
+                        hidden: false,
+                    },
+                ]
+            );
+            for (e, want) in [
+                (em_sdstore::SdError::Card, FolderError::Card),
+                (em_sdstore::SdError::Fs, FolderError::Damaged),
+            ] {
+                let l = folder_list(FolderId(None), Err(e));
+                assert_eq!(l.result, Err(want));
+            }
         }
 
         #[test]
