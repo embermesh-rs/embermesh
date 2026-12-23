@@ -33,6 +33,12 @@ pub const TCP_TX_BUF: usize = 16_384;
 /// segment that is lost again and again: measured at -76 dBm, 7 % of 500-byte and 23 % of
 /// 1372-byte pings were lost, and full-size segments could not carry a contact dump in time.
 pub const MAX_TX_PACKET: usize = 576;
+/// Packets that may wait in the WiFi driver at once. With modem sleep and Bluetooth the driver
+/// sends in turns, about one per beacon (100 ms). With esp-radio's default of 3, a contact dump
+/// of 90 packets took 3 to 8 seconds on a board although none was lost, which fits 3 packets a
+/// turn. Below the driver's 16 dynamic TX buffers (`coex_wifi_config`): what it has no buffer
+/// for is dropped.
+pub const WIFI_TX_QUEUE: usize = 12;
 /// Seconds between keep-alive probes on an idle connection.
 pub const KEEPALIVE_S: u64 = 10;
 /// Seconds without anything from the client (keep-alive answers count) before the connection
@@ -122,7 +128,8 @@ mod hw {
         let resources: &'static mut StackResources<SOCKETS> =
             try_leak(StackResources::new()).ok_or(StartError::NoMemory)?;
         let bufs = socket_buffers().ok_or(StartError::NoMemory)?;
-        let config = crate::net::coex_wifi_config(ControllerConfig::default());
+        let config = crate::net::coex_wifi_config(ControllerConfig::default())
+            .with_tx_queue_size(super::WIFI_TX_QUEUE);
         let mut controller = WifiController::new(wifi, config).map_err(|e| {
             error!("wifi: init failed: {e:?}");
             StartError::RadioInit
