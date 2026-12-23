@@ -24,6 +24,8 @@ struct Fake {
     log: Vec<Vec<u8>>,
     regs: HashMap<u16, u8>,
     status: u8,
+    /// MISO held at this byte, whatever is asked: the chip still takes commands and raises DIO1.
+    silent: Option<u8>,
     irq: u16,
     rx_len: u8,
     rx_offset: u8,
@@ -154,6 +156,7 @@ impl Fake {
         }
         match w[0] {
             SET_STANDBY => self.status = 0x22,
+            SET_RX => self.status = 0x52,
             SET_RX_TX_FALLBACK_MODE => self.fallback = w[1],
             SET_RX_DUTY_CYCLE => {
                 self.status = 0x52;
@@ -218,7 +221,18 @@ impl SpiDevice for Spi {
         for op in ops.iter_mut() {
             match op {
                 Operation::Write(b) => w.extend_from_slice(b),
-                Operation::Read(buf) => f.respond(&w, buf),
+                Operation::Read(buf) => {
+                    f.respond(&w, buf);
+                    if let Some(b) = f.silent {
+                        buf.fill(b);
+                    }
+                }
+                Operation::TransferInPlace(b) => {
+                    w.extend_from_slice(b);
+                    // The status byte comes out behind the opcode.
+                    let status = f.silent.unwrap_or(f.status);
+                    b.fill(status);
+                }
                 Operation::DelayNs(_) => {}
                 _ => panic!("unexpected SPI operation"),
             }
@@ -1323,7 +1337,7 @@ fn standby_rssi_and_status() {
     block_on(d.start_rx_continuous()).unwrap();
     f.borrow_mut().rssi_raw = 0xF0;
     assert_eq!(block_on(d.rssi_inst()), Ok(-120));
-    assert_eq!(block_on(d.status()), Ok(0x22));
+    assert_eq!(block_on(d.status()), Ok(0x52));
     block_on(d.standby()).unwrap();
     assert_eq!(d.mode(), Mode::Standby);
     assert_eq!(f.borrow().rx_en_log.last(), Some(&false));
@@ -2250,4 +2264,109 @@ fn release_returns_the_fem_line() {
     let d = fem_ready(&f);
     let (_, pins, _) = d.release();
     assert!(pins.lna_bypass.is_some() && pins.tx_en.is_none());
+}
+
+// --- chip health ------------------------------------------------------------
+
+/// What a cold reset leaves behind.
+fn cold_reset(f: &Shared) {
+    let mut fk = f.borrow_mut();
+    fk.status = 0x22;
+    fk.dc_running = false;
+    fk.regs.insert(REG_OCP, 0x18);
+}
+
+#[test]
+fn check_passes_a_sound_chip_in_every_mode_and_writes_nothing() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good), "standby");
+    block_on(d.start_rx_continuous()).unwrap();
+    f.borrow_mut().log.clear();
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good), "continuous RX");
+    assert_eq!(f.borrow().log, [[READ_REGISTER, 0x08, 0xE7, 0x00]]);
+    // Awake in a duty cycle: read, and left alone.
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good), "duty cycle");
+    assert_eq!(f.borrow().opcodes(), [READ_REGISTER]);
+}
+
+#[test]
+fn check_sees_a_silent_bus_and_a_reset_chip() {
+    for silent in [0x00, 0xFF] {
+        let f = Fake::sx1262();
+        let mut d = ready(&f);
+        block_on(d.start_rx_continuous()).unwrap();
+        f.borrow_mut().silent = Some(silent);
+        assert_eq!(block_on(d.check()), Ok(ChipHealth::NoAnswer));
+    }
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    cold_reset(&f);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+    // Put back into RX by the service, but without its settings.
+    block_on(d.start_rx_continuous()).unwrap();
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+    // An SX1261 keeps OCP at the reset value; it shows by not being in RX.
+    f.borrow_mut().regs.insert(REG_OCP, OCP_SX1262);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good));
+    f.borrow_mut().status = 0x22;
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+}
+
+#[test]
+fn configure_fails_when_nothing_answers_and_writes_no_garbage() {
+    for silent in [0x00, 0xFF] {
+        let f = Fake::sx1262();
+        let mut d = ready(&f);
+        f.borrow_mut().regs.insert(REG_TX_MODULATION, 0xA5);
+        f.borrow_mut().silent = Some(silent);
+        assert_eq!(
+            block_on(d.configure(&modem())),
+            Err(Error::NoAnswer(silent))
+        );
+        assert_eq!(d.config(), None);
+        assert_eq!(f.borrow().reg(REG_TX_MODULATION), 0xA5);
+        let list = f.borrow().reg(REG_RETENTION_LIST);
+        assert!(block_on(d.agc_reset()).is_err());
+        assert_eq!(f.borrow().reg(REG_RETENTION_LIST), list);
+        // Back again.
+        f.borrow_mut().silent = None;
+        assert_eq!(block_on(d.configure(&modem())), Ok(()));
+    }
+}
+
+#[test]
+fn a_silent_chip_reports_no_irq_and_no_cad_result() {
+    for silent in [0x00, 0xFF] {
+        let f = Fake::sx1262();
+        let mut d = ready(&f);
+        block_on(d.start_rx_continuous()).unwrap();
+        f.borrow_mut().irq = IRQ_RX_DONE;
+        f.borrow_mut().silent = Some(silent);
+        assert_eq!(block_on(d.take_irq()), Err(Error::NoAnswer(silent)));
+        // Nor does the channel pass for idle.
+        assert_eq!(block_on(d.irq_status()), Err(Error::NoAnswer(silent)));
+        f.borrow_mut().cad_result = Some(false);
+        assert_eq!(
+            block_on(d.cad(&cad_params_for(&modem()))),
+            Err(Error::NoAnswer(silent))
+        );
+    }
+}
+
+#[test]
+fn an_irq_is_taken_whatever_the_status_byte_says() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_tx(&[1])).unwrap();
+    f.borrow_mut().status = 0xFF;
+    f.borrow_mut().irq = IRQ_TX_DONE;
+    assert_eq!(block_on(d.take_irq()), Ok(Irq::TX_DONE));
+    assert_eq!(block_on(d.take_irq()), Err(Error::NoAnswer(0xFF)));
+    // The status byte of a chip in RX, as read on hardware.
+    f.borrow_mut().status = 0xD2;
+    assert_eq!(block_on(d.take_irq()), Ok(Irq::empty()));
 }

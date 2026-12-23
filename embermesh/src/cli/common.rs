@@ -1365,6 +1365,7 @@ fn radio_active(cx: &mut Cx<'_>) {
             a.diag.1,
             a.dc.label()
         );
+        radio_restarts(cx, a.restarts);
         return;
     };
     let mut b = Buf::<16>::new(15);
@@ -1386,6 +1387,14 @@ fn radio_active(cx: &mut Cx<'_>) {
         a.diag.1,
         a.dc.label()
     );
+    radio_restarts(cx, a.restarts);
+}
+
+/// The end of `get radio.active` once the radio chip had to be restarted; nothing before that.
+fn radio_restarts(cx: &mut Cx<'_>, (n, why): (u32, &str)) {
+    if n != 0 {
+        let _ = write!(cx.r, " restarts={n} ({why})");
+    }
 }
 
 fn set_radio(cx: &mut Cx<'_>, arg: &[u8]) {

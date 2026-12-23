@@ -57,6 +57,8 @@ pub(crate) struct CadSync {
     seen: bool,
     offset: i8,
     base: u8,
+    /// Radio chip restarts last seen.
+    restarts: u32,
 }
 
 impl CadSync {
@@ -66,7 +68,15 @@ impl CadSync {
             seen: false,
             offset: 0,
             base: 0,
+            restarts: 0,
         }
+    }
+
+    /// Whether the radio chip was restarted since the last call. It was deaf before that, for
+    /// longer than the dispatcher can see, so the role sets the flag for a radio not receiving.
+    pub(crate) fn radio_restarted(&mut self, radio: &dyn RadioCtl) -> bool {
+        let n = radio.restarts().0;
+        core::mem::replace(&mut self.restarts, n) != n
     }
 
     /// One step: relaxes CAD if `relax` (TX starvation was reported), then compares the radio's
@@ -88,11 +98,9 @@ impl CadSync {
             return false;
         };
         if !self.seen {
-            *self = Self {
-                seen: true,
-                offset,
-                base,
-            };
+            self.seen = true;
+            self.offset = offset;
+            self.base = base;
             // The boot read-back (`apply_cad_prefs`) ran before the chip was configured, so it
             // saw base 0 and no re-anchor: the pair now in force may differ from the prefs.
             // ZephCore writes it back and saves at boot when it differs; this is that write.

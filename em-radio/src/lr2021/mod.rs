@@ -34,8 +34,8 @@ use embedded_hal_async::spi::{Operation, SpiDevice};
 use crate::chip::LoRaChip;
 use crate::timing::cad_timeout_ms;
 use crate::types::{
-    CadParams, CadTx, ChipCaps, ChipInfo, Irq, LoraChipKind, LoraHwCaps, ModemConfig, RxMeta,
-    RxRead,
+    CadParams, CadTx, ChipCaps, ChipHealth, ChipInfo, Irq, LoraChipKind, LoraHwCaps, ModemConfig,
+    RxMeta, RxRead,
 };
 use regs::*;
 pub use tables::{
@@ -961,7 +961,11 @@ where
         self.ensure_probed()?;
         let mut b = [0u8; 4];
         self.read(GET_AND_CLEAR_IRQ, &[], &mut b).await?;
-        let raw = u32::from_be_bytes(b);
+        let raw = match u32::from_be_bytes(b) {
+            // No chip has every IRQ at once: a floating bus, not a frame or a TX_DONE.
+            u32::MAX => 0,
+            raw => raw,
+        };
         if raw & (IRQ_ERROR | IRQ_CMD_ERROR) != 0 {
             self.last_errors = self.get_errors().await?;
             self.clear_errors().await?;
@@ -1159,6 +1163,20 @@ where
     /// Forwards to the inherent [`recalibrate`](Lr2021::recalibrate).
     async fn recalibrate(&mut self) -> Result<(), Self::Error> {
         Lr2021::recalibrate(self).await
+    }
+
+    /// GetStatus, a bare read: the chip mode must be RX while the driver receives, the test
+    /// ZephCore's `lr20xx_rx_confirmed_live` makes. A silent bus reads as mode 0 or 7, and a reset
+    /// chip sits in standby. The chip's settings have no readback here.
+    async fn check(&mut self) -> Result<ChipHealth, Self::Error> {
+        self.ensure_init()?;
+        let mode = self.get_status().await?.chip_mode;
+        Ok(match mode {
+            CHIP_MODE_RX => ChipHealth::Good,
+            CHIP_MODE_STBY_RC..=CHIP_MODE_TX if self.mode != Mode::Rx => ChipHealth::Good,
+            CHIP_MODE_STBY_RC..=CHIP_MODE_TX => ChipHealth::Reset,
+            _ => ChipHealth::NoAnswer,
+        })
     }
 
     /// No jammed-AGC fault on this part; drift is handled by

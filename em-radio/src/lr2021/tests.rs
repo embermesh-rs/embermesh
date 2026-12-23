@@ -1782,3 +1782,29 @@ fn release_returns_parts() {
     let (_spi, pins, _delay) = d.release();
     let _ = (pins.busy, pins.irq, pins.reset);
 }
+
+#[test]
+fn check_wants_the_chip_in_rx() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good), "standby");
+    block_on(d.start_rx_continuous()).unwrap();
+    f.borrow_mut().log.clear();
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good));
+    assert_eq!(f.borrow().seq(), [Frame::Status], "one bare read");
+    f.borrow_mut().mode = CHIP_MODE_STBY_RC;
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+    for silent in [0x00, 0xFF] {
+        f.borrow_mut().mode = silent;
+        assert_eq!(block_on(d.check()), Ok(ChipHealth::NoAnswer));
+    }
+}
+
+#[test]
+fn all_ones_irq_is_not_an_event() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    f.borrow_mut().irq = u32::MAX;
+    assert_eq!(block_on(d.take_irq()), Ok(Irq::empty()));
+}

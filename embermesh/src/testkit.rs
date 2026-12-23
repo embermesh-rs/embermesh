@@ -591,6 +591,8 @@ pub struct RecordingRadioCtl {
     pub dc_fallback: bool,
     /// What `dc_restarts` reports.
     pub dc_restarts: u32,
+    /// What `restarts` reports.
+    pub restarts: Option<(u32, &'static str)>,
     /// What `image_cal_supported` reports.
     pub image_cal: bool,
     /// What `last_tx_start_ms` reports.
@@ -752,6 +754,9 @@ impl RadioCtl for RecordingRadioCtl {
             t.0 = p;
         }
         Some(*t)
+    }
+    fn restarts(&self) -> (u32, &'static str) {
+        self.restarts.unwrap_or((0, "none"))
     }
     fn dc_restarts(&self) -> u32 {
         self.dc_restarts

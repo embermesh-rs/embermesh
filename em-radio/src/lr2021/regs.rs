@@ -91,6 +91,7 @@ pub const CMD_STATUS_DATA: u8 = 3;
 
 // Chip modes (stat2 bits 2:0).
 pub const CHIP_MODE_STBY_RC: u8 = 1;
+pub const CHIP_MODE_RX: u8 = 4;
 pub const CHIP_MODE_TX: u8 = 5;
 
 // IRQ bits (§6.6).

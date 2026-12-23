@@ -232,6 +232,53 @@ pub enum DcFallback {
     ChipUnsupported,
 }
 
+/// Why the service last reset the radio chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RadioFault {
+    /// It never did.
+    #[default]
+    None,
+    /// The chip did not answer, at boot or later.
+    NoAnswer,
+    /// The chip had lost its settings or left receive: it was reset behind the driver's back.
+    ChipReset,
+    /// DIO1 announced events, but no IRQ could be read.
+    NoIrq,
+    /// Calibration CADs did not finish.
+    Cad,
+    /// Receive could not be started.
+    RxStart,
+    /// The chip kept failing to take its settings.
+    Settings,
+}
+
+impl RadioFault {
+    /// Plain text for the CLI and the log.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::NoAnswer => "no answer",
+            Self::ChipReset => "chip reset",
+            Self::NoIrq => "no irq",
+            Self::Cad => "cad",
+            Self::RxStart => "rx start",
+            Self::Settings => "settings",
+        }
+    }
+
+    pub(crate) const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::NoAnswer,
+            2 => Self::ChipReset,
+            3 => Self::NoIrq,
+            4 => Self::Cad,
+            5 => Self::RxStart,
+            6 => Self::Settings,
+            _ => Self::None,
+        }
+    }
+}
+
 impl DcFallback {
     /// Plain text for the log line (`Debug` output is compiled out of release firmware).
     pub const fn label(self) -> &'static str {
@@ -342,6 +389,10 @@ pub struct RadioShared {
     /// The chip refused the last configuration asked for and runs an older one: nothing is
     /// transmitted until a configuration asked for is applied. Counted with the gate's refusals.
     pub(crate) cfg_refused: AtomicBool,
+    /// Chip resets since boot, the one at boot not counted.
+    pub(crate) restarts: AtomicU32,
+    /// [`RadioFault`] behind the last of them, as a `u8`.
+    pub(crate) last_fault: AtomicU8,
     /// Frames refused by the gate.
     pub(crate) tx_blocked: AtomicU32,
     /// Chip diagnostics, see `LoRaChip::rx_diag`.
@@ -420,6 +471,8 @@ impl RadioShared {
             sent: AtomicU32::new(0),
             tx_open: AtomicBool::new(false),
             cfg_refused: AtomicBool::new(false),
+            restarts: AtomicU32::new(0),
+            last_fault: AtomicU8::new(0),
             tx_blocked: AtomicU32::new(0),
             pkt_status_retries: AtomicU32::new(0),
             rssi_zero: AtomicU32::new(0),
@@ -789,6 +842,15 @@ impl RadioControl {
         !(s.ready.load(Ordering::Acquire) || s.resting.load(Ordering::Acquire))
             || s.tx_active.load(Ordering::Acquire)
             || s.rx_busy.load(Ordering::Acquire)
+    }
+
+    /// Times the service reset the radio chip since boot to get it working (the reset at boot is
+    /// not counted), and why it last had to.
+    pub fn restarts(&self) -> (u32, RadioFault) {
+        (
+            self.shared.restarts.load(Ordering::Relaxed),
+            RadioFault::from_u8(self.shared.last_fault.load(Ordering::Relaxed)),
+        )
     }
 
     /// Frames refused by the closed gate since boot.

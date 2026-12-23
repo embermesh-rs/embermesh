@@ -60,6 +60,22 @@ illegal where you are, so it listens but does not transmit.
   `tx_enabled=0 (settings not applied)`, and after 8 s the node sets the error flag for a radio that
   is not receiving. ZephCore logs a failed setting, goes on with whatever the radio holds, and tries
   again only at the next change or receive recovery.
+- The node notices when its radio chip stops answering or loses its settings (a supply dip can do
+  both), and restarts it. At each noise-floor sample, about every 15 s, it checks the chip. On an
+  SX126x it reads one register that a reset changes, together with the chip's status. On an LR1110
+  or LR2021 it reads only the status, which must say the chip is receiving: those drivers have no
+  settings check, so a chip that was reset and then put back into receive by a transmit can pass.
+  Three failures in a row (within about 40 s) mean the chip is not usable. So do three calibration
+  channel checks in a row that do not finish, three failed starts of receive, or three radio events
+  in a row without a cause to read when the check fails too. The node then resets the chip and sets
+  it up again. If that fails it tries again after 250 ms, and the pause doubles up to 32 s, for as
+  long as it takes. Until the chip works, nothing is sent and `get radio.active` shows `settings not
+  applied`. Afterwards it shows ` restarts=<n> (<reason>)`, and the repeater, room server, sensor
+  and companion set the error flag for a radio that is not receiving. A chip that does not answer at
+  boot is retried the same way. A reset does not cure every chip: one that the supply dip left
+  locked up needs its power removed, and until then the node keeps trying. When settings are applied
+  to an SX126x, the register is read back, so a silent chip no longer counts as configured. ZephCore
+  does not check its radio chip this way.
 - A KISS modem has no stored preset. The host must send `SET_RADIO` after every boot, or `DATA`
   frames get `TX_DONE 0`.
 
@@ -289,7 +305,8 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
 - `get mac.throttled` is new (repeater, room server, sensor): datagrams not decrypted because
   their source hash spent its failure budget, since boot.
 - `get radio.active` is new. It also shows the RX duty-cycle state (`dc:on`, `dc:off`,
-  `dc:fallback` or `dc:forced-off`).
+  `dc:fallback` or `dc:forced-off`) and, once the radio chip had to be restarted, how often and why
+  (`restarts=<n> (<reason>)`).
 - `advert`, `advert.zerohop` and `discover.neighbors` refuse while transmit is off.
 - `set tx` refuses a value above the board's ceiling (22 dBm on the boards today).
 - `erase` and `region save` always reply `OK`, even if the write fails.

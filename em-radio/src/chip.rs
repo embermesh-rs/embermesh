@@ -1,8 +1,8 @@
 //! The async LoRa chip interface every driver implements.
 
 use crate::types::{
-    CadParams, CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, Irq, LoraHwCaps, ModemConfig, RxMeta,
-    RxRead,
+    CadParams, CadProbe, CadTx, ChipCaps, ChipHealth, ChipInfo, DcWindow, Irq, LoraHwCaps,
+    ModemConfig, RxMeta, RxRead,
 };
 
 /// Async LoRa transceiver.
@@ -110,6 +110,13 @@ pub trait LoRaChip {
     /// Default: nothing, `false`.
     fn set_fem_rx_gain(&mut self, _on: bool) -> bool {
         false
+    }
+
+    /// Health check of a chip in RX, a few bytes of SPI: does it answer, and does it still hold
+    /// what `init` and `configure` gave it? The service asks at each noise-floor sample, when the
+    /// chip is awake anyway. A failed read counts as [`ChipHealth::NoAnswer`]. Default: no check.
+    async fn check(&mut self) -> Result<ChipHealth, Self::Error> {
+        Ok(ChipHealth::Unsupported)
     }
 
     /// Enter the lowest-power sleep for power-off: no retention, no wake

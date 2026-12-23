@@ -119,6 +119,11 @@ pub trait RadioCtl {
     fn rx_diag(&self) -> (u32, u32) {
         (0, 0)
     }
+    /// Times the radio chip was restarted since boot because it did not work, and why it last had
+    /// to be (plain text).
+    fn restarts(&self) -> (u32, &'static str) {
+        (0, "none")
+    }
     /// Pushes the CAD prefs to the radio; returns the offset and base peak now in force, which
     /// the caller stores back into its prefs (`applyCadPrefs`). The default echoes the prefs.
     fn apply_cad(&mut self, c: CadPrefs) -> (i8, u8) {

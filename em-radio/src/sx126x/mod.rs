@@ -26,8 +26,8 @@ use embedded_hal_async::spi::{Operation, SpiDevice};
 use crate::chip::LoRaChip;
 use crate::timing::{cad_timeout_ms, ldro_enabled, ms_to_steps24, tx_timeout_ms};
 use crate::types::{
-    CadParams, CadProbe, ChipCaps, ChipInfo, DcWindow, Irq, LoraChipKind, LoraHwCaps, ModemConfig,
-    PaMode, RxMeta, RxRead,
+    CadParams, CadProbe, ChipCaps, ChipHealth, ChipInfo, DcWindow, Irq, LoraChipKind, LoraHwCaps,
+    ModemConfig, PaMode, RxMeta, RxRead,
 };
 use regs::*;
 pub use tables::{
@@ -120,6 +120,10 @@ pub enum Error<S> {
     HeaderWithoutCrc,
     /// RX_DONE with zero payload length.
     EmptyFrame,
+    /// A read came back with a status byte no chip sends (attached): nothing answered.
+    NoAnswer(u8),
+    /// The chip does not hold what was just written to it: the OCP register read instead.
+    SettingsLost(u8),
 }
 
 /// What the driver believes the chip is doing.
@@ -516,16 +520,28 @@ where
         self.dc_resume(woke).await
     }
 
-    async fn read_registers_unchecked(&mut self, addr: u16, out: &mut [u8]) -> Res<(), SPI::Error> {
+    /// Returns the status byte, which the chip clocks out behind the opcode of every command
+    /// (as `read_checked` uses it; RadioLib takes the same byte, `statusPos` 1).
+    async fn read_registers_unchecked(&mut self, addr: u16, out: &mut [u8]) -> Res<u8, SPI::Error> {
         self.wait_busy().await?;
         let [hi, lo] = addr.to_be_bytes();
+        let mut head = [READ_REGISTER, hi, lo, 0x00];
         self.spi
-            .transaction(&mut [
-                Operation::Write(&[READ_REGISTER, hi, lo, 0x00]),
-                Operation::Read(out),
-            ])
+            .transaction(&mut [Operation::TransferInPlace(&mut head), Operation::Read(out)])
             .await
-            .map_err(Error::Spi)
+            .map_err(Error::Spi)?;
+        Ok(head[1])
+    }
+
+    /// Reads registers that are written back changed: an error unless the chip answered, so that
+    /// the zeros or ones of a silent bus never end up in a register.
+    async fn read_answered(&mut self, addr: u16, out: &mut [u8]) -> Res<(), SPI::Error> {
+        let status = self.read_registers_unchecked(addr, out).await?;
+        if tables::is_valid_chip_mode(tables::status_chip_mode(status)) {
+            Ok(())
+        } else {
+            Err(Error::NoAnswer(status))
+        }
     }
 
     async fn read_register(&mut self, addr: u16) -> Res<u8, SPI::Error> {
@@ -552,8 +568,9 @@ where
 
     async fn update_register(&mut self, addr: u16, clear: u8, set: u8) -> Res<(), SPI::Error> {
         // Not generic over a closure: each closure type was its own async state machine.
-        let v = self.read_register(addr).await?;
-        self.write_register(addr, (v & !clear) | set).await
+        let mut v = [0u8; 1];
+        self.read_answered(addr, &mut v).await?;
+        self.write_register(addr, (v[0] & !clear) | set).await
     }
 
     async fn clear_irq_raw(&mut self, raw: u16) -> Res<(), SPI::Error> {
@@ -561,9 +578,23 @@ where
     }
 
     async fn irq_raw(&mut self) -> Res<u16, SPI::Error> {
-        let mut b = [0u8; 2];
-        self.read_command(GET_IRQ_STATUS, &mut b).await?;
-        Ok(u16::from_be_bytes(b))
+        self.wait_busy().await?;
+        let mut b = [0u8; 3];
+        self.spi
+            .transaction(&mut [Operation::Write(&[GET_IRQ_STATUS]), Operation::Read(&mut b)])
+            .await
+            .map_err(Error::Spi)?;
+        let [status, hi, lo] = b;
+        let raw = u16::from_be_bytes([hi, lo]);
+        // IRQs a chip can have are taken whatever the status says: a lost TX_DONE or frame would
+        // be worse. No IRQ, or bits no chip sets, count only with a status a chip can send:
+        // otherwise a silent bus would pass for an idle channel.
+        let sound = raw != 0 && raw & !IRQ_ALL == 0;
+        if sound || tables::is_valid_chip_mode(tables::status_chip_mode(status)) {
+            Ok(raw & IRQ_ALL)
+        } else {
+            Err(Error::NoAnswer(status))
+        }
     }
 
     // --- duty cycle ------------------------------------------------------
@@ -780,7 +811,7 @@ where
     /// (read-modify-write; a corrupt count byte is treated as empty).
     async fn retain_register(&mut self, addr: u16) -> Res<(), SPI::Error> {
         let mut buf = [0u8; 1 + 2 * MAX_RETENTION_REGS];
-        self.read_registers(REG_RETENTION_LIST, &mut buf).await?;
+        self.read_answered(REG_RETENTION_LIST, &mut buf).await?;
         let mut n = usize::from(buf[0]);
         if n > MAX_RETENTION_REGS {
             n = 0;
@@ -1120,6 +1151,12 @@ where
         self.apply_pa(info.kind, cfg.tx_power_dbm).await?;
         self.write_rx_gain().await?;
         self.apply_rx_strong_signal_fix().await?;
+        // Every write above succeeds on a silent bus too: only an answer proves the chip took them.
+        let mut ocp = [0u8; 1];
+        self.read_answered(REG_OCP, &mut ocp).await?;
+        if ocp[0] != tables::pa_setting(info.kind, 0).ocp {
+            return Err(Error::SettingsLost(ocp[0]));
+        }
         self.cfg = Some(*cfg);
         Ok(())
     }
@@ -1363,6 +1400,28 @@ where
 
     async fn set_rx_boosted(&mut self, on: bool) -> Result<(), Self::Error> {
         self.set_rx_boosted_gain(on).await
+    }
+
+    /// One register read: the status byte must name a chip mode, and OCP must hold what `init` and
+    /// `configure` wrote. A cold reset puts OCP back to 60 mA (0x18, ZephCore
+    /// `sx126x_hal_configure_tx_params`), which on the SX1262 and SX1268 is not our 0x38. In
+    /// continuous RX the chip must also report RX: a reset chip sits in STBY_RC. A sleeping chip
+    /// is woken and put back into its cycle, as by any other read.
+    async fn check(&mut self) -> Result<ChipHealth, Self::Error> {
+        let (info, _) = self.ensure_init()?;
+        let woke = self.dc_wake(false).await?;
+        let mut ocp = [0u8; 1];
+        let status = self.read_registers_unchecked(REG_OCP, &mut ocp).await?;
+        self.dc_resume(woke).await?;
+        let mode = tables::status_chip_mode(status);
+        let receiving = self.mode != Mode::Rx || self.dc_args.is_some() || mode == MODE_RX;
+        Ok(if !tables::is_valid_chip_mode(mode) {
+            ChipHealth::NoAnswer
+        } else if receiving && ocp[0] == tables::pa_setting(info.kind, 0).ocp {
+            ChipHealth::Good
+        } else {
+            ChipHealth::Reset
+        })
     }
 
     fn fem_rx_gain_supported(&self) -> bool {

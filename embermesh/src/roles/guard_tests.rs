@@ -627,6 +627,19 @@ mod cad_duty {
              pkt_status_retries=0 rssi_zero=0 dc:off",
             "{kind:?}"
         );
+        // The chip was restarted: said at the end, and the flag for a radio that did not receive is
+        // set once.
+        n.rig.radio.off_settings = Some(None);
+        n.rig.radio.restarts = Some((3, "no answer"));
+        assert_eq!(
+            n.say("get radio.active"),
+            "> unknown tx_enabled=0 (settings not applied) tx_blocked=0 pkt_status_retries=0 \
+             rssi_zero=0 dc:off restarts=3 (no answer)",
+            "{kind:?}"
+        );
+        n.step(5);
+        assert!(n.say("stats-core").contains("\"errors\":4"), "{kind:?}");
+        n.rig.radio.restarts = None;
         // The settings in force again: the reply is what it was.
         n.rig.radio.off_settings = None;
         assert_eq!(n.say("get radio.active"), sound, "{kind:?}");

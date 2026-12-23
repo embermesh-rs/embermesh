@@ -35,7 +35,8 @@ use embedded_hal_async::spi::{Operation, SpiDevice};
 use crate::chip::LoRaChip;
 use crate::timing::cad_timeout_ms;
 use crate::types::{
-    CadParams, CadProbe, ChipCaps, ChipInfo, Irq, LoraChipKind, LoraHwCaps, ModemConfig, RxMeta,
+    CadParams, CadProbe, ChipCaps, ChipHealth, ChipInfo, Irq, LoraChipKind, LoraHwCaps,
+    ModemConfig, RxMeta,
 };
 use regs::*;
 
@@ -1113,6 +1114,20 @@ where
         self.clear_irq_raw(IRQ_ALL).await?;
         self.mode = Mode::Standby;
         Ok(())
+    }
+
+    /// GetStatus, a bare read: the chip mode must be RX while the driver receives, the test
+    /// ZephCore's `lr11xx_rx_start` makes. A silent bus reads as mode 0 or 7, and a reset
+    /// chip sits in standby. The chip's settings have no readback here.
+    async fn check(&mut self) -> Result<ChipHealth, Self::Error> {
+        self.ensure_init()?;
+        let mode = tables::chip_mode(self.get_status().await?.stat2);
+        Ok(match mode {
+            CHIP_MODE_RX => ChipHealth::Good,
+            CHIP_MODE_STBY_RC..=CHIP_MODE_TX if self.mode != Mode::Rx => ChipHealth::Good,
+            CHIP_MODE_STBY_RC..=CHIP_MODE_TX => ChipHealth::Reset,
+            _ => ChipHealth::NoAnswer,
+        })
     }
 
     /// No jammed-AGC fault on this part; drift is handled by

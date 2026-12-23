@@ -240,6 +240,7 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
             gate,
             blocked: self.sys.radio.tx_blocked(),
             diag: self.sys.radio.rx_diag(),
+            restarts: self.sys.radio.restarts(),
             dc: dc_state(
                 &self.zc.inner().handler().prefs,
                 RoleKind::Companion,

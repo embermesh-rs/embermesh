@@ -1663,3 +1663,19 @@ fn probe_with_floating_status_read_is_not_found_or_a_bus_fault() {
     assert_eq!(block_on(dut(&f).probe()), Err(Error::BusFault));
     assert_eq!(f.borrow().reset_log.len(), 6, "three cycles");
 }
+
+#[test]
+fn check_wants_the_chip_in_rx() {
+    let f = Fake::lr1110();
+    let mut d = ready(&f);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good), "standby");
+    let mut d = receiving(&f);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good));
+    f.borrow_mut().mode = CHIP_MODE_STBY_RC;
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+    f.borrow_mut().mode = 0;
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::NoAnswer));
+    // All ones: the driver's own bus fault, which the service counts as no answer.
+    f.borrow_mut().status_ones = true;
+    assert_eq!(block_on(d.check()), Err(Error::BusFault));
+}

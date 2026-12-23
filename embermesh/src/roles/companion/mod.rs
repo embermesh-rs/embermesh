@@ -50,7 +50,7 @@ use zeroize::{Zeroize, Zeroizing};
 use meshcore::chat::{ChannelDetails, ChatCtx, ChatMesh, ContactInfo, MAX_ANON_CONTACTS};
 use meshcore::companion::PUSH_CODE_CONTACTS_FULL;
 use meshcore::consts::{PRV_KEY_SIZE, PUB_KEY_SIZE};
-use meshcore::dispatcher::Wake;
+use meshcore::dispatcher::{ERR_EVENT_STARTRX_TIMEOUT, Wake};
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::Mesh;
 use meshcore::radio::Radio;
@@ -925,6 +925,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     /// After the dispatch: relaxes CAD once TX starvation was reported, and saves the prefs when
     /// the radio's CAD offset or base changed (`onCadOffsetChanged`).
     fn cad_step(&mut self, sys: &mut Sys<'_>, fx: &mut Effects) {
+        if self.cad.radio_restarted(&*sys.radio) {
+            self.mesh.add_err_flags(ERR_EVENT_STARTRX_TIMEOUT);
+        }
         let relax = self.zc.take_cad_relax();
         let prefs = &mut self.zc.inner_mut().handler_mut().prefs;
         if self.cad.step(relax, prefs, &mut *sys.radio) {

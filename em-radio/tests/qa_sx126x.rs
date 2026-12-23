@@ -90,7 +90,10 @@ impl SpiDevice for Spi {
                             *b = *f.regs.get(&(a + i as u16)).unwrap_or(&0);
                         }
                     }
-                    GET_IRQ_STATUS => buf.copy_from_slice(&f.irq.to_be_bytes()),
+                    GET_IRQ_STATUS => {
+                        buf[0] = 0x24;
+                        buf[1..].copy_from_slice(&f.irq.to_be_bytes());
+                    }
                     // Status byte first (STBY_RC, data available), then the payload.
                     GET_RX_BUFFER_STATUS => {
                         buf[0] = 0x24;
@@ -111,6 +114,11 @@ impl SpiDevice for Spi {
                     }
                     _ => buf.fill(0),
                 },
+                // The status byte (STBY_RC, data available) comes out behind the opcode.
+                Operation::TransferInPlace(b) => {
+                    w.extend_from_slice(b);
+                    b.fill(0x24);
+                }
                 Operation::DelayNs(_) => {}
                 _ => panic!("unexpected op"),
             }

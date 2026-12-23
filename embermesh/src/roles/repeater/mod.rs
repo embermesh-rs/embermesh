@@ -32,7 +32,7 @@ mod host;
 mod tests;
 
 use heapless::String;
-use meshcore::dispatcher::Wake;
+use meshcore::dispatcher::{ERR_EVENT_STARTRX_TIMEOUT, Wake};
 use meshcore::identity::Identity;
 use meshcore::mesh::Mesh;
 use meshcore::radio::Radio;
@@ -586,6 +586,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
     /// After the dispatch: relaxes CAD once TX starvation was reported, and saves the prefs when
     /// the radio's CAD offset or base changed (`onCadOffsetChanged`).
     fn cad_step(&mut self, sys: &mut Sys<'_>) {
+        if self.cad.radio_restarted(&*sys.radio) {
+            self.mesh.add_err_flags(ERR_EVENT_STARTRX_TIMEOUT);
+        }
         let relax = self.zc.take_cad_relax();
         let h = self.zc.inner_mut();
         if self.cad.step(relax, &mut h.prefs, &mut *sys.radio) {

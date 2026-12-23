@@ -79,7 +79,9 @@ pub const HIGH_ACP_MASK: u32 = 1 << 30;
 pub const CMD_STATUS_DATA: u8 = 3;
 
 // Chip modes (stat2 bits 3:1).
+pub const CHIP_MODE_STBY_RC: u8 = 1;
 pub const CHIP_MODE_RX: u8 = 4;
+pub const CHIP_MODE_TX: u8 = 5;
 
 // IRQ bits (`lr11xx_system_irq_mask_t`).
 pub const IRQ_TX_DONE: u32 = 1 << 2;
