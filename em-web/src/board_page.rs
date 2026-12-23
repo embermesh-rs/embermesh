@@ -44,9 +44,10 @@ pub struct BootloaderHints {
     /// For a board without a reset button: how to force a restart, as an imperative phrase with
     /// no parentheses (the flasher puts it inside a pair) and no full stop.
     pub restart: Option<&'static str>,
-    /// The OTAFIX Bluetooth DFU advertising name.
+    /// The Bluetooth DFU advertising name: the OTAFIX bootloader's, or the stock one's on a board
+    /// OTAFIX has no build for (the T-Echo Lite).
     pub ble_name: Option<&'static str>,
-    /// The OTAFIX bootloader drive's volume label.
+    /// The drive's volume label, of the same bootloader as `ble_name`.
     pub drive: Option<&'static str>,
     /// The drive label of the vendor's bootloader where it differs from `drive`.
     pub stock_drive: Option<&'static str>,
@@ -191,6 +192,12 @@ const TAG_SERIAL_ONLY: UsbFilter = id(0x239A, 0x002A);
 /// Elecrow ThinkNode M3 with the OTAFIX bootloader, both modes.
 /// Source: OTAFIX src/boards/thinknode_m3/board.h (0x239A, 0x00DA).
 const M3_BOOTLOADER: UsbFilter = id(0x239A, 0x00DA);
+/// Elecrow ThinkNode M1 with the OTAFIX bootloader, both modes: the M3's id.
+/// Source: OTAFIX src/boards/thinknode_m1/board.h (0x239A, 0x00DA).
+const M1_BOOTLOADER: UsbFilter = id(0x239A, 0x00DA);
+/// LilyGo T-Echo Lite with its stock bootloader, both modes: the ThinkNodes' id.
+/// Source: the bootloader UF2 in LilyGo's T-Echo-Lite repository.
+const TECHO_LITE_BOOTLOADER: UsbFilter = id(0x239A, 0x00DA);
 
 /// An nRF52840 board's ports: EmberMesh's app and maint ids, and its bootloader's. A stock app's
 /// own ids are not listed.
@@ -611,6 +618,43 @@ pub const PAGES: &[(&str, BoardPage)] = &[
                 "Elecrow ThinkNode M3",
                 "Elecrow",
                 nrf52_ports(&[M3_BOOTLOADER, ADAFRUIT_VENDOR], &[]),
+            )
+        },
+    ),
+    (
+        "elecrow-thinknode-m1",
+        BoardPage {
+            // Drive: OTAFIX src/boards/thinknode_m1/board.h "ThinkNodeM1"; the stock bootloader's
+            // is "ELECROWBOOT", the M3's label too, and its Board-ID is not known.
+            hints: Some(BootloaderHints {
+                stock_drive: Some("ELECROWBOOT"),
+                unknown_id_note: Some(
+                    "Elecrow's stock bootloader shows a drive named ELECROWBOOT, on the ThinkNode M1 and the M3 alike, and its ID is not published. If that is the drive you see, this is expected: make sure the board is a ThinkNode M1, and please send us its INFO_UF2.TXT with your report.",
+                ),
+                ..button("the ThinkNode M1's reset button", "TNM1_DFU", "ThinkNodeM1")
+            }),
+            ..plain(
+                "Elecrow ThinkNode M1",
+                "Elecrow",
+                nrf52_ports(&[M1_BOOTLOADER, ADAFRUIT_VENDOR], &[]),
+            )
+        },
+    ),
+    (
+        "lilygo-techo-lite",
+        BoardPage {
+            // Its stock bootloader's names: OTAFIX has no build for this board, and the T-Echo's
+            // is not for it.
+            // Drive: the bootloader UF2 in LilyGo's T-Echo-Lite repository.
+            hints: Some(button(
+                "the T-Echo Lite's RST button",
+                "AdaDFU",
+                "NRF52BOOT",
+            )),
+            ..plain(
+                "LilyGo T-Echo Lite",
+                "LilyGo",
+                nrf52_ports(&[TECHO_LITE_BOOTLOADER], &[]),
             )
         },
     ),

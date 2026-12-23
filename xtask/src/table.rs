@@ -175,6 +175,13 @@ pub enum Board {
     /// Elecrow ThinkNode M3 (nRF52840, LR1110 radio, NMEA GNSS, no screen; S140 6.1.1, app at
     /// 0x26000). Released, marked untested. Its stock bootloader's Board-ID is not known.
     ElecrowThinkNodeM3,
+    /// Elecrow ThinkNode M1 (nRF52840, SX1262, 200x200 e-paper, GPS, buzzer, 2 MB QSPI flash;
+    /// S140 6.1.1, app at 0x26000). Released, marked untested. Its stock bootloader's Board-ID is
+    /// not known.
+    ElecrowThinkNodeM1,
+    /// LilyGo T-Echo Lite (nRF52840, SX1262, 192x176 e-paper, optional GPS module; S140 6.1.1,
+    /// app at 0x26000). Released, marked untested. Not the T-Echo: other pins, another screen.
+    LilygoTechoLite,
 }
 
 impl Board {
@@ -191,7 +198,7 @@ impl Board {
     }
 
     /// Every board, in table order.
-    pub const ALL: [Board; 23] = [
+    pub const ALL: [Board; 25] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -215,6 +222,8 @@ impl Board {
         Board::StationG2,
         Board::LilygoTbeamSupreme,
         Board::ElecrowThinkNodeM3,
+        Board::ElecrowThinkNodeM1,
+        Board::LilygoTechoLite,
     ];
 
     /// Canonical command-line name.
@@ -243,6 +252,8 @@ impl Board {
             Board::StationG2 => "station-g2",
             Board::LilygoTbeamSupreme => "lilygo-tbeam-supreme",
             Board::ElecrowThinkNodeM3 => "elecrow-thinknode-m3",
+            Board::ElecrowThinkNodeM1 => "elecrow-thinknode-m1",
+            Board::LilygoTechoLite => "lilygo-techo-lite",
         }
     }
 
@@ -270,7 +281,9 @@ impl Board {
             | Board::RakWismeshTag
             | Board::StationG2
             | Board::LilygoTbeamSupreme
-            | Board::ElecrowThinkNodeM3 => BoardStatus::Untested,
+            | Board::ElecrowThinkNodeM3
+            | Board::ElecrowThinkNodeM1
+            | Board::LilygoTechoLite => BoardStatus::Untested,
             Board::Xiao54Lr2021 => BoardStatus::Unreleased,
         }
     }
@@ -301,6 +314,8 @@ impl Board {
             Board::StationG2 => "B&Q Station G2",
             Board::LilygoTbeamSupreme => "LilyGo T-Beam Supreme",
             Board::ElecrowThinkNodeM3 => "Elecrow ThinkNode M3",
+            Board::ElecrowThinkNodeM1 => "Elecrow ThinkNode M1",
+            Board::LilygoTechoLite => "LilyGo T-Echo Lite",
         }
     }
 
@@ -316,6 +331,8 @@ impl Board {
             | Board::HeltecT114
             | Board::RakWismeshTag
             | Board::ElecrowThinkNodeM3
+            | Board::ElecrowThinkNodeM1
+            | Board::LilygoTechoLite
             | Board::Techo => Some(0x00B6),
             // s140 7.3.0
             Board::Xiao
@@ -363,6 +380,8 @@ impl Board {
             Board::StationG2 => "g2",
             Board::LilygoTbeamSupreme => "tbeams3",
             Board::ElecrowThinkNodeM3 => "m3",
+            Board::ElecrowThinkNodeM1 => "m1",
+            Board::LilygoTechoLite => "techo-lite",
         }
     }
 
@@ -551,6 +570,9 @@ pub enum Feature {
     Display,
     /// SSD1681 e-paper in place of the TFT; implies `display` in `fw-nrf`.
     Epd,
+    /// The 192x176 e-paper of the T-Echo Lite instead of the 200x200 one; implies `epd` in
+    /// `fw-nrf`.
+    Epd192x176,
     /// GPS receiver.
     Gps,
     /// On-target P-256 known-answer test.
@@ -611,6 +633,7 @@ impl Feature {
             Feature::Qspi => "qspi",
             Feature::Display => "display",
             Feature::Epd => "epd",
+            Feature::Epd192x176 => "epd-192x176",
             Feature::Gps => "gps",
             Feature::P256Selftest => "p256-selftest",
             Feature::Wifi => "wifi",
@@ -1323,10 +1346,10 @@ const TBEAM_SUPREME_TARGET: u32 = TBEAM_1W_TARGET;
 const TBEAM_SUPREME_OBSERVER_TARGET: u32 = HELTEC_V3_OBSERVER_TARGET;
 
 use Board::{
-    ElecrowThinkNodeM3, HeltecT1, HeltecT096, HeltecT114, HeltecV3, HeltecV4, HeltecV4R8,
-    LilygoTbeam1w, LilygoTbeamSupreme, LilygoTdeck, Rak3112, Rak3401, Rak4631, RakWismeshTag,
-    SeeedSensecapSolar, SeeedT1000e, SeeedWioTrackerL1, StationG2, Techo, Xiao, Xiao54,
-    Xiao54Lr2021, XiaoEsp32s3,
+    ElecrowThinkNodeM1, ElecrowThinkNodeM3, HeltecT1, HeltecT096, HeltecT114, HeltecV3, HeltecV4,
+    HeltecV4R8, LilygoTbeam1w, LilygoTbeamSupreme, LilygoTdeck, LilygoTechoLite, Rak3112, Rak3401,
+    Rak4631, RakWismeshTag, SeeedSensecapSolar, SeeedT1000e, SeeedWioTrackerL1, StationG2, Techo,
+    Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3,
 };
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
@@ -1334,6 +1357,13 @@ use Role::{
 };
 
 const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::Epd, Feature::Gps];
+/// The T-Echo Lite's: its own panel size, no external flash.
+const LITE_EPD_GPS: &[Feature] = &[
+    Feature::Display,
+    Feature::Epd,
+    Feature::Epd192x176,
+    Feature::Gps,
+];
 
 /// Every image, in build order. Each image is its own cargo invocation.
 ///
@@ -1342,7 +1372,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 158] = [
+pub const IMAGES: [Image; 172] = [
     img(
         Xiao,
         Repeater,
@@ -1802,6 +1832,90 @@ pub const IMAGES: [Image; 158] = [
         S140V6_BASE,
         240,
     ),
+    // The Elecrow ThinkNode M1: released, marked untested. The T-Echo's screen, GPS, external flash
+    // and size targets.
+    img(
+        ElecrowThinkNodeM1,
+        Companion,
+        "elecrow_thinknode_m1_companion",
+        DISPLAY_EPD_GPS,
+        S140V6_BASE,
+        600,
+    ),
+    img(
+        ElecrowThinkNodeM1,
+        Repeater,
+        "elecrow_thinknode_m1_repeater",
+        DISPLAY_EPD_GPS,
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        ElecrowThinkNodeM1,
+        RoomServer,
+        "elecrow_thinknode_m1_room_server",
+        &[Feature::Qspi, Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        ElecrowThinkNodeM1,
+        Sensor,
+        "elecrow_thinknode_m1_sensor",
+        &[Feature::Qspi, Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        ElecrowThinkNodeM1,
+        Kiss,
+        "elecrow_thinknode_m1_kiss",
+        &[Feature::Qspi],
+        S140V6_BASE,
+        240,
+    ),
+    // The LilyGo T-Echo Lite: released, marked untested. The T-Echo's roles and size targets, with
+    // its own screen size and without the external flash.
+    img(
+        LilygoTechoLite,
+        Companion,
+        "lilygo_techo_lite_companion",
+        LITE_EPD_GPS,
+        S140V6_BASE,
+        600,
+    ),
+    img(
+        LilygoTechoLite,
+        Repeater,
+        "lilygo_techo_lite_repeater",
+        LITE_EPD_GPS,
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        LilygoTechoLite,
+        RoomServer,
+        "lilygo_techo_lite_room_server",
+        &[Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        LilygoTechoLite,
+        Sensor,
+        "lilygo_techo_lite_sensor",
+        &[Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        LilygoTechoLite,
+        Kiss,
+        "lilygo_techo_lite_kiss",
+        &[],
+        S140V6_BASE,
+        240,
+    ),
     // Tool images: the backup and restore server, one per nRF52840 board. Warn-only size gate.
     img(
         Xiao,
@@ -1850,6 +1964,22 @@ pub const IMAGES: [Image; 158] = [
         48,
     ),
     img(
+        ElecrowThinkNodeM1,
+        Maint,
+        "elecrow_thinknode_m1_maint",
+        &[Feature::Qspi],
+        S140V6_BASE,
+        48,
+    ),
+    img(
+        LilygoTechoLite,
+        Maint,
+        "lilygo_techo_lite_maint",
+        &[],
+        S140V6_BASE,
+        48,
+    ),
+    img(
         Techo,
         Maint,
         "lilygo_techo_maint",
@@ -1858,7 +1988,7 @@ pub const IMAGES: [Image; 158] = [
         48,
     ),
     // Tool images: the wipe image, one per nRF52840 board. Warn-only size gate. The XIAO, the
-    // T-Echo, the SenseCAP Solar Node and the Wio Tracker L1 carry the external flash driver (the wipe clears it when its JEDEC id matches).
+    // T-Echo, the SenseCAP Solar Node, the Wio Tracker L1 and the ThinkNode M1 carry the external flash driver (the wipe clears it when its JEDEC id matches).
     img(
         Xiao,
         Wipe,
@@ -1901,6 +2031,22 @@ pub const IMAGES: [Image; 158] = [
         ElecrowThinkNodeM3,
         Wipe,
         "elecrow_thinknode_m3_wipe",
+        &[],
+        S140V6_BASE,
+        48,
+    ),
+    img(
+        ElecrowThinkNodeM1,
+        Wipe,
+        "elecrow_thinknode_m1_wipe",
+        &[Feature::Qspi],
+        S140V6_BASE,
+        48,
+    ),
+    img(
+        LilygoTechoLite,
+        Wipe,
+        "lilygo_techo_lite_wipe",
         &[],
         S140V6_BASE,
         48,
@@ -2583,7 +2729,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (56, 7, 64)
+            (66, 7, 64)
         );
     }
 
@@ -2655,6 +2801,8 @@ mod tests {
                 Board::StationG2 => "station_g2",
                 Board::LilygoTbeamSupreme => "lilygo_tbeam_supreme",
                 Board::ElecrowThinkNodeM3 => "elecrow_thinknode_m3",
+                Board::ElecrowThinkNodeM1 => "elecrow_thinknode_m1",
+                Board::LilygoTechoLite => "lilygo_techo_lite",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
@@ -2805,6 +2953,40 @@ mod tests {
         assert_eq!(board.chip(), Chip::Nrf52840);
         assert!(!board.requires_probe_serial());
         for near in ["thinknode", "thinknode-m3", "M3", "elecrow_thinknode_m3"] {
+            assert_eq!(Board::parse(near), None, "{near}");
+        }
+    }
+
+    /// The ThinkNode M1's rows are the T-Echo's; the T-Echo Lite's have the smaller screen and no
+    /// external flash.
+    #[test]
+    fn thinknode_m1_and_techo_lite_rows_follow_the_techo() {
+        for (board, bin) in [
+            (Board::ElecrowThinkNodeM1, "elecrow_thinknode_m1"),
+            (Board::LilygoTechoLite, "lilygo_techo_lite"),
+        ] {
+            assert_eq!(IMAGES.iter().filter(|i| i.board == board).count(), 7);
+            for t in IMAGES.iter().filter(|i| i.board == Board::Techo) {
+                let i = find(board, t.role).unwrap();
+                assert_eq!(i.bin, t.bin.replace("lilygo_techo", bin));
+                assert_eq!((i.base, i.target_kib), (t.base, t.target_kib), "{bin}");
+                assert_eq!((i.shipped, i.release), (t.shipped, t.release), "{bin}");
+                let mut want: HashSet<Feature> = t.features.iter().copied().collect();
+                if board == Board::LilygoTechoLite {
+                    want.remove(&Feature::Qspi);
+                    if want.contains(&Feature::Epd) {
+                        want.insert(Feature::Epd192x176);
+                    }
+                }
+                let got: HashSet<Feature> = i.features.iter().copied().collect();
+                assert_eq!(got, want, "{}", i.bin);
+            }
+            assert_eq!(board.status(), BoardStatus::Untested);
+            assert_eq!(board.sd_fwid(), Some(0x00B6));
+            assert_eq!(board.chip(), Chip::Nrf52840);
+            assert!(!board.requires_probe_serial());
+        }
+        for near in ["thinknode-m1", "M1", "lite", "techo_lite", "t-echo-lite"] {
             assert_eq!(Board::parse(near), None, "{near}");
         }
     }
@@ -3025,6 +3207,7 @@ mod tests {
                         | Board::Techo
                         | Board::SeeedSensecapSolar
                         | Board::SeeedWioTrackerL1
+                        | Board::ElecrowThinkNodeM1
                 );
             assert_eq!(has, want, "{}", i.bin);
         }
@@ -3211,6 +3394,12 @@ mod tests {
         for i in IMAGES.iter().filter(|i| i.features.contains(&Feature::Epd)) {
             assert!(i.features.contains(&Feature::Display), "{}", i.bin);
         }
+        // The panel size goes with the board: every T-Echo Lite image with a screen has it, and
+        // no other board's.
+        for i in &IMAGES {
+            let lite = i.board == Board::LilygoTechoLite && i.features.contains(&Feature::Epd);
+            assert_eq!(i.features.contains(&Feature::Epd192x176), lite, "{}", i.bin);
+        }
     }
 
     #[test]
@@ -3240,6 +3429,8 @@ mod tests {
             Board::SeeedWioTrackerL1,
             Board::RakWismeshTag,
             Board::ElecrowThinkNodeM3,
+            Board::ElecrowThinkNodeM1,
+            Board::LilygoTechoLite,
         ] {
             let i = find(b, Role::Wipe).unwrap_or_else(|| panic!("{b} has no wipe image"));
             let m = find(b, Role::Maint).unwrap();
@@ -3268,6 +3459,8 @@ mod tests {
             Board::SeeedWioTrackerL1,
             Board::RakWismeshTag,
             Board::ElecrowThinkNodeM3,
+            Board::ElecrowThinkNodeM1,
+            Board::LilygoTechoLite,
         ] {
             let i = find(b, Role::Maint).unwrap_or_else(|| panic!("{b} has no maint image"));
             assert!(!i.shipped && i.chip == Chip::Nrf52840, "{}", i.bin);
@@ -3280,7 +3473,14 @@ mod tests {
     #[test]
     fn size_targets_follow_the_role() {
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
-            let display = matches!(i.board, Board::HeltecT1 | Board::HeltecT096 | Board::Techo);
+            let display = matches!(
+                i.board,
+                Board::HeltecT1
+                    | Board::HeltecT096
+                    | Board::Techo
+                    | Board::ElecrowThinkNodeM1
+                    | Board::LilygoTechoLite
+            );
             let want = match i.role {
                 Role::Companion if display => 600,
                 Role::Companion => 560,
@@ -3357,7 +3557,11 @@ mod tests {
                 }
             };
             let target = match i.bin {
-                "heltec_t1_companion" | "heltec_t096_companion" | "lilygo_techo_companion" => 600,
+                "heltec_t1_companion"
+                | "heltec_t096_companion"
+                | "lilygo_techo_companion"
+                | "elecrow_thinknode_m1_companion"
+                | "lilygo_techo_lite_companion" => 600,
                 _ => target,
             };
             assert_eq!(i.target_kib, target, "{} target", i.bin);
@@ -3408,6 +3612,10 @@ mod tests {
             ("wismesh-tag", Board::RakWismeshTag),
             ("elecrow-thinknode-m3", Board::ElecrowThinkNodeM3),
             ("m3", Board::ElecrowThinkNodeM3),
+            ("elecrow-thinknode-m1", Board::ElecrowThinkNodeM1),
+            ("m1", Board::ElecrowThinkNodeM1),
+            ("lilygo-techo-lite", Board::LilygoTechoLite),
+            ("techo-lite", Board::LilygoTechoLite),
             ("station-g2", Board::StationG2),
             ("g2", Board::StationG2),
             ("lilygo-tbeam-supreme", Board::LilygoTbeamSupreme),
@@ -3604,6 +3812,8 @@ mod tests {
             Board::SeeedWioTrackerL1,
             Board::RakWismeshTag,
             Board::ElecrowThinkNodeM3,
+            Board::ElecrowThinkNodeM1,
+            Board::LilygoTechoLite,
         ] {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }

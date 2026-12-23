@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the twenty-three boards with their windows and backup files", () => {
+test("boards: the twenty-five boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 23);
+  assert.equal(list.length, 25);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -142,6 +142,21 @@ test("boards: the twenty-three boards with their windows and backup files", () =
   assert.equal(m3.ext, null);
   assert.deepEqual(m3.backupFiles, m3Like.backupFiles);
   assert.equal(m3.status, "untested");
+  // The ThinkNode M1 has the T-Echo's windows, external flash and backup files, the T-Echo Lite the T1's.
+  for (const [name, alias, sibling] of [
+    ["elecrow-thinknode-m1", "m1", "lilygo-techo"],
+    ["lilygo-techo-lite", "techo-lite", "heltec-t1"],
+  ]) {
+    const like = list.find((b) => b.name === sibling);
+    const b = list.find((b) => b.name === name);
+    assert.equal(b.alias, alias);
+    assert.equal(b.chip, "nRF52840");
+    assert.deepEqual(b.app, like.app);
+    assert.deepEqual(b.data, like.data);
+    assert.deepEqual(b.ext, like.ext);
+    assert.deepEqual(b.backupFiles, like.backupFiles);
+    assert.equal(b.status, "untested");
+  }
   const s3 = list.find((b) => b.name === "xiao-esp32s3");
   assert.equal(s3.chip, "ESP32-S3");
   assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");
@@ -189,6 +204,13 @@ test("boards: every board has a page", () => {
   assert.deepEqual(by("elecrow-thinknode-m3").hints.reset, null);
   assert.equal(by("elecrow-thinknode-m3").hints.stockDrive, "ELECROWBOOT");
   assert.equal(by("heltec-t1").hints.unknownIdNote, null);
+  const m1 = by("elecrow-thinknode-m1").hints;
+  assert.deepEqual([m1.bleName, m1.drive, m1.stockDrive], ["TNM1_DFU", "ThinkNodeM1", "ELECROWBOOT"]);
+  assert.match(m1.unknownIdNote, /ThinkNode M1/);
+  const lite = by("lilygo-techo-lite");
+  assert.deepEqual([lite.hints.bleName, lite.hints.drive, lite.hints.stockDrive], ["AdaDFU", "NRF52BOOT", null]);
+  assert.deepEqual(lite.ports.bootloader, [{ vid: 0x239a, pid: 0x00da }]);
+  assert.equal(lite.otafixTested, false);
 });
 
 test("sharedBootloaderWarning: a text or null, hostile input throws", () => {
@@ -696,6 +718,37 @@ test("checkBootInfo keeps the ThinkNode ids apart", () => {
     const other = info(`ELECROW ThinkNodeM${n}`, `nRF52840-ThinkNodeM${n}-v1`);
     throwsCode(() => em.checkBootInfo("elecrow-thinknode-m3", other), "E_BOOT_OTHER_BOARD");
   }
+  const m1 = info("ELECROW ThinkNodeM1", "nRF52840-ThinkNodeM1-v1");
+  assert.equal(em.checkBootInfo("elecrow-thinknode-m1", m1), "match");
+  assert.equal(em.checkBootInfo("elecrow-thinknode-m1", info("?", "Mystery")), "unknown");
+  for (const board of ["lilygo-techo", "rak4631"]) {
+    throwsCode(() => em.checkBootInfo(board, m1), "E_BOOT_OTHER_BOARD");
+  }
+  const m6 = info("ELECROW ThinkNodeM6", "nRF52840-ThinkNodeM6-v1");
+  for (const other of [m3, m6]) {
+    throwsCode(() => em.checkBootInfo("elecrow-thinknode-m1", other), "E_BOOT_OTHER_BOARD");
+  }
+});
+
+test("checkBootInfo keeps the T-Echo and the T-Echo Lite apart", () => {
+  const info = (model, boardId) => ({ version: "UF2 Bootloader 0.6.1", model, boardId });
+  const lite = info("Lilygo", "T-Echo-Lite-nRF52840");
+  assert.equal(em.checkBootInfo("lilygo-techo-lite", lite), "match");
+  for (const board of ["lilygo-techo", "elecrow-thinknode-m1", "xiao-nrf52840"]) {
+    throwsCode(() => em.checkBootInfo(board, lite), "E_BOOT_OTHER_BOARD");
+  }
+  for (const id of ["nRF52840-TEcho-v1", "LilyGo-T-Echo-v1"]) {
+    const techo = info("LilyGo T-Echo", id);
+    assert.equal(em.checkBootInfo("lilygo-techo", techo), "match");
+    throwsCode(() => em.checkBootInfo("lilygo-techo-lite", techo), "E_BOOT_OTHER_BOARD");
+  }
+});
+
+test("the T-Echo Lite takes no OTAFIX build, the T-Echo's included", () => {
+  const { pinned } = LOCK.find((e) => e.board === "lilygo-techo");
+  const lite = "UF2 Bootloader 0.6.1\nModel: Lilygo\nBoard-ID: T-Echo-Lite-nRF52840\nSoftDevice: S140 version 6.1.1\n";
+  throwsCode(() => em.otafixCheck("lilygo-techo-lite", lite, JSON.stringify(pinned)), "E_OTAFIX_BOARD");
+  assert.equal(LOCK.some((e) => e.board === "lilygo-techo-lite"), false);
 });
 
 test("parseBootInfo and checkBootInfo", () => {

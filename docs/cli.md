@@ -412,7 +412,7 @@ writes no log file)**
 
 ## GPS
 
-On boards with a GPS (Heltec T1, Heltec T096, LilyGo T-Echo). Without one: `Error, gps provider not found` and
+On boards with a GPS (Heltec T1, Heltec T096, LilyGo T-Echo, ThinkNode M1 V1.0, T-Echo Lite with the GPS module). Without one: `Error, gps provider not found` and
 similar. The replies are MeshCore 1.19's, and the GPS guard's are ZephCore 1.18.3's. **(EM: the
 GPS guard is on by default, where ZephCore's release builds leave it out; see
 [differences.md](differences.md#gps-guard-zephcore-1183), also for what the receiver driver
@@ -438,7 +438,7 @@ approximates)**
 | `gps advert [none\|share\|prefs]`, `get advert.loc`, `set advert.loc <none\|share\|prefs>` | What position adverts carry. `OK`, `Error, invalid policy` |
 | `gps diag`, `get gps diag`, `set gps diag <0\|1\|on\|off>` | Receiver diagnostics. `set` is not saved |
 | `get gps duty`, `set gps duty <sec\|default>` | Seconds between fixes. 0 is always on; 10 to 604800 otherwise |
-| `get gps standby`, `set gps standby <sec\|default>` | Duty intervals up to this keep the module's state; longer ones power it off. Default 3600 **(EM: standby is always a full rail power-off on the T1 and T-Echo; the Wio Tracker L1 and ThinkNode M3 have no GPS power switch that is used and only enter standby)** |
+| `get gps standby`, `set gps standby <sec\|default>` | Duty intervals up to this keep the module's state; longer ones power it off. Default 3600 **(EM: standby is always a full rail power-off on the T1, T-Echo and T-Echo Lite; the ThinkNode M1 only has a standby line, and its receiver may ignore it; the Wio Tracker L1 and ThinkNode M3 have no GPS power switch that is used and only enter standby)** |
 | `sensor list [<n>]`, `sensor get <key>`, `sensor set <key> <value>` | Custom sensor settings. The one setting is `gps` |
 
 ## LEDs, buzzer and display
@@ -449,8 +449,8 @@ approximates)**
 | `get leds.radio`, `set leds.radio <tx\|rx\|all\|off>` | Radio activity LED. Adds `(no radio LED on this board)` where it does not exist |
 | `get leds.hb`, `set leds.hb <all\|hb\|unread\|off>` | Heartbeat LED. Adds `(no heartbeat LED on this board)` |
 | `get leds.brightness`, `set leds.brightness <0-100>` | Percent; `%` accepted |
-| `get buzzer`, `set buzzer <on\|off>` | On boards with a buzzer. Companion (MeshCore 1.19): `> on`, `> off`; `OK`, `Error: state must be on or off` |
-| `get buzzer mode`, `set buzzer <0\|1\|2\|3\|vibrate\|sound\|default>` | **(EM)** Four modes: 0 silent, 1 sound and vibration, 2 vibration, 3 sound; `> <n> (<name>)`. Modes 2 and 3 need a vibration motor; the T1 has none: `Error: no vibration motor on this board - use 0 or 1` |
+| `get buzzer`, `set buzzer <on\|off>` | On boards with a buzzer (Heltec T1, ThinkNode M1). Companion (MeshCore 1.19): `> on`, `> off`; `OK`, `Error: state must be on or off` |
+| `get buzzer mode`, `set buzzer <0\|1\|2\|3\|vibrate\|sound\|default>` | **(EM)** Four modes: 0 silent, 1 sound and vibration, 2 vibration, 3 sound; `> <n> (<name>)`. Modes 2 and 3 need a vibration motor; the T1 and the ThinkNode M1 have none: `Error: no vibration motor on this board - use 0 or 1` |
 | `get ble.name`, `set ble.name [<name>]` | Companion. The Bluetooth name: `> <name>`, or `> MeshCore-<node name>` when none is set. `set` replies `> BLE name is now <name> (reboot to apply)`; with no name `> BLE name reset to MeshCore-<node name> (reboot to apply)`; `Error, bad chars` for `[ ] \\ : , ? *`. Advertised as set, with no prefix |
 | `get display.rotate`, `set display.rotate <0\|1>` | Panel rotation, applied live. `Error: no display` and `Error: this panel cannot rotate` where it does not apply |
 | `get input.rotate`, `set input.rotate <0\|1>` | Swap button/joystick axes |
@@ -723,11 +723,13 @@ shows it.
 |---|---|---|---|
 | Heltec T1 | Three 2700 Hz beeps every 2 s, **even when the buzzer is muted** | Strobes 150 ms on, 350 ms off | Full-screen "FIND ME" with the seconds left, backlight held on |
 | LilyGo T-Echo | None | Strobes | "FIND ME" overlay, drawn once and cleared at the end, front light on |
+| Elecrow ThinkNode M1 | As the T1, on its passive buzzer | Strobes | As the T-Echo |
+| LilyGo T-Echo Lite | None | Strobes | As the T-Echo, but no front light |
 | Other nRF and ESP32-S3 companions | None | Strobes, on the board's heartbeat LED | None |
 
 - The LED strobe replaces the heartbeat and the message flash, and **shows even with LEDs off**
   (`set leds off`). On a board where one LED also shows transmit, a transmit still lights it.
-- On the T1 and T-Echo, any button press stops the alert, and the press does nothing else.
+- On the boards with a screen, any button press stops the alert, and the press does nothing else.
 - The alert also ends when its time is up, on `find me stop`, and on reboot, power-off or a flat
   battery (as soon as the node decides to power off).
 

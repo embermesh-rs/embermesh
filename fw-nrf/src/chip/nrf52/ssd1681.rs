@@ -1,5 +1,7 @@
-//! A small write-only SSD1681 e-paper driver (4-wire SPI, 200x200, black and white) for the
-//! LilyGo T-Echo's 1.54" panel, over `embedded-hal-async` SPI and `embedded-hal` GPIO.
+//! A small write-only SSD1681 e-paper driver (4-wire SPI, black and white) for the 1.54" 200x200
+//! panel of the LilyGo T-Echo and the ThinkNode M1 and the 1.22" 192x176 one of the T-Echo Lite
+//! (feature `epd-192x176`), over `embedded-hal-async` SPI and `embedded-hal` GPIO. The size is
+//! the frame buffer's, [`WIDTH`] by [`HEIGHT`]; a smaller glass uses the first sources and gates.
 //!
 //! The panel is driven the way ZephCore's Zephyr `ssd16xx` driver and GxEPD2's `GxEPD2_154_D67`
 //! do: waveforms come from the controller's OTP (no LUT is loaded), the internal temperature
@@ -27,7 +29,8 @@
 //! The frame buffer is the UI's 1 bit per pixel [`FrameBuf`] (a set bit is ink). The controller's
 //! RAM is the other way round (1 is white), and the T-Echo's glass is mounted a quarter turn from the UI's orientation
 //! (ZephCore's devicetree `rotation = <180>` on the panel's native orientation), so each row is
-//! inverted and, when `turned` is set, taken from a column of the buffer on the way out.
+//! inverted and, when `turned` is set, taken from a column of the buffer on the way out. Only a
+//! square buffer can be turned; on another size `turned` does nothing.
 
 use embassy_futures::select::{Either, select};
 use embassy_time::Timer;
@@ -85,6 +88,8 @@ const BORDER_PARTIAL: u8 = 0x80;
 /// How long the controller may stay busy after a command, milliseconds (a full refresh is about
 /// 1.5 s; more means the panel or the wiring is dead).
 const BUSY_TIMEOUT_MS: u64 = 5000;
+/// The frame buffer can be sent a quarter turned.
+const SQUARE: bool = WIDTH == HEIGHT;
 /// Rows of the picture sent per SPI transfer.
 const ROWS_PER_WRITE: usize = 8;
 
@@ -145,7 +150,8 @@ impl<S: SpiBus, O: OutputPin, B: Wait> Ssd1681<S, O, B> {
         self.command(SWRESET, &[]).await?;
         Timer::after_millis(10).await;
         self.wait_idle().await?;
-        // 200 gate lines; scan order as reset.
+        // The last gate line; scan order as reset. For the 192x176 glass this is the 0x00AF its
+        // datasheet (GDEM0122T61) gives.
         self.command(DRIVER_OUTPUT, &[(HEIGHT - 1) as u8, 0x00, 0x00])
             .await?;
         // X and Y both increment, X first.
@@ -196,7 +202,7 @@ impl<S: SpiBus, O: OutputPin, B: Wait> Ssd1681<S, O, B> {
                     let mut b = 0u8;
                     for bit in 0..8 {
                         let x = j * 8 + bit;
-                        let ink = if self.turned {
+                        let ink = if SQUARE && self.turned {
                             // The glass is a quarter turn from the buffer: RAM row `y` is the
                             // buffer's column `HEIGHT - 1 - y`, read top to bottom.
                             fb.pixel(HEIGHT - 1 - y, x)
@@ -252,7 +258,7 @@ impl<S: SpiBus, O: OutputPin, B: Wait> Ssd1681<S, O, B> {
         if plan.reset {
             self.wake().await?;
         }
-        // Sources S0..S199 (bit 7 of the second byte clear: 200 columns). A full refresh ignores
+        // Sources from S0 (bit 7 of the second byte clear), on both glasses. A full refresh ignores
         // the second RAM plane (bypassed as 0, GxEPD2's 0x40); a partial one compares with it.
         self.command(UPDATE_CTRL1, &[if full { 0x40 } else { 0x00 }, 0x00])
             .await?;
@@ -342,6 +348,6 @@ impl<S: SpiBus, O: OutputPin, B: Wait> Ssd1681<S, O, B> {
 
 // The window commands send the last byte column and row as one byte each.
 const _: () = assert!(
-    WIDTH == 200 && HEIGHT == 200,
-    "the SSD1681 driver is for 200x200"
+    WIDTH <= 200 && WIDTH.is_multiple_of(8) && HEIGHT <= 200,
+    "the SSD1681 drives at most 200x200, in whole bytes per row"
 );

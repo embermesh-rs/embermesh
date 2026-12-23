@@ -143,6 +143,22 @@ const THINKNODE_M3: Layout = Layout {
     implemented: true,
 };
 
+/// The Elecrow ThinkNode M1: the T-Echo's layout, external flash and all.
+const THINKNODE_M1: Layout = Layout {
+    board: Board::ElecrowThinkNodeM1,
+    chip: NRF52840,
+    files: em_backup::layout::THINKNODE_M1_FILES,
+    implemented: true,
+};
+
+/// The LilyGo T-Echo Lite: the T1's layout (S140 v6 base 0x26000; its QSPI flash is not used).
+const TECHO_LITE: Layout = Layout {
+    board: Board::LilygoTechoLite,
+    chip: NRF52840,
+    files: em_backup::layout::TECHO_LITE_FILES,
+    implemented: true,
+};
+
 /// The XIAO ESP32-S3 (8 MB flash). The bond store and `/lfs` sit where ZephCore keeps its
 /// settings partition and `/lfs`, so an in-place upgrade keeps `/lfs`.
 pub const XIAO_S3: Layout = Layout {
@@ -241,6 +257,8 @@ pub const fn layout(board: Board) -> &'static Layout {
         Board::SeeedWioTrackerL1 => &WIO_TRACKER_L1,
         Board::RakWismeshTag => &WISMESH_TAG,
         Board::ElecrowThinkNodeM3 => &THINKNODE_M3,
+        Board::ElecrowThinkNodeM1 => &THINKNODE_M1,
+        Board::LilygoTechoLite => &TECHO_LITE,
         Board::SeeedT1000e => &T1000E,
         Board::LilygoTbeam1w => &LILYGO_TBEAM_1W,
         Board::StationG2 => &STATION_G2,
@@ -354,6 +372,8 @@ mod tests {
             Board::Rak4631,
             Board::HeltecT096,
             Board::Techo,
+            Board::ElecrowThinkNodeM1,
+            Board::LilygoTechoLite,
         ] {
             let l = layout(board);
             assert!(l.implemented, "{board}");
@@ -372,7 +392,11 @@ mod tests {
             assert_eq!((lfs.addr, lfs.size), (0xD4000, Some(0x20000)));
             assert_eq!(lfs.addr + lfs.size.unwrap(), 0xF4000, "bootloader start");
             let ext = l.file("ext.bin").map(|e| e.size);
-            let want = matches!(board, Board::Xiao | Board::Techo).then_some(Some(0x20_0000));
+            let want = matches!(
+                board,
+                Board::Xiao | Board::Techo | Board::ElecrowThinkNodeM1
+            )
+            .then_some(Some(0x20_0000));
             assert_eq!(ext, want, "{board}");
             assert_eq!(l.file("stock.uf2").unwrap().size, None);
             assert_eq!(l.chip, "nRF52840");

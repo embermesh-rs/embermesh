@@ -142,6 +142,7 @@ impl BoardDef for Rak3401OneWatt {
             busy,
             dio1,
             rx_en: None,
+            tx_en: None,
             lna_bypass: None,
         };
         let battery = BatteryHw {

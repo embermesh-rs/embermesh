@@ -627,7 +627,7 @@ for rule: the commands and replies are in the [CLI reference](cli.md#gps), check
 against ZephCore built with the guard. Stock MeshCore has nothing like it.
 
 - **On by default, on every image with a GPS** (Heltec T1 and T096, LilyGo T-Echo and T-Deck,
-  SenseCAP Solar P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3, Seeed T1000-E). ZephCore's release builds leave the guard out
+  SenseCAP Solar P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3 and M1, T-Echo Lite, Seeed T1000-E). ZephCore's release builds leave the guard out
   (`CONFIG_ZEPHCORE_GPS_GUARD` is off), so on ZephCore the commands answer `Unknown command` and
   every fix is taken as it comes. `gps guard off` turns it off here. On an image without a GPS the
   commands answer `Unknown command`, as on ZephCore; with a GPS that did not answer at boot,
@@ -1571,6 +1571,38 @@ differences:
   - **No RX duty cycle.** The LR1110 driver has none, so the receiver stays on.
   - **LR1110 firmware.** Below `0x0303` the radio cannot use the MeshCore sync word. EmberMesh does
     not update it.
+- **Elecrow ThinkNode M1** (nRF52840, SX1262, 200x200 e-paper, GPS, buzzer, 2 MB flash): untested
+  on hardware, released and marked Untested. Board name `elecrow-thinknode-m1` (alias `m1`); all
+  five roles. It behaves as the LilyGo T-Echo below. Other differences from ZephCore and MeshCore:
+  - **Buttons.** The page button (P1.10) is the T-Echo's user button: one tap is the next page,
+    more taps and holds act as on the T-Echo. The function button (P1.07) is the light key, as the
+    T-Echo's touch pad, and wakes the board from power-off. In ZephCore the function button is
+    "enter" and two taps on the page button go back.
+  - **GPS on hardware V1.0 only.** V2.0 has another receiver (an AG3352) whose reset works the
+    other way round, so it stays in reset and the node runs without a GPS. The GPS switch is not
+    read.
+  - **GPS off.** Off and between fixes the receiver gets its standby line (P1.02). ZephCore also
+    holds it in reset (P1.05 low) then, because the receiver may ignore standby. EmberMesh leaves
+    P1.05 high, so the GPS may keep drawing current while it is off, and in power-off.
+  - **Buzzer.** The T1's melodies and find-me alarm on P0.06. The Buzzer page is there.
+  - **TCXO 1.8 V**, as in ZephCore and MeshCore; Meshtastic uses 3.3 V.
+  - **Clock chip and sensors.** The PCF8563 is not read, and no I2C sensors are probed.
+- **LilyGo T-Echo Lite** (nRF52840, SX1262, 192x176 e-paper, optional GPS module): untested on
+  hardware, released and marked Untested. Board name `lilygo-techo-lite` (alias `techo-lite`); all
+  five roles. ZephCore does not have this board. The screen follows the T-Echo's rules below, but
+  for these points. Differences from MeshCore:
+  - **Partial refresh.** LilyGo's README says the panel has no fast refresh and advises full ones
+    only. EmberMesh uses partial refreshes, as MeshCore and Meshtastic do and the panel's
+    datasheet allows, with a full one after 16.
+  - **One button.** One tap is the next page, two the previous one, three toggle the LEDs, as on
+    the Heltec T096. There is no front light: a press only keeps the screen's controller awake for
+    10 s, so page turns stay partial refreshes.
+  - **GPS.** For the plug-in L76K module. Off and between fixes its supply is cut.
+  - **Flash not used.** Contacts and channels are in the chip's own flash.
+  - **Power-off** cuts the 3.3 V supply of the radio, the screen and the flash, as MeshCore does,
+    after it drives the pins into them low.
+  - **TCXO 3.0 V**, as in MeshCore and LilyGo's examples; Meshtastic uses 1.8 V.
+  - **I2C** is not used.
 - **Heltec T1**: wake from power-off with the bottom button (ZephCore's top button is read by the
   bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen
   only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode. A first long press on the Advert page sends zero-hop, and a second
@@ -1584,7 +1616,7 @@ differences:
   (1 s) on the pad toggles "light on incoming message" (off by default, shown as "Msg light:
   on/off", kept across reboots; while on, `prefs.json` has `zc.msg_lt:1`, which stock ZephCore ignores (it keeps your other settings, and the toggle is off after a downgrade). Messages still redraw the screen either way. Wake from power-off by touching the pad,
   pressing reset or plugging in USB. No buzzer page. GPS standby is a full power-off.
-- **Battery readout on USB (T1 and T-Echo)**: while USB power is present the screen shows "USB" in place of the battery percentage and voltage, because the battery sense then reads the charger rail. The CLI and the companion protocol report the measured value as before. No board exposes a charge-status pin, so there is no "Charging".
+- **Battery readout on USB (T1, T-Echo, ThinkNode M1, T-Echo Lite)**: while USB power is present the screen shows "USB" in place of the battery percentage and voltage, because the battery sense then reads the charger rail. The CLI and the companion protocol report the measured value as before. No board exposes a charge-status pin, so there is no "Charging".
 - **XIAO nRF54L15**: flashed over SWD, no UF2. Uses all 256 KiB of RAM. The bond store is a raw
   area at `0x14A000`; ZephCore's `/lfs/settings` is left alone. Boot after `reboot`, a panic or a
   probe reset is about 3 s slower. Release companions use BLE only; the cable companion is in
@@ -1762,12 +1794,12 @@ differences:
 
 ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
 and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
-`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, Heltec T114, RAK3401, RAK4631, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag, ThinkNode M3, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3,
+`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, Heltec T114, RAK3401, RAK4631, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag, ThinkNode M3, ThinkNode M1, LilyGo T-Echo, LilyGo T-Echo Lite, XIAO nRF54L15, XIAO ESP32-S3,
 RAK3112, the Heltec WiFi LoRa 32 V3, V4 and V4-R8, the LilyGo T-Beam 1W, the B&Q Station G2 and the
 LilyGo T-Beam Supreme. How they differ from a plain flash:
 
 - **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
-  (XIAO nRF52840, SenseCAP Solar Node P1, Wio Tracker L1, T-Echo) the contacts, read twice and checked with SHA-256.
+  (XIAO nRF52840, SenseCAP Solar Node P1, Wio Tracker L1, T-Echo, ThinkNode M1) the contacts, read twice and checked with SHA-256.
 - **They can put the data back.** On the nRF52840 boards the UF2 bootloader only accepts writes
   below `0xEA000`, so a UF2 cannot restore data. The tools flash a small `maint` image that writes
   it over USB, then put an app back.
@@ -1954,7 +1986,7 @@ you move a node.
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E and the Elecrow ThinkNode M3 (untested; see [Boards](#boards)) |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag and ThinkNode M3 (the last five not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, LilyGo T-Beam 1W, B&Q Station G2 and LilyGo T-Beam Supreme | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3, ThinkNode M1 and LilyGo T-Echo Lite (the last seven not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, LilyGo T-Beam 1W, B&Q Station G2 and LilyGo T-Beam Supreme | Not supported |
 | Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
 

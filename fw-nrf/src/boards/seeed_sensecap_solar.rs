@@ -230,6 +230,7 @@ impl BoardDef for SeeedSensecapSolar {
             dio1: p.P0_03.into(),
             // Driven low above; the radio driver raises it while receiving.
             rx_en: Some(p.P0_05.into()),
+            tx_en: None,
             lna_bypass: None,
         };
         let battery = BatteryHw {

@@ -149,6 +149,9 @@ impl Sim {
             Board::SeeedWioTrackerL1 => ("Seeed TRACKER L1", "TRACKER L1"),
             Board::RakWismeshTag => ("WisMesh Tag", "WisMesh-Tag"),
             Board::ElecrowThinkNodeM3 => ("ELECROW ThinkNode-M3", "nRF52840-ThinkNode-M3-v1"),
+            Board::ElecrowThinkNodeM1 => ("ELECROW ThinkNodeM1", "nRF52840-ThinkNodeM1-v1"),
+            // The stock bootloader, from a user's INFO_UF2.TXT.
+            Board::LilygoTechoLite => ("Lilygo", "T-Echo-Lite-nRF52840"),
             Board::Xiao54
             | Board::Xiao54Lr2021
             | Board::XiaoEsp32s3

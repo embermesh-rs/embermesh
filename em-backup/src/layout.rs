@@ -147,6 +147,11 @@ pub const TECHO_FILES: &[FileSpec] = &[
     spec("ext.bin", Space::Qspi, 0, EXT_LEN),
     stock("stock.uf2"),
 ];
+/// Files of the Elecrow ThinkNode M1: the T-Echo's, external flash and all (S140 v6 base 0x26000,
+/// the same 2 MB flash on the same pins).
+pub const THINKNODE_M1_FILES: &[FileSpec] = TECHO_FILES;
+/// Files of the LilyGo T-Echo Lite: the T1's (S140 v6 base 0x26000; its QSPI flash is not used).
+pub const TECHO_LITE_FILES: &[FileSpec] = T1_FILES;
 /// Files of the XIAO ESP32-S3 (8 MB flash). The bond store and `/lfs` sit where ZephCore keeps
 /// its settings partition and `/lfs`.
 pub const XIAO_S3_FILES: &[FileSpec] = &[
@@ -184,7 +189,7 @@ pub const STATION_G2_FILES: &[FileSpec] = RAK3112_FILES;
 pub const LILYGO_TBEAM_SUPREME_FILES: &[FileSpec] = HELTEC_V3_FILES;
 
 /// Every board, in the order of `xtask`'s `Board::ALL`.
-pub static LAYOUTS: [Layout; 23] = [
+pub static LAYOUTS: [Layout; 25] = [
     Layout {
         board: "xiao-nrf52840",
         chip: NRF52840,
@@ -300,6 +305,16 @@ pub static LAYOUTS: [Layout; 23] = [
         chip: NRF52840,
         files: THINKNODE_M3_FILES,
     },
+    Layout {
+        board: "elecrow-thinknode-m1",
+        chip: NRF52840,
+        files: THINKNODE_M1_FILES,
+    },
+    Layout {
+        board: "lilygo-techo-lite",
+        chip: NRF52840,
+        files: TECHO_LITE_FILES,
+    },
 ];
 
 /// The layout of the board called `name`, if there is one.
@@ -390,6 +405,21 @@ mod tests {
         );
         assert_eq!(app_window("elecrow-thinknode-m3").unwrap().addr, 0x26000);
         assert!(layout("m3").is_none());
+        // The ThinkNode M1 has the T-Echo's layout with its external flash, the T-Echo Lite the
+        // T1's without one.
+        let m1 = layout("elecrow-thinknode-m1").unwrap();
+        assert_eq!(m1.files, layout("lilygo-techo").unwrap().files);
+        assert!(m1.file("ext.bin").is_some());
+        let lite = layout("lilygo-techo-lite").unwrap();
+        assert_eq!(lite.files, layout("heltec-t1").unwrap().files);
+        assert!(lite.file("ext.bin").is_none());
+        for b in [m1, lite] {
+            assert_eq!(
+                (b.chip, app_window(b.board).unwrap().addr),
+                (NRF52840, 0x26000)
+            );
+        }
+        assert!(layout("m1").is_none() && layout("techo-lite").is_none());
         // The Heltec V3 has its own windows (ZephCore's V3 map), the V4 and V4-R8 the RAK3112's
         // partition table.
         let v3 = layout("heltec-v3").unwrap();
