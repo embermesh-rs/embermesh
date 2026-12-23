@@ -100,6 +100,8 @@ fn emit(ev: InputEvent) {
 }
 
 /// Puts an input in the queue, if there is room.
+// Inlined, so that images without apps stay as they were.
+#[inline(always)]
 pub(super) fn queue(ev: InputEvent) -> bool {
     let ok = INPUT.try_send(ev).is_ok();
     #[cfg(feature = "lua-apps")]
