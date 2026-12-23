@@ -192,8 +192,8 @@ When the user is not asked, `send.ask` returns nil and a word, and `done` is not
 
 | Word | Why |
 |---|---|
-| `"wait"` | Less than 5 seconds since `"cancelled"`, `"timeout"` or `"not found"` |
-| `"off"` | Three times in a row `"cancelled"` or `"timeout"`: not until the app is opened again. Or the radio cannot send now |
+| `"wait"` | Less than 5 seconds since `"cancelled"`, `"timeout"`, `"not found"`, or a `"failed"` because the receiver changed |
+| `"off"` | Three times in a row `"cancelled"`, `"timeout"`, or `"failed"` because the receiver changed: not until the app is opened again. Or the radio cannot send now |
 | `"busy"` | The last request has no answer yet. `done` is the place to ask again |
 | `"text"` | The device cannot show the text exactly as it is: it is empty, starts or ends with a space or a line break, has two spaces in a row or one beside a line break, or a character the font does not have, such as most emoji |
 | `"too big"` | More than 160 bytes, in a channel less the length of the node's name and 2, or more than 5 lines on the page |
