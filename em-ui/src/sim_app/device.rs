@@ -34,6 +34,8 @@ use crate::sim_shelf::Folder;
 const START_MS: u64 = 10_000;
 /// Between two steps.
 const STEP_MS: u64 = 100;
+/// The one card there is.
+const CARD: [u8; 16] = [1; 16];
 /// How long the device takes to refuse a picture while the screen is dark.
 const DARK_MS: u64 = 20;
 
@@ -216,7 +218,7 @@ impl Device {
             }
             Step::CardIn => {
                 self.card_in = true;
-                self.api.card_back();
+                self.api.card_back(CARD);
             }
         }
     }
@@ -339,14 +341,15 @@ impl Serve for Device {
             match (self.api).serve(op, request, reply, &self.node, &mut self.app_ui, now) {
                 Served::Done(a) => break a,
                 Served::Again { at_ms } => self.pass_until(at_ms),
+                Served::Drop => self.stop.set(),
                 Served::Read(r) => {
                     // The card is slow, or too slow.
                     self.pass_until(now + self.card_ms.min(ASSET_WAIT_MS));
                     if self.stop.is_set() {
                         self.api.end();
                     }
-                    if let Some(a) = self.api.overdue(self.now) {
-                        break a;
+                    if let Some(late) = self.api.overdue(self.now) {
+                        break late.answer;
                     }
                     let bytes = if self.card_in {
                         self.card.asset(&r)
@@ -450,7 +453,7 @@ pub fn play(card: Card, steps: Vec<Step>, how: Play) -> Result<Played, String> {
         ui,
         node,
         app_ui: AppUi::new(&name, fullscreen),
-        api: AppApi::new(1, id, perms, DataState::loaded(saved)),
+        api: AppApi::new(id, perms, DataState::loaded(saved), CARD),
         card,
         card_in: true,
         card_ms: how.card_ms,

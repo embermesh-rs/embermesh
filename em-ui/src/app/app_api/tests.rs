@@ -14,6 +14,7 @@ use crate::model::Battery;
 use crate::sim::FakeNode;
 
 const T: u64 = 100_000;
+const CARD: [u8; 16] = [7; 16];
 
 const ALL: Perms = Perms::FULLSCREEN
     .with(Perms::CONTACTS)
@@ -51,7 +52,7 @@ struct Bench {
 impl Bench {
     fn with(perms: Perms, data: DataState) -> Self {
         Self {
-            api: AppApi::new(1, AppId::new(b"TEST").expect("an id"), perms, data),
+            api: AppApi::new(AppId::new(b"TEST").expect("an id"), perms, data, CARD),
             ui: AppUi::new("Test", false),
             node: FakeNode::sample(),
             reply: vec![0xEE; REPLY_MAX],
@@ -85,7 +86,7 @@ impl Bench {
                     assert!(at_ms > self.now && at_ms - self.now <= SET_WAIT_MAX_MS);
                     self.now = at_ms;
                 }
-                Served::Read(r) => panic!("a read: {r:?}"),
+                other => panic!("not answered: {other:?}"),
             }
         }
     }
@@ -226,6 +227,7 @@ fn pages_and_dialogs_reach_the_widgets() {
     .concat();
     assert_eq!(b.raw(call::UI_DIALOG, &dialog), done);
     assert!(b.ui.has_dialog());
+    b.now += 1000;
     // Refused: what is shown stays.
     let bad = Served::Done(Answer::without_reply(Status::BadArgument));
     assert_eq!(b.raw(call::UI_PAGE, &dialog), bad);
@@ -315,7 +317,7 @@ fn damaged_data_and_a_card_that_could_not_say_answer_for_the_whole_run() {
         assert_eq!(b.set(b"a", b"1"), status);
         assert_eq!(b.call(call::STORE_KEYS, &[]), no(status));
         assert_eq!(b.call(call::STORE_SAVED, &[]), no(status));
-        b.api.card_back();
+        b.api.card_back(CARD);
         assert_eq!(b.set(b"a", b"1"), status);
         assert_eq!(b.api.next_due(T), None);
         b.api.end();
@@ -341,7 +343,7 @@ fn an_app_that_stores_without_pause_gets_a_share_of_the_time() {
             at_once += 1;
         }
     }
-    assert_eq!(at_once, 4, "a burst");
+    assert_eq!(at_once, 3, "a burst");
     // 60 KiB of table, 4 of request and 4 at least: 70 ms each.
     assert!((143..=150).contains(&sets), "{sets}");
 
@@ -474,8 +476,11 @@ fn late_answers_are_dropped() {
     let r = b.read(&ask);
     assert_eq!(b.api.next_due(T), Some(T + ASSET_WAIT_MS));
     assert_eq!(b.api.overdue(T + ASSET_WAIT_MS - 1), None);
-    let busy = Some(Answer::without_reply(Status::Busy));
-    assert_eq!(b.api.overdue(T + ASSET_WAIT_MS), busy);
+    let busy = Overdue {
+        answer: Answer::without_reply(Status::Busy),
+        cancel: r.ticket,
+    };
+    assert_eq!(b.api.overdue(T + ASSET_WAIT_MS), Some(busy));
     assert_eq!(b.api.overdue(T + ASSET_WAIT_MS), None, "once");
     late(&mut b, r.ticket);
     // For an older read, while the next one is open.
@@ -495,9 +500,15 @@ fn late_answers_are_dropped() {
     b.api.end();
     late(&mut b, r.ticket);
     assert_eq!(b.api.overdue(u64::MAX), None);
-    assert_eq!(b.get(b"a"), no(Status::Off), "nothing asks any more");
+    for op in OPS {
+        assert_eq!(
+            b.raw(op, &array(&[])),
+            Served::Drop,
+            "no answer to a dead call"
+        );
+    }
     let app = AppId::new(b"TEST").expect("an id");
-    b.api = AppApi::new(2, app, Perms::NONE, DataState::loaded(None));
+    b.api = AppApi::new(app, Perms::NONE, DataState::loaded(None), CARD);
     let second = b.read(&ask);
     late(&mut b, r.ticket);
     assert!(
@@ -691,7 +702,7 @@ fn random_requests_never_panic_and_every_reply_is_a_value() {
                 good += 1;
                 assert!((1..=ASSET_READ_MAX).contains(&r.len));
             }
-            Served::Again { .. } => panic!("there was time"),
+            Served::Again { .. } | Served::Drop => panic!("there was time"),
         }
     }
     assert!(good > 1_000, "{good}");
@@ -737,7 +748,8 @@ fn there_is_one_save_at_a_time() {
     b.now = T + SAVE_QUIET_MS + 100;
     b.set(b"k", b"2");
     assert_eq!(b.api.take_save(b.now + SAVE_LATEST_MS), None);
-    assert_eq!(b.api.next_due(b.now), None, "it waits for the card");
+    let card = T + SAVE_QUIET_MS + SAVE_WAIT_MS;
+    assert_eq!(b.api.next_due(b.now), Some(card), "it waits for the card");
     b.api.save_done(first.ticket, true, b.now);
     assert!(!b.saved(), "the change since then is not on the card");
     let second = b.api.take_save(b.now + SAVE_QUIET_MS).expect("due");
@@ -791,7 +803,7 @@ fn without_a_card_the_store_goes_on_in_memory() {
     assert_eq!(b.set(b"k", b"2"), Status::Ok);
     assert_eq!(b.get(b"k"), ok(S(b"2")));
     assert_eq!((b.api.take_save(u64::MAX), b.api.next_due(T)), (None, None));
-    b.api.card_back();
+    b.api.card_back(CARD);
     let s = b.api.take_save(T + SAVE_QUIET_MS).expect("due");
     b.api.save_done(s.ticket, true, T);
     assert!(b.saved());
@@ -818,7 +830,8 @@ fn the_end_saves_what_is_left() {
     assert_eq!(b.api.next_due(T), Some(T));
     let s = b.api.take_save(T).expect("at once");
     assert!(!b.api.is_over(), "the card still works");
-    assert_eq!((b.api.take_save(T), b.api.next_due(T)), (None, None));
+    assert_eq!(b.api.take_save(T), None);
+    assert_eq!(b.api.next_due(T), Some(T + SAVE_WAIT_MS));
     b.api.save_done(s.ticket, true, T);
     assert!(b.api.is_over());
 
@@ -841,4 +854,111 @@ fn the_end_saves_what_is_left() {
         assert!(b.api.is_over());
         assert_eq!(b.api.take_save(u64::MAX), None);
     }
+}
+
+#[test]
+fn another_card_never_gets_the_table() {
+    let other = [8; 16];
+    // Taken out and changed, or changed without a word about it; during a save and without one.
+    for (gone, during) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut b = Bench::new();
+        b.set(b"k", b"1");
+        let old = during.then(|| b.api.take_save(T + SAVE_QUIET_MS).expect("due"));
+        if gone {
+            b.api.card_gone();
+        }
+        b.api.card_back(other);
+        if let Some(old) = old {
+            b.api.save_done(old.ticket, true, T);
+        }
+        assert!(!b.saved());
+        assert_eq!((b.api.take_save(u64::MAX), b.api.next_due(T)), (None, None));
+        assert_eq!(b.get(b"k"), ok(S(b"1")), "it goes on in memory");
+        // The right one comes back.
+        b.api.card_gone();
+        b.api.card_back(CARD);
+        assert!(b.api.take_save(T + SAVE_QUIET_MS).is_some());
+        // At the end the wrong one is no reason to wait.
+        b.api.card_back(other);
+        b.api.end();
+        assert_eq!(b.api.take_save(u64::MAX), None);
+        assert!(b.api.is_over());
+    }
+}
+
+#[test]
+fn a_save_without_an_answer_has_failed_after_a_while() {
+    let mut b = Bench::new();
+    b.set(b"k", b"1");
+    let from = T + SAVE_QUIET_MS;
+    let first = b.api.take_save(from).expect("due");
+    assert_eq!(b.api.take_save(from + SAVE_WAIT_MS - 1), None);
+    let now = from + SAVE_WAIT_MS;
+    assert_eq!(b.api.take_save(now), None, "it failed; the next one waits");
+    b.api.save_done(first.ticket, true, now);
+    assert!(!b.saved(), "too late");
+    assert!(b.api.take_save(now + SAVE_RETRY_MS).is_some());
+
+    // A card that never answers does not hold up the end for ever.
+    b.api.end();
+    let now = now + SAVE_RETRY_MS + SAVE_WAIT_MS;
+    assert!(b.api.take_save(now).is_some(), "the last try");
+    assert!(!b.api.is_over());
+    assert_eq!(b.api.take_save(now + SAVE_WAIT_MS), None);
+    assert!(b.api.is_over());
+}
+
+#[test]
+fn pages_and_dialogs_share_one_limit_and_refused_ones_pay() {
+    let page = [
+        enc(&[Value::Array(3), Value::Int(1), Value::Nil]),
+        array(&[]),
+    ]
+    .concat();
+    let dialog = [
+        enc(&[Value::Array(3), Value::Int(2), Value::Nil]),
+        array(&[S(b"OK")]),
+    ]
+    .concat();
+    let requests = [
+        (call::UI_PAGE, page),
+        (call::UI_DIALOG, dialog),
+        (call::UI_PAGE, vec![0xFF; 9]),
+        (call::UI_DIALOG, Vec::new()),
+    ];
+    let mut b = Bench::new();
+    let (mut at_once, mut calls) = (0, 0);
+    for (op, request) in requests.iter().cycle() {
+        if b.now >= T + 10_000 {
+            break;
+        }
+        match b.raw(*op, request) {
+            Served::Again { at_ms } => {
+                assert!(at_ms > b.now && at_ms - b.now <= PAGE_COST_MS);
+                b.now = at_ms;
+                assert!(matches!(b.raw(*op, request), Served::Done(_)), "it is time");
+            }
+            Served::Done(_) if b.now == T => at_once += 1,
+            other => panic!("{other:?}"),
+        }
+        calls += 1;
+    }
+    assert_eq!(at_once, 3);
+    assert!((100..=104).contains(&calls), "{calls}");
+    // Nothing else has to wait for that.
+    assert_eq!(b.set(b"k", b"1"), Status::Ok);
+    assert_eq!(b.call(call::NODE_INFO, &[]).0, Status::Ok);
+}
+
+#[test]
+fn a_page_that_has_to_wait_is_not_shown_yet() {
+    let mut b = Bench::new();
+    while matches!(b.raw(call::UI_PAGE, &[]), Served::Done(_)) {}
+    let page = [
+        enc(&[Value::Array(3), Value::Int(1), Value::Nil]),
+        array(&[]),
+    ]
+    .concat();
+    assert!(matches!(b.raw(call::UI_PAGE, &page), Served::Again { .. }));
+    assert!(!b.ui.has_page());
 }
