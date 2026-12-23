@@ -116,6 +116,8 @@ struct Slot {
     stale: Option<AppId>,
     revision: u32,
     flash: Flash,
+    /// The user was told that there is no saved data, and no start has shown yet that this is so.
+    expects_no_data: bool,
 }
 
 impl Slot {
@@ -125,6 +127,7 @@ impl Slot {
         stale: None,
         revision: 0,
         flash: Flash::Rest,
+        expects_no_data: false,
     };
 
     fn is_for(&self, id: &AppId) -> bool {
@@ -148,6 +151,8 @@ impl Slot {
 pub struct Approvals {
     /// Always [`SLOTS`] of them.
     slots: Box<[Slot]>,
+    /// How often [`Approvals::forget`] was called.
+    resets: u32,
 }
 
 impl Default for Approvals {
@@ -162,6 +167,7 @@ impl Approvals {
         Self {
             // Not from an array, which would be on the stack first.
             slots: (0..SLOTS).map(|_| Slot::EMPTY).collect(),
+            resets: 0,
         }
     }
 
@@ -255,8 +261,27 @@ impl Approvals {
         slot.approval = None;
         slot.before = None;
         slot.stale = Some(*id);
+        slot.expects_no_data = false;
         slot.changed();
         Some(i)
+    }
+
+    /// Notes for an allowed app whether it may only start without saved data. It is not kept over a
+    /// restart of the node.
+    pub(crate) fn expect_no_data(&mut self, id: &AppId, expected: bool) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.is_for(id)) {
+            slot.expects_no_data = expected;
+        }
+    }
+
+    /// What [`Approvals::expect_no_data`] noted.
+    pub(crate) fn expects_no_data(&self, id: &AppId) -> bool {
+        self.slots.iter().any(|s| s.is_for(id) && s.expects_no_data)
+    }
+
+    /// Moves with every [`Approvals::forget`].
+    pub(crate) fn resets(&self) -> u32 {
+        self.resets
     }
 
     /// The apps that are allowed, by slot.
@@ -316,6 +341,7 @@ impl Approvals {
             if slot.approval.is_none() {
                 // The file may hold it all the same.
                 slot.stale = slot.stale.or(refused.map(|a| a.id));
+                slot.expects_no_data = false;
             }
             slot.revision = slot.revision.wrapping_add(1);
         }
@@ -323,7 +349,11 @@ impl Approvals {
 
     /// Forgets all approvals and all writes that wait, so that none lands after a factory reset. The
     /// result of a write from before counts for nothing any more.
+    ///
+    /// A [`Shelf`](crate::shelf::Shelf) notices it by itself at its next step, whatever that is, and
+    /// drops what it was opening: nothing the user allowed before is saved or started afterwards.
     pub fn forget(&mut self) {
+        self.resets = self.resets.wrapping_add(1);
         for slot in &mut self.slots {
             *slot = Slot {
                 revision: slot.revision.wrapping_add(1),

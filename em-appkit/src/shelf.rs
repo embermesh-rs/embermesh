@@ -5,11 +5,17 @@
 //!              -> allowed: Start
 //! ```
 //!
-//! Two rules hold for every order of inputs:
+//! These rules hold for every order of inputs:
 //!
 //! - `Allow` counts only while the user is asked, and only for the package held then.
 //! - [`ShelfOut::Start`] comes only from [`Check::Allowed`], or after the approval of that same
 //!   package was written.
+//! - Saved data the user wants deleted is gone before the approval and the start.
+//! - An app that was allowed when it had no saved data, or when that was deleted, starts with
+//!   [`OldData::NoneExpected`]: the card may be another one by now, with data of another author's app.
+//! - After [`Approvals::forget`] (a factory reset) nothing from before goes on. The shelf notices it at
+//!   its next step, so there is no input for it; [`Shelf::state`] is out of date until then, and any
+//!   step, also [`ShelfIn::Cancel`], brings it up to date.
 //!
 //! # Answers
 //!
@@ -17,8 +23,7 @@
 //!
 //! - [`ShelfOut::DeleteData`] must be answered also then: until it is, the next app is not read, so
 //!   that the answer never counts for another deletion.
-//! - The answer to a [`ShelfOut::Read`] that was left should be dropped. For another app it would end
-//!   in [`Broken::IdMismatch`] or in the error it brings.
+//! - The answer to a [`ShelfOut::Read`] counts only with the ticket of the last one.
 //! - A result of [`ShelfOut::Save`] is always handed to [`Approvals::written`], also when nobody waits
 //!   for it any more. It does no harm when the caller has done so already.
 
@@ -40,6 +45,17 @@ pub struct ReadApp {
     /// The size of what an app with this id has saved, also when that is damaged; `None` when it has
     /// saved nothing. When the card cannot say, reading has failed.
     pub saved_data: Option<u32>,
+}
+
+/// What a started app may find of saved data.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OldData {
+    /// Whatever is there: the user knows of it, or the app was allowed already.
+    Accepted,
+    /// Nothing. Look for saved data before the app runs, and answer with [`ShelfIn::DataChecked`]. If
+    /// there is any, also damaged, do not run the app. If the card cannot say, run it without a
+    /// store or not at all, and do not answer.
+    NoneExpected,
 }
 
 /// Why an app could not be read.
@@ -80,7 +96,12 @@ pub enum ShelfIn {
     /// The user opens an app.
     Open(AppId),
     /// The answer to [`ShelfOut::Read`].
-    Read(Result<ReadApp, ReadFail>),
+    Read {
+        /// The ticket of that [`ShelfOut::Read`]. With any other one nothing happens.
+        ticket: u64,
+        /// What the card gave.
+        result: Result<ReadApp, ReadFail>,
+    },
     /// The user allows the app that is asked about.
     Allow {
         /// Delete what an earlier app with this id has saved. It counts only where the page offers
@@ -93,6 +114,15 @@ pub enum ShelfIn {
     Deleted(bool),
     /// The answer to [`ShelfOut::Save`]. It counts only with the same slot and revision.
     Saved(Written),
+    /// The answer to a [`ShelfOut::Start`] with [`OldData::NoneExpected`]; only to that.
+    DataChecked {
+        /// The app.
+        id: AppId,
+        /// There is saved data, so the app was not run. Its approval ends (a slot has to be written,
+        /// see [`Approvals::take_write`]), and unless something else is being opened, the app is
+        /// read and asked about again.
+        found: bool,
+    },
     /// The time, milliseconds since some moment.
     Tick(u64),
 }
@@ -101,7 +131,12 @@ pub enum ShelfIn {
 #[derive(Debug)]
 pub enum ShelfOut {
     /// Read this app from the card; answer with [`ShelfIn::Read`].
-    Read(AppId),
+    Read {
+        /// The app.
+        id: AppId,
+        /// To be handed back with the answer. A shelf never gives the same one twice.
+        ticket: u64,
+    },
     /// Delete what this app has saved; answer with [`ShelfIn::Deleted`]. Nothing was allowed yet: a
     /// failure ends the opening.
     DeleteData(AppId),
@@ -114,7 +149,7 @@ pub enum ShelfOut {
         revision: u32,
     },
     /// Start this app, with these permissions, which come from its approval.
-    Start(Package, Perms),
+    Start(Package, Perms, OldData),
     /// Nothing.
     Nothing,
 }
@@ -145,6 +180,7 @@ pub enum ShelfState<'a> {
 enum At {
     #[default]
     None,
+    /// For the answer with [`Shelf::ticket`].
     Reading(AppId),
     Ask {
         package: Package,
@@ -161,6 +197,7 @@ enum At {
         revision: u32,
         /// The first [`ShelfIn::Tick`] since the write was asked for.
         since: Option<u64>,
+        old_data: OldData,
     },
     Failed(AppId, OpenFail),
 }
@@ -170,6 +207,10 @@ enum At {
 pub struct Shelf {
     at: At,
     served: Perms,
+    /// The one given out last.
+    ticket: u64,
+    /// [`Approvals::resets`] at the last step.
+    resets: u32,
 }
 
 impl Shelf {
@@ -183,22 +224,33 @@ impl Shelf {
     /// [`Package::build`].
     pub fn serving(served: Perms) -> Self {
         Self {
-            at: At::None,
             served,
+            ..Self::default()
         }
     }
 
     /// Takes in what happened and says what to do.
     pub fn step(&mut self, i: ShelfIn, a: &mut Approvals) -> ShelfOut {
-        let (at, out) = match (i, core::mem::take(&mut self.at)) {
+        let mut at = core::mem::take(&mut self.at);
+        if self.resets != a.resets() {
+            self.resets = a.resets();
+            // Only the answer to a deletion is still waited for.
+            at = match at {
+                At::Deleting(_) | At::Left(_) => At::Left(None),
+                _ => At::None,
+            };
+        }
+        let (at, out) = match (i, at) {
             (ShelfIn::Open(id), At::Deleting(_) | At::Left(_)) => {
                 (At::Left(Some(id)), ShelfOut::Nothing)
             }
-            (ShelfIn::Open(id), _) => (At::Reading(id), ShelfOut::Read(id)),
+            (ShelfIn::Open(id), _) => self.ask_card(id),
             (ShelfIn::Cancel, At::Deleting(_) | At::Left(_)) => (At::Left(None), ShelfOut::Nothing),
             // An approval that is being written stands, because the user gave it.
             (ShelfIn::Cancel, _) => (At::None, ShelfOut::Nothing),
-            (ShelfIn::Read(r), At::Reading(id)) => self.read(id, r, a),
+            (ShelfIn::Read { ticket, result }, At::Reading(id)) if ticket == self.ticket => {
+                self.read(id, result, a)
+            }
             (
                 ShelfIn::Allow { delete_data },
                 At::Ask {
@@ -207,15 +259,29 @@ impl Shelf {
                     saved_data,
                 },
             ) => allow(package, check, saved_data, delete_data, a),
-            (ShelfIn::Deleted(true), At::Deleting(package)) => save(package, a),
+            (ShelfIn::Deleted(true), At::Deleting(package)) => {
+                save(package, OldData::NoneExpected, a)
+            }
             (ShelfIn::Deleted(false), At::Deleting(package)) => {
                 fail(package.cfg().id, OpenFail::CardStopped)
             }
-            (ShelfIn::Deleted(_), At::Left(Some(id))) => (At::Reading(id), ShelfOut::Read(id)),
+            (ShelfIn::Deleted(_), At::Left(Some(id))) => self.ask_card(id),
             (ShelfIn::Deleted(_), At::Left(None)) => (At::None, ShelfOut::Nothing),
             (ShelfIn::Saved(w), at) => {
                 a.written(w);
                 saved(w, at, a)
+            }
+            (ShelfIn::DataChecked { id, found: false }, at) => {
+                a.expect_no_data(&id, false);
+                (at, ShelfOut::Nothing)
+            }
+            (ShelfIn::DataChecked { id, found: true }, at) => {
+                // Else the app would start as an allowed one the next time, and find the data.
+                a.remove(&id);
+                match at {
+                    At::None => self.ask_card(id),
+                    at => (at, ShelfOut::Nothing),
+                }
             }
             (
                 ShelfIn::Tick(now),
@@ -224,6 +290,7 @@ impl Shelf {
                     slot,
                     revision,
                     since,
+                    old_data,
                 },
             ) => {
                 let since = since.unwrap_or(now);
@@ -236,18 +303,28 @@ impl Shelf {
                         slot,
                         revision,
                         since,
+                        old_data,
                     };
                     (at, ShelfOut::Nothing)
                 }
             }
             // It does not belong here: a late answer, or a key pressed twice.
             (
-                ShelfIn::Read(_) | ShelfIn::Allow { .. } | ShelfIn::Deleted(_) | ShelfIn::Tick(_),
+                ShelfIn::Read { .. }
+                | ShelfIn::Allow { .. }
+                | ShelfIn::Deleted(_)
+                | ShelfIn::Tick(_),
                 at,
             ) => (at, ShelfOut::Nothing),
         };
         self.at = at;
         out
+    }
+
+    fn ask_card(&mut self, id: AppId) -> (At, ShelfOut) {
+        self.ticket = self.ticket.wrapping_add(1);
+        let ticket = self.ticket;
+        (At::Reading(id), ShelfOut::Read { id, ticket })
     }
 
     fn read(&self, id: AppId, r: Result<ReadApp, ReadFail>, a: &Approvals) -> (At, ShelfOut) {
@@ -263,7 +340,10 @@ impl Shelf {
             Err(b) => return fail(id, OpenFail::Broken(b)),
         };
         match a.check(&package) {
-            Check::Allowed(perms) => (At::None, ShelfOut::Start(package, perms)),
+            Check::Allowed(perms) => {
+                let old_data = known_app(&id, a);
+                (At::None, ShelfOut::Start(package, perms, old_data))
+            }
             check => {
                 let saved_data = app.saved_data;
                 let at = At::Ask {
@@ -302,6 +382,15 @@ fn fail(id: AppId, why: OpenFail) -> (At, ShelfOut) {
     (At::Failed(id, why), ShelfOut::Nothing)
 }
 
+/// What an app that is allowed may find.
+fn known_app(id: &AppId, a: &Approvals) -> OldData {
+    if a.expects_no_data(id) {
+        OldData::NoneExpected
+    } else {
+        OldData::Accepted
+    }
+}
+
 /// The user has allowed `package` on a page that showed `check` and `saved_data`.
 fn allow(
     package: Package,
@@ -311,7 +400,19 @@ fn allow(
     a: &mut Approvals,
 ) -> (At, ShelfOut) {
     let id = package.cfg().id;
+    let delete = delete_data && check == Check::New && saved_data.is_some();
+    let old_data = match (&check, saved_data) {
+        (_, Some(_)) => OldData::Accepted,
+        (Check::New, None) => OldData::NoneExpected,
+        (_, None) => known_app(&id, a),
+    };
     let now = a.check(&package);
+    if let Check::Allowed(perms) = now
+        && !delete
+    {
+        // A failed write has brought back the approval of these very bytes.
+        return (At::None, ShelfOut::Start(package, perms, old_data));
+    }
     if now != check {
         // An approval of this id came or went meanwhile. What the page said, and whether it offered to
         // delete the data, is not true any more: the user has to see it as it is.
@@ -326,13 +427,13 @@ fn allow(
         // Before anything is deleted.
         return fail(id, OpenFail::ListFull);
     }
-    if delete_data && check == Check::New && saved_data.is_some() {
+    if delete {
         return (At::Deleting(package), ShelfOut::DeleteData(id));
     }
-    save(package, a)
+    save(package, old_data, a)
 }
 
-fn save(package: Package, a: &mut Approvals) -> (At, ShelfOut) {
+fn save(package: Package, old_data: OldData, a: &mut Approvals) -> (At, ShelfOut) {
     let cfg = package.cfg();
     let approval = Approval {
         id: cfg.id,
@@ -344,12 +445,14 @@ fn save(package: Package, a: &mut Approvals) -> (At, ShelfOut) {
     let Ok(slot) = a.put(approval) else {
         return fail(cfg.id, OpenFail::ListFull);
     };
+    a.expect_no_data(&cfg.id, old_data == OldData::NoneExpected);
     let revision = a.revision(slot);
     let at = At::Saving {
         package,
         slot,
         revision,
         since: None,
+        old_data,
     };
     (at, ShelfOut::Save { slot, revision })
 }
@@ -361,12 +464,13 @@ fn saved(w: Written, at: At, a: &Approvals) -> (At, ShelfOut) {
             package,
             slot,
             revision,
+            old_data,
             ..
         } if (slot, revision) == (w.slot, w.revision) => {
             // The approvals decide, not the answer alone: the app may have been removed meanwhile.
             match a.check(&package) {
                 Check::Allowed(perms) if w.ok && a.is_written(slot, revision) => {
-                    (At::None, ShelfOut::Start(package, perms))
+                    (At::None, ShelfOut::Start(package, perms, old_data))
                 }
                 _ => fail(package.cfg().id, OpenFail::NotSaved),
             }
@@ -404,9 +508,17 @@ mod tests {
         crate::package::hash_files(&files(app, main))
     }
 
-    fn read(app: &str, main: &str, saved_data: Option<u32>) -> ShelfIn {
+    fn app(app: &str, main: &str, saved_data: Option<u32>) -> Result<ReadApp, ReadFail> {
         let files = files(app, main);
-        ShelfIn::Read(Ok(ReadApp { files, saved_data }))
+        Ok(ReadApp { files, saved_data })
+    }
+
+    impl Shelf {
+        /// The card answers what was asked last.
+        fn card(&mut self, result: Result<ReadApp, ReadFail>, a: &mut Approvals) -> ShelfOut {
+            let ticket = self.ticket;
+            self.step(ShelfIn::Read { ticket, result }, a)
+        }
     }
 
     fn result(w: &Write, ok: bool) -> ShelfIn {
@@ -424,9 +536,9 @@ mod tests {
     fn asked(a: &mut Approvals, main: &str, saved_data: Option<u32>) -> Shelf {
         let mut s = Shelf::serving(SERVED);
         let out = s.step(ShelfIn::Open(id("A")), a);
-        assert!(matches!(out, ShelfOut::Read(app) if app == id("A")));
+        assert!(matches!(out, ShelfOut::Read { id: app, .. } if app == id("A")));
         assert!(matches!(s.state(), ShelfState::Reading(app) if app == id("A")));
-        let out = s.step(read("A", main, saved_data), a);
+        let out = s.card(app("A", main, saved_data), a);
         assert!(matches!(out, ShelfOut::Nothing));
         assert!(matches!(s.state(), ShelfState::Ask { .. }));
         s
@@ -449,17 +561,18 @@ mod tests {
         assert!(matches!(s.state(), ShelfState::Saving(_)));
         let w = a.take_write().expect("the approval");
         assert_eq!((w.slot, w.revision), (slot, revision));
-        let ShelfOut::Start(p, perms) = s.step(result(&w, true), &mut a) else {
+        let ShelfOut::Start(p, perms, OldData::NoneExpected) = s.step(result(&w, true), &mut a)
+        else {
             panic!("the app has to start");
         };
         assert_eq!((*p.hash(), perms), (hash("A", ""), Perms::FULLSCREEN));
         assert!(matches!(s.state(), ShelfState::None));
 
         s.step(ShelfIn::Open(id("A")), &mut a);
-        let out = s.step(read("A", "", Some(5)), &mut a);
+        let out = s.card(app("A", "", Some(5)), &mut a);
         assert!(matches!(out, ShelfOut::Start(..)));
         s.step(ShelfIn::Open(id("A")), &mut a);
-        let out = s.step(read("A", "x", None), &mut a);
+        let out = s.card(app("A", "x", None), &mut a);
         assert!(matches!(out, ShelfOut::Nothing));
         let ShelfState::Ask { check, .. } = s.state() else {
             panic!("a changed app is asked about");
@@ -513,8 +626,8 @@ mod tests {
         assert!(matches!(out, ShelfOut::Nothing), "first the answer");
         assert!(matches!(s.state(), ShelfState::Reading(app) if app == id("B")));
         let out = s.step(ShelfIn::Deleted(true), &mut a);
-        assert!(matches!(out, ShelfOut::Read(app) if app == id("B")));
-        s.step(read("B", "", Some(1)), &mut a);
+        assert!(matches!(out, ShelfOut::Read { id: app, .. } if app == id("B")));
+        s.card(app("B", "", Some(1)), &mut a);
         let out = s.step(DELETE, &mut a);
         assert!(matches!(out, ShelfOut::DeleteData(app) if app == id("B")));
         assert_eq!(a.iter().count(), 0, "A was not allowed in the end");
@@ -596,7 +709,9 @@ mod tests {
                 s.step(result(&w, true), &mut a),
                 ShelfOut::Nothing
             ));
-            assert_eq!(failed(&s), Some(OpenFail::NotSaved));
+            let want = (!reset).then_some(OpenFail::NotSaved);
+            assert_eq!(failed(&s), want);
+            assert_eq!(a.iter().count(), 0);
         }
     }
 
@@ -626,9 +741,9 @@ mod tests {
         let mut a = Approvals::new();
         for i in 0..SLOTS {
             let mut s = Shelf::serving(SERVED);
-            let app = format!("X{i}");
-            s.step(ShelfIn::Open(id(&app)), &mut a);
-            s.step(read(&app, "", None), &mut a);
+            let name = format!("X{i}");
+            s.step(ShelfIn::Open(id(&name)), &mut a);
+            s.card(app(&name, "", None), &mut a);
             assert!(matches!(s.step(KEEP, &mut a), ShelfOut::Save { .. }));
         }
         for choice in [DELETE, KEEP] {
@@ -649,7 +764,7 @@ mod tests {
         ] {
             let (mut a, mut s) = (Approvals::new(), Shelf::serving(SERVED));
             s.step(ShelfIn::Open(id("A")), &mut a);
-            s.step(ShelfIn::Read(Err(fail)), &mut a);
+            s.card(Err(fail), &mut a);
             s.step(ShelfIn::Tick(1 << 40), &mut a);
             assert_eq!(failed(&s), Some(want));
             s.step(ShelfIn::Cancel, &mut a);
@@ -658,12 +773,148 @@ mod tests {
         // The files of another app, and a permission that is not served.
         let (mut a, mut s) = (Approvals::new(), Shelf::serving(SERVED));
         s.step(ShelfIn::Open(id("B")), &mut a);
-        s.step(read("A", "", None), &mut a);
+        s.card(app("A", "", None), &mut a);
         assert_eq!(failed(&s), Some(OpenFail::Broken(Broken::IdMismatch)));
         let mut s = Shelf::new();
         s.step(ShelfIn::Open(id("A")), &mut a);
-        s.step(read("A", "", None), &mut a);
+        s.card(app("A", "", None), &mut a);
         assert_eq!(failed(&s), Some(OpenFail::Broken(Broken::NeedsNewer)));
+    }
+
+    /// Allows the app that is asked about and saves the approval.
+    fn allowed(s: &mut Shelf, i: ShelfIn, a: &mut Approvals) -> ShelfOut {
+        assert!(matches!(s.step(i, a), ShelfOut::Save { .. }));
+        let w = a.take_write().expect("a write");
+        s.step(result(&w, true), a)
+    }
+
+    fn checked(found: bool) -> ShelfIn {
+        ShelfIn::DataChecked { id: id("A"), found }
+    }
+
+    #[test]
+    fn a_late_answer_of_the_card_does_not_count() {
+        let (mut a, mut s) = (Approvals::new(), Shelf::serving(SERVED));
+        let ShelfOut::Read { ticket: old, .. } = s.step(ShelfIn::Open(id("A")), &mut a) else {
+            panic!("the card has to be read");
+        };
+        s.step(ShelfIn::Cancel, &mut a);
+        let ShelfOut::Read { ticket, .. } = s.step(ShelfIn::Open(id("A")), &mut a) else {
+            panic!("the card has to be read");
+        };
+        assert_ne!(ticket, old);
+        for ticket in [old, ticket + 1] {
+            for result in [app("A", "", None), Err(ReadFail::Busy)] {
+                s.step(ShelfIn::Read { ticket, result }, &mut a);
+                assert!(matches!(s.state(), ShelfState::Reading(_)));
+            }
+        }
+        s.card(app("A", "", Some(1)), &mut a);
+        let ShelfState::Ask { saved_data, .. } = s.state() else {
+            panic!("the user has to be asked");
+        };
+        assert_eq!(saved_data, Some(1));
+    }
+
+    #[test]
+    fn data_that_was_not_expected_is_asked_about() {
+        let mut a = Approvals::new();
+        let mut s = asked(&mut a, "", None);
+        let out = allowed(&mut s, KEEP, &mut a);
+        assert!(matches!(out, ShelfOut::Start(.., OldData::NoneExpected)));
+        // Another card is in the slot.
+        let out = s.step(checked(true), &mut a);
+        assert!(matches!(out, ShelfOut::Read { id: app, .. } if app == id("A")));
+        assert_eq!(a.iter().count(), 0, "not allowed for later either");
+        let w = a.take_write().expect("the approval has to go");
+        s.step(result(&w, true), &mut a);
+        s.card(app("A", "", Some(1)), &mut a);
+        let ask = ShelfState::Ask {
+            package: &Package::build(id("A"), files("A", ""), SERVED).expect("good"),
+            check: &Check::New,
+            saved_data: Some(1),
+        };
+        assert_eq!(format!("{:?}", s.state()), format!("{ask:?}"));
+        let out = allowed(&mut s, KEEP, &mut a);
+        assert!(matches!(out, ShelfOut::Start(.., OldData::Accepted)));
+    }
+
+    #[test]
+    fn an_app_that_never_ran_still_expects_no_data() {
+        let mut a = Approvals::new();
+        let mut s = asked(&mut a, "", None);
+        s.step(KEEP, &mut a);
+        s.step(ShelfIn::Cancel, &mut a);
+        for (answer, want) in [
+            (None, OldData::NoneExpected),
+            (Some(false), OldData::Accepted),
+        ] {
+            if let Some(found) = answer {
+                s.step(checked(found), &mut a);
+            }
+            s.step(ShelfIn::Open(id("A")), &mut a);
+            let out = s.card(app("A", "", Some(1)), &mut a);
+            assert!(matches!(out, ShelfOut::Start(_, _, old) if old == want));
+        }
+    }
+
+    #[test]
+    fn unexpected_data_does_not_disturb_another_opening() {
+        let mut a = Approvals::new();
+        let mut s = asked(&mut a, "", None);
+        allowed(&mut s, KEEP, &mut a);
+        s.step(ShelfIn::Open(id("B")), &mut a);
+        assert!(matches!(s.step(checked(true), &mut a), ShelfOut::Nothing));
+        assert!(matches!(s.state(), ShelfState::Reading(app) if app == id("B")));
+        assert_eq!(a.iter().count(), 0);
+    }
+
+    #[test]
+    fn an_approval_that_came_back_starts_the_app() {
+        let mut a = Approvals::new();
+        let mut s = asked(&mut a, "1", None);
+        allowed(&mut s, KEEP, &mut a);
+        s.step(checked(false), &mut a);
+        // Version 2 is being written when the user goes back to version 1.
+        let mut s = asked(&mut a, "2", Some(1));
+        s.step(KEEP, &mut a);
+        let w = a.take_write().expect("a write");
+        s.step(ShelfIn::Open(id("A")), &mut a);
+        s.card(app("A", "1", Some(1)), &mut a);
+        s.step(result(&w, false), &mut a);
+        let ShelfOut::Start(p, _, OldData::Accepted) = s.step(KEEP, &mut a) else {
+            panic!("version 1 is allowed");
+        };
+        assert_eq!(*p.hash(), hash("A", "1"));
+        assert_eq!(a.take_write(), None);
+    }
+
+    #[test]
+    fn after_a_reset_nothing_from_before_goes_on() {
+        for steps in 0..4 {
+            let (mut a, mut s) = (Approvals::new(), Shelf::serving(SERVED));
+            if steps > 0 {
+                s.step(ShelfIn::Open(id("A")), &mut a);
+            }
+            if steps > 1 {
+                s.card(app("A", "", Some(1)), &mut a);
+            }
+            if steps > 2 {
+                s.step(DELETE, &mut a);
+            }
+            a.forget();
+            let out = match steps {
+                1 => s.card(app("A", "", None), &mut a),
+                2 => s.step(KEEP, &mut a),
+                _ => s.step(ShelfIn::Deleted(true), &mut a),
+            };
+            assert!(matches!(out, ShelfOut::Nothing), "{steps}");
+            assert!(matches!(s.state(), ShelfState::None), "{steps}");
+            assert_eq!(a.iter().count(), 0, "{steps}");
+            assert_eq!(a.take_write(), None, "{steps}");
+            let out = s.step(ShelfIn::Open(id("A")), &mut a);
+            assert!(matches!(out, ShelfOut::Read { .. }), "{steps}");
+        }
     }
 
     // ---- all orders of events ----------------------------------------------------------------
@@ -674,6 +925,8 @@ mod tests {
         /// The card gives this app with this `MAIN.LUA`, asked for or not.
         Read(&'static str, &'static str),
         ReadFails,
+        /// An answer to the question before the last one: no saved data.
+        LateRead,
         Allow(bool),
         Cancel,
         /// The oldest deletion ends. Without one, an answer nobody waits for.
@@ -685,9 +938,15 @@ mod tests {
         Tick,
         /// The user stops allowing this app.
         Revoke(&'static str),
+        /// The other card is put in.
+        Swap,
+        /// The oldest look for data that nobody expects ends.
+        Checked,
+        /// A factory reset.
+        Forget,
     }
 
-    const EVENTS: [Event; 17] = [
+    const EVENTS: [Event; 21] = [
         Event::Open("A"),
         Event::Open("B"),
         Event::Read("A", "1"),
@@ -705,6 +964,10 @@ mod tests {
         Event::Tick,
         Event::Revoke("A"),
         Event::Revoke("B"),
+        Event::LateRead,
+        Event::Swap,
+        Event::Checked,
+        Event::Forget,
     ];
 
     /// The shelf with a card and a flash around it, and what must hold in the end.
@@ -712,8 +975,13 @@ mod tests {
     struct World {
         shelf: Shelf,
         approvals: Approvals,
-        /// The apps with saved data on the card.
+        /// The apps with saved data, on the card in the slot and on the other one.
         data: BTreeSet<[u8; 8]>,
+        other: BTreeSet<[u8; 8]>,
+        /// The starts for which data has to be looked for, and whether there was any.
+        checks: VecDeque<(AppId, bool)>,
+        /// The tickets given out last.
+        tickets: [u64; 2],
         deletions: VecDeque<AppId>,
         writes: VecDeque<Write>,
         now: u64,
@@ -721,13 +989,19 @@ mod tests {
         allowed: BTreeSet<([u8; 8], [u8; 32])>,
         /// The apps whose data the user wants gone before they start.
         unwanted: BTreeSet<[u8; 8]>,
+        /// The apps the user has allowed as having no data, until one ran without any.
+        without: BTreeSet<[u8; 8]>,
+        /// Since the reset nothing has reached the shelf: its page is an old one.
+        reset: bool,
     }
 
     #[derive(Default, Debug)]
     struct Starts {
         known: usize,
         asked: usize,
-        after_deletion: usize,
+        without_data: usize,
+        /// Not run, because there was data.
+        stopped: usize,
     }
 
     impl World {
@@ -737,11 +1011,16 @@ mod tests {
                 shelf: Shelf::serving(SERVED),
                 approvals: Approvals::new(),
                 data: [*id("A").padded(), *id("B").padded()].into(),
+                other: BTreeSet::new(),
+                checks: VecDeque::new(),
+                tickets: [0; 2],
                 deletions: VecDeque::new(),
                 writes: VecDeque::new(),
                 now: 0,
                 allowed: BTreeSet::new(),
                 unwanted: BTreeSet::new(),
+                without: BTreeSet::new(),
+                reset: false,
             };
             if approved {
                 for e in [
@@ -760,25 +1039,42 @@ mod tests {
         fn event(&mut self, e: Event, starts: &mut Starts) {
             let input = match e {
                 Event::Open(app) => ShelfIn::Open(id(app)),
-                Event::Read(app, main) => {
-                    let data = self.data.contains(id(app).padded());
-                    read(app, main, data.then_some(1))
+                Event::Read(name, main) => {
+                    let data = self.data.contains(id(name).padded());
+                    ShelfIn::Read {
+                        ticket: self.tickets[1],
+                        result: app(name, main, data.then_some(1)),
+                    }
                 }
-                Event::ReadFails => ShelfIn::Read(Err(ReadFail::CardStopped)),
+                Event::ReadFails => ShelfIn::Read {
+                    ticket: self.tickets[1],
+                    result: Err(ReadFail::CardStopped),
+                },
+                Event::LateRead => ShelfIn::Read {
+                    ticket: self.tickets[0],
+                    result: app("A", "1", None),
+                },
                 Event::Allow(delete_data) => {
                     if let ShelfState::Ask {
                         package,
                         check,
                         saved_data,
                     } = self.shelf.state()
+                        && !self.reset
                     {
                         let app = *package.cfg().id.padded();
                         self.allowed.insert((app, *package.hash()));
                         if delete_data && *check == Check::New && saved_data.is_some() {
                             self.unwanted.insert(app);
+                            self.without.insert(app);
                         } else {
                             // The user has decided anew.
                             self.unwanted.remove(&app);
+                            if saved_data.is_some() {
+                                self.without.remove(&app);
+                            } else if *check == Check::New {
+                                self.without.insert(app);
+                            }
                         }
                     }
                     ShelfIn::Allow { delete_data }
@@ -794,13 +1090,42 @@ mod tests {
                     ShelfIn::Deleted(ok)
                 }
                 Event::Take => {
-                    self.writes.extend(self.approvals.take_write());
+                    if let Some(w) = self.approvals.take_write() {
+                        let app: [u8; 8] = w.record[8..16].try_into().expect("8 bytes");
+                        let hash: [u8; 32] = w.record[52..84].try_into().expect("32 bytes");
+                        let empty = w.record[5] == 0;
+                        assert!(empty || self.allowed.contains(&(app, hash)), "saved");
+                        self.writes.push_back(w);
+                    }
                     return;
                 }
                 Event::Written(ok) => match self.writes.pop_front() {
                     Some(w) => result(&w, ok),
                     None => return,
                 },
+                Event::Swap => {
+                    core::mem::swap(&mut self.data, &mut self.other);
+                    return;
+                }
+                Event::Checked => match self.checks.pop_front() {
+                    Some((app, found)) => {
+                        if found {
+                            self.allowed.retain(|a| a.0 != *app.padded());
+                        } else {
+                            self.without.remove(app.padded());
+                        }
+                        ShelfIn::DataChecked { id: app, found }
+                    }
+                    None => return,
+                },
+                Event::Forget => {
+                    self.approvals.forget();
+                    self.allowed.clear();
+                    self.unwanted.clear();
+                    self.without.clear();
+                    self.reset = true;
+                    return;
+                }
                 Event::Tick => {
                     self.now += SAVE_MS;
                     ShelfIn::Tick(self.now)
@@ -818,17 +1143,36 @@ mod tests {
                 ShelfState::Reading(_) => &mut starts.known,
                 _ => &mut starts.asked,
             };
-            match self.shelf.step(input, &mut self.approvals) {
+            self.reset = false;
+            let late = e == Event::LateRead && self.tickets[0] != self.tickets[1];
+            let old_page = late.then(|| format!("{:?}", self.shelf.state()));
+            let out = self.shelf.step(input, &mut self.approvals);
+            if let Some(old_page) = old_page {
+                let page = format!("{:?}", self.shelf.state());
+                // A reset can have closed the page.
+                assert!(matches!(out, ShelfOut::Nothing));
+                assert!(page == old_page || matches!(self.shelf.state(), ShelfState::None));
+            }
+            match out {
                 ShelfOut::DeleteData(app) => self.deletions.push_back(app),
-                ShelfOut::Start(p, perms) => {
+                ShelfOut::Start(p, perms, old) => {
                     let app = *p.cfg().id.padded();
                     assert!(self.allowed.contains(&(app, *p.hash())), "never allowed");
                     assert_eq!(self.approvals.check(&p), Check::Allowed(perms));
                     assert_eq!(perms, p.cfg().perms);
                     assert!(!self.unwanted.contains(&app), "it could read old data");
+                    let found = self.data.contains(&app);
+                    if old == OldData::NoneExpected {
+                        self.checks.push_back((p.cfg().id, found));
+                        if found {
+                            starts.stopped += 1;
+                            return;
+                        }
+                    }
+                    assert!(!found || !self.without.contains(&app), "unexpected data");
                     *before += 1;
-                    if !self.data.contains(&app) {
-                        starts.after_deletion += 1;
+                    if !found {
+                        starts.without_data += 1;
                     }
                 }
                 ShelfOut::Save { slot, .. } => {
@@ -836,7 +1180,11 @@ mod tests {
                     let kept = self.unwanted.iter().any(|app| record[8..16] == app[..]);
                     assert!(!kept, "allowed before its old data is gone");
                 }
-                ShelfOut::Read(_) | ShelfOut::Nothing => {}
+                ShelfOut::Read { ticket, .. } => {
+                    assert!(ticket > self.tickets[1], "never twice");
+                    self.tickets = [self.tickets[1], ticket];
+                }
+                ShelfOut::Nothing => {}
             }
             // Where the user has not said yes, there is no approval.
             for a in self.approvals.iter() {
@@ -877,11 +1225,20 @@ mod tests {
         starts
     }
 
+    fn check_all_orders(approved: bool, depth: usize) {
+        let starts = all_orders(approved, depth);
+        assert!(starts.known > 0 && starts.asked > 0, "{starts:?}");
+        assert!(starts.without_data > 0 && starts.stopped > 0, "{starts:?}");
+    }
+
     #[test]
     fn no_order_of_events_starts_what_is_not_allowed() {
-        for approved in [false, true] {
-            let starts = all_orders(approved, DEPTH);
-            assert!(starts.known > 0 && starts.asked > 0 && starts.after_deletion > 0);
-        }
+        check_all_orders(false, DEPTH);
+    }
+
+    #[test]
+    fn nor_when_an_app_is_allowed_already() {
+        // The approval took five events already.
+        check_all_orders(true, DEPTH - 1);
     }
 }
