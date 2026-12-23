@@ -696,19 +696,33 @@ fn agc_reset_reapplies_the_strong_signal_bit_after_calibration() {
 
 #[test]
 fn other_chips_leave_the_strong_signal_register_alone() {
+    for chip in [LoraChipKind::Sx1261, LoraChipKind::Sx1268] {
+        let f = Fake::sx1262();
+        f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0x20);
+        let mut d = dut_for(&f, chip);
+        let hw = LoraHwCaps { chip, ..HW };
+        block_on(d.probe()).unwrap();
+        block_on(d.init(&hw)).unwrap();
+        block_on(d.agc_reset()).unwrap();
+        let fk = f.borrow();
+        assert!(strong_signal_accesses(&fk).is_empty());
+        // 0x08AC, 0x0889 and OCP.
+        assert_eq!(
+            (0..7)
+                .map(|i| fk.reg(REG_RETENTION_LIST + i))
+                .collect::<Vec<_>>(),
+            [3, 0x08, 0xAC, 0x08, 0x89, 0x08, 0xE7],
+            "{chip:?}"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "retention list full")]
+fn a_fifth_retained_register_is_not_dropped_silently() {
     let f = Fake::sx1262();
-    f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0x20);
-    let mut d = dut_for(&f, LoraChipKind::Sx1261);
-    let hw = LoraHwCaps {
-        chip: LoraChipKind::Sx1261,
-        ..HW
-    };
-    block_on(d.probe()).unwrap();
-    block_on(d.init(&hw)).unwrap();
-    block_on(d.agc_reset()).unwrap();
-    let fk = f.borrow();
-    assert!(strong_signal_accesses(&fk).is_empty());
-    assert_eq!(fk.reg(REG_RETENTION_LIST), 3);
+    let mut d = ready(&f);
+    let _ = block_on(d.retain_register(REG_IQ_POLARITY));
 }
 
 #[test]
@@ -2336,6 +2350,20 @@ fn configure_fails_when_nothing_answers_and_writes_no_garbage() {
         f.borrow_mut().silent = None;
         assert_eq!(block_on(d.configure(&modem())), Ok(()));
     }
+}
+
+/// A bus stuck at 0x38 reads as the right OCP and as STBY_XOSC, a mode the driver never uses.
+#[test]
+fn configure_does_not_take_a_stuck_bus_for_the_right_ocp() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    f.borrow_mut().silent = Some(OCP_SX1262);
+    let e = block_on(d.configure(&modem())).unwrap_err();
+    assert_eq!(e, Error::NoAnswer(OCP_SX1262));
+    assert_eq!(Dut::error_health(&e), ChipHealth::NoAnswer);
+    assert_eq!(d.config(), None);
+    f.borrow_mut().silent = None;
+    assert_eq!(block_on(d.configure(&modem())), Ok(()));
 }
 
 #[test]

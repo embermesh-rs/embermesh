@@ -72,6 +72,9 @@ struct State {
     /// What `check` answers; a successful probe makes it `Good` unless `incurable`.
     health: ChipHealth,
     incurable: bool,
+    /// Reset behind the driver's back, but its settings read right: `check` finds out only by the
+    /// mode, so not in duty cycle. A successful probe cures it.
+    left_rx: bool,
     configure_ok: bool,
     /// The next N configures fail like a chip fault.
     configure_faults: u32,
@@ -140,6 +143,7 @@ impl Default for State {
             probed_at: Vec::new(),
             health: ChipHealth::Good,
             incurable: false,
+            left_rx: false,
             configure_ok: true,
             configure_faults: 0,
             agc_ok: true,
@@ -221,6 +225,7 @@ impl LoRaChip for Fake {
             st.probe_faults = st.probe_faults.saturating_sub(1);
             return Err(FakeErr::Bus);
         }
+        st.left_rx = false;
         if !st.incurable {
             st.health = ChipHealth::Good;
         }
@@ -462,6 +467,9 @@ impl LoRaChip for Fake {
     async fn check(&mut self) -> Result<ChipHealth, FakeErr> {
         let mut st = self.st();
         st.calls.push("check");
+        if st.left_rx && !st.dc {
+            return Ok(ChipHealth::Reset);
+        }
         Ok(st.health)
     }
     async fn sleep(&mut self) -> Result<(), FakeErr> {
@@ -4171,6 +4179,33 @@ fn one_or_two_bad_checks_are_forgiven() {
         });
         assert_eq!(fake.count("probe"), 1);
     });
+}
+
+/// The check in continuous RX during a floor sample sees more than one in duty cycle: what it found
+/// must outlast the return to duty cycle, however few samples there were before a settings change.
+#[test]
+fn a_doubt_from_a_floor_sample_survives_the_return_to_duty_cycle() {
+    for samples in [1, 2] {
+        let _c = clock();
+        let r = dc_rig(|_| {});
+        r.port.control().set_cad_config(probe_cfg(0));
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            live(&fake, &mut port, 20).await;
+            fake.st().left_rx = true;
+            for _ in 0..samples {
+                let checks = fake.count("check");
+                while fake.count("check") == checks {
+                    live(&fake, &mut port, 1).await;
+                }
+            }
+            port.control().set_modem_config(modem(9));
+            live(&fake, &mut port, 1).await;
+            assert_eq!(port.control().restarts(), (1, RadioFault::ChipReset));
+            assert!(port.control().in_force() && port.is_in_recv_mode());
+        });
+        assert!(!fake.st().left_rx, "brought up again");
+    }
 }
 
 #[test]

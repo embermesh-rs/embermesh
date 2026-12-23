@@ -1194,7 +1194,8 @@ impl<C: LoRaChip> RadioService<C> {
         self.leave_rx();
         // A chip in doubt may have been reset: configured without a bring-up it would pass the next
         // check, but run without what only `init` sets. One failed check can be a glitch: ask again.
-        if self.misses.doubt.is_some() && self.fault.is_none() && !self.reset {
+        // Not after two: in duty cycle this check does not see whether the chip left RX.
+        if self.misses.check == 1 && self.fault.is_none() && !self.reset {
             self.check_chip().await;
         }
         let doubt = self.misses.doubt.take();
@@ -1349,7 +1350,9 @@ impl<C: LoRaChip> RadioService<C> {
             }
             self.rx_entry = Instant::now();
             Timer::after(settle).await;
-            failed = !self.check_chip().await;
+            // Asked again at once: in continuous RX a check sees more than in duty cycle, which
+            // follows.
+            failed = !self.check_chip().await && !self.check_chip().await;
         } else if Instant::now().saturating_duration_since(self.rx_entry) < settle {
             return Burst::Skipped;
         }

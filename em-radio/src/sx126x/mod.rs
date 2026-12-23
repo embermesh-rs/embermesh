@@ -535,13 +535,13 @@ where
 
     /// Reads registers that are written back changed: an error unless the chip answered, so that
     /// the zeros or ones of a silent bus never end up in a register. One bad answer can be a
-    /// glitch: the read is repeated once.
-    async fn read_answered(&mut self, addr: u16, out: &mut [u8]) -> Res<(), SPI::Error> {
+    /// glitch: the read is repeated once. Returns the good answer's status byte.
+    async fn read_answered(&mut self, addr: u16, out: &mut [u8]) -> Res<u8, SPI::Error> {
         let mut again = true;
         loop {
             let status = self.read_registers_unchecked(addr, out).await?;
             if tables::is_valid_chip_mode(tables::status_chip_mode(status)) {
-                return Ok(());
+                return Ok(status);
             }
             if !core::mem::take(&mut again) {
                 return Err(Error::NoAnswer(status));
@@ -826,7 +826,12 @@ where
             .0
             .iter()
             .any(|c| u16::from_be_bytes(*c) == addr);
-        if present || n == MAX_RETENTION_REGS {
+        if present {
+            return Ok(());
+        }
+        // `install_retention_list` fills the list: a further register would not be kept.
+        debug_assert!(n < MAX_RETENTION_REGS, "retention list full");
+        if n == MAX_RETENTION_REGS {
             return Ok(());
         }
         buf[1 + 2 * n..3 + 2 * n].copy_from_slice(&addr.to_be_bytes());
@@ -912,16 +917,22 @@ where
     }
 
     /// An error unless OCP is as `init` left it: a chip reset since then has lost its TCXO, RF
-    /// switch and IRQ routing too. A wrong value is read once more before it counts.
+    /// switch and IRQ routing too. A wrong value is read once more before it counts. As in
+    /// `check`, STBY_XOSC is no answer: a bus stuck at the OCP value reads as it.
     async fn verify_ocp(&mut self, kind: LoraChipKind) -> Res<(), SPI::Error> {
         let mut ocp = [0u8; 1];
+        let mut last = Error::NotConfigured;
         for _ in 0..2 {
-            self.read_answered(REG_OCP, &mut ocp).await?;
-            if ocp[0] == tables::pa_setting(kind, 0).ocp {
+            let status = self.read_answered(REG_OCP, &mut ocp).await?;
+            if tables::status_chip_mode(status) == MODE_STBY_XOSC {
+                last = Error::NoAnswer(status);
+            } else if ocp[0] == tables::pa_setting(kind, 0).ocp {
                 return Ok(());
+            } else {
+                last = Error::SettingsLost(ocp[0]);
             }
         }
-        Err(Error::SettingsLost(ocp[0]))
+        Err(last)
     }
 
     async fn set_packet_params(&mut self, preamble: u16, len: u8) -> Res<(), SPI::Error> {
