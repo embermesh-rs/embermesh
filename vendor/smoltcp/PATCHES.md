@@ -15,7 +15,8 @@ doubled each time.
 ## 1. A duplicate ACK with SACK blocks counts whatever its window
 
 An ACK that carries SACK blocks reports data behind a hole, so it is a duplicate even when it
-changes the window (RFC 6675, section 2). An ACK without them counts as before, only with an
+changes the window (RFC 6675, section 2). The first block must start above the ACK number: one below
+it only reports a segment that arrived twice (RFC 2883). An ACK without them counts as before, only with an
 unchanged window (RFC 5681), so a plain window update is still not a duplicate.
 
 ## 2. A fast retransmit does not back off the timer
@@ -27,7 +28,7 @@ doubles it only when the timer expires. Duplicate ACKs show that segments still 
 
 smoltcp sends a TCP reset or a ping reply once, while it handles the frame that asked for it. If the
 next hop was not in the neighbor cache (entries last 60 seconds), it sent only an ARP request and
-dropped the reply. An app that kept its connection through a restart of the node tried again about
+dropped the reply. An app behind a router that kept its connection through a restart of the node tried again about
 every 2 minutes, so it met an expired entry each time and noticed the closed connection only after
 14 minutes. `lookup_hardware_addr` (`src/iface/interface/mod.rs`) now sends such a reply back to the hardware
 address that the frame came from. A valid cache entry still wins, and the cache does not change.
@@ -35,8 +36,9 @@ address that the frame came from. A valid cache entry still wins, and the cache 
 ## Tests
 
 In `src/iface/interface/tests/ipv4.rs`: `test_reset_is_sent_without_a_neighbor_entry` and
-`test_reply_does_not_replace_a_known_neighbor`. In `src/socket/tcp.rs`: `test_fast_retransmit_when_sacks_grow_the_window`,
-`test_window_updates_without_sack_are_not_duplicates` and `test_retransmit_timer_still_backs_off`.
+`test_reply_does_not_replace_a_known_neighbor`. In `src/socket/tcp.rs`:
+`test_fast_retransmit_when_sacks_grow_the_window`,
+`test_window_updates_without_a_hole_are_not_duplicates` and `test_retransmit_timer_still_backs_off`.
 The crate is not a workspace member, so copy it out of the repository to run its tests:
 
 ```sh

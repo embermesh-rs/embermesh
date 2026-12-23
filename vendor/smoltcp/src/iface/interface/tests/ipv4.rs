@@ -1634,6 +1634,13 @@ fn test_reset_is_sent_without_a_neighbor_entry() {
         assert_eq!(reset_sent_to(&frames), router);
         // Only ARP fills the cache.
         assert!(!iface.inner.has_neighbor(&gateway.into()));
+        // What is sent later asks for the address again.
+        assert!(
+            iface
+                .inner
+                .lookup_hardware_addr(MockTxToken, &gateway.into(), &mut iface.fragmenter)
+                .is_err()
+        );
     }
 }
 

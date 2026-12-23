@@ -1118,17 +1118,21 @@ impl InterfaceInner {
             .route(dst_addr, self.now)
             .ok_or(DispatchError::NoRoute)?;
 
-        match self.neighbor_cache.lookup(&dst_addr, self.now) {
+        let neighbor = self.neighbor_cache.lookup(&dst_addr, self.now);
+
+        // EmberMesh patch: the reply to a received frame (a TCP reset, a ping reply) is sent once
+        // and never kept, so an ARP request in its place would lose it. Send it back to where the
+        // frame came from. This does not touch the cache.
+        #[cfg(feature = "medium-ethernet")]
+        if !neighbor.found()
+            && let Some(addr) = self.reply_to
+            && addr.is_unicast()
+        {
+            return Ok((addr.into(), tx_token));
+        }
+
+        match neighbor {
             NeighborAnswer::Found(hardware_addr) => return Ok((hardware_addr, tx_token)),
-            // EmberMesh patch: the reply to a received frame (a TCP reset, a ping reply) is sent
-            // once and never kept, so an ARP request in its place would lose it. Send it back to
-            // where the frame came from. This does not touch the cache.
-            #[cfg(feature = "medium-ethernet")]
-            _ if let Some(addr) = self.reply_to
-                && addr.is_unicast() =>
-            {
-                return Ok((addr.into(), tx_token));
-            }
             NeighborAnswer::RateLimited => return Err(DispatchError::NeighborPending),
             _ => (), // XXX
         }
