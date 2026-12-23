@@ -373,6 +373,13 @@ pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
         ));
     }
     let text = format!("{} {}", info.model, info.board_id).to_ascii_lowercase();
+    // Each field is read on its own, so that a Board-ID starting with `Lite` cannot turn the
+    // Model's T-Echo into a Lite.
+    let techo = |lite: bool| {
+        [&info.model, &info.board_id]
+            .iter()
+            .any(|f| names_techo(&f.to_ascii_lowercase(), lite))
+    };
     // The Wio Tracker L1 1W is not supported and wired differently: an id that names it is never the
     // L1's.
     if board == "seeed-wio-tracker-l1" && has_word(&text, "1w") {
@@ -389,8 +396,8 @@ pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
         family_words(b).iter().any(|w| has_word(&text, w))
             || whole_ids(b).iter().any(|w| has_whole_word(&text, w))
             || match b {
-                "lilygo-techo" => names_techo(&text, false),
-                "lilygo-techo-lite" => names_techo(&text, true),
+                "lilygo-techo" => techo(false),
+                "lilygo-techo-lite" => techo(true),
                 _ => false,
             }
     };
@@ -406,8 +413,8 @@ pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
         })
         // Each T-Echo refuses the other's name in either field.
         .or_else(|| match board {
-            "lilygo-techo" => names_techo(&text, true).then_some("lilygo-techo-lite"),
-            "lilygo-techo-lite" => names_techo(&text, false).then_some("lilygo-techo"),
+            "lilygo-techo" => techo(true).then_some("lilygo-techo-lite"),
+            "lilygo-techo-lite" => techo(false).then_some("lilygo-techo"),
             _ => None,
         });
     // A whole id of another board (the T096's `HT-n5262G`, the T114's `HT-n5262`) is a hard
@@ -1058,6 +1065,7 @@ mod tests {
             info("Lilygo", "nRF52840-TEcho-v1"),
             info("LilyGo T-Echo", ""),
             info("", "LilyGo_T-Echo_nRF52840"),
+            info("LilyGo T-Echo", "Lite-nRF52840"),
         ] {
             assert!(check_boot_info(&i, TECHO).unwrap(), "{i:?}");
             for b in NRF52_BOARDS.into_iter().filter(|b| *b != TECHO) {
