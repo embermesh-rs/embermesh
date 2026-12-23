@@ -14,6 +14,7 @@ use super::card::Card;
 use super::device::{Play, Played, Step, play};
 use crate::geom::WIDTH;
 use crate::model::ConvId;
+use crate::theme::HEADER;
 
 /// A directory of its own that is removed at the end of the test.
 struct Dir(PathBuf);
@@ -330,6 +331,150 @@ fn snake_says_when_its_best_score_is_not_kept() {
     let (a, b) = (shot(&damaged, "eaten"), shot(&good, "eaten"));
     let top = usize::from(WIDTH) * 2 * 20;
     assert!(a[..top] != b[..top] && a[top..] == b[top..]);
+}
+
+/// The chat of the sample's Amélie, the fifth one from the top.
+const AMELIE: &str = "@025806112209";
+
+/// What the app has saved as its texts.
+fn texts(dir: &Dir) -> Vec<String> {
+    let saved = dir.saved("REPLY");
+    assert_eq!(saved.len(), 1);
+    saved[0].1.lines().map(Into::into).collect()
+}
+
+#[test]
+fn reply_sends_what_the_user_confirms_and_keeps_the_text() {
+    let dir = Dir::new("reply");
+    let p = dir.sample(
+        "REPLY",
+        &[
+            "down 4",
+            "click",
+            "down 2",
+            "click",
+            "send",
+            "wait 100",
+            "down 9",
+            "click",
+            "type Bring tea",
+            "enter",
+            "send",
+        ],
+    );
+    assert_eq!(p.end, End::Stopped, "{}", p.log);
+    assert_eq!(
+        p.sent,
+        [pair(AMELIE, "On my way"), pair(AMELIE, "Bring tea")]
+    );
+    let first = [
+        "Bring tea",
+        "On my way",
+        "Yes",
+        "No",
+        "I will call you later",
+    ];
+    assert_eq!(texts(&dir), first);
+    // The next time it is the first one, and nothing is there twice.
+    let p = dir.sample("REPLY", &["down 4", "click", "click", "send"]);
+    assert_eq!(p.sent, [pair(AMELIE, "Bring tea")]);
+    assert_eq!(texts(&dir), first);
+    // There are never more than eight.
+    let mut steps = vec!["down 4", "click"];
+    for text in ["type a", "type b", "type c", "type d", "type e"] {
+        steps.extend(["down 20", "click", text, "enter", "send"]);
+    }
+    let p = dir.sample("REPLY", &steps);
+    assert_eq!(p.sent.len(), 5, "{}", p.log);
+    let last = ["e", "d", "c", "b", "a", "Bring tea", "On my way", "Yes"];
+    assert_eq!(texts(&dir), last);
+}
+
+#[test]
+fn reply_says_what_did_not_work() {
+    let dir = Dir::new("reply-no");
+    let look = ["wait 500", "shot 1", "enter", "wait 5000"];
+    // It has asked nobody, and each time says why; without that the pages are the same.
+    let shots = |steps: &[&str]| {
+        let p = dir.sample("REPLY", &[&["down 4", "click"], steps].concat());
+        assert_eq!(
+            (p.end, p.sent, p.saves),
+            (End::Stopped, vec![], 0),
+            "{}",
+            p.log
+        );
+        // Without the status bar, which has the time.
+        let body =
+            |s: (String, Vec<u8>)| s.1[usize::from(HEADER.y) * usize::from(WIDTH) * 2..].to_vec();
+        p.shots.into_iter().map(body).collect::<Vec<_>>()
+    };
+    let page = &shots(&["shot 1"])[0];
+    let cancel = ["click", "cancel"];
+    let cancelled = shots(&[&cancel[..], &["shot 1"]].concat());
+    assert!(cancelled[0] == *page, "no dialog after a cancel");
+    let wait = shots(&[&cancel[..], &["click"], &look].concat());
+    let timeout = shots(&[&["click", "wait 61000", "click"][..], &look].concat());
+    let three = ["wait 5000", "click", "cancel"];
+    let off = shots(&[&cancel[..], &three, &three, &["wait 9000", "click"], &look].concat());
+    for dialog in [&wait, &timeout, &off] {
+        assert!(dialog[0] != *page);
+        assert!(dialog[1] == *page, "the dialog is gone");
+    }
+    assert!(wait[0] != off[0] && off[0] != timeout[0]);
+    // The page to write on keeps the text.
+    let write = ["down 9", "click"];
+    let writing = shots(&[&write[..], &["type a  b", "shot 1"]].concat());
+    let text = shots(&[&write[..], &["type a  b", "enter"], &look].concat());
+    assert!(text[0] != writing[0] && text[1] == writing[0]);
+    let empty = shots(&[&write[..], &["enter"], &look].concat());
+    assert!(empty[0] != text[0]);
+
+    // A repeater, the first chat: nobody is asked.
+    let p = dir.sample(
+        "REPLY",
+        &["click", "shot page", "click", "send", "shot page 2"],
+    );
+    assert_eq!(p.sent, []);
+    assert!(shot(&p, "page") == shot(&p, "page 2"));
+}
+
+#[test]
+fn reply_shows_new_messages_but_never_in_the_way() {
+    let dir = Dir::new("reply-news");
+    let new = "message @025806112209 Are you there?";
+    let p = dir.sample(
+        "REPLY",
+        &[
+            "shot chats",
+            new,
+            "shot chats new",
+            "click",
+            "shot chat",
+            new,
+            "shot chat new",
+            // A dialog is up, or the user is typing: it waits.
+            "click",
+            "cancel",
+            "click",
+            "wait 500",
+            "shot dialog",
+            new,
+            "shot dialog new",
+            "enter",
+            "shot chat 3",
+            "down 9",
+            "click",
+            "type a",
+            "shot writing",
+            new,
+            "shot writing new",
+        ],
+    );
+    assert_eq!(p.end, End::Stopped, "{}", p.log);
+    let same = |a, b| shot(&p, a) == shot(&p, b);
+    assert!(!same("chats", "chats new") && !same("chat", "chat new"));
+    assert!(same("dialog", "dialog new") && !same("chat new", "chat 3"));
+    assert!(same("writing", "writing new"));
 }
 
 // ---- messages and sending ---------------------------------------------------------------------
