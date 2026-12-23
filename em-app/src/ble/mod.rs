@@ -122,7 +122,13 @@ pub const PPCP_MAX_INTERVAL_UNITS: u16 = 40;
 /// See [`PPCP_MIN_INTERVAL_UNITS`].
 pub const PPCP_LATENCY: u16 = 0;
 /// See [`PPCP_MIN_INTERVAL_UNITS`].
+#[cfg(not(feature = "ble-ota"))]
 pub const PPCP_TIMEOUT_UNITS: u16 = 42;
+/// See [`PPCP_MIN_INTERVAL_UNITS`]. With the update service the supervision timeout is that of
+/// the node's own requests ([`CONN_SUPERVISION_MS`]), not ZephCore's 420 ms: some centrals (Windows)
+/// use the reported value for the whole link, and a weak signal or a flash write can then end it.
+#[cfg(feature = "ble-ota")]
+pub const PPCP_TIMEOUT_UNITS: u16 = (CONN_SUPERVISION_MS / 10) as u16;
 
 /// Longest GAP Device Name a phone may write (Zephyr `CONFIG_BT_DEVICE_NAME_MAX`, as ZephCore).
 pub const GAP_NAME_WRITE_MAX: usize = 29;
@@ -689,6 +695,17 @@ impl ConnPace {
         self.issue(PaceRequest::Relaxed, now_ms)
     }
 
+    /// The link runs on a short supervision timeout (see [`TimeoutAsk`]). Asks for the relaxed
+    /// parameters like [`on_sync_finished`](Self::on_sync_finished), but leaves a held-back
+    /// request alone: every request of ours carries the long timeout.
+    #[cfg(any(feature = "ble-ota", test))]
+    pub fn on_short_timeout(&mut self, now_ms: u32) -> Option<PaceRequest> {
+        if self.deferred.is_some() {
+            return None;
+        }
+        self.on_sync_finished(now_ms)
+    }
+
     /// Milliseconds from `now_ms` until [`poll`](Self::poll) has something to do; `None` for
     /// never. Drives the connection task's timer.
     pub fn due_ms(&self, now_ms: u32) -> Option<u32> {
@@ -742,6 +759,69 @@ impl ConnPace {
             (PaceRequest::Fast, false) => self.refusals = self.refusals.saturating_add(1),
             (PaceRequest::Relaxed, _) => self.state = Pace::Relaxed,
         }
+    }
+}
+
+/// A supervision timeout below this is too short for the update service's links.
+#[cfg(any(feature = "ble-ota", test))]
+pub const SHORT_SUPERVISION_MS: u64 = 2_000;
+/// How long a link must have been settled (authenticated, no pairing and no Service Changed
+/// under way) before its short supervision timeout is acted on.
+#[cfg(any(feature = "ble-ota", test))]
+pub const TIMEOUT_ASK_DELAY_MS: u32 = 1_500;
+
+/// Decides when a link on a short supervision timeout gets its one request for a longer one.
+/// Pure, on the same clock as [`ConnPace`], which makes the request
+/// ([`ConnPace::on_short_timeout`]). One per connection.
+///
+/// A central may also shorten the timeout later (it reads the preferred parameters after
+/// connecting), so the link is watched until the request was used up.
+#[cfg(any(feature = "ble-ota", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimeoutAsk {
+    /// When the request is due.
+    at: Option<u32>,
+    /// The one request was used.
+    done: bool,
+}
+
+#[cfg(any(feature = "ble-ota", test))]
+impl TimeoutAsk {
+    /// For a new connection: nothing due.
+    pub const fn new() -> Self {
+        Self {
+            at: None,
+            done: false,
+        }
+    }
+
+    /// The link's state now: `settled` as in [`TIMEOUT_ASK_DELAY_MS`], and its supervision
+    /// timeout (0 when the stack does not know it, which counts as short).
+    pub fn update(&mut self, now_ms: u32, settled: bool, supervision_ms: u64) {
+        if self.done || !settled || supervision_ms >= SHORT_SUPERVISION_MS {
+            self.at = None;
+        } else if self.at.is_none() {
+            self.at = Some(now_ms.wrapping_add(TIMEOUT_ASK_DELAY_MS));
+        }
+    }
+
+    /// Milliseconds from `now_ms` until the request is due; `None` for never.
+    pub fn due_ms(&self, now_ms: u32) -> Option<u32> {
+        // A due time that has passed is "behind" the clock: more than the delay ahead of it.
+        self.at.map(|at| match at.wrapping_sub(now_ms) {
+            left if left <= TIMEOUT_ASK_DELAY_MS => left,
+            _ => 0,
+        })
+    }
+
+    /// True once per connection, when the request is due.
+    pub fn take(&mut self, now_ms: u32) -> bool {
+        let due = self.due_ms(now_ms) == Some(0);
+        if due {
+            self.at = None;
+            self.done = true;
+        }
+        due
     }
 }
 
@@ -1400,6 +1480,122 @@ mod tests {
         r.on_busy(PaceRequest::Relaxed);
         assert_eq!(r.due_ms(0), Some(PACE_MIN_GAP_MS));
         assert_eq!(r.poll(PACE_MIN_GAP_MS), Some(PaceRequest::Relaxed));
+    }
+
+    #[test]
+    fn ppcp_timeout_is_zephcores_without_the_update_service() {
+        let ppcp = (
+            PPCP_MIN_INTERVAL_UNITS,
+            PPCP_MAX_INTERVAL_UNITS,
+            PPCP_LATENCY,
+            PPCP_TIMEOUT_UNITS,
+        );
+        #[cfg(not(feature = "ble-ota"))]
+        assert_eq!(ppcp, (24, 40, 0, 42));
+        #[cfg(feature = "ble-ota")]
+        assert_eq!(ppcp, (24, 40, 0, 500));
+    }
+
+    #[test]
+    fn a_short_timeout_is_due_once_after_the_link_settled() {
+        let mut a = TimeoutAsk::new();
+        a.update(0, false, 420);
+        assert_eq!(a.due_ms(0), None);
+        a.update(100, true, 420);
+        assert_eq!(a.due_ms(100), Some(TIMEOUT_ASK_DELAY_MS));
+        // Later updates do not move it.
+        a.update(900, true, 420);
+        let at = 100 + TIMEOUT_ASK_DELAY_MS;
+        assert!(!a.take(at - 1));
+        assert_eq!(a.due_ms(at + 700), Some(0));
+        assert!(a.take(at + 700));
+        // Used up, whatever became of the request.
+        a.update(at + 800, true, 420);
+        assert_eq!(a.due_ms(at + 60_000), None);
+        assert!(!a.take(at + 60_000));
+    }
+
+    #[test]
+    fn a_pairing_or_service_changed_restarts_the_wait() {
+        let mut a = TimeoutAsk::new();
+        a.update(0, true, 420);
+        a.update(1_000, false, 420);
+        assert!(!a.take(TIMEOUT_ASK_DELAY_MS));
+        a.update(6_000, true, 420);
+        assert_eq!(a.due_ms(6_000), Some(TIMEOUT_ASK_DELAY_MS));
+    }
+
+    #[test]
+    fn only_a_timeout_below_two_seconds_is_short() {
+        for (ms, short) in [(0, true), (1_999, true), (2_000, false), (5_000, false)] {
+            let mut a = TimeoutAsk::new();
+            a.update(0, true, ms);
+            assert_eq!(a.due_ms(0).is_some(), short, "{ms} ms");
+        }
+        // Long at first, shortened by the central later; long again before it is due.
+        let mut a = TimeoutAsk::new();
+        a.update(0, true, 5_000);
+        a.update(9_000, true, 420);
+        assert_eq!(a.due_ms(9_000), Some(TIMEOUT_ASK_DELAY_MS));
+        a.update(9_500, true, 5_000);
+        assert!(!a.take(9_000 + TIMEOUT_ASK_DELAY_MS));
+    }
+
+    #[test]
+    fn the_short_timeout_wait_survives_the_clock_wrapping() {
+        let mut a = TimeoutAsk::new();
+        let t = u32::MAX - 10;
+        a.update(t, true, 420);
+        assert_eq!(a.due_ms(u32::MAX), Some(TIMEOUT_ASK_DELAY_MS - 10));
+        assert!(a.take(t.wrapping_add(TIMEOUT_ASK_DELAY_MS)));
+    }
+
+    #[test]
+    fn pace_short_timeout_asks_relaxed_and_a_burst_still_goes_fast() {
+        for ok in [true, false] {
+            let mut p = ConnPace::new();
+            assert_eq!(p.on_short_timeout(0), Some(PaceRequest::Relaxed));
+            p.on_result(PaceRequest::Relaxed, ok);
+            // No repeat, not after a refusal and not when the sync finishes.
+            assert_eq!(p.due_ms(60_000), None);
+            assert_eq!(p.on_sync_finished(60_000), None);
+            // An upload still gets the fast parameters.
+            fast(&mut p, 61_000);
+        }
+    }
+
+    #[test]
+    fn pace_short_timeout_keeps_the_gap_and_the_busy_retry() {
+        let mut p = ConnPace::new();
+        fast_refused(&mut p, 0);
+        assert_eq!(p.on_short_timeout(500), None);
+        assert_eq!(p.poll(PACE_MIN_GAP_MS + 99), None);
+        let t = PACE_MIN_GAP_MS + 100;
+        assert_eq!(p.poll(t), Some(PaceRequest::Relaxed));
+        p.on_busy(PaceRequest::Relaxed);
+        assert_eq!(p.poll(t + PACE_MIN_GAP_MS - 1), None);
+        assert_eq!(p.poll(t + PACE_MIN_GAP_MS), Some(PaceRequest::Relaxed));
+    }
+
+    #[test]
+    fn pace_short_timeout_leaves_other_requests_alone() {
+        // Already fast, or already relaxed: those requests carried the long timeout.
+        let mut p = ConnPace::new();
+        fast(&mut p, 0);
+        assert_eq!(p.on_short_timeout(5_000), None);
+        assert_eq!(p.state(), Pace::Fast);
+        let mut r = ConnPace::new();
+        assert_eq!(r.on_sync_finished(0), Some(PaceRequest::Relaxed));
+        r.on_result(PaceRequest::Relaxed, true);
+        assert_eq!(r.on_short_timeout(5_000), None);
+        assert_eq!(r.due_ms(5_000), None);
+        // A held-back fast request stays the next one.
+        let mut q = ConnPace::new();
+        fast_refused(&mut q, 0);
+        assert_eq!(q.on_write(300), None);
+        assert_eq!(q.on_write(400), None);
+        assert_eq!(q.on_short_timeout(500), None);
+        assert_eq!(q.poll(PACE_MIN_GAP_MS + 100), Some(PaceRequest::Fast));
     }
 
     #[test]
