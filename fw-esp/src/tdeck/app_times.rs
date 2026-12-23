@@ -10,7 +10,8 @@ pub(super) enum What {
     Hash,
     /// One turn with a piece of that.
     HashPiece,
-    /// Copying an app's sources into its memory and creating its thread, in one go.
+    /// Copying an app's sources into its memory and creating its thread, with whatever ran between the
+    /// pieces.
     Load,
     /// Serving a call, in one go.
     Call,

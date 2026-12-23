@@ -26,6 +26,7 @@ use em_appkit::shelf::ReadApp;
 use em_sdstore::SdError;
 use em_sdstore::app_data::{self, DataCursor, DataDelete, DataSave, DataSize, DataSlot};
 use em_sdstore::apps::{AppCursor, AppReadErr, AppsCursor, AssetCursor};
+use em_ui::app::app_api::ASSET_READ_MAX;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::Instant;
@@ -33,8 +34,8 @@ use log::warn;
 
 use super::sd_task::Store;
 use crate::pure::app_jobs::{
-    self, ASSET_READ_MAX, Answer, CardErr, CardId, Done, Folder, Jobs, Listed, Loaded, Request,
-    SaveTo, SecretBytes, Slots,
+    self, Answer, CardErr, CardId, Done, Folder, Jobs, Listed, Loaded, Request, SaveTo,
+    SecretBytes, Slots,
 };
 
 static JOBS: Mutex<CriticalSectionRawMutex, RefCell<Jobs>> = Mutex::new(RefCell::new(Jobs::new()));
@@ -74,6 +75,16 @@ pub fn take_done() -> Option<Done> {
 pub fn app_closed() {
     drop(with(Jobs::app_closed));
     super::app_shelf::nudge();
+}
+
+/// Whether the request with this ticket has not begun.
+pub fn waits(ticket: u32) -> bool {
+    with(|j| j.waits(ticket))
+}
+
+/// How often a request has cost the store ([`Jobs::losses`]).
+pub fn losses() -> u32 {
+    with(|j| j.losses())
 }
 
 /// The open store, if there is one, and whether a long job runs on it.
@@ -202,13 +213,21 @@ impl Runner {
                 None => return Ok(()),
             },
         };
-        let (answer, r) = match r {
+        let r = match r {
             Ok(None) => return Ok(()),
-            Ok(Some(a)) => (Ok(a), Ok(())),
-            Err(Fail::Request(e)) => (Err(e), Ok(())),
-            Err(Fail::Lost) => (Err(CardErr::Card), Err(SdError::Card)),
+            Ok(Some(a)) => {
+                with(|j| j.finish(Ok(a)));
+                Ok(())
+            }
+            Err(Fail::Request(e)) => {
+                with(|j| j.finish(Err(e)));
+                Ok(())
+            }
+            Err(Fail::Lost) => {
+                with(Jobs::lost);
+                Err(SdError::Card)
+            }
         };
-        with(|j| j.finish(answer));
         super::app_shelf::nudge();
         r
     }

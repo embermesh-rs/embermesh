@@ -132,13 +132,16 @@ const PRESENT_STEP_US: u32 = 200;
 const CALL_STEP_US: (u32, u32) = (200, 5_000);
 /// The most memory for an app that is cleared in one go, bytes: the main thread does it.
 const CLEAR_PIECE: usize = 64 * 1024;
+/// The most of an app's sources that is copied in one go, bytes: the main thread does that too, from
+/// one place in the PSRAM to another.
+const COPY_PIECE: usize = 32 * 1024;
 /// Bytes of output kept for the log.
 const LOG: usize = 1024;
 
 // --- opening ---------------------------------------------------------------------------------------
 
 /// An app to open.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OpenRequest {
     /// Its name, for the user.
     pub name: heapless::String<32>,
@@ -150,6 +153,20 @@ pub struct OpenRequest {
     pub block_kib: u16,
     /// What the user has allowed this app. Never filled from anything that came with the app.
     pub permissions: Permissions,
+}
+
+impl core::fmt::Debug for OpenRequest {
+    /// Without the name and the sources.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let bytes: usize = self.files.iter().map(|(_, text)| text.len()).sum();
+        f.debug_struct("OpenRequest")
+            .field("label", &self.label)
+            .field("files", &self.files.len())
+            .field("bytes", &bytes)
+            .field("block_kib", &self.block_kib)
+            .field("permissions", &self.permissions)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why an app did not open.
@@ -176,6 +193,8 @@ pub enum Why {
     Wifi,
     /// The UI has something to ask that cannot wait.
     Ui,
+    /// A phone is being paired.
+    Pairing,
 }
 
 /// How an app's closing went.
@@ -787,9 +806,12 @@ impl Session {
             unsafe { core::slice::from_raw_parts_mut(block.ptr.cast().as_ptr(), size / 8) };
         let mut seed = [0; 4];
         crate::RNG.rng().fill_bytes(&mut seed);
-        let app = App::load(cells, &sources, u32::from_le_bytes(seed))
-            .map_err(OpenErr::Load)?
-            .allow(request.permissions);
+        let mut loading =
+            App::begin(cells, &sources, u32::from_le_bytes(seed)).map_err(OpenErr::Load)?;
+        while loading.step(COPY_PIECE) {
+            embassy_futures::yield_now().await;
+        }
+        let app = loading.finish().allow(request.permissions);
         // SAFETY: `gfx::BYTES` zeroed bytes that live as long as the block (see above). Besides the
         // app only `Session::picture` reads them, while the app waits in `present`.
         let picture_ptr = unsafe { Picture::new(picture.ptr) };

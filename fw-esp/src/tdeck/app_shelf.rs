@@ -27,6 +27,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use em_app::MESH;
 use em_app::mesh_task::PLATFORM_FILE_MAX;
@@ -97,6 +98,15 @@ static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Has the UI task look after the apps on the card.
 pub(super) fn nudge() {
     WAKE.signal(());
+}
+
+/// A backup did not begin, because an app's save before it failed. The UI has to say so.
+static BACKUP_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Has the UI say that a backup has failed that it has not seen begin.
+pub(super) fn backup_failed() {
+    BACKUP_FAILED.store(true, Ordering::Release);
+    nudge();
 }
 
 /// Completes when there is something for [`CardApps::poll`].
@@ -217,6 +227,14 @@ impl Card for Tasks {
         app_card::store()
     }
 
+    fn waits(&self, ticket: u32) -> bool {
+        app_card::waits(ticket)
+    }
+
+    fn losses(&self) -> u32 {
+        app_card::losses()
+    }
+
     fn app_closed(&mut self) {
         app_card::app_closed();
     }
@@ -231,8 +249,11 @@ struct Tdeck<'a> {
 impl Platform for Tdeck<'_> {
     fn card(&self) -> CardView {
         if let Some((store, working)) = app_card::store() {
-            let epoch = store.epoch;
-            return CardView::Open { epoch, working };
+            return CardView::Open {
+                epoch: store.epoch,
+                card: store.card,
+                working,
+            };
         }
         match UI_BRIDGE.handle().storage().state {
             StorageState::NoCard => CardView::None,
@@ -310,6 +331,8 @@ pub struct CardApps {
     start: Option<StartApp>,
     /// The app that runs, or still saves what it has changed.
     run: Option<Running>,
+    /// An app has ended, and its last changes are not on the card: the UI has to say so.
+    changes_lost: bool,
     /// [`Shared::resets`] as of the last look.
     resets: u32,
     /// Since when an app is being hashed.
@@ -324,6 +347,7 @@ impl Default for CardApps {
             shelf: AppShelf::new(SERVED),
             start: None,
             run: None,
+            changes_lost: false,
             resets: 0,
             hashing: None,
             saving: None,
@@ -353,6 +377,7 @@ impl CardApps {
         run.keep(&mut Tasks, now_ms());
         measure(&mut self.saving, run.is_saving(), What::Save);
         if let Some(run) = self.run.take_if(|r| r.is_over()) {
+            self.changes_lost |= run.changes_lost();
             run.finish(&mut Tasks);
             info!("apps: the app is done with the card");
             // Another one may wait for that.
@@ -453,11 +478,21 @@ impl AppPort for CardApps {
     }
 
     fn app_cmd(&mut self, c: AppCmd) -> Result<(), AppCmdErr> {
+        if c == AppCmd::Cancel && self.start.take().is_some() {
+            // The shelf is done with it, but it has not begun.
+            self.not_begun();
+        }
         self.with_shelf(|shelf, a, p| shelf.cmd(c, a, p))
             .unwrap_or(Err(AppCmdErr::Busy))
     }
 
     fn take_app_result(&mut self) -> Option<AppResult> {
+        if BACKUP_FAILED.swap(false, Ordering::AcqRel) {
+            return Some(AppResult::BackupFailed);
+        }
+        if core::mem::take(&mut self.changes_lost) {
+            return Some(AppResult::ChangesLost);
+        }
         self.shelf.take_result()
     }
 }

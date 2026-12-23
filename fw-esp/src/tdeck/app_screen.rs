@@ -35,6 +35,7 @@ use embassy_time::{Instant, Timer};
 use esp_hal::dma::DmaTxBuf;
 use log::{info, warn};
 
+use super::app_card;
 use super::app_shelf::Tasks;
 use super::app_times::{self, What};
 use super::apps::{self, Closed, OpenErr, OpenRequest, Request, Session, Why};
@@ -148,7 +149,7 @@ fn take_app(node: &mut Node) -> Option<Opening> {
     };
     Some(Opening {
         // It has no folder on the card, and nothing saved.
-        run: Running::new(AppId::new(b"BUILT-IN")?, perms, None),
+        run: Running::new(AppId::new(b"BUILT-IN")?, perms, None, app_card::losses()),
         request,
         older_data: false,
     })
@@ -166,7 +167,8 @@ fn from_card(app: StartApp) -> Opening {
         StartData::Table { data, older } => (DataState::loaded(data.map(|d| d.0)), older),
         StartData::Damaged => (DataState::Damaged, false),
     };
-    let run = Running::new(cfg.id, perms, Some(Saved { data, store }));
+    let saved = Some(Saved { data, store });
+    let run = Running::new(cfg.id, perms, saved, app_card::losses());
     let request = OpenRequest {
         // An app's name is shorter than that.
         name: heapless::String::try_from(cfg.name.as_str()).unwrap_or_default(),
@@ -208,6 +210,7 @@ fn end_page(why: Why, closed: &Closed) -> AppEnd<'_> {
         (Why::TimeLimit, _) => EndCause::TooLong,
         (Why::Wifi, _) => EndCause::WifiOn,
         (Why::Ui, _) => EndCause::NeededScreen,
+        (Why::Pairing, _) => EndCause::Pairing,
         // Its own end, or the user's wish.
         (Why::Ended | Why::Held, _) => return AppEnd::Quiet,
     })
@@ -297,7 +300,8 @@ async fn screen(
         // Before anything is done for the app.
         let why = app
             .over()
-            .or_else(|| (ui.app_must_yield() || pairing()).then_some(Why::Ui));
+            .or_else(|| ui.app_must_yield().then_some(Why::Ui))
+            .or_else(|| pairing().then_some(Why::Pairing));
         if let Some(why) = why {
             // An unlit panel is lit when the UI is on it.
             *light = if view.is_lit() || lcd.is_asleep() {

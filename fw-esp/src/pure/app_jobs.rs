@@ -32,8 +32,6 @@ use zeroize::Zeroizing;
 pub const WAITING: usize = 4;
 /// Requests that can be waiting, running, or answered and not taken yet.
 pub const OPEN: usize = 8;
-/// The most bytes of an asset that one request reads: what fits in the reply to an app.
-pub const ASSET_READ_MAX: u16 = 16 * 1024;
 
 /// The id of a store on a card.
 pub type CardId = [u8; 16];
@@ -62,7 +60,7 @@ pub enum Request {
         name: heapless::String<12>,
         /// Where to begin.
         offset: u32,
-        /// How much to read, at most [`ASSET_READ_MAX`].
+        /// How much to read, at most [`ASSET_READ_MAX`](em_ui::app::app_api::ASSET_READ_MAX).
         len: u16,
     },
     /// Load what an app has saved, for its start. Its saves go to this card from then on.
@@ -111,7 +109,7 @@ pub struct Listed {
 }
 
 /// What a request gave.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Answer {
     /// The apps on the card, in no order, and whether the card has more.
     Apps(Vec<Listed>, bool),
@@ -127,6 +125,21 @@ pub enum Answer {
     Size(u32),
     /// Nothing is left.
     Deleted,
+}
+
+impl core::fmt::Debug for Answer {
+    /// Of what is on the card only how much it is.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Apps(apps, more) => write!(f, "Apps(<{}>, {more})", apps.len()),
+            Self::App(app) => f.debug_tuple("App").field(app).finish(),
+            Self::Asset(bytes) => write!(f, "Asset(<{} bytes>)", bytes.len()),
+            Self::Loaded(l, store) => f.debug_tuple("Loaded").field(l).field(store).finish(),
+            Self::Saved => f.write_str("Saved"),
+            Self::Size(n) => write!(f, "Size({n})"),
+            Self::Deleted => f.write_str("Deleted"),
+        }
+    }
 }
 
 /// Why a request gave nothing.
@@ -307,6 +320,8 @@ pub struct Jobs {
     running: Option<Running>,
     done: Deque<Done, OPEN>,
     bound: Option<Bound>,
+    /// Counts the requests that cost the store.
+    losses: u32,
 }
 
 /// An answer with its request's ticket.
@@ -332,6 +347,7 @@ impl Jobs {
             running: None,
             done: Deque::new(),
             bound: None,
+            losses: 0,
         }
     }
 
@@ -385,6 +401,17 @@ impl Jobs {
     /// The next answer.
     pub fn take_done(&mut self) -> Option<Done> {
         self.done.pop_front()
+    }
+
+    /// Whether the request with this ticket has not begun: something else at the card comes first.
+    pub fn waits(&self, ticket: u32) -> bool {
+        self.waiting.iter().any(|w| w.ticket == ticket)
+    }
+
+    /// How often a request has found the card failing, so that the store was closed for it: the message
+    /// history could not be written until it was open again. Wraps.
+    pub fn losses(&self) -> u32 {
+        self.losses
     }
 
     /// The app that data was loaded for is closed, or did not start. Its saves still go to the card if
@@ -516,6 +543,12 @@ impl Jobs {
             });
         }
         self.answer(r.ticket, result);
+    }
+
+    /// The card has failed in the request that runs, and the store closes: answers it.
+    pub fn lost(&mut self) {
+        self.losses = self.losses.wrapping_add(1);
+        self.finish(Err(CardErr::Card));
     }
 
     fn answer(&mut self, ticket: u32, result: Result<Answer, CardErr>) {
@@ -666,6 +699,64 @@ mod tests {
         let second = j.opened(A);
         assert!(second.card == A && second.epoch != first.epoch);
         assert_eq!(j.store(), Some((second, false)));
+    }
+
+    #[test]
+    fn a_request_that_costs_the_store_is_counted() {
+        let mut j = open();
+        let t = j.ask(Request::Scan).unwrap();
+        assert!(j.waits(t) && !j.waits(t + 1));
+        j.next(true).unwrap();
+        assert!(!j.waits(t), "it has begun");
+        // Also when nobody wants the answer any more.
+        j.cancel(t);
+        j.lost();
+        j.closed();
+        assert_eq!(errors(&mut j), [(t, CardErr::Card)]);
+        assert_eq!(j.losses(), 1);
+        // Any other failure costs nothing, nor does a card that is taken out.
+        j.opened(A);
+        j.ask(Request::Scan).unwrap();
+        j.next(true).unwrap();
+        j.finish(Err(CardErr::Card));
+        j.closed();
+        assert_eq!(j.losses(), 1);
+    }
+
+    #[test]
+    fn debug_output_has_only_lengths() {
+        let name = heapless::String::try_from("HUSH.TXT").unwrap();
+        let listed = Listed {
+            id: id("SECRET"),
+            cfg: Err(Broken::NoCfg),
+        };
+        let file = em_appkit::package::FileBuf {
+            name,
+            data: vec![104; 5],
+        };
+        let app = ReadApp {
+            files: vec![file],
+            saved_data: Some(3),
+        };
+        let table = Loaded::Table {
+            data: SecretBytes(Zeroizing::new(vec![104; 5])),
+            older: false,
+        };
+        for a in [
+            Answer::Apps(vec![listed], false),
+            Answer::App(app),
+            Answer::Asset(vec![104; 5]),
+            Answer::Loaded(table, Store { epoch: 1, card: A }),
+        ] {
+            let shown = std::format!("{a:?}");
+            assert!(
+                shown.contains("<5 bytes>") || shown.contains("<1>"),
+                "{shown}"
+            );
+            for no in ["104", "HUSH", "SECRET"] {
+                assert!(!shown.contains(no), "{shown}");
+            }
+        }
     }
 
     #[test]

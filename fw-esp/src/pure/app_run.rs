@@ -12,6 +12,9 @@
 //!   used, the table in memory goes on. When the load fails or finds damaged data, nothing is saved
 //!   while that store is open.
 //! - Without a card the app goes on; its changes wait in memory.
+//! - While the card fails in a request of an app, the message history cannot be written. After
+//!   [`LOSSES_MAX`] such failures in a run the app gets nothing more from the card, and nothing is saved.
+//!   A success in between changes nothing about that: the app would go on to the same bad place.
 //! - Every answer of the storage task is known by its ticket ([`Running::answer`]). One that nobody
 //!   waits for any more changes nothing.
 
@@ -27,6 +30,9 @@ use em_ui::screens::appui::AppUi;
 
 use super::app_jobs::{Answer, CardErr, CardId, Done, Loaded, Request, SecretBytes, Store};
 
+/// So often a run may cost the store ([`Jobs::losses`](super::app_jobs::Jobs::losses)).
+pub const LOSSES_MAX: u32 = 2;
+
 /// The storage task, as a running app needs it.
 pub trait Card {
     /// Asks for something; the ticket of the answer.
@@ -39,6 +45,10 @@ pub trait Card {
     fn cancel(&mut self, ticket: u32);
     /// The open store, and whether a long job runs on it.
     fn store(&self) -> Option<(Store, bool)>;
+    /// The request with this ticket has not begun.
+    fn waits(&self, ticket: u32) -> bool;
+    /// How often a request about apps has cost the store. Wraps.
+    fn losses(&self) -> u32;
     /// The app whose data was loaded last is gone, with its last save.
     fn app_closed(&mut self);
 }
@@ -64,7 +74,6 @@ enum Open {
 }
 
 /// An asset that the storage task reads.
-#[derive(Debug)]
 struct Asset {
     card: u32,
     api: Ticket,
@@ -72,10 +81,21 @@ struct Asset {
     got: Option<Result<Vec<u8>, AssetErr>>,
 }
 
+impl core::fmt::Debug for Asset {
+    /// Without the bytes.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let bytes = self.got.as_ref().map(|r| r.as_ref().map(Vec::len));
+        f.debug_struct("Asset")
+            .field("card", &self.card)
+            .field("bytes", &bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Where the app's data can be saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
-    /// Never: there was no data to go on from.
+    /// Never: there was no data to go on from, or the card has failed too often.
     Never,
     /// In the store with this number.
     In(u32),
@@ -88,7 +108,6 @@ enum Place {
 }
 
 /// The open call: its operation, and the two parts of the mailbox.
-#[derive(Debug)]
 pub struct Mail<'a> {
     /// The operation.
     pub op: u16,
@@ -98,6 +117,17 @@ pub struct Mail<'a> {
     pub reply: &'a mut [u8],
 }
 
+impl core::fmt::Debug for Mail<'_> {
+    /// Without what the app sent.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Mail")
+            .field("op", &self.op)
+            .field("request", &self.request.len())
+            .field("reply", &self.reply.len())
+            .finish()
+    }
+}
+
 /// A run of an app (see the module documentation).
 #[derive(Debug)]
 pub struct Running {
@@ -105,6 +135,8 @@ pub struct Running {
     api: AppApi,
     /// The card the app came from, if it came from one.
     card: Option<CardId>,
+    /// [`Card::losses`] at the start.
+    losses: u32,
     place: Place,
     open: Open,
     asset: Option<Asset>,
@@ -129,8 +161,8 @@ fn asset_err(e: CardErr) -> AssetErr {
 
 impl Running {
     /// The app starts. `perms` come from the owner's approval. `saved` is `None` for an app that is
-    /// not from a card: it cannot save anything.
-    pub fn new(id: AppId, perms: Perms, saved: Option<Saved>) -> Self {
+    /// not from a card: it cannot save anything. `losses` is what [`Card::losses`] says now.
+    pub fn new(id: AppId, perms: Perms, saved: Option<Saved>, losses: u32) -> Self {
         let (data, card, place) = match saved {
             None => (DataState::NoCard, None, Place::Never),
             Some(Saved { data, store }) => {
@@ -145,11 +177,17 @@ impl Running {
             id,
             api: AppApi::new(id, perms, data, card.unwrap_or_default()),
             card,
+            losses,
             place,
             open: Open::None,
             asset: None,
             save: None,
         }
+    }
+
+    /// The card has failed too often in this run.
+    fn gave_up(&self, card: &dyn Card) -> bool {
+        card.losses().wrapping_sub(self.losses) >= LOSSES_MAX
     }
 
     // ---- calls -----------------------------------------------------------------------------------
@@ -219,7 +257,9 @@ impl Running {
     ) -> Option<app_api::Answer> {
         // As with its data: another card is no card.
         let other = |here: &(Store, bool)| self.card.is_some_and(|c| c != here.0.card);
-        let asked = if card.store().as_ref().is_some_and(other) {
+        let asked = if self.gave_up(card) {
+            Err(CardErr::Card)
+        } else if card.store().as_ref().is_some_and(other) {
             Err(CardErr::NoCard)
         } else {
             card.ask(Request::Asset {
@@ -307,6 +347,11 @@ impl Running {
     /// app's end until [`Running::is_over`].
     pub fn keep(&mut self, card: &mut dyn Card, now_ms: u64) {
         self.follow_store(card);
+        if let Some((ticket, save)) = self.save
+            && !card.waits(ticket)
+        {
+            self.api.save_began(save, now_ms);
+        }
         if let Some(s) = self.api.take_save(now_ms) {
             // It has taken too long.
             self.stop_saving(card);
@@ -324,6 +369,14 @@ impl Running {
     }
 
     fn follow_store(&mut self, card: &mut dyn Card) {
+        if self.place != Place::Never && self.gave_up(card) {
+            self.api.card_gone();
+            self.stop_saving(card);
+            if let Place::Loading { ticket, .. } = self.place {
+                card.cancel(ticket);
+            }
+            self.place = Place::Never;
+        }
         let now = card.store();
         let epoch = now.map(|(s, _)| s.epoch);
         match self.place {
@@ -360,6 +413,11 @@ impl Running {
     pub fn is_over(&self) -> bool {
         // A card that is coming back may still take the last changes.
         self.api.is_over() && !matches!(self.place, Place::Loading { .. })
+    }
+
+    /// Whether the app is over and what it changed last is not on the card. The user is to be told.
+    pub fn changes_lost(&self) -> bool {
+        self.is_over() && self.api.changes_lost()
     }
 
     /// Lets go of everything, also of a save that has not ended: another app may start.

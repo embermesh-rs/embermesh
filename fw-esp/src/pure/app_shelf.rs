@@ -12,11 +12,14 @@
 //!   nobody waits for any more is cancelled.
 //! - The files of an app are hashed a piece at a time, [`HASH_PIECE`] bytes in a turn: all of them at
 //!   once would hold up the radio's packets, Bluetooth and the screen.
-//! - The saved data is loaded before a start, and not before the last app has saved its own. An app that was allowed when there was none does not
-//!   start when there is some: the owner is asked again. When the card cannot say, no app starts.
+//! - The saved data is loaded before a start, and not before the last app has saved its own. An app that
+//!   was allowed when there was none does not start when there is some: the owner is asked again. When the
+//!   card cannot say, no app starts.
 //! - Right before a start the approvals and the WiFi are looked at once more.
 //! - After a factory reset of the approvals nothing from before goes on.
-//! - The list follows the card: it is read again after every opening of the store.
+//! - The list follows the card: it is read again after every opening of the store. Not when reading it
+//!   has failed: the failure may be what closed the store, and the message history needs that. Then it is
+//!   read when the owner asks for it, or when the card was taken out or is another one.
 
 extern crate alloc;
 
@@ -34,7 +37,7 @@ use em_ui::model::{
     CardState, Opening,
 };
 
-use super::app_jobs::{Answer, CardErr, Done, Listed, Loaded, Request, SecretBytes, Store};
+use super::app_jobs::{Answer, CardErr, CardId, Done, Listed, Loaded, Request, SecretBytes, Store};
 
 /// How often [`AppShelf::poll`] wants to be called while an approval is being written, ms.
 const SAVE_POLL_MS: u32 = 500;
@@ -54,6 +57,8 @@ pub enum CardView {
     Open {
         /// Moves with every opening.
         epoch: u32,
+        /// The store.
+        card: CardId,
         /// A long job runs: nothing is read for apps.
         working: bool,
     },
@@ -156,8 +161,10 @@ struct List {
     asked: Option<u32>,
     /// All apps by name, and whether the card has more; `None` while it was not read.
     apps: Option<(Vec<Listed>, bool)>,
-    /// Reading it failed.
+    /// Reading it failed. It stays so when the store is opened again.
     failed: bool,
+    /// The card in use, or the one that was last.
+    card: Option<CardId>,
 }
 
 /// A `Revoke` whose write has not ended.
@@ -282,11 +289,15 @@ impl AppShelf {
             CardView::Open { epoch, .. } => Some(epoch),
             _ => None,
         };
+        // A card that is taken out while it is in use counts as lost, not as gone: another one shows.
+        let other = matches!(now, CardView::Open { card, .. } if self.list.card.replace(card) != Some(card));
+        if now == CardView::None || other {
+            self.list.failed = false;
+        }
         if epoch(self.card) != epoch(now) {
             // Another card, or the same one after it was away: anything may have changed.
             self.list.apps = None;
-            self.list.failed = false;
-            self.list.wanted = self.list.used;
+            self.list.wanted = self.list.used && !self.list.failed;
             self.sizes.clear();
         }
         self.card = now;
@@ -310,11 +321,7 @@ impl AppShelf {
         self.list.asked = None;
         match result {
             Ok((mut apps, more)) => {
-                apps.sort_unstable_by(|x, y| {
-                    key(x)
-                        .cmp(key(y))
-                        .then_with(|| x.id.as_str().cmp(y.id.as_str()))
-                });
+                sort(&mut apps);
                 self.list.apps = Some((apps, more));
                 self.list.failed = false;
             }
@@ -325,6 +332,7 @@ impl AppShelf {
             Err(_) => {
                 self.list.apps = None;
                 self.list.failed = true;
+                self.list.wanted = false;
             }
         }
     }
@@ -548,6 +556,7 @@ impl AppShelf {
             && let Some(l) = apps.iter_mut().find(|l| l.id == package.cfg().id)
         {
             l.cfg = Ok(package.cfg().clone());
+            sort(apps);
         }
     }
 
@@ -570,6 +579,7 @@ impl AppShelf {
             AppCmd::Rescan => {
                 self.list.used = true;
                 self.list.wanted = true;
+                self.list.failed = false;
                 self.scan(p);
                 self.changed();
             }
@@ -733,8 +743,13 @@ impl AppShelf {
         } else {
             Opening::Reading
         };
-        if self.starting.is_some() {
-            return at_work;
+        if let Some(s) = &self.starting {
+            // While the last app still saves, nothing is being done for this one, and the owner may leave.
+            return if s.ticket.is_none() {
+                Opening::Reading
+            } else {
+                at_work
+            };
         }
         match self.shelf.state() {
             ShelfState::None => Opening::None,
@@ -757,6 +772,15 @@ impl AppShelf {
             ShelfState::Failed(_, why) => Opening::Failed(why),
         }
     }
+}
+
+/// By name, and then by id. The UI shows the first [`CARD_APPS_MAX`] in this order.
+fn sort(apps: &mut [Listed]) {
+    apps.sort_unstable_by(|x, y| {
+        key(x)
+            .cmp(key(y))
+            .then_with(|| x.id.as_str().cmp(y.id.as_str()))
+    });
 }
 
 /// What the list is sorted by.

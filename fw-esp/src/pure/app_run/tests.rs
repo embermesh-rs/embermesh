@@ -6,7 +6,7 @@ use std::vec;
 use em_appkit::call;
 use em_appkit::kv::{Kv, SAVE_QUIET_MS};
 use em_appkit::value::{REPLY_MAX, Reader, Value, Writer};
-use em_ui::app::app_api::{ASSET_WAIT_MS, SAVE_WAIT_MS};
+use em_ui::app::app_api::{ASSET_WAIT_MS, SAVE_RETRY_MS, SAVE_WAIT_MS};
 use em_ui::model::{
     AdvertKind, ChannelSummary, ContactSummary, ConvId, ConvSummary, Message, MsgId, NodeEvent,
     NodeStatus, Revisions, SendError,
@@ -92,6 +92,12 @@ impl Card for Fake {
     fn store(&self) -> Option<(Store, bool)> {
         self.jobs.store()
     }
+    fn waits(&self, ticket: u32) -> bool {
+        self.jobs.waits(ticket)
+    }
+    fn losses(&self) -> u32 {
+        self.jobs.losses()
+    }
     fn app_closed(&mut self) {
         self.closed += 1;
         self.jobs.app_closed();
@@ -112,6 +118,13 @@ struct Bench {
     ui: AppUi,
     card: Fake,
     has: Has,
+    /// The kinds of requests that find a bad place on the card: the store closes, and is open again at the
+    /// next turn.
+    bad: &'static [&'static str],
+    /// How often the store was lost so.
+    losses: u32,
+    /// The user was told about changes that are not saved.
+    told: bool,
     /// The tables that were saved, by card, as the number of their bytes.
     saves: Vec<(CardId, usize)>,
     loads: u32,
@@ -139,10 +152,14 @@ impl Bench {
                     data: DataState::loaded(None),
                     store,
                 }),
+                0,
             )),
             ui: AppUi::new("Notes", false),
             card,
             has: Has::Table,
+            bad: &[],
+            losses: 0,
+            told: false,
             saves: Vec::new(),
             loads: 0,
             reply: vec![0; REPLY_MAX],
@@ -160,6 +177,18 @@ impl Bench {
             return false;
         };
         let (store, _) = self.card.jobs.store().unwrap();
+        let kind = match r {
+            Request::Load(_) => "load",
+            Request::Save(..) => "save",
+            _ => "asset",
+        };
+        if self.bad.contains(&kind) {
+            self.losses += 1;
+            self.card.jobs.lost();
+            self.card.jobs.closed();
+            self.card.jobs.opened(CARD);
+            return true;
+        }
         let answer = match r {
             Request::Load(_) => {
                 self.loads += 1;
@@ -197,6 +226,7 @@ impl Bench {
         }
         run.keep(&mut self.card, self.now);
         if run.is_over() {
+            self.told |= run.changes_lost();
             self.run.take().unwrap().finish(&mut self.card);
         }
     }
@@ -388,7 +418,8 @@ fn damaged_data_at_the_start_is_never_touched() {
     let mut b = Bench::new();
     let (store, _) = b.card.jobs.store().unwrap();
     let data = DataState::Damaged;
-    b.run = Some(Running::new(id(), Perms::NONE, Some(Saved { data, store })));
+    let saved = Some(Saved { data, store });
+    b.run = Some(Running::new(id(), Perms::NONE, saved, 0));
     let args = [Value::Str(b"k"), Value::Str(b"v")];
     let failed = call::Status::Failed.code();
     assert_eq!(b.call(call::STORE_SET, &args), failed);
@@ -405,7 +436,7 @@ fn damaged_data_at_the_start_is_never_touched() {
 #[test]
 fn an_app_that_is_not_from_a_card_leaves_the_card_alone() {
     let mut b = Bench::new();
-    b.run = Some(Running::new(id(), Perms::NONE, None));
+    b.run = Some(Running::new(id(), Perms::NONE, None, 0));
     assert_eq!(b.call(call::STORE_GET, &[Value::Str(b"k")]), NO_CARD);
     b.eject();
     b.card.jobs.opened(CARD);
@@ -457,26 +488,161 @@ fn a_card_that_does_not_answer_holds_up_the_next_app_for_a_time_only() {
     b.turn(0);
     // The save has begun and hangs.
     b.card.jobs.next(true).unwrap();
+    b.turn(100);
     b.turn(SAVE_WAIT_MS - 1);
     assert!(b.run.is_some());
     b.turn(1);
     assert!(b.run.is_none());
     assert_eq!(b.card.closed, 1);
+    assert!(b.told);
+}
+
+#[test]
+fn the_last_save_waits_for_a_backup() {
+    let mut b = Bench::new();
+    b.set(b"one");
+    b.card.jobs.set_working(true);
+    b.end();
+    for _ in 0..100 {
+        b.turn(SAVE_WAIT_MS);
+        let now = b.now;
+        assert!(b.run().next_due(now).is_some_and(|at| at <= now + 1000));
+    }
+    b.card.jobs.set_working(false);
+    b.settle();
+    assert_eq!(b.saves.len(), 1);
+    assert!(b.run.is_none() && !b.told);
+}
+
+/// An hour of an app that changes something and reads an asset all the time.
+fn an_hour(b: &mut Bench) {
+    for i in 0..36_000u32 {
+        b.set(&i.to_le_bytes());
+        b.run().called();
+        for _ in 0..3 {
+            b.turn(0);
+            b.work();
+            b.turn(0);
+            if b.serve(call::ASSETS_READ, &asset()).is_some() {
+                break;
+            }
+        }
+        b.turn(100);
+    }
+}
+
+#[test]
+fn an_app_costs_the_message_history_two_openings_at_most() {
+    for bad in [
+        &["load"][..],
+        &["save"],
+        &["asset"],
+        &["load", "save", "asset"],
+    ] {
+        let mut b = Bench::new();
+        b.bad = bad;
+        if bad == ["load"] {
+            // It has to be loaded again only after an opening.
+            b.eject();
+            b.card.jobs.opened(CARD);
+        }
+        an_hour(&mut b);
+        assert_eq!(b.losses, LOSSES_MAX, "{bad:?}");
+        let failed = call::Status::Failed.code();
+        b.now += 1000;
+        b.run().called();
+        let asset = b.serve(call::ASSETS_READ, &asset());
+        assert_eq!(asset.map(|r| r.status), Some(failed));
+        // It goes on in memory, and the owner reads that the last changes are gone.
+        assert!(!b.is_saved());
+        b.end();
+        b.settle();
+        assert!(b.run.is_none() && b.told);
+        assert_eq!(b.losses, LOSSES_MAX);
+    }
+    // On a good card all of it goes on.
+    let mut b = Bench::new();
+    an_hour(&mut b);
+    assert!(b.saves.len() > 300 && b.losses == 0);
+    b.end();
+    b.settle();
+    assert!(b.run.is_none() && !b.told);
+}
+
+#[test]
+fn a_failure_that_nobody_waits_for_any_more_counts_too() {
+    let mut b = Bench::new();
+    for _ in 0..LOSSES_MAX {
+        b.run().called();
+        assert_eq!(b.serve(call::ASSETS_READ, &asset()), None);
+        // The card takes longer than an app waits, and fails then.
+        b.card.jobs.next(true).unwrap();
+        b.turn(ASSET_WAIT_MS);
+        assert_eq!(b.serve(call::ASSETS_READ, &asset()).unwrap().status, BUSY);
+        b.card.jobs.lost();
+        b.card.jobs.closed();
+        b.card.jobs.opened(CARD);
+        b.turn(0);
+        b.settle();
+    }
+    b.run().called();
+    assert!(b.serve(call::ASSETS_READ, &asset()).is_some());
+}
+
+#[test]
+fn a_save_that_failed_is_not_tried_again_at_once_after_an_opening() {
+    let mut b = Bench::new();
+    b.set(b"one");
+    b.turn(SAVE_QUIET_MS);
+    b.bad = &["save"];
+    b.settle();
+    assert_eq!(b.losses, 1);
+    b.bad = &[];
+    b.turn(SAVE_RETRY_MS - 1);
+    b.settle();
+    assert!(b.saves.is_empty());
+    b.turn(1);
+    b.settle();
+    assert_eq!(b.saves.len(), 1);
+    assert!(b.is_saved());
+}
+
+#[test]
+fn debug_output_has_only_lengths() {
+    let mut reply = [104; 6];
+    let mail = Mail {
+        op: 1,
+        request: &[104; 5],
+        reply: &mut reply,
+    };
+    let shown = std::format!("{mail:?}");
+    assert!(shown.contains('5') && shown.contains('6') && !shown.contains("104"));
+    // An asset of ten bytes that has come and was not taken yet.
+    let mut b = Bench::new();
+    b.run().called();
+    assert_eq!(b.serve(call::ASSETS_READ, &asset()), None);
+    b.work();
+    b.turn(0);
+    let shown = std::format!("{:?}", b.run());
+    assert!(shown.contains("Some(Ok(10))"), "{shown}");
+    assert!(!shown.contains("120, 120"), "{shown}");
 }
 
 #[test]
 fn a_save_that_takes_too_long_is_cancelled_before_the_next() {
     let mut b = Bench::new();
     b.set(b"one");
-    b.card.jobs.set_working(true);
     b.turn(SAVE_QUIET_MS);
+    // It has begun and hangs.
+    b.card.jobs.next(true).unwrap();
+    b.turn(100);
     assert!(b.run().is_saving());
     b.turn(SAVE_WAIT_MS);
     for _ in 0..200 {
         b.turn(100);
     }
     assert!(b.run().is_saving(), "the next one");
-    b.card.jobs.set_working(false);
+    b.card.jobs.finish(Err(CardErr::Full));
     b.settle();
     assert_eq!(b.saves.len(), 1);
     assert!(b.is_saved());

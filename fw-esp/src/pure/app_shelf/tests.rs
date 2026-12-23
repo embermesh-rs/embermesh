@@ -36,6 +36,8 @@ struct Fake {
     saved: Vec<(AppId, Saved)>,
     /// The card fails every request with this.
     fail: Option<CardErr>,
+    /// Then the store closes, and is open again at the next turn.
+    loses: bool,
     wifi: bool,
     flash_ok: bool,
     /// Writes the flash was asked to look for.
@@ -161,6 +163,17 @@ impl Fake {
             Request::Asset { .. } | Request::Save(..) => panic!("not asked for by the shelf"),
         };
         self.ran.push(name);
+        if self.loses {
+            self.jobs.lost();
+            self.jobs.closed();
+            let epoch = self.jobs.opened(CARD).epoch;
+            self.card = CardView::Open {
+                epoch,
+                card: CARD,
+                working: false,
+            };
+            return true;
+        }
         self.jobs.finish(match self.fail {
             Some(e) => Err(e),
             None => answer,
@@ -189,6 +202,7 @@ impl Bench {
             folders: Vec::new(),
             saved: Vec::new(),
             fail: None,
+            loses: false,
             wifi: false,
             flash_ok: true,
             raised: 0,
@@ -249,6 +263,7 @@ impl Bench {
         self.p.jobs.opened(card);
         self.p.card = CardView::Open {
             epoch,
+            card,
             working: false,
         };
     }
@@ -404,7 +419,11 @@ fn a_list_that_was_cut_off_is_read_again() {
     assert_eq!(b.apps().len(), 2);
 
     let mut b = Bench::new();
-    let busy = |working| CardView::Open { epoch: 1, working };
+    let busy = |working| CardView::Open {
+        epoch: 1,
+        card: CARD,
+        working,
+    };
     b.p.jobs.set_working(true);
     b.p.card = busy(true);
     b.cmd(AppCmd::Rescan).unwrap();
@@ -428,6 +447,105 @@ fn a_folder_that_cannot_be_read_is_not_read_for_ever() {
     b.cmd(AppCmd::Rescan).unwrap();
     b.settle();
     assert_eq!(b.apps().len(), 2);
+}
+
+#[test]
+fn a_list_whose_reading_costs_the_store_is_read_when_asked_for() {
+    let mut b = Bench::new();
+    b.p.loses = true;
+    b.cmd(AppCmd::Rescan).unwrap();
+    // It comes to rest although every failure brings a new opening.
+    b.settle();
+    assert_eq!(b.s.card_apps().1, CardState::Unreadable);
+    assert_eq!(b.p.ran, ["scan"]);
+    // Nor do later openings, or a lost card, have it read.
+    b.p.jobs.closed();
+    for epoch in 10..13 {
+        for view in [CardView::Unusable, CardView::Starting] {
+            b.p.card = view;
+            b.settle();
+        }
+        b.insert(epoch, CARD);
+        b.settle();
+    }
+    assert_eq!(b.p.ran, ["scan"]);
+    assert_eq!(b.s.card_apps().1, CardState::Unreadable);
+    // The owner looks again: once each time.
+    b.cmd(AppCmd::Rescan).unwrap();
+    assert_eq!(b.s.card_apps().1, CardState::Reading);
+    b.settle();
+    assert_eq!(b.p.ran, ["scan"; 2]);
+    // The slot was seen empty, or another card is in it.
+    for (n, view, card) in [(3, CardView::None, CARD), (4, CardView::Unusable, OTHER)] {
+        b.p.loses = false;
+        b.p.jobs.closed();
+        b.p.card = view;
+        b.poll();
+        b.insert(20 + n, card);
+        b.settle();
+        assert_eq!(b.p.ran.len(), n as usize);
+        assert_eq!(b.apps().len(), 2);
+        b.p.loses = true;
+        b.insert(30 + n, card);
+        b.settle();
+        b.p.ran.pop();
+    }
+}
+
+#[test]
+fn what_costs_the_store_is_not_tried_again_by_itself() {
+    // The app's files.
+    let mut b = Bench::allowed();
+    b.p.ran.clear();
+    b.p.loses = true;
+    b.cmd(AppCmd::Open(id("DICE"))).unwrap();
+    b.settle();
+    // The store is open again, so the list was read once, and that failed too.
+    assert_eq!(b.p.ran, ["read", "scan"]);
+    assert_eq!(b.s.opening(), Opening::Failed(OpenFail::CardStopped));
+    assert!(b.p.started.is_empty());
+
+    // Its data.
+    let mut b = Bench::allowed();
+    b.p.ran.clear();
+    b.cmd(AppCmd::Open(id("DICE"))).unwrap();
+    while b.p.ran != ["read"] {
+        b.poll();
+        b.p.run();
+    }
+    b.p.loses = true;
+    b.settle();
+    assert_eq!(b.p.ran, ["read", "load", "scan"]);
+    assert_eq!(b.s.opening(), Opening::Failed(OpenFail::CardStopped));
+    assert!(b.p.started.is_empty());
+
+    // What the owner asks for on a page.
+    let mut b = Bench::allowed();
+    b.p.ran.clear();
+    b.p.loses = true;
+    b.cmd(AppCmd::DeleteData(id("DICE"))).unwrap();
+    b.settle();
+    assert_eq!(b.p.ran, ["delete", "scan"]);
+    b.cmd(AppCmd::DataSize(id("DICE"))).unwrap();
+    b.settle();
+    assert_eq!(b.p.ran, ["delete", "scan", "size"]);
+}
+
+#[test]
+fn the_owner_may_leave_while_the_last_app_saves() {
+    let mut b = Bench::listed();
+    b.p.busy = true;
+    b.open("DICE");
+    b.allow(false);
+    b.settle();
+    // It is allowed, and the choice is saved.
+    assert_eq!(b.s.opening(), Opening::Reading);
+    b.cmd(AppCmd::Cancel).unwrap();
+    b.p.busy = false;
+    b.settle();
+    assert_eq!(b.s.opening(), Opening::None);
+    assert!(b.p.started.is_empty());
+    assert_eq!(b.state_of("DICE"), CardAppState::Allowed);
 }
 
 #[test]

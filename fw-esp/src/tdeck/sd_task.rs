@@ -87,7 +87,11 @@ use em_sdstore::{
 use em_ui::model::{
     NotReadable, StorageCommand, StorageJob, StorageState, StorageStatus, UiNode as _,
 };
-use embassy_futures::select::{select, select3};
+use embassy_futures::select::select;
+#[cfg(not(feature = "lua-apps"))]
+use embassy_futures::select::select3;
+#[cfg(feature = "lua-apps")]
+use embassy_futures::select::select4;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
@@ -461,10 +465,15 @@ pub fn bench(b: Bench) -> bool {
 /// Wakes the ready loop for a halt or a bench request.
 static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// Has the ready loop look at the requests of the apps ([`super::app_card`]).
+/// Wakes the ready loop for a request about apps ([`super::app_card`]). Apart from [`WAKE`], because an
+/// app can ask without pause, and must not end the pause after a step of card work.
+#[cfg(feature = "lua-apps")]
+static APP_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Has the ready loop look at the requests about apps, once it has paused.
 #[cfg(feature = "lua-apps")]
 pub(super) fn nudge() {
-    WAKE.signal(());
+    APP_WAKE.signal(());
 }
 
 // --- the task ----------------------------------------------------------------------------------
@@ -1016,7 +1025,21 @@ impl Task {
                 Duration::from_millis(u64::from(self.flush_wait().min(ckpt).max(10)))
             };
             // Records, a command, a halt or a bench request end the pause early.
+            #[cfg(not(feature = "lua-apps"))]
             select3(SD.changed(), Timer::after(wait), WAKE.wait()).await;
+            // A request about apps does so only when the pause that its last step needs is over.
+            #[cfg(feature = "lua-apps")]
+            {
+                let rest = sd_policy::step_pause_us(
+                    worked.as_micros(),
+                    crate::chip::shared_spi::display_idle_ms(),
+                );
+                let asked = async {
+                    Timer::after_micros(u64::from(rest)).await;
+                    APP_WAKE.wait().await;
+                };
+                select4(SD.changed(), Timer::after(wait), WAKE.wait(), asked).await;
+            }
             if HALT.signaled() {
                 continue;
             }
@@ -1027,8 +1050,13 @@ impl Task {
                     StorageCommand::Backup { .. } | StorageCommand::DeleteOtherIds
                 );
                 #[cfg(feature = "lua-apps")]
-                if long {
-                    apps.begin_work(store).await?;
+                if long && let Err(e) = apps.begin_work(store).await {
+                    // The command is taken, and the UI has not seen it begin.
+                    if matches!(c, StorageCommand::Backup { .. }) {
+                        warn!("sd: backup not started: an app's save before it failed");
+                        super::app_shelf::backup_failed();
+                    }
+                    return Err(e);
                 }
                 self.command(store, c).await?;
                 #[cfg(feature = "lua-apps")]
