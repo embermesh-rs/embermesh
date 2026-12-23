@@ -213,11 +213,12 @@ static const char *put_item (lua_State *L, struct emlua_out *o, int it, int hand
   };
   static const char *const fields[] = {"id", "text", "style", "max", "items"};
   const char *e, *kind, *handler;
-  size_t at, k, count = 1;
+  size_t at, k, len, count = 1;
   if (!lua_istable(L, it) || field(L, it, "kind") != LUA_TSTRING)
     return "not made by a function of 'ui'";
-  kind = lua_tostring(L, -1);
-  for (k = 0; strcmp(kinds[k].name, kind) != 0; )
+  kind = lua_tolstring(L, -1, &len);
+  /* With the length: the string may go on after a NUL. */
+  for (k = 0; strlen(kinds[k].name) != len || memcmp(kinds[k].name, kind, len) != 0; )
     if (++k == sizeof(kinds) / sizeof(kinds[0])) return "not made by a function of 'ui'";
   handler = kinds[k].handler;
   if ((e = emlua_put_map(o, &at)) != NULL) return e;

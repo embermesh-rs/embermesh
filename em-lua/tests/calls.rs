@@ -727,6 +727,15 @@ fn a_page_with_mistakes_is_an_error() {
         ("ui.page{items = {{kind = 'gauge'}}}", "item 1: not made by"),
         ("ui.page{items = {{kind = 5}}}", "item 1: not made by"),
         (
+            "ui.page{items = {{kind = 'label\\0'}}}",
+            "item 1: not made by",
+        ),
+        (
+            "ui.page{items = {{kind = 'list\\0x'}}}",
+            "item 1: not made by",
+        ),
+        ("ui.page{items = {{kind = 'labe'}}}", "item 1: not made by"),
+        (
             "ui.page{items = {ui.label{}, ui.button{on_click = 'x'}}}",
             "item 2: its handler must be a function",
         ),
