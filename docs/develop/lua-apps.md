@@ -107,13 +107,19 @@ they return `nil, "unsupported"`. On a device all of them do.
 - `node.info()` has `name`, `battery` (percent; nil on USB), `battery_mv`, `charging`, `time` (Unix time),
   `uptime` (seconds) and `radio`, a table with `state` (`"starting"`, `"ok"`, `"tx off"`, `"fault"`),
   `freq_khz`, `bw_hz`, `sf`, `cr` and `tx_dbm`. What is not known is nil.
-- The values of `store` are strings. An app gets no word when it is closed, so call `store.set` as soon
-  as there is something to keep. The firmware writes to the card when nothing has changed for 2
+- The values of `store` are strings. `true` from `store.set` means that the firmware has the value in its
+  memory, not that it is on the card: only `store.saved()` tells that. An app gets no word when it is
+  closed, so call `store.set` as soon as there is something to keep. The firmware writes to the card when nothing has changed for 2
   seconds, at the latest after 10, and when the app ends, however it ends. A power cut loses what is
-  not written yet. Without the card `store` goes on in memory. When the saved data is damaged every
+  not written yet. Without the card `store` goes on in memory, and all of it is lost when the app ends
+  before that card is back. Another card does not count: nothing of this run is written there. When the saved data is damaged every
   function of `store` returns `nil, "failed"`, and the data stays as it is.
 - `store.set` waits a little when an app calls it all the time: it may move about 1 MB in a second,
   where each call counts as the size of all saved data and 4 KiB.
+- `ui.page` and `ui.dialog` wait too: together an app may call them 10 times in a second, and 3 times at
+  once. A call that is refused counts as well.
+- A page has at most 30 items and 200 rows in all its lists together, 100 in one. More is `nil, "too
+  big"`; without memory for a page it is `nil, "full"`.
 - `gfx.present()` returns 0 while the screen is dark. Stop the timers of a game then; the picture comes
   back by itself. Input that lights the screen does not reach the app.
 - `assets.read` gives `"busy"` when the card takes longer than 2 seconds.
