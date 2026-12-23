@@ -2,8 +2,8 @@
 
 How the LilyGo T-Deck runs small Lua programs ("apps"), for whoever adds the next part of it.
 
-**Users cannot open apps yet.** No released image contains the interpreter. Only the bench image
-does, and it runs only the test apps built into it. What is missing is [below](#what-is-missing).
+**No released image contains the interpreter yet.** Only the bench image does. It opens apps from the
+microSD card, and the test apps built into it. What is missing is [below](#what-is-missing).
 
 ## The parts
 
@@ -19,8 +19,10 @@ does, and it runs only the test apps built into it. What is missing is [below](#
 | `apps` | Sample apps, to copy from |
 | `em-ui/src/app/app_page.rs` | The UI's side: the page before an app draws, the page about its end, what waits meanwhile |
 | `fw-esp/src/tdeck/apps.rs` | The app's thread and memory on the T-Deck, the time limit, closing |
-| `fw-esp/src/tdeck/app_screen.rs` | Pictures and input while an app has the screen |
-| `fw-esp/src/pure/app_*.rs` | The decisions of the two files above, without hardware, tested on a PC |
+| `fw-esp/src/tdeck/app_screen.rs` | Pictures, pages, calls and input while an app has the screen |
+| `fw-esp/src/tdeck/app_shelf.rs` | The list of apps, the approvals in the flash, and the way from "open" to a start |
+| `fw-esp/src/tdeck/app_card.rs` | What apps need from the card, one step at a time between the message history's own work |
+| `fw-esp/src/pure/app_*.rs` | The decisions of the four files above, without hardware, tested on a PC |
 
 The firmware features are `lua-apps` (the runtime) and `lua-bench` (that, and a console with test
 apps). A build with either is a bench image: it cannot be signed for a release.
@@ -72,9 +74,9 @@ draw()
 
 ### Asking the firmware
 
-These functions ask the firmware, which decides for each call whether the app may. **Only the
-simulator answers them yet**, and those of `contacts`, `channels`, `messages` and `send` not even there:
-they return `nil, "unsupported"`. On a device all of them do.
+These functions ask the firmware, which decides for each call whether the app may. The bench image and
+the simulator answer them, with the same code. **Those of `contacts`, `channels`, `messages` and `send`
+do nothing yet**: they return `nil, "unsupported"`.
 
 | Function | What it does |
 |---|---|
@@ -107,13 +109,17 @@ they return `nil, "unsupported"`. On a device all of them do.
 - `node.info()` has `name`, `battery` (percent; nil on USB), `battery_mv`, `charging`, `time` (Unix time),
   `uptime` (seconds) and `radio`, a table with `state` (`"starting"`, `"ok"`, `"tx off"`, `"fault"`),
   `freq_khz`, `bw_hz`, `sf`, `cr` and `tx_dbm`. What is not known is nil.
-- The values of `store` are strings. `true` from `store.set` means that the firmware has the value in its
-  memory, not that it is on the card: only `store.saved()` tells that. An app gets no word when it is
-  closed, so call `store.set` as soon as there is something to keep. The firmware writes to the card when nothing has changed for 2
-  seconds, at the latest after 10, and when the app ends, however it ends. A power cut loses what is
-  not written yet. Without the card `store` goes on in memory, and all of it is lost when the app ends
-  before that card is back. Another card does not count: nothing of this run is written there. When the saved data is damaged every
-  function of `store` returns `nil, "failed"`, and the data stays as it is.
+- The values of `store` are strings. `true` from `store.set` means that the firmware has the value in
+  its memory, not that it is on the card: only `store.saved()` tells that. An app gets no word when it
+  is closed, so call `store.set` as soon as there is something to keep. The firmware writes to the card
+  when nothing has changed for 2 seconds, at the latest after 10, and when the app ends, however it
+  ends. A power cut loses what is not written yet. The save waits while a backup is written or the free
+  space is counted, and has 30 seconds from when the card begins with it. After one that failed the
+  next try is 10 seconds later. When an app ends and its last changes cannot be saved, the user reads
+  "Last changes not saved". Without the card `store` goes on in memory, and all of it is lost when the
+  app ends before that card is back. Another card does not count: nothing of this run is written there.
+  When the saved data is damaged every function of `store` returns `nil, "failed"`, and the data stays
+  as it is.
 - `store.set` waits a little when an app calls it all the time: it may move about 1 MB in a second,
   where each call counts as the size of all saved data and 4 KiB.
 - `ui.page` and `ui.dialog` wait too: together an app may call them 10 times in a second, and 3 times at
@@ -122,7 +128,10 @@ they return `nil, "unsupported"`. On a device all of them do.
   big"`; without memory for a page it is `nil, "full"`.
 - `gfx.present()` returns 0 while the screen is dark. Stop the timers of a game then; the picture comes
   back by itself. Input that lights the screen does not reach the app.
-- `assets.read` gives `"busy"` when the card takes longer than 2 seconds.
+- `assets.read` gives `"busy"` when the card takes longer than 2 seconds. It waits when an app reads all
+  the time: each call counts as 20 ms and 2 more for each KiB it asks for, and 60 ms of that may be used
+  at once. So 16 KiB at a time are the fastest, about 300 KiB in a second. Such waits count as the app's
+  own time.
 - The last of `ui.page` and `gfx.present` has the screen; `gfx.present` also ends a dialog. After a
   page the first picture is sent whole. What the user did on an earlier page is not reported.
 - `ui.label` and the like change the table they get and return it. Give each its own.
@@ -143,7 +152,8 @@ anything**, only ask the user to.
 | WiFi | Not together with an app. Turning the WiFi on closes the app; with it on, none opens |
 
 Holding the trackball for 2 seconds closes any app, whatever it does. The device also closes one when
-it has to show something that cannot wait, such as an update to decide on.
+it has to show something that cannot wait, such as an update to decide on, and when a phone is being
+paired, because the user may need the PIN. A page then says why.
 
 An app gets input only while the user sees its picture. After it ends the UI ignores input for 1.5
 seconds, because the user may still be typing into the app.
@@ -152,9 +162,6 @@ An app that may use the screen has all of it, the top bar too. So it can imitate
 device, one that asks for a PIN for example. The text of the permission must say so.
 
 ## Files on the card
-
-**Nothing opens apps from the card yet.** `em-sdstore` can read and save these files and `em-appkit`
-has the rules for them, but no firmware calls either for this.
 
 An app is a folder in `APPS` at the root of the card. The folder's name is the app's id:
 
@@ -186,6 +193,12 @@ What an app saves is encrypted. It is in the node's own folder, beside the messa
 leaves the older one. The key comes from the folder's key and the app's id, so neither another node nor
 another app can read the data. The format and the rules for damaged files are in
 `em-sdstore/src/app_data.rs`.
+
+The message history comes first. When the card fails while it does something for an app, the store is
+closed and opened again, and no message can be written in between. So a list of apps that could not be
+read is read again only when the user opens the Apps section, or with another card. And after two such
+failures in one run, an app gets nothing more from the card: `assets.read` returns `nil, "failed"`, and
+what the app saves stays in memory and is lost at its end.
 
 ## Run an app on a PC
 
@@ -271,22 +284,20 @@ cargo xtask flash lilygo-tdeck companion --lua-bench --serial <MAC>
 | `lua kill <app or all> <n>` | Opens an app and deletes its thread at a random moment, `n` times |
 | `lua keys` | How many keys went to the app, to the UI and to nobody |
 | `lua stat`, `lua reset` | Memory and stack figures; starts the counts anew |
+| `lua times` | The longest times since the last call: the main thread's turn, hashing, loading, a call, a save, a page |
 
 A new test app is a file in `app_scripts` and its name in the list in `app_bench.rs`.
 
 ## What is missing
 
-1. **Opening apps.** No firmware reads apps from the microSD card, though the code for it exists
-   ([above](#files-on-the-card)), and the UI has no list of them.
-   `tdeck::apps::open` takes the files, the size of the block and the permissions.
-2. **Permissions.** `em_lua::vm::Permissions` has one, `fullscreen`, and nothing asks the user for
-   it. A permission must come from the user, never from an app's files.
+1. **Tests on a device.** Opening apps from the card, approving them, and saving their data is tested on
+   a PC only.
+2. **Contacts, channels and messages.** The firmware grants the permission for the whole screen and no
+   other one (`SERVED` in `fw-esp/src/tdeck/app_shelf.rs`). An app that asks for more shows as one that
+   needs a newer firmware.
 3. **Sending.** If apps are to send messages, the app may only ask. The user confirms each message
    outside the app, on a page of the device. `em_lua::host::Host` has no function that sends, on
    purpose; an operation of `Host::call` may only ask.
-4. **Answers.** `Device` in `fw-esp/src/tdeck/apps.rs` has no mailbox and answers no call; the
-   dispatcher (`app_api.rs`) waits for it. Its event
-   queue must keep `News` and `Answer` outside, as it does `Redraw`, so that a full one loses neither.
 
-Only when users can choose an app and what it may do can `lua-apps` go into the released image. Then
-it also leaves the list of bench features in `fw-esp/build.rs` and the test in `xtask/src/image.rs`.
+Only after the first of these can `lua-apps` go into the released image. Then it also leaves the list
+of bench features in `fw-esp/build.rs` and the test in `xtask/src/image.rs`.
