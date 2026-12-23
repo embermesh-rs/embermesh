@@ -33,7 +33,10 @@
 //!   unit at a time.
 //! - **Commands** from the UI: use the card, accept an older card (rollback), back up (with the
 //!   node key only when asked), delete the backup whose passphrase was not saved, delete the
-//!   folders of other identities.
+//!   folders of other identities, list a folder.
+//! - **Folder lists** for the UI (read-only): one bounded step a pass, after the journal and the other
+//!   writes, with the pauses of the work nobody waits for. A newer request replaces the running one. A
+//!   damaged folder is reported and does not end the session: it says nothing about the store.
 //! - **Backups**: a fresh 8-word passphrase goes to the UI (never logged, except in the
 //!   `sd-bench` bench build), the export (JSON Lines) is encrypted with em-age's writer and
 //!   written to `BACKUPS/BACKUPnn.AGE` in pieces; a failed backup is deleted.
@@ -86,14 +89,15 @@ compile_error!(
 );
 
 use em_age::{AgeWriter, CHUNK_SIZE, DEFAULT_WRITE_LOG_N};
-use em_app::ui_bridge::{HISTORY_CAP, SD, Snapshot, UI_BRIDGE};
+use em_app::ui_bridge::{HISTORY_CAP, SD, Snapshot, UI_BRIDGE, folder_list};
 use em_app::{CryptoHwRng, MESH};
+use em_sdstore::browse::{BrowseCursor, Folder};
 use em_sdstore::{
     BackupFile, CardError, Export, ExportMeta, LogRecord, OpenError, OpenReport, RecordKind,
     Retention, SdCard, SdError, SdStore, SnapKind,
 };
 use em_ui::model::{
-    NotReadable, StorageCommand, StorageJob, StorageState, StorageStatus, UiNode as _,
+    FolderId, NotReadable, StorageCommand, StorageJob, StorageState, StorageStatus, UiNode as _,
 };
 use embassy_futures::select::select;
 #[cfg(not(feature = "lua-apps"))]
@@ -1070,6 +1074,8 @@ impl Task {
         store: &mut Store,
     ) -> Result<core::convert::Infallible, SdError> {
         let mut busy = false;
+        // The folder the UI looks at, while it is being read.
+        let mut browse: Option<(FolderId, BrowseCursor, u32)> = None;
         // How long the last pass worked, for the pause after it.
         let mut worked = Duration::from_ticks(0);
         // Answers every request that waits when this function ends, however it does.
@@ -1149,6 +1155,13 @@ impl Task {
                 continue;
             }
             while let Some(c) = SD.take_command() {
+                if let StorageCommand::ListFolder(id) = c {
+                    let folder = id.0.map_or(Folder::Root, Folder::At);
+                    // The request number is the newest one: a request taken here is always the
+                    // one waiting, and a newer one replaces it before it is taken.
+                    browse = Some((id, store.browse_begin(folder), SD.folder_request()));
+                    continue;
+                }
                 #[cfg(feature = "lua-apps")]
                 let long = matches!(
                     c,
@@ -1204,6 +1217,14 @@ impl Task {
             {
                 worked += app_step(&mut apps, store, true).await?;
                 busy |= apps.has_work(true);
+            }
+            if browse.is_some() {
+                // The other tasks run before it, as before an app's step.
+                embassy_futures::yield_now().await;
+                let t0 = Instant::now();
+                browse_step(store, &mut browse)?;
+                worked += t0.elapsed();
+                busy |= browse.is_some();
             }
         }
     }
@@ -1342,9 +1363,11 @@ impl Task {
     async fn command(&mut self, store: &mut Store, c: StorageCommand) -> Result<(), SdError> {
         info!("sd: command {c:?}");
         match c {
-            // `SetOverflow` is applied by the node and never reaches this task.
+            // `SetOverflow` is applied by the node and never reaches this task; `ListFolder` is
+            // taken in the ready loop, which reads the folder.
             StorageCommand::UseCard
             | StorageCommand::AcceptRollback
+            | StorageCommand::ListFolder(_)
             | StorageCommand::SetOverflow(_) => {}
             StorageCommand::Backup { include_identity } => {
                 self.backup(store, include_identity).await?;
@@ -1624,6 +1647,27 @@ impl Task {
         out.clear();
         Ok(true)
     }
+}
+
+/// One step of the folder list the UI asked for; hands it over, and empties `browse`, once it is
+/// complete or has failed. Only an error of the card itself is one of the session: a damaged folder
+/// of the user's is no damage of the store.
+fn browse_step(
+    store: &mut Store,
+    browse: &mut Option<(FolderId, BrowseCursor, u32)>,
+) -> Result<(), SdError> {
+    let Some((id, cursor, request)) = browse else {
+        return Ok(());
+    };
+    let r = match store.browse_step(cursor) {
+        Ok(None) => return Ok(()),
+        Ok(Some(list)) => Ok(list),
+        Err(e) => Err(e),
+    };
+    let lost = r.as_ref().err() == Some(&SdError::Card);
+    SD.put_folder(*request, folder_list(*id, r));
+    *browse = None;
+    if lost { Err(SdError::Card) } else { Ok(()) }
 }
 
 /// One step for the apps on the card, if something waits. The other tasks run before it, so that it

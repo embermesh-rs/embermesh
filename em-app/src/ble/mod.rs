@@ -776,6 +776,10 @@ pub const TIMEOUT_ASK_DELAY_MS: u32 = 1_500;
 ///
 /// A central may also shorten the timeout later (it reads the preferred parameters after
 /// connecting), so the link is watched until the request was used up.
+///
+/// An earlier parameter request of ours that went through counts as the one ask, because every one
+/// carries the long timeout: the ask is then used up without another request going out. After a
+/// request that failed, the ask still goes out when it is due.
 #[cfg(any(feature = "ble-ota", test))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TimeoutAsk {

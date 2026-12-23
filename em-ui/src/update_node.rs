@@ -13,10 +13,10 @@
 //! One that does not leaves them to the wrapped node.
 
 use crate::model::{
-    AdvertKind, ChannelSummary, ContactSummary, ConvId, ConvSummary, DisplayPrefs, KeyPrefix,
-    Message, MsgDetail, MsgId, NodeEvent, NodeStatus, PacketInfo, Passphrase, Revisions, SendError,
-    SetError, SettingId, SettingResult, SettingState, SettingValue, SettingsCommand, SettingsError,
-    SettingsLimits, StorageCommand, StorageError, StorageStatus, SystemInfo, UiNode,
+    AdvertKind, ChannelSummary, ContactSummary, ConvId, ConvSummary, DisplayPrefs, FolderList,
+    KeyPrefix, Message, MsgDetail, MsgId, NodeEvent, NodeStatus, PacketInfo, Passphrase, Revisions,
+    SendError, SetError, SettingId, SettingResult, SettingState, SettingValue, SettingsCommand,
+    SettingsError, SettingsLimits, StorageCommand, StorageError, StorageStatus, SystemInfo, UiNode,
 };
 #[cfg(feature = "apps")]
 use crate::model::{
@@ -166,6 +166,9 @@ impl<N: UiNode, P: UpdatePort> UiNode for WithUpdate<N, P> {
     }
     fn take_setting_result(&mut self) -> Option<SettingResult> {
         self.node.take_setting_result()
+    }
+    fn take_folder(&mut self) -> Option<FolderList> {
+        self.node.take_folder()
     }
     fn settings_rev(&self) -> u32 {
         self.node.settings_rev()
@@ -333,6 +336,32 @@ mod tests {
 
     #[cfg(feature = "apps")]
     struct AppsToo(Apps);
+
+    #[test]
+    fn the_folder_lists_of_the_node_pass_through() {
+        use crate::model::{FolderId, FolderList, FolderRows, StorageCommand};
+        let mut inner = FakeNode::with_update();
+        inner.storage.state = StorageState::Ready;
+        inner.folders.push((
+            FolderId(None),
+            Ok(FolderRows {
+                rows: Vec::new(),
+                more: false,
+            }),
+        ));
+        let mut n = WithUpdate {
+            node: inner,
+            port: Port::default(),
+        };
+        assert_eq!(n.take_folder(), None);
+        assert_eq!(
+            n.storage_command(StorageCommand::ListFolder(FolderId(None))),
+            Ok(())
+        );
+        let got: Option<FolderList> = n.take_folder();
+        assert_eq!(got.map(|l| l.folder), Some(FolderId(None)));
+        assert_eq!(n.take_folder(), None);
+    }
 
     #[cfg(feature = "apps")]
     impl UpdatePort for AppsToo {

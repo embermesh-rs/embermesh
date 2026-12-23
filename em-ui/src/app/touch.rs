@@ -80,6 +80,8 @@ pub(crate) enum Target {
     RadioAction(usize),
     /// Row `i` of the Storage screen.
     StorageRow(usize),
+    /// Entry `i` of the Files page.
+    FileRow(usize),
     /// Row `i` of the Apps list (an index into its rows, not the visible position).
     AppRow(usize),
     /// Something on a page of the apps of the card.
@@ -130,6 +132,8 @@ enum Surface {
     Editor,
     /// The open System info page.
     App,
+    /// The Files page.
+    Files,
     /// The Apps list, or the list of approvals, when it is longer than its band.
     #[cfg(feature = "apps")]
     AppList,
@@ -279,6 +283,11 @@ impl Ui {
             Target::StorageRow(i) => {
                 if let Some(v) = self.storage_view.as_mut() {
                     v.sel = i;
+                }
+            }
+            Target::FileRow(i) => {
+                if let Some(f) = self.files.as_mut() {
+                    f.sel = i;
                 }
             }
             Target::AppRow(i) => self.apps.sel = i,
@@ -438,6 +447,7 @@ impl Ui {
             Some(Surface::Info) => settings::DRAG_ROW_H as i32,
             Some(Surface::Menu) => settings::MENU_ROW_H as i32,
             Some(Surface::Packets) => radio::PACKET_ROW_H as i32,
+            Some(Surface::Files) => ROW_H as i32,
             Some(Surface::Chat) => DRAG_ROW_H,
             Some(Surface::App) => sysinfo::DRAG_ROW_H as i32,
             #[cfg(feature = "apps")]
@@ -495,6 +505,11 @@ impl Ui {
             Some(Surface::AppList) => self.card_drag_list(-delta as isize),
             #[cfg(feature = "apps")]
             Some(Surface::AppPage) => self.card_drag_page(-delta * 15),
+            Some(Surface::Files) => {
+                if let Some(f) = self.files.as_mut() {
+                    f.scroll(-delta as isize);
+                }
+            }
             Some(Surface::Chat) => self.drag_chat(delta, node),
             Some(Surface::Editor) => {
                 if let Some(ed) = self.edit.as_mut() {
@@ -565,6 +580,12 @@ impl Ui {
             Target::EditHit(h) => self.editor_tap(h, node),
             Target::RadioAction(i) => self.radio_activate(i),
             Target::StorageRow(i) => self.storage_activate(i, node),
+            Target::FileRow(i) => {
+                if let Some(f) = self.files.as_mut() {
+                    f.sel = i;
+                }
+                self.files_activate(node);
+            }
             Target::AppRow(i) => {
                 #[cfg(feature = "apps")]
                 if self.card_tap_row(i) {
@@ -691,6 +712,9 @@ impl Ui {
         }
         match s {
             Section::Storage => {
+                if let Some(f) = &self.files {
+                    return f.entry_at(x, y).map_or(Target::Inert, Target::FileRow);
+                }
                 if let Some(view) = &self.storage_view {
                     let l =
                         storage::layout(&self.storage, view.include_identity, view.sel, self.tz);
@@ -805,6 +829,17 @@ impl Ui {
             .map_or(Target::Inert, Target::StripRow)
     }
 
+    /// Drops a touch that began on an entry of the Files page: what is drawn there changed.
+    pub(super) fn cancel_file_touch(&mut self) {
+        if self
+            .gesture
+            .as_ref()
+            .is_some_and(|g| matches!(g.target, Target::FileRow(_)))
+        {
+            self.gesture = None;
+        }
+    }
+
     /// What a drag on the Apps list, or a page over it, scrolls.
     fn apps_surface(&self) -> Option<Surface> {
         #[cfg(feature = "apps")]
@@ -847,6 +882,11 @@ impl Ui {
                 None => Some(Surface::Menu),
             },
             Screen::Section(Section::Radio) => self.radio.packets.then_some(Surface::Packets),
+            Screen::Section(Section::Storage) => self
+                .files
+                .as_ref()
+                .is_some_and(|f| f.lines() > crate::theme::ROWS)
+                .then_some(Surface::Files),
             Screen::Section(Section::Apps) => {
                 if self.apps.open.is_some() {
                     Some(Surface::App)

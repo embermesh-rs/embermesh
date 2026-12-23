@@ -84,6 +84,14 @@ pub struct FakeNode {
     pub storage: StorageStatus,
     /// Storage commands received, oldest first.
     pub storage_cmds: Vec<StorageCommand>,
+    /// The card's folders, for [`StorageCommand::ListFolder`]; a folder not in it is damaged.
+    pub folders: Vec<(FolderId, Result<FolderRows, FolderError>)>,
+    /// The list that waits for the UI to take it.
+    pub folder_out: Option<FolderList>,
+    /// The list of a request that is not answered yet, while `folder_hold` is set.
+    pub folder_held: Option<FolderList>,
+    /// Keeps the answer to the next `ListFolder` back until [`FakeNode::release_folder`].
+    pub folder_hold: bool,
     /// Refuses every storage command with this error, when set.
     pub storage_error: Option<StorageError>,
     /// The passphrase of the backup in progress, until the UI takes it.
@@ -247,6 +255,10 @@ impl FakeNode {
             adverts: Vec::new(),
             storage: StorageStatus::default(),
             storage_cmds: Vec::new(),
+            folders: Vec::new(),
+            folder_out: None,
+            folder_held: None,
+            folder_hold: false,
             storage_error: None,
             pending_passphrase: None,
             packets: Vec::new(),
@@ -768,6 +780,14 @@ impl FakeNode {
             };
         });
         n
+    }
+
+    /// Delivers the held answer to a `ListFolder`.
+    pub fn release_folder(&mut self) {
+        if let Some(l) = self.folder_held.take() {
+            self.folder_out = Some(l);
+            self.set_storage(|_| {});
+        }
     }
 
     /// Edits the card state, moves the storage revision and queues the event.
@@ -1373,8 +1393,40 @@ impl UiNode for FakeNode {
             }
             StorageCommand::DeleteOtherIds => self.set_storage(|s| s.other_ids = 0),
             StorageCommand::SetOverflow(on) => self.set_storage(|s| s.overflow = on),
+            StorageCommand::ListFolder(f) => {
+                match self.storage.state {
+                    StorageState::Ready => {}
+                    StorageState::Working { .. } => {
+                        self.storage_cmds.pop();
+                        return Err(StorageError::Busy);
+                    }
+                    _ => {
+                        self.storage_cmds.pop();
+                        return Err(StorageError::Unavailable);
+                    }
+                }
+                // An accepted request replaces whatever answer was there, held or not.
+                self.folder_out = None;
+                self.folder_held = None;
+                let result = self
+                    .folders
+                    .iter()
+                    .find(|(id, _)| *id == f)
+                    .map_or(Err(FolderError::Damaged), |(_, r)| r.clone());
+                let list = FolderList { folder: f, result };
+                if self.folder_hold {
+                    self.folder_held = Some(list);
+                } else {
+                    self.folder_out = Some(list);
+                    self.set_storage(|_| {});
+                }
+            }
         }
         Ok(())
+    }
+
+    fn take_folder(&mut self) -> Option<FolderList> {
+        self.folder_out.take()
     }
 
     fn take_backup_passphrase(&mut self, out: &mut Passphrase) -> bool {
@@ -2966,7 +3018,155 @@ pub fn passphrase_page() -> (FakeNode, Ui) {
     (n, ui)
 }
 
+/// A folder row.
+pub fn folder_row(name: &str, id: u32, hidden: bool) -> FileRow {
+    FileRow {
+        name: heapless::String::try_from(name).expect("a name of 12 bytes"),
+        kind: FileKind::Folder(FolderId(Some(id))),
+        hidden,
+    }
+}
+
+/// A file row.
+pub fn file_row(name: &str, bytes: u32, hidden: bool) -> FileRow {
+    FileRow {
+        name: heapless::String::try_from(name).expect("a name of 12 bytes"),
+        kind: FileKind::File { bytes },
+        hidden,
+    }
+}
+
+/// The folder ids of [`sample_folders`].
+pub mod sample_ids {
+    /// `APPS`.
+    pub const APPS: u32 = 10;
+    /// `APPS/NOTES`.
+    pub const NOTES: u32 = 11;
+    /// `EMPTY`.
+    pub const EMPTY: u32 = 12;
+    /// `MANY`, with more than 200 entries.
+    pub const MANY: u32 = 13;
+    /// `BAD`, which is damaged.
+    pub const BAD: u32 = 14;
+    /// `EMBER`.
+    pub const EMBER: u32 = 15;
+    /// `SYSTEM~1`, hidden.
+    pub const SYSTEM: u32 = 16;
+}
+
+/// A card with a root of folders and files, one folder inside another, an empty folder, one with
+/// more than 200 entries, a damaged one and hidden entries.
+pub fn sample_folders() -> Vec<(FolderId, Result<FolderRows, FolderError>)> {
+    use alloc::{format, vec};
+    use sample_ids::*;
+    let rows = |rows: Vec<FileRow>, more: bool| Ok(FolderRows { rows, more });
+    let many: Vec<FileRow> = (0..200)
+        .map(|i| file_row(&format!("F{i:04}.TXT"), 100 + i * 37, false))
+        .collect();
+    vec![
+        (
+            FolderId(None),
+            rows(
+                vec![
+                    folder_row("APPS", APPS, false),
+                    folder_row("BAD", BAD, false),
+                    folder_row("EMBER", EMBER, false),
+                    folder_row("EMPTY", EMPTY, false),
+                    folder_row("MANY", MANY, false),
+                    folder_row("SYSTEM~1", SYSTEM, true),
+                    file_row("BIG.BIN", 3_600_000, false),
+                    file_row("DESKTOP.INI", 62, true),
+                    file_row("NOTES.TXT", 1_234, false),
+                    file_row("README.MD", 512, false),
+                ],
+                false,
+            ),
+        ),
+        (
+            FolderId(Some(APPS)),
+            rows(vec![folder_row("NOTES", NOTES, false)], false),
+        ),
+        (
+            FolderId(Some(NOTES)),
+            rows(
+                vec![
+                    file_row("ICON.BMP", 2_048, false),
+                    file_row("INFO.TXT", 120, false),
+                    file_row("MAIN.LUA", 4_300, false),
+                ],
+                false,
+            ),
+        ),
+        (
+            FolderId(Some(EMBER)),
+            rows(vec![file_row("INDEX.DAT", 65_536, false)], false),
+        ),
+        (FolderId(Some(EMPTY)), rows(Vec::new(), false)),
+        (FolderId(Some(MANY)), rows(many, true)),
+        (FolderId(Some(BAD)), Err(FolderError::Damaged)),
+        (FolderId(Some(SYSTEM)), rows(Vec::new(), false)),
+    ]
+}
+
+/// A Storage screen on a ready card with [`sample_folders`], the Files page open at the root and
+/// its list taken.
+pub fn files_page() -> (FakeNode, Ui) {
+    let (mut n, mut ui) = storage_screen(StorageState::Ready, |_| {});
+    n.folders = sample_folders();
+    // "Browse files" is the second row.
+    ball(&mut ui, &mut n, 0, 1, 2200);
+    key(&mut ui, &mut n, 13, 2300);
+    ui.sync(&mut n, 2310);
+    (n, ui)
+}
+
+/// Opens the folder at entry `i` of the page (down `i` times, then Enter) and takes its list.
+pub fn files_enter(ui: &mut Ui, n: &mut FakeNode, i: usize, now: u32) {
+    for k in 0..i {
+        ball(ui, n, 0, 1, now + k as u32);
+    }
+    key(ui, n, 13, now + 50);
+    ui.sync(n, now + 60);
+}
+
+fn files_scenarios(out: &mut Vec<(&'static str, Ui)>) {
+    // The root: folders first, then files, hidden ones dimmed.
+    out.push(("files-root", files_page().1));
+    // A hidden entry focused.
+    let (mut n, mut ui) = files_page();
+    for _ in 0..5 {
+        ball(&mut ui, &mut n, 0, 1, 2400);
+    }
+    out.push(("files-hidden", ui));
+    // A sub-folder two levels down.
+    let (mut n, mut ui) = files_page();
+    files_enter(&mut ui, &mut n, 0, 2400);
+    files_enter(&mut ui, &mut n, 0, 2500);
+    out.push(("files-subfolder", ui));
+    // Empty.
+    let (mut n, mut ui) = files_page();
+    files_enter(&mut ui, &mut n, 3, 2400);
+    out.push(("files-empty", ui));
+    // More than 200: at the end of the list, where the note is.
+    let (mut n, mut ui) = files_page();
+    files_enter(&mut ui, &mut n, 4, 2400);
+    for _ in 0..205 {
+        ball(&mut ui, &mut n, 0, 1, 2600);
+    }
+    out.push(("files-many", ui));
+    // Damaged.
+    let (mut n, mut ui) = files_page();
+    files_enter(&mut ui, &mut n, 1, 2400);
+    out.push(("files-damaged", ui));
+    // Waiting for the node.
+    let (mut n, mut ui) = files_page();
+    n.folder_hold = true;
+    files_enter(&mut ui, &mut n, 0, 2400);
+    out.push(("files-reading", ui));
+}
+
 fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
+    files_scenarios(out);
     let t = 2000;
     // The Storage tile follows the card.
     let mut n = FakeNode::with_card();
@@ -3047,24 +3247,28 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     ));
     let (mut n, mut ui) = storage_screen(StorageState::Ready, |_| {});
     ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
     key(&mut ui, &mut n, 13, t); // Include node key
     out.push(("storage-include-key", ui));
     let (mut n, mut ui) = storage_screen(StorageState::Ready, |s| s.other_ids = 2);
-    ball(&mut ui, &mut n, 0, 1, t);
+    for _ in 0..2 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
     key(&mut ui, &mut n, 13, t);
     ball(&mut ui, &mut n, 0, 1, t);
     ball(&mut ui, &mut n, 0, 1, t);
     out.push(("storage-other-identities", ui));
     let (mut n, mut ui) = storage_screen(StorageState::Ready, |s| s.other_ids = 2);
-    ball(&mut ui, &mut n, 0, 1, t);
-    ball(&mut ui, &mut n, 0, 1, t);
-    ball(&mut ui, &mut n, 0, 1, t);
+    for _ in 0..4 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
     key(&mut ui, &mut n, 13, t);
     out.push(("storage-delete-old-dialog", ui));
     // The overflow setting on, the row focused.
     let (mut n, mut ui) = storage_screen(StorageState::Ready, |_| {});
-    ball(&mut ui, &mut n, 0, 1, t);
-    ball(&mut ui, &mut n, 0, 1, t);
+    for _ in 0..3 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
     key(&mut ui, &mut n, 13, t);
     out.push(("storage-overflow-on", ui));
 

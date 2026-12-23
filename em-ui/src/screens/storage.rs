@@ -38,6 +38,8 @@ pub enum RowAction {
     UseCard,
     /// Use a card that is older than expected.
     AcceptRollback,
+    /// Look at the files of the card.
+    Browse,
     /// Write a backup.
     Backup,
     /// Flip "Include node key".
@@ -251,6 +253,7 @@ fn build(st: &StorageStatus, include_identity: bool, tz: Tz) -> (Layout, u16) {
             }
             *y += 2;
             row(&mut l, y, RowAction::Backup, fmt!(32, "Back up now"), None);
+            row(&mut l, y, RowAction::Browse, fmt!(32, "Browse files"), None);
             row(
                 &mut l,
                 y,
@@ -385,6 +388,10 @@ pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>) {
     let Some(view) = ui.storage_view.as_ref() else {
         return;
     };
+    if ui.files.is_some() {
+        crate::screens::files::paint(ui, p);
+        return;
+    }
     let st = &ui.storage;
     let state = settings::storage_state_word(st);
     crate::screens::section::paint_header(

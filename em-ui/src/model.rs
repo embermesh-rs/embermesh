@@ -737,6 +737,64 @@ pub enum StorageCommand {
     /// Turn "Keep extra contacts on the card" on or off. The node applies it (the storage task
     /// never sees this command); it is accepted in every card state.
     SetOverflow(bool),
+    /// List one folder of the card. A newer request replaces a running one. Accepted only while
+    /// the card is ready; the list comes back through [`UiNode::take_folder`].
+    ListFolder(FolderId),
+}
+
+/// A folder of the card: the first cluster of its data, `None` for the root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FolderId(pub Option<u32>);
+
+/// One entry of a folder of the card. The name is printable ASCII (the card's other bytes are
+/// already `?`), and the UI still draws nothing else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileRow {
+    /// `NAME.EXT`, at most 12 bytes.
+    pub name: heapless::String<12>,
+    /// A folder or a file.
+    pub kind: FileKind,
+    /// The entry is hidden or a system file.
+    pub hidden: bool,
+}
+
+/// What an entry of a folder is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    /// A folder, to list with [`StorageCommand::ListFolder`].
+    Folder(FolderId),
+    /// A file of this many bytes.
+    File {
+        /// Its size.
+        bytes: u32,
+    },
+}
+
+/// The entries of a folder: folders first, then by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderRows {
+    /// The entries kept (at most 200).
+    pub rows: alloc::vec::Vec<FileRow>,
+    /// There are more than `rows`.
+    pub more: bool,
+}
+
+/// Why a folder could not be listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderError {
+    /// The card did not answer.
+    Card,
+    /// The folder's structure on the card is damaged.
+    Damaged,
+}
+
+/// The answer to a [`StorageCommand::ListFolder`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderList {
+    /// The folder asked about; the UI drops a list for another one.
+    pub folder: FolderId,
+    /// What is in it, or why not.
+    pub result: Result<FolderRows, FolderError>,
 }
 
 /// Why a storage command was refused.
@@ -2070,6 +2128,13 @@ pub trait UiNode {
     /// The outcome of a command that has one, once. Only this may be reported to the user as done.
     #[cfg(feature = "apps")]
     fn take_app_result(&mut self) -> Option<AppResult> {
+        None
+    }
+
+    // ---- the files of the card ------------------------------------------------------------------
+
+    /// The list for the last [`StorageCommand::ListFolder`], once. The default has none.
+    fn take_folder(&mut self) -> Option<FolderList> {
         None
     }
 

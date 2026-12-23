@@ -10,6 +10,7 @@ pub mod card_apps;
 pub mod chat;
 pub mod edit;
 pub mod editor;
+pub mod files;
 pub mod fwsheet;
 pub mod home;
 pub mod lists;
