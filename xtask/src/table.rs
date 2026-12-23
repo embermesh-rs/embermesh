@@ -746,7 +746,10 @@ const ESP_BASE: u32 = 0x10000;
 /// bytes keyed against 1,279,680 before (+352), the RAK3112's 1,280,128 against 1,279,760 (+368).
 /// Raised from 1,251 to 1,253 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `rak3112_companion` 1,282,192 bytes keyed.
-const ESP_COMPANION_TARGET: u32 = 1253;
+/// Raised from 1,253 to 1,255 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `rak3112_companion`
+/// 1,284,112 bytes keyed against 1,281,648.
+const ESP_COMPANION_TARGET: u32 = 1255;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
 // larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
@@ -761,7 +764,10 @@ const ESP_COMPANION_TARGET: u32 = 1253;
 /// 1,249,296 bytes keyed against 1,249,232 before (+64).
 /// Raised from 1,221 to 1,222 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v3_companion` 1,251,136 bytes keyed.
-const HELTEC_V3_COMPANION_TARGET: u32 = 1222;
+/// Raised from 1,222 to 1,225 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `heltec_v3_companion`
+/// 1,253,760 bytes keyed against 1,251,168.
+const HELTEC_V3_COMPANION_TARGET: u32 = 1225;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
 /// with the transmit-start signal and the fan prefs keys every board now carries.
@@ -772,7 +778,10 @@ const HELTEC_V3_COMPANION_TARGET: u32 = 1222;
 /// DTR: 1,243,392 bytes keyed against 1,242,992 before (+400).
 /// Raised from 1,215 to 1,216 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v4_companion` 1,245,072 bytes keyed.
-const HELTEC_V4_COMPANION_TARGET: u32 = 1216;
+/// Raised from 1,216 to 1,219 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `heltec_v4_companion`
+/// 1,247,440 bytes keyed against 1,244,880.
+const HELTEC_V4_COMPANION_TARGET: u32 = 1219;
 /// Warn target (KiB) of the Heltec V4-R8 companion: the XIAO's companion (BLE, the OTA hotspot and
 /// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
 /// switching, the eFuse PSRAM guard, the battery reading). Measured 1,282,528 bytes (1252.5 KiB),
@@ -788,7 +797,10 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1216;
 /// DTR: 1,286,160 bytes keyed against 1,285,728 before (+432).
 /// Raised from 1,257 to 1,258 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v4r8_companion` 1,287,744 bytes keyed.
-const HELTEC_V4R8_COMPANION_TARGET: u32 = 1258;
+/// Raised from 1,258 to 1,260 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `heltec_v4r8_companion`
+/// 1,289,792 bytes keyed against 1,287,216.
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1260;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
 /// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
 /// server 870,592 bytes (850.2 KiB).
@@ -799,7 +811,10 @@ const HELTEC_V4R8_COMPANION_TARGET: u32 = 1258;
 /// Raised from 872 to 874 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v3_repeater` 894,320 bytes keyed
 /// against 892,496.
-const HELTEC_V3_OTA_TARGET: u32 = 874;
+/// Raised from 874 to 875 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `heltec_v3_repeater`
+/// 895,648 bytes keyed against 892,672.
+const HELTEC_V3_OTA_TARGET: u32 = 875;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 repeater and room server (WiFi OTA, as
 /// the plain OTA target, plus the FEM code). Measured: the repeaters 883,904 bytes (V4, 863.2 KiB,
 /// which sets it) and 883,520 bytes (V4-R8), the room servers 864,464 and 864,064 bytes.
@@ -810,7 +825,10 @@ const HELTEC_V3_OTA_TARGET: u32 = 874;
 /// Raised from 866 to 868 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v4_repeater` 888,208 bytes keyed
 /// against 886,096.
-const HELTEC_V4_OTA_TARGET: u32 = 868;
+/// Raised from 868 to 869 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `heltec_v4_repeater`
+/// 889,440 bytes keyed against 886,560.
+const HELTEC_V4_OTA_TARGET: u32 = 869;
 /// Warn target (KiB) of the Heltec V3 sensor and KISS modem (no WiFi, as [`ESP_TARGET`]).
 /// Measured: the sensor 455,088 bytes (444.4 KiB), which sets it, the KISS modem 308,944 bytes
 /// (301.7 KiB).
@@ -821,7 +839,10 @@ const HELTEC_V4_OTA_TARGET: u32 = 868;
 /// Raised from 447 to 449 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v3_sensor` 459,200 bytes keyed
 /// against 457,504.
-const HELTEC_V3_TARGET: u32 = 449;
+/// Raised from 449 to 450 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `heltec_v3_sensor`
+/// 460,160 bytes keyed against 456,960.
+const HELTEC_V3_TARGET: u32 = 450;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 sensor and KISS modem (no WiFi, as
 /// [`ESP_TARGET`]). Measured: the sensors 449,296 bytes (V4, 438.8 KiB, which sets it) and
 /// 448,960 bytes (V4-R8), the KISS modems 303,760 and 303,504 bytes.
@@ -835,7 +856,10 @@ const HELTEC_V3_TARGET: u32 = 449;
 /// Raised from 442 to 443 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v4_sensor` 453,376 bytes keyed
 /// against 451,568.
-const HELTEC_V4_TARGET: u32 = 443;
+/// Raised from 443 to 444 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `heltec_v4_sensor`
+/// 453,920 bytes keyed against 451,088.
+const HELTEC_V4_TARGET: u32 = 444;
 /// Warn target (KiB) of the Heltec V3 observer (as [`ESP_OBSERVER_TARGET`]). Measured 1,027,424
 /// bytes (1003.3 KiB).
 /// Raised from 1004 to 1005 KiB for the retained clock marking a GPS time not vouched for across a warm reset: 1,028,224 bytes keyed
@@ -843,7 +867,10 @@ const HELTEC_V4_TARGET: u32 = 443;
 /// Raised from 1,005 to 1,007 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v3_observer` 1,030,784 bytes keyed
 /// against 1,029,056.
-const HELTEC_V3_OBSERVER_TARGET: u32 = 1007;
+/// Raised from 1,007 to 1,009 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `heltec_v3_observer`
+/// 1,032,096 bytes keyed against 1,029,312.
+const HELTEC_V3_OBSERVER_TARGET: u32 = 1009;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 observers (as [`ESP_OBSERVER_TARGET`]). Measured
 /// 1,025,248 bytes (V4, 1001.2 KiB, which sets it) and 1,024,752 bytes (V4-R8).
 /// Raised from 1002 to 1003 KiB for the mesh time sync's admission cap and vouch cutoff: the V4
@@ -851,7 +878,10 @@ const HELTEC_V3_OBSERVER_TARGET: u32 = 1007;
 /// Raised from 1,003 to 1,005 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v4_observer` 1,028,176 bytes keyed
 /// against 1,026,576.
-const HELTEC_V4_OBSERVER_TARGET: u32 = 1005;
+/// Raised from 1,005 to 1,006 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `heltec_v4_observer`
+/// 1,029,344 bytes keyed against 1,026,736.
+const HELTEC_V4_OBSERVER_TARGET: u32 = 1006;
 /// History of the plain OTA target (`ESP_OTA_TARGET`, 857 KiB at the end; no image has it now that
 /// every ESP32-S3 repeater and room server that has the OTA hotspot also sleeps, so
 /// [`ESP_OTA_SLEEP_TARGET`] below is that target plus 5 KiB):
@@ -911,7 +941,10 @@ const HELTEC_V4_OBSERVER_TARGET: u32 = 1005;
 /// Raised from 864 to 866 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `rak3112_repeater` 886,480 bytes keyed
 /// against 884,240.
-const ESP_OTA_SLEEP_TARGET: u32 = 866;
+/// Raised from 866 to 868 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `rak3112_repeater`
+/// 887,712 bytes keyed against 885,008.
+const ESP_OTA_SLEEP_TARGET: u32 = 868;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -984,7 +1017,10 @@ const ESP_TARGET: u32 = 431;
 /// Raised from 438 to 440 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `rak3112_sensor` 450,016 bytes keyed
 /// against 448,112.
-const ESP_SENSOR_SLEEP_TARGET: u32 = 440;
+/// Raised from 440 to 441 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `rak3112_sensor`
+/// 450,688 bytes keyed against 447,728.
+const ESP_SENSOR_SLEEP_TARGET: u32 = 441;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
@@ -998,7 +1034,10 @@ const ESP_SENSOR_SLEEP_TARGET: u32 = 440;
 /// Raised from 997 to 998 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `rak3112_observer` 1,021,184 bytes keyed
 /// against 1,019,552.
-const ESP_OBSERVER_TARGET: u32 = 998;
+/// Raised from 998 to 999 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `xiao_esp32s3_observer`
+/// 1,022,752 bytes keyed against 1,019,888.
+const ESP_OBSERVER_TARGET: u32 = 999;
 /// Whether the observer images go into the release assets. They passed the hardware tests and a
 /// 24 h soak (the XIAO one; the RAK3112 observer is released with it, marked untested).
 const OBSERVER_RELEASED: bool = true;
@@ -1038,7 +1077,10 @@ const BRIDGE_RELEASED: bool = true;
 /// Raised from 879 to 881 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `rak3112_repeater_bridge_rs232` 901,456 bytes keyed
 /// against 899,184.
-const ESP_BRIDGE_RS232_TARGET: u32 = 881;
+/// Raised from 881 to 882 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `rak3112_repeater_bridge_rs232`
+/// 902,416 bytes keyed against 899,808.
+const ESP_BRIDGE_RS232_TARGET: u32 = 882;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
@@ -1065,7 +1107,10 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 881;
 /// Raised from 884 to 886 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `rak3112_repeater_bridge_espnow` 906,544 bytes keyed
 /// against 904,224.
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 886;
+/// Raised from 886 to 887 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `rak3112_repeater_bridge_espnow`
+/// 907,824 bytes keyed against 904,896.
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 887;
 /// Raised again from 879 to 881 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 ESP-NOW bridge 901,200 bytes (880.1 KiB) keyed.
 /// Warn target (KiB) of the T-Deck companion (feature `tdeck-ui`, no OTA hotspot, no WiFi): the
 /// first build measured 863.6 KiB (884,352 bytes): the companion without the WiFi driver blobs
@@ -1170,25 +1215,37 @@ const ESP_TDECK_TARGET: u32 = 2115;
 /// DTR: 1,293,488 bytes keyed against 1,293,024 before (+464).
 /// Raised from 1,264 to 1,265 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_companion` 1,295,232 bytes keyed.
-const TBEAM_1W_COMPANION_TARGET: u32 = 1265;
+/// Raised from 1,265 to 1,267 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `lilygo_tbeam_1w_companion`
+/// 1,297,152 bytes keyed against 1,294,816.
+const TBEAM_1W_COMPANION_TARGET: u32 = 1267;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.
 /// Raised from 877 to 878 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the repeater 898,112 bytes keyed against 897,920 (+192).
 /// Raised from 878 to 881 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_repeater` 900,992 bytes keyed
 /// against 898,784.
-const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 881;
+/// Raised from 881 to 882 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `lilygo_tbeam_1w_repeater`
+/// 902,208 bytes keyed against 899,456.
+const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 882;
 /// Warn target (KiB) of the T-Beam 1W sensor (light sleep): measured 461,952 bytes (451.1 KiB).
 /// Raised from 452 to 453 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): 463,024 bytes keyed against 462,832 (+192).
 /// Raised from 453 to 456 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_sensor` 466,128 bytes keyed
 /// against 463,552.
-const TBEAM_1W_SENSOR_SLEEP_TARGET: u32 = 456;
+/// Raised from 456 to 457 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `lilygo_tbeam_1w_sensor`
+/// 467,056 bytes keyed against 464,384.
+const TBEAM_1W_SENSOR_SLEEP_TARGET: u32 = 457;
 /// Warn target (KiB) of the T-Beam 1W KISS modem: measured 308,320 bytes (301.1 KiB).
 /// Raised from 302 to 303 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_kiss` 309,680 bytes keyed
 /// against 309,184.
-const TBEAM_1W_TARGET: u32 = 303;
+/// Raised from 303 to 304 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `lilygo_tbeam_1w_kiss`
+/// 310,208 bytes keyed against 307,776.
+const TBEAM_1W_TARGET: u32 = 304;
 /// Warn target (KiB) of the T-Beam 1W observer: measured 1,029,216 bytes (1005.1 KiB).
 /// Raised from 1006 to 1007 KiB for the retained clock's unvouched GPS time marking in the shared
 /// clock code: CI measured 1,030,240 bytes at the warm-reset marking (96 bytes over), and keeping
@@ -1196,7 +1253,10 @@ const TBEAM_1W_TARGET: u32 = 303;
 /// Raised from 1,007 to 1,009 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_observer` 1,032,800 bytes keyed
 /// against 1,030,928.
-const TBEAM_1W_OBSERVER_TARGET: u32 = 1009;
+/// Raised from 1,009 to 1,010 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `lilygo_tbeam_1w_observer`
+/// 1,034,000 bytes keyed against 1,031,232.
+const TBEAM_1W_OBSERVER_TARGET: u32 = 1010;
 /// Warn target (KiB) of the T-Beam 1W uplink repeater and room server: measured the repeater
 /// 1,162,592 bytes (1135.3 KiB), which sets it, the room server 1,143,376. Raised 1 KiB for the
 /// GPS vouch's majority and tenure checks and the GPS signing ceiling (+32 bytes, the keyed
@@ -1206,7 +1266,10 @@ const TBEAM_1W_OBSERVER_TARGET: u32 = 1009;
 /// Raised from 1,138 to 1,141 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_repeater_uplink` 1,167,264 bytes keyed
 /// against 1,164,832.
-const TBEAM_1W_UPLINK_TARGET: u32 = 1141;
+/// Raised from 1,141 to 1,142 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `lilygo_tbeam_1w_repeater_uplink`
+/// 1,168,480 bytes keyed against 1,165,616.
+const TBEAM_1W_UPLINK_TARGET: u32 = 1142;
 /// Warn target (KiB) of the T-Beam 1W RS-232 bridge repeater: measured 911,616 bytes (890.3 KiB).
 /// Raised from 891 to 892 KiB for the retained clock marking a GPS time not vouched for across a warm reset (with the advert hold before it):
 /// 912,992 bytes keyed against 912,352 before (+640).
@@ -1215,7 +1278,10 @@ const TBEAM_1W_UPLINK_TARGET: u32 = 1141;
 /// Raised from 893 to 895 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_repeater_bridge_rs232` 915,760 bytes keyed
 /// against 914,080.
-const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 895;
+/// Raised from 895 to 896 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `lilygo_tbeam_1w_repeater_bridge_rs232`
+/// 916,976 bytes keyed against 914,144.
+const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 896;
 /// Warn target (KiB) of the T-Beam 1W ESP-NOW bridge repeater: measured 916,752 bytes
 /// (895.3 KiB). Raised 1 KiB for the advert hold while a GPS time is not vouched for and the
 /// GPS window on an unset clock (+128 bytes, keyed 917,568 bytes, 896.06 KiB).
@@ -1224,7 +1290,10 @@ const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 895;
 /// Raised from 898 to 900 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_repeater_bridge_espnow` 920,912 bytes keyed
 /// against 918,928.
-const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 900;
+/// Raised from 900 to 901 KiB for the radio health check (a chip that stops answering or
+/// loses its settings is noticed, reported and restarted): `lilygo_tbeam_1w_repeater_bridge_espnow`
+/// 922,048 bytes keyed against 919,440.
+const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 901;
 
 // The Station G2 and T-Beam Supreme targets (KiB) are those of the closest older image. The first
 // keyed builds measured 3 to 32 KiB below them.
