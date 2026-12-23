@@ -1,5 +1,5 @@
-//! Answers what a running app asks the firmware: pages, saved data, files of its folder, and what
-//! the node says of itself. It knows neither the interpreter nor the card nor any thread: bytes come
+//! Answers what a running app asks the firmware: pages, saved data, files of its folder, what the node
+//! says of itself, contacts, channels and messages, and the request to send one. It knows neither the interpreter nor the card nor any thread: bytes come
 //! in, bytes and requests to the caller go out.
 //!
 //! Everything in a request is the app's, and so untrusted. Whether an operation is allowed comes from
@@ -13,7 +13,10 @@
 //! | when | call | then |
 //! |---|---|---|
 //! | the shelf says `Start` and the saved data was loaded | [`AppApi::new`], with the `card_id` of the store it came from | start the app |
-//! | the app has made a call | [`AppApi::serve`], one call in a turn | [`Served::Done`]: answer it now. [`Served::Again`]: leave it open, and serve the same call again at that time. [`Served::Read`]: leave it open, and read that from the card. [`Served::Drop`]: the app has ended; answer nothing |
+//! | the app has made a call, also while a [prompt](#asking-to-send) is up | [`AppApi::serve`], one call in a turn | [`Served::Done`]: answer it now. [`Served::Again`]: leave it open, and serve the same call again at that time. [`Served::Read`]: leave it open, and read that from the card. [`Served::Drop`]: the app has ended; answer nothing |
+//! | a call was answered | [`AppApi::take_prompt`] | a draft: [show the prompt](#asking-to-send) |
+//! | the prompt has ended ([`Ui::prompt_poll`]) | [`AppApi::prompt_ended`] | a code: go on with the app, then give it the events `Redraw` and `Answer` with this code. `None`: the app has ended |
+//! | the node has changed | [`AppApi::news`] | `true`: give the app the event `News`. The place kept for it holds one, however many come |
 //! | the card has read an asset, or failed | [`AppApi::asset_done`] | an [`Answer`]: answer the open call. `None`: it came too late, drop it |
 //! | in every turn | [`AppApi::overdue`] | [`Overdue`]: answer the open call with its `answer`, and cancel the read of its ticket at the card |
 //! | in every turn, until [`AppApi::is_over`] | [`AppApi::take_save`] | write the table with the `DataSlot` of the last load or save. If one before it is still at the card, cancel that: it has taken too long |
@@ -22,10 +25,39 @@
 //! | the card is gone, or its store was opened again but the app's data not loaded | [`AppApi::card_gone`] | |
 //! | a store was opened again and the app's data loaded, not damaged | [`AppApi::card_back`] with its `card_id` | save with the new `DataSlot` only. After another card nothing is saved |
 //! | a picture of the app was accepted | [`AppUi::clear`] | |
-//! | the app has ended or was killed, however that was | [`AppApi::end`], at once | forget its open call with any [`Served::Again`] or [`Served::Read`]: a dead call is never answered. Go on with `take_save` and `save_done` until [`AppApi::is_over`], then ask [`AppApi::changes_lost`] and drop this. **Start no app before that**: it could load data that is about to be replaced |
+//! | the app has ended or was killed, however that was | [`AppApi::end`] and [`Ui::prompt_drop`], at once | forget its open call with any [`Served::Again`] or [`Served::Read`]: a dead call is never answered. Go on with `take_save` and `save_done` until [`AppApi::is_over`], then ask [`AppApi::changes_lost`] and drop this. **Start no app before that**: it could load data that is about to be replaced |
 //! | before sleeping | [`AppApi::next_due`] | wake up then |
 //!
 //! The input and the painting of pages are between the firmware and [`AppUi`].
+//!
+//! # Asking to send
+//!
+//! `send.ask` sends nothing. The app is told that its request was taken, and the owner is asked on a
+//! page of the device, the prompt ([`crate::screens::sendpage`]). From [`AppApi::take_prompt`] to
+//! [`AppApi::prompt_ended`] the firmware:
+//!
+//! 1. holds the app back: no event and no timer that is due gets to it. For a finger it saw go down the
+//!    lift is put with the events that wait, and its page forgets it ([`AppUi::let_go`]). It may still be running, and its calls are served;
+//! 2. opens the page with [`Ui::prompt_open`], throws away the input that waits, and calls
+//!    [`Ui::prompt_seen`] once the page is painted on the lit panel, also after it was woken;
+//! 3. gives every input to [`Ui::prompt_input`], and none to the app or [`AppUi`];
+//! 4. answers `gfx.present` as on a dark screen, with 0 pixels after 20 ms, and paints no page of the
+//!    app;
+//! 5. calls [`Ui::prompt_poll`] in every turn, and at [`Ui::prompt_deadline`].
+//!
+//! | what happens meanwhile | what the firmware does |
+//! |---|---|
+//! | the app ends by itself or by an error, takes too long, or the trackball is held | [`AppApi::end`], [`Ui::prompt_drop`]. Nothing is sent |
+//! | WiFi is wanted, or the device has to ask something itself | closes the app, so the same |
+//! | the card is taken out | nothing: sending needs no card |
+//! | one of these after the owner pressed Send | the same, and the message goes out: the owner confirmed it |
+//!
+//! [`Ui::prompt_open`]: super::Ui::prompt_open
+//! [`Ui::prompt_seen`]: super::Ui::prompt_seen
+//! [`Ui::prompt_input`]: super::Ui::prompt_input
+//! [`Ui::prompt_poll`]: super::Ui::prompt_poll
+//! [`Ui::prompt_deadline`]: super::Ui::prompt_deadline
+//! [`Ui::prompt_drop`]: super::Ui::prompt_drop
 //!
 //! # Answers that come late
 //!
@@ -62,7 +94,11 @@
 //! | `store.set` | moves the table (64 KiB) once. When the table needs more memory it is copied and the old one wiped too; that happens at most 16 times in a run |
 //! | `store.get`, `store.keys` | passes 256 entries, copies 9 KiB |
 //! | `assets.read` | checks a name; [`AppApi::asset_done`] copies 16 KiB |
-//! | others | under 200 bytes |
+//! | `contacts.list` | passes all contacts twice, copies 32 |
+//! | `messages.list` | passes the whole history, 1,000 messages, copies 8 |
+//! | `messages.since` | looks up 32 messages, copies 8 |
+//! | `send.ask` | passes all contacts twice, checks a text of 160 bytes; reads 8 KiB when it is refused |
+//! | others | a few KiB at most |
 //!
 //! So these have a limited rate:
 //!
@@ -75,8 +111,11 @@
 //!   and [`ASSET_BURST_MS`] ms of that at once. One that names no possible file never gets to the card, and
 //!   is free.
 //!
-//! Beyond that `serve` says [`Served::Again`], for at most [`SET_WAIT_MAX_MS`], [`PAGE_COST_MS`] and
-//! [`ASSET_WAIT_MAX_MS`] ms.
+//! - `contacts.list`, `channels.list`, `messages.list`, `messages.since` and `send.ask` together: one in
+//!   [`LIST_COST_MS`] ms, and [`LIST_BURST_MS`] ms of that at once. One that is refused counts too.
+//!
+//! Beyond that `serve` says [`Served::Again`], for at most [`SET_WAIT_MAX_MS`], [`PAGE_COST_MS`],
+//! [`ASSET_WAIT_MAX_MS`] and [`LIST_COST_MS`] ms.
 //! The app does not notice; it waits, and the wait is to count as its own time.
 //! [`AppApi::take_save`] copies the table, at most once in 2 seconds.
 
@@ -87,14 +126,19 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use em_appkit::call::{self, Status};
 use em_appkit::cfg::{AppId, Perms};
 use em_appkit::kv::{Kv, KvErr, TABLE_MAX};
+use em_appkit::send_gate::{GateErr, SendGate};
 use em_appkit::value::{BadValue, REQUEST_MAX, Reader, TooBig, Value, Writer};
 use zeroize::Zeroizing;
 
-use crate::model::{BatterySource, NodeStatus, RadioState, UiNode};
+use crate::model::{BatterySource, ConvId, NodeStatus, RadioState, UiNode};
 use crate::screens::appui::{AppUi, Refused};
+use crate::screens::sendpage::{DraftErr, PromptEnd, SendDraft, draft};
 
+mod mesh;
 #[cfg(test)]
 mod tests;
+
+pub use mesh::{CONTACTS_MAX, MESSAGES_MAX};
 
 /// The most bytes of an asset in one answer, and as many as an app gets that names no number.
 pub const ASSET_READ_MAX: u16 = 16_384;
@@ -117,6 +161,10 @@ const SET_COST_MIN: usize = 4096;
 pub const PAGE_COST_MS: u64 = 100;
 /// So much of that may be used at once, ms.
 pub const PAGE_BURST_MS: u64 = 300;
+/// What a `contacts.list`, `channels.list`, `messages.list`, `messages.since` or `send.ask` counts, ms.
+pub const LIST_COST_MS: u64 = 50;
+/// So much of that may be used at once, ms.
+pub const LIST_BURST_MS: u64 = 200;
 /// What an `assets.read` counts at least, ms.
 const ASSET_COST_MIN_MS: u64 = 20;
 /// So much of that may be used at once, ms.
@@ -338,6 +386,15 @@ pub struct AppApi {
     sets: Share,
     pages: Share,
     assets: Share,
+    lists: Share,
+    /// The app has a function for new messages, and this was the newest one's id when it was last
+    /// called, or set.
+    news: Option<u32>,
+    gate: SendGate,
+    /// A request to send is open. There is one at a time.
+    asking: bool,
+    /// The message it is about, until the page about it is shown.
+    draft: Option<SendDraft>,
     ended: bool,
 }
 
@@ -457,6 +514,26 @@ impl From<Refused> for No {
     }
 }
 
+impl From<GateErr> for No {
+    fn from(e: GateErr) -> Self {
+        Self(match e {
+            GateErr::Wait => Status::Wait,
+            GateErr::Off => Status::Off,
+        })
+    }
+}
+
+impl From<DraftErr> for No {
+    fn from(e: DraftErr) -> Self {
+        Self(match e {
+            DraftErr::NotFound => Status::NotFound,
+            DraftErr::Text => Status::Text,
+            DraftErr::TooBig => Status::TooBig,
+            DraftErr::Off => Status::Off,
+        })
+    }
+}
+
 impl From<KvErr> for No {
     fn from(e: KvErr) -> Self {
         Self(match e {
@@ -493,6 +570,11 @@ impl AppApi {
             sets: Share::default(),
             pages: Share::default(),
             assets: Share::default(),
+            lists: Share::default(),
+            news: None,
+            gate: SendGate::new(),
+            asking: false,
+            draft: None,
             ended: false,
         }
     }
@@ -546,6 +628,15 @@ impl AppApi {
             // Before anything is read, so that a request that is refused costs the same.
             call::UI_PAGE | call::UI_DIALOG
                 if let Some(at) = self.pages.take(PAGE_COST_MS, PAGE_BURST_MS, now_ms) =>
+            {
+                return Ok(Did::Again(at));
+            }
+            call::CONTACTS_LIST
+            | call::CHANNELS_LIST
+            | call::MESSAGES_LIST
+            | call::MESSAGES_SINCE
+            | call::SEND_ASK
+                if let Some(at) = self.lists.take(LIST_COST_MS, LIST_BURST_MS, now_ms) =>
             {
                 return Ok(Did::Again(at));
             }
@@ -608,14 +699,50 @@ impl AppApi {
                 let [] = args(request)?;
                 write_node(w, &node.status())?;
             }
-            // Contacts, channels, messages and the asking to send belong here, each with its own arm.
-            // Their permissions were checked above like those of the others.
-            call::CONTACTS_LIST
-            | call::CHANNELS_LIST
-            | call::MESSAGES_LIST
-            | call::MESSAGES_SINCE
-            | call::MESSAGES_ON
-            | call::SEND_ASK => return Err(Status::Unsupported.into()),
+            call::CONTACTS_LIST => {
+                let from = match args(request)? {
+                    [Value::Nil] => None,
+                    [Value::Str(id)] => match mesh::parse_chat(id) {
+                        Some(ConvId::Dm(prefix)) => Some(prefix),
+                        _ => return Err(BAD),
+                    },
+                    _ => return Err(BAD),
+                };
+                mesh::contacts(w, node, from)?;
+            }
+            call::CHANNELS_LIST => {
+                let [] = args(request)?;
+                mesh::channels(w, node)?;
+            }
+            call::MESSAGES_LIST => {
+                let (chat, before) = match args(request)? {
+                    [Value::Str(chat), Value::Nil] => (chat, None),
+                    [Value::Str(chat), Value::Int(id)] => (chat, Some(id)),
+                    _ => return Err(BAD),
+                };
+                let chat = mesh::parse_chat(chat).ok_or(BAD)?;
+                mesh::messages(w, node, chat, before)?;
+            }
+            call::MESSAGES_SINCE => {
+                let id = match args(request)? {
+                    [Value::Nil] => None,
+                    [Value::Int(id)] => Some(id),
+                    _ => return Err(BAD),
+                };
+                mesh::since(w, node, id)?;
+            }
+            call::MESSAGES_ON => {
+                let [Value::Bool(on)] = args(request)? else {
+                    return Err(BAD);
+                };
+                // Another function in place of the last one misses nothing.
+                self.news = on.then(|| self.news.unwrap_or_else(|| mesh::newest(node)));
+                w.value(Value::Bool(true))?;
+            }
+            call::SEND_ASK => {
+                self.ask(request, node, now_ms)?;
+                w.value(Value::Bool(true))?;
+            }
             _ => return Err(Status::Unsupported.into()),
         }
         Ok(Did::Reply)
@@ -635,6 +762,64 @@ impl AppApi {
             run: self.run,
             number: self.tickets,
         }
+    }
+
+    // ---- messages --------------------------------------------------------------------------------
+
+    /// Whether there are messages the app is to be told of: it has a function for them, and the last
+    /// `true` was for older ones. Any number of messages gives one `true`. Messages sent from here
+    /// count too.
+    pub fn news(&mut self, node: &dyn UiNode) -> bool {
+        let Some(told) = &mut self.news else {
+            return false;
+        };
+        let newest = mesh::newest(node);
+        core::mem::replace(told, newest) < newest
+    }
+
+    /// `send.ask`: makes the draft that [`AppApi::take_prompt`] gives.
+    fn ask(&mut self, request: &[u8], node: &dyn UiNode, now_ms: u64) -> Result<(), No> {
+        let [Value::Str(chat), Value::Str(text)] = args(request)? else {
+            return Err(BAD);
+        };
+        let chat = mesh::parse_chat(chat).ok_or(BAD)?;
+        if self.asking {
+            return Err(Status::Busy.into());
+        }
+        // The clock of the UI, which wraps.
+        let now = now_ms as u32;
+        self.gate.ask(now)?;
+        let made = draft(node, chat, text);
+        if made == Err(DraftErr::NotFound) {
+            self.gate.missed(now);
+        }
+        self.draft = Some(made?);
+        self.asking = true;
+        Ok(())
+    }
+
+    /// The message the owner is to be asked about, once, after the call that asked for it was answered.
+    /// Show it with [`Ui::prompt_open`](super::Ui::prompt_open).
+    pub fn take_prompt(&mut self) -> Option<SendDraft> {
+        self.draft.take()
+    }
+
+    /// The page about the message has ended. What the app is told, as the `code` of the runtime's event
+    /// `Answer`; `None` when the app has ended before.
+    pub fn prompt_ended(&mut self, end: PromptEnd, now_ms: u64) -> Option<u8> {
+        if !core::mem::take(&mut self.asking) {
+            return None;
+        }
+        self.draft = None;
+        // A message that then fails was confirmed all the same.
+        let sent = matches!(end, PromptEnd::Sent | PromptEnd::Failed);
+        self.gate.ended(sent, now_ms as u32);
+        Some(match end {
+            PromptEnd::Sent => 0,
+            PromptEnd::Failed => 1,
+            PromptEnd::Cancelled => 2,
+            PromptEnd::TimedOut => 3,
+        })
     }
 
     // ---- assets ----------------------------------------------------------------------------------
@@ -793,6 +978,9 @@ impl AppApi {
     pub fn end(&mut self) {
         self.ended = true;
         self.read = None;
+        self.news = None;
+        self.asking = false;
+        self.draft = None;
     }
 
     fn is_unsaved(&self) -> bool {

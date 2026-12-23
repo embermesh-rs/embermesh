@@ -462,6 +462,8 @@ mod tests {
         assert_eq!(plain.send_target(absent), None);
         let to = Sender::target(absent);
         assert_eq!(plain.send_bound(&to, "x"), Err(SendError::NotFound));
+        assert_eq!(plain.message_range(), Some((MsgId(1), MsgId(18))));
+        plain.msgs.clear();
         assert_eq!(plain.message_range(), None);
         assert!(!alloc::format!("{to:?}").contains("165"));
     }

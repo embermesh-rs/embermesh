@@ -20,6 +20,7 @@
 //! | `app_screen` | [`AppUi::grabs_input`] | before each input: `true` means [`AppUi::input`] gets it, and `input.on` nothing |
 //! | `app_screen` | [`AppUi::input`] | each key, trackball or touch event, with the time |
 //! | `app_screen` | [`AppUi::take_event`] | after `input` and each turn, until `None`: hand each [`UiEvent`] to the app |
+//! | `app_screen` | [`AppUi::let_go`] | the device asks the user something over the app |
 //! | `app_screen` | [`AppUi::paint`] | to collect cells and to draw them (see [`crate::paint`]) |
 //! | `app_screen` | [`AppUi::take_redraw`] | whether anything shown changed since it last said `true` |
 //!
@@ -1110,6 +1111,12 @@ impl AppUi {
         self.events.clear();
         self.gesture = None;
         self.redraw = true;
+    }
+
+    /// The finger on the screen is somebody else's from now on: it does nothing here any more. For when
+    /// something of the device lies over the app.
+    pub fn let_go(&mut self) {
+        self.gesture = None;
     }
 
     /// Whether there is a page.

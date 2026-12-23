@@ -1072,7 +1072,8 @@ impl UiNode for FakeNode {
     ) -> usize {
         let all: Vec<&Message> = self.msgs.iter().filter(|m| m.conv == conv).collect();
         let end = match before {
-            Some(b) => all.iter().position(|m| m.id == b).unwrap_or(all.len()),
+            // Also an id of another chat, as in the node.
+            Some(b) => all.iter().position(|m| m.id >= b).unwrap_or(all.len()),
             None => all.len(),
         };
         let start = end.saturating_sub(max);
@@ -1082,6 +1083,11 @@ impl UiNode for FakeNode {
 
     fn message(&self, id: MsgId) -> Option<Message> {
         self.msgs.iter().find(|m| m.id == id).cloned()
+    }
+
+    #[cfg(feature = "apps")]
+    fn message_range(&self) -> Option<(MsgId, MsgId)> {
+        Some((self.msgs.first()?.id, self.msgs.last()?.id))
     }
 
     #[cfg(feature = "apps")]

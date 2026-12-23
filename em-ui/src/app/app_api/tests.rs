@@ -13,6 +13,8 @@ use crate::input::{InputEvent, Key};
 use crate::model::Battery;
 use crate::sim::FakeNode;
 
+mod mesh;
+
 const T: u64 = 100_000;
 const CARD: [u8; 16] = [7; 16];
 
@@ -174,10 +176,10 @@ fn what_the_owner_did_not_allow_is_refused_before_anything_is_read() {
 }
 
 #[test]
-fn what_is_not_served_yet_or_unknown_is_unsupported() {
+fn only_unknown_operations_are_unsupported() {
     let mut b = Bench::with(ALL, DataState::loaded(None));
     for op in 0..=u16::MAX {
-        let there = op <= call::NODE_INFO && call::permission(op).is_some();
+        let there = call::permission(op).is_some();
         let answer = b.raw(op, &array(&[]));
         let unsupported = answer == Served::Done(Answer::without_reply(Status::Unsupported));
         assert_eq!(unsupported, !there, "{op:#06x}");

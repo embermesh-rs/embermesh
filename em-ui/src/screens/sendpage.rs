@@ -90,8 +90,8 @@ pub enum PromptEnd {
     TimedOut,
 }
 
-/// A message that may be shown to the owner: made only by [`draft`].
-#[derive(Clone, Debug, PartialEq)]
+/// A message that may be shown to the owner: made only by [`draft`]. `Debug` hides the text.
+#[derive(Clone, PartialEq)]
 pub struct SendDraft {
     /// Whom it goes to, as the node's tables say now.
     pub to: SendTarget,
@@ -101,6 +101,15 @@ pub struct SendDraft {
     twin: bool,
     /// Keeps the constructor in this module.
     _sealed: (),
+}
+
+impl core::fmt::Debug for SendDraft {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SendDraft")
+            .field("to", &self.to.conv)
+            .field("bytes", &self.text.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SendDraft {
