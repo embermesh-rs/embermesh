@@ -28,12 +28,19 @@ pub const HEAP_MIN: usize = 48 * 1024;
 const SOURCE_EXTRA: usize = 5;
 
 /// A file as it was read from the card.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FileBuf {
     /// Its 8.3 name, uppercase: `APP.CFG`, `MAIN.LUA`.
     pub name: heapless::String<12>,
     /// All of its bytes.
     pub data: Vec<u8>,
+}
+
+impl core::fmt::Debug for FileBuf {
+    /// Without the name and the content.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "<{} bytes>", self.data.len())
+    }
 }
 
 /// The hash of an app's files, in whatever order they are, as described above. It checks nothing:
@@ -81,11 +88,19 @@ fn is_source(name: &str) -> bool {
 
 /// A checked app. This is the only way to an app that can run: it owns the bytes that were hashed,
 /// and nothing changes them.
-#[derive(Debug)]
 pub struct Package {
     cfg: Cfg,
     files: Vec<FileBuf>,
     hash: [u8; 32],
+}
+
+impl core::fmt::Debug for Package {
+    /// Without the description and the content.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Package")
+            .field("files", &self.files)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An app whose files are checked and being hashed, a piece at a time: hashing [`CODE_MAX`] bytes at
@@ -233,6 +248,21 @@ mod tests {
         FileBuf {
             name: name.try_into().expect("a short name"),
             data: data.to_vec(),
+        }
+    }
+
+    #[test]
+    fn debug_output_has_only_lengths() {
+        let cfg = "api=1\nid=DICE\nname=Secret\nversion=1\n";
+        let files = vec![file("APP.CFG", cfg.as_bytes()), file("MAIN.LUA", b"hush()")];
+        let shown = format!("{:?}", files[1]);
+        assert_eq!(shown, "<6 bytes>");
+        let folder = AppId::new(b"DICE").expect("an id");
+        let p = Package::build(folder, files, Perms::NONE).expect("a good app");
+        let shown = format!("{p:?}");
+        assert!(shown.contains("<6 bytes>"), "{shown}");
+        for no in ["Secret", "DICE", "MAIN", "hush", "104"] {
+            assert!(!shown.contains(no), "{shown}");
         }
     }
 
