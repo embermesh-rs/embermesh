@@ -813,12 +813,13 @@ impl AppApi {
             return None;
         }
         self.draft = None;
-        // A message that then fails was confirmed all the same.
+        // A message that then fails was confirmed all the same. A page that ended because the tables
+        // changed was not: it counts like a refusal, with the wait that follows one.
         let sent = matches!(end, PromptEnd::Sent | PromptEnd::Failed);
         self.gate.ended(sent, now_ms as u32);
         Some(match end {
             PromptEnd::Sent => 0,
-            PromptEnd::Failed => 1,
+            PromptEnd::Failed | PromptEnd::Changed => 1,
             PromptEnd::Cancelled => 2,
             PromptEnd::TimedOut => 3,
         })

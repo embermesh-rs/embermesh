@@ -998,6 +998,12 @@ impl Ui {
             self.screen_on = false;
             self.hold = None;
             self.shade = None;
+            // Whatever lights the screen again (a key, a message, the update), a page that asks
+            // to confirm something starts its quiet time anew.
+            #[cfg(feature = "apps")]
+            if let Some(p) = self.prompt.as_mut() {
+                p.dark();
+            }
             // A brightness preview ends with the screen: the editor closes unsaved, as Cancel
             // does, and the next preview sync goes back to the saved brightness.
             if self

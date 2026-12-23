@@ -655,6 +655,10 @@ pub fn captures() -> Vec<(&'static str, Vec<u8>)> {
     focus_app(&mut ui, &mut n, "CHAT", t);
     key(&mut ui, &mut n, enter, t);
     out.push(("shelf-ask-five-perms", render_full(&ui)));
+    for _ in 0..3 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
+    out.push(("shelf-ask-five-perms-scrolled", render_full(&ui)));
 
     let mut n = sample_node();
     n.shelf.add("SNAKE", "Snake", "1.2", "", "-- first");

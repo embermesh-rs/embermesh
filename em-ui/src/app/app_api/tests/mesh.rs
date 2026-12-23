@@ -796,6 +796,18 @@ fn every_end_of_a_prompt_is_told_and_counted() {
         assert_eq!(b.ask_and(PromptEnd::Sent), Some(0));
         assert_eq!(b.ask_and(PromptEnd::Failed), Some(1));
     }
+    // A page that ended because the tables changed counts as a refusal, and the app may be told
+    // "failed": three of them in a row, and sending is off.
+    let wait = u64::from(WAIT_MS);
+    for _ in 0..2 {
+        assert_eq!(b.ask_and(PromptEnd::Changed), Some(1));
+        assert_eq!(b.ask(b"#0", b"hello"), Status::Wait);
+        b.now += wait;
+    }
+    assert_eq!(b.ask_and(PromptEnd::Changed), Some(1));
+    assert_eq!(b.ask(b"#0", b"hello"), Status::Off);
+    let mut b = bench();
+    assert_eq!(b.ask_and(PromptEnd::Sent), Some(0));
     // The clock of the gate wraps.
     b.now = (1 << 32) - 1_000;
     for (end, code) in [(PromptEnd::Cancelled, 2), (PromptEnd::TimedOut, 3)] {

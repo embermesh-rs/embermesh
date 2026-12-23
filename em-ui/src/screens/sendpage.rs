@@ -82,8 +82,13 @@ pub enum DraftErr {
 pub enum PromptEnd {
     /// The owner confirmed and the message was handed to the radio (or is waiting for it).
     Sent,
-    /// The owner confirmed, but nothing went out, or the page could not stay true.
+    /// The owner confirmed, but nothing went out.
     Failed,
+    /// The tables changed under the page (a contact renamed, a key replaced, a name that now has
+    /// a twin, a text that no longer fits): nothing was sent, and nobody refused. The firmware
+    /// counts it like a refusal, so that an accomplice on the mesh cannot clear the count of
+    /// refusals by changing a name at the right time. The app may still be told `"failed"`.
+    Changed,
     /// The owner said no.
     Cancelled,
     /// Nobody answered in [`PROMPT_MS`].
@@ -170,17 +175,48 @@ fn shown(name: &str) -> String {
     }
 }
 
+/// A name as the page draws it, for comparing: what [`shown`] makes of it, with every run of
+/// spaces of any kind one space, no space at the ends, every character that has no picture one
+/// and the same box, letters of any case alike, and cut with `...` where the row cuts it. Two names
+/// that look the same on the page are the same here.
+fn drawn(name: &str) -> String {
+    let font = Face::Body.font();
+    let mut s = String::new();
+    let mut gap = false;
+    for c in shown(name).chars() {
+        if c.is_whitespace() {
+            gap = !s.is_empty();
+            continue;
+        }
+        if gap {
+            s.push(' ');
+            gap = false;
+        }
+        if font.glyph(c).is_none() {
+            s.push('\u{fffd}');
+        } else {
+            s.extend(c.to_lowercase());
+        }
+    }
+    let (end, cut) = text::fit_ellipsis(&font, &s, VALUE_W);
+    s.truncate(end);
+    if cut {
+        s.push_str("...");
+    }
+    s
+}
+
 /// Whether another contact or channel shows the same name as `to`.
 fn has_twin(node: &dyn UiNode, to: &SendTarget) -> bool {
-    let mine = shown(&to.name);
+    let mine = drawn(&to.name);
     let mut twin = false;
     node.for_each_contact(&mut |c| {
-        if ConvId::Dm(c.prefix) != to.conv && shown(&c.name).eq_ignore_ascii_case(&mine) {
+        if ConvId::Dm(c.prefix) != to.conv && drawn(&c.name) == mine {
             twin = true;
         }
     });
     node.for_each_channel(&mut |c| {
-        if ConvId::Channel(c.idx) != to.conv && shown(&c.name).eq_ignore_ascii_case(&mine) {
+        if ConvId::Channel(c.idx) != to.conv && drawn(&c.name) == mine {
             twin = true;
         }
     });
@@ -195,16 +231,18 @@ fn has_twin(node: &dyn UiNode, to: &SendTarget) -> bool {
 /// See [`DraftErr`].
 pub fn draft(node: &dyn UiNode, conv: ConvId, text: &[u8]) -> Result<SendDraft, DraftErr> {
     let s = check_text(text)?;
-    let to = node.send_target(conv).ok_or(DraftErr::NotFound)?;
-    // Only a contact that chats, or a channel: a room server passes a post on to its members.
-    if matches!(to.kind, ConvKind::Dm(k) if k != ContactKind::Companion) || to.conv != conv {
-        return Err(DraftErr::NotFound);
-    }
+    // Everything that does not need the chat is looked at first, so that "too big" and "off" tell
+    // an app nothing about which chats exist.
     if node.status().radio.state != RadioState::Ok {
         return Err(DraftErr::Off);
     }
     if s.len() > node.max_text_bytes(conv).min(160) || wrap_lines(s).len() > MAX_LINES {
         return Err(DraftErr::TooBig);
+    }
+    let to = node.send_target(conv).ok_or(DraftErr::NotFound)?;
+    // Only a contact that chats, or a channel: a room server passes a post on to its members.
+    if matches!(to.kind, ConvKind::Dm(k) if k != ContactKind::Companion) || to.conv != conv {
+        return Err(DraftErr::NotFound);
     }
     let text = heapless::String::try_from(s).map_err(|_| DraftErr::TooBig)?;
     let twin = has_twin(node, &to);
@@ -455,6 +493,14 @@ impl Prompt {
         self.seen
     }
 
+    /// The screen went dark: the page counts as new when it is seen again, whatever lights the
+    /// screen, and Cancel is lit again.
+    pub fn dark(&mut self) {
+        self.seen = false;
+        self.finger = None;
+        self.sel = 0;
+    }
+
     /// The screen was dark and is lit again at `now`: the page counts as new, once it is seen.
     pub fn woke(&mut self, now: u32) {
         self.seen = false;
@@ -580,13 +626,17 @@ impl Prompt {
         if !self.still_true(node) {
             self.result(
                 "Not sent. The contact list changed.",
-                PromptEnd::Failed,
+                PromptEnd::Changed,
                 now,
             );
             return;
         }
         if self.draft.text.len() > node.max_text_bytes(self.draft.to.conv) {
-            self.result("Not sent. The text no longer fits.", PromptEnd::Failed, now);
+            self.result(
+                "Not sent. The text no longer fits.",
+                PromptEnd::Changed,
+                now,
+            );
             return;
         }
         match node.send_bound(&self.draft.to, &self.draft.text) {
@@ -619,7 +669,7 @@ impl Prompt {
                 } else if !self.still_true(node) {
                     self.result(
                         "Not sent. The contact list changed.",
-                        PromptEnd::Failed,
+                        PromptEnd::Changed,
                         now,
                     );
                     *changed = true;

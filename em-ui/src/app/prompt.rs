@@ -51,6 +51,10 @@ impl Ui {
     /// The page was painted on the lit panel: from now it counts as lit.
     pub fn prompt_seen(&mut self, now_ms: u32) {
         self.set_now(now_ms);
+        // A dark panel shows nothing: only a lit one counts.
+        if !self.screen_on {
+            return;
+        }
         if let Some(p) = self.prompt.as_mut() {
             p.seen(now_ms);
             self.repaint_prompt();

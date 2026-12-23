@@ -636,7 +636,11 @@ fn a_dark_screen_is_woken_by_input_that_does_nothing_else() {
     ui.prompt_seen(dark + 60);
     ui.prompt_input(ENTER, &mut n, dark + 60 + LIT_MS - 1);
     assert_eq!(sent(&n), 0);
-    ui.prompt_input(ENTER, &mut n, dark + 60 + LIT_MS + QUIET_MS);
+    // Cancel is lit again: Send has to be chosen again.
+    assert_eq!(sel(&ui), 0);
+    let at = dark + 60 + LIT_MS + QUIET_MS;
+    ui.prompt_input(RIGHT, &mut n, at);
+    ui.prompt_input(ENTER, &mut n, at + QUIET_MS);
     assert_eq!(n.bound_pending.len(), 1);
 }
 
@@ -956,7 +960,7 @@ fn tables_change(change: impl Fn(&mut FakeNode)) {
     );
     assert_eq!(
         ui.prompt_poll(&n, t + 100 + RESULT_MS),
-        Some(PromptEnd::Failed)
+        Some(PromptEnd::Changed)
     );
     assert_eq!(sent(&n), 0);
     // Pressed before anyone polled.
@@ -970,7 +974,7 @@ fn tables_change(change: impl Fn(&mut FakeNode)) {
     );
     assert_eq!(
         ui.prompt_poll(&n, t + QUIET_MS + RESULT_MS),
-        Some(PromptEnd::Failed)
+        Some(PromptEnd::Changed)
     );
     n.mesh_step();
     assert_eq!(n.on_air.len(), 0);
@@ -1038,6 +1042,10 @@ fn a_node_name_that_grew_cuts_nothing_after_the_owner_confirmed() {
         status(&ui).as_deref(),
         Some("Not sent. The text no longer fits.")
     );
+    assert_eq!(
+        ui.prompt_poll(&n, S + LIT_MS + QUIET_MS + RESULT_MS),
+        Some(PromptEnd::Changed)
+    );
 }
 
 #[test]
@@ -1097,4 +1105,161 @@ fn the_deadline_names_the_next_thing_to_wait_for() {
     ui.prompt_input(InputEvent::Key(Key::Char(b'x')), &mut n, S + 100);
     assert_eq!(ui.prompt_deadline(), Some(S + LIT_MS));
     assert_eq!(ui.prompt_poll(&n, S + LIT_MS), None);
+}
+
+// ---- the fixes of the review ----
+
+#[test]
+fn a_change_seen_while_asking_is_its_own_end_and_counts_like_a_refusal() {
+    // A contact renamed itself while it was the recipient.
+    let (mut n, mut ui, t) = on_send();
+    n.contacts[1].name = Name::try_from("Mallory").unwrap();
+    ui.prompt_poll(&n, t + 100);
+    assert_eq!(
+        ui.prompt_poll(&n, t + 100 + RESULT_MS),
+        Some(PromptEnd::Changed)
+    );
+    // A known contact takes the recipient's name.
+    let (mut n, mut ui, t) = on_send();
+    n.contacts[2].name = n.contacts[1].name.clone();
+    ui.prompt_poll(&n, t + 100);
+    assert_eq!(
+        ui.prompt_poll(&n, t + 100 + RESULT_MS),
+        Some(PromptEnd::Changed)
+    );
+    // Pressed Send into a changed table.
+    let (mut n, mut ui, t) = on_send();
+    n.contacts[1].name = Name::try_from("Mallory").unwrap();
+    ui.prompt_input(ENTER, &mut n, t + QUIET_MS);
+    assert_eq!(
+        ui.prompt_poll(&n, t + QUIET_MS + RESULT_MS),
+        Some(PromptEnd::Changed)
+    );
+    // The gate: the count stays and the wait begins (see the api tests for three in a row).
+    let mut g = em_appkit::send_gate::SendGate::new();
+    g.ended(false, 1000);
+    assert!(g.ask(1001).is_err());
+}
+
+#[test]
+fn a_stranger_s_message_that_lights_a_dark_screen_does_not_let_enter_send() {
+    let (mut n, mut ui, t) = on_send();
+    // No phone is connected: a message lights the screen.
+    n.status.ble.connected = false;
+    n.touch_status();
+    ui.sync(&mut n, t + 10);
+    let dark = dark_after(&ui, t + 10);
+    ui.prompt_poll(&n, dark);
+    assert!(!ui.screen_on());
+    // A message arrives: the screen lights by itself, not by the page's input.
+    n.arrive(AMELIE, "Amelie", "hi there", SAMPLE_NOW);
+    ui.sync(&mut n, dark + 100);
+    assert!(ui.screen_on(), "the message lit the screen");
+    assert_eq!(sel(&ui), 0, "Cancel is lit again");
+    // The first Enter, and the ones after it, do not send.
+    ui.prompt_input(ENTER, &mut n, dark + 150);
+    ui.prompt_input(ENTER, &mut n, dark + 1_000);
+    ui.prompt_input(RIGHT, &mut n, dark + 2_000);
+    ui.prompt_input(ENTER, &mut n, dark + 3_000);
+    assert_eq!(sent(&n), 0);
+    // A page not seen again stays asleep; seen, it needs both waits.
+    ui.prompt_seen(dark + 4_000);
+    ui.prompt_input(RIGHT, &mut n, dark + 4_000 + LIT_MS - 1);
+    assert_eq!(sel(&ui), 0);
+    ui.prompt_input(RIGHT, &mut n, dark + 4_000 + LIT_MS + QUIET_MS);
+    assert_eq!(sel(&ui), 1);
+}
+
+#[test]
+fn a_panel_that_is_dark_cannot_see_the_page() {
+    let (n, mut ui, t) = on_send();
+    let dark = dark_after(&ui, t);
+    ui.prompt_poll(&n, dark);
+    ui.prompt_seen(dark + 10);
+    // Painted on a dark panel: it does not count as lit.
+    let mut n = n;
+    ui.prompt_input(ENTER, &mut n, dark + 10 + 20_000);
+    assert_eq!(sent(&n), 0);
+}
+
+#[test]
+fn too_big_and_off_do_not_tell_whether_a_chat_exists() {
+    let mut n = FakeNode::sample();
+    let none = ConvId::Dm([9, 9, 9, 9, 9, 9]);
+    let none_ch = ConvId::Channel(9);
+    let long = "a".repeat(161);
+    let lines = "a\nb\nc\nd\ne\nf";
+    for conv in [AMELIE, none, PUBLIC, none_ch] {
+        assert_eq!(
+            draft(&n, conv, long.as_bytes()).err(),
+            Some(DraftErr::TooBig)
+        );
+        assert_eq!(
+            draft(&n, conv, lines.as_bytes()).err(),
+            Some(DraftErr::TooBig)
+        );
+    }
+    n.status.radio.state = RadioState::TxOff;
+    n.touch_status();
+    for conv in [AMELIE, none, PUBLIC, none_ch] {
+        assert_eq!(draft(&n, conv, b"hi").err(), Some(DraftErr::Off));
+    }
+}
+
+#[test]
+fn look_alike_names_count_as_twins() {
+    let (mut n, _) = rig();
+    let set = |n: &mut FakeNode, name: &str| {
+        n.contacts[2].name = Name::try_from(name).unwrap();
+    };
+    n.contacts[1].name = Name::try_from("Am\u{e9}lie").unwrap();
+    for twin in [
+        "Am\u{e9}lie ",
+        " Am\u{e9}lie",
+        "AM\u{c9}LIE",
+        "Am\u{e9}lie\u{a0}",
+        "\u{a0}Am\u{e9}lie",
+    ] {
+        set(&mut n, twin);
+        assert!(ok(&n, AMELIE, "hi").has_twin(), "{twin:?}");
+    }
+    set(&mut n, "Am\u{e9}lia");
+    assert!(!ok(&n, AMELIE, "hi").has_twin());
+    // Runs of spaces of any kind inside a name.
+    n.contacts[1].name = Name::try_from("Ana Ruiz").unwrap();
+    for twin in ["Ana  Ruiz", "Ana\u{a0}Ruiz", "Ana \u{a0} Ruiz", "ana ruiz"] {
+        set(&mut n, twin);
+        assert!(ok(&n, AMELIE, "hi").has_twin(), "{twin:?}");
+    }
+    set(&mut n, "AnaRuiz");
+    assert!(!ok(&n, AMELIE, "hi").has_twin());
+    // Characters without a picture all look alike.
+    n.contacts[1].name = Name::try_from("\u{4e2d}\u{6587}A").unwrap();
+    set(&mut n, "\u{65e5}\u{672c}A");
+    assert!(ok(&n, AMELIE, "hi").has_twin());
+    // Hidden characters show as `?`, which makes these the same.
+    n.contacts[1].name = Name::try_from("Eve\u{200b}").unwrap();
+    set(&mut n, "Eve\u{202e}");
+    assert!(ok(&n, AMELIE, "hi").has_twin());
+    // Names that are the same up to where the row cuts them.
+    let long = "W".repeat(24);
+    n.contacts[1].name = Name::try_from(long.as_str()).unwrap();
+    set(&mut n, &(long.clone() + "WWWW"));
+    assert!(ok(&n, AMELIE, "hi").has_twin());
+    set(&mut n, "WWW");
+    assert!(!ok(&n, AMELIE, "hi").has_twin());
+}
+
+#[test]
+fn an_app_that_reads_and_sends_says_what_that_means() {
+    use crate::screens::card_apps::{READ_AND_SEND, reads_and_sends};
+    use em_appkit::cfg::Perms;
+    assert_eq!(
+        READ_AND_SEND,
+        "A message it offers can contain what it read."
+    );
+    assert!(reads_and_sends(Perms::MSG_READ.with(Perms::MSG_SEND)));
+    assert!(!reads_and_sends(Perms::MSG_READ));
+    assert!(!reads_and_sends(Perms::MSG_SEND));
+    assert!(!reads_and_sends(Perms::CONTACTS.with(Perms::MSG_SEND)));
 }

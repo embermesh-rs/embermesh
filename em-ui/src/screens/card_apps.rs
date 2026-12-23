@@ -39,6 +39,14 @@ pub const ACT_H: i32 = 30;
 /// Where the text of a page starts and how wide it may be.
 const TEXT_X: i32 = 8;
 const TEXT_W: u32 = 296;
+/// Said when an app can both read messages and offer to send them.
+pub const READ_AND_SEND: &str = "A message it offers can contain what it read.";
+
+/// Whether an app with these permissions can read messages and offer to send them.
+pub fn reads_and_sends(p: Perms) -> bool {
+    p.has(Perms::MSG_READ) && p.has(Perms::MSG_SEND)
+}
+
 /// What an app always may, whatever it was allowed (see the approval pages).
 pub const ALWAYS: &str = "Always: keys, touch, own notes, node name, battery.";
 
@@ -608,6 +616,15 @@ pub fn layout_details(card: &CardView, id: &str) -> (Vec<Line>, i32) {
         }
         for (_, words) in perms {
             bullet(&mut lines, &mut y, words);
+        }
+        if reads_and_sends(a.perms) {
+            push_text(
+                &mut lines,
+                &mut y,
+                (Face::Small, CONTACTS),
+                (TEXT_X, TEXT_W),
+                READ_AND_SEND,
+            );
         }
         push_text(
             &mut lines,

@@ -29,7 +29,7 @@ use crate::geom::Rect;
 use crate::input::{InputEvent, Key};
 use crate::model::{AskInfo, CardAppState, Perms};
 use crate::paint::Paint;
-use crate::screens::card_apps::{ALWAYS, Line, line_h, perm_words};
+use crate::screens::card_apps::{ALWAYS, Line, READ_AND_SEND, line_h, perm_words, reads_and_sends};
 use crate::text::{self, Face};
 use crate::theme::{self, BG, CONTACTS, CONTENT, DIM, TEXT, TEXT2};
 use crate::widgets;
@@ -476,6 +476,9 @@ fn facts(a: &Ask, name: &str, lines: &mut Vec<Line>, y: &mut i32) {
                 fmt!(96, "{text}")
             };
             item(lines, y, Face::Small, "-", &line);
+        }
+        if reads_and_sends(info.perms) {
+            put(lines, y, Face::Small, CONTACTS, X, READ_AND_SEND);
         }
     }
     if changed && old_perms_same(info) {
