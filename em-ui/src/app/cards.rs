@@ -72,6 +72,8 @@ impl Ui {
             self.card_opening(node, opening);
         }
         self.card_leave(node);
+        // What the steps above asked for goes now, not at the next event.
+        self.card_flush(node);
     }
 
     /// Sends what the UI wants the node to do.
@@ -159,6 +161,31 @@ impl Ui {
         c.allowed = allowed;
         self.apps.rebuild_from(was);
         self.card_page_follow();
+        self.card_ask_stale();
+    }
+
+    /// The approvals changed under a page that asks (a reset, or another card): what it says is
+    /// no longer true, so it closes, says so, and the node is told.
+    fn card_ask_stale(&mut self) {
+        let stale = match &self.apps.card.page {
+            Page::Ask(a) => self
+                .apps
+                .card
+                .app(&a.info.app.id)
+                .is_none_or(|now| now.state != a.info.app.state),
+            _ => false,
+        };
+        if stale {
+            self.apps.card.page = Page::None;
+            self.apps.card.trying = None;
+            self.apps.card.queue.push(AppCmd::Cancel);
+            self.show_toast(
+                None,
+                "Nothing was started",
+                "The allowed apps changed. Open it again.",
+                true,
+            );
+        }
     }
 
     /// Keeps the page over the list right for what the node says now.
@@ -203,7 +230,22 @@ impl Ui {
         match o {
             Opening::None => {
                 // It started, or it was dropped: either way this is not the page's business now.
+                // But if the owner allowed it and it is not allowed now, say so.
+                let saving = matches!(self.apps.card.page, Page::Checking { saving: true, .. });
+                let allowed = self
+                    .apps
+                    .card
+                    .app(&id)
+                    .is_some_and(|a| a.state == CardAppState::Allowed);
                 self.apps.card.trying = None;
+                if saving && !allowed {
+                    self.show_toast(
+                        None,
+                        "Nothing was started",
+                        "The allowed apps changed. Open it again.",
+                        true,
+                    );
+                }
                 if matches!(self.apps.card.page, Page::Checking { .. } | Page::Ask(_)) {
                     self.apps.card.page = Page::None;
                 }
@@ -222,11 +264,23 @@ impl Ui {
             }
             Opening::Ask(info) => match &mut self.apps.card.page {
                 Page::Ask(a)
-                    if a.info.app.id == info.app.id && a.info.fingerprint == info.fingerprint =>
+                    if a.info.app.id == info.app.id
+                        && a.info.fingerprint == info.fingerprint
+                        && a.info.saved_data == info.saved_data =>
                 {
                     a.refresh(info);
                 }
-                page => *page = Page::Ask(Box::new(Ask::new(info, now))),
+                page => {
+                    // After Allow the node asks again: it found saved data it did not expect.
+                    // The owner gets the pages again, from the first, with the question.
+                    let again = matches!(page, Page::Checking { saving: true, .. })
+                        || matches!(page, Page::Ask(a) if a.info.saved_data.is_none()
+                            && info.saved_data.is_some());
+                    let mut ask = Ask::new(info, now);
+                    ask.again = again;
+                    ask.layout();
+                    *page = Page::Ask(Box::new(ask));
+                }
             },
             Opening::Failed(f) => {
                 self.apps.card.trying = None;

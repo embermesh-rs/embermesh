@@ -8,7 +8,7 @@ use std::vec::Vec;
 
 use em_appkit::approval::{Approvals, Check, Written};
 use em_appkit::package::{FileBuf, Package};
-use em_appkit::shelf::{ReadApp, ReadFail, Shelf, ShelfIn, ShelfOut, ShelfState};
+use em_appkit::shelf::{OldData, ReadApp, ReadFail, Shelf, ShelfIn, ShelfOut, ShelfState};
 
 use crate::model::*;
 use crate::sim::FakeNode;
@@ -147,6 +147,12 @@ impl SimShelf {
         self.rev += 1;
     }
 
+    /// A factory reset of the approvals. The shelf notices at its next step.
+    pub fn forget(&mut self) {
+        self.approvals.forget();
+        self.rev += 1;
+    }
+
     /// Takes a folder away, as a card change does.
     pub fn remove(&mut self, id: &str) {
         let id = app_id(id);
@@ -221,9 +227,9 @@ impl SimShelf {
                 break;
             };
             match out {
-                ShelfOut::Read(id) => {
-                    let answer = self.read(id);
-                    self.step(ShelfIn::Read(answer));
+                ShelfOut::Read { id, ticket } => {
+                    let result = self.read(id);
+                    self.step(ShelfIn::Read { ticket, result });
                 }
                 ShelfOut::Save { .. } => {
                     let Some(w) = self.approvals.take_write() else {
@@ -244,8 +250,17 @@ impl SimShelf {
                     }
                     self.step(ShelfIn::Deleted(ok));
                 }
-                ShelfOut::Start(pkg, perms) => {
-                    self.started.push((pkg.cfg().id, perms));
+                ShelfOut::Start(pkg, perms, old) => {
+                    let id = pkg.cfg().id;
+                    if old == OldData::NoneExpected {
+                        // Look before the app runs: the card may be another one by now.
+                        let found = self.saved.iter().any(|(i, _)| *i == id);
+                        self.step(ShelfIn::DataChecked { id, found });
+                        if found {
+                            continue;
+                        }
+                    }
+                    self.started.push((id, perms));
                     break;
                 }
                 ShelfOut::Nothing => break,
@@ -680,6 +695,19 @@ pub fn captures() -> Vec<(&'static str, Vec<u8>)> {
     key(&mut ui, &mut n, enter, t + 4000);
     ui.tick(&mut n, t + 7000);
     out.push(("shelf-ask-saved-data-warn", render_full(&ui)));
+
+    // Saved data turned up after Allow: the pages again, with the question.
+    let mut n = sample_node();
+    let mut ui = on_apps(&mut n, t);
+    focus_app(&mut ui, &mut n, "SNAKE", t);
+    key(&mut ui, &mut n, enter, t);
+    ball(&mut ui, &mut n, 1, 0, t + 10);
+    key(&mut ui, &mut n, enter, t + 20);
+    ball(&mut ui, &mut n, 1, 0, t + 3000);
+    n.shelf.save_bytes("SNAKE", 12_288);
+    key(&mut ui, &mut n, enter, t + 4000);
+    ui.tick(&mut n, t + 4100);
+    out.push(("shelf-ask-data-turned-up", render_full(&ui)));
 
     // The page about an app that did not open, the full list sheet, and an app that ended.
     let mut n = sample_node();

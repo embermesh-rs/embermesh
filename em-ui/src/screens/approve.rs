@@ -136,6 +136,8 @@ pub struct Ask {
     pub delete: bool,
     /// When input counts.
     pub gate: Gate,
+    /// The node found saved data after Allow, and asks again.
+    pub again: bool,
     /// The page, laid out.
     pub lines: Vec<Line>,
     /// Its height.
@@ -152,6 +154,7 @@ impl Ask {
             top: 0,
             delete: true,
             gate: Gate::new(now),
+            again: false,
             lines: Vec::new(),
             height: 0,
         };
@@ -321,7 +324,8 @@ impl Ask {
         (0..2).find(|&i| button_rect(i).contains(i32::from(x), i32::from(y)))
     }
 
-    fn layout(&mut self) {
+    /// Lays the page out again.
+    pub fn layout(&mut self) {
         let (lines, height) = layout(self);
         self.lines = lines;
         self.height = height;
@@ -397,6 +401,16 @@ fn facts(a: &Ask, name: &str, lines: &mut Vec<Line>, y: &mut i32) {
         _ => fmt!(64, "Version {}   Id: {}", info.app.version, info.app.id),
     };
     put(lines, y, Face::Small, TEXT2, X, &version);
+    if a.again {
+        put(
+            lines,
+            y,
+            Face::Small,
+            CONTACTS,
+            X,
+            "Older saved data turned up. Nothing was started.",
+        );
+    }
     if changed {
         put(
             lines,
