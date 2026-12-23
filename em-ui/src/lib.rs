@@ -39,6 +39,8 @@ pub mod setting;
 mod settings_tests;
 #[cfg(test)]
 mod shade_tests;
+#[cfg(all(test, feature = "apps"))]
+mod shelf_tests;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
 #[cfg(any(test, feature = "sim"))]
