@@ -303,9 +303,10 @@ pub(crate) fn read_geom<D: BlockDevice>(dev: &D) -> Result<Geom, GeomError<D::Er
     })
 }
 
-/// Sets the FSInfo free-cluster count to "unknown" (0xFFFFFFFF) if it is not already. Returns the
-/// block of the FAT where the sector says the next free cluster is (0 without a usable hint): only
-/// a place to start searching from.
+/// Sets the FSInfo free-cluster count to "unknown" (0xFFFFFFFF) if it is not already. A card that
+/// takes no writes can still be read, so that the write fails is no error: the count is only a hint,
+/// and the next open tries again. Returns the block of the FAT where the sector says the next free
+/// cluster is (0 without a usable hint): only a place to start searching from.
 pub(crate) fn invalidate_fsinfo_count<D: BlockDevice>(dev: &D, g: &Geom) -> Result<u32, D::Error> {
     let Some(at) = g.fsinfo else { return Ok(0) };
     let mut b = read(dev, at)?;
@@ -320,7 +321,7 @@ pub(crate) fn invalidate_fsinfo_count<D: BlockDevice>(dev: &D, g: &Geom) -> Resu
     };
     if le32(&b, 488) != 0xFFFF_FFFF {
         b[488..492].fill(0xFF);
-        write(dev, at, &b)?;
+        let _ = write(dev, at, &b);
     }
     Ok(hint)
 }

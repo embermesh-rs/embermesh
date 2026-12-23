@@ -524,6 +524,47 @@ fn unused_preallocation_is_removed_at_open() {
 }
 
 #[test]
+fn a_card_that_takes_no_writes_opens_for_reading() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    s.append(&(0..13).map(rec).collect::<Vec<_>>()).unwrap();
+    drain(&mut s);
+    let c = s.checkpoint().unwrap();
+    // A backup and a segment that power cuts left, and a free count from a PC.
+    let _cut = s.backup_create().unwrap();
+    drop(s);
+    let mut img = card.image();
+    patch(&mut img, PART_START + 1, 488, &1000u32.to_le_bytes());
+    let card = Card::new(img);
+    let before = card.image();
+    card.faults.read_only.set(true);
+    for seed in 2..5 {
+        let (mut s, rep) = open(&card, 1, seed, false, c, 16).unwrap();
+        assert_eq!((rep.orphans_removed, rep.orphans_kept), (0, 1));
+        assert!(!rep.corrupt && !rep.rebuilt);
+        assert_eq!(s.backup_count(), Ok(0));
+        assert_eq!(all(&mut s).unwrap(), (0..13).collect::<Vec<_>>());
+        while !s.usage_step(4).unwrap() {}
+        assert_eq!(s.append(&[rec(13)]), Err(SdError::Card));
+    }
+    assert!(card.image() == before);
+    // The card works again, with the store open: nothing that failed is taken for done.
+    card.faults.read_only.set(true);
+    let (mut s, _) = open(&card, 1, 5, false, c, 16).unwrap();
+    card.faults.read_only.set(false);
+    s.append(&[rec(13)]).unwrap();
+    let c = s.checkpoint().unwrap();
+    drop(s);
+    assert_eq!(fat_check(&card.image()), FatCheck::default());
+    let (mut s, rep) = open(&card, 1, 6, false, c, 16).unwrap();
+    assert_eq!(rep.orphans_removed, 1);
+    assert_eq!(s.backup_count(), Ok(0));
+    assert_eq!(all(&mut s).unwrap(), (0..14).collect::<Vec<_>>());
+    drop(s);
+    assert_eq!(fat_check(&card.image()), FatCheck::default());
+}
+
+#[test]
 fn missing_listed_segment_is_corrupt() {
     let (card, c) = card_with(40);
     let mut img = card.image();

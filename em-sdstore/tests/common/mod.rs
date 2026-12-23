@@ -191,6 +191,8 @@ pub struct Faults {
     pub cut_at: Rc<Cell<Option<u64>>>,
     pub tear: Rc<Cell<bool>>,
     pub dead: Rc<Cell<bool>>,
+    /// Every write fails; reads work.
+    pub read_only: Rc<Cell<bool>>,
     /// Blocks read so far.
     pub reads: Rc<Cell<u64>>,
     /// The card stops answering at this read.
@@ -254,7 +256,7 @@ impl BlockDevice for Card {
     }
 
     fn write(&self, blocks: &[Block], start: BlockIdx) -> Result<(), CardError> {
-        if self.faults.dead.get() {
+        if self.faults.dead.get() || self.faults.read_only.get() {
             return Err(CardError);
         }
         let mut img = self.img.borrow_mut();

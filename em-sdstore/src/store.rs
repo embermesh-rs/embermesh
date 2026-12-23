@@ -602,6 +602,20 @@ impl<D: BlockDevice> Io<D> {
         }
     }
 
+    /// [`delete`](Self::delete) for a file that may stay until the next open: `false` when the card
+    /// failed. A card that is gone fails again at the next read.
+    fn delete_if_writable(&mut self, dir: RawDirectory, name: &[u8]) -> Result<bool, SdError> {
+        match self.delete(dir, name) {
+            Ok(()) => Ok(true),
+            Err(SdError::Card) => {
+                // embedded-sdmmc still has the block as it was to be written. This empties its cache.
+                self.vm.device(|_| ());
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Deletes the closed file whose directory entry has exactly the 8.3 name `sfn` (as listed:
     /// any bytes, never turned into text and back) and frees its clusters. A missing entry is
     /// [`SdError::Fs`].
@@ -1336,7 +1350,8 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     /// Handles files no manifest lists. With `delete`, removes the ones never written past
     /// their header and the authentic ones the manifest supersedes (older segments, older
     /// snapshot generations). Authentic newer ones, and ones holding data that does not
-    /// authenticate, are kept.
+    /// authenticate, are kept; so is one the card does not let go, for the next open: a card that
+    /// takes no writes can still be read.
     fn scan_orphans(&mut self, delete: bool) -> Result<(u16, u16), SdError> {
         let mut removed = 0u16;
         let mut kept = 0u16;
@@ -1368,8 +1383,9 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
                         .is_some_and(|e| generation < e.generation)
                 }
             };
-            if delete && superseded {
-                self.io.delete(self.io.dir, &emb_name(id))?;
+            let gone =
+                delete && superseded && self.io.delete_if_writable(self.io.dir, &emb_name(id))?;
+            if gone {
                 removed = removed.saturating_add(1);
             } else {
                 kept = kept.saturating_add(1);
@@ -2418,7 +2434,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
 
     /// Counts the backups on the card (`BACKUPS/BACKUPnn.AGE` at the root; 0 without the
     /// folder). A zero-length backup file (one whose writing was cut by a power loss before
-    /// its directory entry was updated) is deleted and not counted.
+    /// its directory entry was updated) is deleted, if the card takes writes, and not counted.
     pub fn backup_count(&mut self) -> Result<u16, SdError> {
         let root = self.io.root;
         let dir = match self.io.vm.open_dir(root, "BACKUPS") {
@@ -2447,7 +2463,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         let r = r.and_then(|()| {
             empty
                 .iter()
-                .try_for_each(|&n| self.io.delete(dir, &backup_name(n)))
+                .try_for_each(|&n| self.io.delete_if_writable(dir, &backup_name(n)).map(drop))
         });
         let d = self.io.vm.close_dir(dir).map_err(sd_err);
         r.and(d)?;
