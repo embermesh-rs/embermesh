@@ -134,7 +134,14 @@ across reboots, and a node that never had it set has it off.
 
 ## How it behaves
 
-- **One app at a time.** While an app is connected, a second connection is not accepted.
+- **One app at a time.** While an app is connected and sending, a second connection is not
+  accepted.
+- **A quiet app can be replaced from the same address.** Some apps open a new connection without
+  closing the old one, which their computer then keeps alive. So once the connected app has sent
+  nothing for 30 seconds, a new connection from the same IP address takes its place. A connection
+  from another address is closed at once. Keep-alive answers do not count as sending. This also means
+  that an app that only listens for 30 seconds can be replaced by another app on the same computer
+  (or behind the same NAT address). ZephCore never replaces a connected app.
 - **Dead connections free up.** The node sends a keep-alive every 10 seconds. A client that has
   not answered anything for 30 seconds is dropped, so an app that went away without closing frees
   the port within about 30 seconds. ZephCore has no keep-alive.
@@ -218,7 +225,11 @@ Everything else the app can do. Someone on your network can, without a password:
 - disturb the Bluetooth app: each `CMD_APP_START` over TCP restarts the contact sync and the
   message-wait state, so repeated ones can disrupt the app's sync (they do not touch a signing
   session or a held v-contact confirmation);
-- hold the one connection slot as long as it answers keep-alives, so your app cannot connect.
+- hold the one connection slot as long as it answers keep-alives, so your app cannot connect from
+  another address;
+- take the slot of an app that has been quiet for 30 seconds by using its IP address (an address is
+  not a proof of identity), or keep a forgotten connection from being replaced by opening
+  connections it never completes.
 
 The WiFi password is stored in plain text in `prefs.json`, as in upstream and ZephCore. A
 [backup](flashing.md) of the node holds it. Treat the backup like a private key and keep it out of

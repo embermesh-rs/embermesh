@@ -7,9 +7,14 @@
 //! length, the payload). Everything runs on the main executor: there is no TLS, so no task here
 //! does long work.
 //!
-//! As in ZephCore, a second client is refused while one is connected (the one socket is not
-//! listening then), a frame longer than the protocol allows closes the client, and a send that
-//! cannot go out for [`SEND_STALL_MS`] closes it too. A client that stops reading never holds
+//! As in ZephCore, a second client is refused while one is connected (nothing listens then).
+//! Unlike it, once the client has sent no frame for
+//! [`STALE_CLIENT_S`](em_app::link::tcp::STALE_CLIENT_S), a second socket listens, and a new
+//! connection from the client's address replaces it
+//! ([`replaces_client`](em_app::link::tcp::replaces_client)): an app can open a new connection
+//! and forget the old one, which its host keeps alive. A frame longer than the protocol allows
+//! closes the client, and a send that cannot go out for [`SEND_STALL_MS`] closes it too. A
+//! client that stops reading never holds
 //! Bluetooth and USB up: the TCP link is never busy, frames that find its queue full are dropped
 //! for it alone, and a queue that stays full for [`SEND_STALL_MS`] closes the client.
 //! Keep-alive probes and an idle timeout free the slot of a client that went away without
@@ -46,15 +51,20 @@ mod hw {
     extern crate alloc;
 
     use alloc::vec::Vec;
+    use core::cell::Cell;
 
     use em_app::link::TcpShared;
-    use em_app::link::tcp::{Deframed, TCP_PORT, TcpDeframer, encode_header};
+    use em_app::link::tcp::{
+        Deframed, STALE_CLIENT_S, TCP_PORT, TcpDeframer, encode_header, replaces_client,
+    };
     use em_app::signals::MESH;
     use embassy_executor::Spawner;
-    use embassy_futures::select::{Either4, select4};
-    use embassy_net::tcp::{TcpReader, TcpSocket, TcpWriter};
-    use embassy_net::{Config, DhcpConfig, Runner, StackResources};
-    use embassy_time::{Duration, Timer, with_timeout};
+    use embassy_futures::select::{Either, Either4, select, select4};
+    use embassy_net::tcp::{State, TcpReader, TcpSocket, TcpWriter};
+    use embassy_net::{Config, DhcpConfig, IpAddress, Runner, StackResources};
+    use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+    use embassy_sync::signal::Signal;
+    use embassy_time::{Duration, Instant, Timer, with_timeout};
     use embedded_io_async::Write as _;
     use embermesh::role::MeshEvent;
     use esp_hal::peripherals::WIFI;
@@ -68,8 +78,9 @@ mod hw {
     use crate::net::wifi::{companion_wifi_task, field, set_companion_creds};
     use crate::net::{NetStack, StartError, sta_addr_task, try_leak};
 
-    /// The stack's sockets: the DHCP client and the companion port, plus one spare.
-    const SOCKETS: usize = 3;
+    /// The stack's sockets: the DHCP client, the companion port's two, and one for the DNS
+    /// resolver where `embassy-net` has it. A socket the set cannot hold is a panic.
+    const SOCKETS: usize = 4;
     /// Bytes read from the socket at a time.
     const READ_CHUNK: usize = 256;
 
@@ -134,13 +145,21 @@ mod hw {
         Ok(())
     }
 
-    /// The socket's receive and transmit buffers, from the heap for the rest of the run; `None`
-    /// when it cannot hold them.
-    fn socket_buffers() -> Option<(&'static mut [u8], &'static mut [u8])> {
+    /// One socket's receive and transmit buffers.
+    type Buffers = (&'static mut [u8], &'static mut [u8]);
+
+    /// The buffers of the two sockets, from the heap for the rest of the run; `None` when it
+    /// cannot hold them.
+    fn socket_buffers() -> Option<[Buffers; 2]> {
+        const ONE: usize = TCP_RX_BUF + TCP_TX_BUF;
         let mut io: Vec<u8> = Vec::new();
-        io.try_reserve_exact(TCP_RX_BUF + TCP_TX_BUF).ok()?;
-        io.resize(TCP_RX_BUF + TCP_TX_BUF, 0);
-        Some(io.leak().split_at_mut(TCP_RX_BUF))
+        io.try_reserve_exact(2 * ONE).ok()?;
+        io.resize(2 * ONE, 0);
+        let (first, second) = io.leak().split_at_mut(ONE);
+        Some([
+            first.split_at_mut(TCP_RX_BUF),
+            second.split_at_mut(TCP_RX_BUF),
+        ])
     }
 
     /// Runs the TCP/IP stack.
@@ -162,45 +181,75 @@ mod hw {
         QueueStalled,
         /// The station lost its address.
         LinkDown,
+        /// A new connection from the quiet client's address took over (see
+        /// [`replaces_client`]). The standby socket holds it.
+        Replaced,
     }
 
-    /// The companion port: one client at a time, for the rest of the run.
+    /// When the client last sent a frame.
+    struct Heard {
+        /// The time of the last frame, or of the connect before the first one.
+        at: Cell<Instant>,
+        /// Raised by every frame.
+        frame: Signal<NoopRawMutex, ()>,
+    }
+
+    /// The timeout and keep-alive of a socket about to listen.
+    fn configure(socket: &mut TcpSocket<'_>) {
+        socket.set_timeout(Some(Duration::from_secs(IDLE_TIMEOUT_S)));
+        socket.set_keep_alive(Some(Duration::from_secs(KEEPALIVE_S)));
+    }
+
+    /// Resets the connection, or stops listening, and gives the reset time to go out.
+    async fn close(socket: &mut TcpSocket<'_>) {
+        socket.abort();
+        let _ = with_timeout(Duration::from_millis(500), socket.flush()).await;
+    }
+
+    /// The companion port: one client at a time, for the rest of the run. One socket serves the
+    /// client, the other listens for its replacement once it is quiet; they swap on a takeover.
     #[embassy_executor::task]
-    async fn tcp_task(
-        stack: NetStack,
-        link: &'static TcpShared,
-        bufs: (&'static mut [u8], &'static mut [u8]),
-    ) -> ! {
-        let (rx, tx) = bufs;
+    async fn tcp_task(stack: NetStack, link: &'static TcpShared, bufs: [Buffers; 2]) -> ! {
+        let [(rx, tx), (standby_rx, standby_tx)] = bufs;
         let mut socket = TcpSocket::new(stack, rx, tx);
+        let mut standby = TcpSocket::new(stack, standby_rx, standby_tx);
         let mut deframer = TcpDeframer::new();
+        // `socket` already holds the client that replaced the last one.
+        let mut accepted = false;
         loop {
-            stack.wait_config_up().await;
-            socket.set_timeout(Some(Duration::from_secs(IDLE_TIMEOUT_S)));
-            socket.set_keep_alive(Some(Duration::from_secs(KEEPALIVE_S)));
-            if let Err(e) = socket.accept(TCP_PORT).await {
-                warn!("tcp: accept failed: {e:?}");
-                socket.abort();
-                let _ = with_timeout(Duration::from_millis(500), socket.flush()).await;
-                continue;
+            if !accepted {
+                stack.wait_config_up().await;
+                configure(&mut socket);
+                if let Err(e) = socket.accept(TCP_PORT).await {
+                    warn!("tcp: accept failed: {e:?}");
+                    close(&mut socket).await;
+                    continue;
+                }
             }
             info!("tcp: client connected");
+            let peer = socket.remote_endpoint().map(|e| e.addr);
+            let heard = Heard {
+                at: Cell::new(Instant::now()),
+                frame: Signal::new(),
+            };
             deframer.reset();
             link.on_connect();
             MESH.raise(MeshEvent::LINK_RX);
             let dropped_before = link.dropped();
             let end = {
                 let (mut r, mut w) = socket.split();
-                match select4(
-                    read_loop(&mut r, link, &mut deframer),
+                // The session first: a frame that arrives together with a new connection is
+                // counted before the takeover is judged.
+                let session = select4(
+                    read_loop(&mut r, link, &mut deframer, &heard),
                     write_loop(&mut w, link),
                     queue_watch(link),
                     stack.wait_config_down(),
-                )
-                .await
-                {
-                    Either4::First(e) | Either4::Second(e) | Either4::Third(e) => e,
-                    Either4::Fourth(()) => End::LinkDown,
+                );
+                match select(session, takeover(&mut standby, peer, &heard)).await {
+                    Either::First(Either4::First(e) | Either4::Second(e) | Either4::Third(e))
+                    | Either::Second(e) => e,
+                    Either::First(Either4::Fourth(())) => End::LinkDown,
                 }
             };
             match end {
@@ -210,6 +259,9 @@ mod hw {
                     warn!("tcp: client not reading for {SEND_STALL_MS} ms, closing")
                 }
                 End::LinkDown => info!("tcp: WiFi down, client dropped"),
+                End::Replaced => {
+                    info!("tcp: quiet client replaced by a new connection from its address")
+                }
             }
             let dropped = link.dropped().wrapping_sub(dropped_before);
             if dropped != 0 {
@@ -218,8 +270,54 @@ mod hw {
             deframer.reset();
             link.on_disconnect();
             MESH.raise(MeshEvent::LINK_RX);
-            socket.abort();
-            let _ = with_timeout(Duration::from_millis(500), socket.flush()).await;
+            close(&mut socket).await;
+            // The next client, which may be waiting already, must not inherit this session.
+            link.disconnect_taken().await;
+            // An app that opens a new connection and then closes the old one can end the session
+            // before the takeover is judged: its new connection is served too.
+            accepted = matches!(end, End::Replaced)
+                || (matches!(end, End::Closed)
+                    && standby.state() == State::Established
+                    && peer.is_some()
+                    && standby.remote_endpoint().map(|e| e.addr) == peer);
+            if accepted {
+                core::mem::swap(&mut socket, &mut standby);
+            } else {
+                close(&mut standby).await;
+            }
+        }
+    }
+
+    /// Waits until the client has been quiet for [`STALE_CLIENT_S`], then listens on `standby`
+    /// until a connection that [`replaces_client`] the one from `peer` arrives. A frame from the
+    /// client stops the listening, and the wait starts again. A connection from elsewhere is
+    /// reset.
+    async fn takeover(standby: &mut TcpSocket<'_>, peer: Option<IpAddress>, heard: &Heard) -> End {
+        loop {
+            let due = heard.at.get() + Duration::from_secs(STALE_CLIENT_S);
+            if Instant::now() < due {
+                Timer::at(due).await;
+                continue;
+            }
+            heard.frame.reset();
+            configure(standby);
+            match select(standby.accept(TCP_PORT), heard.frame.wait()).await {
+                Either::First(Ok(())) => {
+                    let quiet =
+                        core::time::Duration::from_millis(heard.at.get().elapsed().as_millis());
+                    // No endpoint: the attempt failed before it was accepted.
+                    let newcomer = standby.remote_endpoint().map(|e| e.addr);
+                    if newcomer.is_some() && replaces_client(&peer, &newcomer, quiet) {
+                        return End::Replaced;
+                    }
+                }
+                Either::First(Err(e)) => {
+                    warn!("tcp: accept failed: {e:?}");
+                    Timer::after_millis(500).await;
+                }
+                Either::Second(()) => {}
+            }
+            close(standby).await;
         }
     }
 
@@ -231,6 +329,7 @@ mod hw {
         r: &mut TcpReader<'_>,
         link: &'static TcpShared,
         deframer: &mut TcpDeframer,
+        heard: &Heard,
     ) -> End {
         let mut buf = [0u8; READ_CHUNK];
         loop {
@@ -245,6 +344,8 @@ mod hw {
                 used += k;
                 match ev {
                     Some(Deframed::Frame(f)) => {
+                        heard.at.set(Instant::now());
+                        heard.frame.signal(());
                         link.rx.send(f).await;
                         MESH.raise(MeshEvent::LINK_RX);
                     }

@@ -398,6 +398,29 @@ fn the_dump_ends_when_its_app_leaves_while_another_stays() {
     assert_eq!(usb.last().map(|f| f[0]), Some(RESP_CODE_END_OF_CONTACTS));
 }
 
+/// A TCP client that replaces another, with one look of the node in between (the socket task waits
+/// for it), gets nothing of the old client's dump, although USB and Bluetooth stay connected.
+#[test]
+fn a_new_tcp_client_gets_nothing_of_the_old_ones_dump() {
+    let mut n = Node::new();
+    with_contacts(&mut n, 20);
+    n.clear();
+    n.send(App::Tcp, &[CMD_GET_CONTACTS]);
+    assert!(!n.tcp.tx.is_empty(), "the dump runs and waits for room");
+    n.tcp.on_disconnect();
+    n.t += 20;
+    n.step();
+    n.tcp.on_connect();
+    for _ in 0..4 {
+        n.t += 20;
+        n.step();
+        assert!(n.got(App::Tcp).is_empty());
+    }
+    // It gets a whole list of its own when it asks.
+    n.send(App::Tcp, &[CMD_GET_CONTACTS]);
+    assert_eq!(n.got(App::Tcp)[0][0], RESP_CODE_CONTACTS_START);
+}
+
 impl Node {
     fn clear_tcp_and_usb(&mut self) {
         self.got(App::Tcp);
