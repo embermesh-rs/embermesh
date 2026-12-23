@@ -29,6 +29,7 @@ pub mod prefs;
 pub mod radio_ctl;
 pub mod role;
 pub mod roles;
+pub mod sign_guard;
 pub mod storage;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;

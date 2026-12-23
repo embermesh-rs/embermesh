@@ -1252,6 +1252,62 @@ fn sign_flow() {
     );
 }
 
+/// Sends `chunks` in one signing session and returns the reply to `CMD_SIGN_FINISH`.
+fn sign_chunks(n: &mut Node, chunks: &[&[u8]]) -> Vec<u8> {
+    assert_eq!(n.one(&[CMD_SIGN_START])[0], RESP_CODE_SIGN_START);
+    for chunk in chunks {
+        let frame = [&[CMD_SIGN_DATA][..], chunk].concat();
+        assert_eq!(n.one(&frame), [RESP_CODE_OK]);
+    }
+    n.one(&[CMD_SIGN_FINISH])
+}
+
+#[test]
+fn sign_refuses_the_reserved_prefix_and_clears_the_buffer() {
+    let mut n = Node::new(14);
+    let refused: [&[&[u8]]; 4] = [
+        &[b"embermesh-fleet/"],
+        &[b"embermesh-fleet/change 1"],
+        &[b"ember", b"mesh-fle", b"et/", b"data"],
+        &[b"e", b"mbermesh-fleet/"],
+    ];
+    for chunks in refused {
+        assert_eq!(
+            sign_chunks(&mut n, chunks),
+            [RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG],
+            "{chunks:?}"
+        );
+        assert!(!n.role.sign.active);
+        assert_eq!(n.role.sign.len, 0);
+        assert!(n.role.sign.buf.iter().all(|&b| b == 0));
+        // As after a completed signature.
+        assert_eq!(
+            n.one(&[CMD_SIGN_FINISH]),
+            [RESP_CODE_ERR, ERR_CODE_BAD_STATE]
+        );
+        assert_eq!(
+            n.one(&[CMD_SIGN_DATA, 1]),
+            [RESP_CODE_ERR, ERR_CODE_BAD_STATE]
+        );
+    }
+}
+
+#[test]
+fn sign_takes_near_misses_of_the_reserved_prefix() {
+    let mut n = Node::new(14);
+    let signed: [&[u8]; 4] = [
+        b"embermesh-fleet",
+        b"xembermesh-fleet/",
+        b"EMBERMESH-FLEET/data",
+        b"normal data",
+    ];
+    for msg in signed {
+        let r = sign_chunks(&mut n, &[msg]);
+        assert_eq!(r[0], RESP_CODE_SIGNATURE, "{msg:?}");
+        assert_eq!(r[1..], n.role.mesh.self_id().sign(msg));
+    }
+}
+
 // ---- settings ----------------------------------------------------------------------------------
 
 /// An LR1110 has no 7.8 kHz: the app gets the illegal-argument error and nothing changes. An
