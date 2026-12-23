@@ -112,7 +112,8 @@ jobs:
           ONLY: p256_selftest
         run: .github/scripts/build-images.sh --p256-selftest
       # Every file the `images` job checks or uploads, the tool images too. For the ESP32-S3 only
-      # .bin and .elf, as in "firmware-images-esp" below.
+      # .bin and .elf, as in "firmware-images-esp" below. Not the plain maint and wipe UF2s, which
+      # no artifact below has either: a wipe image is only handed out under its *_WIPE-* name.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: image-shard-${{ matrix.family }}-${{ matrix.index }}
@@ -123,8 +124,11 @@ jobs:
             embermesh/fw-nrf/out/xiao_nrf54l15_*.hex
             embermesh/fw-esp/out/*.bin
             embermesh/fw-esp/out/*.elf
+            !embermesh/fw-nrf/out/*_maint.*
+            !embermesh/fw-nrf/out/*_wipe.*
           if-no-files-found: error
-          retention-days: 1
+          # As long as the artifacts below, so that re-running only the failed jobs still finds them.
+          retention-days: ${{ inputs.retention-days }}
 
   images:
     name: Every image is there
