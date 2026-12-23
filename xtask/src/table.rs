@@ -787,7 +787,9 @@ const ESP_COMPANION_TARGET: u32 = 1254;
 /// 1,249,296 bytes keyed against 1,249,232 before (+64).
 /// Raised from 1,221 to 1,222 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v3_companion` 1,251,136 bytes keyed.
-const HELTEC_V3_COMPANION_TARGET: u32 = 1222;
+/// Raised from 1,222 to 1,223 KiB for telling a companion app from the one it replaced
+/// (sync state and contact dump): `heltec_v3_companion` 1,251,520 bytes keyed.
+const HELTEC_V3_COMPANION_TARGET: u32 = 1223;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
 /// with the transmit-start signal and the fan prefs keys every board now carries.
@@ -817,7 +819,9 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1216;
 /// Raised from 1,258 to 1,259 KiB for the second TCP socket that lets an app's new connection
 /// replace a quiet one from its address: `heltec_v4r8_companion` 1,288,912 bytes keyed
 /// against 1,287,744.
-const HELTEC_V4R8_COMPANION_TARGET: u32 = 1259;
+/// Raised from 1,259 to 1,260 KiB for telling a companion app from the one it replaced
+/// (sync state and contact dump): `heltec_v4r8_companion` 1,289,440 bytes keyed.
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1260;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
 /// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
 /// server 870,592 bytes (850.2 KiB).
