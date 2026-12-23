@@ -938,6 +938,9 @@ trouble-host = { path = "../vendor/trouble-host" }
 # Vendored embedded-sdmmc 0.10.0 (the T-Deck card): out-of-range clusters and looped chains on an
 # untrusted card are errors, not panics or endless loops. See its PATCHES.md.
 embedded-sdmmc = { path = "../vendor/embedded-sdmmc" }
+# Vendored smoltcp 0.13.1 (WiFi): a segment that a weak link lost is sent again at once, not after
+# a timeout of a second or more. See its PATCHES.md.
+smoltcp = { path = "../vendor/smoltcp" }
 
 # Size first: "z" for everything (the role logic, the CLI, the mesh crates, embassy, core), with
 # the exceptions below where speed matters or "s" is not larger. Under fat LTO the level of the
