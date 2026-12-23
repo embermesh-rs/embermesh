@@ -447,6 +447,20 @@ fn input_counts_after_1500_lit_and_700_quiet_to_the_millisecond() {
 }
 
 #[test]
+fn input_that_waited_only_restarts_the_quiet_time() {
+    let (mut n, mut ui, t) = on_send();
+    let (x, y) = center(1);
+    let late = t + 5_000;
+    ui.prompt_input(down(x, y), &mut n, late - 10);
+    ui.prompt_ignore(late);
+    ui.prompt_input(up(x, y), &mut n, late + 10);
+    ui.prompt_input(ENTER, &mut n, late + 10 + QUIET_MS - 1);
+    assert_eq!((status(&ui), sent(&n)), (None, 0));
+    ui.prompt_input(ENTER, &mut n, late + 10 + 2 * QUIET_MS);
+    assert_eq!(sent(&n), 1);
+}
+
+#[test]
 fn a_held_or_repeated_key_never_sends() {
     let (mut n, mut ui, t) = on_send();
     // Enter held down: it repeats every 100 ms for half a minute.

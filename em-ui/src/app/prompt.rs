@@ -88,6 +88,15 @@ impl Ui {
         }
     }
 
+    /// In place of [`Ui::prompt_input`] for input that waited before the firmware got to it: when it is
+    /// handled says nothing about when it was made. It does nothing but restart the quiet time.
+    pub fn prompt_ignore(&mut self, now_ms: u32) {
+        self.set_now(now_ms);
+        if let Some(p) = self.prompt.as_mut() {
+            p.ignore(now_ms);
+        }
+    }
+
     /// Moves the page on with time and with the node. Returns how it ended, once, and the page is
     /// gone then.
     pub fn prompt_poll(&mut self, node: &dyn UiNode, now_ms: u32) -> Option<PromptEnd> {

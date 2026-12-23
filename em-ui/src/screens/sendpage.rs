@@ -513,6 +513,12 @@ impl Prompt {
         self.seen && self.gate.ready(now)
     }
 
+    /// Input came at an unknown time before `now`, so it cannot count: the quiet time starts anew.
+    pub fn ignore(&mut self, now: u32) {
+        self.finger = None;
+        self.gate.note(now);
+    }
+
     /// When the page needs the loop's attention next, if the loop has nothing else to do.
     pub fn deadline(&self, now: u32) -> Option<u32> {
         let sooner = |a: u32, b: u32| {
