@@ -13,6 +13,10 @@ does, and it runs only the test apps built into it. What is missing is [below](#
 | `em-lua` | The runtime: memory, timers, drawing, input and stopping. It knows the device only as the trait `Host`, so it runs the same on a PC |
 | `em-appkit` | The rules for apps on the card: `APP.CFG`, the hash, approvals, saved data, the numbers and permissions of calls, and the steps from choosing an app to starting it. No I/O; tested on a PC |
 | `em-sdstore/src/apps.rs`, `app_data.rs` | Reads apps from the card and saves their data there, in small steps |
+| `em-ui/src/app/app_api.rs` | The dispatcher: answers what an app asks the firmware, says when its data is to be saved. Its first table is the interface for the firmware |
+| `em-ui/src/screens/appui.rs` | The pages and dialogs that apps describe |
+| `em-ui/src/sim_app` | The simulated device for [running an app on a PC](#run-an-app-on-a-pc) |
+| `apps` | Sample apps, to copy from |
 | `em-ui/src/app/app_page.rs` | The UI's side: the page before an app draws, the page about its end, what waits meanwhile |
 | `fw-esp/src/tdeck/apps.rs` | The app's thread and memory on the T-Deck, the time limit, closing |
 | `fw-esp/src/tdeck/app_screen.rs` | Pictures and input while an app has the screen |
@@ -68,8 +72,9 @@ draw()
 
 ### Asking the firmware
 
-These functions ask the firmware, which decides for each call whether the app may. **No firmware
-answers them yet**: they all return `nil, "unsupported"`.
+These functions ask the firmware, which decides for each call whether the app may. **Only the
+simulator answers them yet**, and those of `contacts`, `channels`, `messages` and `send` not even there:
+they return `nil, "unsupported"`. On a device all of them do.
 
 | Function | What it does |
 |---|---|
@@ -99,6 +104,19 @@ answers them yet**: they all return `nil, "unsupported"`.
 - Arguments are nil, booleans, whole numbers, strings, and tables of these, up to 8 KiB together:
   more is `nil, "too big"`. A table is a list without holes or has only strings as keys, and a
   metatable has no effect on it.
+- `node.info()` has `name`, `battery` (percent; nil on USB), `battery_mv`, `charging`, `time` (Unix time),
+  `uptime` (seconds) and `radio`, a table with `state` (`"starting"`, `"ok"`, `"tx off"`, `"fault"`),
+  `freq_khz`, `bw_hz`, `sf`, `cr` and `tx_dbm`. What is not known is nil.
+- The values of `store` are strings. An app gets no word when it is closed, so call `store.set` as soon
+  as there is something to keep. The firmware writes to the card when nothing has changed for 2
+  seconds, at the latest after 10, and when the app ends, however it ends. A power cut loses what is
+  not written yet. Without the card `store` goes on in memory. When the saved data is damaged every
+  function of `store` returns `nil, "failed"`, and the data stays as it is.
+- `store.set` waits a little when an app calls it all the time: it may move about 1 MB in a second,
+  where each call counts as the size of all saved data and 4 KiB.
+- `gfx.present()` returns 0 while the screen is dark. Stop the timers of a game then; the picture comes
+  back by itself. Input that lights the screen does not reach the app.
+- `assets.read` gives `"busy"` when the card takes longer than 2 seconds.
 - The last of `ui.page` and `gfx.present` has the screen; `gfx.present` also ends a dialog. After a
   page the first picture is sent whole. What the user did on an earlier page is not reported.
 - `ui.label` and the like change the table they get and return it. Give each its own.
@@ -165,21 +183,61 @@ another app can read the data. The format and the rules for damaged files are in
 
 ## Run an app on a PC
 
-The simulator runs its sample app, `em-ui/src/sim_app/bouncer.lua`, with the real interpreter and
-the device's font. It writes the app's picture and the pages around it (`app-*.png`), with all
-other screens, to a directory:
+One command opens an app from its folder, does what a user would do, and writes what the screen showed:
+
+```sh
+cargo run -p em-ui --features sim --example run_app -- apps/NOTES /tmp/notes \
+  click "type Buy milk" enter "shot list" "down 1" click "shot note"
+```
+
+The first argument is the folder, named as on the card, the second one a directory for the pictures.
+The rest is what happens, one step each, 100 ms apart:
+
+| Step | What it does |
+|---|---|
+| `up`, `down`, `left`, `right`, or with a number: `"down 3"` | Turns the trackball |
+| `click`, `enter`, `bksp` | Presses it, or a key |
+| `"type TEXT"` | Types |
+| `"tap X Y"` | Touches the screen |
+| `"wait MS"` | Lets time pass. A dialog ignores the first 400 ms, and after a minute the screen is dark |
+| `"shot NAME"` | Writes `NAME.png` and, three times as large, `NAME@3x.png` |
+| `"card out"`, `"card in"` | Takes the card out, puts it back |
+| `hold` | Closes the app, as holding the trackball does. So does the end of the steps |
+
+The last picture, or the page about an error, is `end.png`. The app's output and its end are printed.
+What it saves is in the same directory as `<ID>.DAT`, not encrypted, and the next run finds it.
+
+The folder is checked with the rules and limits of the card, goes through the same steps to its start,
+and gets the permissions it asks for. The interpreter, the dispatcher, the pages and the font are those
+of the device. These things are different:
+
+- The clock moves only while the app waits. An app that would be too slow for the device is not
+  noticed, except one that runs for 10 seconds.
+- Values take more memory with 64 bits, so an app runs out of it sooner than on the device.
+- The card is a folder. `em-sdstore`, which reads the real one, has tests of its own.
+
+### The sample apps
+
+| App | What it shows |
+|---|---|
+| `apps/SNAKE` | The whole screen: drawing only what changes, a timer, waiting while the screen is dark, a best score in `store` |
+| `apps/NOTES` | Ready-made pages without any permission: a list, a field, dialogs, `back`, and what to say when something did not work |
+
+### Tests and tools
+
+The tests in `em-ui/src/sim_app/tests.rs` play both samples with `em_ui::sim_app::device::play`.
+`em_lua::std_run` runs an app without a device around it and with every limit adjustable; the tests in
+`em-lua/tests` show how. Its `run_serving` answers the app's calls to the firmware from a list.
+
+All screens of the UI, with those around an app, are written by `render_all`:
 
 ```sh
 cargo run -p em-ui --features sim --example render_all -- /tmp/screens
 ```
 
-To see an app of yours, put it into that file for the time being. For a test, `em_ui::sim_app::play`
-takes a source and a list of input events, and returns the last picture and how the app ended.
-`em_lua::std_run` does the same without a picture and with every limit adjustable; the tests in
-`em-lua/tests` show how. Its `run_serving` answers the app's calls to the firmware from a list.
-
-A new function that asks the firmware needs its number in `em-appkit/src/call.rs` and a line in the
-table at the end of `em-lua/csrc/api.c`. What each request and reply holds is described at
+A new function that asks the firmware needs its number in `em-appkit/src/call.rs`, a line in the
+table at the end of `em-lua/csrc/api.c` and an arm in `AppApi::dispatch`
+(`em-ui/src/app/app_api.rs`). What each request and reply holds is described at
 `em_lua::host::Host::call`, the bytes in `em-appkit/src/value.rs`.
 
 After a change to the C code run the fuzzer too, in both modes and widths
@@ -220,7 +278,8 @@ A new test app is a file in `app_scripts` and its name in the list in `app_bench
 3. **Sending.** If apps are to send messages, the app may only ask. The user confirms each message
    outside the app, on a page of the device. `em_lua::host::Host` has no function that sends, on
    purpose; an operation of `Host::call` may only ask.
-4. **Answers.** `Device` in `fw-esp/src/tdeck/apps.rs` has no mailbox and answers no call. Its event
+4. **Answers.** `Device` in `fw-esp/src/tdeck/apps.rs` has no mailbox and answers no call; the
+   dispatcher (`app_api.rs`) waits for it. Its event
    queue must keep `News` and `Answer` outside, as it does `Redraw`, so that a full one loses neither.
 
 Only when users can choose an app and what it may do can `lua-apps` go into the released image. Then
