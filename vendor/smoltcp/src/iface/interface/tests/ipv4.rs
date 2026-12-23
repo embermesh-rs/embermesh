@@ -1549,20 +1549,47 @@ fn test_ipv4_fragment_size() {
     }
 }
 
-/// Receives a TCP segment for a connection that does not exist, sent by a host behind the router
-/// 192.168.1.254 with the hardware address `router`, and returns the unicast frames sent in answer.
+/// Receives a packet that a host behind the router 192.168.1.254 sent, in a frame from the hardware
+/// address `router`, and returns the unicast frames sent in answer.
 #[cfg(all(feature = "medium-ethernet", feature = "socket-tcp"))]
-fn answer_to_unknown_connection(
+fn answer_to_routed_packet(
     iface: &mut Interface,
     sockets: &mut SocketSet,
     device: &mut crate::tests::TestingDevice,
     router: EthernetAddress,
     now: Instant,
+    next_header: IpProtocol,
+    payload: &[u8],
 ) -> Vec<Vec<u8>> {
-    let (src_addr, dst_addr) = (
-        Ipv4Address::new(10, 0, 0, 9),
-        Ipv4Address::new(192, 168, 1, 1),
-    );
+    let ip = Ipv4Repr {
+        src_addr: ROUTED_HOST,
+        dst_addr: Ipv4Address::new(192, 168, 1, 1),
+        next_header,
+        payload_len: payload.len(),
+        hop_limit: 64,
+    };
+    let mut bytes = vec![0; 14 + ip.buffer_len() + payload.len()];
+    let mut frame = EthernetFrame::new_unchecked(&mut bytes[..]);
+    frame.set_dst_addr(EthernetAddress([2; 6]));
+    frame.set_src_addr(router);
+    frame.set_ethertype(EthernetProtocol::Ipv4);
+    let mut packet = Ipv4Packet::new_unchecked(frame.payload_mut());
+    ip.emit(&mut packet, &ChecksumCapabilities::default());
+    packet.payload_mut().copy_from_slice(payload);
+    device.rx_queue.push_back(bytes);
+    iface.poll(now, device, sockets);
+    let mut frames = recv_all(device, now);
+    // Leave out ARP requests and the interface's own multicast group reports.
+    frames.retain(|f| f[0] & 1 == 0);
+    frames
+}
+
+#[cfg(all(feature = "medium-ethernet", feature = "socket-tcp"))]
+const ROUTED_HOST: Ipv4Address = Ipv4Address::new(10, 0, 0, 9);
+
+/// A TCP segment for a connection that does not exist.
+#[cfg(all(feature = "medium-ethernet", feature = "socket-tcp"))]
+fn unknown_connection_segment() -> Vec<u8> {
     let tcp = TcpRepr {
         src_port: 36818,
         dst_port: 5000,
@@ -1577,33 +1604,14 @@ fn answer_to_unknown_connection(
         timestamp: None,
         payload: b"hello",
     };
-    let ip = Ipv4Repr {
-        src_addr,
-        dst_addr,
-        next_header: IpProtocol::Tcp,
-        payload_len: tcp.buffer_len(),
-        hop_limit: 64,
-    };
-    let checksum = ChecksumCapabilities::default();
-    let mut bytes = vec![0; 14 + ip.buffer_len() + tcp.buffer_len()];
-    let mut frame = EthernetFrame::new_unchecked(&mut bytes[..]);
-    frame.set_dst_addr(EthernetAddress([2; 6]));
-    frame.set_src_addr(router);
-    frame.set_ethertype(EthernetProtocol::Ipv4);
-    let mut packet = Ipv4Packet::new_unchecked(frame.payload_mut());
-    ip.emit(&mut packet, &checksum);
+    let mut bytes = vec![0; tcp.buffer_len()];
     tcp.emit(
-        &mut TcpPacket::new_unchecked(packet.payload_mut()),
-        &src_addr.into(),
-        &dst_addr.into(),
-        &checksum,
+        &mut TcpPacket::new_unchecked(&mut bytes[..]),
+        &ROUTED_HOST.into(),
+        &Ipv4Address::new(192, 168, 1, 1).into(),
+        &ChecksumCapabilities::default(),
     );
-    device.rx_queue.push_back(bytes);
-    iface.poll(now, device, sockets);
-    let mut frames = recv_all(device, now);
-    // Leave out the interface's own multicast group reports.
-    frames.retain(|f| f[0] & 1 == 0);
-    frames
+    bytes
 }
 
 /// The hardware address that a TCP reset was sent to.
@@ -1613,7 +1621,7 @@ fn reset_sent_to(frames: &[Vec<u8>]) -> EthernetAddress {
     let frame = EthernetFrame::new_checked(&frames[0][..]).unwrap();
     assert_eq!(frame.ethertype(), EthernetProtocol::Ipv4);
     let ip = Ipv4Packet::new_checked(frame.payload()).unwrap();
-    assert_eq!(ip.dst_addr(), Ipv4Address::new(10, 0, 0, 9));
+    assert_eq!(ip.dst_addr(), ROUTED_HOST);
     assert!(TcpPacket::new_checked(ip.payload()).unwrap().rst());
     frame.dst_addr()
 }
@@ -1625,12 +1633,20 @@ fn test_reset_is_sent_without_a_neighbor_entry() {
     let gateway = Ipv4Address::new(192, 168, 1, 254);
     iface.routes_mut().add_default_ipv4_route(gateway).unwrap();
     let router = EthernetAddress([0x52, 0x54, 0, 0, 0, 1]);
+    let segment = unknown_connection_segment();
 
     // An app tries again about every two minutes.
     for secs in [0, 122] {
         let now = Instant::from_secs(secs);
-        let frames =
-            answer_to_unknown_connection(&mut iface, &mut sockets, &mut device, router, now);
+        let frames = answer_to_routed_packet(
+            &mut iface,
+            &mut sockets,
+            &mut device,
+            router,
+            now,
+            IpProtocol::Tcp,
+            &segment,
+        );
         assert_eq!(reset_sent_to(&frames), router);
         // Only ARP fills the cache.
         assert!(!iface.inner.has_neighbor(&gateway.into()));
@@ -1646,7 +1662,7 @@ fn test_reset_is_sent_without_a_neighbor_entry() {
 
 #[test]
 #[cfg(all(feature = "medium-ethernet", feature = "socket-tcp"))]
-fn test_reply_does_not_replace_a_known_neighbor() {
+fn test_reset_does_not_replace_a_known_neighbor() {
     let (mut iface, mut sockets, mut device) = setup(Medium::Ethernet);
     let gateway = Ipv4Address::new(192, 168, 1, 254);
     iface.routes_mut().add_default_ipv4_route(gateway).unwrap();
@@ -1657,7 +1673,52 @@ fn test_reply_does_not_replace_a_known_neighbor() {
         .neighbor_cache
         .fill(gateway.into(), known.into(), Instant::ZERO);
 
-    let frames =
-        answer_to_unknown_connection(&mut iface, &mut sockets, &mut device, other, Instant::ZERO);
+    let frames = answer_to_routed_packet(
+        &mut iface,
+        &mut sockets,
+        &mut device,
+        other,
+        Instant::ZERO,
+        IpProtocol::Tcp,
+        &unknown_connection_segment(),
+    );
     assert_eq!(reset_sent_to(&frames), known);
+}
+
+#[test]
+#[cfg(all(feature = "medium-ethernet", feature = "socket-tcp"))]
+fn test_ping_reply_waits_for_a_neighbor_entry() {
+    let (mut iface, mut sockets, mut device) = setup(Medium::Ethernet);
+    let gateway = Ipv4Address::new(192, 168, 1, 254);
+    iface.routes_mut().add_default_ipv4_route(gateway).unwrap();
+    let router = EthernetAddress([0x52, 0x54, 0, 0, 0, 1]);
+    let ping = Icmpv4Repr::EchoRequest {
+        ident: 1,
+        seq_no: 1,
+        data: b"ping",
+    };
+    let mut bytes = vec![0; ping.buffer_len()];
+    ping.emit(
+        &mut Icmpv4Packet::new_unchecked(&mut bytes[..]),
+        &ChecksumCapabilities::default(),
+    );
+
+    let mut answer = |iface: &mut Interface| {
+        answer_to_routed_packet(
+            iface,
+            &mut sockets,
+            &mut device,
+            router,
+            Instant::ZERO,
+            IpProtocol::Icmp,
+            &bytes,
+        )
+        .len()
+    };
+    assert_eq!(answer(&mut iface), 0);
+    iface
+        .inner
+        .neighbor_cache
+        .fill(gateway.into(), router.into(), Instant::ZERO);
+    assert_eq!(answer(&mut iface), 1);
 }

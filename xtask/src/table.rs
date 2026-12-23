@@ -776,8 +776,8 @@ const ESP_BASE: u32 = 0x10000;
 /// Raised from 1,253 to 1,254 KiB for the second TCP socket that lets an app's new connection
 /// replace a quiet one from its address: `rak3112_companion` 1,283,408 bytes keyed
 /// against 1,282,192.
-/// Raised from 1,254 to 1,255 KiB for the smoltcp patch that sends a reset or ping reply when the
-/// neighbor is unknown: `rak3112_companion` 1,284,224 bytes keyed against 1,283,936.
+/// Raised from 1,254 to 1,255 KiB for the smoltcp patch that sends a TCP reset when the
+/// neighbor is unknown: `rak3112_companion` 1,284,480 bytes keyed against 1,283,936.
 const ESP_COMPANION_TARGET: u32 = 1255;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
@@ -1222,8 +1222,8 @@ const ESP_TDECK_TARGET: u32 = 2499;
 /// Raised from 1,265 to 1,267 KiB for the second TCP socket that lets an app's new connection
 /// replace a quiet one from its address: `lilygo_tbeam_1w_companion` 1,296,656 bytes keyed
 /// against 1,295,232.
-/// Raised from 1,267 to 1,268 KiB for the smoltcp patch that sends a reset or ping reply when the
-/// neighbor is unknown: `lilygo_tbeam_1w_companion` 1,297,488 bytes keyed, 80 over the target.
+/// Raised from 1,267 to 1,268 KiB for the smoltcp patch that sends a TCP reset when the
+/// neighbor is unknown: `lilygo_tbeam_1w_companion` 1,297,728 bytes keyed, 320 over the target.
 const TBEAM_1W_COMPANION_TARGET: u32 = 1268;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.

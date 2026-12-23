@@ -24,19 +24,21 @@ unchanged window (RFC 5681), so a plain window update is still not a duplicate.
 `RttEstimator::on_retransmit` doubled the timeout for a fast retransmit too. RFC 6298 (section 5.5)
 doubles it only when the timer expires. Duplicate ACKs show that segments still arrive.
 
-## 3. A reply to a received frame is not lost when the neighbor is unknown
+## 3. A TCP reset is not lost when the neighbor is unknown
 
-smoltcp sends a TCP reset or a ping reply once, while it handles the frame that asked for it. If the
-next hop was not in the neighbor cache (entries last 60 seconds), it sent only an ARP request and
-dropped the reply. An app behind a router that kept its connection through a restart of the node tried again about
-every 2 minutes, so it met an expired entry each time and noticed the closed connection only after
-14 minutes. `lookup_hardware_addr` (`src/iface/interface/mod.rs`) now sends such a reply back to the hardware
-address that the frame came from. A valid cache entry still wins, and the cache does not change.
+smoltcp sends a TCP reset once, while it handles the segment that asked for it. If the next hop was
+not in the neighbor cache (entries last 60 seconds), it sent only an ARP request and dropped the
+reset. An app behind a router that kept its connection through a restart of the node tried again
+about every 2 minutes, so it met an expired entry each time and noticed the closed connection only
+after 14 minutes. `lookup_hardware_addr` (`src/iface/interface/mod.rs`) now sends the reset back to
+the hardware address that the segment came from. A valid cache entry still wins, and the cache does
+not change. Other replies still wait for ARP: an ACK for a live connection must not go to a sender
+that only claims its address.
 
 ## Tests
 
-In `src/iface/interface/tests/ipv4.rs`: `test_reset_is_sent_without_a_neighbor_entry` and
-`test_reply_does_not_replace_a_known_neighbor`. In `src/socket/tcp.rs`:
+In `src/iface/interface/tests/ipv4.rs`: `test_reset_is_sent_without_a_neighbor_entry`,
+`test_reset_does_not_replace_a_known_neighbor` and `test_ping_reply_waits_for_a_neighbor_entry`. In `src/socket/tcp.rs`:
 `test_fast_retransmit_when_sacks_grow_the_window`,
 `test_window_updates_without_a_hole_are_not_duplicates` and `test_retransmit_timer_still_backs_off`.
 The crate is not a workspace member, so copy it out of the repository to run its tests:

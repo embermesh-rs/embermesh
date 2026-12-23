@@ -132,8 +132,8 @@ pub struct InterfaceInner {
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     neighbor_cache: NeighborCache,
-    /// EmberMesh patch: while the reply to a received frame is sent, the hardware address that the
-    /// frame came from.
+    /// EmberMesh patch: while a TCP reset is sent in reply to a received frame, the hardware
+    /// address that the frame came from.
     #[cfg(feature = "medium-ethernet")]
     reply_to: Option<EthernetAddress>,
     hardware_addr: HardwareAddress,
@@ -657,7 +657,14 @@ impl Interface {
                             .process_ethernet(sockets, rx_meta, frame, &mut self.fragments)
                     {
                         // EmberMesh patch: see `lookup_hardware_addr`.
-                        self.inner.reply_to = Some(EthernetFrame::new_unchecked(frame).src_addr());
+                        #[cfg(feature = "socket-tcp")]
+                        if let EthernetPacket::Ip(ip) = &packet
+                            && let IpPayload::Tcp(tcp) = ip.payload()
+                            && tcp.control == TcpControl::Rst
+                        {
+                            self.inner.reply_to =
+                                Some(EthernetFrame::new_unchecked(frame).src_addr());
+                        }
                         if let Err(err) =
                             self.inner.dispatch(tx_token, packet, &mut self.fragmenter)
                         {
@@ -1120,9 +1127,9 @@ impl InterfaceInner {
 
         let neighbor = self.neighbor_cache.lookup(&dst_addr, self.now);
 
-        // EmberMesh patch: the reply to a received frame (a TCP reset, a ping reply) is sent once
-        // and never kept, so an ARP request in its place would lose it. Send it back to where the
-        // frame came from. This does not touch the cache.
+        // EmberMesh patch: a TCP reset is sent once and never kept, so an ARP request in its place
+        // would lose it. Send it back to where the frame came from. This does not touch the cache.
+        // Only for a reset: it says nothing about a live connection, and it never needs fragments.
         #[cfg(feature = "medium-ethernet")]
         if !neighbor.found()
             && let Some(addr) = self.reply_to
