@@ -2052,10 +2052,14 @@ impl<'a> Socket<'a> {
                     if repr.payload.is_empty()
                         && last_rx_ack == ack_number
                         && ack_number < self.remote_last_seq
-                        // EmberMesh patch: an ACK with SACK blocks reports a segment behind a
-                        // hole, so it is a duplicate even if it changes the window (RFC 6675
-                        // section 2). Linux grows its window with each such segment.
-                        && (!is_window_update || repr.sack_ranges[0].is_some()) =>
+                        // EmberMesh patch: an ACK with a SACK block above its number reports a
+                        // segment behind a hole, so it is a duplicate even if it changes the
+                        // window (RFC 6675 section 2). Linux grows its window with each such
+                        // segment. A block below the number only reports a segment that arrived
+                        // twice (RFC 2883).
+                        && (!is_window_update
+                            || repr.sack_ranges[0]
+                                .is_some_and(|(left, _)| TcpSeqNumber(left as i32) > ack_number)) =>
                 {
                     // Increment duplicate ACK count
                     self.local_rx_dup_acks = self.local_rx_dup_acks.saturating_add(1);
@@ -6403,8 +6407,8 @@ mod test {
     }
 
     /// Sends four segments, of which the first is lost, then three ACKs for it, each with a larger
-    /// window and with `sack` for the segments that arrived.
-    fn lost_segment_then_acks_with_growing_window(sack: bool) -> TestSocket {
+    /// window and with a SACK block that starts `sack` bytes from the ACK number.
+    fn lost_segment_then_acks_with_growing_window(sack: Option<i32>) -> TestSocket {
         let mut s = socket_established();
         s.remote_mss = 6;
         send!(s, time 0, TcpRepr {
@@ -6425,12 +6429,18 @@ mod test {
             }));
         }
         for i in 1..=3u32 {
-            let left = (LOCAL_SEQ + 1 + 6).0 as u32;
             send!(s, time 1050 + 5 * i as i64, TcpRepr {
                 seq_number: REMOTE_SEQ + 1,
                 ack_number: Some(LOCAL_SEQ + 1),
                 window_len: 256 + 10 * i as u16,
-                sack_ranges: [sack.then_some((left, left + 6 * i)), None, None],
+                sack_ranges: [
+                    sack.map(|offset| {
+                        let left = (LOCAL_SEQ.0 + 1 + offset) as u32;
+                        (left, left + 6 * i)
+                    }),
+                    None,
+                    None,
+                ],
                 ..SEND_TEMPL
             });
         }
@@ -6439,7 +6449,7 @@ mod test {
 
     #[test]
     fn test_fast_retransmit_when_sacks_grow_the_window() {
-        let mut s = lost_segment_then_acks_with_growing_window(true);
+        let mut s = lost_segment_then_acks_with_growing_window(Some(6));
         assert_eq!(s.local_rx_dup_acks, 3);
         // Sent again at once, long before the timer (1 s) expires.
         recv!(s, time 1100, Ok(TcpRepr {
@@ -6452,10 +6462,13 @@ mod test {
     }
 
     #[test]
-    fn test_window_updates_without_sack_are_not_duplicates() {
-        let s = lost_segment_then_acks_with_growing_window(false);
-        assert_eq!(s.local_rx_dup_acks, 0);
-        assert!(!matches!(s.timer, Timer::FastRetransmit));
+    fn test_window_updates_without_a_hole_are_not_duplicates() {
+        // No SACK block, then one for a segment that arrived twice.
+        for sack in [None, Some(-6)] {
+            let s = lost_segment_then_acks_with_growing_window(sack);
+            assert_eq!(s.local_rx_dup_acks, 0);
+            assert!(!matches!(s.timer, Timer::FastRetransmit));
+        }
     }
 
     #[test]

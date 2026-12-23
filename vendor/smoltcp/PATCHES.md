@@ -15,7 +15,8 @@ doubled each time.
 ## 1. A duplicate ACK with SACK blocks counts whatever its window
 
 An ACK that carries SACK blocks reports data behind a hole, so it is a duplicate even when it
-changes the window (RFC 6675, section 2). An ACK without them counts as before, only with an
+changes the window (RFC 6675, section 2). The first block must start above the ACK number: one below
+it only reports a segment that arrived twice (RFC 2883). An ACK without them counts as before, only with an
 unchanged window (RFC 5681), so a plain window update is still not a duplicate.
 
 ## 2. A fast retransmit does not back off the timer
@@ -26,7 +27,7 @@ doubles it only when the timer expires. Duplicate ACKs show that segments still 
 ## Tests
 
 In `src/socket/tcp.rs`: `test_fast_retransmit_when_sacks_grow_the_window`,
-`test_window_updates_without_sack_are_not_duplicates` and `test_retransmit_timer_still_backs_off`.
+`test_window_updates_without_a_hole_are_not_duplicates` and `test_retransmit_timer_still_backs_off`.
 The crate is not a workspace member, so copy it out of the repository to run its tests:
 
 ```sh
