@@ -1172,6 +1172,11 @@ What differs from ZephCore:
 - **One client at a time, with a keep-alive.** As in ZephCore, a second client is refused while one
   is connected. EmberMesh also sends a keep-alive every 10 seconds and drops a client silent for
   30 seconds. ZephCore has no keep-alive, so a client that vanished can hold its slot there.
+  One exception to the refusal: once the client has sent no frame for 30 seconds, a new connection
+  from the same IP address replaces it, because a connection that an app forgot still answers
+  keep-alives.
+- **Small packets.** The companion's WiFi sends no IP packet longer than 576 bytes, so that a long
+  contact list gets through a weak link that loses large packets.
 - **The image needs PSRAM.** The XIAO ESP32-S3 has it. The companion's state lives there so that
   Bluetooth and WiFi fit in internal RAM together.
 - **`set wifi.pwd` echoes as `*` on the USB console** (see the typed-secrets difference under
