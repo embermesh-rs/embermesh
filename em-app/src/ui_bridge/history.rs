@@ -139,7 +139,7 @@ impl Entry {
             sent_as_flood: self.sent_as_flood,
             via_app: self.via_app,
             #[cfg(feature = "apps")]
-            by_card_app: matches!(self.card_app, super::card_apps::CardApp::Bound(_)),
+            by_card_app: self.card_app != super::card_apps::CardApp::No,
         }
     }
 }

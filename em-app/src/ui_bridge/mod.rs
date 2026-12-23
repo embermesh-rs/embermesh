@@ -1823,6 +1823,12 @@ impl UiNode for UiHandle {
                     .with(|s| {
                         let e = s.hist.get(id).ok_or(SendError::NotFound)?;
                         let hash = e.sent_hash;
+                        // An app's message that never went out: "too old" would point the owner
+                        // to sending it as new, to whatever channel the slot holds now.
+                        #[cfg(feature = "apps")]
+                        if hash == [0; 8] && e.card_app != card_apps::CardApp::No {
+                            return Err(SendError::NotFound);
+                        }
                         // Not flooded by this node, or no longer remembered by the role.
                         if hash == [0; 8] || s.repeats.get(id).is_none() {
                             return Err(SendError::Expired);

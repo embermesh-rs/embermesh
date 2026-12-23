@@ -391,8 +391,8 @@ A new test app is a file in `app_scripts` and its name in the list in `app_bench
    `fw-esp/src/tdeck/app_shelf.rs`). An app that asks for more shows as one that needs a newer firmware.
 
 `em_lua::host::Host` has no function that sends, on purpose; an operation of `Host::call` may only ask.
-After a restart a message of an app that had not gone out shows as failed and cannot be retried, because
-who the user confirmed is not written to the card.
+After a restart no message of an app can be retried or resent, because the card keeps only that an app
+proposed it, not who the user confirmed.
 
 Only after the first of these can `lua-apps` go into the released image. Then it also leaves the list
 of bench features in `fw-esp/build.rs` and the test in `xtask/src/image.rs`.

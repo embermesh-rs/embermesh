@@ -267,6 +267,8 @@ impl State {
         let _ = r.set_sender(&s[..s.len().min(SENDER_MAX)]);
         let t = e.text().as_bytes();
         let _ = r.set_text(&t[..t.len().min(em_sdstore::TEXT_MAX)]);
+        #[cfg(feature = "apps")]
+        super::card_apps::mark(e, &mut r);
         self.journal.push(r);
     }
 
@@ -603,7 +605,7 @@ impl UiBridge {
                     e.sent_as_flood = r.sent_as_flood;
                     e.via_app = r.via_app;
                     #[cfg(feature = "apps")]
-                    super::card_apps::restore_unsent(e);
+                    super::card_apps::restore(e, r);
                 }
                 let unread = u16::from(!p.read);
                 match convs.iter().position(|c| c.id == conv) {

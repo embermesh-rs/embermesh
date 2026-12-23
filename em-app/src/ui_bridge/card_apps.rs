@@ -11,10 +11,10 @@
 //! A channel message is never retried. A resend of one floods the identical packet, which only
 //! those who hold the confirmed channel's secret can read.
 //!
-//! Who was confirmed is not written to the card. A message that had not gone out is journaled there
-//! without a delivery state, which no other sent message has: after a restart it shows as failed and
-//! cannot be retried ([`CardApp::Lost`]). One that had gone out leaves no such trace: a resend of it
-//! after a restart is an ordinary one, to the contact that has the key prefix then.
+//! Who was confirmed is not written to the card, only that an app proposed the message. So after a
+//! restart no such message can be retried or resent ([`CardApp::Lost`]). One that had not gone out
+//! is journaled without a delivery state as well, which no other sent message has: it shows as
+//! failed after a restart, and firmware that does not know the mark offers no retry of it.
 
 use em_ui::model::{ConvId, ConvKind, MsgId, SendError, SendTarget};
 use embermesh::ui_tap::UiBound;
@@ -29,8 +29,7 @@ pub(crate) enum CardApp {
     No,
     /// An app proposed it and the owner confirmed this recipient ([`SendTarget::bind`]).
     Bound([u8; 32]),
-    /// From an earlier boot: an app proposed it, it had not gone out, and the recipient is not
-    /// known any more.
+    /// From an earlier boot: an app proposed it, and who the owner confirmed is not known any more.
     Lost,
 }
 
@@ -145,11 +144,25 @@ pub(super) fn hide_unsent(e: &Entry, r: &mut em_sdstore::LogRecord) {
     }
 }
 
-/// After `e` was read from the card: undoes [`hide_unsent`].
+/// Before the message record of `e` goes to the card, and after its sender is set: marks an app's
+/// message as one.
 #[cfg(any(test, feature = "sd"))]
-pub(super) fn restore_unsent(e: &mut Entry) {
-    if e.outgoing && e.delivery.is_none() {
+pub(super) fn mark(e: &Entry, r: &mut em_sdstore::LogRecord) {
+    if e.card_app != CardApp::No {
+        // An own message has no sender name, so there is room for the mark.
+        let _ = r.mark_by_card_app();
+    }
+}
+
+/// After `e` was read from its record `r` on the card: undoes [`hide_unsent`], and an app's message
+/// is one again, without its recipient.
+#[cfg(any(test, feature = "sd"))]
+pub(super) fn restore(e: &mut Entry, r: &em_sdstore::LogRecord) {
+    let unsent = e.outgoing && e.delivery.is_none();
+    if unsent {
         e.delivery = Some(em_ui::model::Delivery::Failed);
+    }
+    if unsent || r.by_card_app() {
         e.card_app = CardApp::Lost;
     }
 }
@@ -576,7 +589,7 @@ mod tests {
             assert_eq!(t.x(), [NO_MATCH], "{what}");
             assert_eq!(t.delivery(id), Some(Delivery::Failed), "{what}");
             assert_eq!(t.ui.retry(id), Err(SendError::NotFound), "{what}");
-            assert_eq!(t.ui.resend(id), Err(SendError::Expired), "{what}");
+            assert_eq!(t.ui.resend(id), Err(SendError::NotFound), "{what}");
             assert!(t.x().is_empty());
         }
         // Another slot is none of its business.
@@ -682,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn after_a_restart_an_unsent_message_of_an_app_cannot_be_retried() {
+    fn after_a_restart_no_message_of_an_app_can_be_sent_again() {
         let ready = StorageStatus {
             state: StorageState::Ready,
             ..StorageStatus::default()
@@ -701,14 +714,24 @@ mod tests {
         t.x();
         t.contact(&bob(), b"Bob", ADV_TYPE_CHAT);
         t.x();
+        let team = t.target(TEAM);
+        t.ui.send_bound(&team, "to the team").expect("queued");
+        t.ui.send_text(dm(), "typed too").expect("queued");
+        t.x();
         t.ui.send_bound(&to, "waiting").expect("queued");
         let mut recs: heapless::Vec<_, 32> = heapless::Vec::new();
         sd.take_records(&mut recs);
-        assert!(recs.iter().all(|r| !r.via_app), "no mark on the card");
+        for r in recs
+            .iter()
+            .filter(|r| r.kind == em_sdstore::RecordKind::Msg)
+        {
+            assert_eq!(r.by_card_app(), !r.text().starts_with(b"typed"));
+            assert!(!r.via_app && r.sender().is_empty());
+        }
 
         let newest_first: Vec<_> = recs.iter().rev().cloned().collect();
         let mut t = T::new();
-        assert_eq!(SdShared::new(t.bridge).preload_older(&newest_first), 4);
+        assert_eq!(SdShared::new(t.bridge).preload_older(&newest_first), 6);
         let got = t.page(dm(), None, 8);
         let shown: Vec<_> = got.iter().map(|m| (m.text.as_str(), m.delivery)).collect();
         assert_eq!(
@@ -717,16 +740,23 @@ mod tests {
                 ("sent", Some(Delivery::Sent)),
                 ("refused", Some(Delivery::Failed)),
                 ("typed", Some(Delivery::Failed)),
+                ("typed too", Some(Delivery::Sent)),
                 ("waiting", Some(Delivery::Failed)),
             ]
         );
-        assert!(got.iter().all(|m| !m.by_card_app));
-        for i in [1, 3] {
+        let marks: Vec<_> = got.iter().map(|m| m.by_card_app).collect();
+        assert_eq!(marks, [true, true, false, false, true]);
+        for i in [0, 1, 4] {
             assert_eq!(t.ui.retry(got[i].id), Err(SendError::NotFound));
             assert_eq!(t.ui.resend(got[i].id), Err(SendError::NotFound));
         }
+        let team = t.page(TEAM, None, 8);
+        assert_eq!(team.len(), 1);
+        assert!(team[0].by_card_app && team[0].delivery == Some(Delivery::Sent));
+        assert_eq!(t.ui.resend(team[0].id), Err(SendError::NotFound));
         t.ui.retry(got[2].id).expect("the owner's own, as before");
-        assert_eq!(t.x(), [Ran::Dm(true)]);
+        t.ui.resend(got[3].id).expect("the owner's own, as before");
+        assert_eq!(t.x(), [Ran::Dm(true), Ran::Dm(true)]);
     }
 
     /// What an app's feed does with the range: at most 32 ids after `after`, at most 8 messages.
