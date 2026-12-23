@@ -356,7 +356,8 @@ a node after a backup. Both tool images, and the OTAFIX bootloader updaters pinn
 `cargo xtask otafix-pack`), are published only inside `embermesh-tools-<tag>.tar.gz`. So are the
 GDFU updaters pinned in `.github/gdfu.lock` (`.github/scripts/gdfu.sh` and `cargo xtask gdfu-pack`,
 which also checks the radio marker of the board and band) and GDFU's licence,
-`.github/gdfu-LICENSE.txt`.
+`.github/gdfu-LICENSE.txt`. Lua's licence (`vendor/lua/LICENSE`) goes in too, and is
+also a release file of its own, `LICENSE-lua.txt`: Lua is part of the T-Deck companion.
 
 `flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
 1200-baud touch, waits for its UF2 drive (`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`), checks
@@ -529,7 +530,7 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `handheld-hotspot` | `handheld-ota` with a live WPA2 hotspot for the upload page (a fresh key per window), next to BLE and without a reboot; opened from the device's update app or by a local `start ota` (USB console or the app's command line, never a mesh contact). | `lilygo_tdeck_companion` (released, marked untested) |
 | `ui-stress` | Bench only: the T-Deck UI redraws the whole screen without pause and walks through its screens. Includes `tdeck-ui`, `dev-stats`, `verbose-logs` and `sd-bench`. | never |
 | `sd-bench` | Bench only: the T-Deck card store logs every backup passphrase and can hex-dump or delete a backup from the USB console. | never (part of `ui-stress`) |
-| `lua-apps` | Lua apps on the T-Deck ([Lua apps on the T-Deck](develop/lua-apps.md)). Includes `handheld-ota`. Marks the image a bench image, because opening apps, choosing their permissions and sending for them are not tested on a device yet. | never |
+| `lua-apps` | Lua apps on the T-Deck ([Lua apps on the T-Deck](develop/lua-apps.md)). Includes `handheld-ota`. Not with `ota-bench`, whose console presses keys: `--ota-bench` builds without it. `cargo xtask build` also turns on esp-rtos's check for a stack overflow (`ESP_RTOS_CONFIG_SW_TASK_OVERFLOW_DETECTION`). | `lilygo_tdeck_companion` (released, marked untested) |
 | `lua-bench` | Bench only: `lua-apps` with a USB console that opens built-in test apps, hostile ones among them (`cargo xtask build lilygo-tdeck companion --lua-bench`). It never transmits (the radio's `tx-lock`). | never |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
 | `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`, with the upload page on the station. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |

@@ -2,8 +2,8 @@
 
 How the LilyGo T-Deck runs small Lua programs ("apps"), for whoever adds the next part of it.
 
-**No released image contains the interpreter yet.** Only the bench image does. It opens apps from the
-microSD card, and the test apps built into it. What is missing is [below](#what-is-missing).
+The T-Deck's companion image contains the interpreter and opens apps from the microSD card. The bench
+image also has test apps built in. What is missing is [below](#what-is-missing).
 
 ## The parts
 
@@ -26,8 +26,9 @@ microSD card, and the test apps built into it. What is missing is [below](#what-
 | `fw-esp/src/tdeck/app_card.rs` | What apps need from the card, one step at a time between the message history's own work |
 | `fw-esp/src/pure/app_*.rs` | The decisions of the four files above, without hardware, tested on a PC |
 
-The firmware features are `lua-apps` (the runtime) and `lua-bench` (that, and a console with test
-apps). A build with either is a bench image: it cannot be signed for a release.
+The firmware features are `lua-apps` (in the companion image) and `lua-bench` (that, and a console with
+test apps). A build with `lua-bench` is a bench image: it cannot be signed for a release. The update bench
+(`--ota-bench`) is built without apps, because its console presses keys.
 
 ## What an app can do
 
@@ -76,8 +77,8 @@ draw()
 
 ### Asking the firmware
 
-These functions ask the firmware, which decides for each call whether the app may. The bench image and
-the simulator answer them, with the same code.
+These functions ask the firmware, which decides for each call whether the app may. The simulator
+answers them with the same code.
 
 | Function | What it does |
 |---|---|
@@ -416,6 +417,3 @@ firmware.
 `em_lua::host::Host` has no function that sends, on purpose; an operation of `Host::call` may only ask.
 After a restart no message of an app can be retried or resent, because the card keeps only that an app
 proposed it, not who the user confirmed.
-
-Only after these tests can `lua-apps` go into the released image. Then it also leaves the list
-of bench features in `fw-esp/build.rs` and the test in `xtask/src/image.rs`.

@@ -611,6 +611,9 @@ pub enum Feature {
     /// upload page's `ota`, but not the rebooting OTA hotspot `ota-ap`; the T-Deck companion
     /// only).
     HandheldOta,
+    /// Lua apps from the microSD card (`fw-esp` `lua-apps`; the T-Deck companion only). Without
+    /// the console that opens built-in test apps, which is `lua-bench`: never in this table.
+    LuaApps,
     /// Automatic light sleep between events (`fw-esp` `light-sleep`; the ESP32-S3 repeater, room
     /// server and sensor images), gated at run time by the stored `powersaving` setting.
     LightSleep,
@@ -647,6 +650,7 @@ impl Feature {
             Feature::TdeckUi => "tdeck-ui",
             Feature::UiStress => "ui-stress",
             Feature::HandheldOta => "handheld-hotspot",
+            Feature::LuaApps => "lua-apps",
             Feature::LightSleep => "light-sleep",
             Feature::PaFan => "pa-fan",
             Feature::ExternalPa => "external-pa",
@@ -1175,7 +1179,12 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 886;
 /// 2,153,888 bytes keyed against 2,150,240 before (+3,648).
 /// Raised from 2113 to 2115 KiB for the pacing of the background card work (+1104) and the journal
 /// writes during the free-space count (+208): 2,151,552 bytes keyed against 2,150,240 before.
-const ESP_TDECK_TARGET: u32 = 2115;
+/// Raised from 2115 to 2496 KiB for the apps from the card (`lua-apps`): the Lua interpreter with its
+/// libraries, the runtime around it, reading, approving and running apps, their saved data, and the
+/// UI's pages for them, with the page that asks before a message is sent: 2,554,800 bytes keyed against
+/// 2,164,800 before, built at the same path (+390,000). The rest of the last KiB is for the spread
+/// between checkout paths.
+const ESP_TDECK_TARGET: u32 = 2496;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration
@@ -2559,7 +2568,7 @@ pub const IMAGES: [Image; 172] = [
         LilygoTdeck,
         Companion,
         "lilygo_tdeck_companion",
-        &[Feature::TdeckUi, Feature::HandheldOta],
+        &[Feature::TdeckUi, Feature::HandheldOta, Feature::LuaApps],
         ESP_BASE,
         ESP_TDECK_TARGET,
     ),
@@ -3171,6 +3180,7 @@ mod tests {
                                 | Feature::TdeckUi
                                 | Feature::UiStress
                                 | Feature::HandheldOta
+                                | Feature::LuaApps
                                 | Feature::LightSleep
                                 | Feature::PaFan
                                 | Feature::ExternalPa
@@ -3280,6 +3290,13 @@ mod tests {
             // The handheld WiFi and OTA groundwork exactly on the T-Deck companion.
             assert_eq!(
                 i.features.contains(&Feature::HandheldOta),
+                i.board == Board::LilygoTdeck && i.role == Role::Companion,
+                "{}",
+                i.bin
+            );
+            // Lua apps exactly on the T-Deck companion.
+            assert_eq!(
+                i.features.contains(&Feature::LuaApps),
                 i.board == Board::LilygoTdeck && i.role == Role::Companion,
                 "{}",
                 i.bin
@@ -3451,7 +3468,10 @@ mod tests {
             )
         );
         assert!(t.shipped && t.release);
-        assert_eq!(t.features, &[Feature::TdeckUi, Feature::HandheldOta]);
+        assert_eq!(
+            t.features,
+            &[Feature::TdeckUi, Feature::HandheldOta, Feature::LuaApps]
+        );
         assert!(t.target_kib > 0 && t.target_kib * 1024 < t.fail_bytes());
         assert_eq!(t.fail_bytes(), 0x7B_C000);
         for i in IMAGES.iter().filter(|i| i.board != Board::LilygoTdeck) {
@@ -3586,7 +3606,7 @@ mod tests {
             let want: &[Feature] = match i.role {
                 // The T-Deck companion: the display UI, no OTA hotspot.
                 Role::Companion if i.board == Board::LilygoTdeck => {
-                    &[Feature::TdeckUi, Feature::HandheldOta]
+                    &[Feature::TdeckUi, Feature::HandheldOta, Feature::LuaApps]
                 }
                 // The station images: the upload page runs on the station, no hotspot.
                 Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
@@ -4008,6 +4028,7 @@ mod tests {
         assert_eq!(Feature::Wifi.name(), "wifi");
         assert_eq!(Feature::CompanionWifi.name(), "companion-wifi");
         assert_eq!(Feature::HandheldOta.name(), "handheld-hotspot");
+        assert_eq!(Feature::LuaApps.name(), "lua-apps");
         assert_eq!(Role::parse("nope"), None);
     }
 

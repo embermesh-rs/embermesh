@@ -192,19 +192,18 @@ jobs:
       # `tdeck-ui` with the on-demand WiFi (`handheld-ota`) but no live hotspot.
       - name: clippy (the T-Deck companion, handheld-ota)
         run: cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-ota -- -D warnings
-      # The image `cargo xtask build` makes: the on-demand WiFi with the live hotspot
-      # (`handheld-hotspot`).
+      # With the live hotspot (`handheld-hotspot`), without Lua apps.
       - name: clippy (the T-Deck companion, handheld-hotspot)
         run: cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot -- -D warnings
       # The T-Deck update bench (`ota-bench`: bench only, never shipped or signed; built by
       # `cargo xtask build lilygo-tdeck companion --ota-bench`).
       - name: clippy (the T-Deck update bench image, ota-bench)
         run: cargo clippy --locked --release --bin lilygo_tdeck_companion --features ota-bench -- -D warnings
-      # Lua apps on the T-Deck (`lua-apps`), in no image for use yet: only the bench image has them
-      # (`lua-bench`: never shipped or signed; built by `cargo xtask build lilygo-tdeck companion
-      # --lua-bench`).
-      - name: clippy (the T-Deck companion with Lua apps, lua-apps)
+      # The image `cargo xtask build` makes: with Lua apps (`lua-apps`).
+      - name: clippy (the T-Deck companion, lua-apps)
         run: cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-apps -- -D warnings
+      # The Lua bench (`lua-bench`: bench only, never shipped or signed; built by `cargo xtask build
+      # lilygo-tdeck companion --lua-bench`).
       - name: clippy (the T-Deck Lua bench image, lua-bench)
         run: cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-bench -- -D warnings
       # The Lua app runtime with its C code (`em-lua`) by itself.
