@@ -976,9 +976,12 @@ fn forget_queues() {
     EVENTS.lock(|q| q.borrow_mut().clear());
 }
 
-/// A line of the output of an app that is built in.
+/// A line of the output of an app that is built into the bench image. No other image has the code
+/// that logs one.
 fn log_line(line: &str) {
-    info!("app| {line}");
+    if cfg!(feature = "lua-bench") {
+        info!("app| {line}");
+    }
 }
 
 /// Takes at most `max` bytes of the app's output: to the log, or only counted without `lines`.
