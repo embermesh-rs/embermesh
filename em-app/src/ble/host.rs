@@ -17,7 +17,8 @@
 //! - advertising uses the identity address; connection parameters are left alone until the app's initial sync is done, then
 //!   requested once (15-45 ms, latency 4, supervision 5 s; ZephCore `zephcore_ble_conn_params_ready`).
 //!   A burst of app writes asks for 15-30 ms, latency 0 (see [`super::ConnPace`]), and 15 s without writes
-//!   goes back to the relaxed ones;
+//!   goes back to the relaxed ones. With `ble-ota`, a settled link whose supervision timeout is below
+//!   2 s is asked for the relaxed ones once (see [`super::TimeoutAsk`]);
 //! - a connection that does not get encrypted within 15 s is dropped;
 //! - the passkey and frame contents are never logged.
 //!
@@ -54,6 +55,7 @@ use super::{
 use super::{DFU_JUMP_DELAY_MS, DfuControl, dfu_control_verdict};
 #[cfg(feature = "ble-ota")]
 use super::{
+    SHORT_SUPERVISION_MS, TimeoutAsk,
     bonds::{MAX_BONDS, StoredBond},
     ota_port::{BondEvent, OTA_NOTIFY, OtaLink, ota_port, trusted_now},
     ota_proto::{INFO_LEN, STATUS_LEN},
@@ -866,6 +868,9 @@ async fn serve<C: ConnUpdateController>(
     // Connection-parameter pacing for this link: every connection starts from `new()` (the
     // phone's parameters, no refusals) and the state is dropped with the link.
     let mut pace = ConnPace::new();
+    // The one request for a longer supervision timeout, and whether a pairing is under way.
+    #[cfg(feature = "ble-ota")]
+    let (mut timeout_ask, mut pairing) = (TimeoutAsk::new(), false);
     let end = loop {
         let up = shared.link_up.load(core::sync::atomic::Ordering::Acquire);
         let timeout = async {
@@ -900,7 +905,11 @@ async fn serve<C: ConnUpdateController>(
         #[cfg(feature = "ble-ota")]
         let outgoing = select(outgoing, OTA_NOTIFY.wait());
         let pace_timer = async {
-            match pace.due_ms(pace_now_ms()) {
+            let now = pace_now_ms();
+            let due = pace.due_ms(now);
+            #[cfg(feature = "ble-ota")]
+            let due = due.into_iter().chain(timeout_ask.due_ms(now)).min();
+            match due {
                 Some(ms) => Timer::after_millis(u64::from(ms)).await,
                 None => pending().await,
             }
@@ -939,6 +948,10 @@ async fn serve<C: ConnUpdateController>(
                         );
                     }
                     pairing_started = true;
+                    #[cfg(feature = "ble-ota")]
+                    {
+                        pairing = true;
+                    }
                     // The UI shows the PIN while this lasts.
                     shared.pairing_started(
                         u32::try_from(backoff.passkey_window_ms()).unwrap_or(u32::MAX),
@@ -979,6 +992,7 @@ async fn serve<C: ConnUpdateController>(
                     on_pairing_complete(stack, bonds, conn, security_level, bond, gatt);
                     #[cfg(feature = "ble-ota")]
                     {
+                        pairing = false;
                         let id = bond.as_ref().map(identity_of);
                         let authenticated = security_level == SecurityLevel::EncryptedAuthenticated;
                         let saved =
@@ -1105,7 +1119,24 @@ async fn serve<C: ConnUpdateController>(
                 }
             }
             Either3::Second(Either5::Fifth(())) => {
-                if let Some(req) = pace.poll(pace_now_ms()) {
+                let now = pace_now_ms();
+                let req = pace.poll(now);
+                // Never two requests at once: one of the pacing's own goes first.
+                #[cfg(feature = "ble-ota")]
+                let req = match req {
+                    None => {
+                        // The central may have changed the timeout meanwhile.
+                        if supervision_ms(conn) >= SHORT_SUPERVISION_MS {
+                            timeout_ask.update(now, false, 0);
+                        }
+                        timeout_ask
+                            .take(now)
+                            .then(|| pace.on_short_timeout(now))
+                            .flatten()
+                    }
+                    req => req,
+                };
+                if let Some(req) = req {
                     request_pace(stack, conn, &mut pace, req).await;
                 }
             }
@@ -1141,6 +1172,15 @@ async fn serve<C: ConnUpdateController>(
             }
             _ => {}
         }
+        #[cfg(feature = "ble-ota")]
+        timeout_ask.update(
+            pace_now_ms(),
+            level == Ok(SecurityLevel::EncryptedAuthenticated)
+                && !pairing
+                && sc_at.is_none()
+                && grace.is_none(),
+            supervision_ms(conn),
+        );
         refresh_link(server, shared, conn);
     };
     shared.publish_link(false);
@@ -1169,6 +1209,12 @@ impl<C> ConnUpdateController for C where
 /// ever takes differences).
 fn pace_now_ms() -> u32 {
     Instant::now().as_millis() as u32
+}
+
+/// The link's current supervision timeout, as the controller last reported it.
+#[cfg(feature = "ble-ota")]
+fn supervision_ms(conn: &GattConnection<'_, '_, DefaultPacketPool>) -> u64 {
+    conn.raw().params().supervision_timeout.as_millis()
 }
 
 /// Makes one pacing request and reports its outcome to `pace`.
@@ -2103,7 +2149,11 @@ mod tests {
         // Appearance 0 (Zephyr `CONFIG_BT_DEVICE_APPEARANCE=0`).
         assert_eq!(read(s, 9), [0, 0]);
         // PPCP as Zephyr's defaults in ZephCore: 24, 40, 0, 42.
+        #[cfg(not(feature = "ble-ota"))]
         assert_eq!(read(s, 11), [24, 0, 40, 0, 0, 0, 42, 0]);
+        // With the update service: a supervision timeout of 5 s (500 = 0x01F4).
+        #[cfg(feature = "ble-ota")]
+        assert_eq!(read(s, 11), [24, 0, 40, 0, 0, 0, 0xF4, 0x01]);
         assert_eq!(read(s, 14), b"XIAO nRF52840");
         assert_eq!(read(s, 16), b"EmberMesh");
         assert_eq!(read(s, 18), embermesh::version::FIRMWARE_VERSION.as_bytes());
@@ -2144,6 +2194,31 @@ mod tests {
         let mut c = base("MeshCore-a", &INFO);
         c.add_service(Service::new(service::BATTERY));
         assert_ne!(table_tag(a.hash()), table_tag(c.hash()));
+    }
+
+    /// The preferred connection parameters are a value, not structure: another supervision
+    /// timeout gives the same tag, so no phone gets a Service Changed for it.
+    #[test]
+    fn table_tag_ignores_the_preferred_connection_parameters() {
+        let tag = |timeout| {
+            let mut t = Base::new();
+            GapConfig::Peripheral(PeripheralConfig {
+                name: "MeshCore-a",
+                appearance: &appearance::UNKNOWN,
+                service_changed: true,
+                device_name_write: Some(PermissionLevel::EncryptionRequired),
+                preferred_connection_parameters: Some(PreferredConnectionParameters {
+                    min_interval: PPCP_MIN_INTERVAL_UNITS,
+                    max_interval: PPCP_MAX_INTERVAL_UNITS,
+                    latency: PPCP_LATENCY,
+                    timeout,
+                }),
+            })
+            .build(&mut t)
+            .expect("GATT and GAP fit");
+            table_tag(t.hash())
+        };
+        assert_eq!(tag(42), tag(500));
     }
 
     #[test]

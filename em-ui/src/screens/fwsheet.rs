@@ -973,7 +973,7 @@ pub struct QrSheet {
 /// Pixels a module at most.
 const QR_MAX_SCALE: u16 = 6;
 /// Height of the address line, the code line and the hint line under the code.
-const QR_ADDR_H: i32 = 13;
+const QR_ADDR_H: i32 = 16;
 const QR_CODE_H: i32 = 20;
 const QR_HINT_H: i32 = 14;
 /// Margin above the code and between the parts.
@@ -1045,9 +1045,11 @@ impl QrSheet {
                     }
                 }
                 let line = rect(0, y, 320, QR_ADDR_H);
-                // The address only when it fits on one line: a cut address would mislead.
-                if text::width(&Face::Mono.font(), self.url.as_str()) <= 312 {
-                    widgets::label_center(c, Face::Mono, line, self.url.as_str(), TEXT2);
+                // The address to type, without the code (that is the next line, larger), and only
+                // when it fits on one line: a cut address would mislead.
+                let addr = self.url.as_str().split('#').next().unwrap_or_default();
+                if text::width(&Face::Body.font(), addr) <= 312 {
+                    widgets::label_center(c, Face::Body, line, addr, TEXT);
                 }
                 y += QR_ADDR_H;
                 if !self.code.is_empty() {

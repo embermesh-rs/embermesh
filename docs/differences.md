@@ -107,6 +107,7 @@ differs:
 | Device Information, Firmware Revision | ZephCore's version, e.g. `1.18.3-zephcore` | EmberMesh's version, e.g. `EmberMesh v1.19.0.1` (what the app's device query shows, in both) |
 | Device Information, Model Number | A separate model string per board | The board name `ver` reports. The same on the T1, T-Echo, XIAO nRF54L15 and XIAO ESP32-S3; ZephCore says `Seeed XIAO nRF52840` (EmberMesh `XIAO nRF52840`) and `RAK3401 1W` (EmberMesh `RAK 3401`) |
 | A phone writes the GAP Device Name (encrypted link) | Becomes the Bluetooth name until the next name change | Answered as accepted, not applied: the name follows the node name |
+| Supervision timeout, T-Deck only | Preferred Connection Parameters say 420 ms | They say 5 s (the other three values, and every other board, are as ZephCore), and an authenticated link below 2 s is asked once for the relaxed parameters (15 to 45 ms, latency 4, 5 s): some computers use the reported value for the whole link and lose it on a weak signal |
 | When Service Changed is sent | Bonded, subscribed phone, when ZephCore's layout version number is newer than the one the phone saw | Bonded, subscribed phone, when the table's database hash differs from the one the phone saw |
 
 Both send Service Changed for the whole table, 1 s after the bonded link is encrypted, only to a
@@ -888,8 +889,9 @@ from it:
     `80`) runs the CPU slower, for less power at the cost of slower drawing.
 - **Firmware updates.** The T-Deck takes updates only through its own "Firmware update" app:
   the user turns on Web upload, which joins the saved WiFi and shows the upload page's address
-  with a one-window code (`http://<address>/u#K7QM-2XPA`: eight letters and digits, easy to
-  type, and a QR code of the address on request) on the screen. Five wrong codes from one
+  with a one-window code (the address `http://<address>/u` and, on its own row in large type,
+  the code `K7QM-2XPA`: eight letters and digits that cannot be mistaken for each other, easy
+  to type; a QR code of both on request) on the screen. Five wrong codes from one
   address shut that address out for the rest of the window; twenty from all addresses together
   close the window as if turned off on the device (an upload already running with the right
   code finishes first), and the device and the page then say that someone on the network may
