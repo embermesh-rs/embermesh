@@ -872,3 +872,229 @@ fn every_scenario_renders() {
         assert!(!px.is_empty(), "{name}");
     }
 }
+
+// ---- saved data that turns up, a card that was swapped, a reset ----
+
+/// Where `ui` is on an approval: the page, and whether it says the data turned up.
+fn ask_again(ui: &Ui) -> bool {
+    match &ui.apps.card.page {
+        Page::Ask(a) => a.again,
+        _ => false,
+    }
+}
+
+fn lines_of(ui: &Ui) -> String {
+    match &ui.apps.card.page {
+        Page::Ask(a) => a
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("|"),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn data_that_turns_up_after_allow_asks_again_with_the_question() {
+    let mut n = sample_node();
+    let (mut ui, t) = ready_on_allow(&mut n);
+    assert!(!n.shelf.saved.iter().any(|(i, _)| *i == id("SNAKE")));
+    // The card was swapped: this one has data under the same id.
+    n.shelf.save_bytes("SNAKE", 4096);
+    key(&mut ui, &mut n, ENTER, t + QUIET_MS);
+    ui.sync(&mut n, t + QUIET_MS + 10);
+    let t1 = t + QUIET_MS + 10;
+    assert_eq!(started(&n), 0, "the app did not run");
+    assert!(
+        n.shelf.approvals.iter().all(|a| a.id != id("SNAKE")),
+        "approval ended"
+    );
+    // Not a flash, not the list: the pages again, from the first, saying why.
+    assert_eq!(ask_page(&ui), Some(AskPage::Facts));
+    assert!(ask_again(&ui));
+    assert!(
+        lines_of(&ui).contains("Older saved data turned up"),
+        "{}",
+        lines_of(&ui)
+    );
+    assert_eq!(ask_sel(&ui), 0, "Cancel is lit");
+    render_full(&ui);
+    // On to the question: three pages now, and Delete is lit.
+    ball(&mut ui, &mut n, 1, 0, t1 + 10);
+    key(&mut ui, &mut n, ENTER, t1 + 20);
+    assert_eq!(ask_page(&ui), Some(AskPage::Question));
+    assert_eq!(ask_sel(&ui), 0);
+    // The new page is gated from its own start.
+    key(&mut ui, &mut n, ENTER, t1 + 30);
+    assert_eq!(ask_page(&ui), Some(AskPage::Question));
+    let t2 = t1 + 20 + LIT_MS + QUIET_MS;
+    key(&mut ui, &mut n, ENTER, t2);
+    assert_eq!(ask_page(&ui), Some(AskPage::Warn));
+    let t3 = t2 + LIT_MS + QUIET_MS;
+    ball(&mut ui, &mut n, 1, 0, t3);
+    key(&mut ui, &mut n, ENTER, t3 + QUIET_MS);
+    ui.sync(&mut n, t3 + QUIET_MS + 10);
+    assert!(n.shelf.cmds.contains(&AppCmd::Allow { delete_data: true }));
+    assert_eq!(started(&n), 1);
+    assert!(
+        n.shelf.saved.iter().all(|(i, _)| *i != id("SNAKE")),
+        "old data deleted"
+    );
+}
+
+#[test]
+fn data_that_turns_up_can_be_cancelled() {
+    let mut n = sample_node();
+    let (mut ui, t) = ready_on_allow(&mut n);
+    n.shelf.save_bytes("SNAKE", 10);
+    key(&mut ui, &mut n, ENTER, t + QUIET_MS);
+    ui.sync(&mut n, t + QUIET_MS + 10);
+    assert!(ask_again(&ui));
+    key(&mut ui, &mut n, ENTER, t + QUIET_MS + 400);
+    assert_eq!(ask_page(&ui), None);
+    assert_eq!(started(&n), 0);
+}
+
+#[test]
+fn a_card_swapped_between_the_question_and_allow() {
+    // Keep was chosen: the data that is there now is accepted as well.
+    let mut n = sample_node();
+    n.shelf.save_bytes("SNAKE", 4096);
+    let mut ui = on_apps(&mut n, T0);
+    focus_app(&mut ui, &mut n, "SNAKE", T0 + 100);
+    key(&mut ui, &mut n, ENTER, T0 + 200);
+    ball(&mut ui, &mut n, 1, 0, T0 + 210);
+    key(&mut ui, &mut n, ENTER, T0 + 220);
+    let mut t = T0 + 220 + LIT_MS + QUIET_MS;
+    ball(&mut ui, &mut n, 1, 0, t); // Keep
+    t += QUIET_MS;
+    key(&mut ui, &mut n, ENTER, t);
+    t += LIT_MS + QUIET_MS;
+    ball(&mut ui, &mut n, 1, 0, t);
+    n.shelf.save_bytes("SNAKE", 9999);
+    key(&mut ui, &mut n, ENTER, t + QUIET_MS);
+    ui.sync(&mut n, t + QUIET_MS + 10);
+    assert!(n.shelf.cmds.contains(&AppCmd::Allow { delete_data: false }));
+    assert_eq!(started(&n), 1);
+
+    // Delete was chosen: the old data goes, and a card with nothing starts the app.
+    let mut n = sample_node();
+    n.shelf.save_bytes("SNAKE", 4096);
+    let mut ui = on_apps(&mut n, T0);
+    focus_app(&mut ui, &mut n, "SNAKE", T0 + 100);
+    key(&mut ui, &mut n, ENTER, T0 + 200);
+    ball(&mut ui, &mut n, 1, 0, T0 + 210);
+    key(&mut ui, &mut n, ENTER, T0 + 220);
+    let mut t = T0 + 220 + LIT_MS + QUIET_MS;
+    key(&mut ui, &mut n, ENTER, t); // Delete
+    t += LIT_MS + QUIET_MS;
+    ball(&mut ui, &mut n, 1, 0, t);
+    key(&mut ui, &mut n, ENTER, t + QUIET_MS);
+    ui.sync(&mut n, t + QUIET_MS + 10);
+    assert_eq!(started(&n), 1);
+}
+
+#[test]
+fn a_card_swapped_for_one_with_other_apps_ends_the_page() {
+    let mut n = sample_node();
+    let (mut ui, t) = ready_on_allow(&mut n);
+    // Another card: the app is gone.
+    n.shelf.remove("SNAKE");
+    ui.sync(&mut n, t + 10);
+    assert_eq!(ask_page(&ui), None);
+    assert!(
+        toast_text(&ui).contains("Nothing was started"),
+        "{}",
+        toast_text(&ui)
+    );
+    assert!(count(&n, |c| matches!(c, AppCmd::Cancel)) >= 1);
+    assert_eq!(started(&n), 0);
+}
+
+#[test]
+fn a_reset_while_a_changed_app_is_asked_about_closes_the_page_and_says_so() {
+    let mut n = sample_node();
+    n.shelf
+        .add("SNAKE", "Snake", "1.1", "fullscreen", "-- first");
+    n.shelf.allow("SNAKE");
+    n.shelf
+        .add("SNAKE", "Snake", "1.2", "fullscreen", "-- second");
+    let mut ui = on_apps(&mut n, T0);
+    focus_app(&mut ui, &mut n, "SNAKE", T0 + 100);
+    key(&mut ui, &mut n, ENTER, T0 + 200);
+    assert_eq!(ask_page(&ui), Some(AskPage::Facts));
+    n.shelf.forget();
+    ui.sync(&mut n, T0 + 300);
+    assert_eq!(ask_page(&ui), None);
+    assert!(
+        toast_text(&ui).contains("Nothing was started"),
+        "{}",
+        toast_text(&ui)
+    );
+    assert_eq!(started(&n), 0);
+    // The shelf is up to date after the Cancel.
+    assert!(matches!(n.shelf.opening(), Opening::None));
+}
+
+#[test]
+fn a_reset_while_a_new_app_waits_for_allow_starts_nothing_and_says_so() {
+    let mut n = sample_node();
+    let (mut ui, t) = ready_on_allow(&mut n);
+    n.shelf.forget();
+    ui.sync(&mut n, t + 10);
+    // Still a new app: the page stays, and Allow finds the shelf reset.
+    assert_eq!(ask_page(&ui), Some(AskPage::Warn));
+    key(&mut ui, &mut n, ENTER, t + QUIET_MS + 20);
+    ui.sync(&mut n, t + QUIET_MS + 30);
+    assert_eq!(started(&n), 0);
+    assert_eq!(ask_page(&ui), None);
+    assert!(
+        toast_text(&ui).contains("Nothing was started"),
+        "{}",
+        toast_text(&ui)
+    );
+}
+
+#[test]
+fn a_reset_under_details_the_allowed_list_and_the_stop_sheet() {
+    // Details of an allowed app.
+    let mut n = sample_node();
+    let mut ui = on_apps(&mut n, T0);
+    focus_app(&mut ui, &mut n, "DICE", T0 + 100);
+    key(&mut ui, &mut n, b'd', T0 + 200);
+    n.shelf.forget();
+    ui.sync(&mut n, T0 + 300);
+    assert!(matches!(ui.apps.card.page, Page::Details(_)));
+    render_full(&ui);
+    key(&mut ui, &mut n, ESC, T0 + 400);
+
+    // The allowed list.
+    let mut n = sample_node();
+    let mut ui = on_apps(&mut n, T0);
+    ball(&mut ui, &mut n, 0, 1, T0 + 100);
+    key(&mut ui, &mut n, ENTER, T0 + 200);
+    n.shelf.forget();
+    ui.sync(&mut n, T0 + 300);
+    assert!(matches!(ui.apps.card.page, Page::Allowed(_)));
+    assert!(ui.apps.card.allowed.is_empty());
+    render_full(&ui);
+
+    // The Stop sheet is up when the reset happens: pressing it is answered, not lost.
+    let mut n = sample_node();
+    let mut ui = on_apps(&mut n, T0);
+    focus_app(&mut ui, &mut n, "DICE", T0 + 100);
+    key(&mut ui, &mut n, b'd', T0 + 200);
+    ball(&mut ui, &mut n, 0, 1, T0 + 210);
+    key(&mut ui, &mut n, ENTER, T0 + 220);
+    assert!(ui.card_dialog().is_some());
+    n.shelf.forget();
+    ball(&mut ui, &mut n, 0, -1, T0 + 230);
+    key(&mut ui, &mut n, ENTER, T0 + 240);
+    ui.sync(&mut n, T0 + 250);
+    assert!(
+        toast_text(&ui).contains("Could not stop"),
+        "{}",
+        toast_text(&ui)
+    );
+}
