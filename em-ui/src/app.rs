@@ -71,7 +71,7 @@ pub const SCREEN_TIMEOUT_RANGE_MS: (u32, u32) = (5_000, 300_000);
 pub const SAVED_FLASH_MS: u32 = 1_500;
 
 /// The Esc byte: an attached keyboard's back key (the T-Deck's own keyboard does not send it).
-const ESC: u8 = 0x1B;
+pub(crate) const ESC: u8 = 0x1B;
 
 /// How long a refusal stays in the hint bar.
 pub const REFUSED_FLASH_MS: u32 = 4_000;
@@ -204,6 +204,8 @@ pub enum HomeFocus {
 
 #[cfg(any(test, feature = "apps"))]
 pub mod app_page;
+#[cfg(feature = "apps")]
+pub(crate) mod cards;
 pub mod fw;
 pub mod shade;
 pub mod touch;
@@ -603,6 +605,11 @@ impl Ui {
             self.refresh();
             return;
         }
+        #[cfg(feature = "apps")]
+        if self.card_gate_blocks(ev) {
+            self.refresh();
+            return;
+        }
         if let InputEvent::Touch { x, y, phase } = ev {
             self.touch_input(x, y, phase, node);
             if self.settings_dirty {
@@ -647,6 +654,8 @@ impl Ui {
         self.screen_on = true;
         self.last_input_ms = self.now_ms;
         self.force_full = true;
+        #[cfg(feature = "apps")]
+        self.card_relight();
         // Messages that arrived while dark stay unread; the reader is looking now.
         if self.chat_covered() {
             return;
@@ -698,6 +707,10 @@ impl Ui {
         {
             offer(t.until_ms);
         }
+        #[cfg(any(test, feature = "apps"))]
+        if let Some(d) = self.app_notice_deadline() {
+            offer(d);
+        }
         if let Some(d) = self.fw_deadline() {
             offer(d);
         }
@@ -714,6 +727,10 @@ impl Ui {
             && let Some(Open::SystemInfo(st)) = &self.apps.open
             && let Some(d) = st.deadline()
         {
+            offer(d);
+        }
+        #[cfg(feature = "apps")]
+        if let Some(d) = self.card_deadline() {
             offer(d);
         }
         if self.screen_on {
@@ -1476,6 +1493,8 @@ impl Ui {
         }
         #[cfg(any(test, feature = "apps"))]
         if self.close_app_page() {
+            #[cfg(feature = "apps")]
+            self.card_page_closed(node);
             return;
         }
         // While a quick reply is being typed the keys belong to it: a toast that pops up must
@@ -1673,6 +1692,12 @@ impl Ui {
                             self.apply_change(change, node);
                         }
                     }
+                    #[cfg(feature = "apps")]
+                    Action::Card(i) => {
+                        if let Sheet::Card { dialog, .. } = sheet {
+                            self.card_dialog_do(*dialog, i);
+                        }
+                    }
                     Action::Close => {
                         // Cancelling a question goes back to the message it was about.
                         if let Sheet::Ask { kind, msg, .. } = sheet {
@@ -1790,6 +1815,8 @@ impl Ui {
                     self.close_settings_page()
                 }
                 Screen::Section(Section::Radio) if self.radio.packets => self.radio.packets = false,
+                #[cfg(feature = "apps")]
+                Screen::Section(Section::Apps) if self.card_page_active() => self.card_back(),
                 Screen::Section(Section::Apps)
                     if matches!(self.apps.open, Some(Open::Firmware(_))) =>
                 {
@@ -2186,6 +2213,10 @@ impl Ui {
 
     /// One key or trackball event in the Apps section: the open app's own input, or the list's.
     fn apps_input(&mut self, ev: InputEvent, node: &mut dyn UiNode) {
+        #[cfg(feature = "apps")]
+        if self.card_input(ev, node) {
+            return;
+        }
         if matches!(self.apps.open, Some(Open::Firmware(_))) {
             self.fw_page_input(ev, node);
             return;
@@ -2240,6 +2271,14 @@ impl Ui {
     fn service_apps(&mut self, node: &mut dyn UiNode) {
         if self.loaded && core::mem::take(&mut self.apps.probe) {
             self.apps.set_offered(apps::offered(node));
+            #[cfg(feature = "apps")]
+            {
+                self.apps.card.rescan = true;
+            }
+        }
+        #[cfg(feature = "apps")]
+        if self.loaded {
+            self.card_service(node);
         }
         if !self.apps_visible() {
             return;
@@ -2462,6 +2501,8 @@ impl Ui {
         self.screen_on = true;
         self.last_input_ms = self.now_ms;
         self.force_full = true;
+        #[cfg(feature = "apps")]
+        self.card_relight();
     }
 
     /// Tells the node the brightness to preview while the brightness editor is open, and ends
@@ -3321,7 +3362,19 @@ impl Ui {
 
     fn paint_section(&self, p: &mut Paint<'_, '_>, s: Section) {
         let mut right: heapless::String<24> = heapless::String::new();
+        #[cfg(feature = "apps")]
+        let card_header = crate::screens::card_apps::header(self);
+        #[cfg(feature = "apps")]
+        let card_title = card_header
+            .as_ref()
+            .map(|h| h.1.clone())
+            .unwrap_or_default();
         let (back, title) = match s {
+            #[cfg(feature = "apps")]
+            Section::Apps if card_header.is_some() => {
+                right = card_header.map(|h| h.2).unwrap_or_default();
+                ("Apps", card_title.as_str())
+            }
             Section::Settings => match (&self.edit, self.settings_page) {
                 (Some(ed), _) => {
                     right = ed.header_right();
@@ -3643,6 +3696,14 @@ impl Ui {
                 },
                 (None, None) => fmt!(64, "Enter open   S storage   Bksp home"),
             },
+            #[cfg(feature = "apps")]
+            Screen::Section(Section::Apps) if crate::screens::card_apps::hint(self).is_some() => {
+                fmt!(
+                    64,
+                    "{}",
+                    crate::screens::card_apps::hint(self).unwrap_or("")
+                )
+            }
             Screen::Section(Section::Apps) => match &self.apps.open {
                 Some(Open::SystemInfo(_)) if self.fw.view.is_some() => {
                     fmt!(64, "Up/Down scroll  Enter reload  F firmware  Bksp back")
@@ -3652,6 +3713,9 @@ impl Ui {
                 }
                 Some(Open::Firmware(_)) => fmt!(64, "{}", self.fw_hint()),
                 None if self.apps.focused().is_none() => fmt!(64, "Bksp home"),
+                #[cfg(feature = "apps")]
+                None => fmt!(64, "{}", crate::screens::card_apps::list_hint(self)),
+                #[cfg(not(feature = "apps"))]
                 None => fmt!(64, "Enter open   Up/Down move   Bksp home"),
             },
             Screen::Section(_) => fmt!(64, "Bksp home"),

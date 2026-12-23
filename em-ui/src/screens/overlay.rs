@@ -119,6 +119,14 @@ pub enum Sheet {
         /// Highlighted button.
         sel: usize,
     },
+    /// A question or a word about apps of the card.
+    #[cfg(feature = "apps")]
+    Card {
+        /// Which one.
+        dialog: Box<crate::screens::card_apps::CardDialog>,
+        /// Highlighted button.
+        sel: usize,
+    },
 }
 
 /// The pages of the message sheet.
@@ -282,6 +290,9 @@ pub enum Action {
     AskYes,
     /// Nothing: the sheet stays as it is.
     Keep,
+    /// Button `i` of a [`Sheet::Card`].
+    #[cfg(feature = "apps")]
+    Card(usize),
 }
 
 struct Button {
@@ -600,6 +611,8 @@ impl Sheet {
             | Sheet::Ask { sel, .. }
             | Sheet::Dialog { sel, .. }
             | Sheet::Confirm { sel, .. } => *sel,
+            #[cfg(feature = "apps")]
+            Sheet::Card { sel, .. } => *sel,
             Sheet::Contact { .. } => 0,
         }
     }
@@ -613,6 +626,10 @@ impl Sheet {
             | Sheet::Ask { sel, .. }
             | Sheet::Dialog { sel, .. }
             | Sheet::Confirm { sel, .. } => {
+                *sel = sel.saturating_add_signed(d).min(n.saturating_sub(1));
+            }
+            #[cfg(feature = "apps")]
+            Sheet::Card { sel, .. } => {
                 *sel = sel.saturating_add_signed(d).min(n.saturating_sub(1));
             }
             Sheet::Contact { .. } => {}
@@ -629,6 +646,8 @@ impl Sheet {
             Sheet::Contact { .. } => 1,
             Sheet::Dialog { kind, .. } => kind.buttons().len(),
             Sheet::Confirm { change, .. } => change.buttons().len(),
+            #[cfg(feature = "apps")]
+            Sheet::Card { dialog, .. } => dialog.buttons().len(),
         }
     }
 
@@ -655,6 +674,8 @@ impl Sheet {
             Sheet::Dialog { kind, sel } => kind.action(*sel),
             Sheet::Confirm { sel: 0, .. } => Action::Confirm,
             Sheet::Confirm { .. } => Action::Close,
+            #[cfg(feature = "apps")]
+            Sheet::Card { sel, .. } => Action::Card(*sel),
         }
     }
 
@@ -850,6 +871,26 @@ impl Sheet {
                     accent: theme::INFO,
                 }
             }
+            #[cfg(feature = "apps")]
+            Sheet::Card { dialog, sel } => {
+                let body = dialog.body();
+                let n = body_rows_dialog(&body);
+                View {
+                    w: DIALOG_W,
+                    body: bstr(&body),
+                    body_h: n * BODY_LH,
+                    title: dialog.title(),
+                    lines: dialog.lines(),
+                    note: None,
+                    buttons: dialog
+                        .buttons()
+                        .iter()
+                        .map(|&label| Button::new(label))
+                        .collect(),
+                    sel: *sel,
+                    accent: dialog.accent(),
+                }
+            }
         }
     }
 
@@ -879,6 +920,10 @@ impl Sheet {
             | Sheet::Ask { sel, .. }
             | Sheet::Dialog { sel, .. }
             | Sheet::Confirm { sel, .. } => {
+                *sel = i.min(n.saturating_sub(1));
+            }
+            #[cfg(feature = "apps")]
+            Sheet::Card { sel, .. } => {
                 *sel = i.min(n.saturating_sub(1));
             }
             Sheet::Contact { .. } => {}

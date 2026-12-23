@@ -128,6 +128,12 @@ pub struct FakeNode {
     pub update_cmds: Vec<UpdateCmd>,
     /// Refuses every update command with this error, when set.
     pub update_error: Option<UpdateErr>,
+    /// The apps of the card, behind the real state machine.
+    #[cfg(feature = "apps")]
+    pub shelf: crate::sim_shelf::SimShelf,
+    /// The node opens apps from a card (off: the Apps list is as it was without the feature).
+    #[cfg(feature = "apps")]
+    pub shelf_on: bool,
     next_id: u32,
 }
 
@@ -249,6 +255,10 @@ impl FakeNode {
             update: None,
             update_cmds: Vec::new(),
             update_error: None,
+            #[cfg(feature = "apps")]
+            shelf: crate::sim_shelf::SimShelf::new(),
+            #[cfg(feature = "apps")]
+            shelf_on: false,
             next_id: 1,
         };
         n.status.last_heard = None;
@@ -1070,6 +1080,39 @@ impl UiNode for FakeNode {
 
     fn update_view(&self) -> Option<UpdateView> {
         self.update.clone()
+    }
+
+    #[cfg(feature = "apps")]
+    fn card_apps(&self) -> Option<(u32, CardState)> {
+        self.shelf_on.then(|| self.shelf.card_apps())
+    }
+
+    #[cfg(feature = "apps")]
+    fn for_each_card_app(&self, f: &mut dyn FnMut(&CardApp)) {
+        self.shelf.card_list().iter().for_each(f);
+    }
+
+    #[cfg(feature = "apps")]
+    fn for_each_allowed_app(&self, f: &mut dyn FnMut(&AllowedApp)) {
+        self.shelf.allowed_list().iter().for_each(f);
+    }
+
+    #[cfg(feature = "apps")]
+    fn opening(&self) -> Opening {
+        self.shelf.opening()
+    }
+
+    #[cfg(feature = "apps")]
+    fn app_cmd(&mut self, c: AppCmd) -> Result<(), AppCmdErr> {
+        if !self.shelf_on {
+            return Err(AppCmdErr::Unsupported);
+        }
+        self.shelf.cmd(c)
+    }
+
+    #[cfg(feature = "apps")]
+    fn take_app_result(&mut self) -> Option<AppResult> {
+        self.shelf.results.pop_front()
     }
 
     fn update_cmd(&mut self, c: UpdateCmd) -> Result<(), UpdateErr> {
@@ -3031,6 +3074,15 @@ pub fn write_all(dir: &std::path::Path, big: bool) -> std::io::Result<Vec<String
     let mut names = Vec::new();
     for (name, ui) in scenarios() {
         let px = render_full(&ui);
+        std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
+        if big {
+            std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;
+        }
+        names.push(String::from(name));
+    }
+    // The apps of the card.
+    #[cfg(feature = "apps")]
+    for (name, px) in crate::sim_shelf::captures() {
         std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
         if big {
             std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;

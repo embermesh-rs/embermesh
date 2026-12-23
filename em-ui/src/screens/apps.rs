@@ -18,6 +18,8 @@ use crate::app::Ui;
 use crate::geom::Rect;
 use crate::model::UiNode;
 use crate::paint::Paint;
+#[cfg(feature = "apps")]
+use crate::screens::card_apps::{self, CardView};
 use crate::screens::section;
 use crate::screens::sysinfo;
 use crate::screens::update;
@@ -87,13 +89,31 @@ impl Open {
 pub enum Row {
     /// A built-in app.
     Built(BuiltIn),
+    /// "Allowed apps": the approvals, also those of apps that are not on the card.
+    #[cfg(feature = "apps")]
+    Allowed,
+    /// The app of the card at this index of [`CardView::apps`].
+    #[cfg(feature = "apps")]
+    Card(usize),
+    /// A word about the card.
+    #[cfg(feature = "apps")]
+    Status(card_apps::Status),
 }
 
 /// What a row is, apart from where it stands: the focus stays on it when the list changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowKey {
     /// A built-in app.
     Built(BuiltIn),
+    /// "Allowed apps".
+    #[cfg(feature = "apps")]
+    Allowed,
+    /// The app of the card with this id.
+    #[cfg(feature = "apps")]
+    Card(heapless::String<8>),
+    /// A word about the card.
+    #[cfg(feature = "apps")]
+    Status(card_apps::Status),
 }
 
 impl Row {
@@ -101,6 +121,10 @@ impl Row {
     pub fn focusable(self) -> bool {
         match self {
             Row::Built(_) => true,
+            #[cfg(feature = "apps")]
+            Row::Allowed | Row::Card(_) => true,
+            #[cfg(feature = "apps")]
+            Row::Status(s) => s.focusable(),
         }
     }
 }
@@ -120,6 +144,9 @@ pub struct AppsView {
     pub open: Option<Open>,
     /// Ask the node again what it offers at the next chance (set when the section opens).
     pub probe: bool,
+    /// The apps of the card.
+    #[cfg(feature = "apps")]
+    pub card: CardView,
 }
 
 impl AppsView {
@@ -140,6 +167,12 @@ impl AppsView {
     pub fn key(&self, i: usize) -> Option<RowKey> {
         Some(match self.row(i)? {
             Row::Built(b) => RowKey::Built(b),
+            #[cfg(feature = "apps")]
+            Row::Allowed => RowKey::Allowed,
+            #[cfg(feature = "apps")]
+            Row::Card(n) => RowKey::Card(self.card.apps.get(n)?.id.clone()),
+            #[cfg(feature = "apps")]
+            Row::Status(s) => RowKey::Status(s),
         })
     }
 
@@ -173,15 +206,20 @@ impl AppsView {
     pub fn selected(&self) -> Option<BuiltIn> {
         match self.focused()? {
             Row::Built(b) => Some(b),
+            #[cfg(feature = "apps")]
+            _ => None,
         }
     }
 
-    /// Scrolls so that the focus is seen. Rows above the first one that can have the focus are
-    /// only labels, and show with it.
+    /// Scrolls so that the focus is seen. Rows above the first one that can have the focus, and
+    /// below the last, are only labels, and show with it.
     pub fn follow(&mut self) {
         let max = self.rows.len().saturating_sub(ROWS);
         if self.rows.iter().position(|r| r.focusable()) == Some(self.sel) {
             self.top = 0;
+        } else if self.rows.iter().rposition(|r| r.focusable()) == Some(self.sel) {
+            // The labels below the last row that can have the focus show with it.
+            self.top = max;
         } else if self.sel < self.top {
             self.top = self.sel;
         } else if self.sel >= self.top + ROWS {
@@ -206,9 +244,19 @@ impl AppsView {
     /// nearest row that can have it.
     pub fn rebuild(&mut self) {
         let was = self.key(self.sel);
-        let rows: Vec<Row> = self.offered.iter().map(|&b| Row::Built(b)).collect();
+        self.rebuild_from(was);
+    }
+
+    /// Like [`AppsView::rebuild`], with the key of the focused row taken before the data under
+    /// the rows changed (a card row is an index into the apps of the card).
+    pub fn rebuild_from(&mut self, was: Option<RowKey>) {
+        #[allow(unused_mut)]
+        let mut rows: Vec<Row> = self.offered.iter().map(|&b| Row::Built(b)).collect();
+        #[cfg(feature = "apps")]
+        self.card.rows_into(&mut rows);
         self.rows = rows;
-        let found = was.and_then(|k| (0..self.rows.len()).find(|&i| self.key(i) == Some(k)));
+        let found =
+            was.and_then(|k| (0..self.rows.len()).find(|&i| self.key(i).as_ref() == Some(&k)));
         self.sel = match found {
             Some(i) => i,
             None => self.nearest_focusable(self.sel),
@@ -276,6 +324,10 @@ pub fn position(v: &AppsView) -> heapless::String<24> {
 
 /// Paints the Apps section's body: the open app, or the list.
 pub fn paint(ui: &Ui, p: &mut Paint<'_, '_>) {
+    #[cfg(feature = "apps")]
+    if card_apps::paint_page(ui, p) {
+        return;
+    }
     match &ui.apps.open {
         Some(Open::SystemInfo(st)) => sysinfo::paint(p, st, theme::APPS),
         Some(Open::Firmware(_)) => ui.fw_paint_page(p),
@@ -295,6 +347,8 @@ fn paint_list(ui: &Ui, p: &mut Paint<'_, '_>) {
         let r = row_rect(n);
         match row {
             Row::Built(app) => paint_built(ui, p, r, app, focused),
+            #[cfg(feature = "apps")]
+            row => card_apps::paint_row(ui, p, r, row, focused),
         }
     }
     // The rest of the band below the rows.

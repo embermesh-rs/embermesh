@@ -45,6 +45,8 @@ pub mod sim;
 pub mod sim_app;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim_fw;
+#[cfg(all(feature = "apps", any(test, feature = "sim")))]
+pub mod sim_shelf;
 #[cfg(test)]
 mod storage_tests;
 #[cfg(test)]
