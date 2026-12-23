@@ -977,8 +977,8 @@ from it:
   [Lua apps on the T-Deck](develop/lua-apps.md) (for users: [guides/lua-apps.md](guides/lua-apps.md)). An app can only propose a message: the device
   shows the recipient and the text, and sends it after the user presses Send. While an app is open the
   WiFi is off. The approvals are in 16 new files in the internal flash, `/lua_ok0` to `/lua_okf`;
-  other firmware ignores them. About 25 KiB of internal memory are set aside for an app at boot, and
-  given up while the WiFi is on.
+  other firmware ignores them. An app takes about 25 KiB of internal memory while it is open; without
+  that much in one piece it does not open, and a page says so.
 
 ### The microSD card
 

@@ -25,6 +25,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -70,6 +71,7 @@ const FILES: [&str; SLOTS] = [
     "/lua_ok8", "/lua_ok9", "/lua_oka", "/lua_okb", "/lua_okc", "/lua_okd", "/lua_oke", "/lua_okf",
 ];
 
+#[derive(Default)]
 struct Shared {
     /// `None` before [`load`], and while [`with_approvals`] runs.
     approvals: Option<Approvals>,
@@ -84,16 +86,13 @@ struct Shared {
     written: Deque<Written, { 2 * SLOTS }>,
 }
 
-static SHARED: Mutex<CriticalSectionRawMutex, RefCell<Shared>> = Mutex::new(RefCell::new(Shared {
-    approvals: None,
-    forget: false,
-    resets: 0,
-    taken: None,
-    written: Deque::new(),
-}));
+/// On the heap, whose first region is the PSRAM, from the first use on. Only tasks use it, never an
+/// interrupt.
+static SHARED: Mutex<CriticalSectionRawMutex, RefCell<Option<Box<Shared>>>> =
+    Mutex::new(RefCell::new(None));
 
 fn shared<T>(f: impl FnOnce(&mut Shared) -> T) -> T {
-    SHARED.lock(|s| f(&mut s.borrow_mut()))
+    SHARED.lock(|s| f(s.borrow_mut().get_or_insert_default()))
 }
 
 /// Something came that the UI task has to look at.
@@ -301,7 +300,7 @@ impl Platform for Tdeck<'_> {
     }
 
     fn wifi_on(&self) -> bool {
-        apps::memory().0 == State::Wifi
+        apps::state() == State::Wifi
     }
 
     fn write_waits(&mut self) {

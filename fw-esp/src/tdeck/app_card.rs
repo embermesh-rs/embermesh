@@ -17,6 +17,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
@@ -38,10 +39,13 @@ use crate::pure::app_jobs::{
     SecretBytes, Slots,
 };
 
-static JOBS: Mutex<CriticalSectionRawMutex, RefCell<Jobs>> = Mutex::new(RefCell::new(Jobs::new()));
+/// On the heap, whose first region is the PSRAM, from the first use on. Only tasks use it, never an
+/// interrupt.
+static JOBS: Mutex<CriticalSectionRawMutex, RefCell<Option<Box<Jobs>>>> =
+    Mutex::new(RefCell::new(None));
 
 fn with<T>(f: impl FnOnce(&mut Jobs) -> T) -> T {
-    JOBS.lock(|j| f(&mut j.borrow_mut()))
+    JOBS.lock(|j| f(j.borrow_mut().get_or_insert_with(|| Box::new(Jobs::new()))))
 }
 
 // --- the UI task's side ------------------------------------------------------------------------------

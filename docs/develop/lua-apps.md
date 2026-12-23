@@ -239,7 +239,7 @@ The dispatcher, `AppApi`, has no thread and no hardware. The table at the start 
 | Apps at a time | One, and none in the background. A request while one runs is dropped |
 | Memory | One block of PSRAM per app for its sources and data: 256 KiB, or what the app asks for up to 1 MiB. The sources must leave 48 KiB. The picture is extra |
 | Time | `main.lua` or a handler must come back within 5 seconds. Time the firmware's main thread takes does not count, up to 60 seconds in all |
-| C stack | 24 KiB of internal memory, set aside at boot. Nesting too deep is the error "C stack overflow" |
+| C stack | 24 KiB of internal memory, taken when the app opens and given back when it ends. If there is no such piece the app does not open, and a page says so. Nesting too deep is the error "C stack overflow" |
 | Timers | 16 |
 | Log | 1 KiB waits to be read; older text is dropped and counted |
 | WiFi | Not together with an app. Turning the WiFi on closes the app; with it on, none opens |

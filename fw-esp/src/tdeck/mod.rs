@@ -295,6 +295,8 @@ pub fn start(spawner: Spawner) {
         Ok(t) => spawner.spawn(t),
         Err(e) => error!("cannot spawn the battery task: {e:?}"),
     }
-    #[cfg(feature = "lua-apps")]
-    apps::init();
+    #[cfg(feature = "lua-bench")]
+    if em_radio::TX_LOCKED {
+        log::warn!("apps: BENCH IMAGE: this node never transmits");
+    }
 }

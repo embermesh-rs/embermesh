@@ -48,10 +48,15 @@
 //!
 //! # Memory
 //!
-//! A thread needs [`STACK`] bytes of internal memory in one piece. They are set aside at boot
-//! ([`init`]) and only given up to the WiFi, whose driver needs them. esp-rtos allocates its stacks
-//! itself and panics when it cannot, so the reserve is freed and allocated again in the critical
-//! section that creates or deletes the thread: nobody can take it in between.
+//! A thread needs [`STACK`] bytes of internal memory in one piece. Nothing is held while no app runs,
+//! because Bluetooth and the WiFi need that memory and most people have no apps. esp-rtos allocates
+//! its stacks itself and panics when it cannot, so [`Thread::create`] first tries whether the memory
+//! can be had, in the critical section that creates the thread: nobody can take it in between. If it
+//! cannot, the app does not open and the user reads why.
+//!
+//! All else that is large is on the heap, whose first region is the PSRAM, and only while an app runs:
+//! the app's [`Space`] and what the two threads hand to each other ([`Exchange`]). No interrupt
+//! touches any of it, and no thread runs while the flash is written.
 
 // Raw memory for an app, a thread that the scheduler deletes, and what the two share. Every block
 // says why it holds.
@@ -59,6 +64,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::alloc::Layout;
@@ -79,7 +85,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, with_timeout};
 use esp_alloc::MemoryCapability;
-use log::{debug, error, info, warn};
+use log::{debug, error, info};
 use meshcore::rng::Rng as _;
 
 use super::app_times::{self, What};
@@ -306,61 +312,25 @@ const STACK_BLOCK: usize = net_limits::rtos_stack_bytes(
 /// esp-rtos's record of a thread, generously.
 const TASK_RECORD: usize = 1024;
 
-/// The internal memory a thread needs, held while there is none.
-struct Reserve {
-    stack: Option<Block>,
-    record: Option<Block>,
+/// Whether a thread's internal memory can be had now, by taking it and giving it back.
+pub(super) fn thread_fits() -> bool {
+    let internal = |size| Block::new(MemoryCapability::Internal, size);
+    // Both at once, in the order in which esp-rtos takes them.
+    let stack = internal(STACK_BLOCK);
+    let record = internal(TASK_RECORD);
+    stack.is_some() && record.is_some()
 }
 
-impl Reserve {
-    /// Takes what is missing, as far as it can be had. Whether all of it is there.
-    fn take(&mut self) -> bool {
-        let internal = |size| Block::new(MemoryCapability::Internal, size);
-        self.stack = self.stack.take().or_else(|| internal(STACK_BLOCK));
-        self.record = self.record.take().or_else(|| internal(TASK_RECORD));
-        self.stack.is_some() && self.record.is_some()
-    }
+/// The arbiter between apps and the WiFi.
+static GATE: Mutex<CriticalSectionRawMutex, RefCell<Gate>> = Mutex::new(RefCell::new(Gate::new()));
 
-    fn free(&mut self) {
-        self.stack = None;
-        self.record = None;
-    }
+fn gate<T>(f: impl FnOnce(&mut Gate) -> T) -> T {
+    GATE.lock(|g| f(&mut g.borrow_mut()))
 }
 
-/// The arbiter and the reserve, which change together.
-struct Memory {
-    gate: Gate,
-    reserve: Reserve,
-}
-
-static MEMORY: Mutex<CriticalSectionRawMutex, RefCell<Memory>> = Mutex::new(RefCell::new(Memory {
-    gate: Gate::new(),
-    reserve: Reserve {
-        stack: None,
-        record: None,
-    },
-}));
-
-/// Sets the memory for an app's thread aside. Call at boot.
-pub fn init() {
-    if em_radio::TX_LOCKED {
-        warn!("apps: BENCH IMAGE: this node never transmits");
-    }
-    let ok = MEMORY.lock(|m| m.borrow_mut().reserve.take());
-    if ok {
-        info!("apps: {STACK_BLOCK} bytes of internal memory set aside");
-    } else {
-        warn!("apps: no {STACK_BLOCK} bytes of internal memory in one piece");
-    }
-}
-
-/// Who has the memory, and whether the reserve is complete.
-pub fn memory() -> (State, bool) {
-    MEMORY.lock(|m| {
-        let m = m.borrow();
-        let r = &m.reserve;
-        (m.gate.state(), r.stack.is_some() && r.record.is_some())
-    })
+/// Who has the internal memory.
+pub fn state() -> State {
+    gate(|g| g.state())
 }
 
 /// Wakes the WiFi manager when the app it waits for is gone.
@@ -369,14 +339,7 @@ static APP_GONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// The WiFi is wanted. `true`: it may start. `false`: an app closes first, and then
 /// [`crate::handheld::wifi::resume`] is called. Any thread.
 pub fn wifi_request() -> bool {
-    let granted = MEMORY.lock(|m| {
-        let m = &mut *m.borrow_mut();
-        let granted = m.gate.wifi_request();
-        if granted {
-            m.reserve.free();
-        }
-        granted
-    });
+    let granted = gate(Gate::wifi_request);
     if !granted {
         WAKE.signal(());
     }
@@ -390,18 +353,12 @@ pub async fn gone() {
 
 /// The WiFi driver does not run and is not about to. Any thread.
 pub fn wifi_release() {
-    MEMORY.lock(|m| {
-        let m = &mut *m.borrow_mut();
-        m.gate.wifi_release();
-        if m.gate.state() == State::Free {
-            m.reserve.take();
-        }
-    });
+    gate(Gate::wifi_release);
 }
 
 /// The app's memory is given back (or was never taken): lets a waiting WiFi start.
 fn app_closed() {
-    if MEMORY.lock(|m| m.borrow_mut().gate.app_closed()) {
+    if gate(Gate::app_closed) {
         APP_GONE.signal(());
         crate::handheld::wifi::resume();
     }
@@ -417,25 +374,54 @@ struct Job {
 }
 
 static JOB: Mutex<CriticalSectionRawMutex, RefCell<Option<Job>>> = Mutex::new(RefCell::new(None));
-static EVENTS: Mutex<CriticalSectionRawMutex, RefCell<Events>> =
-    Mutex::new(RefCell::new(Events::new()));
-static OUTPUT: Mutex<CriticalSectionRawMutex, RefCell<LogRing<LOG>>> =
-    Mutex::new(RefCell::new(LogRing::new()));
-/// How the app ended by itself. Its thread does nothing any more.
-static END: Signal<CriticalSectionRawMutex, End> = Signal::new();
+
+/// What the two threads hand to each other, as far as it is large.
+struct Exchange {
+    /// To the app.
+    events: Events,
+    /// What the app prints.
+    output: LogRing<LOG>,
+    /// The picture the app wants to be shown.
+    request: Option<Request>,
+    /// How the app ended by itself.
+    end: Option<End>,
+}
+
+impl Exchange {
+    const fn new() -> Self {
+        Self {
+            events: Events::new(),
+            output: LogRing::new(),
+            request: None,
+            end: None,
+        }
+    }
+}
+
+/// There is one from right before an app's thread is created until that is deleted.
+static EXCHANGE: Mutex<CriticalSectionRawMutex, RefCell<Option<Box<Exchange>>>> =
+    Mutex::new(RefCell::new(None));
+
+/// Runs `f` on the [`Exchange`]. `None` without an app. Never allocates.
+fn exchange<T>(f: impl FnOnce(&mut Exchange) -> T) -> Option<T> {
+    EXCHANGE.lock(|x| x.borrow_mut().as_deref_mut().map(f))
+}
+
+/// The app has ended by itself; [`Exchange::end`] says how. Its thread does nothing any more.
+static ENDED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// The function of the app that runs; `None` while it waits.
 static TURN: Mutex<CriticalSectionRawMutex, Cell<Option<Turn>>> = Mutex::new(Cell::new(None));
 /// The lowest painted address of the thread's stack; 0 before it has run.
 static STACK_LOW: AtomicUsize = AtomicUsize::new(0);
 
 /// A picture to show. The app waits until [`SERVED`] has the id or it must stop.
+#[derive(Debug)]
 pub(super) struct Request {
     id: u32,
     pub(super) full: bool,
     pub(super) changed: Changed,
 }
 
-static REQUEST: Signal<CriticalSectionRawMutex, Request> = Signal::new();
 /// The id of the last request ever made. Only the app's thread changes it, and no id comes twice.
 static ASKED: AtomicU32 = AtomicU32::new(0);
 /// The last one answered ...
@@ -491,23 +477,23 @@ fn overdue() -> bool {
 
 /// Hands an event to the app.
 pub(super) fn send(ev: Event) {
-    EVENTS.lock(|q| q.borrow_mut().push(ev));
+    exchange(|x| x.events.push(ev));
 }
 
 /// Holds the app back, or lets it go on: no event and no timer that is due gets to it meanwhile. It
 /// may still run, and make calls. Ends with the app too.
 pub(super) fn pause(on: bool) {
-    EVENTS.lock(|q| q.borrow_mut().hold(on));
+    exchange(|x| x.events.hold(on));
 }
 
 /// Whether the app is held back: the user is asked something about it, or is about to be.
 pub(super) fn paused() -> bool {
-    EVENTS.lock(|q| q.borrow().held())
+    exchange(|x| x.events.held()).unwrap_or(false)
 }
 
 /// The app's next picture, if it asks to show one.
 pub(super) fn take_request() -> Option<Request> {
-    REQUEST.try_take()
+    exchange(|x| x.request.take()).flatten()
 }
 
 /// Answers a request: the pixels sent, `None` for a failure. Nobody reads the picture any more.
@@ -519,7 +505,7 @@ pub(super) fn answer(request: &Request, sent: Option<u32>) {
 
 /// Whether the queue to the app takes one more of [`Event::Ui`].
 pub(super) fn has_room() -> bool {
-    EVENTS.lock(|q| q.borrow().room())
+    exchange(|x| x.events.room()).unwrap_or(false)
 }
 
 /// The call the app has made, once.
@@ -544,10 +530,8 @@ impl Device {
             if STOP.flag().is_set() {
                 return Wait::Stop;
             }
-            let (ev, held) = EVENTS.lock(|q| {
-                let mut q = q.borrow_mut();
-                (q.pop(), q.held())
-            });
+            let (ev, held) =
+                exchange(|x| (x.events.pop(), x.events.held())).unwrap_or((None, false));
             if let Some(ev) = ev {
                 return Wait::Event(ev);
             }
@@ -573,7 +557,7 @@ impl Host for Device {
     }
 
     fn log(&mut self, text: &[u8]) {
-        OUTPUT.lock(|o| o.borrow_mut().push(text));
+        exchange(|x| x.output.push(text));
     }
 
     fn wait(&mut self, until_ms: Option<u64>) -> Wait {
@@ -592,11 +576,12 @@ impl Host for Device {
     fn present(&mut self, _: &[u8], full: bool, changed: &Changed) -> Result<u32, PresentErr> {
         let id = ASKED.load(Ordering::Relaxed).wrapping_add(1);
         ASKED.store(id, Ordering::Relaxed);
-        REQUEST.signal(Request {
+        let request = Request {
             id,
             full,
             changed: changed.clone(),
-        });
+        };
+        exchange(|x| x.request = Some(request));
         WAKE.signal(());
         // There is no time limit: the UI task reads the picture until it answers. After a stop it
         // may still be reading, but nothing draws then.
@@ -690,7 +675,8 @@ fn run_job(low: usize) {
         None,
     );
     turn_ends();
-    END.signal(end);
+    exchange(|x| x.end = Some(end));
+    ENDED.signal(());
     WAKE.signal(());
 }
 
@@ -698,17 +684,15 @@ fn run_job(low: usize) {
 struct Thread(esp_radio_rtos_driver::ThreadPtr);
 
 impl Thread {
-    /// Creates it out of the reserve. `None` when the reserve is not complete.
+    /// Creates it. `None` when there is no memory for it.
     fn create() -> Option<Self> {
-        MEMORY.lock(|m| {
-            let mut m = m.borrow_mut();
-            if !m.reserve.take() {
+        gate(|_| {
+            if !thread_fits() {
                 return None;
             }
-            m.reserve.free();
             // SAFETY: the entry point ignores its parameter; what it needs is in statics. Its
-            // memory was just freed in this critical section, so the allocations, which would panic
-            // otherwise, succeed.
+            // memory was just taken and given back in this critical section, so the allocations,
+            // which would panic otherwise, succeed.
             Some(Self(unsafe {
                 esp_radio_rtos_driver::task_create(
                     "app",
@@ -738,18 +722,16 @@ impl Thread {
         Some(free * 4)
     }
 
-    /// Deletes it, wherever it is, and fills the reserve again. Whether it is really gone.
+    /// Deletes it, wherever it is. Whether it is really gone.
     fn delete(self) -> bool {
-        MEMORY.lock(|m| {
+        gate(|_| {
             let before = internal_free();
             // SAFETY: a thread this owner created and nobody has deleted. It is not running: this
             // is the main thread, on the same core, and the other core is never started. It owns
             // nothing of the firmware (see the module documentation), and it is not in a critical
             // section, as it would not have been interrupted there. esp-rtos frees it here and now.
             unsafe { esp_radio_rtos_driver::schedule_task_deletion(Some(self.0)) };
-            let gone = internal_free() >= before + STACK_BLOCK;
-            m.borrow_mut().reserve.take();
-            gone
+            internal_free() >= before + STACK_BLOCK
         })
     }
 }
@@ -793,7 +775,7 @@ impl Session {
     ///
     /// See [`OpenErr`]. Everything is given back then.
     pub async fn open(request: OpenRequest) -> Result<Self, OpenErr> {
-        if !MEMORY.lock(|m| m.borrow_mut().gate.app_open()) {
+        if !gate(Gate::app_open) {
             return Err(OpenErr::WifiOn);
         }
         let made = Self::make(request).await;
@@ -813,6 +795,8 @@ impl Session {
             0 => DEFAULT_BLOCK,
             n => n.min(MAX_BLOCK),
         };
+        // Before the app's own memory, which may be all that is left.
+        let handed = Box::new(Exchange::new());
         let block = Block::for_app(size).await.ok_or(OpenErr::NoMemory)?;
         let picture = Block::for_app(gfx::BYTES).await.ok_or(OpenErr::NoMemory)?;
         let mailbox = Block::for_app(Mailbox::BYTES)
@@ -844,8 +828,7 @@ impl Session {
         let mailbox_ptr = unsafe { Mailbox::new(mailbox.ptr) };
 
         forget_queues();
-        OUTPUT.lock(|o| *o.borrow_mut() = LogRing::new());
-        END.reset();
+        EXCHANGE.lock(|x| *x.borrow_mut() = Some(handed));
         STACK_LOW.store(0, Ordering::Release);
         turn_starts();
         JOB.lock(|j| {
@@ -860,6 +843,7 @@ impl Session {
         let Some(thread) = Thread::create() else {
             // Before the blocks it points into.
             JOB.lock(|j| *j.borrow_mut() = None);
+            forget_queues();
             return Err(OpenErr::NoMemory);
         };
         app_times::note(What::Load, began);
@@ -880,11 +864,11 @@ impl Session {
     /// Why the app has to be closed, if it has to. The UI task asks before it does anything else for
     /// the app.
     pub(super) fn over(&self) -> Option<Why> {
-        if END.signaled() {
+        if ENDED.signaled() {
             Some(Why::Ended)
         } else if HELD.load(Ordering::Acquire) {
             Some(Why::Held)
-        } else if memory().0 == State::Closing {
+        } else if state() == State::Closing {
             Some(Why::Wifi)
         } else if overdue() {
             Some(Why::TimeLimit)
@@ -919,20 +903,19 @@ impl Session {
     /// Stops the app and gives its memory back.
     pub async fn close(self, why: Why) -> Closed {
         STOP.flag().set();
-        let end = with_timeout(Duration::from_millis(GRACE_MS), END.wait())
-            .await
-            .ok();
-        self.delete(why, end)
+        // If it does not end in time it is deleted where it is.
+        let _ = with_timeout(Duration::from_millis(GRACE_MS), ENDED.wait()).await;
+        self.delete(why)
     }
 
     /// Deletes the app's thread where it is, without telling the app: what [`Session::close`] does
     /// with one that does not end.
     #[cfg(feature = "lua-bench")]
     pub(super) fn kill(self) -> Closed {
-        self.delete(Why::Held, None)
+        self.delete(Why::Held)
     }
 
-    fn delete(self, why: Why, end: Option<End>) -> Closed {
+    fn delete(self, why: Why) -> Closed {
         let Self {
             label,
             prints,
@@ -944,12 +927,12 @@ impl Session {
         let stack_left = thread.stack_left();
         let gone = thread.delete();
         // It may have ended just before.
-        let end = end.or_else(|| END.try_take());
+        let end = exchange(|x| x.end.take()).flatten();
         // An app whose thread never ran points into the block too.
         JOB.lock(|j| *j.borrow_mut() = None);
-        forget_queues();
         // Not before: an app that prints without end would never let this finish.
         drain(prints.then_some(&mut lines), LOG);
+        forget_queues();
         lines.flush(log_line);
         if !gone {
             // It may still run, in memory that the WiFi or the next app would get.
@@ -971,9 +954,10 @@ impl Session {
 
 /// Clears what is on its way between the app and the UI task. There is no app's thread.
 fn forget_queues() {
-    REQUEST.reset();
     CALLS.forget();
-    EVENTS.lock(|q| q.borrow_mut().clear());
+    ENDED.reset();
+    // Given back outside the critical section.
+    drop(EXCHANGE.lock(|x| x.borrow_mut().take()));
 }
 
 /// A line of the output of an app that is built into the bench image. No other image has the code
@@ -987,7 +971,7 @@ fn log_line(line: &str) {
 /// Takes at most `max` bytes of the app's output: to the log, or only counted without `lines`.
 fn drain(mut lines: Option<&mut Lines>, max: usize) {
     // What was lost came before all that is left.
-    let lost = OUTPUT.lock(|o| o.borrow_mut().take_lost());
+    let lost = exchange(|x| x.output.take_lost()).unwrap_or(0);
     if lost > 0 {
         if let Some(lines) = &mut lines {
             lines.flush(log_line);
@@ -998,7 +982,7 @@ fn drain(mut lines: Option<&mut Lines>, max: usize) {
     let mut left = max;
     while left > 0 {
         let part = left.min(buf.len());
-        let n = OUTPUT.lock(|o| o.borrow_mut().pop(&mut buf[..part]));
+        let n = exchange(|x| x.output.pop(&mut buf[..part])).unwrap_or(0);
         if n == 0 {
             break;
         }

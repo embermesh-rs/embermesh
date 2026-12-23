@@ -365,11 +365,11 @@ pub fn command(cmd: &str) -> heapless::String<240> {
             write!(r, "keys: app {app} ui {ui} nobody {nobody}")
         }
         "stat" => {
-            let (gate, reserve) = apps::memory();
+            let (gate, fits) = (apps::state(), apps::thread_fits());
             let (main_size, main_left) = crate::chip::sysmem::main_stack().unwrap_or((0, 0));
             write!(
                 r,
-                "transmit locked off: {} internal {} largest {} external {} gate {gate:?} reserve {reserve} app stack left at least {} main stack {main_size} left at least {main_left}",
+                "transmit locked off: {} internal {} largest {} external {} gate {gate:?} thread fits {fits} app stack left at least {} main stack {main_size} left at least {main_left}",
                 em_radio::TX_LOCKED,
                 internal_free(),
                 largest_internal(),
