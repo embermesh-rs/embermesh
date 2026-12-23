@@ -1187,8 +1187,8 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 886;
 /// writes during the free-space count (+208): 2,151,552 bytes keyed against 2,150,240 before.
 /// Raised from 2115 to 2496 KiB for the apps from the card (`lua-apps`): the Lua interpreter with its
 /// libraries, the runtime around it, reading, approving and running apps, their saved data, and the
-/// UI's pages for them, with the page that asks before a message is sent: 2,554,800 bytes keyed against
-/// 2,164,800 before, built at the same path (+390,000). The rest of the last KiB is for the spread
+/// UI's pages for them, with the page that asks before a message is sent: 2,554,400 bytes keyed against
+/// 2,164,800 before, built at the same path (+389,600). The rest of the last KiB is for the spread
 /// between checkout paths.
 const ESP_TDECK_TARGET: u32 = 2496;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the

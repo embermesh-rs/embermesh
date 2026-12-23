@@ -25,7 +25,10 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
 
 use em_app::ui_bridge::UI_BRIDGE;
 use em_appkit::cfg::{AppId, Perms};
@@ -69,10 +72,31 @@ const DARK_MS: u64 = 20;
 /// How often the update flow is read while it wants to be, ms (as the UI loop does).
 const UPDATE_POLL_MS: u32 = 1_000;
 
-/// Opens the app that was asked for, if any, and gives it the screen until it is closed. Returns
-/// the strip buffer and what came of it. `light` is pending while the panel is awake but does not
-/// show its memory; the UI then has to light it, before and after an app.
-pub async fn turn(
+/// The app that was asked for, if any, as a future that opens it, gives it the screen until it is
+/// closed, and returns the strip buffer and what came of it. Without one the strip buffer comes back at
+/// once. `light` is pending while the panel is awake but does not show its memory; the UI then has to
+/// light it, before and after an app.
+///
+/// The future is about 5 KiB, and in the UI task it would take that much internal memory for good. It
+/// is on the heap, whose first region is the PSRAM, and only while there is an app. No DMA reaches it:
+/// the panel's commands and pixels go through internal buffers.
+pub fn turn<'a>(
+    lcd: &'a mut St7789,
+    ui: &'a mut Ui,
+    node: &'a mut Node,
+    strips: DmaTxBuf,
+    backlight: &'a mut Backlight,
+    light: &'a mut Retry,
+) -> Result<Pin<Box<impl Future<Output = (DmaTxBuf, Turned)> + use<'a>>>, DmaTxBuf> {
+    match take_app(node) {
+        Some(app) => Ok(Box::pin(run(app, lcd, ui, node, strips, backlight, light))),
+        None => Err(strips),
+    }
+}
+
+/// See [`turn`].
+async fn run(
+    app: Opening,
     lcd: &mut St7789,
     ui: &mut Ui,
     node: &mut Node,
@@ -80,11 +104,6 @@ pub async fn turn(
     backlight: &mut Backlight,
     light: &mut Retry,
 ) -> (DmaTxBuf, Turned) {
-    #[cfg(feature = "lua-bench")]
-    super::app_bench::turn().await;
-    let Some(app) = take_app(node) else {
-        return (strips, Turned::Nothing);
-    };
     let label = app.request.label;
     let name = shown_name(&app.request.name);
     // The PIN of a pairing is looked up in the settings.
@@ -226,7 +245,9 @@ fn pairing() -> bool {
 fn refusal(e: OpenErr) -> &'static str {
     match e {
         OpenErr::WifiOn => "Apps cannot run while the WiFi is on. Turn the WiFi off first.",
-        OpenErr::NoMemory => "There is not enough free memory now.",
+        OpenErr::NoMemory => {
+            "There is not enough free memory now. Restart the T-Deck and try again."
+        }
         OpenErr::Load(LoadErr::NoMain) => "It has no main.lua.",
         OpenErr::Load(LoadErr::TooBig) => "It is too big.",
         OpenErr::Load(LoadErr::BadName) => "One of its files has a name that cannot be used.",

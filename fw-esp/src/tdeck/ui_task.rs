@@ -38,6 +38,9 @@
 //! saved for the next boot, so the node does not transmit until its radio is set back and it
 //! restarts) and the TX power (+1 dB). Set the radio and power back over the console afterwards.
 
+extern crate alloc;
+
+use alloc::boxed::Box;
 #[cfg(not(feature = "handheld-ota"))]
 use em_app::ui_bridge::UiHandle;
 use em_app::ui_bridge::{UI_BRIDGE, UiBridge};
@@ -205,8 +208,9 @@ pub async fn ui_task(parts: DisplayParts) {
     };
     #[cfg(not(feature = "handheld-ota"))]
     let mut node: Node = UI_BRIDGE.handle();
-    // A new UI shows the splash; it needs no node data to draw.
-    let mut ui = Ui::new();
+    // A new UI shows the splash; it needs no node data to draw. On the heap, whose first region is the
+    // PSRAM: in this task's future its 2.7 KiB would be internal memory. Only this task uses it.
+    let mut ui = Box::new(Ui::new());
     let _ = ui.take_dirty();
     let (strips, failed) = paint(&mut lcd, &ui, buf, &DirtyList::full(), Pace::Yield).await;
     // Light only a drawn picture (at full brightness until the settings were read).
@@ -238,7 +242,7 @@ mod normal {
     use super::super::app_screen;
     use super::*;
     #[cfg(feature = "lua-apps")]
-    use crate::pure::app_view::{RETRY_MS, Retry, UiPanel};
+    use crate::pure::app_view::{RETRY_MS, Retry, Turned, UiPanel};
     use crate::pure::tdeck_power::is_dark_touch;
 
     /// The longest wait without a deadline.
@@ -301,8 +305,13 @@ mod normal {
             let turned;
             #[cfg(feature = "lua-apps")]
             {
+                #[cfg(feature = "lua-bench")]
+                super::super::app_bench::turn().await;
                 (strips, turned) =
-                    app_screen::turn(lcd, ui, node, strips, backlight, &mut panel.light).await;
+                    match app_screen::turn(lcd, ui, node, strips, backlight, &mut panel.light) {
+                        Ok(app) => app.await,
+                        Err(strips) => (strips, Turned::Nothing),
+                    };
             }
             #[cfg(feature = "lua-apps")]
             let repaint = turned.repaint();
