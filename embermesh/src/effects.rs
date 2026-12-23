@@ -40,6 +40,8 @@ impl SaveMask {
     pub const CRYPTO: Self = Self(1 << 11);
     /// The repeater's dead-pair table: write `/repeater/filter`.
     pub const FILTER: Self = Self(1 << 12);
+    /// The state of the repeater's extension ([`crate::extension`]): run its staged commit.
+    pub const EXT: Self = Self(1 << 13);
 
     /// Whether every bit of `other` is set.
     pub const fn contains(self, other: Self) -> bool {
@@ -211,6 +213,8 @@ mod tests {
         assert_eq!(m.bits(), 0b1001);
         assert_eq!(SaveMask::BLOBS.bits(), 0x80);
         assert_eq!(SaveMask::UPLINK.bits(), 0x100);
+        assert_eq!(SaveMask::EXT.bits(), 0x2000);
+        assert!(!SaveMask::EXT.contains(SaveMask::FILTER));
         assert!(Effects::default().is_none());
     }
 }

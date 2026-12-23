@@ -72,6 +72,7 @@ export default defineConfig({
           items: [
             { slug: "building", label: "Building from source" },
             { slug: "rtt", label: "RTT logging" },
+            { slug: "extensions", label: "Repeater extensions" },
             ...autogenerateIfPresent("develop"),
           ],
         },

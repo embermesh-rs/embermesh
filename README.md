@@ -174,6 +174,7 @@ Espressif toolchain; `cargo xtask build all --no-esp` skips them
 | [docs/companion-wifi.md](docs/companion-wifi.md) | Serving the phone app over WiFi (TCP) on the XIAO ESP32-S3 companion: setup, security, limits |
 | [docs/observer.md](docs/observer.md) | Setting up the observer: WiFi, MQTT, TLS and the CA, what it publishes |
 | [docs/migrating-from-zephcore.md](docs/migrating-from-zephcore.md) | Upgrading a ZephCore node in place, and going back |
+| [docs/extensions.md](docs/extensions.md) | Adding features to the repeater in your own firmware image (the interface only; nothing calls it yet) |
 | [docs/differences.md](docs/differences.md) | What differs from ZephCore and MeshCore |
 | [AGENTS.md](AGENTS.md) | Contributor rules: commits, gates, hardware safety |
 | [fw-nrf/README.md](fw-nrf/README.md) | The nRF firmware crate, for contributors |

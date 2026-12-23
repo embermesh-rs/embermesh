@@ -21,6 +21,7 @@ pub mod datastore;
 pub mod effects;
 pub mod environment;
 pub mod ext;
+pub mod extension;
 pub mod gps;
 pub mod link;
 pub mod ota_image;

@@ -66,6 +66,5 @@ This library is `no_std` compatible, but there are two gotchas.
 
 ---
 
-**Patch**: vendored copy of littlefs2 0.8.1. The only change is in
-`src/fs.rs`: `Config` gains a `disk_version` field (default unchanged, 2.0) so
-a volume written with disk version 2.1 can be mounted. See the comment there.
+**Patch**: vendored copy of littlefs2 0.8.1 with local changes in `src/fs.rs`.
+See `PATCHES.md`.
