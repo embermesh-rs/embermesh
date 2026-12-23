@@ -2228,3 +2228,14 @@ const CPU_CLOCK: esp_hal::clock::CpuClock = esp_hal::clock::CpuClock::max();
 /// The CPU clock `early_init` sets: the T-Deck build's choice ([`tdeck::CPU_CLOCK`]).
 #[cfg(feature = "tdeck-ui")]
 const CPU_CLOCK: esp_hal::clock::CpuClock = tdeck::CPU_CLOCK;
+
+// The update bench puts input into the UI by itself, and an image with apps may ask there whether to send
+// a message.
+#[cfg(all(feature = "ota-bench", feature = "lua-apps"))]
+compile_error!("features `ota-bench` and `lua-apps` do not go together");
+
+// An image that never transmits is the Lua bench's only.
+const _: () = assert!(
+    !em_radio::TX_LOCKED || cfg!(feature = "lua-bench"),
+    "em-radio's `tx-lock` is for `lua-bench` only"
+);

@@ -1271,3 +1271,9 @@ fn start_logger(level: log::LevelFilter) {
     #[cfg(not(feature = "rtt"))]
     em_app::log::init_logger(&LOG, level);
 }
+
+// No image here is for a bench that never transmits.
+const _: () = assert!(
+    !em_radio::TX_LOCKED,
+    "em-radio's `tx-lock` is not for these boards"
+);
