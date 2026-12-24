@@ -132,7 +132,7 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `get tx`, `set tx <dbm>` | TX power. Range -9 to the board's ceiling **(EM: the ceiling is per board: 22 dBm, except 19 on the B&Q Station G2; `set tx 30` on a 22 dBm board replies `Error: range -9 to 22 dBm, or default`)**. Replies `OK - tx power=<n> dBm` |
 | `get dutycycle`, `set dutycycle <pct>` | `> 10.0%`. 10-100. `OK - <pct>%` |
 | `get af`, `set af <0-9>` | Raw airtime factor. Default 9 (10% duty cycle) |
-| `get int.thresh`, `set int.thresh <n>` | Interference threshold. `Error: not supported on companion` there |
+| `get int.thresh`, `set int.thresh <n>` | Interference threshold: dB above the noise floor, 0 (default) is off. While the channel reads louder than that, packets wait. **(EM: the noise floor follows noise that stays, so the node sends again, after some minutes at the default `probe.interval`)** With a threshold of 3 dB or less, or noise far above the floor, the node can stay silent for as long as the noise lasts. `Error: not supported on companion` there |
 | `get multi.acks`, `set multi.acks <0\|1>` | Extra ACK sends |
 | `get path.hash.mode`, `set path.hash.mode <0\|1\|2>` | Path hash size mode. Default 1 |
 | `get radio.rxgain`, `set radio.rxgain <on\|off\|0\|1>` | RX gain boost, applied live. `Error: unsupported` where the radio has none |
