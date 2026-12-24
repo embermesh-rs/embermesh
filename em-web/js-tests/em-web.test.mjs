@@ -182,7 +182,7 @@ test("boards: every board has a page", () => {
     assert.ok(p.title && p.maker, b.name);
     assert.equal(typeof p.aliases, "string");
     assert.equal(typeof p.otafixTested, "boolean");
-    assert.equal(p.gdfuTested, false, b.name);
+    assert.equal(p.gdfuTested, b.name === "xiao-nrf52840", b.name);
     for (const k of ["check", "antenna", "connect", "downloadMode"]) {
       assert.ok(p[k] === null || typeof p[k] === "string", `${b.name} ${k}`);
     }
