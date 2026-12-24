@@ -18,7 +18,7 @@ use crate::prefs::NodePrefs;
 use crate::role::RoleKind;
 use crate::role::Sys;
 use crate::roles::radio_glue::{apply_cad_prefs, dc_state, format_lbt_stats};
-use crate::roles::server::gather_stats;
+use crate::roles::server::{gather_stats, set_permissions};
 use crate::tx_guard::TxGate;
 use crate::uplink::addon::UplinkHook;
 
@@ -29,8 +29,8 @@ pub(super) struct Host<'a, 'e, R: Radio, A> {
     pub(super) sys: &'a mut Sys<'e>,
     pub(super) uptime_secs: u32,
     usb_power: Option<bool>,
-    /// The command came from a remote admin (non-zero sender timestamp).
-    remote: bool,
+    /// The remote admin's own timestamp; 0 for the local console.
+    sender_ts: u32,
 }
 
 impl<'a, 'e, R: Radio, A: UplinkHook> Host<'a, 'e, R, A> {
@@ -48,7 +48,7 @@ impl<'a, 'e, R: Radio, A: UplinkHook> Host<'a, 'e, R, A> {
             sys,
             uptime_secs,
             usb_power,
-            remote: sender_ts != 0,
+            sender_ts,
         }
     }
 
@@ -111,8 +111,8 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
         ) {
             let now_ms = self.sys.env.ms.millis();
             let h = self.zc.inner_mut();
-            h.anchor.set(secs, now_ms);
-            if !self.remote {
+            h.anchor.set_by_command(secs, self.sender_ts, now_ms);
+            if self.sender_ts == 0 {
                 // An earlier time is slewed to: what is signed never goes back with it.
                 h.sign_anchor.set_slewed(secs, now_ms, secs < before);
             }
@@ -290,10 +290,11 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     /// Refuses a key that is not a curve point (`ClientAcl::apply_permissions`). The CLI adds
     /// [`SaveMask::ACL`](crate::effects::SaveMask::ACL) to its effects.
     fn apply_permissions(&mut self, pubkey: &[u8], perms: u8) -> bool {
-        self.zc
-            .inner_mut()
-            .acl
-            .apply_permissions(self.mesh.self_id(), pubkey, perms)
+        let (rtc_now, now_ms) = (self.sys.env.rtc.now(), self.sys.env.ms.millis());
+        let h = self.zc.inner_mut();
+        let trusted = h.anchor.trusted_peek(rtc_now, now_ms);
+        let me = self.mesh.self_id();
+        set_permissions(&mut h.acl, me, pubkey, perms, self.sender_ts, trusted)
     }
     fn for_each_acl(&self, f: &mut dyn FnMut(u8, &[u8; 32])) {
         for c in self.inner().acl.iter() {

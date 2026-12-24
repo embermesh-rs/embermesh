@@ -564,6 +564,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
                 s,
                 now,
                 sys,
+                &mut h.uplink,
                 &mut h.anchor,
                 &mut h.sign_anchor,
                 &mut h.timesync,
@@ -898,7 +899,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
     /// The admin floor follows `target`, the true time; what the uplink signs follows `shown`.
     fn trust_clock_slewing(&mut self, shown: u32, target: u32, now_ms: u32) {
         let h = self.zc.inner_mut();
-        h.anchor.set(target, now_ms);
+        h.anchor.set_restored(target, now_ms);
         // The uplink signs with it only up to two years after the build.
         if below_sign_ceiling(shown, h.timesync.build_epoch()) {
             h.sign_anchor.set(shown, now_ms);

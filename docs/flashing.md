@@ -1279,13 +1279,20 @@ is in the slot and you allow it.
   It only shows them: nothing can be opened, copied or deleted there. The names are the short ones
   (8 characters, a dot and 3), as the device uses them: a file that shows as `UTILIT~1.LUA` has a name
   that is too long. Hidden entries are marked, and only the first 200 entries of a folder are shown.
-- **Card almost full:** the device warns at 80% full and deletes its oldest message history (in
-  1 MiB pieces) at 90%.
+- **Card almost full:** the device warns at 80% full. When less than 64 MiB is free (on a card under
+  640 MiB: less than 10%), it deletes its oldest message history, in 1 MiB pieces. It does this only
+  when that frees enough: if your own files fill the card, the history stays.
+- **Card full:** if something still does not fit, the oldest piece of the history makes room for it. If
+  there is none left to delete, the screen says "Card full" once and the card stays in use. New messages
+  show on the screen but may not be saved. Delete files from the card on a computer, or use a larger
+  card.
 
 **Backups.** Storage screen, "Back up now" (the node key is included only if you switch "Include
 node key" on). The device shows an 8-word passphrase once and asks for words 3 and 7; it is not
 stored anywhere, so write it down. The backup is `BACKUPS/BACKUPnn.AGE` at the card root, an
-[age](https://age-encryption.org) file. On a computer, with the card in a reader:
+[age](https://age-encryption.org) file. If it does not fit on the card, the screen says "Backup failed"
+and "Card full. Nothing was saved."; history is not deleted to make room for a backup. On a computer,
+with the card in a reader:
 
 ```sh
 age -d -o backup.jsonl BACKUP01.AGE     # or: rage -d -o backup.jsonl BACKUP01.AGE
