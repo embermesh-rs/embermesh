@@ -284,12 +284,14 @@ mod hw {
     /// The WiFi driver's buffers for the hotspot: one upload at a time over a 4 KiB TCP window
     /// needs far fewer than the defaults (10 static receive buffers of about 1.6 KB each, up to
     /// 32 dynamic ones). The OTA mode's memory all comes from the heap that BLE uses otherwise
-    /// (the companion's is the tightest: 80 KiB in all).
+    /// (tightest on a companion without `companion-wifi`: 64 KiB in all, about 16 KB of it free
+    /// with the hotspot up). So the dynamic receive buffers stay under that together: 8 of about
+    /// 1.6 KB, and an upload in flight fills 6 (two 4 KiB windows).
     #[cfg(feature = "ota-ap")]
     fn controller_config() -> ControllerConfig {
         ControllerConfig::default()
             .with_static_rx_buf_num(6)
-            .with_dynamic_rx_buf_num(12)
+            .with_dynamic_rx_buf_num(8)
             .with_dynamic_tx_buf_num(12)
             .with_rx_ba_win(6)
     }

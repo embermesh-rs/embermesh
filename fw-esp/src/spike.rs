@@ -150,7 +150,7 @@ pub fn heap_log(event: &str) {
 // --- RAM --------------------------------------------------------------------------------------
 
 /// The companion's internal heap on top of the 64 KiB reclaimed from the bootloader (the plain
-/// companion has 16 KiB with `ota`). The role is on the PSRAM heap (see `__firmware!`), which pays
+/// companion has none with `ota`). The role is on the PSRAM heap (see `__firmware!`), which pays
 /// for it. Internal allocations then are the radios' and the network thread's: the BLE controller
 /// (about 36 KB), the WiFi driver with its buffers ([`wifi_config`]) and the thread's stack;
 /// MbedTLS and the sessions go to the PSRAM.

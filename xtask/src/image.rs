@@ -219,6 +219,56 @@ pub fn ram_short(free: u32, min_free: u32) -> bool {
     min_free > 0 && free < min_free
 }
 
+/// Whether an image's main stack of `stack` bytes is what the table wants (`want` bytes,
+/// [`Image::stack_kib`]). On the ESP32-S3 the stack is what the statics leave, so `want` is the
+/// minimum. On the nRF chips it is a fixed block and must be `want`: the nRF54L15 tools clear the
+/// boot marker, which sits right below it, by address (`backup::nrf54`).
+pub fn stack_ok(chip: Chip, stack: u32, want: u32) -> bool {
+    match chip {
+        Chip::Esp32s3 => stack >= want,
+        Chip::Nrf52840 | Chip::Nrf54l15 => stack == want,
+    }
+}
+
+/// Prints an image's main stack, `stack` bytes, and checks it with [`stack_ok`].
+///
+/// # Errors
+///
+/// The stack has the wrong size, or is `None`: the ELF does not say how large it is.
+fn check_stack(img: &Image, dev: bool, stack: Option<u32>) -> Result<()> {
+    let stem = img.stem(dev);
+    let stack = stack.ok_or_else(|| {
+        Error::from(format!(
+            "FAIL: {stem}: the ELF does not show the main stack's size"
+        ))
+    })?;
+    let want = img.stack_kib(dev) * KIB;
+    println!("    main stack: {stack} bytes ({} KiB)", kib(stack));
+    if stack_ok(img.chip, stack, want) {
+        return Ok(());
+    }
+    Err(Error::from(match img.chip {
+        Chip::Esp32s3 => format!(
+            "FAIL: {stem}: the main stack is {stack} bytes, under the {want} it needs; the statics \
+             (the heap sizes of `firmware!` in fw-esp/src/lib.rs among them) take too much RAM"
+        ),
+        Chip::Nrf52840 | Chip::Nrf54l15 => format!(
+            "FAIL: {stem}: the main stack is {stack} bytes, not the {want} of xtask/src/table.rs; \
+             keep fw-nrf/build.rs and the table equal"
+        ),
+    }))
+}
+
+/// [`check_stack`] on the ELF of an ESP32-S3 image: esp-hal's linker script gives the rest of the
+/// RAM after the statics to the section `.stack`, `_stack_end_cpu0` to `_stack_start_cpu0`.
+fn check_esp_stack(img: &Image, elf: &[u8]) -> Result<()> {
+    check_stack(
+        img,
+        false,
+        elf::section(elf, ".stack").map(|(_, size)| size),
+    )
+}
+
 /// Cargo features of one build, in the order they are passed.
 pub fn features(img: &Image, dev: bool, verbose: bool) -> Vec<&'static str> {
     let mut f = vec![img.chip.feature()];
@@ -430,6 +480,10 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
             warned = true;
         }
     }
+    let stack = elf::nm_symbol(&nm_out, "_stack_start")
+        .zip(elf::nm_symbol(&nm_out, "_stack_end"))
+        .map(|(start, end)| start.saturating_sub(end));
+    check_stack(img, dev, stack)?;
 
     std::fs::create_dir_all(&tools.out)?;
     let out = |ext: &str| tools.out.join(format!("{stem}.{ext}"));
@@ -883,9 +937,9 @@ fn esp_features(img: &Image, opts: &Options) -> Vec<&'static str> {
     feats
 }
 
-/// Builds one ESP32-S3 image: cargo in `fw-esp`, then `espflash save-image` for the app image
-/// (size gate) and the merged image. The ELF load range and RAM gates of the nRF images do not
-/// apply: the heap is sized in the firmware and logged at boot.
+/// Builds one ESP32-S3 image: cargo in `fw-esp`, the main stack gate, then `espflash save-image`
+/// for the app image (size gate) and the merged image. The ELF load range and free RAM gates of
+/// the nRF images do not apply: the heap is sized in the firmware and logged at boot.
 pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built> {
     let chip = img.chip;
     let mut stem = img.stem(false);
@@ -944,13 +998,15 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
     if !elf_path.is_file() {
         return Err(Error::from(format!("{} was not built", elf_path.display())));
     }
-    if elf_has_fault_test(&std::fs::read(&elf_path)?) {
+    let elf_bytes = std::fs::read(&elf_path)?;
+    if elf_has_fault_test(&elf_bytes) {
         return Err(Error::from(format!(
             "FAIL: {} contains the string \"fault test\": a bench-only image (feature \
              fault-test makes every boot panic); no files were produced",
             elf_path.display()
         )));
     }
+    check_esp_stack(img, &elf_bytes)?;
     let csv = partition_csv(&tools.fw, img.board)?;
     let size =
         crate::backup::esp32s3::espflash::flash_size_arg(crate::backup::layout::layout(img.board))?;
@@ -1089,6 +1145,59 @@ mod tests {
         assert!(ram_short(15 * KIB, 16 * KIB));
         assert!(!ram_short(16 * KIB, 16 * KIB));
         assert!(!ram_short(0, 0));
+    }
+
+    #[test]
+    fn an_esp_image_with_too_little_main_stack_fails() {
+        let check = |board, role, stack: u32| {
+            let elf = elf::with_sections(&[
+                (".bss", 0x3FC9_DA40, 0x36CCE),
+                (".stack", 0x3FCD_B700 - stack, stack),
+            ]);
+            check_esp_stack(table::find(board, role).unwrap(), &elf).map_err(|e| e.to_string())
+        };
+        for board in [
+            Board::HeltecV3,
+            Board::HeltecV4,
+            Board::LilygoTbeamSupreme,
+            Board::XiaoEsp32s3,
+        ] {
+            check(board, Role::Companion, 40 * KIB).unwrap();
+            let e = check(board, Role::Companion, 40 * KIB - 4).unwrap_err();
+            assert!(e.contains("FAIL") && e.contains("40956"), "{e}");
+        }
+        // The Heltec V3 companion as it was, with 16 KiB more heap.
+        assert!(check(Board::HeltecV3, Role::Companion, 28_656).is_err());
+        // The smallest stack of the other roles, and just below their limit.
+        check(Board::LilygoTbeam1w, Role::RoomServerUplink, 35_776).unwrap();
+        check(Board::HeltecV3, Role::Observer, 32 * KIB).unwrap();
+        assert!(check(Board::HeltecV3, Role::Observer, 32 * KIB - 4).is_err());
+    }
+
+    #[test]
+    fn an_elf_that_does_not_show_its_stack_fails() {
+        let v3 = table::find(Board::HeltecV3, Role::Companion).unwrap();
+        let elf = elf::with_sections(&[(".bss", 0x3FC9_DA40, 4)]);
+        for e in [elf.as_slice(), b""] {
+            let e = check_esp_stack(v3, e).unwrap_err().to_string();
+            assert!(e.contains("does not show"), "{e}");
+        }
+        let xiao = table::find(Board::Xiao, Role::Companion).unwrap();
+        assert!(check_stack(xiao, false, None).is_err());
+    }
+
+    #[test]
+    fn an_nrf_main_stack_must_be_the_table_s() {
+        let check = |board, role, dev, stack| {
+            check_stack(table::find(board, role).unwrap(), dev, Some(stack)).is_ok()
+        };
+        assert!(check(Board::Xiao, Role::Companion, false, 32 * KIB));
+        assert!(!check(Board::Xiao, Role::Companion, false, 24 * KIB));
+        assert!(!check(Board::Xiao, Role::Companion, false, 33 * KIB));
+        assert!(check(Board::Xiao, Role::Repeater, false, 24 * KIB));
+        assert!(check(Board::Xiao54, Role::Companion, false, 27 * KIB));
+        assert!(check(Board::Xiao54, Role::Companion, true, 25 * KIB));
+        assert!(!check(Board::Xiao54, Role::Companion, true, 27 * KIB));
     }
 
     fn feats(board: Board, role: Role, dev: bool, verbose: bool) -> String {

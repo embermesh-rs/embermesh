@@ -2726,6 +2726,29 @@ impl Image {
         self.chip == Chip::Nrf54l15 && !self.shipped
     }
 
+    /// The main stack (KiB) of the release or the `-dev` image; a build with another size fails
+    /// (`image::stack_ok`).
+    ///
+    /// On the ESP32-S3 the stack is what the statics leave, so this is the least it may be. All
+    /// mesh work runs on it, interrupts included. A companion takes 28 to 30 KB (checking and
+    /// saving the heard adverts) and an interrupt up to 4 KB more; the other roles stay under
+    /// 26 KB with one, and the smallest of their stacks is 35.7 KB (an uplink image).
+    ///
+    /// On the nRF chips it is the exact size of the block `fw-nrf/build.rs` reserves. The deepest
+    /// path of a companion takes 23.5 KB (nRF54L15) to 24.9 KB (nRF52840), and the radio's
+    /// interrupt 3 to 3.6 KB more; the other roles stay under 18 KB with one. The nRF54L15 has no
+    /// RAM for 32 KiB, and the `-dev` companion, which also holds the RTT buffer, none for 27 KiB.
+    pub const fn stack_kib(&self, dev: bool) -> u32 {
+        match (self.chip, self.role) {
+            (Chip::Esp32s3, Role::Companion) => 40,
+            (Chip::Esp32s3, _) => 32,
+            (Chip::Nrf52840, Role::Companion) => 32,
+            (Chip::Nrf54l15, Role::Companion) if dev => 25,
+            (Chip::Nrf54l15, Role::Companion) => 27,
+            (Chip::Nrf52840 | Chip::Nrf54l15, _) => 24,
+        }
+    }
+
     /// Output file stem for the release or the `-dev` variant.
     pub fn stem(&self, dev: bool) -> String {
         if dev || self.dev_only() {
@@ -3636,6 +3659,23 @@ mod tests {
             };
             assert_eq!(i.target_kib, target, "{} target", i.bin);
             assert_eq!(i.role.min_free_kib(), min_free, "{} free RAM", i.bin);
+        }
+    }
+
+    /// Every image's main stack. `fw-nrf/build.rs` holds the nRF sizes a second time; a build
+    /// compares the two.
+    #[test]
+    fn main_stacks_per_image() {
+        for i in IMAGES {
+            let (release, dev) = match (i.chip, i.role) {
+                (Chip::Esp32s3, Role::Companion) => (40, 40),
+                (Chip::Esp32s3, _) => (32, 32),
+                (Chip::Nrf52840, Role::Companion) => (32, 32),
+                (Chip::Nrf54l15, Role::Companion) => (27, 25),
+                _ => (24, 24),
+            };
+            assert_eq!(i.stack_kib(false), release, "{}", i.bin);
+            assert_eq!(i.stack_kib(true), dev, "{}-dev", i.bin);
         }
     }
 
