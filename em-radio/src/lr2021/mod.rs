@@ -823,6 +823,11 @@ where
         matches!(e, Error::InvalidConfig(_))
     }
 
+    async fn reset(&mut self) -> Result<(), Self::Error> {
+        self.mode = Mode::Unknown;
+        self.reset_pulse().await
+    }
+
     /// Reset pulse (a GPIO, not a bus write), then GetVersion only. Fails
     /// with [`Error::NotFound`] unless the answer window reports CMD_DATA
     /// and a defined, awake chip mode. Any firmware version is accepted

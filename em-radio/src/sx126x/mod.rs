@@ -1171,6 +1171,14 @@ where
         }
     }
 
+    async fn reset(&mut self) -> Result<(), Self::Error> {
+        self.mode = Mode::Unknown;
+        self.dc_args = None;
+        self.reset_pulse().await?;
+        // The chip may have been sending until now.
+        self.set_rf_path(RfPath::Off)
+    }
+
     /// Reset pulse (a GPIO, not a bus write), then GetStatus and the version
     /// string register only. Fails with [`Error::NotFound`] unless the string
     /// names an SX126x and the status reports a defined chip mode.
@@ -1301,6 +1309,9 @@ where
         self.cfg = None;
         self.set_rf_path(RfPath::Off)?;
         self.standby_rc().await?;
+        // `init` has set the type already: other than LoRa, the chip was reset since. On the SX1261
+        // only this shows it, as OCP has the reset value there.
+        self.verify_packet_type().await?;
         self.command(SET_PACKET_TYPE, &[PACKET_TYPE_LORA]).await?;
         self.calibrate_image(cfg.freq_hz).await?;
         self.command(
@@ -1322,8 +1333,8 @@ where
         // DS §15.4: with standard IQ, bit 2 of 0x0736 must be set.
         self.update_register(REG_IQ_POLARITY, 0, 0x04).await?;
         // Every write succeeds on a silent bus and on a reset chip too: only a readback tells. OCP
-        // shows a reset since `init`, and has to be read before SetPaConfig, which sets it. The
-        // packet type shows one since the top of this function.
+        // has to be read before SetPaConfig, which sets it. The packet type shows a reset since the
+        // top of this function.
         self.verify_ocp(info.kind).await?;
         self.apply_pa(info.kind, cfg.tx_power_dbm, false).await?;
         self.write_rx_gain().await?;

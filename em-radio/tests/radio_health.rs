@@ -58,6 +58,7 @@ const IRQ_TX_DONE: u16 = 1;
 const IRQ_RX_DONE: u16 = 1 << 1;
 const IRQ_HEADER_VALID: u16 = 1 << 4;
 const IRQ_CAD_DONE: u16 = 1 << 7;
+const IRQ_CAD_DETECTED: u16 = 1 << 8;
 
 /// Transactions within one millisecond of the clock that mean the service spins without end.
 const SPIN: u32 = 5_000;
@@ -95,6 +96,8 @@ struct Chip {
     /// SetTx on a chip that was set up in full, and on any other.
     transmits: u32,
     foreign: u32,
+    /// The next CADs hear a signal.
+    busy: bool,
     /// CADs that may end in TX.
     lbt_cads: u32,
     /// The count of transactions at the last SetTx.
@@ -283,11 +286,16 @@ impl Chip {
             }
             SET_CAD => {
                 self.raise(IRQ_CAD_DONE);
+                if self.busy {
+                    self.raise(IRQ_CAD_DETECTED);
+                }
                 // The exit into TX, which a reset forgets.
                 if self.set.get(&SET_CAD_PARAMS).is_some_and(|a| a[3] == 0x10) {
                     self.lbt_cads += 1;
-                    self.low_power = Some(Instant::now().as_millis());
-                    self.mode = 6;
+                    if !self.busy {
+                        self.low_power = Some(Instant::now().as_millis());
+                        self.mode = 6;
+                    }
                 }
             }
             SET_TX => {
@@ -711,38 +719,47 @@ async fn send(port: &mut RadioPort, lbt: bool, ms: u32) -> bool {
     sent
 }
 
-/// The transactions of a transmit on a sound chip, up to and including SetTx and in all.
-fn transmit_steps(duty_cycle: bool, lbt: bool) -> (u32, u32) {
+/// The transactions of a transmit on a sound chip: up to and including SetTx, and in all. A busy
+/// channel has no SetTx, which then counts as later than all.
+fn transmit_steps(duty_cycle: bool, lbt: bool, busy: bool) -> (u32, u32) {
     let (chip, service, mut port) = rig(duty_cycle, 0);
     drive(service, async {
         live(&mut port, 2, |_| false).await;
         let before = chip.borrow().transactions;
+        chip.borrow_mut().busy = busy;
         start(&mut port, lbt);
         for _ in 0..50 {
             yield_now().await;
         }
         let c = chip.borrow();
-        assert_eq!((c.transmits, c.foreign, c.lbt_cads), (1, 0, lbt.into()));
-        (c.tx_at - before, c.transactions - before)
+        let transmits = u32::from(!busy);
+        let seen = (c.transmits, c.foreign, c.lbt_cads);
+        assert_eq!(seen, (transmits, 0, lbt.into()));
+        let set_tx = if busy { u32::MAX } else { c.tx_at - before };
+        (set_tx, c.transactions - before)
     })
 }
 
-/// A dip at any point of a transmit, with and without its CAD. Nothing is reported as sent by a chip
-/// that was reset before, the restart follows at once wherever the dip came before SetTx, and only a
-/// dip right between the last check and SetTx has a reset chip told to send.
+/// A dip at any point of a transmit: with a clear CAD, a busy one and none. Nothing is reported as
+/// sent by a chip that was reset before, the chip is restarted once, and only a dip right between the
+/// last check and SetTx has a reset chip told to send.
 #[test]
 fn a_dip_at_any_point_of_a_transmit_is_found_and_sends_nothing() {
     let _c = clock();
     for duty_cycle in [false, true] {
-        for lbt in [true, false] {
-            let (set_tx, steps) = transmit_steps(duty_cycle, lbt);
+        for (lbt, busy) in [(true, false), (true, true), (false, false)] {
+            let (set_tx, steps) = transmit_steps(duty_cycle, lbt, busy);
             for at in 0..steps {
-                let what = format!("duty cycle {duty_cycle}, LBT {lbt}, {at} of {set_tx}/{steps}");
+                let what = format!(
+                    "duty cycle {duty_cycle}, LBT {lbt}, busy {busy}, {at} of {set_tx}/{steps}"
+                );
                 let (chip, service, mut port) = rig(duty_cycle, 15);
                 drive(service, async {
                     live(&mut port, 2, |_| false).await;
+                    chip.borrow_mut().busy = busy;
                     chip.borrow_mut().dip_in = Some(at);
                     let sent = send(&mut port, lbt, 1_000).await;
+                    chip.borrow_mut().busy = false;
                     {
                         let c = chip.borrow();
                         assert!(c.dip_in.is_none(), "{what}");
@@ -768,7 +785,7 @@ fn a_dip_at_any_point_of_a_transmit_is_found_and_sends_nothing() {
 fn a_bus_that_sticks_during_a_transmit_starts_no_other() {
     let _c = clock();
     for duty_cycle in [false, true] {
-        let (set_tx, steps) = transmit_steps(duty_cycle, true);
+        let (set_tx, steps) = transmit_steps(duty_cycle, true, false);
         for byte in 0..=0xFF {
             for at in 0..steps {
                 let what = format!("duty cycle {duty_cycle}, {byte:#04x} from {at} of {set_tx}");
@@ -800,7 +817,7 @@ fn a_bus_that_sticks_during_a_transmit_starts_no_other() {
 fn a_chip_that_goes_deaf_during_a_transmit_is_reset() {
     let _c = clock();
     for duty_cycle in [false, true] {
-        let (_, steps) = transmit_steps(duty_cycle, true);
+        let (_, steps) = transmit_steps(duty_cycle, true, false);
         for byte in [0x00, 0xFF, 0x22, 0x80] {
             for (dio1, limit) in [(None, 1), (Some(false), 201)] {
                 let mut longest = 0;
@@ -821,6 +838,42 @@ fn a_chip_that_goes_deaf_during_a_transmit_is_reset() {
                 assert!(longest <= limit, "{byte:#04x}, {dio1:?}: {longest} ms");
             }
         }
+    }
+}
+
+/// The same soon after another restart, when the next bring-up waits: the reset does not.
+#[test]
+fn a_chip_that_goes_deaf_again_is_reset_before_the_pause() {
+    let _c = clock();
+    for duty_cycle in [false, true] {
+        let (_, steps) = transmit_steps(duty_cycle, true, false);
+        let mut waited = false;
+        for at in 0..steps {
+            let (chip, service, mut port) = rig(duty_cycle, 15);
+            drive(service, async {
+                live(&mut port, 1, |_| false).await;
+                chip.borrow_mut().reset();
+                assert!(live(&mut port, 45, restarted).await);
+                assert!(live(&mut port, 2, RadioPort::is_in_recv_mode).await);
+                live(&mut port, 1, |_| false).await;
+                let restarts = port.control().restarts().0;
+                assert_eq!(restarts, 1);
+                chip.borrow_mut().stick_in = Some((at, 0xFF, None, true));
+                start(&mut port, true);
+                for _ in 0..200 {
+                    MockDriver::get().advance(Duration::from_millis(1));
+                    for _ in 0..4 {
+                        yield_now().await;
+                    }
+                }
+                let c = chip.borrow();
+                assert!(c.low_power.is_none(), "from {at}");
+                assert!(c.longest_low_power <= 1, "from {at}");
+                // The chip is off the air although its bring-up is still to come.
+                waited |= c.lbt_cads > 0 && port.control().restarts().0 == restarts;
+            });
+        }
+        assert!(waited);
     }
 }
 

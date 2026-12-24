@@ -33,6 +33,12 @@ pub trait LoRaChip {
     /// sent before this returns `Ok`.
     async fn probe(&mut self) -> Result<ChipInfo, Self::Error>;
 
+    /// Pulse the chip's reset line, which ends whatever it does even if it takes no command. The
+    /// chip needs [`probe`](Self::probe) and [`init`](Self::init) afterwards. Default: nothing.
+    async fn reset(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// One-time chip setup for the board wiring: TCXO, RF switch, regulator,
     /// IRQ routing. Requires a successful probe. Leaves the chip in standby.
     async fn init(&mut self, hw: &LoraHwCaps) -> Result<(), Self::Error>;

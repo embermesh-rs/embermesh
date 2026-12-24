@@ -433,7 +433,7 @@ impl<C: LoRaChip> RadioService<C> {
     async fn step(&mut self) {
         let shared = self.shared;
         if let Some(fault) = self.fault.take() {
-            self.restart(fault);
+            self.restart(fault).await;
         }
         if self.rx_armed {
             let watchdog = (shared.dc_active.load(Ordering::Acquire) || self.dc_resume)
@@ -588,9 +588,9 @@ impl<C: LoRaChip> RadioService<C> {
         log::warn!("radio chip: {}, restarting it", fault.label());
     }
 
-    /// Takes an unusable chip off the air and has it reset and configured again: at once, or after
-    /// a pause if the last restart did not help for long.
-    fn restart(&mut self, fault: RadioFault) {
+    /// Takes an unusable chip off the air with a reset, and has it brought up and configured again:
+    /// at once, or after a pause if the last restart did not help for long.
+    async fn restart(&mut self, fault: RadioFault) {
         let s = self.shared;
         let now = Instant::now();
         let relapse = self
@@ -608,6 +608,8 @@ impl<C: LoRaChip> RadioService<C> {
         self.condemn(fault);
         self.leave_rx();
         self.stage = Stage::Initialised;
+        // Before the pause: a chip that takes no command may be sending.
+        let _ = self.chip.reset().await;
         self.bursts = 0;
         self.burst_until = None;
         self.retry_at = Some(now + Duration::from_millis(pause));
@@ -669,7 +671,6 @@ impl<C: LoRaChip> RadioService<C> {
             }
         };
         self.misses.irq = 0;
-        self.gate.on_irq(irq, now_ms());
         let now = now_ms();
         self.gate.on_irq(irq, now);
         // Every end of a reception, good or bad, before the frame reaches the RX queue. A header
@@ -1602,8 +1603,10 @@ impl<C: LoRaChip> RadioService<C> {
                     .lock(|c| c.borrow_mut().probe_supported = false);
                 self.enter_rx().await;
             }
-            Err(_) => {
-                if missed(&mut self.misses.cad) {
+            Err(e) => {
+                if C::error_health(&e) == ChipHealth::Reset {
+                    self.fault = Some(RadioFault::ChipReset);
+                } else if missed(&mut self.misses.cad) {
                     self.fault = Some(RadioFault::Cad);
                 }
                 self.enter_rx().await;

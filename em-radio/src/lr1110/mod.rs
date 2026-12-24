@@ -789,6 +789,10 @@ where
         matches!(e, Error::InvalidConfig(_))
     }
 
+    async fn reset(&mut self) -> Result<(), Self::Error> {
+        self.reset_pulse().await
+    }
+
     /// Reset pulse (a GPIO, not a bus write), then GetVersion twice and
     /// GetStatus, reads only. Up to three such cycles, 10 ms apart, while
     /// nothing answers; a bootloader or another chip type ends it at once. [`Error::NotFound`] unless the answer reports

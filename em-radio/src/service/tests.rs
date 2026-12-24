@@ -57,6 +57,8 @@ enum FakeErr {
     Bus,
     /// The configuration itself was refused.
     Refused,
+    /// The chip was reset.
+    Reset,
 }
 
 #[derive(Debug)]
@@ -265,6 +267,13 @@ impl LoRaChip for Fake {
     }
     fn is_config_refused(e: &FakeErr) -> bool {
         *e == FakeErr::Refused
+    }
+    fn error_health(e: &FakeErr) -> ChipHealth {
+        if *e == FakeErr::Reset {
+            ChipHealth::Reset
+        } else {
+            ChipHealth::Good
+        }
     }
     async fn start_rx_continuous(&mut self) -> Result<(), FakeErr> {
         let mut st = self.st();
@@ -4678,6 +4687,21 @@ fn three_failed_probes_in_a_row_restart_the_chip() {
             live(&fake, &mut port, 60).await;
             assert_eq!(port.control().restarts(), (1, RadioFault::Cad));
             assert!(port.control().in_force());
+        });
+    });
+}
+
+#[test]
+fn one_probe_that_finds_the_chip_reset_restarts_it() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            live(&fake, &mut port, 20).await;
+            fake.st().probe.push_back(Err(FakeErr::Reset));
+            live(&fake, &mut port, 40).await;
+            assert!(fake.st().probe.is_empty());
+            assert_eq!(port.control().restarts(), (1, RadioFault::ChipReset));
+            assert!(port.control().in_force() && port.is_in_recv_mode());
         });
     });
 }

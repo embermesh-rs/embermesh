@@ -2783,6 +2783,45 @@ fn nothing_is_sent_over_a_bus_stuck_at_any_byte() {
     }
 }
 
+/// Its OCP is the same after a reset, so only the packet type can tell, before `configure` sets it.
+#[test]
+fn a_reset_sx1261_fails_the_next_configuration() {
+    let f = Fake::sx1262();
+    let mut d = dut_for(&f, LoraChipKind::Sx1261);
+    let hw = LoraHwCaps {
+        chip: LoraChipKind::Sx1261,
+        max_power_dbm: 14,
+        ..HW
+    };
+    let cfg = ModemConfig {
+        tx_power_dbm: 14,
+        ..modem()
+    };
+    block_on(async {
+        d.probe().await.unwrap();
+        d.init(&hw).await.unwrap();
+        d.configure(&cfg).await.unwrap();
+        cold_reset(&f);
+        assert_eq!(f.borrow().reg(REG_OCP), OCP_SX1261);
+        let e = d.configure(&cfg).await.unwrap_err();
+        assert_eq!(e, Error::SettingsLost(PACKET_TYPE_GFSK));
+        assert_eq!(d.config(), None);
+    });
+}
+
+#[test]
+fn reset_pulses_the_line_then_turns_the_rf_path_off_without_spi() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_tx(&[1])).unwrap();
+    f.borrow_mut().log.clear();
+    f.borrow_mut().reset_log.clear();
+    block_on(d.reset()).unwrap();
+    assert_eq!(f.borrow().reset_log, [false, true]);
+    assert!(f.borrow().log.is_empty());
+    assert_eq!(d.mode(), Mode::Unknown);
+}
+
 /// `init` sets OCP before anything else, so that a reset in the middle of it shows afterwards.
 #[test]
 fn a_reset_during_init_fails_the_configuration() {
@@ -2794,6 +2833,8 @@ fn a_reset_during_init_fails_the_configuration() {
     let at = |op| ops.iter().position(|o| *o == op).unwrap();
     assert!(at(WRITE_REGISTER) < at(SET_REGULATOR_MODE));
     cold_reset(&f);
+    // The rest of `init` set the type after the reset, so that only OCP can tell.
+    f.borrow_mut().packet_type = PACKET_TYPE_LORA;
     assert_eq!(
         block_on(d.configure(&modem())),
         Err(Error::SettingsLost(0x18))
