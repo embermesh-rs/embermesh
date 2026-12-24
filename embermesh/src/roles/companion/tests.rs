@@ -2317,6 +2317,128 @@ fn tcp_refuses_factory_reset() {
     assert!(fx.factory_reset);
 }
 
+/// Over TCP the app's CLI cannot power the node off or put it in its flashing mode; `reboot` and
+/// `start ota` still run, and over a trusted link so do the three commands.
+#[test]
+fn tcp_refuses_dfu_and_power_off_only() {
+    use crate::link::LinkTrust::{Trusted, Untrusted};
+    let mut n = wifi_node(48);
+    let mut run = |trust, line: &str| {
+        n.rig.link.trust = trust;
+        n.drain();
+        assert!(n.rig.link.push_rx(&[b"\x42", line.as_bytes()].concat()));
+        let fx = n.step();
+        let r = n.drain();
+        assert_eq!((r.len(), r[0][0]), (1, RESP_CODE_CLI_REPLY), "{line}");
+        let text = std::string::String::from_utf8(r[0][1..].to_vec()).expect("text");
+        (fx.reboot, fx.power_off, text)
+    };
+    let refused = "Err - not available over WiFi, use USB or Bluetooth";
+    for (line, reply) in [
+        ("start dfu", "OK - rebooting to UF2 DFU"),
+        ("poweroff", "OK - powering off"),
+        ("shutdown", "OK - powering off"),
+        // Anything after the word is ignored, as in ZephCore.
+        ("shutdown now", "OK - powering off"),
+    ] {
+        for (tag, spaces) in [("", ""), ("ab|", ""), ("ab|", "  ")] {
+            let l = std::format!("{spaces}{tag}{line}");
+            assert_eq!(
+                run(Untrusted, &l),
+                (None, false, std::format!("{tag}{refused}")),
+                "{l}"
+            );
+            let (reboot, power_off, text) = run(Trusted, &l);
+            assert_eq!(text, std::format!("{tag}{reply}"), "{l}");
+            assert_eq!(power_off, line != "start dfu", "{l}");
+            assert_eq!(reboot.is_some(), line == "start dfu", "{l}");
+        }
+        // Commands are case-sensitive: in capitals they are no commands, over any link.
+        for l in [
+            line.to_uppercase(),
+            std::format!("ab|{}", line.to_uppercase()),
+        ] {
+            for trust in [Untrusted, Trusted] {
+                let (reboot, power_off, text) = run(trust, &l);
+                assert_eq!((reboot, power_off), (None, false), "{l}");
+                assert!(text.ends_with("Unknown command"), "{l}: {text}");
+            }
+        }
+    }
+    let (reboot, _, text) = run(Untrusted, "reboot");
+    assert_eq!(reboot, Some(crate::effects::RebootKind::Normal));
+    assert_eq!(text, "OK - rebooting");
+    assert_eq!(run(Untrusted, "start ota"), run(Trusted, "start ota"));
+}
+
+/// The same for a message to the v-contact that came over TCP. A phone keyboard's capital first
+/// letter does not get around it.
+#[test]
+fn tcp_refuses_dfu_and_power_off_through_the_v_contact() {
+    use crate::link::LinkTrust::{Trusted, Untrusted};
+    let mut build = cfg();
+    build.cli_caps.companion_wifi = true;
+    let mut n = Node::boot_with(49, vc_store(), 0, &build).0;
+    n.rig.link.connect();
+    n.step();
+    vc_session(&mut n);
+    let lines = [
+        "start dfu",
+        "Start dfu",
+        "poweroff",
+        "Poweroff",
+        "Shutdown",
+        "ab|shutdown",
+    ];
+    for (i, line) in lines.into_iter().enumerate() {
+        let ts = T0_RTC + 5 + 2 * i as u32;
+        n.rig.link.trust = Untrusted;
+        let f = vc_chat(&n, 0, ts, line.as_bytes());
+        assert!(n.rig.link.push_rx(&f));
+        let fx = n.step();
+        assert_eq!((fx.reboot, fx.power_off), (None, false), "{line}");
+        let tag = if line.contains('|') { "ab|" } else { "" };
+        let refused = std::format!("{tag}{}", crate::cli::HALT_REFUSED_OVER_WIFI);
+        assert_eq!(vc_messages(&mut n), [refused], "{line}");
+        // Over Bluetooth or USB it runs.
+        n.rig.link.trust = Trusted;
+        let f = vc_chat(&n, 0, ts + 1, line.as_bytes());
+        assert!(n.rig.link.push_rx(&f));
+        let fx = n.step();
+        assert!(fx.reboot.is_some() || fx.power_off, "{line}");
+        vc_messages(&mut n);
+    }
+}
+
+/// A TCP app being connected takes the three commands from nobody else: not from the console
+/// (or the device's own screen, which runs the CLI the same way), and not from a remote admin.
+#[test]
+fn a_tcp_client_does_not_keep_others_from_powering_the_node_off() {
+    let mut n = wifi_node(50);
+    n.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    n.one(b"\x42ver");
+    n.rig.console.push_input(b"poweroff\r");
+    assert!(n.step().power_off);
+    n.rig.console.push_input(b"start dfu\r");
+    assert!(n.step().reboot.is_some());
+
+    let (mut a, mut b) = pair();
+    let mut upd = b.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &a.pub_key()));
+    upd[0] = CMD_ADD_UPDATE_CONTACT;
+    upd[34] = 0x10; // the remote-CLI permission
+    assert_eq!(b.one(&upd), [RESP_CODE_OK]);
+    b.rig.link.trust = crate::link::LinkTrust::Untrusted;
+    b.one(b"\x42ver");
+    a.one(&send_txt(&b.pub_key(), 3, 0, b"poweroff"));
+    run(&mut a, &mut b, 4000);
+    a.drain();
+    let m = a.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    assert_eq!(
+        ContactMsg::decode(&m).expect("cli reply").data,
+        b"OK - powering off"
+    );
+}
+
 /// A TCP `APP_START` leaves a Bluetooth app's signing session and its held v-contact confirm
 /// alone.
 #[test]
@@ -2990,6 +3112,7 @@ fn cli_console_output_goes_to_the_console_only() {
             key_export: true,
             key_import: true,
             wifi_pwd_readable: true,
+            halt_ok: true,
             factory_reset_ok: true,
             secret: false,
             to_console,
@@ -4156,6 +4279,28 @@ fn battery_alert_goes_through_the_vcontact_only_when_it_is_on() {
         };
         n.role.h().prefs.v_contact_enabled = 1;
         assert_eq!(vc_messages(&mut n), want, "v-contact on: {on}");
+    }
+}
+
+/// A board that cannot tell external power (every ESP32-S3 but the T-Deck) sends the alert, and
+/// on two cells in series at the pack's own default.
+#[test]
+fn battery_alert_goes_out_where_external_power_is_unknown() {
+    for (full, mv, want) in [
+        (4190, 3400, "Battery low: 3400 mV (alert at 3500 mV)"),
+        (8400, 6900, "Battery low: 6900 mV (alert at 7000 mV)"),
+    ] {
+        let mut n = vc_node(76);
+        // As the ESP32-S3 images: no auto-shutdown, and the threshold a new node has.
+        let caps = n.role.caps.as_mut().expect("booted");
+        caps.auto_shutdown = false;
+        caps.battery_full_mv = full;
+        n.role.h().prefs.v_battery_alert_mv = crate::prefs::BATTERY_ALERT_BOARD_DEFAULT;
+        n.rig.board.battery_mv = Some(mv);
+        n.rig.board.external_powered = None;
+        let fx = low_battery_steps(&mut n, 30_000, 6);
+        assert!(fx.iter().all(|f| !f.low_battery));
+        assert_eq!(vc_messages(&mut n), [want]);
     }
 }
 
@@ -6358,4 +6503,31 @@ fn a_repeated_dm_lets_our_held_route_go() {
     assert!(a.role.handler().route_hold.holds(&bk, fp)); // a first copy is no sign
     ack_route_for_attempt(&mut a, &mut b, T0_RTC + 60, 1);
     assert!(!a.role.handler().route_hold.holds(&bk, fp)); // the ACK never got there
+}
+
+/// An app's edit of a room server contact keeps how far its posts have been read (`sync_since`,
+/// which the app's frame does not carry): with 0 the room sends its old posts again.
+#[test]
+fn an_app_edit_keeps_sync_since() {
+    let (a, mut b) = pair();
+    let key = a.pub_key();
+    let sync_since = |b: &mut Node| {
+        let mut t = b.role.zc.inner_mut().tables();
+        t.lookup_contact_by_pub_key(&key, 32).expect("a").sync_since
+    };
+    {
+        let mut t = b.role.zc.inner_mut().tables();
+        t.lookup_contact_by_pub_key(&key, 32).expect("a").sync_since = 1_700_000_123;
+    }
+    let mut upd = b.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &key));
+    upd[0] = CMD_ADD_UPDATE_CONTACT;
+    upd[34] ^= 1; // the favourite flag
+    assert_eq!(b.one(&upd), [RESP_CODE_OK]);
+    let stored = b.one(&key_cmd(CMD_GET_CONTACT_BY_KEY, &key));
+    assert_eq!(stored[34], upd[34], "the edit itself is stored");
+    assert_eq!(sync_since(&mut b), 1_700_000_123);
+    // Removed and added again it is a new contact, which has read nothing.
+    assert_eq!(b.one(&key_cmd(CMD_REMOVE_CONTACT, &key)), [RESP_CODE_OK]);
+    assert_eq!(b.one(&upd), [RESP_CODE_OK]);
+    assert_eq!(sync_since(&mut b), 0);
 }

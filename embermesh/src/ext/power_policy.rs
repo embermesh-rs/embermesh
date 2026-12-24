@@ -4,18 +4,25 @@
 //! acts on the returned [`PowerActions`] (notify the app, show the low-battery screen, schedule
 //! the power-off, save the shutdown reason); none of that lives here. Both checks sample the
 //! battery every 30 s and need three low readings in a row, so a TX sag cannot trigger them; both
-//! skip while the board reports external power. A reading under [`NO_CELL_MV`] means "no battery".
+//! skip while the board reports external power. Where the board cannot tell, the alert goes out
+//! (a needless message does no harm) and the power-off does not. A reading under [`NO_CELL_MV`] for
+//! each cell means "no battery".
 
-/// Below this no Li-ion cell is running the node: no battery, not a low one.
+/// Below this, for each cell in series, no Li-ion cell is running the node: no battery, not a low
+/// one.
 pub const NO_CELL_MV: u16 = 2000;
 /// Battery sampling period.
 pub const CHECK_INTERVAL_MS: u32 = 30_000;
 /// Consecutive low readings required to act.
 pub const CONFIRM_COUNT: u8 = 3;
-/// The alert re-arms this far above its threshold.
+/// The alert re-arms this far above its threshold, for each cell in series.
 pub const ALERT_REARM_MV: u16 = 150;
 /// Largest value `set autoshutdown` accepts.
 pub const AUTO_SHUTDOWN_MAX_MV: u16 = 5000;
+/// The default alert threshold without a shutdown cutoff, for each cell in series.
+pub const ALERT_DEFAULT_CELL_MV: u16 = 3500;
+/// Largest value `set v.batteryalert` accepts, for each cell in series.
+pub const ALERT_MAX_CELL_MV: u16 = 5000;
 /// `v_battery_alert_mv` value meaning "derive from the shutdown cutoff".
 pub const ALERT_MV_DEFAULT: u16 = 0xFFFF;
 
@@ -28,11 +35,13 @@ pub struct PowerConfig {
     pub v_battery_alert_mv: u16,
     /// The alert is wanted at all (the v-contact is on).
     pub alert_enabled: bool,
+    /// Cells in series of the battery pack (0 counts as 1): the voltages are the whole pack's.
+    pub cells: u8,
 }
 
 impl PowerConfig {
     /// The alert threshold in mV, 0 = off. The default is 200 mV above the auto-shutdown cutoff,
-    /// so the alert comes first; 3500 mV without a cutoff. Deviation from ZephCore: the sum
+    /// so the alert comes first; without a cutoff, 3500 mV for each cell. Deviation from ZephCore: the sum
     /// saturates at `u16::MAX`, where C wraps `(uint16_t)(cutoff + 200)` (only reachable with a
     /// cutoff above 65335 mV).
     pub const fn alert_threshold_mv(&self) -> u16 {
@@ -41,18 +50,23 @@ impl PowerConfig {
         } else if self.auto_shutdown_mv != 0 {
             self.auto_shutdown_mv.saturating_add(200)
         } else {
-            3500
+            per_pack(ALERT_DEFAULT_CELL_MV, self.cells)
         }
     }
+}
+
+/// `cell_mv` of one cell as the voltage of a pack of `cells` in series (0 counts as 1).
+pub const fn per_pack(cell_mv: u16, cells: u8) -> u16 {
+    cell_mv.saturating_mul(if cells == 0 { 1 } else { cells as u16 })
 }
 
 /// One battery sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatterySample {
-    /// Pack voltage in mV (0 or under [`NO_CELL_MV`] = no battery).
+    /// Pack voltage in mV (0 or under [`NO_CELL_MV`] for each cell = no battery).
     pub mv: u16,
-    /// The board reports external power (charger, bench cable).
-    pub external_power: bool,
+    /// The board reports external power (charger, bench cable); `None` when it cannot tell.
+    pub external_power: Option<bool>,
 }
 
 /// What the role must do after a tick.
@@ -161,14 +175,14 @@ impl PowerPolicy {
         self.next_check_ms = now_ms;
 
         let s = sample();
-        if s.mv < NO_CELL_MV {
+        if s.mv < per_pack(NO_CELL_MV, cfg.cells) {
             self.alert_low = 0;
             self.shutdown_low = 0;
             return out;
         }
-        let on_battery = !s.external_power;
-        out.alert = self.check_alert(s.mv, on_battery, cfg);
-        out.shutdown = self.check_shutdown(s.mv, on_battery, cfg);
+        // Unknown counts as battery for the message, and as external power for the power-off.
+        out.alert = self.check_alert(s.mv, s.external_power != Some(true), cfg);
+        out.shutdown = self.check_shutdown(s.mv, s.external_power == Some(false), cfg);
         out
     }
 
@@ -177,7 +191,8 @@ impl PowerPolicy {
         if thresh == 0 || !cfg.alert_enabled {
             return None;
         }
-        if !on_battery || u32::from(mv) >= u32::from(thresh) + u32::from(ALERT_REARM_MV) {
+        let rearm = u32::from(thresh) + u32::from(per_pack(ALERT_REARM_MV, cfg.cells));
+        if !on_battery || u32::from(mv) >= rearm {
             self.rearm_alert();
             return None;
         }
@@ -220,12 +235,13 @@ mod tests {
         auto_shutdown_mv: 3300,
         v_battery_alert_mv: ALERT_MV_DEFAULT,
         alert_enabled: true,
+        cells: 1,
     };
 
     fn batt(mv: u16) -> BatterySample {
         BatterySample {
             mv,
-            external_power: false,
+            external_power: Some(false),
         }
     }
 
@@ -257,6 +273,28 @@ mod tests {
             ..CFG
         };
         assert_eq!(big.alert_threshold_mv(), u16::MAX);
+        // Two cells in series: the default is the pack's. A cutoff and a set value are the
+        // pack's already.
+        assert_eq!(PowerConfig { cells: 2, ..none }.alert_threshold_mv(), 7000);
+        assert_eq!(PowerConfig { cells: 0, ..none }.alert_threshold_mv(), 3500);
+        assert_eq!(PowerConfig { cells: 2, ..CFG }.alert_threshold_mv(), 3500);
+        assert_eq!(PowerConfig { cells: 2, ..set }.alert_threshold_mv(), 3600);
+    }
+
+    /// A board that cannot tell external power: the alert goes out, the power-off never does.
+    #[test]
+    fn unknown_external_power_alerts_and_never_shuts_down() {
+        let mut p = PowerPolicy::new();
+        let low = BatterySample {
+            mv: 3000,
+            external_power: None,
+        };
+        for i in 0..10 {
+            let a = step(&mut p, i, &CFG, low);
+            // Once, at the third low reading.
+            assert_eq!(a.alert, (i == 2).then_some((3000, 3500)), "reading {i}");
+            assert!(!a.shutdown && !p.shutting_down());
+        }
     }
 
     #[test]
@@ -301,7 +339,7 @@ mod tests {
         for i in 0..6 {
             let ext = BatterySample {
                 mv: 3000,
-                external_power: true,
+                external_power: Some(true),
             };
             assert!(!step(&mut p, i, &CFG, ext).shutdown);
         }
@@ -343,6 +381,46 @@ mod tests {
         assert_eq!(step(&mut p, 11, &cfg, batt(3490)).alert, Some((3490, 3500)));
     }
 
+    /// The voltages are the pack's, so "no battery" and the rise that arms the alert again count for
+    /// each cell. One cell (and an unknown count) keeps 2000 mV and 150 mV.
+    #[test]
+    fn no_battery_and_rearm_scale_with_the_cells_in_series() {
+        for (cells, no_cell, thresh, rearm) in [
+            (0, 2000, 3500, 3650),
+            (1, 2000, 3500, 3650),
+            (2, 4000, 7000, 7300),
+        ] {
+            let cfg = PowerConfig {
+                auto_shutdown_mv: 0,
+                cells,
+                ..CFG
+            };
+            let mut p = PowerPolicy::new();
+            let mut alerts = |from: u32, mv| {
+                (from..from + 3)
+                    .filter_map(|i| step(&mut p, i, &cfg, batt(mv)).alert)
+                    .collect::<std::vec::Vec<_>>()
+            };
+            assert_eq!(alerts(0, no_cell - 1), [], "{cells}: no battery");
+            assert_eq!(alerts(3, no_cell), [(no_cell, thresh)], "{cells}");
+            assert_eq!(alerts(6, rearm - 1), [], "{cells}");
+            assert_eq!(alerts(9, thresh - 1), [], "{cells}: not armed again yet");
+            assert_eq!(alerts(12, rearm), [], "{cells}");
+            assert_eq!(alerts(15, thresh - 1), [(thresh - 1, thresh)], "{cells}");
+
+            let cutoff = PowerConfig {
+                auto_shutdown_mv: thresh - 200,
+                ..cfg
+            };
+            let mut p = PowerPolicy::new();
+            let mut off = |from: u32, mv| {
+                (from..from + 3).any(|i| step(&mut p, i, &cutoff, batt(mv)).shutdown)
+            };
+            assert!(!off(0, no_cell - 1), "{cells}: no battery");
+            assert!(off(3, no_cell), "{cells}");
+        }
+    }
+
     #[test]
     fn alert_disabled_or_charging_is_silent() {
         let mut p = PowerPolicy::new();
@@ -355,7 +433,7 @@ mod tests {
         }
         let ext = BatterySample {
             mv: 3400,
-            external_power: true,
+            external_power: Some(true),
         };
         for i in 5..10 {
             assert_eq!(step(&mut p, i, &CFG, ext).alert, None);

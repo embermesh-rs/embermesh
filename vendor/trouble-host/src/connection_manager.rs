@@ -187,7 +187,18 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     }
 
     pub(crate) async fn next(&self, index: u8) -> ConnectionEvent {
-        poll_fn(|cx| self.connection(index).events.poll_receive(cx)).await
+        poll_fn(|cx| {
+            let mut storage = self.connection_mut(index);
+            match storage.events.poll_receive(cx) {
+                // The disconnect found the queue full: report it now that the queue is empty.
+                Poll::Pending => match storage.unqueued_disconnect.take() {
+                    Some(reason) => Poll::Ready(ConnectionEvent::Disconnected { reason }),
+                    None => Poll::Pending,
+                },
+                ready => ready,
+            }
+        })
+        .await
     }
 
     #[cfg(feature = "gatt")]
@@ -481,7 +492,16 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 storage.acl_send_locked = false;
                 storage.link_credit_waker.wake();
                 storage.acl_send_lock_waker.wake();
-                let _ = storage.events.try_send(ConnectionEvent::Disconnected { reason });
+                // A full queue must not lose the last event of a link: `next` returns the kept
+                // reason once the queue is empty. No wake is needed here. A task registers its
+                // waker only on an empty queue, so the event that ended that has woken it already.
+                if storage
+                    .events
+                    .try_send(ConnectionEvent::Disconnected { reason })
+                    .is_err()
+                {
+                    storage.unqueued_disconnect = Some(reason);
+                }
                 #[cfg(feature = "gatt")]
                 {
                     storage.gatt.clear();
@@ -541,6 +561,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         for (idx, storage) in self.connections.borrow_mut().iter_mut().enumerate() {
             if ConnectionState::Disconnected == storage.state && storage.refcount == 0 {
                 storage.events.clear();
+                storage.unqueued_disconnect = None;
                 storage.reassembly.clear();
                 storage.state = ConnectionState::Connecting;
                 storage.link_credits = default_credits;
@@ -1229,6 +1250,8 @@ pub struct ConnectionStorage<P> {
     pub encryption_key_len: u8,
     pub l2cap_listening: bool,
     pub events: EventChannel,
+    /// Why the link ended, when `events` was full at that moment.
+    pub unqueued_disconnect: Option<Status>,
     pub reassembly: PacketReassembly<P>,
     #[cfg(feature = "gatt")]
     pub gatt: GattChannel<P>,
@@ -1351,6 +1374,7 @@ impl<P> ConnectionStorage<P> {
             encryption_key_len: 0,
             l2cap_listening: false,
             events: EventChannel::new(),
+            unqueued_disconnect: None,
             #[cfg(feature = "gatt")]
             gatt: GattChannel::new(),
             #[cfg(feature = "gatt")]
@@ -1543,6 +1567,8 @@ pub(crate) mod tests {
     use super::*;
     extern crate std;
 
+    #[cfg(not(feature = "security"))]
+    use core::future::Future as _;
     use std::boxed::Box;
 
     use bt_hci::param::{AddrKind, BdAddr};
@@ -1724,6 +1750,119 @@ pub(crate) mod tests {
 
         // Polling should not return anything
         assert!(mgr.poll_disconnecting(None).is_pending());
+    }
+
+    /// Connect a peripheral link on `handle` and accept it.
+    fn accepted(
+        mgr: &'static ConnectionManager<'static, DefaultPacketPool>,
+        handle: ConnHandle,
+    ) -> Connection<'static, DefaultPacketPool> {
+        unwrap!(mgr.connect(
+            handle,
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new()
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+        conn
+    }
+
+    /// Fill the event queue of `handle`, then end the link.
+    fn fill_events_and_disconnect(mgr: &ConnectionManager<'_, DefaultPacketPool>, handle: ConnHandle) {
+        use crate::connection::ConnectionEvent;
+        let update = || ConnectionEvent::DataLengthUpdated {
+            max_tx_octets: 251,
+            max_tx_time: 2120,
+            max_rx_octets: 251,
+            max_rx_time: 2120,
+        };
+        for _ in 0..config::CONNECTION_EVENT_QUEUE_SIZE {
+            unwrap!(mgr.post_handle_event(handle, update()));
+        }
+        assert!(mgr.post_handle_event(handle, update()).is_err(), "the queue is full");
+        unwrap!(mgr.disconnected(handle, Status::REMOTE_USER_TERMINATED_CONN));
+    }
+
+    #[test]
+    fn a_disconnect_that_finds_the_event_queue_full_is_reported_after_the_queued_events() {
+        use crate::connection::ConnectionEvent;
+        let mgr = setup();
+        let handle = ConnHandle::new(42);
+        let conn = accepted(mgr, handle);
+        fill_events_and_disconnect(mgr, handle);
+
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+        let mut next = || core::pin::pin!(conn.next()).poll(&mut cx);
+        for _ in 0..config::CONNECTION_EVENT_QUEUE_SIZE {
+            assert!(matches!(next(), Poll::Ready(ConnectionEvent::DataLengthUpdated { .. })));
+        }
+        assert!(matches!(
+            next(),
+            Poll::Ready(ConnectionEvent::Disconnected {
+                reason: Status::REMOTE_USER_TERMINATED_CONN
+            })
+        ));
+        // Once only, like a queued event.
+        assert!(next().is_pending());
+    }
+
+    #[test]
+    fn a_task_waiting_in_next_is_woken_and_sees_a_disconnect_that_was_not_queued() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use crate::connection::ConnectionEvent;
+
+        struct CountWakes(AtomicUsize);
+        impl std::task::Wake for CountWakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let mgr = setup();
+        let handle = ConnHandle::new(42);
+        let conn = accepted(mgr, handle);
+        let wakes = Arc::new(CountWakes(AtomicUsize::new(0)));
+        let waker = core::task::Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        // The task is already waiting when the events and the disconnect arrive in one go.
+        let mut task = core::pin::pin!(async {
+            let mut updates = 0;
+            loop {
+                match conn.next().await {
+                    ConnectionEvent::Disconnected { reason } => break (updates, reason),
+                    _ => updates += 1,
+                }
+            }
+        });
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        fill_events_and_disconnect(mgr, handle);
+
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1, "the waiting task is woken");
+        assert_eq!(
+            task.as_mut().poll(&mut cx),
+            Poll::Ready((config::CONNECTION_EVENT_QUEUE_SIZE, Status::REMOTE_USER_TERMINATED_CONN))
+        );
+    }
+
+    #[test]
+    fn a_new_link_does_not_inherit_an_unread_disconnect() {
+        let mgr = setup();
+        let handle = ConnHandle::new(42);
+        let conn = accepted(mgr, handle);
+        let index = conn.index();
+        fill_events_and_disconnect(mgr, handle);
+        drop(conn);
+
+        let conn = accepted(mgr, handle);
+        assert_eq!(conn.index(), index, "the slot is reused");
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+        assert!(core::pin::pin!(conn.next()).poll(&mut cx).is_pending());
+        assert!(conn.is_connected());
     }
 
     #[test]

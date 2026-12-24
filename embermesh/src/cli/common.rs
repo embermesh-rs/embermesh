@@ -256,6 +256,9 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
         return;
     }
     if command == b"start dfu" {
+        if refuse_halt(cx) {
+            return;
+        }
         match cx.host.caps().dfu {
             DfuSupport::Esp32S3 => {
                 say!(cx, "OK - rebooting to ESP32 download mode");
@@ -280,6 +283,9 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
         let r = OtaReply::Stop(cx.host.ota_stop());
         ota_reply(cx, r);
     } else if command.starts_with(b"poweroff") || command.starts_with(b"shutdown") {
+        if refuse_halt(cx) {
+            return;
+        }
         say!(cx, "OK - powering off");
         cx.fx.power_off = true;
     } else if command.starts_with(b"reboot") {
@@ -1328,6 +1334,16 @@ fn radio_set(cx: &mut Cx<'_>, config: &[u8]) -> bool {
     } else {
         return false;
     }
+    true
+}
+
+/// Refuses, and returns true, when the command came over the companion's WiFi: the node would not
+/// come back by itself.
+fn refuse_halt(cx: &mut Cx<'_>) -> bool {
+    if cx.host.halt_allowed() {
+        return false;
+    }
+    say!(cx, crate::cli::HALT_REFUSED_OVER_WIFI);
     true
 }
 

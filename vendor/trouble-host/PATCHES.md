@@ -299,3 +299,25 @@ identity fails with DHKeyCheckFailed), `require_mitm_refuses_just_works_at_the_p
 `refused_bond_update_is_a_pairing_failure_not_a_completion`; the peripheral IAI test asserts the
 pairing address is unchanged. `crypto` already checks f5/f6 against the Core spec Vol 3 Part H
 Appendix D vectors.
+
+## 15. A disconnect is never lost to a full event queue (`src/connection_manager.rs`)
+
+Bug: `ConnectionManager::disconnected` put the `Disconnected` event into the connection's event queue
+with `try_send` and ignored the error. The queue holds two events (`connection-event-queue-size`). When
+two others (connection parameters, PHY, data length, encryption) were still unread, the disconnect was
+dropped. `Connection::next` then waited forever, the application kept the dead connection, and it never
+advertised again until a reboot. An authenticated link in EmberMesh has no other way out.
+
+- `ConnectionStorage::unqueued_disconnect` (new) keeps the reason when `try_send` fails.
+- `ConnectionManager::next` returns `Disconnected` with that reason once the queue is empty, so the order
+  of the events stays, and returns it once.
+- `connect_with_rpas` clears it together with the queue, so a new link in the slot does not inherit it.
+
+A task that already waits in `next` needs no extra wake: it registers its waker only when the queue is
+empty, and the first of the events that filled the queue has woken it. The other events are still dropped
+when the queue is full, as upstream (see the note in section 13).
+
+Tests (`connection_manager`):
+`a_disconnect_that_finds_the_event_queue_full_is_reported_after_the_queued_events`,
+`a_task_waiting_in_next_is_woken_and_sees_a_disconnect_that_was_not_queued`,
+`a_new_link_does_not_inherit_an_unread_disconnect`.
