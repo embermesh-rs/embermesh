@@ -42,7 +42,11 @@ name: Release
 #
 # Trust boundary. Code that runs third-party build code (cargo build scripts and proc-macros, the
 # ember-meshcore checkout) never runs in a job that has a secret or the `release` environment, and
-# the jobs that have one run no repository code but a few scripts and no cargo:
+# the jobs that have one run no repository code but a few scripts and no cargo. A build job could
+# replace another job's artifact, but not its outputs: so every job that makes files for another one
+# gives their SHA-256 as an output, and every job that downloads files checks them against it before
+# it uses one. Mostly with .github/scripts/artifact-hashes.sh, which stops the release at a changed,
+# missing, extra or linked file and at an empty output. The jobs:
 #   - build jobs (build, esp-build, em-web, signer, scripts, otafix, gdfu): no environment, no
 #     secret, read-only token. They upload artifacts. otafix and gdfu download the pinned OTAFIX and
 #     GDFU updaters (data only, sha256 checked against the lock) and repackage them with the
@@ -50,14 +54,14 @@ name: Release
 #   - signing jobs (esp-sign, manifest-sign): environment `release`, token {contents: read,
 #     actions: read}, no checkout, no cargo, no composite action. They download artifacts (the files
 #     to sign, the signer binary built by `signer`, and the scripts uploaded by `scripts` from a
-#     checkout of this commit that ran nothing else), check them against the SHA-256 that the job
-#     that made them gave as an output (a build job could replace another job's artifact, but not its
-#     outputs), then generate, sign and verify. They run only copies of the named files, and sign
-#     nothing if a file to sign is changed, missing or extra. The signing key is in the environment
-#     of one step each; GH_TOKEN only in the steps that run `gh`.
+#     checkout of this commit that ran nothing else), check them, then generate, sign and verify.
+#     They run only copies of the named files, and sign nothing if a file to sign is changed, missing
+#     or extra. The signing key is in the environment of one step each; GH_TOKEN only in the steps
+#     that run `gh`.
 #   - assemble: no environment; collects and checks the files, no key. It runs the signer's xtask
 #     only for `xtask list --json` (the board table the checks and the notes read).
-#   - publish: contents: write, no environment, no secret; creates a DRAFT release with every file
+#   - publish: contents: write, no environment, no secret, and of the repository's code only
+#     artifact-hashes.sh (from `scripts`, checked); creates a DRAFT release with every file
 #     and the signed manifest, compares its files with the ones here, and publishes it last, so a
 #     published release always has all its files. If the job dies before that, a draft is left: a
 #     re-run deletes it and starts again. It stops at a published release of the tag, and at a draft
@@ -193,11 +197,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The scripts the signing jobs run, copied out of a checkout of this commit by a job that runs
-  # nothing else (no cargo, no ember-meshcore), so they cannot have been changed by a build. An
-  # artifact, not a checkout in the signing jobs, which have no checkout step at all.
+  # The scripts that the signing jobs and publish run, copied out of a checkout of this commit by a
+  # job that runs nothing else (no cargo, no ember-meshcore), so they cannot have been changed by a
+  # build. An artifact, not a checkout in those jobs, which have no checkout step at all.
   scripts:
-    name: Release scripts for the signing jobs
+    name: Release scripts for the signing jobs and publish
     needs: check
     if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
@@ -216,7 +220,7 @@ jobs:
       - name: SHA-256 of the scripts and the locks
         id: sha256
         run: |
-          scripts="$(cd .github/scripts && sha256sum release-manifest.py otafix_lock.py gdfu_lock.py verify-esp-key.py)"
+          scripts="$(cd .github/scripts && sha256sum release-manifest.py otafix_lock.py gdfu_lock.py verify-esp-key.py artifact-hashes.sh)"
           locks="$(cd .github && sha256sum otafix.lock gdfu.lock)"
           printf 'scripts<<END\n%s\nEND\nlocks<<END\n%s\nEND\n' "$scripts" "$locks" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -227,8 +231,10 @@ jobs:
             .github/scripts/otafix_lock.py
             .github/scripts/gdfu_lock.py
             .github/scripts/verify-esp-key.py
+            .github/scripts/artifact-hashes.sh
           if-no-files-found: error
-          retention-days: 1
+          # As the other inputs of `publish`, so that job can be run again later.
+          retention-days: 7
       # The OTAFIX pin, for the manifest (the signing job has no checkout).
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -411,6 +417,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      # Of the uploaded files, for assemble to check what it downloads.
+      sha256: ${{ steps.sha256.outputs.sha256 }}
     env:
       EM_OTA_PUBKEY: ${{ vars.EM_OTA_PUBKEY }}
     steps:
@@ -440,22 +449,19 @@ jobs:
           mkdir signer scripts
           cp signer-download/xtask signer/
           cp scripts-download/release-manifest.py scripts-download/otafix_lock.py \
-            scripts-download/gdfu_lock.py scripts-download/verify-esp-key.py scripts/
+            scripts-download/gdfu_lock.py scripts-download/verify-esp-key.py \
+            scripts-download/artifact-hashes.sh scripts/
           (cd signer && sha256sum --check --strict <<< "$SIGNER_SHA256  xtask")
           (cd scripts && sha256sum --check --strict <<< "$SCRIPTS_SHA256")
           chmod 0755 signer/xtask
-      # Exactly the files that esp-build listed: the list against the output of that job, the files
-      # against the list, and nothing besides them.
+      # Exactly the files of SHA256SUMS, which esp-build made, and that list itself, whose hash is the
+      # output of that job.
       - name: The images are the ones esp-build made
-        working-directory: images
         env:
           LIST_SHA256: ${{ needs.esp-build.outputs.images-sha256 }}
         run: |
           set -euo pipefail
-          sha256sum --check --strict <<< "$LIST_SHA256  SHA256SUMS"
-          sha256sum --check --strict --quiet SHA256SUMS
-          diff <(cut -c67- SHA256SUMS | LC_ALL=C sort) <(find . -mindepth 1 ! -path ./SHA256SUMS -printf '%P\n' | LC_ALL=C sort) \
-            || { echo "::error::the download does not hold exactly the listed files (< listed, > downloaded)"; exit 1; }
+          { cat images/SHA256SUMS; echo "$LIST_SHA256  SHA256SUMS"; } | bash scripts/artifact-hashes.sh check images
       # The only step with the signing key: on stdin, out of the environment of the xtask, and no core dump.
       - name: Sign the OTA packages
         env:
@@ -479,6 +485,10 @@ jobs:
           images/heltec_v4_*.ota images/heltec_v4_*-merged.bin
           images/heltec_v4r8_*.ota images/heltec_v4r8_*-merged.bin
           images/lilygo_tdeck_companion.ota images/lilygo_tdeck_companion-merged.bin
+      # images/ holds exactly the files that esp-build listed (checked above), the .ota files signed since.
+      - name: SHA-256 of the signed images
+        id: sha256
+        run: bash scripts/artifact-hashes.sh list sha256 images/*.ota images/*-merged.bin >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: firmware-images-esp-release
@@ -513,6 +523,9 @@ jobs:
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      # Of em-web.tar.gz, for assemble to check what it downloads.
+      sha256: ${{ steps.sha256.outputs.sha256 }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
@@ -539,6 +552,9 @@ jobs:
             -cf - em_web.js em_web_bg.wasm em_web.d.ts em_web_bg.wasm.d.ts \
             | gzip -n > "$RUNNER_TEMP/em-web/em-web.tar.gz"
           tar -tzf "$RUNNER_TEMP/em-web/em-web.tar.gz"
+      - name: SHA-256 of em-web.tar.gz
+        id: sha256
+        run: .github/scripts/artifact-hashes.sh list sha256 "$RUNNER_TEMP/em-web/em-web.tar.gz" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: em-web-tools
@@ -560,6 +576,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      # Of the packages, for assemble to check what it downloads.
+      sha256: ${{ steps.sha256.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -571,8 +590,16 @@ jobs:
           set -euo pipefail
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
           chmod 0755 signer/xtask
+      - name: The xtask is the one the signer job built
+        env:
+          SIGNER_SHA256: ${{ needs.signer.outputs.sha256 }}
+        run: |
+          sha256sum --check --strict <<< "$SIGNER_SHA256  signer/xtask"
       - name: Fetch, verify and repackage the updaters
         run: .github/scripts/otafix.sh .github/otafix.lock "$RUNNER_TEMP/otafix" signer/xtask
+      - name: SHA-256 of the OTAFIX packages
+        id: sha256
+        run: .github/scripts/artifact-hashes.sh list sha256 "$RUNNER_TEMP"/otafix/*.zip >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: otafix-tools
@@ -593,6 +620,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      # Of the packages, for assemble to check what it downloads.
+      sha256: ${{ steps.sha256.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -604,8 +634,16 @@ jobs:
           set -euo pipefail
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
           chmod 0755 signer/xtask
+      - name: The xtask is the one the signer job built
+        env:
+          SIGNER_SHA256: ${{ needs.signer.outputs.sha256 }}
+        run: |
+          sha256sum --check --strict <<< "$SIGNER_SHA256  signer/xtask"
       - name: Fetch, verify and repackage the updaters
         run: .github/scripts/gdfu.sh .github/gdfu.lock "$RUNNER_TEMP/gdfu" signer/xtask
+      - name: SHA-256 of the GDFU packages
+        id: sha256
+        run: .github/scripts/artifact-hashes.sh list sha256 "$RUNNER_TEMP"/gdfu/*.zip >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: gdfu-tools
@@ -625,9 +663,10 @@ jobs:
       contents: read
       actions: read
     outputs:
-      # Of dist/SHA256SUMS, the list of the published files, for manifest-sign to check what it
-      # downloads.
+      # Of dist/SHA256SUMS, the list of the published files, and of the notes, for manifest-sign and
+      # publish to check what they download.
       dist-sha256: ${{ steps.dist.outputs.sha256 }}
+      notes-sha256: ${{ steps.notes.outputs.sha256 }}
     env:
       TAG: ${{ github.ref_name }}
     steps:
@@ -664,6 +703,25 @@ jobs:
           SIGNER_SHA256: ${{ needs.signer.outputs.sha256 }}
         run: |
           sha256sum --check --strict <<< "$SIGNER_SHA256  signer/xtask"
+
+      # Each directory of the download step holds exactly the files that the job which made them
+      # listed. Nothing has used one of them yet.
+      - name: The files are the ones their jobs made
+        env:
+          IMAGES_SHA256: ${{ needs.build.outputs.images-sha256 }}
+          TOOLS_SHA256: ${{ needs.build.outputs.tools-sha256 }}
+          ESP_SHA256: ${{ needs.esp-sign.outputs.sha256 }}
+          EM_WEB_SHA256: ${{ needs.em-web.outputs.sha256 }}
+          OTAFIX_SHA256: ${{ needs.otafix.outputs.sha256 }}
+          GDFU_SHA256: ${{ needs.gdfu.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          .github/scripts/artifact-hashes.sh check images <<< "$IMAGES_SHA256"
+          .github/scripts/artifact-hashes.sh check images-tools <<< "$TOOLS_SHA256"
+          .github/scripts/artifact-hashes.sh check images-esp <<< "$ESP_SHA256"
+          .github/scripts/artifact-hashes.sh check images-em-web <<< "$EM_WEB_SHA256"
+          .github/scripts/artifact-hashes.sh check images-otafix <<< "$OTAFIX_SHA256"
+          .github/scripts/artifact-hashes.sh check images-gdfu <<< "$GDFU_SHA256"
 
       # The board table of this commit: each board's status (released, untested, unreleased) and
       # which of its images are released. The release checks and the notes read it.
@@ -734,6 +792,9 @@ jobs:
         run: |
           sum="$(sha256sum dist/SHA256SUMS)"
           echo "sha256=${sum%% *}" >> "$GITHUB_OUTPUT"
+      - name: SHA-256 of the notes
+        id: notes
+        run: .github/scripts/artifact-hashes.sh list sha256 "$RUNNER_TEMP/notes.md" >> "$GITHUB_OUTPUT"
       # The manifest-sign job signs exactly these files, and publish uploads exactly these.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -762,6 +823,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      # Of manifest.json and its signature, for publish to check what it downloads.
+      sha256: ${{ steps.sha256.outputs.sha256 }}
     env:
       TAG: ${{ github.ref_name }}
       EM_OTA_PUBKEY: ${{ vars.EM_OTA_PUBKEY }}
@@ -801,24 +865,21 @@ jobs:
           mkdir signer scripts locks
           cp signer-download/xtask signer/
           cp scripts-download/release-manifest.py scripts-download/otafix_lock.py \
-            scripts-download/gdfu_lock.py scripts-download/verify-esp-key.py scripts/
+            scripts-download/gdfu_lock.py scripts-download/verify-esp-key.py \
+            scripts-download/artifact-hashes.sh scripts/
           cp otafix-lock/otafix.lock gdfu-lock/gdfu.lock locks/
           (cd signer && sha256sum --check --strict <<< "$SIGNER_SHA256  xtask")
           (cd scripts && sha256sum --check --strict <<< "$SCRIPTS_SHA256")
           (cd locks && sha256sum --check --strict <<< "$LOCKS_SHA256")
           chmod 0755 signer/xtask
-      # Exactly the files that assemble listed: the list against the output of that job, the files
-      # against the list, and nothing besides them.
+      # Exactly the files of SHA256SUMS, which assemble made, and that list itself, whose hash is the
+      # output of that job.
       - name: The published files are the ones assemble made
-        working-directory: dist
         env:
           LIST_SHA256: ${{ needs.assemble.outputs.dist-sha256 }}
         run: |
           set -euo pipefail
-          sha256sum --check --strict <<< "$LIST_SHA256  SHA256SUMS"
-          sha256sum --check --strict --quiet SHA256SUMS
-          diff <(cut -c67- SHA256SUMS | LC_ALL=C sort) <(find . -mindepth 1 ! -path ./SHA256SUMS -printf '%P\n' | LC_ALL=C sort) \
-            || { echo "::error::the download does not hold exactly the listed files (< listed, > downloaded)"; exit 1; }
+          { cat dist/SHA256SUMS; echo "$LIST_SHA256  SHA256SUMS"; } | bash scripts/artifact-hashes.sh check dist
       - name: Make manifest.json
         env:
           GITHUB_SHA: ${{ github.sha }}
@@ -837,6 +898,9 @@ jobs:
           printf '%s\n' "$EM_MANIFEST_SIGNING_KEY" | env -u EM_MANIFEST_SIGNING_KEY signer/xtask sign-manifest --key-stdin manifest/manifest.json
       - name: Verify the signature against EM_MANIFEST_PUBKEY
         run: signer/xtask verify-manifest --pubkey "$EM_MANIFEST_PUBKEY" manifest/manifest.json
+      - name: SHA-256 of the manifest and its signature
+        id: sha256
+        run: bash scripts/artifact-hashes.sh list sha256 manifest/manifest.json manifest/manifest.json.sig >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-manifest
@@ -847,12 +911,13 @@ jobs:
           retention-days: 7
 
   # Publish. The only job that writes to the repository, and it has no environment, no secret, no
-  # checkout and runs no repository code. The release is created as a DRAFT with every file and the
-  # signed manifest, compared with the files here, then published as the last step, so a published
-  # release always has every file. A failure before that leaves a draft, which a re-run replaces.
+  # checkout and runs no repository code but the script that checks what it downloads. The release is
+  # created as a DRAFT with every file and the signed manifest, compared with the files here, then
+  # published as the last step, so a published release always has every file. A failure before that
+  # leaves a draft, which a re-run replaces.
   publish:
     name: GitHub release
-    needs: [check, assemble, manifest-sign]
+    needs: [check, assemble, manifest-sign, scripts]
     if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -863,7 +928,7 @@ jobs:
       TAG: ${{ github.ref_name }}
       PRERELEASE: ${{ needs.check.outputs.prerelease }}
     steps:
-      - name: Download the files, the notes and the signed manifest
+      - name: Download the files, the notes, the signed manifest and the script that checks them
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -871,8 +936,23 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-dist --dir dist
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-notes --dir notes
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-manifest --dir manifest
-      - name: The files match their checksums
-        run: cd dist && sha256sum --check --strict SHA256SUMS
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-scripts --dir scripts-download
+      # The script first, against its line in the output of `scripts`. Then each directory holds
+      # exactly the files its job listed: dist/ those of SHA256SUMS and that list itself, whose hash
+      # is assemble's output.
+      - name: The files, the notes and the manifest are the ones their jobs made
+        env:
+          SCRIPTS_SHA256: ${{ needs.scripts.outputs.scripts-sha256 }}
+          DIST_SHA256: ${{ needs.assemble.outputs.dist-sha256 }}
+          NOTES_SHA256: ${{ needs.assemble.outputs.notes-sha256 }}
+          MANIFEST_SHA256: ${{ needs.manifest-sign.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          (cd scripts-download && grep '  artifact-hashes\.sh$' <<< "$SCRIPTS_SHA256" | sha256sum --check --strict)
+          { cat dist/SHA256SUMS; echo "$DIST_SHA256  SHA256SUMS"; } \
+            | bash scripts-download/artifact-hashes.sh check dist
+          bash scripts-download/artifact-hashes.sh check notes <<< "$NOTES_SHA256"
+          bash scripts-download/artifact-hashes.sh check manifest <<< "$MANIFEST_SHA256"
       # The web flasher refuses a release whose GitHub flag is not the manifest's `prerelease`.
       - name: The tag and the manifest name the same kind of release
         run: |

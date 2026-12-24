@@ -16,8 +16,10 @@ if ! text="$(git show "$rev:$file" 2> /dev/null)"; then
   echo "::error::a final release needs a hand-written summary: $file is missing in $rev" >&2
   exit 1
 fi
-# At least one line besides headings, blank lines and one-line comments.
-if ! grep -vqE '^[[:space:]]*(#.*|<!--.*-->)?[[:space:]]*$' <<< "$text"; then
+# At least one line besides headings, blank lines and comments. Whole comments go first, over as many
+# lines as they take; one that is never closed hides the rest.
+bare="$(python3 -I -c 'import re, sys; sys.stdout.write(re.sub(r"(?s)<!--.*?(-->|\Z)", "", sys.stdin.read()))' <<< "$text")"
+if ! grep -vqE '^[[:space:]]*(#.*)?[[:space:]]*$' <<< "$bare"; then
   echo "::error::$file has no text" >&2
   exit 1
 fi
