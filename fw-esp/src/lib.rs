@@ -2012,9 +2012,14 @@ macro_rules! firmware {
             $crate::companion_link(),
             // BLE controller allocations come from the heap: 72 KiB on top of the reclaimed
             // RAM (35.8 KB in use with BLE up on hardware). With `ota` the WiFi driver's static
-            // buffers are linked in as well and leave room for 16 KiB only: 80 KiB in all
-            // (49 KB free with BLE up, 33 KB with the hotspot up, measured; the hotspot never
-            // runs next to BLE). With `companion-wifi` the role moves to the PSRAM, which frees
+            // buffers are linked in as well, and the images that keep the role in internal RAM
+            // (Heltec V3, Heltec V4, T-Beam Supreme) get the 64 KiB of reclaimed RAM only: what
+            // is left is the main stack, about 45 KB. Checking and saving the heard adverts takes
+            // 28 to 30 KB of it, and an interrupt up to 4 KB more, so do not add a heap here: with
+            // 16 KiB more the stack was 28.7 KB and overran. `cargo xtask build` fails under
+            // 40 KiB. Of the 64 KiB about 31 KB stay free with BLE under load and 8.3 KB during an
+            // upload through the hotspot, which never runs next to BLE (measured on a XIAO ESP32-S3
+            // built this way; the hotspot's buffers are in `net::softap`). With `companion-wifi` the role moves to the PSRAM, which frees
             // the internal RAM for BLE and the WiFi station together: 80 KiB more, as the
             // coexistence trial ran. The T-Deck (`tdeck-ui`) adds none: its role is on the PSRAM,
             // so BLE (32 KiB in use, 34 KiB at the boot peak, measured) is the only user of the
@@ -2023,15 +2028,6 @@ macro_rules! firmware {
             {
                 #[cfg(not(any(feature = "ota", feature = "tdeck-ui")))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 72 * 1024);
-                #[cfg(all(
-                    feature = "ota",
-                    not(any(
-                        feature = "coex-spike",
-                        feature = "companion-wifi",
-                        feature = "handheld-ota"
-                    ))
-                ))]
-                $crate::reexport::esp_alloc::heap_allocator!(size: 16 * 1024);
                 #[cfg(feature = "companion-wifi")]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 80 * 1024);
                 // The T-Deck with its on-demand WiFi (`handheld-ota`): the companion WiFi's

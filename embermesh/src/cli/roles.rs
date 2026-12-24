@@ -11,7 +11,9 @@ use super::region;
 use super::util::{atoi, from_hex, skip_space, strtol, utf8_prefix, write_hex};
 use super::{Buf, Cx, is_blank_line, reply, say};
 use crate::effects::SaveMask;
-use crate::ext::power_policy::{AutoShutdownError, PowerConfig, parse_auto_shutdown_mv};
+use crate::ext::power_policy::{
+    ALERT_MAX_CELL_MV, AutoShutdownError, PowerConfig, parse_auto_shutdown_mv, per_pack,
+};
 use crate::prefs::BATTERY_ALERT_BOARD_DEFAULT;
 use meshcore::txt::strncpy;
 
@@ -401,13 +403,15 @@ fn vcontact_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
         let v: u16 = if arg.starts_with(b"default") {
             BATTERY_ALERT_BOARD_DEFAULT
         } else {
-            // Numbers only, as for autoshutdown.
+            // Numbers only, as for autoshutdown. The limit is one cell's; the reading and the
+            // threshold are the whole pack's.
+            let max = per_pack(ALERT_MAX_CELL_MV, cx.host.caps().battery_cells());
             let (n, used) = strtol(arg);
             let tail_ok = arg[used..]
                 .iter()
                 .all(|b| matches!(b, b' ' | b'\r' | b'\n' | b'\t'));
-            if !arg.first().is_some_and(u8::is_ascii_digit) || !tail_ok || n > 5000 {
-                say!(cx, "ERROR: use 0 (off), 1-5000 mV, or default");
+            if !arg.first().is_some_and(u8::is_ascii_digit) || !tail_ok || n > max.into() {
+                reply!(cx, "ERROR: use 0 (off), 1-{max} mV, or default");
                 return true;
             }
             n as u16
@@ -477,6 +481,7 @@ fn alert_threshold_mv(cx: &Cx<'_>) -> u16 {
         },
         v_battery_alert_mv: p.v_battery_alert_mv,
         alert_enabled: true,
+        cells: cx.host.caps().battery_cells(),
     }
     .alert_threshold_mv()
 }

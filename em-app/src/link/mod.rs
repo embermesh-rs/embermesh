@@ -230,6 +230,16 @@ impl<A: CompanionLink, B: CompanionLink> CompanionLink for MultiLink<A, B> {
         }
     }
 
+    /// The reply target's answer; with no target connected a reply goes out as a push, which no
+    /// client waits for.
+    fn would_drop_reply(&self) -> bool {
+        match self.asker() {
+            Some(Side::A) => self.a.would_drop_reply(),
+            Some(Side::B) => self.b.would_drop_reply(),
+            None => false,
+        }
+    }
+
     /// See the routing rules on [`MultiLink`]. `Ok` when nobody is connected.
     fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
         if is_reply(frame)
