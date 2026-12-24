@@ -62,8 +62,7 @@ Choose one way.
 ### The web flasher
 
 Open <https://flasher.embermesh.dev/> in desktop Chrome or Edge, pick your board and role, and
-follow the page. It needs no tools. It lists the XIAO ESP32-S3, XIAO nRF52840, Heltec Mesh Node T1,
-Heltec Mesh Node T096, LilyGo T-Echo, RAK3401 and XIAO nRF54L15. See
+follow the page. It needs no tools. If your board or role is not in its list, use `cargo xtask`. See
 [flashing.md](../flashing.md#web-flasher).
 
 ### `cargo xtask`
@@ -84,6 +83,9 @@ cargo xtask flash xiao companion --serial <SERIAL>
   [flashing.md](../flashing.md#xiao-nrf54l15-swd).
 - A board that runs other firmware needs `--backup <dir>` on the ESP32-S3 boards. See
   [flashing.md](../flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112).
+- **ESP32-S3 boards: an image you build yourself accepts firmware from anyone in WiFi range while its
+  update hotspot is open**, unless you build it with your own key. Read
+  [Dev builds accept updates from anyone](../flashing.md#dev-builds-accept-updates-from-anyone) first.
 
 Check the result. A repeater, room server or sensor prints a text console on its USB serial port.
 Open the port, press Enter and type `ver`:
@@ -96,6 +98,22 @@ EmberMesh v1.19.0.1 (Build: 7 Dec 2026)
 A companion talks the app protocol on that port, so use the phone app instead (step 5).
 
 ## 4. Set the radio preset
+
+**Attach the antenna first.** Transmitting without one can damage the radio. A new node does not
+transmit until this step is done, but a node that ran ZephCore transmits as soon as it starts.
+
+**These boards have a power amplifier.** Their `set tx` value is not the power at the antenna. Before
+you set the preset, choose a value that keeps to your region's power limit:
+
+| Board | New node starts at | Highest `set tx` |
+|---|---|---|
+| RAK3401 1 W | 22: about 30 dBm (1 W) | 22: about 30 dBm |
+| Heltec T096 | 9: about 22 dBm | 22: about 28 dBm |
+| Heltec V4 and V4-R8 | 10: about 22 dBm | 22: about 28 dBm |
+| LilyGo T-Beam 1W | 10: about 20 dBm | 22: about 32 dBm |
+| B&Q Station G2 | 7: about 27 dBm | 19: about 35 dBm |
+
+`get tx` and `set tx <dbm>` show and change it. See [cli.md](../cli.md#radio).
 
 A new node listens but does not transmit until you set a radio preset. The build default may be
 illegal where you are. Use the frequency, bandwidth, spreading factor and coding rate that your
@@ -116,9 +134,6 @@ do the same thing. See [After flashing](../flashing.md#after-flashing) and
 
 A node upgraded in place from ZephCore keeps its preset. A KISS modem stores no preset: the host
 sends `SET_RADIO` after every boot.
-
-On a board with a power amplifier, keep to your region's power limit. `get tx` and `set tx <dbm>`
-show and change it. See [cli.md](../cli.md#radio).
 
 ## 5. Connect the phone app (companion)
 

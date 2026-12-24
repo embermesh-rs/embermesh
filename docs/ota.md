@@ -8,15 +8,15 @@ make this safe. The first half is for node owners. The second half,
 
 | Node | Path | Where it is covered |
 |---|---|---|
-| nRF52840 board (XIAO, Heltec T1, Heltec T096, T-Echo, RAK3401) | Bluetooth LE DFU through the bootloader | [nRF52840 boards](#nrf52840-boards-ble-dfu) |
+| Any nRF52840 board | Bluetooth LE DFU through the bootloader | [nRF52840 boards](#nrf52840-boards-ble-dfu) |
 | nRF52840 board with the GDFU bootloader (tested on one board) | GFSK radio DFU through the bootloader | [GDFU](#nrf52840-with-the-gdfu-bootloader) |
 | XIAO ESP32-S3: companion, repeater, room server, and the bridge repeaters (`repeater_bridge_rs232`, `repeater_bridge_espnow`) | A WiFi hotspot on the node and an upload page (the bridge does not run in the OTA mode) | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
 | XIAO ESP32-S3: repeater and room server uplink images (`repeater_uplink`, `room_server_uplink`) | The upload page on the node's address on your WiFi network (its uplink station). No hotspot | [Uplink images](#uplink-images) |
 | XIAO ESP32-S3: observer | The upload page on the observer's own network address | [Observer](#observer) |
 | XIAO ESP32-S3: sensor, KISS modem | None. Flash over USB | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | XIAO nRF54L15 | None. Flash over SWD | [flashing.md](flashing.md#xiao-nrf54l15-swd) |
-| RAK3112 | Released, marked Untested | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
-| B&Q Station G2, LilyGo T-Beam Supreme | Released, marked Untested. The same ways as the XIAO ESP32-S3, for the roles each board has | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
+| RAK3112, Heltec V3, V4 and V4-R8, B&Q Station G2, LilyGo T-Beam Supreme | Released, marked Untested. The same ways as the XIAO ESP32-S3, for the roles each board has | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
+| LilyGo T-Beam 1W | Released. The same ways as the XIAO ESP32-S3 | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
 | LilyGo T-Deck | Released, marked Untested. Four ways, all from the device's Firmware update app: web upload, a URL, Bluetooth, or a live hotspot | [LilyGo T-Deck](#lilygo-t-deck) |
 
 On a node with no OTA path, `start ota` replies `Err: no OTA in this build - flash over USB`.
@@ -225,7 +225,8 @@ hotspot that the node opens on request. You join the hotspot from a laptop or ph
 
 The node checks every update before it uses it:
 
-- The file must be signed with the release key built into the firmware.
+- The file must be signed with the release key built into the firmware. **A [dev build](#dev-builds)
+  has no key and skips this check.**
 - It must be for this board and this role.
 - It must hash to the value in its signed header.
 
@@ -306,8 +307,9 @@ mode replies `OTA already active` and does not extend the time limits.
 
 ### Protect the hotspot
 
-By default the hotspot is open. Anyone in range can join it, but they still cannot install
-anything that is not signed with the release key. To keep others off the network as well, make the
+By default the hotspot is open, so anyone in range can join it. On a release image they still cannot
+install anything that is not signed with the release key. **On a [dev build](#dev-builds) they can
+install any firmware for that board and role.** To keep others off the network, make the
 repeater or room server use WPA2:
 
 ```text
@@ -501,8 +503,8 @@ new firmware is still being tested.").
    Code  K7QM-2XPA
    ```
 
-   The code has eight symbols from letters and digits without 0/O, 1/I/L and U, so none can be
-   mistaken for another. **Show QR code** displays the address and the code as a QR code to scan,
+   The code has eight symbols: digits, and letters except I, L, O and U. If you type O it counts as
+   0, and I or L counts as 1. **Show QR code** displays the address and the code as a QR code to scan,
    with both written under it too.
 3. On a computer or phone on the same network, open the address (the page asks for the code if
    you typed it without one, or scanned nothing). Type the code. Choose the `.ota` file and upload.

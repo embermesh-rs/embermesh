@@ -244,6 +244,22 @@ The dispatcher, `AppApi`, has no thread and no hardware. The table at the start 
 | Log | 1 KiB waits to be read; older text is dropped and counted |
 | WiFi | Not together with an app. Turning the WiFi on closes the app; with it on, none opens |
 
+A page or dialog has limits of its own. Beyond one of them the call returns `nil, "too big"` and
+nothing is shown. An `id` that breaks its limit, a `max` of 0 and a dialog without buttons raise an
+error instead.
+
+| Limit | Value |
+|---|---|
+| Items on a page | 30 |
+| Label text | 200 characters |
+| Field `max` | 1 to 64, default 64. The field's text has at most `max` characters |
+| Button text | 40 characters |
+| Rows in a list | 100, each at most 40 characters |
+| Rows in all lists of a page | 200 |
+| `id` | 1 to 32 bytes, used once on the page |
+| Dialog text | 200 characters |
+| Dialog buttons | 1 to 3, each 1 to 16 characters |
+
 Holding the trackball for 2 seconds closes any app, whatever it does. Bksp also closes one that shows
 nothing and may not use the whole screen, such as one that only waits for messages. For 0.7 seconds after
 the page that asks about a message, Bksp does nothing in any app: a second press there is not meant for
