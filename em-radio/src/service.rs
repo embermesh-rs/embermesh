@@ -225,6 +225,15 @@ enum Applied {
     Lost(RadioFault),
 }
 
+/// Why a frame did not go on air.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotStarted {
+    /// The channel or the settings: the chip is in standby.
+    Refused(TxOutcome),
+    /// The chip failed, and may still be on the air. What the error says about it.
+    Failed(ChipHealth),
+}
+
 /// How far bring-up got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -1018,7 +1027,14 @@ impl<C: LoRaChip> RadioService<C> {
             // Not a clear channel: nobody looked.
             self.start_plain(&data[..len]).await
         };
-        if let Err(outcome) = started {
+        if let Err(why) = started {
+            let outcome = match why {
+                NotStarted::Refused(outcome) => outcome,
+                NotStarted::Failed(health) => {
+                    self.start_failed(health).await;
+                    TxOutcome::LbtRefused
+                }
+            };
             return self.finish(outcome, true).await;
         }
         self.gate.reset();
@@ -1061,8 +1077,8 @@ impl<C: LoRaChip> RadioService<C> {
 
     /// Listen before talk, then start the transmission: chip-side CAD then TX where the chip offers
     /// it, else one host CAD (which leaves the chip in standby) and a separate TX start. Books the
-    /// verdict; an error is the outcome of a frame that did not go on air (chip in standby).
-    async fn start_after_cad(&mut self, data: &[u8]) -> Result<(), TxOutcome> {
+    /// verdict.
+    async fn start_after_cad(&mut self, data: &[u8]) -> Result<(), NotStarted> {
         let params = self.cad_params();
         let cad = match self.chip.cad_then_tx(&params, data).await {
             Ok(CadTx::Started) => Ok((false, true)),
@@ -1078,16 +1094,16 @@ impl<C: LoRaChip> RadioService<C> {
                 let window =
                     time_on_air_ms(&self.cfg, MAX_TRANS_UNIT).saturating_add(LBT_BUSY_RX_SLACK_MS);
                 self.shared.note_lbt_busy(now_ms(), window);
-                return Err(TxOutcome::LbtRefused);
+                return Err(NotStarted::Refused(TxOutcome::LbtRefused));
             }
             Ok((false, on_air)) => on_air,
-            Err(e) => return Err(self.start_failed(&e).await),
+            Err(e) => return Err(NotStarted::Failed(C::error_health(&e))),
         };
         if C::HOST_LBT && !on_air {
             // Asked again: a new configuration may have come during the CAD.
             if !self.on_request() {
                 self.lbt_gated();
-                return Err(TxOutcome::Gated);
+                return Err(NotStarted::Refused(TxOutcome::Gated));
             }
             self.start_plain(data).await?;
         }
@@ -1095,21 +1111,21 @@ impl<C: LoRaChip> RadioService<C> {
         Ok(())
     }
 
-    /// Starts the transmission without a channel check. A failure leaves the chip in standby.
-    async fn start_plain(&mut self, data: &[u8]) -> Result<(), TxOutcome> {
-        match self.chip.start_tx(data).await {
-            Ok(()) => Ok(()),
-            Err(e) => Err(self.start_failed(&e).await),
-        }
+    /// Starts the transmission without a channel check.
+    async fn start_plain(&mut self, data: &[u8]) -> Result<(), NotStarted> {
+        self.chip
+            .start_tx(data)
+            .await
+            .map_err(|e| NotStarted::Failed(C::error_health(&e)))
     }
 
-    /// A channel check or a start that failed: the chip goes to standby and the packet back to the
-    /// queue. A chip that was reset is restarted, any other if two checks fail as well: one that
-    /// takes no command could still be in the start that follows a clear CAD.
-    async fn start_failed(&mut self, e: &C::Error) -> TxOutcome {
+    /// A channel check or a start that failed: the chip goes to standby. A chip that was reset is
+    /// restarted, any other if two checks fail as well: one that takes no command could still be in
+    /// the start that follows a clear CAD.
+    async fn start_failed(&mut self, health: ChipHealth) {
         let _ = self.chip.standby().await;
         self.lbt_error();
-        if C::error_health(e) == ChipHealth::Reset {
+        if health == ChipHealth::Reset {
             // Not left to a check: the failed start may have hidden the reset from it.
             self.fault = Some(RadioFault::ChipReset);
         } else {
@@ -1117,7 +1133,6 @@ impl<C: LoRaChip> RadioService<C> {
             self.misses.ask_twice = true;
             self.check_chip().await;
         }
-        TxOutcome::LbtRefused
     }
 
     fn lbt_error(&self) {
