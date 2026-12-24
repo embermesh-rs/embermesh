@@ -917,6 +917,8 @@ nrf52840 = [
 nrf54l15 = [
     "embassy-nrf/nrf54l15-app-s",
     "embassy-nrf/time-driver-grtc",
+    # The timer of the UART receive watch (vendor/embassy-nrf/PATCHES.md, 4).
+    "embassy-nrf/time",
     "nrf-mpsl/nrf54l15-app-s",
     "nrf-sdc/nrf54l15-app-s",
     "em-app/serial",

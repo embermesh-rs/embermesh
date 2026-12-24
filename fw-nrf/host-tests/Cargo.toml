@@ -23,6 +23,8 @@ em-maint = { path = "../../em-maint" }
 heapless = "0.9"
 
 [dev-dependencies]
+# The ring buffer of the vendored embassy-nrf's buffered UART, for the receive model.
+embassy-hal-internal = "0.5"
 # PNG output of the `render_screens` example (same crate and version as em-ui's simulator).
 png = "0.17"
 

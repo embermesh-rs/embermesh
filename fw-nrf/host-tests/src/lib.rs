@@ -15,6 +15,14 @@ extern crate std;
 #[allow(missing_docs)]
 pub mod pure;
 
+// The host-testable part of the vendored nRF54L buffered UART driver, and the model that runs it.
+#[cfg(test)]
+#[path = "../../../vendor/embassy-nrf/src/buffered_uarte/rx_watch.rs"]
+mod rx_watch;
+
+#[cfg(test)]
+mod buffered_uarte_rx;
+
 #[cfg(test)]
 mod nrf54_conformance;
 #[cfg(test)]
