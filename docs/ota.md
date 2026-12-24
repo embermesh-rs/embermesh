@@ -747,12 +747,17 @@ Rules:
 
 ### Release flow
 
-The Release workflow accepts pre-release tags only (`v<version>-rc.<n>`). Jobs that run build code
+The Release workflow accepts pre-release tags (`v<version>-rc.<n>`) and final ones (`v<version>`);
+the Prerelease workflow makes both (see
+[contributing.md](develop/contributing.md#branches-and-releases)). Jobs that run build code
 (cargo build scripts, proc-macros) have no secret and no environment. Only the two signing jobs run
-in the protected `release` environment, and they run no repository code and no cargo. The jobs:
+in the protected `release` environment, and they run no repository code and no cargo. Before they
+sign, they check the SHA-256 of the `xtask`, the scripts and the files to sign, and refuse a file to
+sign that is missing or extra. No job restores a cache that an earlier run saved. The jobs:
 
 | Job | Environment | What it does |
 |---|---|---|
+| `check` | none | Checks the tag against `embermesh/src/version.rs`, and looks up the `ember-meshcore` commit that every other job builds with. For a final release, it also checks that the summary `docs/releases/<tag>.md` is there, and which commit CI tested. The Prerelease workflow tags a separate commit. Its parent must be on `dev` and have passed CI and Firmware, or an earlier commit that differs only in documentation must have. |
 | `signer` | none | Builds `xtask`, which the signing jobs run. |
 | `scripts` | none | Uploads the release scripts, `.github/otafix.lock` and `.github/gdfu.lock` for the signing jobs. |
 | `build` | none | Builds the nRF images and the maint and wipe tools. |
@@ -763,7 +768,7 @@ in the protected `release` environment, and they run no repository code and no c
 | `gdfu` | none | The same for the GDFU updaters pinned in `.github/gdfu.lock`, and checks that each image is built for its board and band. |
 | `assemble` | none | Collects the files to publish, checks them, writes the tools bundle `embermesh-tools-<tag>.tar.gz`. |
 | `manifest-sign` | `release` | Makes `manifest.json` and signs it with `EM_MANIFEST_SIGNING_KEY`. It checks the signature against `EM_MANIFEST_PUBKEY`. |
-| `publish` | none | Creates a draft release with every file and the signed manifest, then publishes it. |
+| `publish` | none | Creates a draft release with every file and the signed manifest, checks that every file arrived, then publishes it: a `-rc.<n>` tag as a pre-release, a final one as the latest release. |
 
 A release publishes the signed `.ota` files for the companion, repeater and room server, `-merged.bin` for every XIAO ESP32-S3 role, and the
 manifest and its signature for the [web flasher](flashing.md#web-flasher). The manifest key is a
