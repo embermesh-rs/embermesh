@@ -164,7 +164,8 @@ fn sheet_kind(s: &Sheet) -> Result<(), Refusal> {
             | DialogKind::NotWritable
             | DialogKind::Unreadable(_)
             | DialogKind::DeleteOld { .. }
-            | DialogKind::AbortBackup => Ok(()),
+            | DialogKind::AbortBackup
+            | DialogKind::ChannelReplaced => Ok(()),
         },
         Sheet::Confirm { change, .. } => match change {
             // "Change PIN?" can name the new PIN.
@@ -207,6 +208,7 @@ fn sheet_id(s: &Sheet) -> &'static str {
             DialogKind::Unreadable(_) => "dialog:unreadable",
             DialogKind::DeleteOld { .. } => "dialog:delete-old",
             DialogKind::AbortBackup => "dialog:abort-backup",
+            DialogKind::ChannelReplaced => "dialog:channel-replaced",
         },
         Sheet::Confirm { change, .. } => match change {
             Change::Set { .. } => "sheet:confirm-set",
