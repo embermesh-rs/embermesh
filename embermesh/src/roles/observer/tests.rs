@@ -532,6 +532,38 @@ fn the_longest_packet_json_fits_the_payload_limit() {
 }
 
 #[test]
+fn the_longest_status_json_of_a_candidate_fits_the_payload_limit() {
+    // A status over the limit is not sent at all. The name is 31 bytes that each grow to six.
+    let s = StatusJson {
+        status: "online",
+        epoch: u32::MAX,
+        origin: &[1u8; 31],
+        origin_id: &[b'F'; 64],
+        freq: 2_480.123,
+        bw: 1_625.0,
+        sf: 12,
+        cr: 8,
+        model: "a board name of forty bytes, over any now",
+        firmware_version: "EmberMesh v1.19.0.1-rc.99",
+        battery_mv: u16::MAX,
+        uptime_secs: u32::MAX,
+        debug_flags: u32::MAX,
+        queue_len: u32::MAX,
+        noise_floor: i16::MIN,
+        tx_air_secs: u32::MAX,
+        rx_air_secs: u32::MAX,
+        recv_errors: u32::MAX,
+        packets_recv: u32::MAX,
+        packets_sent: u32::MAX,
+        repeat: false,
+    };
+    let mut out = [0u8; PUB_PAYLOAD_MAX];
+    let n = write_status_json(&mut out, &s).expect("fits");
+    let text = core::str::from_utf8(&out[..n]).expect("text");
+    assert!(text.contains("\"firmware_version\":\"EmberMesh v1.19.0.1-rc.99\""));
+}
+
+#[test]
 fn status_json_matches_the_c_format() {
     let s = StatusJson {
         status: "online",

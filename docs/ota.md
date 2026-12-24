@@ -8,15 +8,15 @@ make this safe. The first half is for node owners. The second half,
 
 | Node | Path | Where it is covered |
 |---|---|---|
-| nRF52840 board (XIAO, Heltec T1, Heltec T096, T-Echo, RAK3401) | Bluetooth LE DFU through the bootloader | [nRF52840 boards](#nrf52840-boards-ble-dfu) |
+| Any nRF52840 board | Bluetooth LE DFU through the bootloader | [nRF52840 boards](#nrf52840-boards-ble-dfu) |
 | nRF52840 board with the GDFU bootloader (tested on one board) | GFSK radio DFU through the bootloader | [GDFU](#nrf52840-with-the-gdfu-bootloader) |
 | XIAO ESP32-S3: companion, repeater, room server, and the bridge repeaters (`repeater_bridge_rs232`, `repeater_bridge_espnow`) | A WiFi hotspot on the node and an upload page (the bridge does not run in the OTA mode) | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
 | XIAO ESP32-S3: repeater and room server uplink images (`repeater_uplink`, `room_server_uplink`) | The upload page on the node's address on your WiFi network (its uplink station). No hotspot | [Uplink images](#uplink-images) |
 | XIAO ESP32-S3: observer | The upload page on the observer's own network address | [Observer](#observer) |
 | XIAO ESP32-S3: sensor, KISS modem | None. Flash over USB | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | XIAO nRF54L15 | None. Flash over SWD | [flashing.md](flashing.md#xiao-nrf54l15-swd) |
-| RAK3112 | Released, marked Untested | [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112) |
-| B&Q Station G2, LilyGo T-Beam Supreme | Released, marked Untested. The same ways as the XIAO ESP32-S3, for the roles each board has | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
+| RAK3112, Heltec V3, V4 and V4-R8, B&Q Station G2, LilyGo T-Beam Supreme | Released, marked Untested. The same ways as the XIAO ESP32-S3, for the roles each board has | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
+| LilyGo T-Beam 1W | Released. The same ways as the XIAO ESP32-S3 | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
 | LilyGo T-Deck | Released, marked Untested. Four ways, all from the device's Firmware update app: web upload, a URL, Bluetooth, or a live hotspot | [LilyGo T-Deck](#lilygo-t-deck) |
 
 On a node with no OTA path, `start ota` replies `Err: no OTA in this build - flash over USB`.
@@ -225,7 +225,8 @@ hotspot that the node opens on request. You join the hotspot from a laptop or ph
 
 The node checks every update before it uses it:
 
-- The file must be signed with the release key built into the firmware.
+- The file must be signed with the release key built into the firmware. **A [dev build](#dev-builds)
+  has no key and skips this check.**
 - It must be for this board and this role.
 - It must hash to the value in its signed header.
 
@@ -295,6 +296,8 @@ You need:
    EmberMesh v1.19.0.1 (Build: 7 Dec 2026)
    ```
 
+   A pre-release adds its number: `EmberMesh v1.19.0.1-rc.8`.
+
 The upload page shows the board, the role and the firmware version the node runs now. Use it to
 pick the matching file.
 
@@ -304,8 +307,9 @@ mode replies `OTA already active` and does not extend the time limits.
 
 ### Protect the hotspot
 
-By default the hotspot is open. Anyone in range can join it, but they still cannot install
-anything that is not signed with the release key. To keep others off the network as well, make the
+By default the hotspot is open, so anyone in range can join it. On a release image they still cannot
+install anything that is not signed with the release key. **On a [dev build](#dev-builds) they can
+install any firmware for that board and role.** To keep others off the network, make the
 repeater or room server use WPA2:
 
 ```text
@@ -371,7 +375,8 @@ does the wrong thing. Update one node first, and watch it before you do the rest
 ### Downgrade
 
 You can install an older signed release. The node checks the signature, the board and the role, not
-the version number.
+the version number. The T-Deck compares the version too, and asks first (see
+[Decide on the device](#decide-on-the-device)).
 
 ### Your first OTA update
 
@@ -498,8 +503,8 @@ new firmware is still being tested.").
    Code  K7QM-2XPA
    ```
 
-   The code has eight symbols from letters and digits without 0/O, 1/I/L and U, so none can be
-   mistaken for another. **Show QR code** displays the address and the code as a QR code to scan,
+   The code has eight symbols: digits, and letters except I, L, O and U. If you type O it counts as
+   0, and I or L counts as 1. **Show QR code** displays the address and the code as a QR code to scan,
    with both written under it too.
 3. On a computer or phone on the same network, open the address (the page asks for the code if
    you typed it without one, or scanned nothing). Type the code. Choose the `.ota` file and upload.
@@ -536,7 +541,8 @@ The T-Deck can fetch a package itself.
    ```
 
 2. Select **Check for update**. The page shows "Update available: `<version>`" with the size, or
-   says the version is the latest or older. **Install** (or **Install anyway...**) downloads it.
+   says that the version is the same as the running one, or older. **Install** (or
+   **Install anyway...**) downloads it.
 3. Decide on the device.
 
 The URL:
@@ -661,11 +667,17 @@ EmberMesh key. Choose **Restart now**, **Later** (it boots at the next restart; 
 
 **Anything else** is custom firmware: unsigned, signed with another key, a build with no update
 key, the same version or older, or an unreadable version. The sheet "Custom firmware" shows a
-warning and the facts (trust, version, SHA-256, where it came from; `UNSIGNED`, `DOWNGRADE`, "No
-update key: accepts unsigned from anyone", and the `http` or `https` server notes for a URL).
+warning and the facts (trust, version, SHA-256, where it came from; `UNSIGNED`, `DOWNGRADE` for an
+older version, "Same version as the running one", "No update key: accepts unsigned from anyone", and
+the `http` or `https` server notes for a URL).
 To install it, type the first 4 characters of the SHA-256 shown ("First 4 of the hash:"; upper or
 lower case), then choose **Install & restart** or **Install, restart later**. A wrong code
 installs nothing. You have 2 minutes; after that the image is discarded.
+
+A pre-release is older than the final release of the same version, and `rc.9` is older than `rc.10`.
+The pre-releases `v1.19.0.1-rc.1` to `rc.7` report `1.19.0.1`, like the final. So a T-Deck on one of
+them takes a later pre-release of that version for older, and the final for the same version. Install
+it with the code.
 
 Any discard, and a timeout, also locks uploads: the web window until you reopen it, Bluetooth until
 you unlock it.
@@ -677,7 +689,8 @@ you unlock it.
   (as in [Revert after a bad update](#revert-after-a-bad-update)). Until it is confirmed, the
   T-Deck refuses another update.
 - **Undo "Later".** Before the restart, select **Discard staged update**. The previous image is
-  selected again. This counts as a discard and locks uploads.
+  selected again. This counts as a discard and locks uploads. The T-Deck takes no other update
+  before a restart: it answers "Restart the T-Deck first."
 - **Unlock.** Web upload and hotspot: close and reopen the window. Bluetooth: select the `locked`
   row.
 - **Stuck, or no way to update.** Flash over USB ([flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
@@ -747,23 +760,31 @@ Rules:
 
 ### Release flow
 
-The Release workflow accepts pre-release tags only (`v<version>-rc.<n>`). Jobs that run build code
+The Release workflow accepts pre-release tags (`v<version>-rc.<n>`) and final ones (`v<version>`);
+the Prerelease workflow makes both (see
+[contributing.md](develop/contributing.md#branches-and-releases)). Jobs that run build code
 (cargo build scripts, proc-macros) have no secret and no environment. Only the two signing jobs run
-in the protected `release` environment, and they run no repository code and no cargo. The jobs:
+in the protected `release` environment, and they run no cargo and no repository code but a few scripts.
+Every job checks the files it gets from another job before it uses them: their SHA-256 must be the
+ones that the other job gave as an output, which no third job can change. A file that is missing,
+extra or changed stops the release (`.github/scripts/artifact-hashes.sh`). No job restores a cache
+that an earlier run saved. The build jobs get the tag, and every image reports it as its version (see
+[building.md](building.md#the-version)). The jobs:
 
 | Job | Environment | What it does |
 |---|---|---|
+| `check` | none | Checks the tag against `embermesh/src/version.rs`, and looks up the `ember-meshcore` commit that every other job builds with. For a final release, it also checks that the summary `docs/releases/<tag>.md` is there, and which commit CI tested. The Prerelease workflow tags a separate commit. Its parent must be on `dev` and have passed CI and Firmware, or an earlier commit that differs only in documentation must have. |
 | `signer` | none | Builds `xtask`, which the signing jobs run. |
-| `scripts` | none | Uploads the release scripts, `.github/otafix.lock` and `.github/gdfu.lock` for the signing jobs. |
+| `scripts` | none | Uploads the release scripts, `.github/otafix.lock` and `.github/gdfu.lock` for the signing jobs and `publish`. |
 | `build` | none | Builds the nRF images and the maint and wipe tools. |
-| `esp-build` | none | Builds the XIAO ESP32-S3 images with `EM_OTA_PUBKEY`. The `.ota` files leave it unsigned. It fails if the variable is not 64 hex digits. |
+| `esp-build` | none | Builds the XIAO ESP32-S3 images with `EM_OTA_PUBKEY`. The `.ota` files leave it unsigned. It fails if the variable is not 64 hex digits, or if an image reports another version than the tag (`.github/scripts/check-image-versions.py`). |
 | `esp-sign` | `release` | Signs the `.ota` files with `EM_OTA_SIGNING_KEY` (one step, on standard input) and checks that each published ESP32-S3 file carries the release key (`.github/scripts/verify-esp-key.py`). |
 | `em-web` | none | Builds the web flasher's wasm package, `em-web.tar.gz`. |
 | `otafix` | none | Fetches the OTAFIX bootloader updaters pinned in `.github/otafix.lock`, checks their SHA-256 and repackages them as DFU packages. |
 | `gdfu` | none | The same for the GDFU updaters pinned in `.github/gdfu.lock`, and checks that each image is built for its board and band. |
-| `assemble` | none | Collects the files to publish, checks them, writes the tools bundle `embermesh-tools-<tag>.tar.gz`. |
+| `assemble` | none | Collects the files to publish, checks them (also that every image reports the version of the tag), writes the tools bundle `embermesh-tools-<tag>.tar.gz`. |
 | `manifest-sign` | `release` | Makes `manifest.json` and signs it with `EM_MANIFEST_SIGNING_KEY`. It checks the signature against `EM_MANIFEST_PUBKEY`. |
-| `publish` | none | Creates a draft release with every file and the signed manifest, then publishes it. |
+| `publish` | none | Creates a draft release with every file and the signed manifest, checks that every file arrived, then publishes it: a `-rc.<n>` tag as a pre-release, a final one as the latest release. |
 
 A release publishes the signed `.ota` files for the companion, repeater and room server, `-merged.bin` for every XIAO ESP32-S3 role, and the
 manifest and its signature for the [web flasher](flashing.md#web-flasher). The manifest key is a

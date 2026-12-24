@@ -72,13 +72,13 @@ the BLE PIN from the app. The `wifi.*` commands exist on companions with WiFi on
 
 | Command | Reply or effect |
 |---|---|
-| `ver` | `EmberMesh v<MeshCore base>.<revision> (Build: <date>)` **(EM: ZephCore prints `1.18.3-zephcore` style)** |
+| `ver` | `EmberMesh v<MeshCore base>.<revision> (Build: <date>)`, with `-rc.<n>` after the revision on a pre-release **(EM: ZephCore prints `1.18.3-zephcore` style)** |
 | `board` | Board name |
 | `power` | `batt:<mV> mV usb:<yes\|no\|n/a> solar_chg:<..> ext:<yes\|no> charger:<yes\|no>` |
 | `reboot` | `OK - rebooting` |
-| `poweroff`, `shutdown` | `OK - powering off`. Wake with the board's wake button; see [flashing.md](flashing.md#heltec-t1-and-t-echo-notes). ESP32-S3: deep sleep. The XIAO wakes on its user button, the T-Beam Supreme on BOOT; the RAK3112 and the Station G2 need EN/RESET or a power cycle |
+| `poweroff`, `shutdown` | `OK - powering off`. Wake with the board's wake button; see [flashing.md](flashing.md#heltec-t1-and-t-echo-notes). ESP32-S3: deep sleep. The XIAO wakes on its user button, the T-Beam Supreme on BOOT; the RAK3112 and the Station G2 need EN/RESET or a power cycle. **(EM)** Refused from an app connected over WiFi: `Err - not available over WiFi, use USB or Bluetooth` ([companion-wifi.md](companion-wifi.md#what-a-tcp-client-cannot-do)) |
 | `clkreboot` | Set the clock to 15 May 2024 and reboot: `OK - clock reset, rebooting`. That time is not kept, and neither is the old one: after the reboot the clock is unset until it is set again (admin or app time sync, GPS, mesh time sync or network time, whichever the node has) |
-| `start dfu` | nRF52840: `OK - rebooting to UF2 DFU`. nRF54L15: `Err: no DFU bootloader on this chip - flash over SWD`, no reboot. ESP32-S3: `OK - rebooting to ESP32 download mode`; the chip then stays in its ROM loader until EN/RESET, a power cycle, or an xtask flash or reset (see [flashing.md](flashing.md#download-mode-and-power-off)) |
+| `start dfu` | nRF52840: `OK - rebooting to UF2 DFU`. nRF54L15: `Err: no DFU bootloader on this chip - flash over SWD`, no reboot. ESP32-S3: `OK - rebooting to ESP32 download mode`; the chip then stays in its ROM loader until EN/RESET, a power cycle, or an xtask flash or reset (see [flashing.md](flashing.md#download-mode-and-power-off)). **(EM)** Refused from an app connected over WiFi, as `poweroff` |
 | `start ota` | **(EM)** Starts an over-the-air update; steps in [ota.md](ota.md). nRF52840: `OK - rebooting to BLE OTA DFU`, then the bootloader waits for a DFU package over BLE. With the GDFU bootloader (version starting `gdfu-`; tested on one board) the reply is `OK: 0x<8 hex digits>`, the node's target ID, and the bootloader waits for a radio update (see [ota.md](ota.md#nrf52840-with-the-gdfu-bootloader)). ESP32-S3 companion and plain repeater and room server: `Started: http://192.168.100.1/update`, then the node reboots into OTA mode (hotspot `EmberMesh-OTA`). With `ota.ap password` the reply ends ` (WPA2 key <16 characters>)`; on a dev build with an open hotspot it ends ` (WARNING: dev build, unsigned updates accepted)`. In OTA mode: `OTA already active`. ESP32-S3 observer: `Started: http://<its network address>/update`, no reboot (its console shows `-> ` before the reply). ESP32-S3 `repeater_uplink` and `room_server_uplink` (no hotspot): the same on their WiFi station, no reboot; with the uplink off this boot `Error starting OTA: WiFi is off - set uplink.wifi.ssid, uplink.wifi.psk, uplink.enable on, then reboot`, without a network address yet `Error starting OTA: WiFi not connected - check uplink.wifi.ssid, uplink.wifi.psk and get uplink.status` (see [ota.md](ota.md#uplink-images)). `Error starting OTA: <n>` if the hotspot or page is not running or the observer has no address yet. ESP32-S3 sensor and KISS, and the nRF54L15: `Err: no OTA in this build - flash over USB` |
 | `stop ota` | ESP32-S3 in OTA mode: `OTA stopped`, then a reboot to normal operation. ESP32-S3 observer and uplink images, with the upload page open: `OTA stopped`, no reboot. Otherwise on those roles: `OTA not active`. Everywhere else: `Not supported` |
 | `powersaving`, `powersaving on`, `powersaving off` | `on` / `off`. On nRF boards, and on the ESP32-S3 images with no light sleep (on the XIAO ESP32-S3 and the RAK3112 the companion, KISS, observer, uplink and bridge images, and every Heltec WiFi LoRa 32 image), the setting is stored and replies `on - Immediate effect`; nothing changes. On the XIAO ESP32-S3 and RAK3112 repeater, room server and sensor images (light sleep) it takes effect at once, and `powersaving on` replies `on - After <n> s (console window)` while the awake window after boot or a user action is still open, else `on - Immediate effect` (ZephCore's replies). It is on by default on a new XIAO ESP32-S3 or RAK3112 repeater or room server and off on a sensor, as in ZephCore (see [Light sleep](differences.md#esp32-s3-light-sleep)) |
@@ -92,7 +92,7 @@ the BLE PIN from the app. The `wifi.*` commands exist on companions with WiFi on
 |---|---|
 | `clock` | Current UTC time |
 | `clock sync` | Set the clock from the sender's timestamp. A later time is set at once: `OK - clock set: <time>`. An earlier one is slewed: the clock runs at 11/12 speed until it matches, so it never goes back (`OK - clock slewing back <n> s`; a minute ahead takes 12 minutes, an hour 12 hours). A time before the firmware's build day is refused: `ERR: clock cannot go before the build day` |
-| `time <unix>` | Set the clock, as `clock sync`: `OK - clock set: <time>`, `OK - clock slewing back <n> s`, or `(ERR: clock cannot go before the build day)` |
+| `time <unix>` | Set the clock, as `clock sync`: `OK - clock set: <time>`, `OK - clock slewing back <n> s`, or `(ERR: clock cannot go before the build day)`. On a repeater, room server or sensor, a wrong time sent by a remote admin locks nobody out: send the right one before the node reboots **(EM)** |
 
 A new set while the clock is slewing starts from the time shown: an earlier time restarts the slew,
 a later one steps the clock and ends it. The companion app's time sync, GPS, network time and the
@@ -111,8 +111,8 @@ and the mesh time sync cannot set an earlier time while a slew is running.
 | `neighbor.remove <pubkey hex>` | `OK`, or `ERR: bad pubkey`. A key prefix matches |
 | `discover.neighbors` | Repeater only. `OK - Discover sent`; anything after the command gives `Err - discover.neighbors has no options`. EM refusals as for `advert` |
 | `password <new>` | Set the admin password (up to 15 characters). `password now: <new>`. An empty password replies `Error: empty admin password` **(EM: so does one of only spaces)**. One equal to the guest password, or to a set read-only password, replies `Error, must differ from guest and ro passwords` |
-| `setperm <perms hex> <pubkey hex>` | Repeater, room server, sensor. App format. `OK`, `Err - bad params`, `Err - bad pubkey`, `Err - invalid params`. Saved at once **(EM)** |
-| `setperm <pubkey hex> <perms dec>` | Same, Arduino format |
+| `setperm <perms hex> <pubkey hex>` | Repeater, room server, sensor. App format. `OK`, `Err - bad params`, `Err - bad pubkey`, `Err - invalid params`. Saved at once **(EM)**; on the room server about 5 s later, or before a reboot or power-off |
+| `setperm <pubkey hex> <perms dec>` | Same, Arduino format. `setperm <pubkey hex> 0` removes the client. It also lets a client back in that is refused because its clock was once far ahead: remove it, then let it log in again with the right time. Do it on the local console, or from another admin if the node's clock was set by a trusted source **(EM)**. Check the node's clock first, and set it with `time <unix>` if it is behind: what someone recorded of that client that is dated after the node's time can work again after the removal. On the local console of a node whose clock no trusted source has set, any older recording of it can too. See [differences.md](differences.md#security-and-access) |
 | `get acl` | **Local only.** Repeater, room server, sensor. `ACL:` then one `<perms hex> <pubkey hex>` line per entry. Guest entries (permissions 0) are skipped |
 | `room.post <message>` | Room server. Post as the server: `OK`, or `Err - empty message` |
 | `io`, `io <hex>`, `io r\|s\|t <hex>` | Sensor. Reads the board's GPIO word in hex, or writes it, or resets, sets or toggles the given bits, and replies the word read back. Whole word only: `iox` is not `io`. Unreadable hex: `Err - bad params`. **(EM: no board here has GPIO; it reads 0 and ignores writes)** |
@@ -122,6 +122,9 @@ and the mesh time sync cannot set an earlier time while a slew is running.
 Radio changes made with `set radio` and `set freq` are saved at once but run after a reboot. Until
 then, `get radio` shows the saved preset and `get radio.active` shows the one the radio runs.
 
+**On a companion**, `set tx` is also saved at once but used only after a reboot, and `tempradio`
+replies `OK` but changes nothing. Changing the power in the phone app works at once.
+
 | Command | Reply or effect |
 |---|---|
 | `get radio` | `> <freq>,<bw>,<sf>,<cr>` (the saved preset, in the form `set radio` takes) |
@@ -130,13 +133,13 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `tempradio <freq>,<bw>,<sf>,<cr>,<mins>` | Run a preset for `<mins>` minutes, then go back. Does not change saved prefs. Takes the same frequencies as `set radio`. `<mins>` is 1 to 35000. `OK - temp params for <mins> mins`, or `Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000` (`7-1000` on an LR2021, `10-500` on an LR1110; the radio's own range is named as for `set radio`) |
 | `get freq`, `set freq <mhz>` | Frequency alone. `set freq` is local only, takes the same frequencies as `set radio`, reboot to apply. On error: `Error: range 150-2500 MHz, or default`, or with the radio's range for a frequency it lacks |
 | `get tx`, `set tx <dbm>` | TX power. Range -9 to the board's ceiling **(EM: the ceiling is per board: 22 dBm, except 19 on the B&Q Station G2; `set tx 30` on a 22 dBm board replies `Error: range -9 to 22 dBm, or default`)**. Replies `OK - tx power=<n> dBm` |
-| `get dutycycle`, `set dutycycle <pct>` | `> 10.0%`. 10-100. `OK - <pct>%` |
+| `get dutycycle`, `set dutycycle <pct>` | `> 10.0%`. 10-100. `OK - <pct>%`. An average: a very busy node can send about twice this in an hour (see [Send queue](differences.md#send-queue)) |
 | `get af`, `set af <0-9>` | Raw airtime factor. Default 9 (10% duty cycle) |
-| `get int.thresh`, `set int.thresh <n>` | Interference threshold. `Error: not supported on companion` there |
+| `get int.thresh`, `set int.thresh <n>` | Interference threshold: dB above the noise floor, 0 (default) is off. While the channel reads louder than that, packets wait. **(EM: the noise floor follows noise that stays, so the node sends again, after some minutes at the default `probe.interval`)** With a threshold of 3 dB or less, or noise far above the floor, the node can stay silent for as long as the noise lasts. `Error: not supported on companion` there |
 | `get multi.acks`, `set multi.acks <0\|1>` | Extra ACK sends |
 | `get path.hash.mode`, `set path.hash.mode <0\|1\|2>` | Path hash size mode. Default 1 |
 | `get radio.rxgain`, `set radio.rxgain <on\|off\|0\|1>` | RX gain boost, applied live. `Error: unsupported` where the radio has none |
-| `get radio.fem.rxgain`, `set radio.fem.rxgain <..>` | External front-end LNA in the RX path: `on` (default) receives through the LNA, `off` bypasses it (about 17 dB less sensitive, less current). Applied at once and saved; transmit is unaffected. Only the Heltec T096 can switch it; every other board answers `Error: unsupported` and the setting is saved anyway |
+| `get radio.fem.rxgain`, `set radio.fem.rxgain <..>` | External front-end LNA in the RX path: `on` (default) receives through the LNA, `off` bypasses it (about 17 dB less sensitive, less current). Applied at once and saved; transmit is unaffected. Only the Heltec T096, V4.3 and V4-R8 can switch it; every other board (the V4.2 too) answers `Error: unsupported` and the setting is saved anyway |
 | `get rxduty`, `set rxduty <0\|1\|on\|off>` | RX duty cycle. `OK - rxduty=<n> (reboot to apply)`. **(EM: only the companion and sensor honour it; a repeater, room server or KISS modem always listens continuously, and `get radio.active` shows `dc:forced-off`)** |
 | `get txdelay` | `> slots (est=<n> win=<n>)`: every forward and every retry after a busy channel waits a random number of listen-before-talk slots, 1 to `win`. `est` is the contention estimate (copies heard per forward) and `win` grows with it, from 10 to 64. A companion always shows `est=-1.0 win=0` |
 | `get rxdelay`, `get direct.txdelay` | `> adaptive (...)`. Deprecated |
@@ -159,7 +162,7 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 
 | Command | Reply or effect |
 |---|---|
-| `get repeat`, `set repeat <on\|off>` | Forwarding. A room server and a sensor never forward: `set repeat on` on a room server replies `ERR - repeat now deprecated`. On a companion it is off-grid mode: local only, moves the radio to the nearest of 433.000, 869.495 or 918.000 MHz |
+| `get repeat`, `set repeat <on\|off>` | Forwarding. A room server and a sensor never forward: `set repeat on` on either replies `ERR - repeat now deprecated`. On a companion it is off-grid mode: local only, moves the radio to the nearest of 433.000, 869.495 or 918.000 MHz |
 | `get flood.max`, `set flood.max <0-64>` | Max flood hops. Default 64 |
 | `get flood.max.unscoped`, `set flood.max.unscoped <0-64>` | For floods with no region. Default 64 |
 | `get flood.max.advert`, `set flood.max.advert <0-64>` | For advert floods. Default 8 |
@@ -376,7 +379,7 @@ Repeater, room server and sensor roles with a region table.
 | `get guest.password`, `set guest.password <pw>` | Guest password. A non-empty one equal to the admin or read-only password replies `Error, must differ from admin and ro passwords` |
 | `get ro.password`, `set ro.password <pw>`, `set ro.password` | Read-only password (repeater and sensor logins get the read-only role; the room server keeps it unused). `> <pw>`; `OK`. With no value it is cleared (read-only logins off). A non-empty one equal to the admin or guest password replies `Error, must differ from admin and guest passwords` |
 | `get owner.info`, `set owner.info <text>` | Use `\|` for a newline |
-| `get allow.read.only`, `set allow.read.only <on\|off>` | Room server only |
+| `get allow.read.only`, `set allow.read.only <on\|off>` | Room server only. On: anyone can log in as a read-only guest. After 4 wrong passwords in 180 seconds no password is checked until the time is over: a login gets guest rights, also with the right password. Admins and members the room knows keep their rights. If someone keeps sending wrong passwords, this goes on for as long as they do. The way out: add the key with `setperm <pubkey hex> 3` (admin) or `2` (member), on the local console or from an admin the room knows **(EM)** |
 | `get tz.offset`, `set tz.offset <-12..14>` | Display time zone in hours. Companion: any number in range, `OK`, else `Error, must be from -12 to +14`; shown as set (`> 5.3`, `> 5.75`). Other roles: whole quarter hours (`5.75`), `OK - tz.offset=5.75`. Display only; the clock stays UTC. On the T-Deck companion it also sets the screen's time zone to "Manual offset" (see [differences.md](differences.md)) |
 | `get bootloader.ver` | The UF2 bootloader's version token, for example `> 0.9.2-OTAFIX2.3-BP1.4` or `> gdfu-<version>`, or `> unknown` if the board has none (nRF54L15, ESP32-S3) or the bootloader's version text is not found |
 | `get ota.ap`, `set ota.ap <open\|password>` | **(EM)** ESP32-S3 repeater and room server with the hotspot only; elsewhere, also on the `repeater_uplink` and `room_server_uplink` images (no hotspot), `??: ota.ap` and `unknown config: ota.ap ...`. Whether the OTA hotspot is open (default) or WPA2 with a new key for each `start ota`, shown in its reply. `> open` or `> password`; `OK - ota.ap=<value>`; any other value: `Error: must be open or password`. See [ota.md](ota.md#protect-the-hotspot) |
@@ -405,16 +408,16 @@ Repeater, room server and sensor roles with a region table.
 | `stats-packets` | **Local only.** `{"recv":..,"sent":..,"flood_tx":..,"direct_tx":..,"flood_rx":..,"direct_rx":..,"recv_errors":..}` |
 | `log start`, `log stop`, `log erase` | Repeater and room server: start or stop the packet log, or erase it. `   logging on`, `   logging off`, `   log erased`. A remote admin can run all three. Logging is off after every boot. Other roles reply the same but write nothing |
 | `log` | Repeater and room server, **local console only**: prints the packet log, then `   EOF`. A remote `log` replies `Unknown command`. On the other roles it prints only `   EOF` |
+| `get meshtimesync`, `set meshtimesync <on\|off>` | Correct the clock from signed adverts heard on the mesh. Default off. `get` prints the full evidence table on the local console only |
 
 The packet log is kept in two files of 8 KiB each, so it holds about 16 KiB; when both are full,
 the oldest is dropped. The log is written to flash in batches, never closer than 30 s apart, so a
 power cut can lose the last minute. Details: [differences.md](differences.md#cli). **(EM: ZephCore
 writes no log file)**
-| `get meshtimesync`, `set meshtimesync <on\|off>` | Correct the clock from signed adverts heard on the mesh. Default off. `get` prints the full evidence table on the local console only |
 
 ## GPS
 
-On boards with a GPS (Heltec T1, Heltec T096, LilyGo T-Echo, ThinkNode M1 V1.0, T-Echo Lite with the GPS module). Without one: `Error, gps provider not found` and
+On boards with a GPS (Heltec T1, T096 and T114, LilyGo T-Echo and T-Deck, Seeed T1000-E, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag, ThinkNode M3, ThinkNode M1 V1.0, T-Echo Lite with the GPS module). Without one: `Error, gps provider not found` and
 similar. The replies are MeshCore 1.19's, and the GPS guard's are ZephCore 1.18.3's. **(EM: the
 GPS guard is on by default, where ZephCore's release builds leave it out; see
 [differences.md](differences.md#gps-guard-zephcore-1183), also for what the receiver driver
@@ -466,7 +469,7 @@ Local only, from USB or the app's CLI. Each `set` is saved.
 | `help`, `?` | Lists these commands |
 | `get v.contact`, `set v.contact <on\|off\|1\|0>` | The virtual contact (v-contact). `v.contact: on` or `v.contact: off`; `OK - v.contact on` or `OK - v.contact off`; any other value: `ERROR: use on\|off\|1\|0`. Default on |
 | `get contacts.overflow`, `set contacts.overflow <on\|off\|1\|0>` | **(EM)** T-Deck on-device UI image only: keep the contacts that do not fit the table on the microSD card (see [differences.md](differences.md#keeping-extra-contacts-on-the-card-opt-in-off-by-default)). `contacts.overflow: on` or `contacts.overflow: off`; `OK - contacts.overflow on` or `OK - contacts.overflow off`; any other value: `ERROR: use on\|off\|1\|0`. Default off. Applies at once. Other companion images accept and save it but have no card store, so it does nothing there |
-| `get v.batteryalert`, `set v.batteryalert <mV\|0\|default>` | Low-battery alert threshold. `v.batteryalert: off`, `v.batteryalert: <mV> mV` or `v.batteryalert: default (<mV> mV)`; `set` replies `OK - v.batteryalert off`, `OK - v.batteryalert <mV> mV` or `OK - v.batteryalert default (<mV> mV)`. 1-5000 mV, 0 off; anything else: `ERROR: use 0 (off), 1-5000 mV, or default` |
+| `get v.batteryalert`, `set v.batteryalert <mV\|0\|default>` | Low-battery alert threshold. `v.batteryalert: off`, `v.batteryalert: <mV> mV` or `v.batteryalert: default (<mV> mV)`; `set` replies `OK - v.batteryalert off`, `OK - v.batteryalert <mV> mV` or `OK - v.batteryalert default (<mV> mV)`. 1-5000 mV, 0 off; anything else: `ERROR: use 0 (off), 1-5000 mV, or default`. The default is 200 mV above `autoshutdown`, or 3500 mV without one. **(EM)** The LilyGo T-Beam 1W reports two cells in series (6000 to 8400 mV), so its limit is 10000 mV and its default 7000 mV |
 | `get autoshutdown`, `set autoshutdown <mV>` | Low-battery power-off threshold. 0 is off. Default 3200 mV on nRF52 boards. Absent on a build without auto-shutdown |
 | `get wifi.*`, `set wifi.*` | Companions with WiFi only (the boards are in [companion-wifi.md](companion-wifi.md)): `set wifi.ssid`, `set wifi.pwd`, `get wifi.pwd`, `set wifi.clear`, `get`/`set wifi.enabled`, `get wifi.ssid`, `get wifi.status`, `get wifi.ip`. Changes apply at the next reboot. In the app CLI over WiFi (TCP), `get wifi.pwd` replies `> Err - not available over WiFi`. **(EM)** `get wifi.keyexport` (`> 0` or `> 1`) and `set wifi.keyexport <0\|1>`: whether an app over WiFi may export the private key ([the risk](companion-wifi.md#apps-that-need-the-private-key)). Default 0. Applies at once. Cannot be turned on while a WiFi change waits for a reboot (`Err - WiFi settings changed, reboot first`). Turns itself off when a remote contact or a WiFi app changes the network. `> wifi.keyexport is now 1. Warning: anyone who can reach the WiFi port can copy the private key. Network: <name>` or `> wifi.keyexport is now 0`; any other value: `ERROR: use 0\|1`; over WiFi: `Err - not available over WiFi`. Elsewhere: replies as an unknown config |
 
@@ -480,7 +483,8 @@ The same contact delivers the node's own notices:
 
 - **Battery alert.** When the battery falls to the `v.batteryalert` threshold, the node sends a
   notice. Set the threshold with `set v.batteryalert <mV>`; `0` turns it off and `default` uses
-  the board's default.
+  the board's default. There is no notice while the board sees external power. Most ESP32-S3
+  boards cannot see it, so there the notice can also come while a low battery charges.
 - **Low-battery power-off.** Before the node powers off at the `autoshutdown` threshold, it sends
   a notice. With the app connected, it powers off about 3 s later so the app can fetch it.
 - **Restart.** After a restart the node says why, using the labels of `get pwrmgt.bootreason`.
@@ -882,12 +886,19 @@ replies `unknown config: bridge.delay 5` **(EM)**. `set` commands save at once.
 `flood.advert.gap` and `flood.rate`, `get flood.retry.stats` and `get flood.drop.stats`; the
 companion's [find me](#find-me) commands.
 
+**A limit of the failure budget** that `get mac.throttled` counts: on a repeater, room server or
+sensor, 4 messages that fail to decrypt within 5 minutes make the node ignore that sender until the
+5 minutes end. It knows the sender only by the first byte of its key, which anyone can copy. So
+someone in range can lock one admin or room member out, for up to 5 minutes at a time. A login still
+gets through, but the commands after it do not. Forwarding goes on. It can also happen by accident:
+avoid having two servers whose public keys start with the same byte.
+
 ## Defaults of a fresh node
 
 | Setting | Value |
 |---|---|
 | Radio preset (not applied until you set one) | 869.618 MHz, 62.5 kHz, SF 7, CR 5 |
-| TX power | 22 dBm |
+| TX power | 22 dBm. Heltec T096: 9. Heltec V4 and V4-R8, LilyGo T-Beam 1W: 10. B&Q Station G2: 7 |
 | Admin password | a known default; the console warns while it is set. Change it |
 | Guest password | empty. On a repeater, empty means open guest access; on a room server and a sensor, empty disables guests |
 | Read-only password | empty (read-only logins off) |

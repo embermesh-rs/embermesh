@@ -13,8 +13,14 @@
 #                                                     url-signed-http url-signed-https url-dns
 #                                                     url-github reflash); ends with `leaks`
 #                                                     (the helper checks the update URL itself)
+#   tdeck-ota.sh shot [--allow-git] <MAC> [file.png]  a picture of what the UI draws (the bench
+#                                                     console's `ui shot`) as a PNG, mode 600; by
+#                                                     default in a private folder outside any git
+#                                                     work tree (a file inside one is refused
+#                                                     unless --allow-git). See "Pictures" below.
 #   tdeck-ota.sh page                                 the upload page's old-tab behaviour, in
 #                                                     node with a stand-in device (no board)
+#   tdeck-ota.sh test-shot                            the tests of `shot` (no board)
 #   tdeck-ota.sh leaks <file>...                      grep files for the WiFi SSID and PSK
 #   tdeck-ota.sh final <MAC>                          build and flash the normal image
 #
@@ -33,6 +39,15 @@
 # them out of it at once, and starts every program of its own without them); never a command
 # line. They are never printed; `leaks` hands them to grep on its standard input and prints only
 # whether a secret was found.
+#
+# Pictures: `shot` shows what the UI would draw (`Ui::draw`), not the panel, the backlight or the
+# keyboard light. The device refuses, with a reply that says why, the pages that can show a
+# secret (the backup passphrase, the update page with its web upload code, hotspot key and WiFi
+# password form, the QR code, the Bluetooth PIN), and says "not available" when an app has the
+# display. A picture shows whatever the allowed pages show: messages, contact names and
+# positions, and anything typed or received, a password somebody wrote in a chat included. Keep
+# it out of shared logs, issues and commits. The picture's lines never go to console.log; the
+# PNG goes where you say.
 #
 # The ota-bench image prints the web window's code on its console: bench only. Address the
 # board by MAC only; stop any other reader of the port first. Never on a node in use.
@@ -93,11 +108,12 @@ pubkey_of() {
     printf '%s' "$k"
 }
 
-# Builds the T-Deck companion with the key of $1 (a key directory) and the extra flags.
+# Builds the T-Deck companion with the key of $1 (a key directory) and the extra flags. Not as a
+# release: a tag (EM_RELEASE_TAG) would not match the changed versions.
 build() {
     local key="$1"
     shift
-    (cd "$repo" && EM_OTA_PUBKEY="$(pubkey_of "$key")" cargo xtask build lilygo-tdeck companion "$@")
+    (cd "$repo" && unset EM_RELEASE_TAG && EM_OTA_PUBKEY="$(pubkey_of "$key")" cargo xtask build lilygo-tdeck companion "$@")
 }
 
 sign() {
@@ -123,8 +139,7 @@ cmd_prep() {
     outside_git "$b"
     outside_git "$pkg"
     git -C "$repo" diff --quiet -- "$version_rs" || die "$version_rs has local changes"
-    base="$(sed -n -E 's/^pub const VERSION: &str = concat!\("([0-9.]+)", "\.", "([0-9]+)"\);/\1.\2/p' "$version_rs")"
-    [ -n "$base" ] || die "cannot read the version from $version_rs"
+    base="$(bash --noprofile --norc "$repo/.github/scripts/version.sh")" || die "cannot read the version from $version_rs"
     local rev="${base##*.}"
     trap 'git -C "$repo" checkout -- "$version_rs"' EXIT
 
@@ -210,6 +225,17 @@ case "$sub" in
         exit "$rc"
         ;;
     leaks) cmd_leaks "$@" ;;
+    shot)
+        allow=()
+        if [ "${1:-}" = "--allow-git" ]; then allow=(--allow-git); shift; fi
+        [ "$#" -ge 1 ] && [ "$#" -le 2 ] || die "shot [--allow-git] <MAC> [file.png]"
+        check_mac "$1"
+        python3 -I -u "$here/tdeck_ota.py" shot ${allow[@]+"${allow[@]}"} "$@"
+        ;;
+    test-shot)
+        [ "$#" -eq 0 ] || die "test-shot"
+        python3 -I "$here/test_shot.py"
+        ;;
     page)
         [ "$#" -eq 0 ] || die "page"
         node "$here/page_old_tab.js" "$repo/fw-esp/web/handheld-update.html"

@@ -678,14 +678,15 @@ impl core::fmt::Debug for UiBound {
     }
 }
 
-/// What identifies a channel for [`UiBound::Channel`]: a SHA-256 over its secret and its name. It
-/// depends on the secret, so it never goes to an app, into a log or onto the card.
-#[cfg(any(test, feature = "ui-apps"))]
+/// What tells a channel from any other that takes its slot (`UiBound::Channel`, and the open chat):
+/// a SHA-256 over its secret and its name. It depends on the secret, so it never goes to an app,
+/// into a log or onto the card. An app writes all 32 bytes of the name, so what it left after the
+/// zero byte at the end of the name does not count.
 pub fn channel_tag(d: &ChannelDetails) -> [u8; 32] {
     let mut tag = [0u8; 32];
     meshcore::crypto::sha256_into(
         &mut tag,
-        &[b"embermesh/ui/channel", &d.channel.secret, &d.name],
+        &[b"embermesh/ui/channel", &d.channel.secret, d.name_bytes()],
     );
     tag
 }
@@ -1307,6 +1308,24 @@ mod tests {
             rssi_dbm: -100 - i16::from(n),
             time: n.is_multiple_of(2).then_some(1_796_688_000 + u32::from(n)),
         }
+    }
+
+    /// An app writes all 32 bytes of a name, and may leave anything after its end.
+    #[test]
+    fn a_channel_tag_is_of_the_name_and_not_of_what_follows_it() {
+        let tag = |name: &[u8], secret: u8| {
+            let mut d = ChannelDetails::default();
+            d.name[..name.len()].copy_from_slice(name);
+            d.channel.secret[0] = secret;
+            channel_tag(&d)
+        };
+        let team = tag(b"Team", 1);
+        assert_eq!(tag(b"Team\0old name", 1), team);
+        assert_ne!(tag(b"Team 2", 1), team);
+        assert_ne!(tag(b"Tea", 1), team);
+        assert_ne!(tag(b"Team", 2), team);
+        // A name without an end is all of it.
+        assert_ne!(tag(&[b'a'; 32], 1), tag(&[b'a'; 31], 1));
     }
 
     #[test]

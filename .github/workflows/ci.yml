@@ -238,8 +238,14 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-root-
       - name: Unit tests of release-manifest.py
         run: python3 -I .github/scripts/test_release_manifest.py
+      # The release tag, its notes, the ember-meshcore commit, the check that CI passed, and what the
+      # publish job of release.yml tells GitHub.
+      - name: Unit tests of the tag, notes and publish steps
+        run: python3 -I .github/scripts/test_release_scripts.py
       - name: Unit tests of check-release-boards.py
         run: python3 -I .github/scripts/test_check_release_boards.py
+      - name: Unit tests of check-image-versions.py
+        run: python3 -I .github/scripts/test_check_image_versions.py
       # The split of build.yml's image jobs.
       - name: Unit tests of image_shards.py
         run: python3 -I .github/scripts/test_image_shards.py
@@ -349,3 +355,6 @@ jobs:
         run: rustup toolchain install
       - name: host-tests
         run: cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
+      # The host side of the T-Deck bench's `ui shot`: standard library only, no board, no pyserial.
+      - name: T-Deck bench shot tool
+        run: python3 -I fw-esp/tools/hil/tdeck-ota/test_shot.py

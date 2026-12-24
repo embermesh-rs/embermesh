@@ -42,6 +42,7 @@ pub fn signed_image() -> PendingImage {
         https_unverified: false,
         plain_http: false,
         downgrade_from: None,
+        same_version: false,
         source: UpdateSource {
             via: Via::Web,
             label: label("192.168.1.23"),
@@ -272,6 +273,10 @@ pub fn scenarios(out: &mut Vec<(&'static str, Ui)>) {
     out.push(("fw-ask-older", ui));
     let mut n = node_with(checked("0.9.2", Trust::Signed, VersionCmp::Same));
     out.push(("fw-checked-same", update_page(&mut n)));
+    let mut n = node_with(checked("0.9.2", Trust::Signed, VersionCmp::Same));
+    let mut ui = update_page(&mut n);
+    key(&mut ui, &mut n, 13, t);
+    out.push(("fw-ask-same", ui));
     let mut n = node_with(checked("", Trust::Unsigned, VersionCmp::Unknown));
     out.push(("fw-checked-unknown", update_page(&mut n)));
     let mut n = node_with(receiving(
@@ -348,6 +353,29 @@ pub fn scenarios(out: &mut Vec<(&'static str, Ui)>) {
                 version: ver("0.9.1"),
                 trust: Trust::Signed,
                 downgrade_from: Some(ver("0.9.2")),
+                custom: true,
+                left_s: Some(112),
+                ..signed_image()
+            },
+        ),
+        // Both versions as long as they get: a candidate, and the one before it.
+        (
+            "fw-sheet-downgrade-candidate",
+            PendingImage {
+                version: ver("v1.19.0.1-rc.10"),
+                trust: Trust::Signed,
+                downgrade_from: Some(ver("EmberMesh v1.19.0.1-rc.11")),
+                custom: true,
+                left_s: Some(112),
+                ..signed_image()
+            },
+        ),
+        (
+            "fw-sheet-same-version",
+            PendingImage {
+                version: ver("0.9.2"),
+                trust: Trust::Signed,
+                same_version: true,
                 custom: true,
                 left_s: Some(112),
                 ..signed_image()

@@ -18,8 +18,7 @@ Roles: **companion** (phone app over BLE or USB), **repeater**, **room server**,
 **KISS modem**, and on the ESP32-S3 boards the **observer** (hears the mesh and publishes each
 packet as JSON to an MQTT broker over WiFi; ZephCore-compatible; released for the XIAO ESP32-S3; see
 [docs/observer.md](docs/observer.md)). Separate **bridge repeater** images join two repeaters over
-a serial cable (RS232) or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
-ESP32-S3; the RAK3112 ones too, marked Untested (see
+a serial cable (RS232) or ESP-NOW. They are not in the releases yet: build them yourself (see
 [docs/bridges.md](docs/bridges.md)).
 
 > [!NOTE]
@@ -53,6 +52,7 @@ ESP32-S3; the RAK3112 ones too, marked Untested (see
 | LilyGo T-Beam 1W | ESP32-S3 | SX1262 + 1 W PA, PA fan | companion, repeater, room server, sensor, KISS, observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB |
 | B&Q Station G2 | ESP32-S3 | SX1262 + PA | companion, repeater, room server, sensor, KISS, observer, and repeater and room server with the MQTT uplink | Released, marked Untested (not tested on hardware yet; expect bugs) |
 | LilyGo T-Beam Supreme (SX1262 only) | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (not tested on hardware yet; expect bugs) |
+| LilyGo T-Deck | ESP32-S3 | SX1262 | companion, used on its own screen and keyboard, with Lua apps | Released, marked Untested (expect bugs) |
 
 The RAK4631 images read WisBlock environment sensors: a RAK1901 (SHTC3: temperature, humidity) and
 a RAK1906 (BME680: temperature, humidity, pressure, altitude, gas resistance), as telemetry for
@@ -145,7 +145,9 @@ Espressif toolchain; `cargo xtask build all --no-esp` skips them
    flashes. Do not erase the whole chip. The XIAO
    nRF54L15 is flashed over SWD (`cargo xtask flash xiao54 <role>`, after a backup). An ESP32-S3 board
    is flashed with `cargo xtask flash <board> <role> --serial <MAC>` (the board's MAC address); a node
-   that runs another firmware also needs `--backup <dir>`. Per-board steps:
+   that runs another firmware also needs `--backup <dir>`. **An ESP32-S3 image you build without your
+   own key accepts firmware from anyone in WiFi range while its update hotspot is open**: read
+   [Dev builds](docs/flashing.md#dev-builds-accept-updates-from-anyone) first. Per-board steps:
    [docs/flashing.md](docs/flashing.md).
 3. **Set your radio preset.** A new node listens but does not transmit until you choose a preset,
    because the build default may be illegal where you are:
@@ -226,4 +228,4 @@ MIT. See [LICENSE](LICENSE).
 
 ## Versioning
 
-The firmware version is `<upstream MeshCore version>.<EmberMesh revision>`, currently v1.19.0.1 (MeshCore 1.19.0, revision 1). It is defined once in `embermesh/src/version.rs`. Cargo package versions stay at semver 0.1.0.
+The firmware version is `<upstream MeshCore version>.<EmberMesh revision>`, currently v1.19.0.1 (MeshCore 1.19.0, revision 1). It is defined once in `embermesh/src/version.rs`. A pre-release adds its number, as v1.19.0.1-rc.8. Cargo package versions stay at semver 0.1.0.

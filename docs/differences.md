@@ -75,18 +75,20 @@ illegal where you are, so it listens but does not transmit.
 | Remote CLI with timestamp 0 | Never reaches the command handler on a repeater, room server or sensor (replay check; see [Misconceptions](#misconceptions)) | Runs as remote: the local-only commands answer as to any remote admin |
 | Remote CLI replay (same or older timestamp, per contact) | Not checked | Refused |
 | Admin traffic when the client's clock is over 1 h behind the node | Accepted | Refused until the clock syncs (repeater, room server, sensor) |
+| A wrong time set by a remote admin (`time`, `clock sync`) | The clock takes it. Admins get in until a reboot; then the replay marks start at the wrong time | The clock takes it, with the same replies. The admin replay floor (the hour in the row above) goes no further than the sender's own clock, so a mistyped `time` can be put right at once, by its author or another admin (repeater, room server, sensor). Put it right before the node reboots: a node that keeps its clock over a reboot anchors the floor to the time it kept. A `time` typed on the local console moves the floor to that time |
 | A time set earlier than the clock shows (`time`, `clock sync`, the app's time sync, GPS, network time, the mesh time sync) | Slewed since 1.18.3: the clock runs at 11/12 speed until it matches, so it never goes back or repeats a second; `OK - clock slewing back <n> s`. Only a time before the firmware's build day is refused (`(ERR: clock cannot go before the build day)`, `ERR: clock cannot go before the build day`, `ERR_CODE_ILLEGAL_ARG` to the app). `clkreboot` steps back at once. A reset in the middle of a slew drops the lead that was left | The same rate, replies and refusal, with these differences. (1) A reset in the middle of a slew resumes it: the retained clock keeps the lead (one extra word that older images ignore), the clock comes back showing the time it showed, and the admin replay floor is anchored to the true time (the shown time less the lead), so an admin whose clock is right is not refused while the node's clock runs ahead. (2) `clock sync` with a sender time of 4294967295, which would wrap to 0 and slew the whole clock, replies `ERR: clock cannot go before the build day`. (3) A GPS fix dated before the build day does not set the clock. (4) While a slew is running, an earlier time from the mesh time sync is refused (the clock keeps its slew; a trusted source can still retarget it). (5) What the uplink and the observer sign with never goes back while the clock slews; its slack over the clock shrinks as the clock catches up. (6) Known limit: a slew drags the clock at 11/12 speed, so a node held in a slew drifts that far from real time for as long as it lasts (ZephCore does the same), and the retained lead after a panic or halt is an estimate (unchanged while the slew would still have been running, else none). (7) A slewing set is not written to the retained clock, and the repeater, room server and sensor move their clock-anchored bookkeeping only for a forward step |
-| Replay after a reboot | Marks restart at the boot clock less 10 s | Last-seen times persist: the login and CLI mark in `repeater/acl_ts` (unchanged, so an older EmberMesh still reads it), and the request mark, the blank re-login mark, each client's recent replies and the reply guard in `repeater/acl_mk` (format `EMM2`; the earlier `EMM1` is still read, and an image that knows only `EMM1` ignores the file). Without `acl_mk` the request mark starts at the login mark. The marks of read-only shared logins (RAM-only entries) and of evicted non-guest entries are in `repeater/acl_sh` (format `EMS1`, at most 40 keys, present only while there is one, written at the same 10-minute flush), so a recorded read-only login and the requests after it are refused after a reboot too; guest marks are not kept. A reply that would change state if sent back (`password now: ...`, see below) is written at once, not at the 10-minute flush |
+| Replay after a reboot | Marks restart at the boot clock less 10 s | Last-seen times persist: the login and CLI mark in `repeater/acl_ts` (unchanged, so an older EmberMesh still reads it), and the request mark, the blank re-login mark, each client's recent replies and the reply guard in `repeater/acl_mk` (format `EMM2`; the earlier `EMM1` is still read, and an image that knows only `EMM1` ignores the file). Without `acl_mk` the request mark starts at the login mark. The marks of read-only shared logins (RAM-only entries) and of evicted non-guest entries are in `repeater/acl_sh` (format `EMS1`, at most 40 keys, present only while there is one, written at the same 10-minute flush), so a recorded read-only login and the requests after it are refused after a reboot too; guest marks are not kept. On a room server the marks of an admin who is made a member are not kept either: remove the admin first (`setperm <key> 0`), then add them again with the new role. Do that from another admin, or set the right time on the local console first (`time <unix>`): there, without a trusted time, the removal forgets the marks (see `setperm <key> 0` below). Each of the three files is replaced atomically, so a power cut or a failed save leaves the old one. When a client moves between the files (removed, evicted, or back again), its marks are in the new file before they leave the old one. A reply that would change state if sent back (`password now: ...`, see below) is written at once, not at the 10-minute flush |
 | Requests (REQ) and the replay mark | A request has its own mark; a login resets it (1.18.3) | The same, on the sensor too. Only a request the role answers moves the mark (as ZephCore). A request must be strictly newer than the last one (ZephCore 1.19.0: a repeated request is answered once), so a replayed keep-alive that sets `forceSince` cannot rewind the client's sync point |
 | Blank (password-less) re-login | Answered above the login mark; resets the request mark (1.18.3) | Answered above the login mark and the client's last blank re-login (its own mark), so a recorded one cannot be replayed; never lowers the request mark (only a password login clears a forged one) |
-| Failed-login limit (4 wrong passwords in 180 s) | No password is compared until the window ends (1.18.3) | The same, on the sensor too, except for a key that is already an admin in the access list (the request decrypted with its key), so a stranger cannot lock the admins out. A clock step moves the window with the clock |
+| Failed-login limit (4 wrong passwords in 180 s) | No password is compared until the window ends (1.18.3) | The same, on the sensor too, except for a key that is already an admin in the access list (the request decrypted with its key), so a stranger cannot lock the admins out. A clock step moves the window with the clock. On a room server with `allow.read.only on`, ZephCore answers a wrong password as a guest login and does not count it. Here it counts too (a login without a password does not), and while the limit is spent nobody is refused, but no password is compared: everyone who signs in is a guest, except such an admin key. Members the room knows keep their rights. A member or admin it does not know yet gets guest rights until the window ends. The count is for the whole node, so four wrong passwords every 180 s, from anyone in range, keep it so for as long as they go on. The way out is to add the key: `setperm <key> 3` (admin) or `setperm <key> 2` (member), on the local console or from an admin the room knows |
 | Our own CLI replies sent back as commands | The last 16 replies are refused, until a reboot (1.18.3) | The last 16 replies are refused, and so is each client's recent reply (up to 6 per client, matched by timestamp and content, so a real command at a reply's timestamp still runs), as a command or as a request; both survive a reboot. A reply is forgotten once the client's own clock passes it. When a 7th reply arrives, the oldest ordinary reply is pushed out and nothing else changes. Replies that would change state if sent back (`password now: ...`, replies that start with a space, which a `region load` would read as a region row, and every reply while a load runs) are kept longest: only when all 6 are such replies is the oldest pushed out, and the client's last timestamp raised to its timestamp, so a client whose clock is behind the node's waits until its clock passes it before the next command runs |
 | Budget of failed datagrams per source hash (4 MAC failures in 5 min) | Every role; a good MAC refused for its content counts | Repeater, room server and sensor only (a companion or KISS modem must hear every peer, and a one-byte hash is easy to collide with or spend on purpose); a good MAC never counts. `get mac.throttled` (new) shows the datagrams not decrypted since boot |
-| Failed BLE pairings | No limit | Connectable advertising pauses 30 s after a failure, doubling to 8 min |
+| Failed BLE pairings | No limit | Connectable advertising pauses 30 s after the first failure, then 60 s after each further one, until a pairing succeeds |
 | BLE pairing method | LESC, plus legacy for some hosts | LESC only |
-| Time to type the BLE PIN | 15 s from connect | 15 s to start pairing, then 60 s from passkey entry |
+| Time to type the BLE PIN | 15 s from connect | 15 s to start pairing, then 60 s from passkey entry (15 s after a failed pairing, until one succeeds) |
 | Bonded link below authenticated level | Kept | Disconnected |
-| `setperm` | Saved later | Saved at once |
+| `setperm` | Saved about 5 s later | Repeater and sensor: saved at once. Room server: saved about 5 s later, as ZephCore, and also before a reboot, a power-off or a restart into the bootloader, so the change is not lost |
+| Removing a client whose clock was once far ahead (`setperm <key> 0`; repeater, room server, sensor) | The client is refused until that date, or until the node reboots | The marks survive a reboot (see above), so `setperm <key> 0` lowers them, also in `repeater/acl_sh`. Marks that lie ahead of the node's trusted time go down to that time; the others stay. From a remote admin they go no lower than the admin's own clock. On a node without a trusted time, the local console forgets the marks, and a remote `setperm` leaves them. The client can then log in again with the right time. The price: what someone recorded of that client that is dated after the time the marks went down to can be replayed. For an admin's recordings that ends at their date, on a node that knows the time; for other clients, and after a power cut, only when the client is let in again and sends something newer. What was recorded before that time stays refused. **Check the node's clock first, and set it with `time <unix>` if it is behind** (for example after days switched off): else today's recordings are among those that work again. After a removal on the console of a node without a trusted time, every recording of that client can be replayed, of any age. Recordings stay encrypted, and nobody can make new ones. A key that is no longer in the list still gets `Err - invalid params`: give it a role first (`setperm <full key> 3`), then `setperm <key> 0` |
 | Room guest login when the access list is full | Evicts the least-active user. MeshCore 1.19 evicts an unsaved entry (a guest) first, else the least-active saved non-admin | Evicts guests only; refused if none; admins are never evicted |
 | Read-only password (`set ro.password`, MeshCore 1.19) | Not in ZephCore 1.18.3. MeshCore 1.19: the repeater and the sensor give role read-only (1) | The same. The room server keeps the password and does not use it, as MeshCore |
 | Sensor guest and read-only logins (MeshCore 1.19) | ZephCore 1.18.3: admin only. MeshCore 1.19: a guest password (blank = guests off) gives role guest with the base telemetry only (battery, MCU temperature); a shared read-only login gets no location (no `LPP_GPS` in telemetry or pushes, and a subscription that watches `LPP_GPS` is refused) | The same. A read-only role given with `setperm` is saved and not shared, so it sees the location, as MeshCore |
@@ -107,7 +109,7 @@ differs:
 |---|---|---|
 | Device Information, Manufacturer Name | `ZephCore` | `EmberMesh` |
 | Device Information, Software Revision | `Zephyr` | `Embassy` |
-| Device Information, Firmware Revision | ZephCore's version, e.g. `1.18.3-zephcore` | EmberMesh's version, e.g. `EmberMesh v1.19.0.1` (what the app's device query shows, in both) |
+| Device Information, Firmware Revision | ZephCore's version, e.g. `1.18.3-zephcore` | EmberMesh's version, e.g. `EmberMesh v1.19.0.1`, or `EmberMesh v1.19.0.1-rc.8` for a pre-release. The app's device query shows the same text, in both, but for a pre-release of EmberMesh: see [CLI](#cli) |
 | Device Information, Model Number | A separate model string per board | The board name `ver` reports. The same on the T1, T-Echo, XIAO nRF54L15 and XIAO ESP32-S3; ZephCore says `Seeed XIAO nRF52840` (EmberMesh `XIAO nRF52840`) and `RAK3401 1W` (EmberMesh `RAK 3401`) |
 | A phone writes the GAP Device Name (encrypted link) | Becomes the Bluetooth name until the next name change | Answered as accepted, not applied: the name follows the node name |
 | Supervision timeout, T-Deck only | Preferred Connection Parameters say 420 ms | They say 5 s (the other three values, and every other board, are as ZephCore), and an authenticated link below 2 s is asked once for the relaxed parameters (15 to 45 ms, latency 4, 5 s): some computers use the reported value for the whole link and lose it on a weak signal |
@@ -238,7 +240,15 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
 
 Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md).
 
-- `ver` prints `EmberMesh v<MeshCore base>.<revision> (Build: <date>)`.
+- `ver` prints `EmberMesh v<MeshCore base>.<revision> (Build: <date>)`. A pre-release adds its
+  number to the version, `EmberMesh v1.19.0.1-rc.8`, here and wherever the node reports it. In the
+  answer to the app's device query the version has 20 bytes, so a pre-release leaves out the name
+  there: `v1.19.0.1-rc.8`. The version is also in a repeater's or room server's answer to a request
+  for its owner info, which has a size limit. On `v1.19.0.1` the node name and the owner info
+  together can have at most 142 bytes when the request came over a known path, and 136 when it
+  came as a flood, less the bytes of the path it took. With more, no answer is sent. Where its
+  longer version would not fit (from 138 and 132 bytes on `v1.19.0.1-rc.8`), a pre-release leaves
+  out the name here too, so it answers whenever the final release does.
 - Flood auto-resend and repeater spam rules are new: `get/set flood.retry`, `flood.retry.wait`,
   `flood.advert.gap` and `flood.rate`, `get flood.retry.stats` and `get flood.drop.stats`. They are
   EmberMesh additions, not in ZephCore. FluxCore has `flood.retry` with the same command names;
@@ -296,7 +306,7 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
 - `get radio.active` is new. It also shows the RX duty-cycle state (`dc:on`, `dc:off`,
   `dc:fallback` or `dc:forced-off`).
 - `advert`, `advert.zerohop` and `discover.neighbors` refuse while transmit is off.
-- `set tx` refuses a value above the board's ceiling (22 dBm on the boards today).
+- `set tx` refuses a value above the board's ceiling (22 dBm on most boards, 19 on the B&Q Station G2, 17 on the AB Labs LR2021 carrier).
 - `erase` and `region save` always reply `OK`, even if the write fails.
 - `rxduty` is honoured only by the companion and the sensor.
 - `io` on the sensor writes through the board's GPIO word, but no board here has one: it reads 0
@@ -483,8 +493,8 @@ Steps and limits: [ota.md](ota.md). What differs from ZephCore:
 | Role | Difference |
 |---|---|
 | Repeater | Telemetry subscriptions (`REQ_TYPE_SUBSCRIBE` 0x08, `REQ_TYPE_UNSUBSCRIBE` 0x09, MeshCore 1.19) as upstream: read-only role and above, timeout capped at 1 h, pushes on change, direct or flooded in the subscription's scope. Unlike upstream, a shared read-only subscriber gets pushes without `LPP_GPS` records and may not watch `LPP_GPS` (the sensor's rule; upstream's repeater sends it the position). The sensors are read only while a subscription is active (upstream reads every minute, which on a GPS board asks for a fix); the first push comes at most one interval (60 s) after the subscription, as upstream's. An `LPP_GPS` delta watches movement (a distance in metres), as on the MeshCore 1.19 sensor; upstream's repeater compares it as a plain number. A delta list shorter than its stated length is padded with zeros, and the `LPP_GPS` test reads the padded list. At most 4 shared logins hold a subscription at once (upstream: no limit but the access list), since every push to a client without a path is a flood. A telemetry request (`REQ_TYPE_GET_TELEMETRY_DATA`) reads the board's sensors with the requester's mask, as upstream (a guest gets the base telemetry); unlike upstream's repeater, a shared read-only login gets no location there either. No voltage field if the board has no battery reading. |
-| KISS modem | Own identity. `KEY_EXCHANGE` with an invalid peer key answers `INVALID_PARAM`. `SET_TX_POWER` also applies to the radio at once. `ENCRYPT_DATA` takes up to 184 bytes of plaintext, as ZephCore 1.18.3 (upstream MeshCore takes more). Protocol version 2 in MeshCore 1.19's form: `GetCapabilities`, the AGC reset interval (4 s steps, 0 to 1020 s, 32 s at power-on; a reset waits for a transmission and for host output, and the radio skips it while a frame arrives and on a chip that needs none), the FEM state (RX gain only, on the Heltec T096, the one board whose FEM receive path is switchable; elsewhere the capability bits are clear, `GetFemState` is `0 0` and a change answers `Unsupported`; a change over KISS is not saved, and the state read back is the one asked for, which the radio applies a moment later) and the boosted RX gain. ZephCore 1.18.3 answers the AGC commands with `Unsupported`. `SetRxBoostedGain` answers `TxBusy` while host output waits, as upstream, but this modem reads no host input while its output queue is full, so the request usually waits instead. The boosted-gain state reported is the last one set, not read back from the chip. |
-| Sensor | Never forwards. Compares passwords in constant time and, as the EmberMesh repeater and room server, compares none while the failed-login limit is spent, keeps separate request and blank re-login marks, refuses its own CLI replies sent back as commands or requests and drops texts that are not valid UTF-8 text then zero padding (see [Security and access](#security-and-access)). Refuses an empty admin password. No voltage field if the board has no battery reading. Boot advert about 10.5 s after boot. A telemetry subscription is capped at 1 h, as on the MeshCore 1.19 repeater (upstream's sensor grants any `u16` timeout, about 18 h), and at most 4 shared logins hold one at once. A new subscribe keeps the snapshot of the last push, as upstream. |
+| KISS modem | Own identity. `KEY_EXCHANGE` with an invalid peer key answers `INVALID_PARAM`. `SET_TX_POWER` also applies to the radio at once. `ENCRYPT_DATA` takes up to 184 bytes of plaintext, as ZephCore 1.18.3 (upstream MeshCore takes more). Protocol version 2 in MeshCore 1.19's form: `GetCapabilities`, the AGC reset interval (4 s steps, 0 to 1020 s, 32 s at power-on; a reset waits for a transmission and for host output, and the radio skips it while a frame arrives and on a chip that needs none), the FEM state (RX gain only, on the boards whose FEM receive path is switchable: the Heltec T096, V4.3 and V4-R8; elsewhere the capability bits are clear, `GetFemState` is `0 0` and a change answers `Unsupported`; a change over KISS is not saved, and the state read back is the one asked for, which the radio applies a moment later) and the boosted RX gain. ZephCore 1.18.3 answers the AGC commands with `Unsupported`. `SetRxBoostedGain` answers `TxBusy` while host output waits, as upstream, but this modem reads no host input while its output queue is full, so the request usually waits instead. The boosted-gain state reported is the last one set, not read back from the chip. |
+| Sensor | Never forwards, and refuses `set repeat on` (`ERR - repeat now deprecated`), as ZephCore; MeshCore's sensor takes it and forwards. Compares passwords in constant time and, as the EmberMesh repeater and room server, compares none while the failed-login limit is spent, keeps separate request and blank re-login marks, refuses its own CLI replies sent back as commands or requests and drops texts that are not valid UTF-8 text then zero padding (see [Security and access](#security-and-access)). Refuses an empty admin password. No voltage field if the board has no battery reading. Boot advert about 10.5 s after boot. A telemetry subscription is capped at 1 h, as on the MeshCore 1.19 repeater (upstream's sensor grants any `u16` timeout, about 18 h), and at most 4 shared logins hold one at once. A new subscribe keeps the snapshot of the last push, as upstream. |
 | Observer | Listen only; never transmits. See [Observer](#observer) |
 | Room server | The login reply sends `FIRMWARE_VER_LEVEL` 2, as ZephCore (stock MeshCore 1.19 sends 1). Request dropped before the replay window advances when the job queue is busy, so a client retry works. A request at the same timestamp as the last one is not answered again, as ZephCore 1.19.0. Can have the MQTT uplink (ZephCore's room server has none). See [Repeater and room server uplink](#repeater-and-room-server-uplink) |
 
@@ -763,6 +773,14 @@ battery alert, the low-battery power-off notice and the restart notice) works as
   contact. ZephCore refuses it. While there is room it is stored like any contact, as in
   ZephCore. A real contact named `v...` added to a full table is therefore dropped without an
   error.
+- **Low-battery alert on two cells.** The LilyGo T-Beam 1W reports two cells in series (6000 to
+  8400 mV), so there `set v.batteryalert` takes up to 10000 mV and the default is 7000 mV. A reading
+  below 4000 mV counts as no battery, and the alert can come again once the battery has risen 300 mV
+  above the threshold. ZephCore, which has no T-Beam 1W, has 5000, 3500, 2000 and 150 mV for every
+  board, as EmberMesh has on the others.
+- **Boards that cannot see a charger** (every ESP32-S3 but the T-Deck). The low-battery alert counts
+  them as running from the battery, as ZephCore does. The automatic power-off never acts on them;
+  ZephCore counts them as running from the battery there too.
 - **Long replies** are cut into 150-byte messages as in ZephCore, but a cut never splits a UTF-8
   character: it moves back to the character's first byte. A notice held while the clock is not
   set is cut to 127 bytes the same way (ZephCore cuts at a byte); today's notices are all ASCII.
@@ -841,6 +859,15 @@ from it:
   ZephCore's keys; the T-Deck edits and uses them. The backlight has 16 steps, so the brightness
   goes in steps of about 6 %, and the lowest setting is still lit. `msg_lt` (the message light)
   is not offered: the T-Deck has no LED.
+- **A channel that changes under an open chat.** When the phone app puts another channel in the slot
+  of the open chat (or gives the channel another name or secret), the screen closes the chat, drops
+  the unsent text and says "Channel changed". A text that still waited to go out fails instead. The
+  messages of the old channel stay in the chat of that slot. The text of one goes to the new channel
+  only when you select "Send as new" and confirm it: the screen asks first and names the channel of
+  now. After a restart the T-Deck cannot tell which channel an older message went to, so it asks for
+  each of them.
+- **One unsent text is kept** in RAM when you leave a chat, and is there again when you open that chat
+  again. A text in another chat replaces it. A restart loses it.
 - The chat view puts a day divider ("Today", "Yesterday", a weekday within the last week, else
   the date) above the first message of each day, while the node's clock is set. Days, like every
   time on the screen, follow the time zone (next item): the divider changes at the zone's
@@ -901,7 +928,9 @@ from it:
   be trying codes. The next window has a new code. A browser on the same network uploads the
   `.ota` file, and the image is installed only after the user decides on the device (a signed,
   newer image: Restart now or Later; anything else: typing the first four characters of its
-  SHA-256 within two minutes). The decision lights the screen if it was dark, and a decision
+  SHA-256 within two minutes). After "Later" the user can still discard the installed image; the
+  T-Deck then takes no other update before a restart and says "Restart the T-Deck first." (over
+  Bluetooth the refusal has the code for busy). The decision lights the screen if it was dark, and a decision
   with the two-minute limit keeps it lit until it is answered. The code is valid only while
   that window is open, but it is part of the address the user opens: the page removes it from
   the address bar and the history at once, though a browser may still keep it (in its history,
@@ -935,7 +964,8 @@ from it:
   download): the CLI never takes over or switches a window the user opened. `stop ota` answers
   `OTA stopped` for the hotspot `start ota` opened, and `OTA not active` otherwise, also while
   an upload runs (it never cuts one short). Turning the Hotspot row on while the hotspot
-  `start ota` opened is up hands it to the device (same key, same code): `stop ota` then answers
+  `start ota` opened is up hands it to the device, with a new key and a new code (devices that joined
+  with the old key are dropped): `stop ota` then answers
   `OTA not active`. Without the feature the replies above stay.
   `start ota` and `stop ota` are local only on the T-Deck (the USB console and the app's CLI
   command): a contact with remote-CLI permission gets `Unknown command`, as for the other
@@ -1016,6 +1046,12 @@ MeshCore do not use the card. What this changes:
   or a change made on a computer) is left out of the history and of backups; the Storage screen
   says some stored data is damaged, and a backup records each skipped range as a `damaged` line
   (see [flashing.md](flashing.md#the-t-decks-microsd-card)).
+- **The oldest history goes only for a small reserve.** The device deletes the oldest pieces of the
+  history when less than 64 MiB, or less than 10% on a card under 640 MiB, is free, and only when that
+  is enough to get there: files of the user that fill the card do not cost the history. A full card is
+  not treated as a broken one: the store stays in use, a snapshot of the contacts or channels that
+  does not fit is left out (the one before it stays), and the screen says "Card full" once. See
+  [flashing.md](flashing.md#the-t-decks-microsd-card).
 - **A reboot or power-off from the device writes the latest contacts and channels to the card**
   (it waits up to 4 seconds for that, less when the list is short), after the waiting messages
   and a commit. A backup that is running then is stopped and deleted.
@@ -1119,6 +1155,10 @@ What differs from ZephCore:
   again and does not delete it. ZephCore does so only when the last app has left.
   A USB or Bluetooth app that left and came back counts as the same app until its `CMD_APP_START`,
   which clears the pending confirmation, as in ZephCore.
+- **An app's edit of a room server contact keeps the read position.** The node remembers up to which
+  post it has read a room. When the app saves a contact (a new name, favourite, path), ZephCore sets
+  that back to 0, and at the next login the room sends the posts it still holds again. EmberMesh
+  keeps it, as MeshCore does. A contact that is removed and added again starts from 0.
 - **A push no app can take waits.** ZephCore drops a push for every app whose link is full. EmberMesh
   sends it to every app with room, and waits only while no connected app has room, so a lone app
   loses no push. An app that is short of room while another takes the push misses it, as in
@@ -1183,6 +1223,12 @@ What differs from ZephCore:
   `erase` replies `Err - not available over WiFi`: a reset brings back the default Bluetooth PIN and
   erases the bonds. A TCP `CMD_APP_START` also leaves the shared signing state and a held
   v-contact confirmation alone.
+- **No power-off and no flashing mode over TCP.** The app CLI's `start dfu`, `poweroff` and `shutdown`
+  reply `Err - not available over WiFi, use USB or Bluetooth`, in a message to the v-contact too. After
+  them the node stays off, or in its ROM loader, until someone goes to it, and the TCP port has no
+  password. ZephCore runs them. `reboot` and `start ota` still work over TCP, because the node comes
+  back by itself. USB, Bluetooth, the device's own screen and button, and a remote contact with the
+  remote-CLI permission are not affected.
 - **No remote powers granted over TCP.** A contact added or updated over TCP never gets the
   remote-CLI permission (an existing contact keeps its stored one), and the app CLI's
   `set find.allow` replies `Err - not available over WiFi`.
@@ -1190,7 +1236,12 @@ What differs from ZephCore:
   remote contact with the remote-CLI permission may run (upstream allows it); it gets
   `Unknown command`. This holds on every companion with WiFi.
 - **A slow TCP client does not hold up Bluetooth and USB.** Replies that find the TCP queue full
-  are dropped for TCP only (the contact dump waits for room instead, so none of it is lost). A
+  are dropped for TCP only (the contact dump waits for room instead, so none of it is lost). A stored
+  message whose reply would be dropped is not sent to anyone and stays stored: the client gets it
+  when it asks again, and the other apps get their one copy then. A request for the next message
+  confirms the last one, so it waits, with everything the client sent after it, while the last one is
+  not yet in the TCP socket. ZephCore confirms it at once, and the message is lost if the connection
+  then ends. A
   queue that stays full, or a send that is stuck, for 10 seconds closes the client. ZephCore
   closes it after 2 seconds, which a few lost WiFi packets can reach.
 - **One client at a time, with a keep-alive.** As in ZephCore, a second client is refused while one
@@ -1351,12 +1402,26 @@ Deliberate differences:
    trusted. ZephCore's repeater sends only the status.
 6. **Login tokens are signed only from a trusted clock**: a `time` typed on the local console,
    GPS, a retained clock or network time, between March 2026 and two years after the build. A
-   remote admin's `time` or `clock sync` sets the clock and the admin replay floor as before, but
-   not the time tokens and the self-advert are signed with. Network time follows the observer's
+   remote admin's `time` or `clock sync` sets the clock and the admin replay floor (see
+   [Security and access](#security-and-access)), but not the time tokens and the self-advert are
+   signed with. Network time follows the observer's
    rule (item 11 there): it sets the clock, but moves the signing time by more than a day only
-   when the mesh time sync's consensus agrees. Network time also holds off the mesh time sync,
-   as in ZephCore; on the room server it may step the clock back. A failed SNTP query is retried
-   as on the observer.
+   when the mesh time sync's consensus agrees. The admin replay floor has a rule of its own, also
+   on firmware more than two years old:
+   - An answer within a day of the floor, or one the mesh time sync's consensus agrees with, moves
+     the floor and confirms it.
+   - On a node without a trusted clock the first answer makes the floor. The next answer replaces
+     it, up or down, until one confirms it. A clock kept over a reboot or a power-off is not
+     confirmed either (it stood still while the node was off), so the first answer replaces it.
+   - An answer more than a day from a confirmed floor does not move it. If the next answer is
+     within a day of that one, the two lower the floor if they are behind it. They never raise it:
+     the mesh or an admin's `time` does.
+
+   After an answer that settles nothing the node asks again (30 s, doubling to 10 minutes). It
+   stops when two answers in a row agree, or after 8 answers, and goes on at the next address
+   lease. So one wrong answer cannot lock the admins out, or leave the floor too low, for long.
+   Network time also holds off the mesh time sync, as in ZephCore; on the room server it may step
+   the clock back. A failed SNTP query is retried as on the observer.
 7. **A remote admin cannot redirect a login token.** Over the mesh, `set mqttN.audience`,
    `auth`, `transport` and `verify off` (and the main broker's `mqtt.*` equivalents) reply
    `ERR local console only`. So does ZephCore's `set uplink.mqtt.tls` when it would lower the
@@ -1700,8 +1765,9 @@ differences:
   - **Wrong-board halt (EmberMesh only).** At boot the image reads the chip's PSRAM from eFuse
     before it takes a pin, and halts if this image would drive the chip's PSRAM bus (a V3 or V4
     image on a V4-R8) or set up an octal PSRAM that is not there (a V4-R8 image on another chip).
-    A V3 image on a V4, or the reverse, boots with a warning. The halt message goes only to the
-    USB-Serial-JTAG port, so a V3 shows none. `cargo xtask` runs the same eFuse check before it
+    A V3 image on a V4, or the reverse, boots with a warning. The halt message goes to the
+    USB-Serial-JTAG port and to UART0 at 115200 baud, which a V3 shows on its USB port. It repeats
+    every 5 s. `cargo xtask` runs the same eFuse check before it
     flashes or backs up.
   - **V3 wired link.** The V3's USB port is a CP2102 on UART0 at 115200 baud, as in ZephCore, not
     the chip's USB-Serial-JTAG port. `cargo xtask` needs `--port` for it (see
@@ -1848,8 +1914,8 @@ that comes in needs a free place in the same pool.
   multipart copies, the ACK itself goes.
 - **A forward is dropped after waiting 30 minutes** past the time it was due. ZephCore and MeshCore
   send it however old it is. By then its sender has given up or tried again. The time is longer than
-  a node waits for airtime after using up its duty cycle: 24 minutes at worst, with a 1% limit on
-  SF12 at 62.5 kHz. Only when several long packets wait for airtime at such a setting can the later
+  a node waits for airtime after using up its duty cycle: about 2.4 minutes at worst, with the lowest
+  limit (10%) on SF12 at 62.5 kHz. Only when many long packets wait for airtime at such a setting can the later
   ones be dropped where ZephCore would still send them.
 - **The node's own packets are never dropped for their age** (replies, ACKs, adverts, room posts,
   the app's messages), and may use every place. An automatic resend (`flood.retry`) counts as a
@@ -1858,6 +1924,14 @@ that comes in needs a free place in the same pool.
   ACK does not come in time, also when the first copy is still waiting for a free channel, so
   clients that do not answer can fill the pool. EmberMesh waits until the push has left, and does
   not count that wait as a failed push.
+- **A very busy node can go over its duty cycle limit for an hour or more.** The limit is an average,
+  not a cap on each hour. MeshCore and ZephCore have the same rule. A node saves up to a full hour's
+  allowance while it is quiet, and earns more while it spends it. At the default 10%, the first very
+  busy hour can reach about 20%, or about 26% with the longest packets. With the longest packets it
+  can also stay at about 16% for as long as it is that busy, because a packet may start with half its
+  airtime left and the rest is not counted. Only a node whose send queue never empties gets near
+  these numbers. The limit cannot be set below 10%, so if your region's law allows 10% in any hour,
+  such an hour breaks it.
 - **Only the node's own admin packets pass a spent duty cycle.** ZephCore lets the queue out beyond
   the limit while a request, response, login or control packet is due, so that the owner can still
   reach a node that has used up its airtime. It does not ask whose packet it is, and it may send
@@ -1883,7 +1957,9 @@ that comes in needs a free place in the same pool.
   activated`. Connection progress (WiFi joins, broker connects, SNTP) is not logged: read it with
   `get uplink.status` or `get wifi.status` / `get mqtt.status`. CLI replies are unchanged.
 - After two failed boots in a row, the node stays in a fault console (`reboot`, `dfu`, `erase`)
-  instead of boot-looping. On the nRF54L15, `dfu` replies that it needs SWD.
+  instead of boot-looping. On the nRF54L15, `dfu` replies that it needs SWD. A power loss or a
+  short power dip is not a failed boot. A crash is, even if the bootloader has cleared the reset
+  reason.
 - Radio sleep holds the radio in reset until the next probe. System OFF powers the board's own
   rails down (GPS, display, buzzer, PA rails).
 - On the XIAO nRF54L15, System OFF also turns the LED off (it is active low), cuts the antenna
@@ -1901,6 +1977,34 @@ that comes in needs a free place in the same pool.
   [Transmit guard](#transmit-guard)), also when they change during a channel check the node's
   processor runs. ZephCore counts a radio that is not configured as a failed start. A
   busy or failed channel check counts as in ZephCore.
+- **`int.thresh` and lasting noise.** In ZephCore the node takes no noise-floor sample and does not
+  look after its receiver while the channel reads above the threshold. The floor then cannot follow
+  a lasting rise in noise, and the node can stay silent for as long as the noise lasts. EmberMesh
+  goes on measuring: only an arriving frame stops a sample or a receiver check. The floor climbs to
+  the noise, and the node sends again. At the default `probe.interval` that takes about 12 minutes
+  for noise 20 dB above the floor and a threshold of 14, and about half an hour for 40 dB; a longer
+  interval makes it longer. A node can still stay silent while the noise lasts in two cases: with a
+  threshold of 3 dB or less, because the floor can stop 3 dB below the noise, and with noise far
+  above the floor, because the climb is slow and ends at -50 dBm. ZephCore still sends now and then
+  in such noise, for the reason in the next point. `int.thresh 0`, the default, is not affected.
+- **`int.thresh` right after the receiver starts.** The radio reads any channel as quiet for up to
+  8 ms after its receiver starts: after each transmit and each restart of the radio. With the
+  threshold on, EmberMesh compares no reading with it in the first 10 ms, and a packet due then
+  waits for the rest of them. ZephCore compares at once, so such a packet goes out whatever the
+  noise. That includes the packet that both firmwares try again right after they restart a receiver
+  that has read busy for too long (3 times the longest airtime, at least 10 s): in EmberMesh the
+  noise still holds it. The LR1110 also starts its receiver again after every frame it receives;
+  EmberMesh does not wait after that start.
+- **Noise floor.** The rules are ZephCore 1.19.1's: a first reading, or one 6 dB or more below the
+  floor, is taken again 10 ms later, and a reading below the thermal noise is dropped. Three things
+  differ:
+  - With `rxduty` on, EmberMesh switches the receiver on for a sample, then waits 10 ms, because the
+    chip reads too low just after the start. ZephCore reads when the chip happens to be awake.
+  - The first 8 samples after the start move the floor faster than later ones. ZephCore repeats this
+    every 256 samples (about once an hour), so one sample of interference can then move its floor by
+    half the difference. EmberMesh does it only after the start.
+  - A dropped reading still counts for the check that finds a jammed receiver. Otherwise a receiver
+    that reads nothing but the bottom of the scale would never be reset.
 - **LR2021 image recalibration** (LR2021 radios only). The baseline temperature is set when the
   recalibration is requested, not after it runs. The radio service runs it only when the radio is
   configured and not receiving. Until then it stays pending. If it fails, it is tried again, up to
@@ -2061,13 +2165,13 @@ you move a node.
 | Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
 
-## Not yet ported from ZephCore 1.18.3
+## Not yet ported from ZephCore 1.19.1
 
-EmberMesh follows ZephCore 1.18.3 (its conformance oracle) except for these, which are planned.
+EmberMesh follows ZephCore 1.19.1 (its conformance oracle) except for these, which are planned.
 
-| ZephCore 1.18.3 | EmberMesh |
+| ZephCore 1.19.1 | EmberMesh |
 |---|---|
-| `get cad.stats` prints two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | The 1.18.2 fields only. CAD is always 4 symbols, ZephCore's default (its `lbt.cadsym` exists only in LBT-logging trial builds) |
+| `get cad.stats` prints two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | The 1.18.2 fields only (the second readings are made, but not counted). CAD is always 4 symbols, ZephCore's default (its `lbt.cadsym` exists only in LBT-logging trial builds) |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
 | Forwarder role (two radios) | Not available |
 | RAK3401 image on a RAK4631 core puts the unused SX1262 to sleep | Not applied |

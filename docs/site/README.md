@@ -43,9 +43,9 @@ are ignored by git.
    `[flashing](flashing.md#xiao-nrf54l15-swd)`, `[x](../develop/x.md)`. On the site they become
    routes. Anchors are checked at build time.
 5. Put the page in the sidebar:
-   - files in `docs/guides/` appear under **Get started** and files in `docs/develop/` under
-     **Develop** by themselves (sorted by title), so no config change is needed (the groups are
-     added once the folder exists);
+   - files in `docs/guides/` appear under **Get started**, files in `docs/develop/` under
+     **Develop** and files in `docs/releases/` under **Releases** by themselves (sorted by title),
+     so no config change is needed (the groups are added once the folder exists);
    - any other file needs an entry in `sidebar` in `astro.config.ts`, for example
      `{ slug: "guides/setup", label: "Set up a node" }` (the slug is the path without `.md`);
    - a new group means a new `{ label, items }` block there.

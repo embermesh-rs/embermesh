@@ -4,6 +4,7 @@
 
 pub(crate) mod boot;
 pub(crate) mod login;
+pub(crate) mod owner;
 pub(crate) mod pktlog;
 pub(crate) mod replay;
 pub(crate) mod scope;
@@ -21,10 +22,12 @@ pub(crate) use boot::{
 pub(crate) use login::{
     PwMatch, Secret, ct_eq, is_due, match_password, match_server_password, read_u32,
 };
+#[cfg(test)]
+pub(crate) use replay::fill_forgotten_marks;
 #[allow(unused_imports)]
 pub(crate) use replay::{
     ClockAnchor, ReplyEchoGuard, TsFlush, admin_last, echo_plain, is_own_reply, note_reply,
-    reply_reads_as_command,
+    reply_reads_as_command, set_permissions,
 };
 #[allow(unused_imports)]
 pub(crate) use scope::{

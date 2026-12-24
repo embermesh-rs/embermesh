@@ -90,7 +90,7 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
 <div class="sum" id="sum" hidden>
 <dl class="facts" id="sumd"></dl>
 </div>
-<div class="warn danger" id="dg" hidden><p><strong>DOWNGRADE.</strong> <span id="dgt"></span></p></div>
+<div class="warn danger" id="dg" hidden><p><strong id="dgs"></strong> <span id="dgt"></span></p></div>
 <div class="warn" id="cf" hidden><p id="cft"></p><p class="mono" id="hs"></p></div>
 </section>
 <section class="card" aria-labelledby="h2b">
@@ -149,7 +149,7 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
   }
   function httpMsg(s) {
     if (s === 403) return "The device refused the request. Open the address shown on the device.";
-    if (s === 409) return "Another update is in progress, or the device is locked.";
+    if (s === 409) return "Another update is in progress, the device is locked, or it must restart first.";
     if (s === 413) return "The file is too large for this device.";
     if (s === 503) return "The device is still checking the running firmware. Wait a minute and try again.";
     if (s === 400) return "This is not an EmberMesh .ota file.";
@@ -272,13 +272,16 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
     row(d, "Version", q(c.version));
     row(d, "Trust", t === "signed" ? "Signed, key matches this device" : t === "unsigned" ? "Not signed" : "Signed by a different key", t === "signed" ? "b-ok" : t === "unsigned" ? "b-warn" : "b-bad");
     var n = c.newer;
-    row(d, "Compared to running", n === 1 ? "Newer" : n === 0 ? "Same version" : n === -1 ? "Older" : "Unknown (cannot compare)", n === 1 ? "b-ok" : n === null ? "b-warn" : "b-bad");
+    row(d, "Compared to running", n === 1 ? "Newer" : n === 0 ? "Same version" : n === -1 ? "Older" : "Unknown (cannot compare)", n === 1 ? "b-ok" : n === -1 ? "b-bad" : "b-warn");
     row(d, "Size", size(file.size));
     $("sum").hidden = false;
-    var down = n === -1 || n === 0;
+    var same = n === 0;
+    var down = n === -1 || same;
     var need = down || t !== "signed";
     if (down) {
-      $("dgt").textContent = "This is " + q(c.version) + ", the device runs " + q(info ? info.version : "?") + ".";
+      $("dgs").textContent = same ? "Same version." : "DOWNGRADE.";
+      $("dgt").textContent = same ? "The device already runs " + q(c.version) + "." : "This is " + q(c.version) + ", the device runs " + q(info ? info.version : "?") + ".";
+      $("dg").classList.toggle("danger", !same);
       $("dg").hidden = false;
     }
     if (need) {

@@ -35,7 +35,7 @@ cargo xtask list                                  # the image table
 cargo xtask build <board> <role> [--dev]          # one image; --dev is nRF54L15 only
 cargo xtask build all                             # every shipped image, with size gates
 cargo xtask build all --no-esp                    # without the ESP32-S3 images (no Espressif tools)
-cargo xtask flash <board> <role> --serial <SERIAL> # builds a missing image; --build always builds
+cargo xtask flash <board> <role> --serial <SERIAL> # builds an image that is missing or of another version; --build always builds
 cargo xtask sign <file.ota>... --key-file <path>  # ESP32-S3 OTA packages; see "OTA keys and signing"
 cargo xtask ota-keygen <dir>                      # a new OTA signing key, outside any git tree
 ```
@@ -168,6 +168,7 @@ cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
 cargo test --locked -p embermesh --features handheld-pin,handheld-cli
 cargo test --locked -p em-app --features ble,ble-ota,lfs-cache,apps
 python3 -I fw-nrf/tools/tests/test_tools.py
+python3 -I fw-esp/tools/hil/tdeck-ota/test_shot.py
 cargo build --locked -p em-flashrules --target wasm32-unknown-unknown
 cargo xtask build all 2>&1 | tee /tmp/xtask.log; ! grep WARN /tmp/xtask.log
 ```
@@ -246,7 +247,8 @@ cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask b
 - Example scopes: `xtask`, `fw-nrf`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `cli`,
   `prefs`, `ble`, `vendor`, `docs`, `release`.
 - A breaking change has `!` after the scope and a `BREAKING CHANGE:` footer that says what breaks and
-  what to do. Release notes are generated from commit messages.
+  what to do. Release notes are generated from commit messages: breaking commits come first, with
+  that footer's text.
 - Commits are signed. Do not use `--no-gpg-sign` or `-c commit.gpgsign=false`.
 - Do not commit unless asked. Do not push, tag or force-push.
 
@@ -255,6 +257,15 @@ cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask b
 - Work on `dev`. `main` holds releases.
 - Pre-releases run from `dev`: Actions, Prerelease, Run workflow. It tags `v<version>-rc.<n>`; the
   Release workflow then builds and publishes a GitHub pre-release. Do not create release tags by hand.
+- A final release (`v<version>`) comes from the same workflow, and only when a maintainer decides it:
+  set `kind` to `final` and type the version again in `confirm_final` (the default is a
+  pre-release). It is refused unless CI and Firmware passed on the commit, the tag is new,
+  `docs/releases/v<version>.md`, its hand-written summary, exists and `.github/ember-meshcore-ref` on
+  `dev` names a full commit (a pull request sets it first). It is published as the latest
+  release, not as a pre-release. An agent never starts one.
+- The Prerelease workflow writes the full ember-meshcore commit into the tag's
+  `.github/ember-meshcore-ref`. Every job of a release builds with that commit, and `manifest.json`
+  (`emberMeshcoreCommit`) and the notes name it. The jobs of a release use no caches.
 - A release holds the firmware images, the nRF54 tools, `SHA256SUMS`, the signed manifest and the
   tools bundle `embermesh-tools-<tag>.tar.gz`: the nRF52840 `maint` and `wipe` tools, `em-web`, and
   the bootloader updaters pinned in `.github/otafix.lock` and `.github/gdfu.lock` (with
@@ -263,7 +274,10 @@ cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask b
 - A wrong bootloader pin can leave a board that only an SWD probe
   recovers: change a lock only from the released files, and have it reviewed.
 - Firmware version: `<upstream MeshCore version>.<EmberMesh revision>`, for example `1.19.0.1`,
-  defined once in `embermesh/src/version.rs`. Bump it there only. The tag must match it.
+  defined once in `embermesh/src/version.rs`. Bump it there only. The tag must match it. The images
+  of a pre-release add its number (`1.19.0.1-rc.8`): the Release workflow gives the tag to the
+  builds as `EM_RELEASE_TAG`, and checks every image for it
+  (`.github/scripts/check-image-versions.py`).
 - The Release workflow builds the XIAO ESP32-S3 images with the repository variable
   `EM_OTA_PUBKEY`, signs the `.ota` packages in the protected `release` environment, and checks that
   every published ESP32-S3 file carries that key (`.github/scripts/verify-esp-key.py`). The release
@@ -292,7 +306,7 @@ Reason: a node must be upgradeable from ZephCore in place, and put back.
 - When you add a feature, compare image sizes against ZephCore and upstream MeshCore.
 - MeshCore's nRF52 images exclude its separate SoftDevice (about 148 KiB). Add it before comparing.
 - Close gaps where you can without cutting features.
-- Size gates (warn targets per image, fail limits, free RAM) live in `xtask/src/table.rs`. Change a
+- Size gates (warn targets per image, fail limits, free RAM, main stack) live in `xtask/src/table.rs`. Change a
   target there and say why in the commit message. Do not raise a target to silence a warning.
 - `fw-nrf/tools/size_report.py <elf>` lists the largest contributors.
 
@@ -364,9 +378,13 @@ A mistake here can brick a board or flash someone else's.
   passphrase; it compiles only together with `ui-stress`; `settings-probe` changes the node's
   settings on a script, and only `cargo xtask build lilygo-tdeck companion --settings-probe` builds
   it, as a `-settings-probe` image, never in `build all` or a signed image; `ota-bench` is the T-Deck
-  update bench: its USB console injects keys into the UI, saves WiFi settings and prints the web
-  upload window's code, and only `cargo xtask build lilygo-tdeck companion --ota-bench` builds it,
-  as an `-ota-bench` image, never in `build all`, a release or a signed image; its hardware test is
+  update bench: its USB console injects keys into the UI, saves WiFi settings, prints the web
+  upload window's code and sends a picture of what the UI draws (`ui shot`: the UI's drawing, not
+  the panel; it shows whatever the allowed pages show: messages, contact names and positions, and anything
+  typed or received, a password somebody wrote in a chat included, so a picture stays out of shared
+  logs, issues and commits; the device refuses the backup passphrase, the update page, the QR code and the
+  Bluetooth PIN; see `fw-esp/src/tdeck/ota_shot.rs`), and only `cargo xtask build lilygo-tdeck
+  companion --ota-bench` builds it, as an `-ota-bench` image, never in `build all`, a release or a signed image; its hardware test is
   `fw-esp/tools/hil/tdeck-ota/tdeck-ota.sh`, which follows the WiFi env-file rules of "Observer
   hardware tests" and uses throwaway OTA keys only; `lua-bench` is the Lua bench:
   its USB console opens built-in test apps, hostile ones among them, and only `cargo xtask build

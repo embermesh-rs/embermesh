@@ -26,6 +26,7 @@ spec.loader.exec_module(rm)  # importing must not run main()
 
 TAG = "v1.19.0.1-rc.1"
 COMMIT = "a" * 40
+LIBRARY = "c" * 40
 KEY = "b" * 64
 
 
@@ -81,7 +82,8 @@ def make_dist(dist, tag=TAG):
 
 
 def run(dist, tag=TAG, lock=LOCK, gdfu_lock=GDFU_LOCK, **env):
-    e = {"PATH": os.environ.get("PATH", ""), "GITHUB_SHA": COMMIT, "EM_OTA_PUBKEY": KEY}
+    e = {"PATH": os.environ.get("PATH", ""), "GITHUB_SHA": COMMIT, "EMBER_MESHCORE_SHA": LIBRARY,
+         "EM_OTA_PUBKEY": KEY}
     e.update(env)
     return subprocess.run([sys.executable, "-I", SCRIPT, dist, tag, lock, gdfu_lock], env=e,
                           capture_output=True, text=True, check=False)
@@ -195,9 +197,10 @@ class Main(unittest.TestCase):
         m = json.loads(r.stdout)
         self.assertEqual(m["format"], 1)
         self.assertEqual(m["tag"], TAG)
-        self.assertEqual(m["version"], "1.19.0.1")
+        self.assertEqual(m["version"], "1.19.0.1-rc.1", "what the images report")
         self.assertTrue(m["prerelease"])
         self.assertEqual(m["commit"], COMMIT)
+        self.assertEqual(m["emberMeshcoreCommit"], LIBRARY)
         self.assertEqual(m["created"], "1970-01-01T00:00:00Z")
         self.assertEqual(m["otaKey"], KEY)
         listed = sorted(f["path"] for f in m["files"])
@@ -231,6 +234,22 @@ class Main(unittest.TestCase):
             if f["kind"] == "em-web":
                 self.assertIsNone(f["board"])
                 self.assertIsNone(f["role"])
+
+    def test_a_final_tag_is_not_a_prerelease(self):
+        os.remove(os.path.join(self.dist, f"embermesh-tools-{TAG}.tar.gz"))
+        write_bundle(self.dist, tool_members(), "v1.19.0.1")
+        r = run(self.dist, tag="v1.19.0.1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = json.loads(r.stdout)
+        self.assertEqual((m["format"], m["tag"], m["version"]), (1, "v1.19.0.1", "1.19.0.1"))
+        self.assertIs(m["prerelease"], False)
+
+    def test_the_library_commit_is_required(self):
+        # A branch name is not a record of what was built.
+        for bad in ("", "dev", "c" * 39, "C" * 40):
+            r = run(self.dist, EMBER_MESHCORE_SHA=bad)
+            self.assertNotEqual(r.returncode, 0, bad)
+            self.assertIn("EMBER_MESHCORE_SHA", r.stderr)
 
     def test_gdfu_entries_have_their_own_kind_and_a_band(self):
         m = json.loads(run(self.dist).stdout)

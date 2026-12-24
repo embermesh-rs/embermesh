@@ -18,8 +18,11 @@ package it must be the one SoftDevice the lock names).
 GDFU has its own kind because a flasher drops the kinds it does not know: one that does not know
 GDFU must not offer it as OTAFIX.
 
-Environment: GITHUB_SHA (40 hex, the commit), EM_OTA_PUBKEY (64 hex, the ESP OTA key the images
-were built with), SOURCE_DATE_EPOCH (optional, the "created" time; otherwise now).
+Environment: GITHUB_SHA (40 hex, the commit), EMBER_MESHCORE_SHA (40 hex, the commit of the protocol
+library ember-meshcore every image was built with: `emberMeshcoreCommit`), EM_OTA_PUBKEY (64 hex, the
+ESP OTA key the images were built with), SOURCE_DATE_EPOCH (optional, the "created" time; otherwise
+now). A reader of format 1 ignores fields it does not know (the web flasher does), so a new field
+such as `emberMeshcoreCommit` needs no new format.
 Standard library only. The signature is made over the exact bytes of the output (xtask
 sign-manifest); this script never sees a key.
 """
@@ -184,6 +187,9 @@ def main():
     commit = os.environ.get("GITHUB_SHA", "")
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         die("GITHUB_SHA is not 40 lowercase hex digits")
+    library = os.environ.get("EMBER_MESHCORE_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", library):
+        die("EMBER_MESHCORE_SHA is not 40 lowercase hex digits")
     ota_key = os.environ.get("EM_OTA_PUBKEY", "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{64}", ota_key):
         die("EM_OTA_PUBKEY is not 64 hex digits")
@@ -250,8 +256,8 @@ def main():
     if not all(re.fullmatch(r"(tools/)?[A-Za-z0-9._-]+", p) for p in paths):
         die("a path does not match the site's rule")
 
-    manifest = {"format": 1, "tag": tag, "version": m.group(1), "prerelease": m.group(2) is not None,
-                "commit": commit, "created": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    manifest = {"format": 1, "tag": tag, "version": tag.removeprefix("v"), "prerelease": m.group(2) is not None,
+                "commit": commit, "emberMeshcoreCommit": library, "created": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "otaKey": ota_key, "files": files}
     sys.stdout.write(json.dumps(manifest, indent=1) + "\n")
 

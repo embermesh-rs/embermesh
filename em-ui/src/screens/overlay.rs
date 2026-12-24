@@ -99,9 +99,8 @@ pub enum Sheet {
         msg: Box<Message>,
         /// Highlighted button.
         sel: usize,
-        /// For a failed message that an app on the card proposed: the name its conversation has
-        /// now.
-        #[cfg(feature = "apps")]
+        /// The name its conversation has now, when that may not be who it was written to
+        /// ([`asks_who`]).
         to: Option<Name>,
     },
     /// Read-only details of a contact.
@@ -153,7 +152,7 @@ pub enum AskKind {
     Trace,
 }
 
-/// The storage dialogs.
+/// The storage dialogs, and the one about a chat that was closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogKind {
     /// A card without a folder for this node: use it? Carries the key-loss warning.
@@ -166,7 +165,7 @@ pub enum DialogKind {
     Lost,
     /// The card takes no writes.
     NotWritable,
-    /// The card cannot be used.
+    /// The card cannot be used, or it is full.
     Unreadable(NotReadable),
     /// Delete the folders of other identities?
     DeleteOld {
@@ -175,6 +174,8 @@ pub enum DialogKind {
     },
     /// The user left the passphrase page: delete the backup?
     AbortBackup,
+    /// Another channel took the place of the one the user was writing to.
+    ChannelReplaced,
 }
 
 impl DialogKind {
@@ -187,6 +188,16 @@ impl DialogKind {
             }
             DialogKind::DeleteOld { .. } => &["Delete", "Cancel"],
             DialogKind::AbortBackup => &["Delete backup", "Keep backup", "Show words"],
+            DialogKind::ChannelReplaced => &["Close"],
+        }
+    }
+
+    /// How serious it is: of two that wait, the higher one is shown.
+    pub fn rank(self) -> u8 {
+        match self {
+            DialogKind::ChannelReplaced => 0,
+            DialogKind::Unreadable(NotReadable::Full) => 1,
+            _ => 2,
         }
     }
 
@@ -201,6 +212,7 @@ impl DialogKind {
             | DialogKind::NotWritable
             | DialogKind::Unreadable(_) => 1,
             DialogKind::AbortBackup => 2,
+            DialogKind::ChannelReplaced => 0,
         }
     }
 
@@ -218,15 +230,18 @@ impl DialogKind {
         }
     }
 
-    fn title(self) -> &'static str {
+    /// The title (also used by the Storage screen).
+    pub fn title(self) -> &'static str {
         match self {
             DialogKind::FirstUse => "Use this card?",
             DialogKind::Rollback | DialogKind::RebuiltRollback => "Older card",
             DialogKind::Lost => "Card lost",
             DialogKind::NotWritable => "Card not writable",
+            DialogKind::Unreadable(NotReadable::Full) => "Card full",
             DialogKind::Unreadable(_) => "Card not usable",
             DialogKind::DeleteOld { .. } => "Delete old data?",
             DialogKind::AbortBackup => "Cancel backup?",
+            DialogKind::ChannelReplaced => "Channel changed",
         }
     }
 
@@ -255,6 +270,10 @@ impl DialogKind {
             DialogKind::Unreadable(NotReadable::HeaderDamaged) => {
                 "The EmberMesh folder on the card is damaged and cannot be read."
             }
+            DialogKind::Unreadable(NotReadable::Full) => {
+                "The card is full, so new messages may not be saved. Delete files from it on a \
+                 computer, or use a larger card."
+            }
             DialogKind::Unreadable(_) => {
                 "The card reports errors. Reinsert it or try another card."
             }
@@ -264,6 +283,9 @@ impl DialogKind {
             }
             DialogKind::AbortBackup => {
                 "The backup can't be opened without the passphrase. Delete the backup?"
+            }
+            DialogKind::ChannelReplaced => {
+                "The phone app changed this channel, so its chat was closed. Unsent text is gone."
             }
         }
     }
@@ -545,19 +567,28 @@ pub(crate) fn detail_body(msg: &Message, detail: Option<&MsgDetail>) -> HString<
 /// Whether an action on `msg` that sends it again must ask first: it was delivered, or a
 /// repeater was heard carrying it.
 pub(crate) fn needs_ask(msg: &Message, detail: Option<&MsgDetail>) -> bool {
-    #[cfg(feature = "apps")]
-    if is_failed_app_msg(msg) {
-        return true;
-    }
     matches!(msg.delivery, Some(Delivery::Acked | Delivery::Repeated))
         || detail.is_some_and(|d| !d.repeats.is_empty())
 }
 
 /// Whether `msg` was proposed by an app on the card and failed. Its contact or channel may be
-/// another one now than the owner confirmed, so sending it again asks first and names who it is.
-#[cfg(feature = "apps")]
-pub(crate) fn is_failed_app_msg(msg: &Message) -> bool {
-    msg.by_card_app && msg.delivery == Some(Delivery::Failed)
+/// another one now than the owner confirmed.
+fn is_failed_app_msg(msg: &Message) -> bool {
+    #[cfg(feature = "apps")]
+    let by_app = msg.by_card_app;
+    #[cfg(not(feature = "apps"))]
+    let by_app = false;
+    by_app && msg.delivery == Some(Delivery::Failed)
+}
+
+/// Whether `kind` could send `msg` to someone else than it was written to. It asks first then, and
+/// names who that is now. (A resend is the packet of then: only that channel can read it.)
+pub(crate) fn asks_who(kind: AskKind, msg: &Message) -> bool {
+    match kind {
+        AskKind::Resend => is_failed_app_msg(msg),
+        AskKind::SendNew => is_failed_app_msg(msg) || msg.other_channel,
+        AskKind::Trace => false,
+    }
 }
 
 /// The buttons of a message sheet page with what each does.
@@ -644,10 +675,14 @@ fn ask_texts(kind: AskKind) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-/// [`ask_texts`] for a message with [`is_failed_app_msg`].
-#[cfg(feature = "apps")]
-fn app_ask_texts(kind: AskKind) -> (&'static str, &'static str, &'static str) {
+/// [`ask_texts`] for a message with [`asks_who`].
+fn who_ask_texts(kind: AskKind, msg: &Message) -> (&'static str, &'static str, &'static str) {
     match kind {
+        AskKind::SendNew if !is_failed_app_msg(msg) => (
+            "Send as new?",
+            "This may have been written to another channel. It goes to the one above now.",
+            "Send as new",
+        ),
         AskKind::Resend => (
             "Send it again?",
             "An app wrote it and it failed. It goes out only if this is still who you confirmed.",
@@ -835,22 +870,12 @@ impl Sheet {
                     accent: theme::CHATS,
                 }
             }
-            Sheet::Ask {
-                kind,
-                msg,
-                sel,
-                #[cfg(feature = "apps")]
-                to,
-            } => {
-                #[cfg(not(feature = "apps"))]
-                let (title, body, yes) = ask_texts(*kind);
-                #[cfg(feature = "apps")]
+            Sheet::Ask { kind, msg, sel, to } => {
                 let (title, body, yes) = match to {
-                    Some(_) => app_ask_texts(*kind),
+                    Some(_) => who_ask_texts(*kind, msg),
                     None => ask_texts(*kind),
                 };
                 let mut lines = Vec::new();
-                #[cfg(feature = "apps")]
                 if let Some(to) = to {
                     lines.push(("To", fmt!(40, "{to}")));
                 }

@@ -2,10 +2,12 @@
 //! it asks for, the question about what an earlier app with the same id saved, and the warnings
 //! with the choice.
 //!
-//! This is the security boundary of card apps, so three things here are requirements, not taste:
+//! This is the security boundary of card apps, so four things here are requirements, not taste:
 //!
 //! - **Words.** The permissions, the warnings and what an approval covers are the words of the
 //!   design (`phase3-ux.md` with its amendments). A state is a word; colour only adds to it.
+//! - **Nothing unseen.** While a line about a permission is below the edge, the right button says
+//!   "More" and scrolls. The page after it, and so Allow, comes only when all have been in view.
 //! - **Defaults.** Cancel is the lit button when a page opens, except on the question about saved
 //!   data, where it is "Delete".
 //! - **Timing.** On a page where one press decides (the question and the choice), input counts only
@@ -142,6 +144,8 @@ pub struct Ask {
     pub lines: Vec<Line>,
     /// Its height.
     pub height: i32,
+    /// Where the lines about the permissions end (0 on the other pages).
+    perms_end: i32,
 }
 
 impl Ask {
@@ -157,6 +161,7 @@ impl Ask {
             again: false,
             lines: Vec::new(),
             height: 0,
+            perms_end: 0,
         };
         a.layout();
         a
@@ -204,6 +209,7 @@ impl Ask {
     /// The labels of the two buttons.
     pub fn labels(&self) -> [&'static str; 2] {
         match self.page {
+            AskPage::Facts if self.more() => ["Cancel", "More"],
             AskPage::Facts => ["Cancel", "Next"],
             AskPage::Question => ["Delete", "Keep"],
             AskPage::Warn => ["Cancel", "Allow"],
@@ -218,6 +224,19 @@ impl Ask {
     /// Whether the text is taller than its area.
     pub fn scrolls(&self) -> bool {
         self.height > self.text_h()
+    }
+
+    /// Whether a line about a permission is still below the edge.
+    pub fn more(&self) -> bool {
+        self.perms_end > self.top + self.text_h()
+    }
+
+    /// Scrolls down by a page. The last line seen stays in view, now at the top.
+    fn page_down(&mut self) {
+        let edge = self.top + self.text_h();
+        let seen = self.lines.iter().filter(|l| l.y + l.h <= edge).map(|l| l.y);
+        let top = seen.max().unwrap_or(edge).max(self.top + 1);
+        self.top = top.min(self.max_top());
     }
 
     fn max_top(&self) -> i32 {
@@ -298,6 +317,10 @@ impl Ask {
     pub fn press(&mut self, i: usize, now: u32) -> Out {
         match (self.page, i) {
             (AskPage::Facts, 0) => Out::Cancel,
+            (AskPage::Facts, _) if self.more() => {
+                self.page_down();
+                Out::Stay
+            }
             (AskPage::Facts, _) => {
                 let next = if self.has_question() {
                     AskPage::Question
@@ -326,9 +349,10 @@ impl Ask {
 
     /// Lays the page out again.
     pub fn layout(&mut self) {
-        let (lines, height) = layout(self);
+        let (lines, height, perms_end) = layout(self);
         self.lines = lines;
         self.height = height;
+        self.perms_end = perms_end;
         self.top = self.top.clamp(0, self.max_top());
     }
 }
@@ -372,20 +396,23 @@ fn item(lines: &mut Vec<Line>, y: &mut i32, face: Face, mark: &str, s: &str) {
     }
 }
 
-/// Lays out the page `a` is on.
-pub fn layout(a: &Ask) -> (Vec<Line>, i32) {
+/// Lays out the page `a` is on: the lines, their height, and where those about the permissions end
+/// (0 on a page without any).
+fn layout(a: &Ask) -> (Vec<Line>, i32, i32) {
     let mut lines = Vec::new();
     let mut y = 4;
+    let mut perms_end = 0;
     let name = quoted(&a.info.app.name);
     match a.page {
-        AskPage::Facts => facts(a, &name, &mut lines, &mut y),
+        AskPage::Facts => perms_end = facts(a, &name, &mut lines, &mut y),
         AskPage::Question => question(a, &name, &mut lines, &mut y),
         AskPage::Warn => warn(a, &name, &mut lines, &mut y),
     }
-    (lines, y)
+    (lines, y, perms_end)
 }
 
-fn facts(a: &Ask, name: &str, lines: &mut Vec<Line>, y: &mut i32) {
+/// The first page. Returns where the lines about the permissions end.
+fn facts(a: &Ask, name: &str, lines: &mut Vec<Line>, y: &mut i32) -> i32 {
     let info = &a.info;
     put(lines, y, Face::BodyBold, TEXT, X, name);
     let changed = info.app.state == CardAppState::Changed;
@@ -468,23 +495,33 @@ fn facts(a: &Ask, name: &str, lines: &mut Vec<Line>, y: &mut i32) {
     } else {
         put(lines, y, Face::Small, TEXT2, X, "It asks to:");
         let old = info.before.as_ref().map(|(_, p)| *p);
-        for (perm, text) in words {
-            let new = changed && old.is_some_and(|o| !o.has(perm));
-            let line = if new {
-                fmt!(96, "NEW: {text}")
-            } else {
-                fmt!(96, "{text}")
-            };
-            item(lines, y, Face::Small, "-", &line);
+        let is_new = |perm| changed && old.is_some_and(|o| !o.has(perm));
+        // Reading and sending messages, then what is new, then the rest.
+        let rank = |perm| match perm {
+            Perms::MSG_READ | Perms::MSG_SEND => 0,
+            _ if is_new(perm) => 1,
+            _ => 2,
+        };
+        for r in 0..3 {
+            for (perm, text) in words.iter().filter(|(p, _)| rank(*p) == r) {
+                let line = if is_new(*perm) {
+                    fmt!(96, "NEW: {text}")
+                } else {
+                    fmt!(96, "{text}")
+                };
+                item(lines, y, Face::Small, "-", &line);
+            }
         }
         if reads_and_sends(info.perms) {
             put(lines, y, Face::Small, CONTACTS, X, READ_AND_SEND);
         }
     }
+    let perms_end = *y;
     if changed && old_perms_same(info) {
         put(lines, y, Face::Small, TEXT2, X, "Permissions are the same.");
     }
     put(lines, y, Face::Small, TEXT2, X, ALWAYS);
+    perms_end
 }
 
 fn old_perms_same(info: &AskInfo) -> bool {

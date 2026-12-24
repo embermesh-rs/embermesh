@@ -4,12 +4,18 @@
 //! is vouched for), and a fourth with the boot marker (a copy of `GPREGRET2`, which a watchdog
 //! reset clears), in a NOLOAD section that `build.rs`'s `memory.x`
 //! places in its own 32-byte `RETAINED` memory region at a fixed address just below the stack
-//! (0x20039FE0 on both boards). The startup code never writes it, so it survives a soft reset, a
-//! watchdog reset and a panic reset, and the address is the same in every build, so it also
-//! survives a flash through the UF2 bootloader. It cannot sit after `.bss`: the bootloader/MBR
+//! (0x20039FE0, but in the companions, whose stack is larger, 0x20037FE0 on the nRF52840 and
+//! 0x200393E0 on the nRF54L15, 0x20039BE0 in its `-dev` image). The startup code never writes it,
+//! so it survives a soft reset, a watchdog reset and a panic reset, and the address is the same in
+//! every release build of a role, so it also survives a flash through the UF2 bootloader. A change between
+//! a companion and another role reads another address: usually no kept clock, but after a change
+//! there and back without a power cycle the block from before the first change can still be whole,
+//! and the clock then resumes behind (a clock source or `time` corrects it). It cannot sit after
+//! `.bss`: the bootloader/MBR
 //! wipes RAM from the bottom up to about 0x2000D000 on every soft reset (measured on hardware),
 //! and the linker asserts the block is above that. After a power cycle the words hold noise,
-//! which the magic word and the check word reject.
+//! which the magic word and the check word reject; after a short supply dip they can still be
+//! intact.
 //!
 //! Every accessor is a plain function: callers (the mesh hooks, the panic handler, the halts)
 //! never touch the block. The one `unsafe` block in this module is the volatile access to it.

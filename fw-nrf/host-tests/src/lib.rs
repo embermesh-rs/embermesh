@@ -25,3 +25,5 @@ mod buffered_uarte_rx;
 
 #[cfg(test)]
 mod nrf54_conformance;
+#[cfg(test)]
+mod off_pins;

@@ -298,6 +298,9 @@ mod normal {
         let mut settings_probe = super::probe::Probe::new();
         #[cfg(feature = "lua-apps")]
         let mut panel = UiPanel::default();
+        // The update bench's `ui shot`: the picture it holds and sends.
+        #[cfg(feature = "ota-bench")]
+        let mut shot = super::super::ota_shot::ShotTask::new();
         loop {
             // An app has the screen until it is closed. Then the UI is painted before anything else:
             // nobody may act on a picture that is not the UI's any more.
@@ -320,6 +323,9 @@ mod normal {
             // The update bench: the console's WiFi save, and what the UI shows for `ui state`.
             #[cfg(feature = "ota-bench")]
             super::super::ota_bench::ui_turn(ui, node);
+            // A picture of what the UI draws: read-only, so before the turn's own changes.
+            #[cfg(feature = "ota-bench")]
+            shot.turn(ui).await;
             #[cfg(feature = "settings-probe")]
             if super::probe::ON && UI_BRIDGE.is_ready() && settings_probe.poll(node, now_ms()) {
                 // Keep the screen lit for the bench's photos of the brightness steps.
@@ -368,9 +374,14 @@ mod normal {
             } else {
                 wait_ms
             };
-            // The update bench takes the console's requests within half a second.
+            // The update bench takes the console's requests within half a second, and writes the
+            // lines of a picture in steps while some are due.
             #[cfg(feature = "ota-bench")]
-            let wait_ms = wait_ms.min(super::super::ota_bench::TURN_MS);
+            let wait_ms = wait_ms.min(if shot.sending() {
+                super::super::ota_shot::PUMP_MS
+            } else {
+                super::super::ota_bench::TURN_MS
+            });
             // The settings probe steps on a one-second tick.
             #[cfg(feature = "settings-probe")]
             let wait_ms = if super::probe::ON {

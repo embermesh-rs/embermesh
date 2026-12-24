@@ -608,7 +608,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             },
             build_date: fixed(cfg.build_date),
             manufacturer: fixed(cfg.manufacturer),
-            version: fixed(cfg.firmware_version),
+            version: fixed(crate::version::device_info_text(cfg.firmware_version)),
             repeat_enabled: u8::from(offgrid_active(&h.prefs)),
             path_hash_mode: h.prefs.path_hash_mode,
         };
@@ -992,6 +992,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                     c.flags =
                         (c.flags & !CONTACT_FLAG_REMOTE_CLI) | (e.flags & CONTACT_FLAG_REMOTE_CLI);
                 }
+                // How far the room server's posts have been read is not in the app's frame. With 0
+                // the room would send its old posts again.
+                c.sync_since = e.sync_since;
                 *e = c;
                 true
             } else if full && VContact::looks_like(&c) {
@@ -1216,10 +1219,13 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     fn cmd_sync_next(&mut self, sys: &mut Sys<'_>) {
         let now = sys.env.ms.millis();
         let client = sys.link.reply_target();
+        // The reply is the next frame the link gets: commands are read only with no reply waiting.
+        let would_drop = sys.link.would_drop_reply();
         let h = self.h();
         h.last_sync_req_ms = now;
         // Asking for the next one acknowledges the previous one, unless the client that got it
-        // has left: nobody can say that it arrived, so this client gets it again.
+        // has left: nobody can say that it arrived, so this client gets it again. The TCP link
+        // hands a repeated request over only once the previous answer is in the socket.
         if h.sync_pending {
             if crate::link::has_client(&mut *sys.link, h.sync_client) {
                 h.offline.confirm();
@@ -1232,6 +1238,10 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             m.len()
         });
         match peeked {
+            // The asking app would never see it, and its next request would delete it. Nothing is
+            // sent, not even the copies to the other apps, which would get it again when this app
+            // asks again.
+            Some(_) if would_drop => {}
             Some(n) => {
                 if h.reply(&buf[..n]) {
                     h.sync_pending = true; // confirmed by the next request, kept on disconnect

@@ -21,10 +21,11 @@ use super::offgrid::OffgridResult;
 use super::region::RegionState;
 use super::*;
 use crate::effects::{AdvertRequest, ModemConfig, RadioChange, RebootKind, SaveMask};
-use crate::prefs::{NodePrefs, cstr_bytes, set_cstr};
+use crate::prefs::{BATTERY_ALERT_BOARD_DEFAULT, NodePrefs, cstr_bytes, set_cstr};
 
 struct Mock {
     caps: CliCaps,
+    version: &'static str,
     prefs: NodePrefs,
     id: LocalIdentity,
     staged: Option<LocalIdentity>,
@@ -104,6 +105,7 @@ impl Mock {
         prefs.tx_power_dbm = 22;
         Self {
             caps,
+            version: "v1.17.4",
             prefs,
             id,
             staged: None,
@@ -185,7 +187,7 @@ impl CliHost for Mock {
         &mut self.prefs
     }
     fn firmware_version(&self) -> &str {
-        "v1.17.4"
+        self.version
     }
     fn build_date(&self) -> &str {
         "24 Nov 2026"
@@ -518,6 +520,30 @@ fn hex(b: &[u8]) -> Str {
 }
 
 // ---- System ----------------------------------------------------------------------------
+
+/// `ver` shows the whole number of a candidate, and a final's reply is as ever. The flasher and
+/// scripts read it.
+#[test]
+fn ver_shows_the_number_of_a_final_and_of_a_candidate() {
+    let mut m = Mock::repeater();
+    for (version, reply) in [
+        (
+            "EmberMesh v1.19.0.1",
+            "EmberMesh v1.19.0.1 (Build: 24 Nov 2026)",
+        ),
+        (
+            "EmberMesh v1.19.0.1-rc.8",
+            "EmberMesh v1.19.0.1-rc.8 (Build: 24 Nov 2026)",
+        ),
+        (
+            "EmberMesh v1.19.0.1-rc.99",
+            "EmberMesh v1.19.0.1-rc.99 (Build: 24 Nov 2026)",
+        ),
+    ] {
+        m.version = version;
+        eq(&mut m, "ver", reply);
+    }
+}
 
 #[test]
 fn system_commands() {
@@ -2864,6 +2890,58 @@ fn hostile_input_never_panics() {
 
 // ---- Companion ------------------------------------------------------------------------------------
 
+/// A board with two cells in series (the LilyGo T-Beam 1W, no auto-shutdown): the default and the
+/// limit are the pack's.
+#[test]
+fn battery_alert_scales_with_the_cells_in_series() {
+    let mut m = Mock::companion();
+    m.caps.auto_shutdown = false;
+    m.prefs.v_battery_alert_mv = BATTERY_ALERT_BOARD_DEFAULT;
+    // Every one-cell board: its full voltage is 4160 to 4200 mV.
+    for full in [4160, 4190, 4200] {
+        m.caps.battery_full_mv = full;
+        assert_eq!(m.caps.battery_cells(), 1, "{full}");
+        eq(
+            &mut m,
+            "get v.batteryalert",
+            "v.batteryalert: default (3500 mV)",
+        );
+    }
+    m.caps.battery_full_mv = 0;
+    assert_eq!(m.caps.battery_cells(), 1, "no reading");
+    m.caps.battery_full_mv = u16::MAX;
+    assert_eq!(m.caps.battery_cells(), 15);
+
+    m.caps.battery_full_mv = 8400;
+    eq(
+        &mut m,
+        "get v.batteryalert",
+        "v.batteryalert: default (7000 mV)",
+    );
+    for mv in [6800, 10_000] {
+        let (r, fx) = run(&mut m, &std::format!("set v.batteryalert {mv}"), 0);
+        assert_eq!(r, std::format!("OK - v.batteryalert {mv} mV"));
+        assert!(fx.rearm_battery_alert && saved(&fx));
+        assert_eq!(m.prefs.v_battery_alert_mv, mv);
+    }
+    for bad in ["10001", "-5", "12x"] {
+        eq(
+            &mut m,
+            &std::format!("set v.batteryalert {bad}"),
+            "ERROR: use 0 (off), 1-10000 mV, or default",
+        );
+    }
+    assert_eq!(
+        m.prefs.v_battery_alert_mv, 10_000,
+        "a bad value changes nothing"
+    );
+    eq(
+        &mut m,
+        "set v.batteryalert default",
+        "OK - v.batteryalert default (7000 mV)",
+    );
+}
+
 #[test]
 fn companion_local() {
     let mut m = Mock::companion();
@@ -2947,6 +3025,11 @@ fn companion_local() {
         &mut m,
         "set v.batteryalert 12x",
         "ERROR: use 0 (off), 1-5000 mV, or default",
+    );
+    eq(
+        &mut m,
+        "set v.batteryalert 5000",
+        "OK - v.batteryalert 5000 mV",
     );
     // autoshutdown
     eq(&mut m, "get autoshutdown", "autoshutdown: 3200 mV");

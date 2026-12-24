@@ -85,7 +85,8 @@ hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 the node's settings on a script (fw-esp/out/lilygo_tdeck_companion-settings-probe.*); never in
 `build all` or a signed image, never on a node in use.
 --ota-bench (build and flash, lilygo-tdeck companion only) is the update bench image: its USB
-console drives the update flow and PRINTS the web upload window's code
+console drives the update flow, PRINTS the web upload window's code and sends a picture of what
+the UI draws (`ui shot`; it shows whatever the allowed pages show, a password written in a chat included: keep it out of logs, issues and commits)
 (fw-esp/out/lilygo_tdeck_companion-ota-bench.*); never in `build all` or a signed image, never on
 a node in use.
 --lua-bench (build and flash, lilygo-tdeck companion only) is the Lua bench image: its USB
@@ -94,11 +95,13 @@ console opens built-in test apps, hostile ones among them
 signed image, never on a node in use.
 `build all` also builds the ESP32-S3 images; --no-esp leaves them out (it says so).
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH,
-EMBERMESH_ALLOW_NO_GIT=1.
-flash <board> <role> builds the image first if there is none, and uses the one that is there
-otherwise (it prints its age); --build always builds it. An ESP32-S3 image is built without
---build only when EM_OTA_PUBKEY is set. backup, restore and recover build a missing `maint` image
-(and the image of --app <role>) in the same way.
+EMBERMESH_ALLOW_NO_GIT=1, EM_RELEASE_TAG=<tag> (for a release: a pre-release's images then report
+its number, as v1.19.0.1-rc.8; it must be a tag of the version in embermesh/src/version.rs).
+flash <board> <role> builds the image first if there is none or if it reports another version than
+a build would now, and uses the one that is there otherwise (it prints its version and age);
+--build always builds it. An ESP32-S3 image is built without --build only when EM_OTA_PUBKEY is
+set. backup, restore and recover build a missing `maint` image (and the image of --app <role>) in
+the same way.
 flash: nRF52840 boards need --serial; for the nRF54L15 --serial is an optional probe selector
 VID:PID:SERIAL (required for xiao54lr: no default probe); for the ESP32-S3 boards --serial is required, the board's MAC. An ESP32-S3
 node that runs another image (no ESP-IDF partition table, or other bond and /lfs windows) is
