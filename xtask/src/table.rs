@@ -778,10 +778,10 @@ const ESP_BASE: u32 = 0x10000;
 /// against 1,282,192.
 /// Raised from 1,254 to 1,255 KiB for the smoltcp patch that sends a TCP reset when the
 /// neighbor is unknown: `rak3112_companion` 1,284,480 bytes keyed against 1,283,936.
-/// Raised from 1255 to 1260 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
-/// forwards and the radio settings retry: `rak3112_companion` 1,289,920
-/// bytes keyed against 1,284,496 in CI before it (+5,424).
-const ESP_COMPANION_TARGET: u32 = 1260;
+/// Raised from 1255 to 1261 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
+/// forwards and the radio settings retry: `rak3112_companion` 1,290,544
+/// bytes keyed against 1,284,496 in CI before it (+6,048).
+const ESP_COMPANION_TARGET: u32 = 1261;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
 // larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
@@ -798,10 +798,10 @@ const ESP_COMPANION_TARGET: u32 = 1260;
 /// transmit kept off after a refused preset): `heltec_v3_companion` 1,251,136 bytes keyed.
 /// Raised from 1,222 to 1,223 KiB for telling a companion app from the one it replaced
 /// (sync state and contact dump): `heltec_v3_companion` 1,251,520 bytes keyed.
-/// Raised from 1223 to 1228 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
-/// forwards and the radio settings retry: `heltec_v3_companion` 1,256,976
-/// bytes keyed against 1,251,712 in CI before it (+5,264).
-const HELTEC_V3_COMPANION_TARGET: u32 = 1228;
+/// Raised from 1223 to 1229 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
+/// forwards and the radio settings retry: `heltec_v3_companion` 1,257,568
+/// bytes keyed against 1,251,712 in CI before it (+5,856).
+const HELTEC_V3_COMPANION_TARGET: u32 = 1229;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
 /// with the transmit-start signal and the fan prefs keys every board now carries.
@@ -815,10 +815,10 @@ const HELTEC_V3_COMPANION_TARGET: u32 = 1228;
 /// Raised from 1,216 to 1,217 KiB for telling a companion app from the one it replaced (which left
 /// it exactly at 1,216) and the smoltcp patch that sends a lost segment again at once:
 /// `heltec_v4_companion` 1,245,232 bytes keyed.
-/// Raised from 1217 to 1222 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
-/// forwards and the radio settings retry: `heltec_v4_companion` 1,250,768
-/// bytes keyed against 1,245,392 in CI before it (+5,376).
-const HELTEC_V4_COMPANION_TARGET: u32 = 1222;
+/// Raised from 1217 to 1223 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
+/// forwards and the radio settings retry: `heltec_v4_companion` 1,251,360
+/// bytes keyed against 1,245,392 in CI before it (+5,968).
+const HELTEC_V4_COMPANION_TARGET: u32 = 1223;
 /// Warn target (KiB) of the Heltec V4-R8 companion: the XIAO's companion (BLE, the OTA hotspot and
 /// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
 /// switching, the eFuse PSRAM guard, the battery reading). Measured 1,282,528 bytes (1252.5 KiB),
@@ -1270,7 +1270,9 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 890;
 /// of selections, cuts and composed deletions: +452 bytes gzipped in the page): 2,570,000 bytes keyed
 /// against 2,569,552 before, built at the same path (+448). The rest of the last KiB is for the spread
 /// between checkout paths.
-const ESP_TDECK_TARGET: u32 = 2511;
+/// Raised from 2511 to 2516 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
+/// forwards and the radio settings retry: 2,576,032 bytes keyed against 2,570,000 before (+6,032).
+const ESP_TDECK_TARGET: u32 = 2516;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration
@@ -1293,10 +1295,10 @@ const ESP_TDECK_TARGET: u32 = 2511;
 /// against 1,295,232.
 /// Raised from 1,267 to 1,268 KiB for the smoltcp patch that sends a TCP reset when the
 /// neighbor is unknown: `lilygo_tbeam_1w_companion` 1,297,728 bytes keyed, 320 over the target.
-/// Raised from 1268 to 1273 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
-/// forwards and the radio settings retry: `lilygo_tbeam_1w_companion` 1,303,136
-/// bytes keyed against 1,297,696 in CI before it (+5,440).
-const TBEAM_1W_COMPANION_TARGET: u32 = 1273;
+/// Raised from 1268 to 1274 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
+/// forwards and the radio settings retry: `lilygo_tbeam_1w_companion` 1,303,760
+/// bytes keyed against 1,297,696 in CI before it (+6,064).
+const TBEAM_1W_COMPANION_TARGET: u32 = 1274;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.
 /// Raised from 877 to 878 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the repeater 898,112 bytes keyed against 897,920 (+192).
