@@ -4,8 +4,8 @@
 //! its random nonce, a time no earlier than 2026-03 and at most 20 years after the build) goes
 //! to the role as an `SntpSample`; the role decides whether it signs with it. A failed attempt is
 //! retried 30 s later, then doubling up to 10 minutes, until one succeeds for the lease, and the
-//! queries go on on that schedule while a broker slot waits for a trusted clock
-//! (`crate::pure::sntp_retry`).
+//! queries go on on that schedule while a broker slot waits for a trusted clock or the role for
+//! an answer that confirms the last one (`crate::pure::sntp_retry`).
 
 /// The NTP server queried.
 pub const NTP_HOST: &str = "pool.ntp.org";
@@ -38,9 +38,10 @@ mod hw {
     use crate::net::{NetStack, bind_gen, link_ready, note_heap, set_clock_gen};
     use crate::pure::sntp_retry::SntpRetry;
 
-    /// Whether a broker slot waits for a trusted clock.
+    /// Whether a broker slot waits for a trusted clock, or the role for a reading that confirms
+    /// the last one.
     fn clock_wanted() -> bool {
-        (0..MAX_BROKERS).any(|i| UPLINK.slot_state(i) == SlotState::NoClock)
+        UPLINK.time_wanted() || (0..MAX_BROKERS).any(|i| UPLINK.slot_state(i) == SlotState::NoClock)
     }
 
     /// Runs an SNTP query for every new address lease and records the lease it tried

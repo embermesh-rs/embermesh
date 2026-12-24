@@ -36,6 +36,12 @@ fn amelie() -> ConvId {
     ConvId::Dm(SAMPLE_PREFIX_AMELIE)
 }
 
+/// A direct chat other than `open`.
+fn other_dm(n: &FakeNode, open: ConvId) -> ConvId {
+    let dm = |c: &&ConvSummary| c.id != open && matches!(c.id, ConvId::Dm(_));
+    n.convs.iter().find(dm).expect("another chat").id
+}
+
 /// Moves the Home focus to strip row `k` from the first tile.
 fn to_strip(ui: &mut Ui, n: &mut FakeNode, k: usize) {
     for _ in 0..k + 2 {
@@ -1466,6 +1472,258 @@ fn other_keys_dismiss_the_toast_and_pass_through() {
     key(&mut ui, &mut n, 8, T + 11);
     assert!(!ui.toast_open());
     assert_eq!(ui.section(), Some(Section::Contacts));
+}
+
+/// A message for another chat pops up while a text is typed: the keys go to the text.
+#[test]
+fn a_toast_takes_no_key_from_a_half_typed_message() {
+    let typing = || {
+        let mut n = FakeNode::sample();
+        let mut ui = settled(&mut n);
+        key(&mut ui, &mut n, b'c', T);
+        key(&mut ui, &mut n, 13, T);
+        let open = ui.open_conversation().expect("a chat");
+        let other = other_dm(&n, open);
+        type_str(&mut ui, &mut n, "see you at nine", T);
+        n.arrive(other, "Other", "ping", SAMPLE_NOW + 1);
+        ui.sync(&mut n, T + 10);
+        assert!(ui.toast_open());
+        (n, ui, open, other)
+    };
+    // Enter sends the text to the open chat.
+    let (mut n, mut ui, open, other) = typing();
+    key(&mut ui, &mut n, 13, T + 20);
+    assert_eq!(ui.open_conversation(), Some(open));
+    assert_eq!(n.sent.len(), 1);
+    let sent = ui.chat_ref().unwrap().msgs.last().unwrap();
+    assert!(sent.outgoing && sent.conv == open);
+    // Now that the field is empty, a click opens the chat of the next notice.
+    n.arrive(other, "Other", "pong", SAMPLE_NOW + 2);
+    ui.sync(&mut n, T + 30);
+    ui.input(InputEvent::Click, &mut n, T + 40);
+    assert_eq!(ui.open_conversation(), Some(other));
+    // A click leaves the text alone, and so does Backspace but for its last letter.
+    let (mut n, mut ui, open, _) = typing();
+    ui.input(InputEvent::Click, &mut n, T + 20);
+    assert_eq!(ui.open_conversation(), Some(open));
+    key(&mut ui, &mut n, 8, T + 30);
+    assert!(!ui.toast_open());
+    assert_eq!(ui.chat_ref().unwrap().compose, "see you at nin");
+    assert!(n.sent.is_empty());
+}
+
+/// The phone app deletes a channel and adds another one, which gets the free slot.
+pub(crate) fn replace_channel(n: &mut FakeNode, idx: u8, name: &str, tag: u32) {
+    let name = Name::try_from(name).unwrap();
+    for c in n.channels.iter_mut().filter(|c| c.idx == idx) {
+        c.name = name.clone();
+        c.tag = tag;
+    }
+    for c in n.convs.iter_mut() {
+        if c.id == ConvId::Channel(idx) {
+            c.name = name.clone();
+        }
+    }
+    n.tables_moved();
+}
+
+/// Opens the chat of the first channel and types `text`.
+pub(crate) fn typing_in_a_channel(n: &mut FakeNode, text: &str) -> (Ui, u8) {
+    let mut ui = settled(n);
+    key(&mut ui, n, b'c', T);
+    type_str(&mut ui, n, "..", T); // the Channels pill
+    key(&mut ui, n, 13, T);
+    let Some(ConvId::Channel(idx)) = ui.open_conversation() else {
+        panic!("no channel open")
+    };
+    type_str(&mut ui, n, text, T);
+    (ui, idx)
+}
+
+fn replaced_dialog(ui: &Ui) -> bool {
+    matches!(
+        ui.sheet_ref(),
+        Some(crate::screens::overlay::Sheet::Dialog {
+            kind: crate::screens::overlay::DialogKind::ChannelReplaced,
+            ..
+        })
+    )
+}
+
+#[test]
+fn text_for_a_channel_never_goes_to_the_one_that_took_its_slot() {
+    // The same name is no proof: the tag tells the channels apart.
+    for (name, synced) in [("Brand new", true), ("Public", true), ("Brand new", false)] {
+        let mut n = FakeNode::sample();
+        let (mut ui, idx) = typing_in_a_channel(&mut n, "secret");
+        replace_channel(&mut n, idx, name, 99);
+        if synced {
+            ui.sync(&mut n, T + 10);
+            assert_eq!(ui.open_conversation(), None);
+            assert!(replaced_dialog(&ui), "it says why");
+        }
+        // The user types on and presses Enter: nothing goes out and nothing else happens.
+        type_str(&mut ui, &mut n, if synced { " ra" } else { "" }, T + 20);
+        key(&mut ui, &mut n, 13, T + 30);
+        assert!(n.sent.is_empty() && n.adverts.is_empty());
+        assert_eq!(ui.open_conversation(), None);
+        ui.sync(&mut n, T + 40);
+        // Opened again, the chat has the new name and an empty field, and sends.
+        let mut ui = settled(&mut n);
+        key(&mut ui, &mut n, b'c', T);
+        type_str(&mut ui, &mut n, "..", T);
+        key(&mut ui, &mut n, 13, T);
+        assert_eq!(ui.open_conversation(), Some(ConvId::Channel(idx)));
+        assert_eq!(ui.chat_ref().unwrap().title.as_str(), name);
+        type_str(&mut ui, &mut n, "hi", T);
+        key(&mut ui, &mut n, 13, T);
+        assert_eq!(n.sent.len(), 1);
+    }
+}
+
+#[test]
+fn a_change_to_another_channel_leaves_the_open_chat_alone() {
+    let mut n = FakeNode::sample();
+    let (mut ui, idx) = typing_in_a_channel(&mut n, "secret");
+    let other = n.channels.iter().map(|c| c.idx).find(|&i| i != idx);
+    replace_channel(&mut n, other.unwrap(), "Brand new", 99);
+    ui.sync(&mut n, T + 10);
+    assert_eq!(ui.chat_ref().unwrap().compose, "secret");
+    // Deleted only: the chat stays until another channel takes the slot.
+    let gone = n.channels.iter().position(|c| c.idx == idx).unwrap();
+    let mut back = n.channels.remove(gone);
+    n.tables_moved();
+    ui.sync(&mut n, T + 20);
+    assert_eq!(ui.chat_ref().unwrap().compose, "secret");
+    back.tag = 99;
+    n.channels.insert(gone, back);
+    n.tables_moved();
+    ui.sync(&mut n, T + 30);
+    assert_eq!(ui.open_conversation(), None);
+    assert!(replaced_dialog(&ui));
+}
+
+#[test]
+fn a_sheet_on_a_message_goes_with_its_replaced_channel() {
+    let mut n = FakeNode::sample();
+    let (mut ui, idx) = typing_in_a_channel(&mut n, "");
+    ball(&mut ui, &mut n, 0, -1, T + 5);
+    key(&mut ui, &mut n, 13, T + 6);
+    assert!(ui.sheet_open());
+    replace_channel(&mut n, idx, "Brand new", 99);
+    ui.sync(&mut n, T + 10);
+    assert!(replaced_dialog(&ui) && ui.open_conversation().is_none());
+}
+
+#[test]
+fn a_quick_reply_is_dropped_when_its_channel_is_replaced() {
+    let mut n = FakeNode::sample();
+    let mut ui = settled(&mut n);
+    let k = strip_row_of(&ui, ConvId::Channel(0));
+    to_strip(&mut ui, &mut n, k);
+    type_str(&mut ui, &mut n, "secret", T);
+    assert_eq!(ui.quick_reply_target(), Some(ConvId::Channel(0)));
+    replace_channel(&mut n, 0, "Brand new", 99);
+    ui.sync(&mut n, T + 10);
+    assert_eq!(ui.quick_reply_target(), None);
+    assert!(replaced_dialog(&ui));
+    key(&mut ui, &mut n, 13, T + 20);
+    assert!(n.sent.is_empty());
+}
+
+#[test]
+fn a_half_typed_message_comes_back_when_its_chat_opens_again() {
+    let mut n = FakeNode::sample();
+    let mut ui = settled(&mut n);
+    let text = |ui: &Ui| ui.chat_ref().expect("a chat").compose.clone();
+    // Past the time in which a touch after a key does nothing.
+    const T0: u32 = T + 1000;
+    key(&mut ui, &mut n, b'c', T);
+    key(&mut ui, &mut n, 13, T);
+    let first = ui.open_conversation().expect("a chat");
+    type_str(&mut ui, &mut n, "a long draft", T);
+    // Looks at an older message, then wants to correct the text.
+    ball(&mut ui, &mut n, 0, -1, T + 5);
+    key(&mut ui, &mut n, 8, T + 10);
+    assert_eq!(ui.open_conversation(), Some(first), "back in the field");
+    assert_eq!(text(&ui), "a long draft");
+    key(&mut ui, &mut n, 8, T + 11);
+    assert_eq!(text(&ui), "a long draf");
+    // Leaves the chat, and comes back.
+    ball(&mut ui, &mut n, 0, -1, T + 12);
+    ball(&mut ui, &mut n, -1, 0, T + 13);
+    assert_eq!(ui.open_conversation(), None);
+    key(&mut ui, &mut n, 13, T + 20);
+    assert_eq!(ui.open_conversation(), Some(first));
+    assert_eq!(text(&ui), "a long draf");
+    // A second Enter does not send it.
+    key(&mut ui, &mut n, 13, T + 21);
+    assert!(n.sent.is_empty());
+    key(&mut ui, &mut n, 8, T + 22);
+    assert!(!ui.sheet_open());
+    // Typing goes on at its end.
+    type_str(&mut ui, &mut n, "t", T + 23);
+    assert_eq!(text(&ui), "a long draft");
+    // Another chat does not get it, and leaving that one empty does not lose it.
+    tap(&mut ui, &mut n, 20, 36, T0);
+    assert_eq!(ui.open_conversation(), None);
+    ball(&mut ui, &mut n, 0, 1, T0 + 500);
+    key(&mut ui, &mut n, 13, T0 + 501);
+    assert_ne!(ui.open_conversation(), Some(first));
+    assert_eq!(text(&ui), "");
+    key(&mut ui, &mut n, 8, T0 + 502);
+    ball(&mut ui, &mut n, 0, -1, T0 + 503);
+    key(&mut ui, &mut n, 13, T0 + 504);
+    assert_eq!(text(&ui), "a long draft");
+    // Sent: it does not come back.
+    ball(&mut ui, &mut n, 0, 1, T0 + 505);
+    key(&mut ui, &mut n, 13, T0 + 506);
+    assert_eq!(n.sent, ["a long draft"]);
+    key(&mut ui, &mut n, 8, T0 + 507);
+    assert_eq!(ui.open_conversation(), None);
+    key(&mut ui, &mut n, 13, T0 + 508);
+    assert_eq!(text(&ui), "");
+    // An empty field: Backspace on the messages closes the chat, as before.
+    key(&mut ui, &mut n, 8, T0 + 509);
+    assert_eq!(ui.open_conversation(), None);
+}
+
+#[test]
+fn a_kept_text_does_not_go_to_the_channel_that_took_the_slot() {
+    let mut n = FakeNode::sample();
+    let (mut ui, idx) = typing_in_a_channel(&mut n, "secret");
+    ball(&mut ui, &mut n, 0, -1, T + 1);
+    ball(&mut ui, &mut n, -1, 0, T + 2);
+    assert_eq!(ui.open_conversation(), None);
+    replace_channel(&mut n, idx, "Brand new", 99);
+    ui.sync(&mut n, T + 10);
+    assert!(!ui.sheet_open(), "no chat was open: nothing to say");
+    key(&mut ui, &mut n, 13, T + 20);
+    assert_eq!(ui.open_conversation(), Some(ConvId::Channel(idx)));
+    assert_eq!(ui.chat_ref().unwrap().compose, "");
+}
+
+/// The reply typed on Home takes the field; the text kept for that chat waits.
+#[test]
+fn a_quick_reply_that_opens_its_chat_does_not_lose_the_kept_text() {
+    let mut n = FakeNode::sample();
+    let mut ui = settled(&mut n);
+    let k = strip_row_of(&ui, amelie());
+    to_strip(&mut ui, &mut n, k);
+    ball(&mut ui, &mut n, 1, 0, T);
+    assert_eq!(ui.open_conversation(), Some(amelie()));
+    type_str(&mut ui, &mut n, "long", T);
+    ball(&mut ui, &mut n, 0, -1, T);
+    ball(&mut ui, &mut n, -1, 0, T);
+    assert_eq!(ui.open_conversation(), None);
+    type_str(&mut ui, &mut n, "ok", T);
+    ball(&mut ui, &mut n, 1, 0, T);
+    assert_eq!(ui.chat_ref().unwrap().compose, "ok");
+    key(&mut ui, &mut n, 13, T);
+    assert_eq!(n.sent, ["ok"]);
+    key(&mut ui, &mut n, 8, T);
+    ball(&mut ui, &mut n, 1, 0, T);
+    assert_eq!(ui.chat_ref().unwrap().compose, "long");
 }
 
 #[test]

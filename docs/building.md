@@ -487,7 +487,7 @@ header and the key block do not depend on it.
 
 ### Size gates
 
-`cargo xtask build` prints each image's flash use and the RAM left between the statics and the 24 KB stack.
+`cargo xtask build` prints each image's flash use, its main stack and the RAM left between the statics and the stack.
 It warns when an image goes over its target, and CI fails on any `WARN` line.
 
 | Role | Flash target | Free RAM before the stack |
@@ -499,6 +499,21 @@ It warns when an image goes over its target, and CI fails on any `WARN` line.
 
 An image over 640 KiB (nRF52840) or over the 1320 KiB app region (nRF54L15) fails the build. A
 RAM shortfall only warns.
+
+An image with the wrong main stack fails the build. All mesh work and the interrupts share this
+stack, and a node that overruns it restarts. The sizes are in `xtask/src/table.rs`
+(`Image::stack_kib`):
+
+| Images | Main stack |
+|---|---|
+| nRF52840 companion | 32 KiB |
+| nRF54L15 companion | 27 KiB (`-dev`: 25 KiB) |
+| other nRF images | 24 KiB |
+| ESP32-S3 companion | at least 40 KiB |
+| other ESP32-S3 images | at least 32 KiB |
+
+On the nRF chips `fw-nrf/build.rs` reserves the stack, and the build checks that it matches the
+table. On the ESP32-S3 the stack is the internal RAM that the statics and the heap leave.
 
 For nRF54L15 it also runs `tools/elf-guard.py` on every ELF and every hex. The guard
 refuses an image that has anything outside the app window or anything in UICR. If it refuses, the

@@ -37,6 +37,9 @@ pub(super) struct Host<'a, 's, 'e, R: Radio, const C: usize, const CH: usize> {
     pub(super) key_import: bool,
     /// `get wifi.pwd` may answer (false for the app's CLI over TCP and for remote contacts).
     pub(super) wifi_pwd_readable: bool,
+    /// `start dfu`, `poweroff` and `shutdown` allowed for this caller (false for the app's CLI
+    /// over TCP).
+    pub(super) halt_ok: bool,
     /// `erase` allowed for this caller (false for the app's CLI over TCP).
     pub(super) factory_reset_ok: bool,
     /// Set by the CLI when the reply carries a secret (trusted links only).
@@ -83,6 +86,9 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     }
     fn wifi_password_readable(&self) -> bool {
         self.wifi_pwd_readable
+    }
+    fn halt_allowed(&self) -> bool {
+        self.halt_ok
     }
     fn factory_reset_allowed(&self) -> bool {
         self.factory_reset_ok

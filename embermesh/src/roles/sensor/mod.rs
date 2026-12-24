@@ -285,7 +285,7 @@ impl<R: Radio> SensorRole<R> {
             let mut reply = String::<{ cli::LOCAL_REPLY_MAX }>::new();
             let uptime = self.uptime_secs();
             let fx = {
-                let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime);
+                let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime, 0);
                 cli::handle_bytes_no_filter(&line, 0, &mut reply, &mut host)
             };
             line.as_mut_slice().zeroize();
@@ -430,7 +430,7 @@ impl<R: Radio> SensorRole<R> {
                     // Timestamp 0 would run as a local command; a remote one never is.
                     let ts = job.ts.max(1);
                     let fx = {
-                        let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime);
+                        let mut host = Host::new(&mut self.mesh, &mut self.zc, sys, uptime, ts);
                         cli::handle_bytes_no_filter(&job.data, ts, &mut reply, &mut host)
                     };
                     self.apply_fx(fx, sys);
@@ -565,11 +565,11 @@ impl<R: Radio> Role for SensorRole<R> {
     }
 
     fn trust_clock(&mut self, rtc_now: u32, now_ms: u32) {
-        self.zc.inner_mut().anchor.set(rtc_now, now_ms);
+        self.zc.inner_mut().anchor.set_restored(rtc_now, now_ms);
     }
 
     fn trust_clock_slewing(&mut self, _shown: u32, target: u32, now_ms: u32) {
-        self.zc.inner_mut().anchor.set(target, now_ms);
+        self.zc.inner_mut().anchor.set_restored(target, now_ms);
     }
 
     fn next_deadline(&self, now_ms: u32) -> Option<u32> {

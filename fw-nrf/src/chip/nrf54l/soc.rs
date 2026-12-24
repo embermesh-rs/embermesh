@@ -51,7 +51,7 @@ pub fn reset_text(
 ) -> heapless::String<{ crate::pure::reset::REASON_LEN }> {
     crate::pure::reset::reset_reason_text_por::<false>(RESET_LABELS, reason, panic)
 }
-/// The RESETREAS classes of this chip, for `PanicMark::carried_for`.
+/// The RESETREAS classes of this chip, for `PanicMark::carried_from`.
 pub const RESET_CLASSES: crate::pure::panic_mark::ResetClasses = crate::pure::reset::NRF54L_CLASSES;
 
 /// RESETREAS as [`pre_init`] found it (before any write), for [`take_resetreas`].
@@ -263,7 +263,8 @@ pub fn take_resetreas() -> u32 {
     BOOT_REASON.load(Ordering::Relaxed)
 }
 
-/// The unclean-boot marker byte (`POWER.GPREGRET[1]`).
+/// The unclean-boot marker byte (`POWER.GPREGRET[1]`). Of all resets only a power-on, a brown-out
+/// and a glitch detector's clear it (datasheet, "Reset behavior").
 pub fn marker_read() -> u8 {
     pac::POWER.gpregret(1).read().gpregret()
 }

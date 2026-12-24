@@ -15,7 +15,9 @@ use crate::app::{HomeFocus, Section, Ui};
 use crate::canvas::Canvas;
 use crate::format::{self, fmt};
 use crate::geom::Rect;
-use crate::model::{ConvId, ConvKind, Name, NodeStatus, RadioState, StorageJob, StorageState};
+use crate::model::{
+    ConvId, ConvKind, Name, NodeStatus, NotReadable, RadioState, StorageJob, StorageState,
+};
 use crate::paint::Paint;
 use crate::screens::lists;
 use crate::text::{self, Face};
@@ -126,6 +128,8 @@ pub struct QuickReply {
     pub text: String,
     /// Most bytes the node accepts for this conversation.
     pub max_text: usize,
+    /// [`ChannelSummary::tag`](crate::model::ChannelSummary::tag) of the target, if it is a channel.
+    pub tag: Option<u32>,
 }
 
 impl QuickReply {
@@ -260,6 +264,8 @@ fn radio_summary(s: &NodeStatus) -> (HString<24>, Rgb565) {
 /// The Storage tile line: `SD ok`, `No card`, `81% full`, `Backup 42%` ...
 pub fn storage_summary(st: &crate::model::StorageStatus) -> (HString<24>, Rgb565) {
     match st.state {
+        StorageState::Ready if st.full => (fmt!(24, "Card full"), theme::CONTACTS),
+        StorageState::NotReadable(NotReadable::Full) => (fmt!(24, "Card full"), ERROR),
         StorageState::Ready if st.damaged => (fmt!(24, "Data damaged"), theme::CONTACTS),
         StorageState::Ready if st.warn => {
             let used = st.total_mb.saturating_sub(st.free_mb) as u64 * 100;

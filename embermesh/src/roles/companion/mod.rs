@@ -633,7 +633,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             }
         }
         let gated = source != CliSource::Console;
-        // The app's CLI over an untrusted link (TCP) never reaches the key or the WiFi password.
+        // The app's CLI over an untrusted link (TCP) never reaches the key or the WiFi password,
+        // and cannot erase the node, power it off or put it in its flashing mode.
         let untrusted = self.untrusted_app(source);
         let (cfx, host_save) = {
             let mut host = cli_host::Host {
@@ -647,6 +648,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 key_export: !gated || (self.key_export && !untrusted),
                 key_import: !gated || (self.key_import && !untrusted),
                 wifi_pwd_readable: source != CliSource::Remote && !untrusted,
+                halt_ok: !untrusted,
                 factory_reset_ok: !untrusted,
                 secret: false,
                 to_console: !gated,
@@ -1032,7 +1034,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     /// battery" goes out live and the node powers off [`VC_SHUTDOWN_GRACE_MS`] later without
     /// saving the reason; otherwise at once, with the `Low Voltage` reason saved for the next boot.
     ///
-    /// Unknown external power counts as external power, so a board that cannot tell is never cut
+    /// Where the board cannot tell external power, the alert goes out and the node is never cut
     /// off.
     fn power_step(&mut self, now: u32, sys: &mut Sys<'_>, fx: &mut Effects) {
         if let Some(t) = self.shutdown_at
@@ -1055,11 +1057,12 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             },
             v_battery_alert_mv: p.v_battery_alert_mv,
             alert_enabled: vc_on,
+            cells: self.caps.get().battery_cells(),
         };
         let board = &mut *sys.board;
         let acts = self.power.tick(now, &cfg, || BatterySample {
             mv: board.battery_mv().unwrap_or(0),
-            external_power: board.external_powered().unwrap_or(true),
+            external_power: board.external_powered(),
         });
         if let Some((mv, at)) = acts.alert {
             let mut msg: String<48> = String::new();

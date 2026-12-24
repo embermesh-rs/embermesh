@@ -392,6 +392,7 @@ pub const fn upload_failure(r: Reason) -> (u16, &'static str) {
         Reason::Busy | Reason::Locked => {
             (409, "Another update is in progress, or uploads are locked")
         }
+        Reason::RestartFirst => (409, "Restart the device first"),
         Reason::TooLarge => (413, "Package too large"),
         Reason::Unconfirmed => (503, "The running firmware is not confirmed yet"),
         Reason::Cancelled => (403, "Uploads are off"),
@@ -437,7 +438,7 @@ pub const STAGED: &str = "staged; decide on the device";
 /// requests back to the device; no framing. The page uses no images (its logo is inline SVG).
 /// A test recomputes the hash from the page, so the two cannot drift apart.
 pub const PAGE_CSP: &str = "default-src 'none'; \
-    script-src 'sha256-FrULcv7IHr9lC2UJB2P/IzrllQsNw4129iibnHFyEcU='; \
+    script-src 'sha256-7aoV3NaByK9DHSWXc6N2+vwfKTwLk1RzGtuwfiGnAiQ='; \
     style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
 #[cfg(test)]
@@ -1026,6 +1027,7 @@ mod tests {
     fn failures_map_to_the_page_statuses() {
         assert_eq!(upload_failure(Reason::Busy).0, 409);
         assert_eq!(upload_failure(Reason::Locked).0, 409);
+        assert_eq!(upload_failure(Reason::RestartFirst).0, 409);
         assert_eq!(upload_failure(Reason::TooLarge).0, 413);
         assert_eq!(upload_failure(Reason::Unconfirmed).0, 503);
         assert_eq!(upload_failure(Reason::Cancelled).0, 403);
