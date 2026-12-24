@@ -53,13 +53,13 @@ illegal where you are, so it listens but does not transmit.
   after three rounds each one also starts with a reset of the radio chip. Packets to send wait
   meanwhile and may go out late. The [limits on forwards](#send-queue) hold as usual: a forward is
   dropped 30 minutes after it was due, the node's own packets never are, and forwards leave some
-  places of the packet pool free. The wait does not count as a busy channel: `ref` in
-  `get lbt.stats` stays, and no `streak` begins (one that was running goes on). After more than
-  `cad.ceiling` of it, one packet can go out without a channel check and count as forced. A live
-  change (`tempradio`, the app, the KISS `SET_RADIO`) works the same way, so the node does not go
-  back to the old settings unless you ask for them. A packet already handed to the radio chip when the change comes, its
-  channel check included, finishes on the settings it started with; every later one goes out on the
-  new settings. Meanwhile `get radio.active` shows `unknown` and
+  places of the packet pool free. The wait does not count as a busy channel: `ref` in `get
+  lbt.stats` stays, and no `streak` begins (one that was running goes on). After more than
+  `cad.ceiling` of it, a packet, rarely more, can go out without a channel check and count as
+  forced. A live change (`tempradio`, the app, the KISS `SET_RADIO`) works the same way, so the node
+  does not go back to the old settings unless you ask for them. A packet already handed to the radio
+  chip when the change comes, its channel check included, finishes on the settings it started with;
+  every later one goes out on the new settings. Meanwhile `get radio.active` shows `unknown` and
   `tx_enabled=0 (settings not applied)`, and after 8 s the node sets the error flag for a radio that
   is not receiving. ZephCore logs a failed setting, goes on with whatever the radio holds, and tries
   again only at the next change or receive recovery.
