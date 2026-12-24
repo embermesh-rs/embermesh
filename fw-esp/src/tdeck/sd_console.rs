@@ -30,9 +30,11 @@
 //! |---|---|
 //! | `wifi creds` | the next two lines are the WiFi name and password (never echoed), saved as the update page's form saves them; an empty name line, or [`CREDS_TIMEOUT_S`] without a line, cancels the entry |
 //! | `ota url` | the next two lines are the update URL and its expected SHA-256 (64 hex digits, or an empty line for none; never echoed), saved as the form saves them; an empty URL line clears the URL |
-//! | `ui key <name>` | one event into the UI's input queue: `enter`, `esc`, `bksp`, `space`, `wake`, `up`, `down`, `left`, `right`, `click` |
+//! | `ui key <name>` | one event into the UI's input queue: `enter`, `esc`, `bksp`, `space`, `wake`, `up`, `down`, `left`, `right`, `click`. `bksp` cancels a dialog or sheet; `esc` leaves a page, but does nothing on a question such as "Use this card?" |
 //! | `ui type <text>` | one key per character of `<text>` |
-//! | `ui state` | the update state, the WiFi, the booted slot and the UI's sheet; BENCH ONLY: the web window's address WITH its code |
+//! | `ui state` | the update state, the WiFi, the booted slot and the UI's sheet, with `layers=` (which sheet, dialog or toast shows, by kind only) and `shot=` (whether `ui shot` would take this page); BENCH ONLY: the web window's address WITH its code |
+//! | `ui shot` | a picture of what the UI draws, as `EMSHOT` lines (`em_ui::shot`, `super::ota_shot`): the UI's drawing, not the panel or the backlight. Refused with one line on a page or dialog that can show a secret (backup passphrase, update page with its web upload code, hotspot key and WiFi password form, QR code, Bluetooth PIN). The picture shows whatever the allowed pages show: messages, contact names and positions, and anything typed or received (a password somebody wrote in a chat included): keep it out of shared logs, issues and commits. Host side: `tdeck-ota.sh shot [--allow-git] <MAC> [file.png]` |
+//! | `ui shot resend <list>` / `ui shot done` | the lines asked for again (`3,5-9` or `all`; the picture is held for a short time), / drop the held picture |
 //! | `bench panic` | panics (a new image that fails its boots rolls back) |
 //! | `bench wrong <n>` | counts `n` wrong web codes from `n` made-up addresses (the window's total limit on a one-host bench) |
 //!
@@ -114,7 +116,28 @@ impl SdConsole {
         }
     }
 
+    /// The bench writes a reply in one piece, so that a log line of another task cannot land in
+    /// the middle of it (a picture's lines must not be mixed with it). Images for use keep the
+    /// three writes.
+    #[cfg(feature = "ota-bench")]
     fn reply(&mut self, text: &[u8]) {
+        let mut out: heapless::Vec<u8, 1024> = heapless::Vec::new();
+        if out.extend_from_slice(b"\r\n  -> ").is_ok()
+            && out.extend_from_slice(text).is_ok()
+            && out.extend_from_slice(b"\r\n\r\n").is_ok()
+        {
+            self.inner.write(&out);
+        } else {
+            self.reply_parts(text);
+        }
+    }
+
+    #[cfg(not(feature = "ota-bench"))]
+    fn reply(&mut self, text: &[u8]) {
+        self.reply_parts(text);
+    }
+
+    fn reply_parts(&mut self, text: &[u8]) {
         self.inner.write(b"\r\n  -> ");
         self.inner.write(text);
         self.inner.write(b"\r\n\r\n");
@@ -436,6 +459,47 @@ impl SdConsole {
         self.reply(t.as_bytes());
     }
 
+    /// A `ui shot ...` line (`sub` is what follows `shot`): the UI task takes the request, and
+    /// the lines of the picture follow on their own (see `super::ota_shot`). The reply is at
+    /// once; a refusal or a picture comes as `EMSHOT` lines.
+    fn shot_command(&mut self, sub: &[u8]) {
+        use super::ota_shot::{self, Request};
+        let sub = sub.strip_prefix(b" ").unwrap_or(sub);
+        match sub {
+            b"" => {
+                if ota_shot::request(Request::Shot) {
+                    self.reply(b"OK shot requested (the picture comes as lines of its own; a refusal as one)");
+                } else {
+                    self.reply(b"ERR shot: busy, try again");
+                }
+            }
+            b"done" => {
+                if ota_shot::request(Request::Done) {
+                    self.reply(b"OK");
+                } else {
+                    self.reply(b"ERR shot: busy, try again");
+                }
+            }
+            _ => {
+                let list = sub
+                    .strip_prefix(b"resend ")
+                    .and_then(|l| core::str::from_utf8(l).ok())
+                    .and_then(em_ui::shot::parse_ranges);
+                let Some(ranges) = list else {
+                    self.reply(b"ERR ui shot: (nothing) | resend <list or all> | done");
+                    return;
+                };
+                if !ota_shot::held() {
+                    self.reply(b"ERR shot: no picture held; take one with `ui shot`");
+                } else if ota_shot::request(Request::Resend(ranges)) {
+                    self.reply(b"OK");
+                } else {
+                    self.reply(b"ERR shot: busy, try again");
+                }
+            }
+        }
+    }
+
     /// A `ui ...` line (see the module docs).
     fn ui_command(&mut self, cmd: &[u8]) {
         use super::ota_bench;
@@ -473,7 +537,11 @@ impl SdConsole {
             self.reply(r.as_bytes());
             return;
         }
-        self.reply(b"ERR ui: key <name>, type <text>, state");
+        if let Some(sub) = cmd.strip_prefix(b"shot") {
+            self.shot_command(sub);
+            return;
+        }
+        self.reply(b"ERR ui: key <name>, type <text>, state, shot");
     }
 }
 
