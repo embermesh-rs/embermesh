@@ -356,8 +356,9 @@ a node after a backup. Both tool images, and the OTAFIX bootloader updaters pinn
 `cargo xtask otafix-pack`), are published only inside `embermesh-tools-<tag>.tar.gz`. So are the
 GDFU updaters pinned in `.github/gdfu.lock` (`.github/scripts/gdfu.sh` and `cargo xtask gdfu-pack`,
 which also checks the radio marker of the board and band) and GDFU's licence,
-`.github/gdfu-LICENSE.txt`. Lua's licence (`vendor/lua/LICENSE`) goes in too, and is
-also a release file of its own, `LICENSE-lua.txt`: Lua is part of the T-Deck companion.
+`.github/gdfu-LICENSE.txt`. The other licences go in too, and are also release files of their own:
+`LICENSE`, `THIRD_PARTY_NOTICES.txt` (the software of others in the images and tools) and Lua's
+(`vendor/lua/LICENSE`) as `LICENSE-lua.txt`, because Lua is part of the T-Deck companion.
 
 `flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
 1200-baud touch, waits for its UF2 drive (`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`), checks

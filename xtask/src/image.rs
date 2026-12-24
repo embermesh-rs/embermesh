@@ -401,7 +401,7 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
     }
     let mut cargo = fw_command("cargo", &tools.fw);
     cargo.envs(tools.c_env.iter().map(|(k, v)| (k, v)));
-    cargo.args(["build", "--release"]);
+    cargo.args(["build", "--locked", "--release"]);
     if let Some(t) = chip.cargo_target() {
         cargo.args(["--target", t]);
     }
@@ -982,6 +982,7 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
     let mut cargo = tools.command("cargo");
     cargo.args([
         "build",
+        "--locked",
         "--release",
         "--bin",
         img.bin,
