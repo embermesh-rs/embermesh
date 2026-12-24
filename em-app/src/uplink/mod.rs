@@ -161,6 +161,8 @@ pub struct UplinkShared {
     /// Queue overruns per slot.
     overruns: [AtomicU32; MAX_BROKERS],
     wifi_ready: AtomicBool,
+    /// The role wants another time reading soon ([`UplinkPort::want_time`]).
+    time_wanted: AtomicBool,
     /// The heap as the network side last measured it: internal free, the bitwise complement
     /// of the lowest internal free (0 before the first: all zero, so the static stays in
     /// `.bss`), PSRAM free.
@@ -284,6 +286,7 @@ impl UplinkShared {
             token_turn: AsyncMutex::new(()),
             overruns: [const { AtomicU32::new(0) }; MAX_BROKERS],
             wifi_ready: AtomicBool::new(false),
+            time_wanted: AtomicBool::new(false),
             heap: [const { AtomicU32::new(0) }; 3],
         }
     }
@@ -614,6 +617,16 @@ impl UplinkShared {
         MESH.raise(UPLINK_EVENT);
     }
 
+    /// Records whether the role wants another time reading soon: the last one is not confirmed.
+    pub fn set_time_wanted(&self, wanted: bool) {
+        self.time_wanted.store(wanted, Ordering::Release);
+    }
+
+    /// Whether the role wants another time reading soon, although the last query succeeded.
+    pub fn time_wanted(&self) -> bool {
+        self.time_wanted.load(Ordering::Acquire)
+    }
+
     /// Records a heap measurement (bytes free, internal and PSRAM); the lowest internal free is
     /// kept. Values over `u32::MAX` saturate.
     pub fn note_heap(&self, internal_free: usize, psram_free: usize) {
@@ -710,6 +723,11 @@ impl UplinkPort for StaticUplink {
 
     fn take_news(&mut self) -> UplinkNews {
         UPLINK.take_news()
+    }
+
+    /// See [`UplinkShared::set_time_wanted`].
+    fn want_time(&mut self, wanted: bool) {
+        UPLINK.set_time_wanted(wanted);
     }
 
     /// See [`UplinkShared::overruns`].

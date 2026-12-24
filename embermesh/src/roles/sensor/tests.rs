@@ -28,6 +28,7 @@ use super::*;
 use crate::cli::CliCaps;
 use crate::prefs::{BuildDefaults, set_cstr};
 use crate::role::{IdentitySource, Step, perform};
+use crate::roles::server::fill_forgotten_marks;
 use crate::roles::server::telemetry::{
     copy_telem_without_gps, find_telem_value, has_gps_delta, telem_has_changed,
 };
@@ -2773,4 +2774,201 @@ fn a_new_read_only_password_ends_the_shared_read_only_sessions() {
             .get_client(&g.pubk())
             .is_none()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Admins and wrong clocks
+// ---------------------------------------------------------------------------------------------
+
+/// Sends a remote command dated `ts`; the text of the reply, if one came.
+fn remote_cli(w: &mut World, c: &Client, ts: u32, cmd: &str) -> Option<std::string::String> {
+    let rep = w.nodes[0].pub_key();
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, ts, TXT_TYPE_CLI_DATA, cmd));
+    w.run(1_500);
+    let (_, d) = replies_to(w, 0, c, t).into_iter().next()?;
+    Some(std::string::String::from_utf8_lossy(c_str(&d[5..])).into_owned())
+}
+
+/// Whether an admin login dated `ts` is answered.
+fn login_answered(w: &mut World, c: &Client, ts: u32) -> bool {
+    let t = w.t;
+    admin_login(w, 0, c, ts);
+    !replies_to(w, 0, c, t).is_empty()
+}
+
+#[test]
+fn a_mistyped_remote_time_can_be_put_right() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    assert!(login_answered(&mut w, &c, T0_RTC - 100));
+    // Milliseconds: the number wraps to a date in 2079. The reply is as before.
+    assert_eq!(
+        remote_cli(&mut w, &c, T0_RTC, "time 1798761600000").as_deref(),
+        Some("OK - clock set: 07:04 - 23/10/2079 UTC")
+    );
+    // The author's correction and another admin with a right clock are both taken.
+    let fix = std::format!("time {}", T0_RTC + 60);
+    let r = remote_cli(&mut w, &c, T0_RTC + 60, &fix).expect("the correction is answered");
+    assert!(r.starts_with("OK - clock slewing back "), "{r}");
+    assert!(login_answered(&mut w, &Client::new(77), T0_RTC + 100));
+    // The floor still stands: a login recorded two hours ago is refused.
+    assert!(!login_answered(&mut w, &Client::new(78), T0_RTC - 7_200));
+    // The console keeps its meaning: its time moves the floor.
+    let _ = console(&mut w, 0, &std::format!("time {}", T0_RTC + 86_400));
+    assert!(!login_answered(&mut w, &Client::new(79), T0_RTC + 200));
+    assert!(login_answered(&mut w, &Client::new(79), T0_RTC + 86_400));
+}
+
+/// Signs `c` in once with its clock a year ahead: from then on the right time is refused.
+fn lock_out_by_a_clock_a_year_ahead(w: &mut World, c: &Client) {
+    assert!(login_answered(w, c, T0_RTC + 365 * 86_400));
+    assert!(!login_answered(w, c, T0_RTC + 100));
+}
+
+#[test]
+fn a_local_setperm_0_lowers_the_replay_marks_to_the_trusted_time() {
+    // `now`: the test clock stands still, so the trusted time is the boot time.
+    let now = T0_RTC;
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    lock_out_by_a_clock_a_year_ahead(&mut w, &c);
+    let out = console(&mut w, 0, &std::format!("setperm {} 0", c.hex()));
+    assert!(out.ends_with("-> OK\r\n"), "{out:?}");
+    assert!(
+        w.nodes[0]
+            .role
+            .handler()
+            .acl()
+            .get_client(&c.pubk())
+            .is_none()
+    );
+    // The saved list has the lower marks too.
+    let mut w = reboot(w, EPOCH_OK);
+    assert!(
+        !login_answered(&mut w, &c, now),
+        "not below the trusted time"
+    );
+    assert!(login_answered(&mut w, &c, now + 200));
+    // From here on the new marks hold.
+    assert!(!login_answered(&mut w, &c, now + 150));
+    // A mark that is not ahead of the trusted time does not move: the login recorded before the
+    // removal stays refused.
+    let d = Client::new(78);
+    assert!(login_answered(&mut w, &d, now - 50));
+    let out = console(&mut w, 0, &std::format!("setperm {} 0", d.hex()));
+    assert!(out.ends_with("-> OK\r\n"), "{out:?}");
+    assert!(!login_answered(&mut w, &d, now - 50), "a recorded login");
+    assert!(login_answered(&mut w, &d, now - 49));
+}
+
+#[test]
+fn a_local_setperm_0_forgets_the_replay_marks_without_a_trusted_time() {
+    let (mut w, c) = world_epoch(0);
+    lock_out_by_a_clock_a_year_ahead(&mut w, &c);
+    let out = console(&mut w, 0, &std::format!("setperm {} 0", c.hex()));
+    assert!(out.ends_with("-> OK\r\n"), "{out:?}");
+    // The saved list has forgotten them too.
+    let mut w = reboot(w, 0);
+    assert!(login_answered(&mut w, &c, T0_RTC - 365 * 86_400));
+}
+
+#[test]
+fn a_remote_setperm_0_lowers_the_replay_marks_to_the_trusted_time() {
+    // `now`: the test clock stands still, so the trusted time is the boot time.
+    let now = T0_RTC;
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    let admin = Client::new(77);
+    assert!(login_answered(&mut w, &admin, now - 100));
+    lock_out_by_a_clock_a_year_ahead(&mut w, &c);
+    let line = std::format!("setperm {} 0", c.hex());
+    assert_eq!(
+        remote_cli(&mut w, &admin, now + 1, &line).as_deref(),
+        Some("OK")
+    );
+    let mut w = reboot(w, EPOCH_OK);
+    assert!(
+        !login_answered(&mut w, &c, now),
+        "not below the trusted time"
+    );
+    assert!(login_answered(&mut w, &c, now + 200));
+    // A mark that is not ahead of the trusted time does not move: the login recorded before the
+    // removal stays refused.
+    let d = Client::new(78);
+    assert!(login_answered(&mut w, &d, now - 50));
+    let line = std::format!("setperm {} 0", d.hex());
+    assert_eq!(
+        remote_cli(&mut w, &admin, now + 2, &line).as_deref(),
+        Some("OK")
+    );
+    assert!(!login_answered(&mut w, &d, now - 50), "a recorded login");
+    assert!(login_answered(&mut w, &d, now - 49));
+}
+
+#[test]
+fn a_remote_setperm_0_keeps_the_replay_marks_at_the_admins_own_time() {
+    // The node's trusted time is a day behind the admin's clock.
+    let now = T0_RTC + 86_400;
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    let admin = Client::new(77);
+    assert!(login_answered(&mut w, &admin, now - 100));
+    lock_out_by_a_clock_a_year_ahead(&mut w, &c);
+    let line = std::format!("setperm {} 0", c.hex());
+    assert_eq!(
+        remote_cli(&mut w, &admin, now, &line).as_deref(),
+        Some("OK")
+    );
+    // What was recorded of the client before the removal stays refused.
+    assert!(!login_answered(&mut w, &c, now - 50), "a recorded login");
+    assert!(!login_answered(&mut w, &c, now));
+    assert!(login_answered(&mut w, &c, now + 1));
+}
+
+#[test]
+fn a_remote_setperm_0_keeps_the_replay_marks_without_a_trusted_time() {
+    let (mut w, c) = world_epoch(0);
+    let admin = Client::new(77);
+    assert!(login_answered(&mut w, &admin, T0_RTC - 100));
+    lock_out_by_a_clock_a_year_ahead(&mut w, &c);
+    let line = std::format!("setperm {} 0", c.hex());
+    assert_eq!(
+        remote_cli(&mut w, &admin, T0_RTC, &line).as_deref(),
+        Some("OK")
+    );
+    assert!(!login_answered(&mut w, &c, T0_RTC + 200));
+}
+
+#[test]
+fn removing_a_guest_takes_no_other_clients_replay_marks() {
+    // A guest whose clock was right, and one whose clock was a year ahead.
+    for ts in [T0_RTC - 50, T0_RTC + 365 * 86_400] {
+        let (mut w, c) = world_epoch(EPOCH_OK);
+        let acl = &mut w.nodes[0].role.zc.inner_mut().acl;
+        let others = fill_forgotten_marks(acl, 500);
+        let guest = acl.put_shared_client(c.id.identity(), PERM_ACL_GUEST);
+        guest.expect("room in the table").last_timestamp = ts;
+        let out = console(&mut w, 0, &std::format!("setperm {} 0", c.hex()));
+        assert!(out.ends_with("-> OK\r\n"), "{out:?}");
+        let acl = w.nodes[0].role.handler().acl();
+        assert_eq!(acl.len(), 0);
+        assert!(others.iter().all(|k| acl.forgotten_timestamp(k) == 500));
+    }
+}
+
+#[test]
+fn set_repeat_on_is_refused() {
+    let (mut w, c) = world_epoch(EPOCH_OK);
+    // `get repeat` shows the stored setting, as ZephCore's sensor does.
+    assert!(console(&mut w, 0, "get repeat").ends_with("-> > off\r\n"));
+    let out = console(&mut w, 0, "set repeat on");
+    assert!(
+        out.ends_with("-> ERR - repeat now deprecated\r\n"),
+        "{out:?}"
+    );
+    assert!(login_answered(&mut w, &c, T0_RTC));
+    assert_eq!(
+        remote_cli(&mut w, &c, T0_RTC + 1, "set repeat on").as_deref(),
+        Some("ERR - repeat now deprecated")
+    );
+    assert_eq!(w.nodes[0].role.handler().prefs.disable_fwd, 1);
+    let out = console(&mut w, 0, "set repeat off");
+    assert!(out.ends_with("-> OK - repeat is now OFF\r\n"), "{out:?}");
 }

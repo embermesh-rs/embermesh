@@ -7,6 +7,7 @@ use std::vec::Vec;
 
 use meshcore::acl::{
     ClientAcl, OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_WRITE,
+    PERM_ACL_ROLE_MASK,
 };
 use meshcore::advert::{ADV_TYPE_REPEATER, ADV_TYPE_ROOM, AdvertDataBuilder};
 use meshcore::consts::*;
@@ -16,7 +17,7 @@ use meshcore::identity::{Identity, LocalIdentity};
 use meshcore::mesh::MeshHandler;
 use meshcore::packet::Packet;
 use meshcore::rng::{CryptoRng, Rng};
-use meshcore::txt::{TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN};
+use meshcore::txt::{TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN, c_str};
 
 use super::handler::keep_alive_head;
 use super::*;
@@ -24,7 +25,7 @@ use crate::board::{Board, TelemetryLpp};
 use crate::cli::{CliCaps, OtaStart};
 use crate::datastore::ServerStore;
 use crate::prefs::{BuildDefaults, set_cstr};
-use crate::roles::server::ct_eq;
+use crate::roles::server::{ct_eq, fill_forgotten_marks};
 use crate::storage::ram::{RamStorage, block_on};
 use crate::testkit::{FakeBoard, ManualRtc, QueueRadio, Rig, XorShiftRng};
 
@@ -336,6 +337,13 @@ impl Client {
             id: LocalIdentity::from_seed(&[seed; 32]),
         }
     }
+    fn hex(&self) -> std::string::String {
+        self.pubk()
+            .iter()
+            .map(|b| std::format!("{b:02X}"))
+            .collect()
+    }
+
     fn pubk(&self) -> [u8; 32] {
         self.id.identity().pub_key
     }
@@ -2501,4 +2509,262 @@ fn a_text_that_is_not_utf8_is_dropped_and_raises_diag1() {
     );
     assert_eq!(r.handler().posts.len(), posts + 1);
     assert_eq!(status(&mut r, 152), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Admins and wrong clocks
+// ---------------------------------------------------------------------------------------------
+
+/// Sends a remote command dated `ts`; the text of the reply, if one came.
+fn remote_cli(r: &mut Room, c: &Client, ts: u32, cmd: &str) -> Option<std::string::String> {
+    let rep = r.rep();
+    let t = r.t;
+    r.send(&c.txt(&rep, ts, TXT_TYPE_CLI_DATA, cmd), 1_500);
+    let (_, d) = r.replies_to(c, t).into_iter().next()?;
+    Some(std::string::String::from_utf8_lossy(c_str(&d[5..])).into_owned())
+}
+
+/// Whether an admin login dated `ts` is answered.
+fn login_answered(r: &mut Room, c: &Client, ts: u32) -> bool {
+    let t = r.t;
+    login(r, c, ts, 0, PW);
+    !r.replies_to(c, t).is_empty()
+}
+
+#[test]
+fn a_mistyped_remote_time_can_be_put_right() {
+    let (mut r, c) = room_epoch(EPOCH_OK);
+    assert!(login_answered(&mut r, &c, T0_RTC - 100));
+    // Milliseconds: the number wraps to a date in 2079. The reply is as before.
+    assert_eq!(
+        remote_cli(&mut r, &c, T0_RTC, "time 1798761600000").as_deref(),
+        Some("OK - clock set: 07:04 - 23/10/2079 UTC")
+    );
+    // The author's correction and another admin with a right clock are both taken.
+    let fix = std::format!("time {}", T0_RTC + 60);
+    let out = remote_cli(&mut r, &c, T0_RTC + 60, &fix).expect("the correction is answered");
+    assert!(out.starts_with("OK - clock slewing back "), "{out}");
+    assert!(login_answered(&mut r, &Client::new(77), T0_RTC + 100));
+    // The floor still stands: a login recorded two hours ago is refused.
+    assert!(!login_answered(&mut r, &Client::new(78), T0_RTC - 7_200));
+    // The console keeps its meaning: its time moves the floor.
+    let _ = r.console(&std::format!("time {}", T0_RTC + 86_400));
+    assert!(!login_answered(&mut r, &Client::new(79), T0_RTC + 200));
+    assert!(login_answered(&mut r, &Client::new(79), T0_RTC + 86_400));
+}
+
+/// Signs `c` in once with its clock a year ahead: from then on the right time is refused.
+fn lock_out_by_a_clock_a_year_ahead(r: &mut Room, c: &Client) {
+    assert!(login_answered(r, c, T0_RTC + 365 * 86_400));
+    assert!(!login_answered(r, c, T0_RTC + 100));
+}
+
+#[test]
+fn a_local_setperm_0_lowers_the_replay_marks_to_the_trusted_time() {
+    // `now`: the test clock stands still, so the trusted time is the boot time.
+    let now = T0_RTC;
+    let (mut r, c) = room_epoch(EPOCH_OK);
+    lock_out_by_a_clock_a_year_ahead(&mut r, &c);
+    let out = r.console(&std::format!("setperm {} 0", c.hex()));
+    assert!(out.ends_with("-> OK\r\n"), "{out:?}");
+    assert!(r.handler().acl().get_client(&c.pubk()).is_none());
+    // The saved list has the lower marks too.
+    let mut r = reboot(r, EPOCH_OK);
+    assert!(
+        !login_answered(&mut r, &c, now),
+        "not below the trusted time"
+    );
+    assert!(login_answered(&mut r, &c, now + 200));
+    // From here on the new marks hold.
+    assert!(!login_answered(&mut r, &c, now + 150));
+    // A mark that is not ahead of the trusted time does not move: the login recorded before the
+    // removal stays refused.
+    let d = Client::new(78);
+    assert!(login_answered(&mut r, &d, now - 50));
+    let out = r.console(&std::format!("setperm {} 0", d.hex()));
+    assert!(out.ends_with("-> OK\r\n"), "{out:?}");
+    assert!(!login_answered(&mut r, &d, now - 50), "a recorded login");
+    assert!(login_answered(&mut r, &d, now - 49));
+}
+
+#[test]
+fn a_local_setperm_0_forgets_the_replay_marks_without_a_trusted_time() {
+    let (mut r, c) = room_epoch(0);
+    lock_out_by_a_clock_a_year_ahead(&mut r, &c);
+    let out = r.console(&std::format!("setperm {} 0", c.hex()));
+    assert!(out.ends_with("-> OK\r\n"), "{out:?}");
+    // The saved list has forgotten them too.
+    let mut r = reboot(r, 0);
+    assert!(login_answered(&mut r, &c, T0_RTC - 365 * 86_400));
+}
+
+/// The marks are on flash before the removal: beside the ACL, or, for a client that was removed
+/// with them and has a role again, in the shared marks file, which a save first merges with the
+/// old one. The higher marks do not outlast it.
+#[test]
+fn a_local_setperm_0_lowers_the_replay_marks_already_on_flash() {
+    let ahead = T0_RTC + 365 * 86_400;
+    let me = LocalIdentity::from_seed(&[0xEE; 32]);
+    for (epoch, mark) in [(EPOCH_OK, T0_RTC), (0, 0)] {
+        for removed in [false, true] {
+            let (mut r, c) = room_epoch(epoch);
+            assert!(login_answered(&mut r, &c, ahead));
+            if removed {
+                let acl = &mut r.handler().acl;
+                assert!(acl.apply_permissions(&me, &c.pubk(), PERM_ACL_GUEST));
+            }
+            let mut r = reboot(r, epoch);
+            let shared = r.handler().acl().forgotten_timestamp(&c.pubk());
+            assert_eq!(shared, if removed { ahead } else { 0 });
+            if removed {
+                console_setperm(&mut r, PERM_ACL_ADMIN, &c);
+            }
+            assert!(!login_answered(&mut r, &c, T0_RTC + 100));
+            console_setperm(&mut r, PERM_ACL_GUEST, &c);
+            let mut r = reboot(r, epoch);
+            assert_eq!(r.handler().acl().forgotten_timestamp(&c.pubk()), mark);
+            assert!(login_answered(&mut r, &c, T0_RTC + 100));
+        }
+    }
+}
+
+#[test]
+fn a_remote_setperm_0_lowers_the_replay_marks_to_the_trusted_time() {
+    // `now`: the test clock stands still, so the trusted time is the boot time.
+    let now = T0_RTC;
+    let (mut r, c) = room_epoch(EPOCH_OK);
+    let admin = Client::new(77);
+    assert!(login_answered(&mut r, &admin, now - 100));
+    lock_out_by_a_clock_a_year_ahead(&mut r, &c);
+    let line = std::format!("setperm {} 0", c.hex());
+    assert_eq!(
+        remote_cli(&mut r, &admin, now + 1, &line).as_deref(),
+        Some("OK")
+    );
+    let mut r = reboot(r, EPOCH_OK);
+    assert!(
+        !login_answered(&mut r, &c, now),
+        "not below the trusted time"
+    );
+    assert!(login_answered(&mut r, &c, now + 200));
+    // A mark that is not ahead of the trusted time does not move: the login recorded before the
+    // removal stays refused.
+    let d = Client::new(78);
+    assert!(login_answered(&mut r, &d, now - 50));
+    let line = std::format!("setperm {} 0", d.hex());
+    assert_eq!(
+        remote_cli(&mut r, &admin, now + 2, &line).as_deref(),
+        Some("OK")
+    );
+    assert!(!login_answered(&mut r, &d, now - 50), "a recorded login");
+    assert!(login_answered(&mut r, &d, now - 49));
+}
+
+#[test]
+fn a_remote_setperm_0_keeps_the_replay_marks_at_the_admins_own_time() {
+    // The node's trusted time is a day behind the admin's clock.
+    let now = T0_RTC + 86_400;
+    let (mut r, c) = room_epoch(EPOCH_OK);
+    let admin = Client::new(77);
+    assert!(login_answered(&mut r, &admin, now - 100));
+    lock_out_by_a_clock_a_year_ahead(&mut r, &c);
+    let line = std::format!("setperm {} 0", c.hex());
+    assert_eq!(
+        remote_cli(&mut r, &admin, now, &line).as_deref(),
+        Some("OK")
+    );
+    // What was recorded of the client before the removal stays refused.
+    assert!(!login_answered(&mut r, &c, now - 50), "a recorded login");
+    assert!(!login_answered(&mut r, &c, now));
+    assert!(login_answered(&mut r, &c, now + 1));
+}
+
+#[test]
+fn a_remote_setperm_0_keeps_the_replay_marks_without_a_trusted_time() {
+    let (mut r, c) = room_epoch(0);
+    let admin = Client::new(77);
+    assert!(login_answered(&mut r, &admin, T0_RTC - 100));
+    lock_out_by_a_clock_a_year_ahead(&mut r, &c);
+    let line = std::format!("setperm {} 0", c.hex());
+    assert_eq!(
+        remote_cli(&mut r, &admin, T0_RTC, &line).as_deref(),
+        Some("OK")
+    );
+    assert!(!login_answered(&mut r, &c, T0_RTC + 200));
+}
+
+#[test]
+fn removing_a_guest_takes_no_other_clients_replay_marks() {
+    // A guest whose clock was right, and one whose clock was a year ahead.
+    for ts in [T0_RTC - 50, T0_RTC + 365 * 86_400] {
+        let (mut r, c) = room_epoch(EPOCH_OK);
+        let acl = &mut r.handler().acl;
+        let others = fill_forgotten_marks(acl, 500);
+        let guest = acl.put_guest_client(c.id.identity());
+        guest.expect("room in the table").last_timestamp = ts;
+        let out = r.console(&std::format!("setperm {} 0", c.hex()));
+        assert!(out.ends_with("-> OK\r\n"), "{out:?}");
+        let acl = r.handler().acl();
+        assert_eq!(acl.len(), 0);
+        assert!(others.iter().all(|k| acl.forgotten_timestamp(k) == 500));
+    }
+}
+
+#[test]
+fn an_open_room_counts_wrong_passwords_and_still_lets_guests_in() {
+    let (mut r, admin) = room_with_admin();
+    set_guest_password(&mut r, "club");
+    r.handler().prefs.allow_read_only = 1;
+    let role = |r: &mut Room, c: &Client| {
+        r.handler()
+            .acl()
+            .get_client(&c.pubk())
+            .map(|e| e.permissions & PERM_ACL_ROLE_MASK)
+    };
+    let enter = |r: &mut Room, seed: u8, ts: u32, pw: &[u8]| {
+        let c = Client::new(seed);
+        let t = r.t;
+        login(r, &c, ts, 0, pw);
+        assert_eq!(r.replies_to(&c, t).len(), 1, "{seed} is answered");
+        role(r, &c)
+    };
+    // Any number of guests without a password, then three wrong ones: nothing is spent yet.
+    for i in 0..8 {
+        assert_eq!(enter(&mut r, 20 + i, 100, b""), Some(PERM_ACL_GUEST));
+    }
+    for i in 0..3 {
+        assert_eq!(enter(&mut r, 30 + i, 100, b"guess"), Some(PERM_ACL_GUEST));
+    }
+    assert_eq!(
+        enter(&mut r, 40, 100, b"club"),
+        Some(PERM_ACL_READ_WRITE),
+        "the limit is not spent"
+    );
+    // The fourth wrong password spends it: the right passwords now give guest rights only.
+    assert_eq!(enter(&mut r, 33, 100, b"guess"), Some(PERM_ACL_GUEST));
+    assert_eq!(r.handler().login_rate_limited(), 0);
+    assert_eq!(enter(&mut r, 41, 100, PW), Some(PERM_ACL_GUEST));
+    assert_eq!(enter(&mut r, 42, 100, b"club"), Some(PERM_ACL_GUEST));
+    assert_eq!(r.handler().login_rate_limited(), 2, "not compared");
+    // Guests without a password, a member and an admin the room knows are not affected.
+    assert_eq!(enter(&mut r, 43, 100, b""), Some(PERM_ACL_GUEST));
+    assert_eq!(enter(&mut r, 40, 200, b"club"), Some(PERM_ACL_READ_WRITE));
+    login(&mut r, &admin, 200, 0, PW);
+    assert_eq!(role(&mut r, &admin), Some(PERM_ACL_ADMIN));
+    // Only the member's password was not compared.
+    assert_eq!(r.handler().login_rate_limited(), 3);
+    // The way out while the guessing goes on: an admin's key set on the console.
+    let new_admin = Client::new(44);
+    let out = r.console(&std::format!("setperm {} 3", new_admin.hex()));
+    assert!(out.ends_with("-> OK\r\n"), "{out:?}");
+    assert_eq!(enter(&mut r, 44, 200, PW), Some(PERM_ACL_ADMIN));
+    assert_eq!(r.handler().login_rate_limited(), 3, "compared");
+    // Without wrong passwords, the right one works again after the window. Four more spend the
+    // next one: it can go on for as long as someone keeps guessing.
+    r.rig.rtc.0 += 181;
+    assert_eq!(enter(&mut r, 41, 300, PW), Some(PERM_ACL_ADMIN));
+    for i in 0..4 {
+        assert_eq!(enter(&mut r, 50 + i, 300, b"guess"), Some(PERM_ACL_GUEST));
+    }
+    assert_eq!(enter(&mut r, 42, 300, b"club"), Some(PERM_ACL_GUEST));
 }

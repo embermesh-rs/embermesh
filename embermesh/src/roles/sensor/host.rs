@@ -18,7 +18,7 @@ use crate::prefs::NodePrefs;
 use crate::role::RoleKind;
 use crate::role::Sys;
 use crate::roles::radio_glue::{apply_cad_prefs, dc_state, format_lbt_stats};
-use crate::roles::server::gather_stats;
+use crate::roles::server::{gather_stats, set_permissions};
 use crate::tx_guard::TxGate;
 
 /// Borrows what one CLI command may touch. The sensor keeps no neighbour table (`neighbors`
@@ -29,6 +29,8 @@ pub(super) struct Host<'a, 'e, R: Radio> {
     pub(super) sys: &'a mut Sys<'e>,
     pub(super) uptime_secs: u32,
     usb_power: Option<bool>,
+    /// The remote admin's own timestamp; 0 for the local console.
+    sender_ts: u32,
 }
 
 impl<'a, 'e, R: Radio> Host<'a, 'e, R> {
@@ -37,6 +39,7 @@ impl<'a, 'e, R: Radio> Host<'a, 'e, R> {
         zc: &'a mut ZcPolicy<SensorMesh>,
         sys: &'a mut Sys<'e>,
         uptime_secs: u32,
+        sender_ts: u32,
     ) -> Self {
         let usb_power = sys.board.external_powered();
         Self {
@@ -45,6 +48,7 @@ impl<'a, 'e, R: Radio> Host<'a, 'e, R> {
             sys,
             uptime_secs,
             usb_power,
+            sender_ts,
         }
     }
 
@@ -104,7 +108,8 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
             TimeSource::Manual | TimeSource::Gps | TimeSource::ClockReboot
         ) {
             let now_ms = self.sys.env.ms.millis();
-            self.zc.inner_mut().anchor.set(secs, now_ms);
+            let h = self.zc.inner_mut();
+            h.anchor.set_by_command(secs, self.sender_ts, now_ms);
         }
         if src == TimeSource::Manual {
             let now = self.sys.env.ms.millis();
@@ -269,10 +274,11 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
     /// Refuses a key that is not a curve point (`ClientAcl::apply_permissions`). The CLI adds
     /// [`SaveMask::ACL`](crate::effects::SaveMask::ACL) to its effects.
     fn apply_permissions(&mut self, pubkey: &[u8], perms: u8) -> bool {
-        self.zc
-            .inner_mut()
-            .acl
-            .apply_permissions(self.mesh.self_id(), pubkey, perms)
+        let (rtc_now, now_ms) = (self.sys.env.rtc.now(), self.sys.env.ms.millis());
+        let h = self.zc.inner_mut();
+        let trusted = h.anchor.trusted_peek(rtc_now, now_ms);
+        let me = self.mesh.self_id();
+        set_permissions(&mut h.acl, me, pubkey, perms, self.sender_ts, trusted)
     }
     fn end_shared_logins(&mut self, role: u8) {
         // Shared logins are never saved, so no ACL write is needed.
