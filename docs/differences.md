@@ -71,7 +71,7 @@ illegal where you are, so it listens but does not transmit.
     status must not name a reset since the last setup. While the node listens without a pause
     (`rxduty` off), the chip must also say that it receives. If an LR1110 or LR2021 goes on naming a
     reset right after its setup, the node logs that and ignores it. It then finds a reset only while
-    the chip should receive but does not say so.
+    the chip should receive but does not say so, or when three transmits in a row fail.
   - *When.* At each noise-floor sample, and after every eighth radio event. Three failed checks in a
     row mean that the chip is not usable. The samples come once per `probe.interval`, so that takes
     up to about 40 s at the default of 15 s, and up to about 520 s at 255 s.
@@ -91,8 +91,8 @@ illegal where you are, so it listens but does not transmit.
     receiving and sending.
   - *What it does not find.* A chip that answers correctly but hears nothing.
   - *What costs a packet.* A reset while a packet is on the air is found only when the end of the
-    packet does not come, after at least 5 s, and that packet is lost. The same goes for an SX126x
-    that is reset in the instant between the last check and the start of the packet.
+    packet does not come, after at least 5 s, and that packet is lost. The same goes for a chip that
+    is reset in the instant between the last check and the start of the packet.
   - *Pauses.* The first restart comes at once. If the chip fails again within 5 minutes, the node
     waits 250 ms before the next one, and the pause doubles each time, up to 32 s. If the chip
     answers, and was reset or failed only at transmits or channel probes, the pause stays at 1 s or

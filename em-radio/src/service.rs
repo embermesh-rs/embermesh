@@ -140,7 +140,7 @@ const FAULT_MISSES: u8 = 3;
 const EVENTS_PER_CHECK: u8 = 8;
 
 /// Events other than its end that a transmit puts up with. IRQs are cleared before it, so a sound
-/// chip raises none.
+/// chip raises none but an empty read while DIO1 still falls.
 const TX_STRAY_EVENTS: u8 = 8;
 
 /// A chip condemned again within this time of its last restart waits before the next one, with the
@@ -1173,9 +1173,10 @@ impl<C: LoRaChip> RadioService<C> {
             match select(self.chip.wait_dio1(), Timer::at(deadline)).await {
                 Either::First(Ok(())) => match self.chip.take_irq().await {
                     Ok(irq) if irq.contains(Irq::TX_DONE) => break true,
-                    Ok(irq) if irq.is_empty() || irq.contains(Irq::TIMEOUT) => break false,
-                    // Anything else is not this transmit's end. With DIO1 stuck high it would keep
-                    // the deadline from being looked at.
+                    Ok(irq) if irq.contains(Irq::TIMEOUT) => break false,
+                    // Anything else is not this transmit's end, nor is an empty read: DIO1 falls only
+                    // once the chip has worked on the command that cleared the IRQ before. With DIO1
+                    // stuck high it would keep the deadline from being looked at.
                     Ok(_) if strays < TX_STRAY_EVENTS => strays += 1,
                     Ok(_) => break false,
                     Err(_) => break false,
@@ -1450,8 +1451,8 @@ impl<C: LoRaChip> RadioService<C> {
                 self.misses = Misses::default();
                 if !self.reset {
                     // Equal readings from before would have the AGC of the fresh chip reset at once.
-                    // The noise floor stays: every sample in it follows a check, which finds a reset
-                    // chip in any state.
+                    // The noise floor stays: every sample in it follows a check in RX, which finds any
+                    // reset chip. (In standby it misses an LR chip whose reset cause does not clear.)
                     self.agc = AgcWatch::default();
                 }
             }

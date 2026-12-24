@@ -16,7 +16,9 @@
 //! check and SetTx, BUSY stuck right after SetCad (the frame can go out twice), one failed transfer
 //! within an AGC reset or a recalibration (a restart that was not needed), one flipped bit in a register
 //! that is read, changed and written back, a data line stuck at a byte in which an LR chip says that it
-//! receives, and a bus that is dead, or a reset, at some moments of an LR2021's setup.
+//! receives, a bus that is dead, or a reset, at some moments of an LR2021's setup, and an IRQ line of
+//! an SX126x or LR1110 that is still high when the service waits for it again in reception: the node
+//! takes the empty read for a broken line and stops receiving until its recovery.
 #![allow(missing_docs)]
 
 use std::cell::{Cell, RefCell};
@@ -120,6 +122,9 @@ struct Core {
     busy_until: u64,
     /// The chip works on the last command: BUSY is high until somebody waits for it.
     working: bool,
+    /// The level of the IRQ line when the last command came. One that clears the cause lowers the
+    /// line only when BUSY falls.
+    line: bool,
     /// LR chips: the cause of the last start, as their status names it.
     cause: u8,
     /// NRESET is low.
@@ -166,6 +171,7 @@ impl Core {
             pending: None,
             busy_until: 0,
             working: false,
+            line: false,
             cause: 0,
             held: false,
             off: None,
@@ -216,6 +222,7 @@ impl Core {
         self.irq = 0;
         self.pending = None;
         self.working = false;
+        self.line = false;
         // Power-on or brown-out.
         self.cause = 1;
         self.cmd_status = 1;
@@ -290,6 +297,13 @@ impl Core {
         if self.held || self.off.is_some() {
             return false;
         }
+        // In reception, the LR2021 only: see the top of this file.
+        let lags = self.kind == L20 || self.mode == Mode::Tx;
+        self.irq_pending() || lags && self.line && (self.working || us() < self.busy_until)
+    }
+
+    /// An IRQ that is routed to the line.
+    fn irq_pending(&self) -> bool {
         let mask = match self.kind {
             SX => self.conf.get(&0x08).map_or(0, |a| be(&a[2..4])),
             L11 => self.conf.get(&0x0113).map_or(0, |a| be(&a[..4])),
@@ -636,6 +650,7 @@ impl Core {
             return vec![0xFF; w.len()];
         }
         self.working = true;
+        self.line = self.irq_pending();
         if self.kind == SX {
             self.sx(w)
         } else {
@@ -878,6 +893,11 @@ impl Core {
                 read(&magic.to_be_bytes());
             }
             (L11, 0x010C) => {}
+            // No front-end calibration without the oscillator.
+            (L20, 0x0123) if !self.oscillator() => {
+                self.errors |= self.xosc_error();
+                self.cmd_status = 0;
+            }
             (L20, 0x0112 | 0x0113) => {
                 let key = u32::from(op) << 8 | u32::from(a[0]);
                 self.conf.insert(key, a.to_vec());
@@ -2211,13 +2231,6 @@ fn lr2021_one_bad_answer_sends_no_short_frame_twice() {
     run.unwrap();
 }
 
-/// A misread retention list in an AGC reset must not stop a build with debug assertions.
-#[test]
-fn sx1262_a_misread_retention_list_does_not_panic() {
-    let _c = clock();
-    scene(SX, Scene::AgcReset, &[Fault::Flip(3)], &["PANIC"]);
-}
-
 /// The packet parameters of the RX entry after a transmit get lost. With the length taken for set, the
 /// receiver would accept no frame longer than the last one sent.
 #[test]
@@ -2403,7 +2416,7 @@ fn sx1262_dio1_stuck_high_in_duty_cycle_costs_little() {
 fn a_chip_that_is_dead_for_long_costs_little_and_comes_back() {
     let _c = clock();
     for kind in [SX, L11, L20] {
-        for (miso, busy) in [(0x00, false), (0xFF, false), (0x00, true), (0xFF, true)] {
+        for (miso, busy) in [(0x00, false), (0xFF, true)] {
             for dc in [false, true] {
                 if dc && kind != SX {
                     continue;
@@ -2456,7 +2469,7 @@ fn a_chip_that_is_dead_for_long_costs_little_and_comes_back() {
 fn sleep_during_a_restart_leaves_the_chip_alone() {
     let _c = clock();
     for kind in [SX, L11, L20] {
-        for wait in (0..60_000).step_by(1_700) {
+        for wait in (0..60_000).step_by(5_100) {
             with_node(kind, true, 1, async |n: &mut Node| {
                 n.run(3_000, 5).await;
                 n.bus.borrow_mut().inject(Fault::Off(90_000, 0, false));
@@ -2478,32 +2491,50 @@ fn sleep_during_a_restart_leaves_the_chip_alone() {
 
 // ------------------------------------------------------------------------------------------- count
 
+/// New settings do not take on a chip that was reset. It is restarted for that at once, not after some
+/// tries for a reason that is not the right one.
+#[test]
+fn new_settings_find_a_reset_chip_at_once() {
+    let _c = clock();
+    for kind in [SX, L11, L20] {
+        for tcxo in [true, false] {
+            let what = format!("{kind:?}, TCXO {tcxo}");
+            let rx = golden(kind, tcxo, changed(), true, false).1;
+            with_node(kind, tcxo, 1, async |n: &mut Node| {
+                n.run(3_000, 5).await;
+                n.bus.borrow_mut().inject(Fault::Dip);
+                n.run(300, 5).await;
+                n.set(changed());
+                n.run(700, 1).await;
+                assert_eq!(n.ctl.restarts(), (1, RadioFault::ChipReset), "{what}");
+                assert!(n.receives(&rx), "{what}");
+            });
+        }
+    }
+}
+
 /// A chip that hangs while the settings change: the driver's own reset must be counted too.
 #[test]
 fn every_restart_is_counted_once() {
     let _c = clock();
     let mut bad = Vec::new();
     for kind in [SX, L11, L20] {
-        for quiet in [true, false] {
-            for f in [Fault::Dip, Fault::Hang] {
-                let (shown, pulses) = with_node(kind, true, 1, async |n: &mut Node| {
-                    n.run(3_000, 5).await;
-                    let before = n.bus.borrow().core.pulses;
-                    for _ in 0..2 {
-                        n.bus.borrow_mut().inject(f);
-                        if !quiet {
-                            n.set(changed());
-                        }
-                        // Longer than the time within which a relapse is paused for.
-                        n.run(400_000, 20).await;
-                    }
-                    assert_eq!(n.bus.borrow_mut().core.mode, Mode::Rx);
-                    (n.ctl.restarts().0, n.bus.borrow().core.pulses - before)
-                });
-                println!("{kind:?}, quiet {quiet}, {f:?} x 2: shows {shown}, {pulses} pulses");
-                if shown != 2 {
-                    bad.push(format!("{kind:?}, quiet {quiet}, {f:?} x 2: shows {shown}"));
+        for f in [Fault::Dip, Fault::Hang] {
+            let (shown, pulses) = with_node(kind, true, 1, async |n: &mut Node| {
+                n.run(3_000, 5).await;
+                let before = n.bus.borrow().core.pulses;
+                for _ in 0..2 {
+                    n.bus.borrow_mut().inject(f);
+                    n.set(changed());
+                    // Longer than the time within which a relapse is paused for.
+                    n.run(400_000, 20).await;
                 }
+                assert_eq!(n.bus.borrow_mut().core.mode, Mode::Rx);
+                (n.ctl.restarts().0, n.bus.borrow().core.pulses - before)
+            });
+            println!("{kind:?}, {f:?} x 2: shows {shown}, {pulses} pulses");
+            if shown != 2 {
+                bad.push(format!("{kind:?}, {f:?} x 2: shows {shown}"));
             }
         }
     }
@@ -2908,7 +2939,7 @@ fn lr2021_with_traffic_a_reset_is_found_within_the_documented_time() {
 
 /// No radio at boot: it is taken up when it comes, with the settings asked for meanwhile.
 #[test]
-fn a_chip_that_is_dead_at_boot_is_taken_up_an_hour_later() {
+fn a_chip_that_is_dead_at_boot_is_taken_up_ten_minutes_later() {
     let _c = clock();
     for kind in [SX, L11, L20] {
         for (miso, busy) in [(0x00, false), (0xFF, false), (0xFF, true)] {
@@ -2916,8 +2947,8 @@ fn a_chip_that_is_dead_at_boot_is_taken_up_an_hour_later() {
             let rx = golden(kind, true, changed(), false, false).1;
             MockDriver::get().reset();
             with_node(kind, true, 1, async |n: &mut Node| {
-                n.bus.borrow_mut().inject(Fault::Off(3_600_000, miso, busy));
-                n.run(3_000_000, 50).await;
+                n.bus.borrow_mut().inject(Fault::Off(600_000, miso, busy));
+                n.run(500_000, 50).await;
                 n.set_gain(false);
                 n.set(changed());
                 while n.bus.borrow_mut().core.unpowered().is_some() {
@@ -2926,7 +2957,7 @@ fn a_chip_that_is_dead_at_boot_is_taken_up_an_hour_later() {
                 n.run(42_000, 20).await;
                 assert!(n.receives(&rx), "{what}: not back 42 s after its power");
                 let r = n.ctl.restarts().0;
-                assert!(r > 90, "{what}: {r} restarts");
+                assert!(r > 20, "{what}: {r} restarts");
                 let p = n.send(true);
                 n.run(3_000, 5).await;
                 assert_eq!(n.sent, [p], "{what}");

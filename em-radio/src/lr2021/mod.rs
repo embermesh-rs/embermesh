@@ -696,7 +696,8 @@ where
     /// from a signal on the air during the calibration, and pass once it is
     /// over. A refused try lasts about as long as that signal, so there are few
     /// tries here; the radio service repeats the whole configuration, and can
-    /// serve its requests in between. Needs standby.
+    /// serve its requests in between. Needs standby. An error at once if the chip was reset since
+    /// `init`.
     async fn calibrate_front_end(&mut self, freq_hz: u32) -> Res<(), SPI::Error> {
         let args = tables::front_end_cal_args(freq_hz);
         let mut failure = Error::FrontEndCalibration(0);
@@ -708,6 +709,10 @@ where
             self.command(CALIBRATE_FRONT_END, &args).await?;
             // Status first: it reports the previous command, CalibFE.
             let st = self.get_status().await?;
+            if st.was_reset {
+                // Its TCXO is off with the rest of its settings: no matter of a signal on the air.
+                self.verify_not_reset().await?;
+            }
             let errors = self.get_errors().await?;
             failure = if st.cmd_status != CMD_STATUS_OK && st.cmd_status != CMD_STATUS_DATA {
                 Error::FrontEndCalibrationRejected(st.cmd_status)
@@ -1223,8 +1228,10 @@ where
             }
             let mut irq = tables::irq_from_raw(raw);
             if irq.contains(Irq::CAD_DONE) {
-                // Only these two: the TX_DONE of a short frame may be there already.
-                self.clear_irq_raw(IRQ_CAD_DONE | IRQ_CAD_DETECTED).await?;
+                // All but the end of the transmission, which a short frame may have reached already.
+                // An error left behind would hold the line high while the frame is on the air.
+                self.clear_irq_raw(raw & IRQ_ALL & !(IRQ_TX_DONE | IRQ_TIMEOUT))
+                    .await?;
             } else {
                 // Something else raised the line: cleared, with its error word.
                 irq = self.take_irq().await?;

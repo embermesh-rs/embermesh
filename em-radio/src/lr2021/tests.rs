@@ -937,6 +937,20 @@ fn configure_retries_a_refused_front_end_calibration() {
     }
 }
 
+/// A chip that was reset has no TCXO: a refusal is no matter of a signal on the air then.
+#[test]
+fn configure_tells_a_reset_chip_by_its_first_refused_calibration() {
+    let f = Fake::lr2021();
+    let mut d = initialised(&f);
+    f.borrow_mut().cause = RESET_POWER;
+    f.borrow_mut().fe_rejects = usize::MAX;
+    let e = block_on(d.configure(&modem())).unwrap_err();
+    assert_eq!(e, Error::SettingsLost);
+    assert_eq!(<Dut as LoRaChip>::error_health(&e), ChipHealth::Reset);
+    assert_eq!(f.borrow().count(CALIBRATE_FRONT_END), 1);
+    assert_eq!(d.config(), None);
+}
+
 /// Refused every time: bounded, and the driver neither receives nor transmits afterwards.
 #[test]
 fn configure_front_end_calibration_refused() {
@@ -1592,6 +1606,23 @@ fn cad_then_tx_asks_again_after_a_bad_answer_and_keeps_the_tx_done() {
                 assert_eq!(block_on(d.take_irq()), Ok(Irq::TX_DONE));
             }
         }
+    }
+}
+
+/// An error latched beside CAD_DONE would hold the IRQ line high while the frame is on the air.
+#[test]
+fn cad_then_tx_clears_all_but_the_end_of_the_transmission() {
+    let others = IRQ_ERROR | IRQ_CMD_ERROR | IRQ_SYNC_WORD_HEADER_VALID | IRQ_PREAMBLE_DETECTED;
+    for end in [0, IRQ_TX_DONE, IRQ_TIMEOUT] {
+        let f = Fake::lr2021();
+        let mut d = ready(&f);
+        f.borrow_mut().cad_result = Some(false);
+        f.borrow_mut().cad_extra_irq = others | end;
+        assert_eq!(
+            block_on(d.cad_then_tx(&cad_params_for(&modem()), &[1, 2, 3])),
+            Ok(CadTx::Started)
+        );
+        assert_eq!(f.borrow().irq, end);
     }
 }
 

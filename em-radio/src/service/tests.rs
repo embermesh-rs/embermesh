@@ -5361,20 +5361,53 @@ fn a_healthy_chip_is_never_restarted() {
     });
 }
 
-/// DIO1 stuck high while a frame goes out: the wait for its end is over at once, not at the
-/// deadline, which a transmit that always has an event to serve would never look at.
+/// DIO1 stuck high while a frame goes out, with an IRQ to read or without: the wait for its end is
+/// over at once, not at the deadline, which a transmit that always has an event to serve would never
+/// look at.
 #[test]
 fn events_without_end_do_not_hold_a_transmit() {
+    for dead in [false, true] {
+        each_mode(|r| {
+            let (fake, mut port) = (r.fake, r.port);
+            drive(r.service, async {
+                until("rx", || port.is_in_recv_mode()).await;
+                port.start_send_raw(&[1, 2, 3]).unwrap();
+                until("tx", || fake.mode() == Mode::Tx).await;
+                if dead {
+                    fake.st().empty_reads = u32::MAX;
+                    fake.st().dio1_high = true;
+                } else {
+                    fake.st().stuck = Irq::HEADER_ERR;
+                }
+                until("the end", || fake.mode() != Mode::Tx).await;
+                settle().await;
+                assert_eq!(port.take_send_outcome(), Some(TxOutcome::Failed));
+            });
+        });
+    }
+}
+
+/// DIO1 has not fallen yet when the wait for the end of a frame begins, so there is nothing to read:
+/// a standby now would cut the frame off.
+#[test]
+fn an_empty_read_does_not_end_a_transmit() {
     each_mode(|r| {
         let (fake, mut port) = (r.fake, r.port);
         drive(r.service, async {
             until("rx", || port.is_in_recv_mode()).await;
             port.start_send_raw(&[1, 2, 3]).unwrap();
             until("tx", || fake.mode() == Mode::Tx).await;
-            fake.st().stuck = Irq::HEADER_ERR;
-            until("the end", || fake.mode() != Mode::Tx).await;
+            fake.st().empty_reads = TX_STRAY_EVENTS.into();
+            fake.st().dio1_high = true;
+            until("the reads", || fake.st().empty_reads == 0).await;
             settle().await;
-            assert_eq!(port.take_send_outcome(), Some(TxOutcome::Failed));
+            assert_eq!(fake.mode(), Mode::Tx);
+            fake.raise(Irq::TX_DONE);
+            until("tx end", || !port.is_tx_active()).await;
+            assert!(matches!(
+                port.take_send_outcome(),
+                Some(TxOutcome::Sent { .. })
+            ));
         });
     });
 }

@@ -710,7 +710,13 @@ impl Hooks {
             embassy_time::block_for(Duration::from_millis(2000));
         }
         #[cfg(not(feature = "debug-awake"))]
-        boot::system_off(wake)
+        {
+            // Once more, with interrupts off: the radio executor may have released it since. It
+            // probes a dead chip for longer than `halt` and the wait for the button last.
+            cortex_m::interrupt::disable();
+            board::park_raw(self.spec.lora_nreset.0, self.spec.lora_nreset.1, Level::Low);
+            boot::system_off(wake)
+        }
     }
 }
 
