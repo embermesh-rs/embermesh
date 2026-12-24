@@ -1007,8 +1007,12 @@ impl RadioControl {
 
     /// Clears the listen-before-talk counters.
     pub fn reset_lbt_counters(&self) {
-        self.shared.lbt_busy_until.store(0, Ordering::Release);
-        self.shared.lbt.lock(|c| c.set(LbtCounters::default()));
+        // Together, so that a busy verdict of the radio task cannot come in between: it would lose
+        // its count but keep its window, and the next reception would confirm nothing.
+        self.shared.lbt.lock(|c| {
+            self.shared.lbt_busy_until.store(0, Ordering::Release);
+            c.set(LbtCounters::default());
+        });
     }
 
     /// Width of one listen-before-talk slot in ms: one CAD plus the turnaround to transmit; 0
