@@ -3,6 +3,16 @@
 upload page, with no hand on the device. Run it through `tdeck-ota.sh`, never directly.
 
     tdeck_ota.py <MAC> <run-dir> <pkg-dir> <scenario>...
+    tdeck_ota.py shot [--allow-git] <MAC> [file.png]
+
+`shot` takes a picture of what the UI draws (the bench console's `ui shot`) and writes it as a PNG
+(mode 600), by default into a private folder outside any git work tree (`tdeck_shot.default_dir`).
+It checks every line and the picture's CRC, asks again for damaged lines, and says so when the
+device refuses (a page that can show a secret) or has no picture to give (an app has the
+display). The picture shows whatever the allowed pages show: messages, contact names and
+positions, and anything typed or received, a password somebody wrote in a chat included. Keep it
+out of shared logs, issues and commits: a file inside a git work tree is refused unless
+`--allow-git` is given. Its lines never reach console.log. Exit 0 done, 3 refused or not available, 1 failed.
 
 Scenarios (in the order given):
 
@@ -70,6 +80,10 @@ import time
 
 import serial
 
+# `python3 -I` leaves the script's own folder out of the import path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tdeck_shot  # noqa: E402
+
 PORT_FMT = "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_{}-if00"
 MAC_RE = re.compile(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$")
 REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../.."))
@@ -98,6 +112,8 @@ class Console:
         self.path = PORT_FMT.format(mac)
         self.log = open(log_path, "ab", buffering=0)
         self.lines = []
+        # The lines of a picture (`ui shot`): kept apart, in memory only (see _take_lines).
+        self.shots = tdeck_shot.ShotLines()
         self.partial = b""
         self.cv = threading.Condition()
         self.ser = None
@@ -163,13 +179,20 @@ class Console:
             parts = data.split(b"\n")
             self.partial = parts.pop()
             if parts:
-                now = time.time()
-                with self.cv:
-                    for p in parts:
-                        line = p.rstrip(b"\r").decode("utf-8", "replace")
-                        self.log.write(("%.2f %s\n" % (now, line)).encode())
-                        self.lines.append((now, line))
-                    self.cv.notify_all()
+                self._take_lines(parts, time.time())
+
+    def _take_lines(self, parts, now):
+        """Files whole console lines. A line of a picture goes to `self.shots` only: it may show
+        messages and names, so it is never written to the log or kept in `lines`."""
+        with self.cv:
+            for p in parts:
+                line = p.rstrip(b"\r").decode("utf-8", "replace")
+                if tdeck_shot.is_shot_line(line):
+                    self.shots.put(line)
+                    continue
+                self.log.write(("%.2f %s\n" % (now, line)).encode())
+                self.lines.append((now, line))
+            self.cv.notify_all()
 
     def mark(self):
         with self.cv:
@@ -1702,11 +1725,51 @@ SCENARIOS = {"creds": sc_creds, "a": sc_a, "b": sc_b, "c": sc_c, "d": sc_d, "e":
              "url-dns": sc_url_dns, "url-github": sc_url_github}
 
 
+def shot_main(args):
+    """`shot [--allow-git] <MAC> [file.png]`: one picture of the UI as a PNG."""
+    allow_git = "--allow-git" in args
+    args = [a for a in args if a != "--allow-git"]
+    if not args or len(args) > 2:
+        die("usage: tdeck_ota.py shot [--allow-git] <MAC> [file.png]")
+    mac = args[0]
+    if not MAC_RE.match(mac):
+        die("MAC must be AA:BB:CC:DD:EE:FF")
+    try:
+        path = args[1] if len(args) == 2 else tdeck_shot.default_path()
+        tdeck_shot.check_output(path, allow_git)
+    except tdeck_shot.ShotError as e:
+        die(str(e))
+    except OSError as e:
+        die("no place for the picture: %s" % e)
+    # No console log: the board's other lines are not needed, and a log would be one more place
+    # for a picture to land in.
+    con = Console(mac, os.devnull)
+    try:
+        raw, page = tdeck_shot.take_shot(con, say=lambda t: sys.stderr.write("shot: %s\n" % t))
+    except tdeck_shot.ShotRefused as e:
+        sys.stderr.write("tdeck_ota.py: shot %s\n" % e)
+        return 3
+    except tdeck_shot.ShotError as e:
+        sys.stderr.write("tdeck_ota.py: shot failed: %s\n" % e)
+        return 1
+    finally:
+        con.close()
+    try:
+        tdeck_shot.write_png(path, raw)
+    except OSError as e:
+        sys.stderr.write("tdeck_ota.py: shot: cannot write %s: %s\n" % (path, e))
+        return 1
+    print("shot: wrote %s (page %s)" % (path, page))
+    return 0
+
+
 def main(argv):
     global WIFI_SSID, WIFI_PSK
     # Read once, then out of the environment, so no program started here inherits them.
     WIFI_SSID = os.environ.pop("EM_HIL_WIFI_SSID", "").encode()
     WIFI_PSK = os.environ.pop("EM_HIL_WIFI_PSK", "").encode()
+    if len(argv) >= 2 and argv[1] == "shot":
+        return shot_main(argv[2:])
     if len(argv) < 5:
         die(__doc__)
     mac, run_dir, pkg_dir = argv[1], argv[2], argv[3]

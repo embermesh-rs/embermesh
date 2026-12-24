@@ -168,6 +168,7 @@ cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
 cargo test --locked -p embermesh --features handheld-pin,handheld-cli
 cargo test --locked -p em-app --features ble,ble-ota,lfs-cache,apps
 python3 -I fw-nrf/tools/tests/test_tools.py
+python3 -I fw-esp/tools/hil/tdeck-ota/test_shot.py
 cargo build --locked -p em-flashrules --target wasm32-unknown-unknown
 cargo xtask build all 2>&1 | tee /tmp/xtask.log; ! grep WARN /tmp/xtask.log
 ```
