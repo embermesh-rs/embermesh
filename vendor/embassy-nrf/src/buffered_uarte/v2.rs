@@ -19,12 +19,16 @@
 use core::cmp::min;
 use core::future::{Future, poll_fn};
 use core::marker::PhantomData;
+#[cfg(feature = "time")]
+use core::pin::pin;
 use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, compiler_fence};
 use core::task::Poll;
 
 use embassy_hal_internal::Peri;
 use embassy_hal_internal::atomic_ring_buffer::RingBuffer;
+#[cfg(feature = "time")]
+use embassy_time::{Duration, Instant, Timer};
 use pac::uarte::vals;
 // Re-export SVD variants to allow user to directly set values
 pub use pac::uarte::vals::{Baudrate, ConfigParity as Parity};
@@ -33,6 +37,10 @@ use crate::gpio::{AnyPin, Pin as GpioPin};
 use crate::interrupt::typelevel::Interrupt;
 use crate::uarte::{Config, Instance as UarteInstance, configure, configure_rx_pins, configure_tx_pins, drop_tx_rx};
 use crate::{EASY_DMA_SIZE, interrupt, pac};
+
+// EmberMesh patch 4 (PATCHES.md). The reader's half needs a timer, so the feature `time`.
+#[cfg_attr(not(feature = "time"), allow(dead_code))]
+mod rx_watch;
 
 pub(crate) struct State {
     tx_buf: RingBuffer,
@@ -51,6 +59,10 @@ pub(crate) struct State {
     rx_dropped: AtomicU32,
     /// UARTE overrun errors seen (each lost at least one byte).
     rx_overruns: AtomicU32,
+
+    // EmberMesh patch 4: written by the interrupt handler only.
+    /// Id of the running RX transfer, with the mark that the reader must watch it (`rx_watch`).
+    rx_transfer: AtomicU32,
 }
 
 /// Size of the discard area in 32-bit words (64 bytes per DMA transfer while the ring is full).
@@ -85,6 +97,8 @@ impl State {
             rx_discard: [const { AtomicU32::new(0) }; DISCARD_WORDS],
             rx_dropped: AtomicU32::new(0),
             rx_overruns: AtomicU32::new(0),
+
+            rx_transfer: AtomicU32::new(0),
         }
     }
 }
@@ -119,16 +133,24 @@ impl<U: UarteInstance> interrupt::typelevel::Handler<U::Interrupt> for Interrupt
             if r.events_dma().rx().end().read() != 0 || first_run {
                 //trace!("  irq_rx: endrx");
                 r.events_dma().rx().end().write_value(0);
+                // EmberMesh patch 4: every byte of the ended transfer has set RXDRDY by now. Clear
+                // it here, not next to START, so that a byte completed in between still shows.
+                r.events_rxdrdy().write_value(0);
 
+                let mut ended_by_maxcnt = false;
+                let mut wake = false;
                 if !first_run {
                     let rxed = r.dma().rx().amount().read().amount() as usize;
+                    ended_by_maxcnt = rxed == r.dma().rx().maxcnt().read().maxcnt() as usize;
                     if s.rx_discarding.load(Ordering::Relaxed) {
                         // EmberMesh patch 2: these went to the discard area.
                         s.rx_dropped.fetch_add(rxed as u32, Ordering::Relaxed);
+                        // EmberMesh patch 4: a reader on the empty ring must see the new watch.
+                        wake = ended_by_maxcnt;
                     } else {
                         // Received some bytes, wake task.
                         rx.push_done(rxed);
-                        ss.rx_waker.wake();
+                        wake = true;
                     }
                 }
 
@@ -148,8 +170,17 @@ impl<U: UarteInstance> interrupt::typelevel::Handler<U::Interrupt> for Interrupt
                 r.dma().rx().ptr().write_value(ptr as u32);
                 r.dma().rx().maxcnt().write(|w| w.set_maxcnt(len as _));
 
+                // EmberMesh patch 4
+                let transfer = s.rx_transfer.load(Ordering::Relaxed);
+                s.rx_transfer
+                    .store(rx_watch::next_transfer(transfer, ended_by_maxcnt), Ordering::Relaxed);
+
                 // manually start
                 r.tasks_dma().rx().start().write_value(1);
+
+                if wake {
+                    ss.rx_waker.wake();
+                }
             }
         }
 
@@ -481,6 +512,9 @@ impl<'a, U: UarteInstance> Drop for BufferedUarteTx<'a, U> {
 /// Reader part of the buffered UARTE driver.
 pub struct BufferedUarteRx<'d, U: UarteInstance> {
     _peri: Peri<'d, U>,
+    /// EmberMesh patch 4. Here and not in the `fill_buf` future, which may be dropped at any time.
+    #[cfg(feature = "time")]
+    rx_watch: rx_watch::RxWatch,
 }
 
 impl<'d, U: UarteInstance> BufferedUarteRx<'d, U> {
@@ -546,6 +580,7 @@ impl<'d, U: UarteInstance> BufferedUarteRx<'d, U> {
         let rx_len = rx_buffer.len().min(EASY_DMA_SIZE * 2);
         let rx_ptr = rx_buffer.as_mut_ptr();
         unsafe { s.rx_buf.init(rx_ptr, rx_len) };
+        s.rx_transfer.store(0, Ordering::Relaxed);
 
         // clear errors
         let errors = r.errorsrc().read();
@@ -560,7 +595,8 @@ impl<'d, U: UarteInstance> BufferedUarteRx<'d, U> {
         });
 
         // set default timeout
-        r.frametimeout().write_value(pac::uarte::regs::Frametimeout(0x10));
+        r.frametimeout()
+            .write(|w| w.set_countertop(rx_watch::FRAME_TIMEOUT_BITS));
 
         // Enable interrupts
         r.intenset().write(|w| {
@@ -569,7 +605,11 @@ impl<'d, U: UarteInstance> BufferedUarteRx<'d, U> {
             w.set_dmarxend(true);
         });
 
-        Self { _peri: peri }
+        Self {
+            _peri: peri,
+            #[cfg(feature = "time")]
+            rx_watch: rx_watch::RxWatch::new(),
+        }
     }
 
     /// Pull some bytes from this source into the specified buffer, returning how many bytes were read.
@@ -582,7 +622,12 @@ impl<'d, U: UarteInstance> BufferedUarteRx<'d, U> {
     }
 
     /// Return the contents of the internal buffer, filling it with more data from the inner reader if it is empty.
+    ///
+    /// With the feature `time` it also ends a transfer whose frame timeout the chip missed
+    /// (EmberMesh patch 4). Only this method and `read` do so, not `read_ready`.
     pub fn fill_buf(&mut self) -> impl Future<Output = Result<&'_ [u8], Error>> {
+        #[cfg(feature = "time")]
+        let rx_watch = &mut self.rx_watch;
         poll_fn(move |cx| {
             compiler_fence(Ordering::SeqCst);
             //trace!("poll_read");
@@ -591,13 +636,58 @@ impl<'d, U: UarteInstance> BufferedUarteRx<'d, U> {
             let ss = U::state();
             let mut rx = unsafe { s.rx_buf.reader() };
 
+            // EmberMesh patch 4: register before the ring and the watch are looked at, or an
+            // interrupt in between wakes nobody.
+            ss.rx_waker.register(cx.waker());
+
             let (ptr, n) = rx.pop_buf();
             if n == 0 {
                 //trace!("  empty");
-                ss.rx_waker.register(cx.waker());
+                #[cfg(feature = "time")]
+                if let Some(at) = Self::poll_rx_watch(rx_watch) {
+                    // The first poll only schedules the wake, which outlives the timer.
+                    let _ = pin!(Timer::at(at)).poll(cx);
+                }
                 Poll::Pending
             } else {
                 Poll::Ready(Ok(unsafe { slice::from_raw_parts(ptr, n) }))
+            }
+        })
+    }
+
+    /// Advances the watch on the running transfer and stops the transfer if its frame timeout was
+    /// missed. Returns when to call it again (EmberMesh patch 4).
+    #[cfg(feature = "time")]
+    fn poll_rx_watch(watch: &mut rx_watch::RxWatch) -> Option<Instant> {
+        let r = U::regs();
+        let s = U::buffered_state();
+        // One tick more, because the current one is partly over.
+        let window = Duration::from_micros(rx_watch::window_us(r.baudrate().read().0)) + Duration::from_ticks(1);
+
+        // The interrupt handler cannot start another transfer in here.
+        critical_section::with(|_| {
+            if r.events_dma().rx().end().read() != 0 {
+                // Already over: the handler runs next and wakes the reader.
+                return None;
+            }
+            let step = watch.step(
+                s.rx_transfer.load(Ordering::Relaxed),
+                r.events_rxdrdy().read() != 0,
+                Instant::now().as_ticks(),
+                window.as_ticks(),
+            );
+            match step {
+                rx_watch::Step::Idle => None,
+                rx_watch::Step::Wait(at) => Some(Instant::from_ticks(at)),
+                rx_watch::Step::ClearAndWait(at) => {
+                    r.events_rxdrdy().write_value(0);
+                    Some(Instant::from_ticks(at))
+                }
+                rx_watch::Step::Stop => {
+                    // As the frame timeout does: DMA.RX.END follows, with the right amount.
+                    r.tasks_dma().rx().stop().write_value(1);
+                    None
+                }
             }
         })
     }
