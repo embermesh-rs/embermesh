@@ -305,7 +305,7 @@ Reason: a node must be upgradeable from ZephCore in place, and put back.
 - When you add a feature, compare image sizes against ZephCore and upstream MeshCore.
 - MeshCore's nRF52 images exclude its separate SoftDevice (about 148 KiB). Add it before comparing.
 - Close gaps where you can without cutting features.
-- Size gates (warn targets per image, fail limits, free RAM) live in `xtask/src/table.rs`. Change a
+- Size gates (warn targets per image, fail limits, free RAM, main stack) live in `xtask/src/table.rs`. Change a
   target there and say why in the commit message. Do not raise a target to silence a warning.
 - `fw-nrf/tools/size_report.py <elf>` lists the largest contributors.
 

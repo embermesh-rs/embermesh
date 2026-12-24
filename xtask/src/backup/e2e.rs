@@ -247,7 +247,9 @@ fn restore_writes_full_bin_at_zero_and_never_erases() {
     restore(xl(), &rig.probe, &bk, 0).unwrap();
     assert_eq!(
         rig.kinds(),
-        ["list", "download", "write", "write", "reset", "read"]
+        [
+            "list", "download", "write", "write", "write", "write", "reset", "read"
+        ]
     );
     let calls = rig.calls();
     let dl = calls[1].join(" ");
@@ -267,8 +269,10 @@ fn restore_writes_full_bin_at_zero_and_never_erases() {
     );
     assert_eq!(calls[2][6..], ["b32", "0x5010E504", "0"]);
     assert_eq!(calls[3][6..], ["b32", "0x20039FEC", "0"]);
+    assert_eq!(calls[4][6..], ["b32", "0x20039BEC", "0"]);
+    assert_eq!(calls[5][6..], ["b32", "0x200393EC", "0"]);
     assert_eq!(
-        calls[5][calls[5].len() - 2..],
+        calls[7][calls[7].len() - 2..],
         ["0x0", "1"],
         "attach check reads one word"
     );
@@ -502,7 +506,9 @@ fn flash_guards_downloads_clears_the_marker_and_checks_attach() {
     flash(&rig.probe, root, &img, 0).unwrap();
     assert_eq!(
         rig.kinds(),
-        ["list", "download", "write", "write", "reset", "read"]
+        [
+            "list", "download", "write", "write", "write", "write", "reset", "read"
+        ]
     );
     let c = rig.calls();
     assert!(!c[1].iter().any(|a| a == "--binary-format"));
@@ -511,6 +517,8 @@ fn flash_guards_downloads_clears_the_marker_and_checks_attach() {
     assert!(c.iter().all(|c| c[0] != "erase"));
     assert_eq!(c[2][6..], ["b32", "0x5010E504", "0"]);
     assert_eq!(c[3][6..], ["b32", "0x20039FEC", "0"]);
+    assert_eq!(c[4][6..], ["b32", "0x20039BEC", "0"]);
+    assert_eq!(c[5][6..], ["b32", "0x200393EC", "0"]);
 }
 
 #[test]
@@ -592,7 +600,7 @@ fn foreign_nrf54_image_is_downloaded_after_the_data_checks() {
     assert_eq!(
         rig.kinds(),
         [
-            "list", "read", "read", "download", "write", "write", "reset", "read"
+            "list", "read", "read", "download", "write", "write", "write", "write", "reset", "read"
         ]
     );
     let calls = rig.calls();
@@ -695,7 +703,7 @@ fn foreign_nrf54_failures_from_the_download_on_name_the_restore() {
     assert_eq!(
         rig.kinds(),
         [
-            "list", "read", "read", "download", "write", "write", "reset", "read"
+            "list", "read", "read", "download", "write", "write", "write", "write", "reset", "read"
         ]
     );
 }
