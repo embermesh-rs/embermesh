@@ -8,6 +8,13 @@
 //! frame timeout anomaly follows the description in Zephyr's `uart_nrfx_uarte.c`; whether the chip
 //! behaves like this has to be shown on a board.
 //!
+//! Not modelled:
+//! - The time a STOP takes: DMA.RX.END follows it at once.
+//! - The order of the waker registration and the look at the ring in `fill_buf`: the reader's poll
+//!   is one step, which the interrupt handler never splits.
+//! - A stale RX.AMOUNT: a transfer that a STOP ends empty is assumed to report 0. For FLUSHRX with
+//!   an empty FIFO, Zephyr documents that the register keeps its old value.
+//!
 //! One tick is one bit time. A byte takes ten.
 
 use std::collections::VecDeque;
@@ -31,8 +38,10 @@ const SETTLE: u64 = 100;
 struct Setup {
     /// The driver carries the fix.
     watch: bool,
-    /// Ticks from DMA.RX.END to the interrupt handler's START.
+    /// Ticks from DMA.RX.END to the interrupt handler, which clears RXDRDY first.
     latency: u64,
+    /// Ticks from there to the handler's START.
+    clear_to_start: u64,
     /// A frame timeout already counting goes on across a START (else START resets it).
     counter_survives_start: bool,
     /// The reader is also polled this often, as when a select loop drops and recreates its future.
@@ -42,6 +51,7 @@ struct Setup {
 const FIXED: Setup = Setup {
     watch: true,
     latency: 1,
+    clear_to_start: 0,
     counter_survives_start: false,
     repoll: None,
 };
@@ -66,13 +76,16 @@ struct Sim {
     timeout: Option<u64>,
     /// End of the byte that will not start the frame timeout counter.
     missed_byte: Option<u64>,
-    /// The last byte came in between DMA.RX.END and START, and START reset its frame timeout.
-    /// The driver cannot see such a byte: its RXDRDY looks like one of the ended transfer.
+    /// The last byte came in after DMA.RX.END and before the handler cleared RXDRDY, and START
+    /// resets its frame timeout. The driver cannot see such a byte: its RXDRDY looks like one of
+    /// the ended transfer.
     unseen_byte: bool,
     // The driver.
     ring: RingBuffer,
     _memory: Vec<u8>,
     discard: Vec<u8>,
+    /// When the running interrupt handler gets to START, and whether it then wakes the reader.
+    handler: Option<(u64, bool)>,
     discarding: bool,
     dropped: usize,
     transfer: u32,
@@ -119,6 +132,7 @@ impl Sim {
             ring,
             _memory: memory,
             discard: vec![0; DISCARD],
+            handler: None,
             discarding: false,
             dropped: 0,
             transfer: 0,
@@ -131,7 +145,8 @@ impl Sim {
             timer_polls: 0,
             software_stops: 0,
         };
-        sim.start_transfer(false);
+        sim.set_up_transfer(false);
+        sim.start();
         sim
     }
 
@@ -172,13 +187,20 @@ impl Sim {
         if self.end.is_some_and(|at| at + self.setup.latency <= now) {
             self.interrupt();
         }
+        if let Some((at, wake)) = self.handler
+            && at <= now
+        {
+            self.handler = None;
+            self.start();
+            self.woken |= wake;
+        }
         let timer = self.timer.is_some_and(|at| at <= now);
         if timer {
             self.timer = None;
             self.timer_polls += 1;
         }
         let repoll = self.setup.repoll.is_some_and(|n| now.is_multiple_of(n));
-        if self.reading && (self.woken || timer || repoll) {
+        if self.reading && self.handler.is_none() && (self.woken || timer || repoll) {
             self.woken = false;
             self.poll_reader();
         }
@@ -208,7 +230,7 @@ impl Sim {
         while self.running
             && let Some(byte) = self.fifo.pop_front()
         {
-            // SAFETY: `ptr` has room for `maxcnt` bytes (`start_transfer`) and `amount < maxcnt`.
+            // SAFETY: `ptr` has room for `maxcnt` bytes (`set_up_transfer`) and `amount < maxcnt`.
             unsafe { self.ptr.add(self.amount).write(byte) };
             self.amount += 1;
             if self.amount == self.maxcnt {
@@ -239,7 +261,6 @@ impl Sim {
         }
         if !self.setup.counter_survives_start {
             self.timeout = None;
-            self.unseen_byte = !self.fifo.is_empty();
         }
         self.stopped = false;
         self.running = true;
@@ -249,10 +270,11 @@ impl Sim {
 
     // --- The driver.
 
-    /// The receive half of `on_interrupt`.
+    /// The receive half of `on_interrupt`, up to START.
     fn interrupt(&mut self) {
         self.end = None;
         self.rxdrdy = false;
+        self.unseen_byte = !self.setup.counter_survives_start && !self.fifo.is_empty();
         let n = self.amount_register;
         let ended_by_maxcnt = n == self.maxcnt;
         if self.discarding {
@@ -262,13 +284,11 @@ impl Sim {
             unsafe { self.ring.writer().push_done(n) };
         }
         let wake = !self.discarding || ended_by_maxcnt;
-        self.start_transfer(ended_by_maxcnt);
-        if wake {
-            self.woken = true;
-        }
+        self.set_up_transfer(ended_by_maxcnt);
+        self.handler = Some((self.now + self.setup.clear_to_start, wake));
     }
 
-    fn start_transfer(&mut self, ended_by_maxcnt: bool) {
+    fn set_up_transfer(&mut self, ended_by_maxcnt: bool) {
         // SAFETY: the only writer.
         let (ptr, len) = unsafe { self.ring.writer().push_buf() };
         self.discarding = len == 0;
@@ -278,7 +298,6 @@ impl Sim {
             (ptr, len.min(RING / 2))
         };
         self.transfer = next_transfer(self.transfer, ended_by_maxcnt);
-        self.start();
     }
 
     /// `fill_buf` and `consume`, until the ring is empty.
@@ -418,6 +437,62 @@ fn a_late_interrupt_is_covered_if_the_counter_survives_start() {
             sim.settle(SETTLE);
             sim.assert_all_received(format_args!("latency {latency}, {n} bytes"));
         }
+    }
+}
+
+/// A byte that completes after the handler cleared RXDRDY and before START still shows, even if
+/// START resets the frame timeout.
+#[test]
+fn a_byte_between_the_clear_and_start_is_seen() {
+    for latency in 1..BYTE {
+        for clear_to_start in BYTE - latency..=BYTE {
+            let setup = Setup {
+                latency,
+                clear_to_start,
+                ..FIXED
+            };
+            for n in 15..=18 {
+                let mut sim = Sim::new(setup, RING - 14);
+                sim.send(n, 50);
+                sim.settle(SETTLE);
+                sim.assert_all_received(format_args!(
+                    "latency {latency}, then {clear_to_start}, {n} bytes"
+                ));
+            }
+        }
+    }
+}
+
+/// After a STOP the next transfer is not watched. A single byte that completes between that STOP
+/// and START is then held until the next byte if START resets the frame timeout, and only then.
+#[test]
+fn a_byte_between_a_stop_and_start_depends_on_the_counter() {
+    for counter_survives_start in [false, true] {
+        let setup = Setup {
+            clear_to_start: 4,
+            counter_survives_start,
+            ..FIXED
+        };
+        let held: Vec<u64> = (0..=SETTLE)
+            .filter(|&gap| {
+                let mut sim = Sim::new(setup, 0);
+                sim.send(5, 50);
+                sim.send(1, gap);
+                sim.settle(SETTLE);
+                let held = sim.received != sim.sent;
+                sim.send(1, 50);
+                sim.settle(SETTLE);
+                sim.assert_all_received(format_args!("gap {gap}, one more byte"));
+                held
+            })
+            .collect();
+        // The STOP comes 16 ticks after the first burst, the clear at 17 and START at 21.
+        let expected: &[u64] = if counter_survives_start {
+            &[]
+        } else {
+            &[7, 8, 9, 10, 11]
+        };
+        assert_eq!(held, expected);
     }
 }
 

@@ -40,8 +40,10 @@ reader has made room. An overrun error adds one to `rx_overruns` and reception g
 is not touched.
 
 **Scope.** `State` gains four fields; the two `panic!` sites are replaced; two accessors are
-added. No API is removed. Not host-testable (the driver only builds for a chip); covered by the
-UART tests on hardware.
+added. No API is removed. The driver only builds for a chip, but `fw-nrf/host-tests` runs a copy of
+its receive path against a model of the UARTE (`src/buffered_uarte_rx.rs`), with a full ring, the
+discard area and its count of dropped bytes. The overrun error is covered by the UART tests on
+hardware only.
 
 ## 3. `cracen.rs`: bounded waits, error state, read-modify-write of `ENABLE`
 
@@ -87,10 +89,17 @@ future loses nothing. `fill_buf` also registers its waker before it looks at the
 interrupt in between woke nobody.
 
 **Limits.** The timer needs the feature `time` (fw-nrf turns it on for the nRF54L15); without it
-the driver builds, but the byte can still hang. `read_ready` does not run the watch. A last byte that
-arrives completely between END and START (an interrupt more than one byte late, or a few microseconds
-after a STOP) is not seen; it is delivered if a frame timeout already counting goes on across START,
-which is not known.
+the driver builds, but the byte can still hang. `read_ready` does not run the watch.
+
+A last byte that completes after END but before the interrupt handler clears RXDRDY (a handler more
+than one byte late) leaves no evidence: its RXDRDY looks like one of the ended transfer, so the watch is
+dropped. Zephyr's workaround covers this case. It does not clear RXDRDY at the restart, so its first
+window always passes and it may stop an empty transfer. This driver does not, because RX.AMOUNT may be
+stale after an empty stop (Zephyr documents that for FLUSHRX with an empty FIFO), and a stale count
+would push old bytes from the ring. A transfer that follows a STOP is not watched at all, so a last byte
+that completes in the few microseconds between that STOP and START is in the same position, as it was
+before this patch. In both cases the byte is still delivered if a frame timeout already counting goes
+on across START, which is not known.
 
 **Scope.** `State` gains `rx_transfer`, `BufferedUarteRx` a private field; the decision is in the new
 `buffered_uarte/rx_watch.rs`, which has no hardware access. No API, ring size or timeout changes; the
@@ -100,5 +109,6 @@ behaviour needs a test on hardware.
 
 ## Upstream report
 
-Text for <https://github.com/embassy-rs/embassy/issues>: `upstream-report.txt` in this
-directory.
+Texts for <https://github.com/embassy-rs/embassy/issues>, one issue each, in `upstream-report.txt` in
+this directory: the GRTC channel (patch 1), the late waker registration and the missed frame timeout
+(both patch 4). None has been sent. Patches 2 and 3 have no text yet.

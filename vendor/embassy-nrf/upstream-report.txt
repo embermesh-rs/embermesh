@@ -38,3 +38,86 @@ Environment
 embassy-nrf 0.11.0 (crates.io), nRF54L15 (XIAO nRF54L15), nrf-mpsl 0.4.0, nrf-sdc 0.4.0.
 The fix is a one-line constant change. The nRF54L build and runtime check are pending
 (nRF54L15 bring-up).
+
+================================================================================
+
+Title: embassy-nrf 0.11.0: BufferedUarte registers its waker after it looked at the ring, so a wake can be lost
+
+Summary
+-------
+In src/buffered_uarte/v2.rs (nRF54L), BufferedUarteRx::fill_buf does
+
+    let (ptr, n) = rx.pop_buf();
+    if n == 0 {
+        ss.rx_waker.register(cx.waker());
+        Poll::Pending
+    }
+
+If the UARTE interrupt runs between pop_buf and register, it pushes the received bytes and
+wakes the waker registered before, or none. The task then registers its waker and sleeps with
+bytes in the ring, until the next interrupt that wakes it. If those were the last bytes of a
+message, the reader waits for input that is already there.
+
+The same order (look, then register) is in fill_buf of src/buffered_uarte/v1.rs, and in write
+and flush of both files with tx_waker. This does not depend on any chip fault.
+
+Reproduction
+------------
+Not reproduced; found by reading the code. The window is a few instructions long.
+
+Proposed fix (what EmberMesh carries for the nRF54L fill_buf, see PATCHES.md)
+-----------------------------------------------------------------------------
+Register first, then look at the ring:
+
+    ss.rx_waker.register(cx.waker());
+    let (ptr, n) = rx.pop_buf();
+
+An interrupt after the registration wakes the task, and one before it is seen by pop_buf. The
+cost is one registration on polls that return data. The other places need the same change; we
+have not made it there.
+
+Environment
+-----------
+embassy-nrf 0.11.0 (crates.io), nRF54L15 (v2.rs); v1.rs by reading only.
+
+================================================================================
+
+Title: embassy-nrf (nRF54L): BufferedUarte can hold back the last byte of a burst after a full DMA transfer
+
+STATUS: NOT CONFIRMED ON A CHIP. Do not send before the register-level test.
+
+Summary
+-------
+src/buffered_uarte/v2.rs starts the next RX transfer by software in the interrupt handler, after
+DMA.RX.END. If the last transfer ended by MAXCNT, without a STOP, and a byte is being received at
+that START, the RXDRDY of the byte may not start the FRAMETIMEOUT counter. If it is the last byte
+of a burst, there is no frame timeout, no STOP and no END, and the byte is delivered only when
+another one arrives.
+
+Zephyr describes this fault and works around it (RX_FRAMETIMEOUT_WORKAROUND in
+drivers/serial/uart_nrfx_uarte.c).
+
+Reproduction
+------------
+With a 1024-byte RX ring at 115200 baud, send back-to-back lines so that the last byte of one is
+the first byte after the end of the ring. That line stays incomplete until one more byte is sent.
+Lines that end at any other position we tried arrive. The pattern was seen on an nRF54L15; the
+cause is inferred from it and from Zephyr's description, not read from the registers.
+
+Proposed fix (what EmberMesh carries, see PATCHES.md)
+-----------------------------------------------------
+Mark a transfer that follows an end by MAXCNT. While the reader waits on an empty ring and the
+transfer is marked, look at RXDRDY after two windows, each longer than the frame timeout and one
+byte. A byte in the first and none in the second, with the transfer still running: trigger
+DMA.RX.STOP. The fix has been tested against a model on the host only.
+
+Trade-off to decide upstream
+----------------------------
+The fix needs a timer, so it depends on the feature `time`. Starting the next transfer in
+hardware (the END to START short, with the next buffer set up in advance) may avoid the fault
+without a timer, since Zephyr applies its workaround only to the software start, but it is a
+larger change to the driver.
+
+Environment
+-----------
+embassy-nrf 0.11.0 (crates.io), nRF54L15 (XIAO nRF54L15).
