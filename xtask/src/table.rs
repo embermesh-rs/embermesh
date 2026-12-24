@@ -2738,6 +2738,10 @@ impl Image {
     /// path of a companion takes 23.5 KB (nRF54L15) to 24.9 KB (nRF52840), and the radio's
     /// interrupt 3 to 3.6 KB more; the other roles stay under 18 KB with one. The nRF54L15 has no
     /// RAM for 32 KiB, and the `-dev` companion, which also holds the RTT buffer, none for 27 KiB.
+    /// Its lowest 1 KiB is the guard (`mpu_guard.rs`), so 26 KiB can be used. That holds every
+    /// path with an interrupt but one: `set prv.key` typed in the app is about 0.4 KB short if the
+    /// radio's deepest interrupt comes at its deepest point. The guard then restarts the node
+    /// before the new key is saved.
     pub const fn stack_kib(&self, dev: bool) -> u32 {
         match (self.chip, self.role) {
             (Chip::Esp32s3, Role::Companion) => 40,
