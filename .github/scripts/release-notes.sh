@@ -114,7 +114,7 @@ NOTES
 # Everything but the list of commits.
 notes() {
   if [ "$prerelease" = true ]; then
-    printf '**This is a pre-release.** It is a test build of EmberMesh v%s: it may have bugs, and some boards have had little hardware testing. Back up a node before you flash it.\n\n' "$version"
+    printf '**This is a pre-release.** It is a test build of EmberMesh v%s: it may have bugs, and some boards have had little hardware testing. Back up a node before you flash it. A node that runs it reports version %s.\n\n' "$version" "${tag#v}"
   fi
   cat <<NOTES
 EmberMesh v$version: MeshCore $base, EmberMesh revision $revision.

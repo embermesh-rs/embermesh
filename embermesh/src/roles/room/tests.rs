@@ -112,7 +112,17 @@ impl Room {
 
     /// Boots with a nonzero `trusted` as a platform whose retained clock survived a warm reset would:
     /// the replay floor is anchored to `T0_RTC` (zero: no anchor, no floor).
-    fn boot_epoch(seed: u64, mut store: Store, trusted: u32) -> (Box<Self>, BootReport) {
+    fn boot_epoch(seed: u64, store: Store, trusted: u32) -> (Box<Self>, BootReport) {
+        Self::boot_cfg(seed, store, trusted, &cfg())
+    }
+
+    /// [`Self::boot_epoch`] with another build configuration.
+    fn boot_cfg(
+        seed: u64,
+        mut store: Store,
+        trusted: u32,
+        cfg: &BootCfg,
+    ) -> (Box<Self>, BootReport) {
         let mut rig = Rig::new();
         rig.rtc = ManualRtc(T0_RTC);
         rig.rng = XorShiftRng(seed);
@@ -121,7 +131,7 @@ impl Room {
             block_on(RoomServerRole::boot(
                 QueueRadio::new(),
                 &mut store,
-                &cfg(),
+                cfg,
                 &mut sys,
                 &mut TestCrypto(XorShiftRng(seed)),
             ))
@@ -1478,6 +1488,44 @@ fn owner_info_and_replay_window_for_requests() {
     let t = r.t;
     r.send(&a.req(&rep, 301, &[0x07, 1]), 800);
     assert!(!r.replies_to(&a, t).is_empty());
+}
+
+/// A long owner info is answered by a candidate wherever the final answers it, and the final's
+/// reply is as ever.
+#[test]
+fn a_candidate_answers_an_owner_info_that_fits_the_finals_reply() {
+    for (firmware_version, hops, len, shown) in crate::roles::server::owner::LIMITS {
+        let cfg = BootCfg {
+            firmware_version,
+            ..cfg()
+        };
+        let mut r = Room::boot_cfg(1, Store::new(), 0, &cfg).0;
+        let a = Client::new(10);
+        r.run(2);
+        login(&mut r, &a, 100, 0, PW);
+        let (name, owner) = ("n".repeat(31), "o".repeat(len - 31));
+        let prefs = &mut r.handler().prefs;
+        set_cstr(&mut prefs.node_name, &name);
+        set_cstr(&mut prefs.owner_info, &owner);
+        let mut frame = a.req(&r.rep(), 300, &[0x07]);
+        if let Some(hops) = hops {
+            let p = parse(&frame);
+            let (path, payload) = (vec![0x55; hops], &p.payload[..usize::from(p.payload_len)]);
+            frame = build(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_REQ, &path, payload);
+        }
+        let t = r.t;
+        r.send(&frame, 800);
+        let got: Vec<_> = r
+            .replies_to(&a, t)
+            .iter()
+            .map(|d| std::string::String::from_utf8_lossy(c_str(&d.1[4..])).into_owned())
+            .collect();
+        let want: Vec<_> = shown
+            .iter()
+            .map(|v| std::format!("{v}\n{name}\n{owner}"))
+            .collect();
+        assert_eq!(got, want, "{firmware_version}, hops {hops:?}, {len} bytes");
+    }
 }
 
 #[test]

@@ -109,10 +109,11 @@ reports the same serial, mounts it with `udisksctl` if needed (it needs `lsblk`,
 another board is refused; one it does not know needs `--allow-unknown-bootloader`), copies the file and waits for the board to restart. If no EmberMesh USB port comes
 back within 60 seconds it only warns, since bring-up images may not enumerate. If the
 image is not built yet, `flash` builds it first; a failed build stops before the board is touched. An
-image that is already in the output folder is used as it is, and `flash` prints its age: after a
-`git pull` add `--build` to rebuild it. A missing ESP32-S3 image is only built by itself when
-`EM_OTA_PUBKEY` is set, because without a key it accepts unsigned updates from anyone in range;
-`--build` builds it anyway. For the nRF54L15 the same command runs `elf-guard.py` and
+image that is already in the output folder is used if it reports the version that a build would give
+it now, and `flash` prints its version and age: after a `git pull` add `--build` to rebuild it. An
+image of another version, such as one built for a [pre-release](building.md#the-version), is built
+again, and `flash` says so. An ESP32-S3 image is only built by itself when `EM_OTA_PUBKEY` is set,
+because without a key it accepts unsigned updates from anyone in range; `--build` builds it anyway. For the nRF54L15 the same command runs `elf-guard.py` and
 `tools/nrf54-flash.sh` (see [XIAO nRF54L15](#xiao-nrf54l15-swd)); back up first.
 
 To do it by hand, follow the steps below.

@@ -158,7 +158,7 @@ differs:
 |---|---|---|
 | Device Information, Manufacturer Name | `ZephCore` | `EmberMesh` |
 | Device Information, Software Revision | `Zephyr` | `Embassy` |
-| Device Information, Firmware Revision | ZephCore's version, e.g. `1.18.3-zephcore` | EmberMesh's version, e.g. `EmberMesh v1.19.0.1` (what the app's device query shows, in both) |
+| Device Information, Firmware Revision | ZephCore's version, e.g. `1.18.3-zephcore` | EmberMesh's version, e.g. `EmberMesh v1.19.0.1`, or `EmberMesh v1.19.0.1-rc.8` for a pre-release. The app's device query shows the same text, in both, but for a pre-release of EmberMesh: see [CLI](#cli) |
 | Device Information, Model Number | A separate model string per board | The board name `ver` reports. The same on the T1, T-Echo, XIAO nRF54L15 and XIAO ESP32-S3; ZephCore says `Seeed XIAO nRF52840` (EmberMesh `XIAO nRF52840`) and `RAK3401 1W` (EmberMesh `RAK 3401`) |
 | A phone writes the GAP Device Name (encrypted link) | Becomes the Bluetooth name until the next name change | Answered as accepted, not applied: the name follows the node name |
 | Supervision timeout, T-Deck only | Preferred Connection Parameters say 420 ms | They say 5 s (the other three values, and every other board, are as ZephCore), and an authenticated link below 2 s is asked once for the relaxed parameters (15 to 45 ms, latency 4, 5 s): some computers use the reported value for the whole link and lose it on a weak signal |
@@ -289,7 +289,15 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
 
 Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md).
 
-- `ver` prints `EmberMesh v<MeshCore base>.<revision> (Build: <date>)`.
+- `ver` prints `EmberMesh v<MeshCore base>.<revision> (Build: <date>)`. A pre-release adds its
+  number to the version, `EmberMesh v1.19.0.1-rc.8`, here and wherever the node reports it. In the
+  answer to the app's device query the version has 20 bytes, so a pre-release leaves out the name
+  there: `v1.19.0.1-rc.8`. The version is also in a repeater's or room server's answer to a request
+  for its owner info, which has a size limit. On `v1.19.0.1` the node name and the owner info
+  together can have at most 142 bytes when the request came over a known path, and 136 when it
+  came as a flood, less the bytes of the path it took. With more, no answer is sent. Where its
+  longer version would not fit (from 138 and 132 bytes on `v1.19.0.1-rc.8`), a pre-release leaves
+  out the name here too, so it answers whenever the final release does.
 - Flood auto-resend and repeater spam rules are new: `get/set flood.retry`, `flood.retry.wait`,
   `flood.advert.gap` and `flood.rate`, `get flood.retry.stats` and `get flood.drop.stats`. They are
   EmberMesh additions, not in ZephCore. FluxCore has `flood.retry` with the same command names;

@@ -381,7 +381,7 @@ impl Ui {
                     AskKind::Restart(_) => {
                         self.fw_cmd(UpdateCmd::Restart, node);
                     }
-                    AskKind::Older { .. } => {
+                    AskKind::Older { .. } | AskKind::Same(_) => {
                         self.fw_cmd(UpdateCmd::InstallAnyway, node);
                     }
                     AskKind::DiscardStaged => {
