@@ -126,7 +126,7 @@ fn sensor_io(cx: &mut Cx<'_>, command: &[u8]) {
     if let Some(args) = command.strip_prefix(b"io ") {
         let g = cx.host.gpio();
         let op = args.first().copied().unwrap_or(0);
-        let bits = if matches!(op, b'r' | b's' | b't') {
+        let bits = if matches!(op, b'r'..=b't') {
             &args[1..]
         } else {
             args
