@@ -431,6 +431,9 @@ impl Core {
     }
 
     fn send(&mut self, start: u64) {
+        if WEAK.get() {
+            return self.power_on();
+        }
         let len = match self.kind {
             SX => self.conf.get(&0x8C).map(|a| a[3]),
             L11 => self.conf.get(&0x0210).map(|a| a[3]),
@@ -812,6 +815,7 @@ impl Core {
         self.cmd_status = 2;
         let mut read = |v: &[u8]| self.pending = Some((op, v.to_vec()));
         match (self.kind, op) {
+            (_, 0x0100) if CAUSE_STICKS.get() => {}
             (_, 0x0100) => self.cause = 0,
             (L11, 0x0101) => read(&[0x22, 1, 3, 7]),
             (L20, 0x0101) => read(&[1, 0x18]),
@@ -1203,6 +1207,10 @@ thread_local! {
     static SETTLED: Cell<bool> = const { Cell::new(false) };
     /// Whether [`changed`] is a fast modem, whose frames are shorter than a channel check's time limit.
     static FAST: Cell<bool> = const { Cell::new(false) };
+    /// GetStatus as a command does not clear the cause of the last reset.
+    static CAUSE_STICKS: Cell<bool> = const { Cell::new(false) };
+    /// The supply breaks down at every start of a transmission.
+    static WEAK: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Settings unlike those of the start in every field.
@@ -2246,6 +2254,53 @@ fn lr_a_reset_during_a_recalibration_is_found() {
     report(all);
 }
 
+/// Semtech's sources are the only word for it that the cause clears.
+#[test]
+fn lr_a_cause_that_does_not_clear_restarts_nothing() {
+    let _c = clock();
+    CAUSE_STICKS.set(true);
+    let run = std::panic::catch_unwind(|| {
+        for kind in [L11, L20] {
+            with_node(kind, true, 1, async |n: &mut Node| {
+                n.run(3_000, 5).await;
+                let sent = [n.send(true), n.send(false)];
+                n.run(120_000, 10).await;
+                n.ctl.recalibrate();
+                n.run(120_000, 10).await;
+                assert_eq!(n.ctl.restarts().0, 0, "{kind:?}");
+                assert_eq!(n.sent, sent, "{kind:?}");
+                assert_eq!(n.bus.borrow_mut().core.mode, Mode::Rx, "{kind:?}");
+            });
+        }
+    });
+    CAUSE_STICKS.set(false);
+    run.unwrap();
+}
+
+/// The frame goes back to the queue each time and is tried again as soon as the chip works. An hour of
+/// that at one restart a second would keep the node deaf for most of the time.
+#[test]
+fn lr2021_a_supply_too_weak_to_send_restarts_the_chip_less_and_less() {
+    let _c = clock();
+    WEAK.set(true);
+    let run = std::panic::catch_unwind(|| {
+        with_node(L20, true, 1, async |n: &mut Node| {
+            n.run(3_000, 5).await;
+            let own = n.send(true);
+            n.run(3_600_000, 20).await;
+            let restarts = n.ctl.restarts();
+            assert_eq!(restarts.1, RadioFault::ChipReset);
+            assert!((100..150).contains(&restarts.0), "{restarts:?} in an hour");
+            // A better supply, and it goes out.
+            WEAK.set(false);
+            n.run(40_000, 20).await;
+            assert_eq!(n.sent, [own]);
+        });
+    });
+    WEAK.set(false);
+    run.unwrap();
+}
+
 // ----------------------------------------------------------------------------------- stuck buses
 
 /// MISO sticks at a byte in RX, for ever. The node must see it, not spin, and come back.
@@ -2413,9 +2468,9 @@ fn sleep_during_a_restart_leaves_the_chip_alone() {
                 n.run(120_000, 100).await;
                 let after = (n.bus.borrow().n, n.bus.borrow().core.pulses);
                 assert_eq!(c, after, "{kind:?} after {wait} ms: the chip is touched");
-                // An SX126x draws no power then, whether it took the sleep command or not.
+                // It draws no power then, whether it took the sleep command or not.
                 let held = n.bus.borrow().core.held;
-                assert!(held || kind != SX, "{kind:?} after {wait} ms: not in reset");
+                assert!(held, "{kind:?} after {wait} ms: not in reset");
             });
         }
     }

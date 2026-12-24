@@ -257,6 +257,8 @@ pub struct Lr2021<SPI, BUSY, IRQ, RST, D> {
     last_irq: Irq,
     last_errors: u16,
     freq_offset_hz: Option<i32>,
+    /// This chip did not clear the cause of its last reset at `init`: it says nothing until the next.
+    cause_stuck: bool,
 }
 
 type Res<T, S> = Result<T, Error<S>>;
@@ -300,6 +302,7 @@ where
             last_irq: Irq::empty(),
             last_errors: 0,
             freq_offset_hz: None,
+            cause_stuck: false,
         }
     }
 
@@ -392,7 +395,7 @@ where
         self.sleeping = true;
         self.mode = Mode::Unknown;
         self.delay.delay_us(SLEEP_WAKE_US).await;
-        if tables::was_reset(w[1]) {
+        if self.was_reset(w[1]) {
             return Err(Error::SettingsLost);
         }
         self.standby_rc().await?;
@@ -517,9 +520,32 @@ where
         Ok(Status {
             cmd_status: tables::cmd_status(b[0]),
             chip_mode: tables::chip_mode(b[1]),
-            was_reset: tables::was_reset(b[1]),
+            was_reset: self.was_reset(b[1]),
             irq: u32::from_be_bytes([b[2], b[3], b[4], b[5]]),
         })
+    }
+
+    /// Whether a stat2 byte says that the chip was reset since `init`.
+    fn was_reset(&self, stat2: u8) -> bool {
+        !self.cause_stuck && tables::was_reset(stat2)
+    }
+
+    /// Clears the cause of the last reset, so that the next one shows. On a chip where that does not
+    /// work (tried twice) the cause is ignored: the node would restart its radio for ever.
+    async fn clear_reset_cause(&mut self) -> Res<(), SPI::Error> {
+        let known = core::mem::take(&mut self.cause_stuck);
+        for _ in 0..2 {
+            self.command(GET_STATUS, &[]).await?;
+            match self.verify_not_reset().await {
+                Err(Error::SettingsLost) => {}
+                told => return told,
+            }
+        }
+        self.cause_stuck = true;
+        if !known {
+            log::warn!("radio chip: the cause of its last reset does not clear, ignored");
+        }
+        Ok(())
     }
 
     /// An error if the chip was reset since `init`. For right before it may go on air by itself.
@@ -926,8 +952,8 @@ where
         let errors = loop {
             self.mode = Mode::Unknown;
             self.reset_pulse().await?;
-            // The cause of the reset is cleared first, so that one during `init` shows as well.
-            self.command(GET_STATUS, &[]).await?;
+            // First, so that a reset during `init` shows as well.
+            self.clear_reset_cause().await?;
             let fw = self.read_u16(GET_VERSION).await?;
             self.load_pram(fw).await?;
             if self.pram.is_none() {
@@ -935,7 +961,7 @@ where
                 self.verify_not_reset().await?;
             }
             // Again, in case starting the patch counts as a reset.
-            self.command(GET_STATUS, &[]).await?;
+            self.clear_reset_cause().await?;
             let tcxo = hw.tcxo.filter(|_| !self.tcxo_fallback);
             if let Some(t) = tcxo {
                 let [p3, p2, p1, p0] = tables::tcxo_start_periods(t.startup_us).to_be_bytes();
@@ -975,7 +1001,8 @@ where
 
     /// Standby and front-end calibration at the new frequency (as
     /// `lr20xx_lora_config`), then the RX modem programme so CAD works
-    /// before the first RX entry.
+    /// before the first RX entry. An error if the chip was reset since `init`: it takes all this, but
+    /// runs without what `init` set.
     async fn configure(&mut self, cfg: &ModemConfig) -> Result<(), Self::Error> {
         let hw = self.ensure_init()?;
         self.validate(&hw, cfg).map_err(Error::InvalidConfig)?;
@@ -983,6 +1010,7 @@ where
         self.standby_rc().await?;
         self.calibrate_front_end(cfg.freq_hz).await?;
         self.apply_modem(cfg, false).await?;
+        self.verify_not_reset().await?;
         self.cfg = Some(*cfg);
         Ok(())
     }
@@ -990,7 +1018,7 @@ where
     /// Port of `lr20xx_start_rx`: standby, clear IRQs and the RX FIFO, the
     /// modem programme (payload length back to 255: in explicit-header RX it
     /// is a filter), SetRx 0xFFFFFF, clear IRQs. A chip that is then not in RX gets all of it once
-    /// more.
+    /// more, unless it was reset since `init`.
     async fn start_rx_continuous(&mut self) -> Result<(), Self::Error> {
         let (_, cfg) = self.ensure_configured()?;
         for _ in 0..2 {
@@ -1003,7 +1031,11 @@ where
             self.clear_irq_raw(IRQ_ALL).await?;
             self.mode = Mode::Rx;
             self.last_irq = Irq::empty();
-            if self.get_status().await?.chip_mode == CHIP_MODE_RX {
+            let st = self.get_status().await?;
+            if st.was_reset {
+                self.verify_not_reset().await?;
+            }
+            if st.chip_mode == CHIP_MODE_RX {
                 return Ok(());
             }
         }
@@ -1227,17 +1259,21 @@ where
         self.set_rx_boost(on).await
     }
 
-    /// SetSleep with no retention and no 32 kHz clock: only a reset or an NSS
-    /// wake (which finds an unconfigured chip) leaves it. The driver forgets
-    /// `init` and `configure`, so the chip must be initialised again.
+    /// SetSleep with no retention and no 32 kHz clock. NRESET is then held low (ZephCore holds every
+    /// radio in reset at power-off), so [`probe`](LoRaChip::probe) is required before the chip is
+    /// used again. Held low as well if the chip does not take the command or was never found (the
+    /// error says so): it must not draw power while the node is off.
     async fn sleep(&mut self) -> Result<(), Self::Error> {
-        self.ensure_probed()?;
-        self.command(SET_SLEEP, &[SLEEP_NONE, 0, 0, 0, 0]).await?;
-        self.sleeping = true;
+        let told = match self.ensure_probed() {
+            Ok(_) => self.command(SET_SLEEP, &[SLEEP_NONE, 0, 0, 0, 0]).await,
+            Err(e) => Err(e),
+        };
         self.mode = Mode::Unknown;
         self.hw = None;
         self.cfg = None;
-        Ok(())
+        self.info = None;
+        self.reset.set_low().map_err(|_| Error::Pin)?;
+        told
     }
 
     /// Forwards to the inherent [`recalibrate`](Lr2021::recalibrate).

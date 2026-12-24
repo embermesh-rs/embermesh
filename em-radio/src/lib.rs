@@ -30,6 +30,8 @@ pub mod noise_floor;
 pub mod port;
 pub mod service;
 pub mod sx126x;
+#[cfg(test)]
+mod test_log;
 pub mod timing;
 mod types;
 

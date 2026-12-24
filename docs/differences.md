@@ -69,31 +69,37 @@ illegal where you are, so it listens but does not transmit.
   - *What it checks.* An SX126x must answer with a valid status, hold a register that a reset
     changes, and be set to LoRa. An LR1110 or LR2021 must answer with a valid status, and that
     status must not name a reset since the last setup. While the node listens without a pause
-    (`rxduty` off), the chip must also say that it receives.
+    (`rxduty` off), the chip must also say that it receives. If an LR1110 or LR2021 goes on naming a
+    reset right after its setup, the node logs that and ignores it. It then finds a reset only while
+    the chip should receive but does not say so.
   - *When.* At each noise-floor sample, and after every eighth radio event. Three failed checks in a
     row mean that the chip is not usable. The samples come once per `probe.interval`, so that takes
     up to about 40 s at the default of 15 s, and up to about 520 s at 255 s.
   - *Faster ways.* The node asks the chip once more right before a channel check and right before a
     packet goes out. A chip that was reset is then restarted at once, and the packet stays in the
-    queue. An LR1110 or LR2021 also shows a reset when it is recalibrated. If a channel check or a
-    transmit fails in any other way, the chip is checked twice right away, and restarted if both
-    checks fail. Three radio events in a row without a cause to read have the chip checked at each
-    further one. Three failed starts of receive in a row restart it. New settings begin with a
-    reset if the last check failed and a second one fails too.
+    queue. An LR1110 or LR2021 also shows a reset when it is recalibrated, when it takes new
+    settings and when its receiver is started. If a channel check or a transmit fails in any other
+    way, the chip is checked twice right away, and restarted if both checks fail. Three radio events
+    in a row without a cause to read have the chip checked at each further one. Three failed starts
+    of receive in a row restart it. New settings begin with a reset if the last check failed and a
+    second one fails too.
   - *Failed transmits.* Three transmits that fail in a row restart the chip, even if it passes its
-    checks. Only a packet that was sent or received starts this count again.
+    checks. Only a packet that was sent, or the restart, starts this count again.
   - *Channel probes.* If three probes in a row do not finish on a chip that passes its check, the
     chip is restarted once. If three more fail after that, the probes stop until the radio settings
-    change or the chip is restarted for another reason. The node goes on receiving and sending.
+    change or the chip is restarted for another reason. The log says so once. The node goes on
+    receiving and sending.
   - *What it does not find.* A chip that answers correctly but hears nothing.
   - *What costs a packet.* A reset while a packet is on the air is found only when the end of the
     packet does not come, after at least 5 s, and that packet is lost. The same goes for an SX126x
     that is reset in the instant between the last check and the start of the packet.
   - *Pauses.* The first restart comes at once. If the chip fails again within 5 minutes, the node
-    waits 250 ms before the next one, and the pause doubles each time. For a chip that answers but
-    was reset it grows to 1 s at most. For a chip that does not answer or cannot be set up it grows
-    to 32 s. The node keeps trying for as long as it takes. A chip that does not answer at boot is
-    retried the same way.
+    waits 250 ms before the next one, and the pause doubles each time, up to 32 s. If the chip
+    answers, and was reset or failed only at transmits or channel probes, the pause stays at 1 s or
+    less for the first 5 restarts. It grows past that only if no packet was sent or received since
+    the first of them. A supply that is too weak to transmit would otherwise restart the chip about
+    once a second for ever. The node keeps trying for as long as it takes. A chip that does not
+    answer at boot is retried the same way.
   - *Meanwhile* nothing is sent, and `get radio.active` shows `settings not applied`. Afterwards it
     shows `restarts=<n> (<reason>)`. The repeater, room server, sensor and companion set the error
     flag for a radio that is not receiving. A packet that a chip in doubt refuses does not count as
