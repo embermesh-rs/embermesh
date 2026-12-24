@@ -446,11 +446,11 @@ run's safety backup (`<dir>.before-*`) may hold the app too.
   EmberMesh.
 - **The GDFU bootloader (these tools untested with it).** `cargo xtask` does not install it, back
   it up specially or recognise it. Releases carry GDFU packages for six board builds
-  ([ota.md](ota.md#nrf52840-with-the-gdfu-bootloader)); they are not tested on hardware, except the
-  watchdog fix on one XIAO nRF52840 Sense at 915 MHz. On a board with GDFU, an OTAFIX package
-  replaces it only when the Board-ID matches and the drive shows the same SoftDevice. EmberMesh
-  has no OTAFIX package for the RAK4631, T114 or Solar Node. Backup, flash and restore go through
-  the UF2 drive as before, and are as safe as the GDFU bootloader's own UF2 mode.
+  ([ota.md](ota.md#nrf52840-with-the-gdfu-bootloader)); only the XIAO nRF52840 Sense package for 915
+  MHz is tested on hardware (one board, updated from an older GDFU). On a board with GDFU, an OTAFIX
+  package replaces it only when the Board-ID matches and the drive shows the same SoftDevice.
+  EmberMesh has no OTAFIX package for the RAK4631, T114 or Solar Node. Backup, flash and restore go
+  through the UF2 drive as before, and are as safe as the GDFU bootloader's own UF2 mode.
 - **ESP32-S3.** These nRF52840 steps do not apply to ESP32-S3 boards. They have their own commands:
   see [ESP32-S3 backup, restore and recover](#esp32-s3-backup-restore-and-recover).
 - **No whole-chip erase.** The firmware keeps identity, settings and bonds outside the app area,
