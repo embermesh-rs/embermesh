@@ -187,7 +187,7 @@ impl<R: Radio> Role for ProbeRole<R> {
             self.outcomes.push((now, out));
             self.radio.on_send_finished();
             self.in_flight = false;
-            if out == TxOutcome::LbtRefused {
+            if matches!(out, TxOutcome::LbtRefused | TxOutcome::Gated) {
                 self.retry_at = Some(now.wrapping_add(PROBE_RETRY_MS));
             } else {
                 self.queue.pop_front();

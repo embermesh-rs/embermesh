@@ -22,12 +22,12 @@ use crate::effects::{
 #[cfg(any(test, feature = "gps-guard"))]
 use crate::gps::guard::FENCE_MAX_M;
 use crate::prefs::{
-    ADVERT_LOC_NONE, ADVERT_LOC_PREFS, AIRTIME_FACTOR_MAX, BLE_NAME_PREFIX, CAD_OFFSET_MAX,
-    CAD_OFFSET_MIN, EXTRA_SF_MAX, FLOOD_ADVERT_GAP_MAX_MIN, FLOOD_RETRY_COMPANION, FLOOD_RETRY_MAX,
-    FLOOD_RETRY_WAIT_MAX_MS, FLOOD_RETRY_WAIT_MIN_MS, GPS_INTERVAL_MAX_SEC,
-    GPS_STANDBY_MAX_DEFAULT_SEC, LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, LOOP_DETECT_STRICT,
-    NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, RadioKind, clamp_gps_interval,
-    radio_bw_valid, radio_freq_valid, tz_offset_minutes, tz_offset_sanitize,
+    ADVERT_LOC_NONE, ADVERT_LOC_PREFS, AIRTIME_FACTOR_MAX, BLE_NAME_PREFIX, CAD_CEILING_MAX_S,
+    CAD_CEILING_MIN_S, CAD_OFFSET_MAX, CAD_OFFSET_MIN, EXTRA_SF_MAX, FLOOD_ADVERT_GAP_MAX_MIN,
+    FLOOD_RETRY_COMPANION, FLOOD_RETRY_MAX, FLOOD_RETRY_WAIT_MAX_MS, FLOOD_RETRY_WAIT_MIN_MS,
+    GPS_INTERVAL_MAX_SEC, GPS_STANDBY_MAX_DEFAULT_SEC, LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE,
+    LOOP_DETECT_STRICT, NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, RadioKind,
+    clamp_gps_interval, radio_bw_valid, radio_freq_valid, tz_offset_minutes, tz_offset_sanitize,
 };
 use meshcore::txt::{strip_trailing_zeros, strncpy, strzcpy};
 
@@ -1157,13 +1157,9 @@ fn radio_get(cx: &mut Cx<'_>, config: &[u8]) -> bool {
         say!(cx, "> adaptive (rxdelay deprecated)");
     } else if config.starts_with(b"txdelay") {
         let est = cx.host.contention_estimate();
-        let ff = cx.host.flood_delay_factor();
-        cx.r.truncate(cx.base);
-        cx.r.push_str("> adaptive (est=");
-        let _ = write_fixed(&mut cx.r, f64::from(est), 1);
-        cx.r.push_str(" flood=");
-        let _ = write_fixed(&mut cx.r, f64::from(ff), 2);
-        cx.r.push_str(")");
+        let win = cx.host.lbt_window_slots();
+        say_fixed(cx, "> slots (est=", f64::from(est), 1);
+        let _ = write!(cx.r, " win={win})");
     } else if config.starts_with(b"direct.txdelay") {
         say!(cx, "> adaptive (direct.txdelay deprecated)");
     } else if config.starts_with(b"path.hash.mode") {
@@ -1652,8 +1648,6 @@ pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
             s.advert,
             s.rate
         );
-    } else if config.starts_with(b"backoff.multiplier") {
-        say_fixed(cx, "> ", f64::from(cx.host.prefs().backoff_multiplier), 2);
     } else if config.starts_with(b"owner.info") {
         cx.r.set_str(cx.base, "> ");
         let mut info = cx.host.prefs().owner_info;
@@ -1779,11 +1773,25 @@ pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
         if !cx.host.format_cad_status(&mut w, cap.saturating_sub(2)) {
             say!(cx, "not available");
         }
+    } else if config.starts_with(b"lbt.stats") {
+        // Cut to the remote reply buffer like cad.stats.
+        let cap = cx.reply_cap();
+        cx.r.set_str(cx.base, "> ");
+        let end = cx.base + cap - 1;
+        let mut w = Capped {
+            inner: &mut cx.r,
+            end,
+        };
+        if !cx.host.format_lbt_stats(&mut w, cap.saturating_sub(2)) {
+            say!(cx, "not available");
+        }
     } else if config.starts_with(b"cad.auto") {
         let on = cx.host.prefs().cad_auto != 0;
         say!(cx, if on { "> on" } else { "> off" });
     } else if config.starts_with(b"cad.offset") {
         reply!(cx, "> {}", cx.host.prefs().cad_offset);
+    } else if config.starts_with(b"cad.ceiling") {
+        reply!(cx, "> {}", cx.host.prefs().cad_ceiling);
     } else if config.starts_with(b"cad.busycap") {
         let v = cx.host.prefs().cad_busycap;
         if v == 0 {
@@ -2172,6 +2180,18 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
                 say!(cx, "OK");
             }
         }
+    } else if let Some(arg) = config.strip_prefix(b"cad.ceiling ") {
+        let d = defaults(cx);
+        let range = i64::from(CAD_CEILING_MIN_S)..=i64::from(CAD_CEILING_MAX_S);
+        match cli_num(arg, i64::from(d.cad_ceiling)) {
+            Some(v) if range.contains(&v) => {
+                // Read on every transmit, so it applies at once.
+                cx.host.prefs_mut().cad_ceiling = v as u8;
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+            _ => say!(cx, "Error: ceiling is 5-59 seconds, or default"),
+        }
     } else if config.starts_with(b"cad.reset") {
         // The offset and the base anchor go too, not only the statistics.
         reset_cad_state(cx, false);
@@ -2363,22 +2383,6 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
                     say!(cx, "OK");
                 }
                 None => say!(cx, "Error: range 0-255, off, or default"),
-            }
-        }
-    } else if let Some(arg) = config.strip_prefix(b"backoff.multiplier ") {
-        if companion {
-            say!(cx, "Error: not supported on companion");
-        } else {
-            // `initNodePrefs` leaves this at 0.0 while the live default is 0.2.
-            match cli_float(arg, 0.2) {
-                None => say!(cx, "Error, range 0.0-2.0, or default"),
-                Some(f) if (0.0..=2.0).contains(&f) => {
-                    cx.host.prefs_mut().backoff_multiplier = f;
-                    cx.host.set_backoff_multiplier(f);
-                    cx.save_prefs();
-                    say!(cx, "OK");
-                }
-                Some(_) => say!(cx, "Error, range 0.0-2.0"),
             }
         }
     } else if let Some(arg) = config.strip_prefix(b"owner.info ") {

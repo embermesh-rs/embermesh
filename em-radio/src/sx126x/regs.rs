@@ -38,6 +38,8 @@ pub const CLEAR_DEVICE_ERRORS: u8 = 0x07;
 
 // Command arguments.
 pub const STANDBY_RC: u8 = 0x00;
+/// Standby with the 32 MHz oscillator running, and with it a TCXO supplied by DIO3.
+pub const STANDBY_XOSC: u8 = 0x01;
 pub const PACKET_TYPE_LORA: u8 = 0x01;
 pub const REGULATOR_LDO: u8 = 0x00;
 pub const REGULATOR_DCDC: u8 = 0x01;
@@ -46,10 +48,15 @@ pub const FALLBACK_FS: u8 = 0x40;
 pub const SLEEP_WARM_START: u8 = 0x04;
 pub const SLEEP_COLD_START: u8 = 0x00;
 pub const CAD_ONLY: u8 = 0x00;
+/// CAD exit into TX when nothing was detected, into STDBY_RC otherwise (`SX126X_CAD_LBT` in
+/// Semtech's sx126x_driver, `LORA_CAD_LBT` in LoRaMac-node).
+pub const CAD_LBT: u8 = 0x10;
 /// SetRx timeout for continuous RX (Table 13-9).
 pub const RX_CONTINUOUS: u32 = 0x00FF_FFFF;
 /// SetTxParams ramp time: 800 µs, as ZephCore programs at every site.
 pub const RAMP_800_US: u8 = 0x05;
+/// SetTxParams ramp time: 40 µs.
+pub const RAMP_40_US: u8 = 0x02;
 pub const DEVICE_SEL_SX1262: u8 = 0x00;
 pub const DEVICE_SEL_SX1261: u8 = 0x01;
 pub const PA_LUT: u8 = 0x01;

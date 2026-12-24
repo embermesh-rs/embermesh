@@ -84,7 +84,7 @@ the BLE PIN from the app. The `wifi.*` commands exist on companions with WiFi on
 | `powersaving`, `powersaving on`, `powersaving off` | `on` / `off`. On nRF boards, and on the ESP32-S3 images with no light sleep (on the XIAO ESP32-S3 and the RAK3112 the companion, KISS, observer, uplink and bridge images, and every Heltec WiFi LoRa 32 image), the setting is stored and replies `on - Immediate effect`; nothing changes. On the XIAO ESP32-S3 and RAK3112 repeater, room server and sensor images (light sleep) it takes effect at once, and `powersaving on` replies `on - After <n> s (console window)` while the awake window after boot or a user action is still open, else `on - Immediate effect` (ZephCore's replies). It is on by default on a new XIAO ESP32-S3 or RAK3112 repeater or room server and off on a sensor, as in ZephCore (see [Light sleep](differences.md#esp32-s3-light-sleep)) |
 | `get pm` | XIAO ESP32-S3 and RAK3112 repeater, room server and sensor (the RAK3112 is an untested board): `> on asleep 87.3% awake 12s of 98s`, with ` win <n>s` appended while the awake window is open (`off` in place of `on` with `powersaving off`). The first two fields are ZephCore's; it then prints sleep and wake-cause counts, which esp-rtos does not expose, so this reply has the time awake and the time covered instead **(EM)**. Every other image: `Error: no light sleep on this build` |
 | `erase` | **Local only.** Factory reset: formats `/lfs` and erases the BLE bonds, then reboots. Replies `File system erase: OK - rebooting` **(EM: always replies OK, even if the erase fails)** |
-| `clear stats` | `(OK - stats reset)`. Also zeroes the `flood.retry.stats` and `flood.drop.stats` counters **(EM)** and the `filter` counters |
+| `clear stats` | `(OK - stats reset)`. Also zeroes `max` and `ceil` and the radio's counters in `lbt.stats`, the `flood.retry.stats` and `flood.drop.stats` counters **(EM)** and the `filter` counters |
 
 ## Clock
 
@@ -138,13 +138,16 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `get radio.rxgain`, `set radio.rxgain <on\|off\|0\|1>` | RX gain boost, applied live. `Error: unsupported` where the radio has none |
 | `get radio.fem.rxgain`, `set radio.fem.rxgain <..>` | External front-end LNA in the RX path: `on` (default) receives through the LNA, `off` bypasses it (about 17 dB less sensitive, less current). Applied at once and saved; transmit is unaffected. Only the Heltec T096 can switch it; every other board answers `Error: unsupported` and the setting is saved anyway |
 | `get rxduty`, `set rxduty <0\|1\|on\|off>` | RX duty cycle. `OK - rxduty=<n> (reboot to apply)`. **(EM: only the companion and sensor honour it; a repeater, room server or KISS modem always listens continuously, and `get radio.active` shows `dc:forced-off`)** |
-| `get txdelay`, `get rxdelay`, `get direct.txdelay` | `> adaptive (...)`. The delays are adaptive; `get txdelay` shows `> adaptive (est=<n> flood=<n>)` |
+| `get txdelay` | `> slots (est=<n> win=<n>)`: every forward and every retry after a busy channel waits a random number of listen-before-talk slots, 1 to `win`. `est` is the contention estimate (copies heard per forward) and `win` grows with it, from 10 to 64. A companion always shows `est=-1.0 win=0` |
+| `get rxdelay`, `get direct.txdelay` | `> adaptive (...)`. Deprecated |
 | `set txdelay`, `set rxdelay`, `set direct.txdelay` | Accepted and ignored: `OK (ignored: ... is now adaptive)` |
 | `get agc.reset.interval`, `set agc.reset.interval` | `Removed - Automatic AGC reset is on` |
 | `get freqerr` | `not available` (LR2021 only in ZephCore) |
 | `get dc.restarts` | Count of RX duty-cycle re-arms. Read it as a rate |
 | `get cad` | Always `> on` |
 | `get cad.stats` | Adaptive CAD status, or `not available` |
+| `get lbt.stats` | Listen-before-talk outcomes: `> streak:<ms>ms max:<ms>ms ref:<n> ceil:<n>`, then the radio's counters ` clr:<n> busy:<n>(<n>%) rx:<n> err:<n> gate:<n> slot:<ms>ms cad:<n>s` (` lbt:none gate:<n> slot:<ms>ms` for a radio without a channel check). `streak` is how long the channel check has refused every transmit, `max` the longest such time, `ref` the refusals in the current streak, and `ceil` the packets sent without the check because of `cad.ceiling`. `clr` and `busy` are the check's verdicts, `rx` the busy ones that a reception confirmed, `err` failed checks or starts, `gate` sends refused before the check, `slot` the slot width and `cad` the symbols per check |
+| `get cad.ceiling`, `set cad.ceiling <5-59\|default>` | Seconds a packet may be held back by a busy channel, from its first refusal, before it is sent without the channel check. Default 15. Applied at once. Error: `Error: ceiling is 5-59 seconds, or default` |
 | `get cad.auto`, `set cad.auto <on\|off>` | Adaptive CAD staircase. Default on |
 | `get cad.offset`, `set cad.offset <-8..12>` | Operating detection-peak offset. Default 0 |
 | `get cad.busycap`, `set cad.busycap <0\|10-90>` | Faint-tolerance cap in percent. Default 15; 0 is off |
@@ -163,7 +166,6 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `get flood.advert.interval`, `set flood.advert.interval <0\|3-168>` | Hours between flood adverts. Default 47. 0 is off |
 | `get advert.interval`, `set advert.interval <0\|60-240>` | Minutes between zero-hop adverts. Default 0 (off). Stored in steps of 2 minutes |
 | `get loop.detect`, `set loop.detect <off\|minimal\|moderate\|strict>` | Not on a companion. Default off; a repeater starts on `moderate` |
-| `get backoff.multiplier`, `set backoff.multiplier <0.0-2.0>` | Not on a companion. Default 0.2 |
 | `get flood.retry`, `set flood.retry <0-3\|off\|default>` | **(EM)** Resends of a packet that was not heard repeated. `> off` or `> <n>`. Default 1 on a companion, 0 (off) on every other role. Error: `Error: range 0-3, off, or default`. See [Flood resend and spam rules](#flood-resend-and-spam-rules) |
 | `get flood.retry.wait`, `set flood.retry.wait <500-30000\|auto\|default>` | **(EM)** Milliseconds to wait for a repeat before a resend. `> auto` or `> <ms>`. Default `auto`; `default` sets `auto`. Error: `Error: range 500-30000, auto, or default` |
 | `get flood.retry.stats` | **(EM)** `> tracked=<n> echoed=<n> resent=<n> rescued=<n> skipped=<n>`. Companion, repeater, room server, sensor |
@@ -897,5 +899,5 @@ companion's [find me](#find-me) commands.
 | `flood.retry` | 1 on a companion; 0 (off) on repeater, room server, sensor |
 | `flood.retry.wait`, `flood.advert.gap`, `flood.rate` | auto, 0 (off), 0 (off) |
 | Repeater `filter`, `filter rate`, `twin.guard` | on, on, on |
-| `cad.auto`, `cad.offset`, `cad.busycap`, `probe.interval` | on, 0, 15, 15 |
+| `cad.auto`, `cad.offset`, `cad.busycap`, `cad.ceiling`, `probe.interval` | on, 0, 15, 15, 15 |
 | `rxduty`, `meshtimesync` | 0, off |

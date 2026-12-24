@@ -51,12 +51,15 @@ illegal where you are, so it listens but does not transmit.
   build default first. If the radio fails to take a setting, the node neither receives nor transmits
   and keeps trying for 3 s, then again after a pause of 250 ms that doubles each time, up to 32 s;
   after three rounds each one also starts with a reset of the radio chip. Packets to send wait
-  meanwhile and may go out late. They do not expire, so after a long outage the packet pool can fill:
-  new packets are then lost and the node sets its pool-full error flag. A live change (`tempradio`,
-  the app, the KISS `SET_RADIO`) works the same way, so the node does not go back to the old settings
-  unless you ask for them. A packet already handed to the radio chip when the change comes, its
-  channel check included, finishes on the settings it started with; every later one goes out on the
-  new settings. Meanwhile `get radio.active` shows `unknown` and
+  meanwhile and may go out late. The [limits on forwards](#send-queue) hold as usual: a forward is
+  dropped 30 minutes after it was due, the node's own packets never are, and forwards leave some
+  places of the packet pool free. The wait does not count as a busy channel: `ref` in `get
+  lbt.stats` stays, and no `streak` begins (one that was running goes on). After more than
+  `cad.ceiling` of it, a packet, rarely more, can go out without a channel check and count as
+  forced. A live change (`tempradio`, the app, the KISS `SET_RADIO`) works the same way, so the node
+  does not go back to the old settings unless you ask for them. A packet already handed to the radio
+  chip when the change comes, its channel check included, finishes on the settings it started with;
+  every later one goes out on the new settings. Meanwhile `get radio.active` shows `unknown` and
   `tx_enabled=0 (settings not applied)`, and after 8 s the node sets the error flag for a radio that
   is not receiving. ZephCore logs a failed setting, goes on with whatever the radio holds, and tries
   again only at the next change or receive recovery.
@@ -1828,6 +1831,48 @@ LilyGo T-Beam Supreme. How they differ from a plain flash:
 Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
 [migrating-from-zephcore.md](migrating-from-zephcore.md#go-back-to-zephcore).
 
+## Send queue
+
+A packet waits in a pool of 32 until the channel is free and the duty cycle allows it. A frame
+that comes in needs a free place in the same pool.
+
+- **Forwards cannot fill the pool.** In ZephCore and MeshCore they can. While the channel stays busy,
+  a forward never leaves the queue, so anyone in range who keeps the receiver busy can fill the
+  pool. From then on every received frame is lost, the owner's admin commands too. EmberMesh keeps
+  some places that forwards never take: 8 of 32 on a repeater, 16 on a room server and a companion,
+  which send more of their own. A forward that finds no other place is dropped, as in a full pool,
+  and sets the same bit (1) in the error flags that `stats-core` and the status request report.
+  When a copy of it is heard later and there is a place again, that one is forwarded, as after a
+  full pool in ZephCore. Not so for adverts, and for channel messages this node has read itself:
+  it must not take them twice. If there is no place for both a repeated ACK and its extra
+  multipart copies, the ACK itself goes.
+- **A forward is dropped after waiting 30 minutes** past the time it was due. ZephCore and MeshCore
+  send it however old it is. By then its sender has given up or tried again. The time is longer than
+  a node waits for airtime after using up its duty cycle: 24 minutes at worst, with a 1% limit on
+  SF12 at 62.5 kHz. Only when several long packets wait for airtime at such a setting can the later
+  ones be dropped where ZephCore would still send them.
+- **The node's own packets are never dropped for their age** (replies, ACKs, adverts, room posts,
+  the app's messages), and may use every place. An automatic resend (`flood.retry`) counts as a
+  forward, because the packet has been sent once already.
+- **A room server queues one push per client at a time.** ZephCore queues another copy each time the
+  ACK does not come in time, also when the first copy is still waiting for a free channel, so
+  clients that do not answer can fill the pool. EmberMesh waits until the push has left, and does
+  not count that wait as a failed push.
+- **Only the node's own admin packets pass a spent duty cycle.** ZephCore lets the queue out beyond
+  the limit while a request, response, login or control packet is due, so that the owner can still
+  reach a node that has used up its airtime. It does not ask whose packet it is, and it may send
+  another one first. So anyone can lift the limit by sending such packets for the node to repeat.
+  EmberMesh exempts only packets the node itself made, and then sends that packet and no other, also
+  when a busy channel keeps it waiting. A repeated admin packet waits for airtime like any forward.
+- **Answers to flooded logins and requests wait for airtime**, as in ZephCore. They go out inside a
+  PATH packet, which also tells the client the way to the node, and PATH packets are not exempt. So
+  on a node that has used up its duty cycle a flooded login gets its answer only when there is
+  airtime again; a login or request sent along a known path is answered at once.
+- **What you see.** A dropped forward is a failed transmission in the packet log, a repeated ACK
+  too. With no place left this is noted before the forwarding rules (hop limit, regions, filters)
+  are asked, so a packet they would have refused can be among them. There is no
+  counter for it, because no ZephCore reply has a field that fits.
+
 ## Power and reliability
 
 - A 30-second hardware watchdog restarts a hung node.
@@ -1846,6 +1891,16 @@ Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
   the unused IMU rail enable (P0.01) low. ZephCore leaves them as they ran. Boot restores them.
 - The adaptive CAD, RX duty-cycle and low-battery power-off policies are ZephCore's. Where
   EmberMesh differs, it is in how the radio chip is driven, not what you see.
+- **Refusals at the receive gate.** Before a transmit, ZephCore reads the chip for an arriving frame
+  twice: in the dispatcher, where a hit only holds the packet, and again a moment later in the radio
+  driver, where it counts as a listen-before-talk refusal. EmberMesh's dispatcher sees only the last
+  verdict its radio task published, so the first fresh read is the radio task's. A hit there holds
+  the packet as ZephCore's first read does: `ref` and `streak` in `get lbt.stats` do not move, and
+  60 s of it do not make the adaptive CAD one step less sensitive. The same holds for a packet handed
+  over while the radio does not run the settings last asked for (see
+  [Transmit guard](#transmit-guard)), also when they change during a channel check the node's
+  processor runs. ZephCore counts a radio that is not configured as a failed start. A
+  busy or failed channel check counts as in ZephCore.
 - **LR2021 image recalibration** (LR2021 radios only). The baseline temperature is set when the
   recalibration is requested, not after it runs. The radio service runs it only when the radio is
   configured and not receiving. Until then it stays pending. If it fails, it is tried again, up to
@@ -1856,6 +1911,13 @@ Steps: [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) and
   (about 524 ms, so an airtime of up to about 379 ms). A longer frame uses the host CAD path: the
   host runs one CAD, then starts the transmission. Either way the node does not transmit on a busy
   channel.
+- **SX1261/SX1262: no second oscillator start after the CAD.** ZephCore runs a CAD that ends with
+  the oscillator off, then starts the transmission. On a board whose radio module has a TCXO (most
+  do), the chip waits the TCXO's start-up time again, 5 or 10 ms. The listen-before-talk slot allows
+  3 ms, so a node in the next slot could still find the channel clear. EmberMesh loads the frame
+  first and lets the chip go from a clear CAD straight to transmit at its lowest power (-9 dBm, -17
+  on the SX1261), which keeps the oscillator running. It stops that start at once, sets the antenna
+  switch and the real power, and sends the frame from its beginning. The slot length is unchanged.
 
 ## ESP32-S3 light sleep
 
@@ -2002,14 +2064,10 @@ you move a node.
 ## Not yet ported from ZephCore 1.18.3
 
 EmberMesh follows ZephCore 1.18.3 (its conformance oracle) except for these, which are planned.
-Settings a ZephCore 1.18.3 file holds for them (`zc.cad_ceil`) are kept and saved, so a node moved from ZephCore and back loses none; EmberMesh does
-not act on them.
 
 | ZephCore 1.18.3 | EmberMesh |
 |---|---|
-| Listen-before-talk rework: forwards and post-busy retries draw from a contention-sized slot window counted from the reception end; a refused packet keeps its place in the queue; `backoff.multiplier` retired; `get txdelay` replies `> slots (est=.. win=..)`; `get lbt.stats` | The 1.18.2 model: adaptive flood and direct delays, the reactive backoff and `get/set backoff.multiplier`, `get txdelay` replies `> adaptive (est=.. flood=..)` |
-| `get/set cad.ceiling` (send without CAD after a long LBT hold) | Not available; EmberMesh has its own LBT starvation relief |
-| `get/set lbt.cad` (4, 8 or 16 CAD symbols); `get cad.stats` prints the count (`b<base>/<n>s`), two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | CAD is always 4 symbols; `get cad.stats` has the 1.18.2 fields only |
+| `get cad.stats` prints two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | The 1.18.2 fields only. CAD is always 4 symbols, ZephCore's default (its `lbt.cadsym` exists only in LBT-logging trial builds) |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
 | Forwarder role (two radios) | Not available |
 | RAK3401 image on a RAK4631 core puts the unused SX1262 to sleep | Not applied |

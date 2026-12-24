@@ -1,20 +1,22 @@
 //! ZephCore's dispatcher and mesh policy as a wrapper around a role's own handler.
 //! The production version of the conformance scenario's `Node`.
 //!
-//! [`ZcPolicy`] owns the dispatcher policy and the adaptive delays, composes the contention hooks
+//! [`ZcPolicy`] owns the dispatcher policy and the listen-before-talk slot draws,
+//! composes the contention hooks
 //! with the inner handler, and forwards the rest.
 
 use heapless::Vec;
 use meshcore::chat::{ChatHandler, ChatMesh};
-use meshcore::dispatcher::{AirtimeAccounting, DutyCycle, LbtRefusal};
+use meshcore::dispatcher::{AdminExempt, AirtimeAccounting, DutyCycle, ForwardLimits, LbtRefusal};
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::{MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
 use meshcore::packet::Packet;
 use meshcore::rng::Rng;
 
 use crate::ext::MAINTENANCE_IDLE;
-use crate::ext::contention::{ContentionTracker, flood_jitter_max_ms, packet_hash32};
+use crate::ext::contention::{ContentionTracker, packet_hash32};
 use crate::ext::flood_retry::FloodRetry;
+use crate::ext::lbt_backoff::{forward_delay_ms, lbt_draw_ms};
 use crate::prefs::NodePrefs;
 
 /// The prefs-derived values the policy reads on every hook call.
@@ -31,6 +33,9 @@ pub struct ZcPolicyConfig {
     pub flood_retry: u8,
     /// Wait before such a resend, in ms; 0 derives it from the packet's airtime.
     pub flood_retry_wait_ms: u16,
+    /// Seconds a packet may be held back by listen-before-talk before it is sent without the
+    /// channel check (`cad.ceiling`); 0 never.
+    pub lbt_ceiling_s: u8,
 }
 
 impl ZcPolicyConfig {
@@ -42,6 +47,7 @@ impl ZcPolicyConfig {
             initial_flood_jitter,
             flood_retry: p.flood_retry,
             flood_retry_wait_ms: p.flood_retry_wait,
+            lbt_ceiling_s: p.cad_ceiling,
         }
     }
 }
@@ -51,6 +57,17 @@ impl ZcPolicyConfig {
 pub trait ZcConfigSource {
     /// The current config.
     fn zc_config(&self) -> ZcPolicyConfig;
+
+    /// Slots of a pool of `pool` packets that forwards never take ([`ForwardLimits::reserve`]):
+    /// a quarter by default, 8 of the 32 every role has. That holds the frame being received, the
+    /// answer to it (at most a path return, a reply and two ACKs), and an advert and telemetry of
+    /// the node's own on top. The 24 slots left are 15 to 30 s of 100-byte packets back to back on
+    /// the common presets (SF8 at 62.5 kHz to SF11 at 250 kHz), more than a working mesh has
+    /// waiting. A role that sends more of its own, and for which forwarding is a side job, keeps
+    /// more.
+    fn forward_reserve(&self, pool: usize) -> usize {
+        pool / 4
+    }
 }
 
 impl<H: ChatHandler + ZcConfigSource, const C: usize, const CH: usize> ZcConfigSource
@@ -58,6 +75,9 @@ impl<H: ChatHandler + ZcConfigSource, const C: usize, const CH: usize> ZcConfigS
 {
     fn zc_config(&self) -> ZcPolicyConfig {
         self.handler().zc_config()
+    }
+    fn forward_reserve(&self, pool: usize) -> usize {
+        self.handler().forward_reserve(pool)
     }
 }
 
@@ -79,18 +99,6 @@ impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
         Self {
             inner,
             contention: ContentionTracker::new(),
-            cad_relax_pending: false,
-            retry: FloodRetry::new(),
-        }
-    }
-
-    /// Wraps `inner` with an all-zero tracker, for a blank role in `.bss`.
-    /// Call [`ContentionTracker::init_defaults`] on [`contention_mut`](Self::contention_mut)
-    /// before use.
-    pub const fn blank(inner: H) -> Self {
-        Self {
-            inner,
-            contention: ContentionTracker::blank(),
             cad_relax_pending: false,
             retry: FloodRetry::new(),
         }
@@ -127,33 +135,15 @@ impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
     pub fn contention(&self) -> &ContentionTracker {
         &self.contention
     }
-
-    /// The contention tracker, mutably.
-    pub fn contention_mut(&mut self) -> &mut ContentionTracker {
-        &mut self.contention
-    }
 }
 
 impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
-    /// ZephCore `Mesh::extendPendingRetransmit`: a duplicate of a flood we are about to
-    /// retransmit was heard, so defer our copy.
-    fn extend_pending_retransmit(&mut self, ctx: &mut MeshCtx<'_>, hash32: u32) {
-        let now = ctx.millis();
-        for i in 0..ctx.outbound_total() {
-            let Some(p) = ctx.outbound_packet(i) else {
-                continue;
-            };
-            if p.is_route_flood() && packet_hash32(p) == hash32 {
-                let airtime = ctx.airtime_ms(p.raw_len());
-                let delay = self.contention.reactive_headroom(hash32, airtime);
-                if delay == 0 {
-                    break;
-                }
-                ctx.reschedule_outbound(i, now.wrapping_add(u32::from(delay)));
-                self.contention.add_reactive_extension(hash32, delay);
-                break;
-            }
-        }
+    /// `Mesh::computeForwardDelay`: one slot draw, counted from the end of the reception that
+    /// carried the packet, so every node that heard it draws from the same instant.
+    fn compute_forward_delay(&self, ctx: &mut MeshCtx<'_>) -> u32 {
+        let slot = ctx.lbt_slot_ms();
+        let draw = lbt_draw_ms(ctx.rng(), slot, self.contention.window_slots());
+        forward_delay_ms(draw, ctx.ms_since_rx_end())
     }
 
     /// Drives the resend tracker: arms new entries, withdraws queued resends whose echo was
@@ -183,7 +173,12 @@ impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
                 0
             };
             let delay = 20 + ctx.rng().next_int(0, airtime.saturating_add(1));
-            ctx.send_packet(h, prio, delay);
+            // The packet has been on the air once already, so a resend gets no more than a
+            // forward does, whoever sent it first.
+            if !ctx.send_forward(h, prio, delay) {
+                self.retry.on_tx_fail(&p);
+                break;
+            }
         }
     }
 }
@@ -197,18 +192,43 @@ fn queued_index(ctx: &MeshCtx<'_>, p: &Packet) -> Option<usize> {
 const DUTY_WINDOW_MS: u32 = 3_600_000;
 /// LBT starvation window in ms (`getTxStarvationDuration`).
 const TX_STARVATION_MS: u32 = 60_000;
+/// Shortest time the radio may look busy, with no reception ending, before it is recovered.
+const RX_STUCK_MIN_MS: u32 = 10_000;
 
+/// How long a forward may wait past the time it was due before it is dropped: 30 minutes.
+///
+/// This only clears out what is stuck: `forward_reserve` is what keeps places free for reception
+/// and for the node's own replies. So it is longer than the waits a working mesh causes:
+/// - Duty cycle: an exhausted budget opens again once half a full packet's airtime is refilled. The
+///   longest such wait is at a 1 % limit on SF12 at 62.5 kHz: 24 minutes. At the default 10 % it is
+///   2.4 minutes.
+/// - Lost rounds: on that preset a full packet lasts 19 to 29 s and the widest draw (64 slots of
+///   266 ms) 17 s, so a forward can lose a few dozen rounds in a row to full packets.
+///
+/// It covers one such budget wait, not two: with several long forwards queued on a spent 1 % budget
+/// at SF12, the later ones can still run out of time.
+const FORWARD_MAX_WAIT_MS: u32 = 30 * 60 * 1000;
+
+// A hook this wrapper does not name would silently get the trait's default, not the role's answer.
+// Without `crypto-v2` it leaves out `accept_envelope` on purpose (see there).
+#[cfg_attr(feature = "crypto-v2", deny(clippy::missing_trait_methods))]
 impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     // ---- wrapper owns: dispatcher policy ----
     fn rx_delay_ms(&self, _score: f32, _airtime_ms: u32) -> u32 {
         0
     }
-    fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng) -> u32 {
-        // Mesh::getCADFailRetryDelay
-        rng.next_int(1, 4) * 120
+    fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng, lbt_slot_ms: u32) -> u32 {
+        lbt_draw_ms(rng, lbt_slot_ms, self.contention.window_slots())
     }
     fn cad_fail_max_duration_ms(&self) -> u32 {
         4_000
+    }
+    fn rx_stuck_duration_ms(&self, mtu_airtime_ms: u32) -> Option<u32> {
+        // Dispatcher::getRxStuckDuration
+        Some(mtu_airtime_ms.saturating_mul(3).max(RX_STUCK_MIN_MS))
+    }
+    fn lbt_ceiling_ms(&self) -> u32 {
+        u32::from(self.inner.zc_config().lbt_ceiling_s) * 1000
     }
     fn interference_threshold(&self) -> i16 {
         self.inner.zc_config().interference_threshold
@@ -216,7 +236,9 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     fn duty_cycle(&self) -> DutyCycle {
         DutyCycle::Percent {
             pct: self.inner.zc_config().duty_pct,
-            admin_exempt: true,
+            // Not ZephCore's `AnyDue`: there a repeated request, which anyone can send, opens the
+            // limit for the whole queue.
+            admin_exempt: AdminExempt::Local,
         }
     }
     fn duty_cycle_window_ms(&self) -> u32 {
@@ -238,21 +260,20 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     fn deadline_maintenance(&self) -> bool {
         true
     }
+    /// Not ZephCore's: there forwards may fill the pool and wait forever.
+    fn forward_limits(&self, pool: usize) -> ForwardLimits {
+        ForwardLimits {
+            max_wait_ms: FORWARD_MAX_WAIT_MS,
+            reserve: u8::try_from(self.inner.forward_reserve(pool)).unwrap_or(u8::MAX),
+        }
+    }
 
     // ---- wrapper owns: delays ----
-    fn retransmit_delay_ms(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> u32 {
-        // Mesh::computeAdaptiveFloodDelay
-        let factor = self.contention.flood_delay_factor();
-        let airtime = ctx.airtime_ms(p.path_byte_len() + usize::from(p.payload_len) + 2);
-        let max = flood_jitter_max_ms(airtime, factor);
-        20 + ctx.rng().next_int(0, max + 1)
+    fn retransmit_delay_ms(&mut self, ctx: &mut MeshCtx<'_>, _p: &Packet) -> u32 {
+        self.compute_forward_delay(ctx)
     }
-    fn direct_retransmit_delay_ms(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> u32 {
-        // Mesh::computeAdaptiveDirectDelay
-        let airtime = ctx.airtime_ms(p.path_byte_len() + usize::from(p.payload_len) + 2);
-        let factor_milli = ctx.rng().next_int(250, 401);
-        let max = airtime * factor_milli / 1000;
-        20 + ctx.rng().next_int(0, max + 1)
+    fn direct_retransmit_delay_ms(&mut self, ctx: &mut MeshCtx<'_>, _p: &Packet) -> u32 {
+        self.compute_forward_delay(ctx)
     }
     fn initial_flood_jitter_ms(&mut self, ctx: &mut MeshCtx<'_>, _p: &Packet) -> u32 {
         match self.inner.zc_config().initial_flood_jitter {
@@ -278,9 +299,7 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     // ---- composed: wrapper first, then inner ----
     fn on_flood_heard(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) {
         let h = packet_hash32(p);
-        if self.contention.record_dupe_if_tracked(h, ctx.millis()) {
-            self.extend_pending_retransmit(ctx, h);
-        }
+        self.contention.record_dupe_if_tracked(h, ctx.millis());
         self.inner.on_flood_heard(ctx, p);
     }
     fn on_duplicate_heard(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) {
@@ -499,6 +518,7 @@ mod tests {
                 initial_flood_jitter: None,
                 flood_retry: 0,
                 flood_retry_wait_ms: 0,
+                lbt_ceiling_s: 15,
             })
         }
     }
@@ -541,7 +561,7 @@ mod tests {
             zc.duty_cycle(),
             DutyCycle::Percent {
                 pct: 10,
-                admin_exempt: true
+                admin_exempt: AdminExempt::Local
             }
         );
         assert_eq!(zc.duty_cycle_window_ms(), 3_600_000);
@@ -552,9 +572,16 @@ mod tests {
         assert_eq!(zc.extra_ack_transmit_count(), 2); // straight to inner
         let mut rng = XorShiftRng(5);
         for _ in 0..50 {
-            let d = zc.cad_fail_retry_delay_ms(&mut rng);
-            assert!(d == 120 || d == 240 || d == 360, "{d}");
+            let d = zc.cad_fail_retry_delay_ms(&mut rng, 12);
+            assert!(d.is_multiple_of(12) && (12..=120).contains(&d), "{d}");
+            // Unknown slot width: 10 ms slots.
+            let d = zc.cad_fail_retry_delay_ms(&mut rng, 0);
+            assert!(d.is_multiple_of(10) && (10..=100).contains(&d), "{d}");
         }
+        assert_eq!(zc.rx_stuck_duration_ms(500), Some(10_000));
+        assert_eq!(zc.rx_stuck_duration_ms(4_000), Some(12_000));
+        assert_eq!(zc.rx_stuck_duration_ms(u32::MAX), Some(u32::MAX));
+        assert_eq!(zc.lbt_ceiling_ms(), 15_000);
         // Prefs changes apply at once.
         zc.inner_mut().cfg = Some(ZcPolicyConfig {
             duty_pct: 50,
@@ -562,6 +589,7 @@ mod tests {
             initial_flood_jitter: None,
             flood_retry: 0,
             flood_retry_wait_ms: 0,
+            lbt_ceiling_s: 15,
         });
         assert_eq!(zc.interference_threshold(), -90);
         assert!(!zc.take_cad_relax(), "nothing reported yet");
@@ -591,6 +619,7 @@ mod tests {
                 initial_flood_jitter: Some((20, 150)),
                 flood_retry: 0,
                 flood_retry_wait_ms: 0,
+                lbt_ceiling_s: 15,
             }),
             ..Probe::default()
         });
@@ -623,23 +652,112 @@ mod tests {
     }
 
     #[test]
-    fn jitter_is_zero_without_config_and_adaptive_delays_start_at_20() {
+    fn forwards_draw_slots_from_the_reception_end() {
         let mut zc = ZcPolicy::new(Probe::default());
         let mut rig = Rig::new();
-        let mut mesh =
-            Mesh::<QueueRadio<4>>::new(QueueRadio::new(), LocalIdentity::from_seed(&[1; 32]), 0);
-        let mut sys = rig.sys();
+        rig.clock.set(5_000);
+        let mut radio = QueueRadio::new();
+        radio.lbt_slot_ms = 12;
+        let mut mesh = Mesh::<QueueRadio<4>>::new(radio, LocalIdentity::from_seed(&[1; 32]), 5_000);
         let p = flood_packet(1);
-        mesh.with_ctx(&mut zc, &mut sys.env, |zc, ctx| {
-            assert_eq!(zc.initial_flood_jitter_ms(ctx, &p), 0);
-            for _ in 0..50 {
-                let f = zc.retransmit_delay_ms(ctx, &p);
-                let d = zc.direct_retransmit_delay_ms(ctx, &p);
-                assert!((20..=20 + 300).contains(&f), "{f}");
-                // 50 ms airtime x at most 0.40.
-                assert!((20..=20 + 20).contains(&d), "{d}");
+        let mut draw = |zc: &mut ZcPolicy<Probe>, rx_end: u32| {
+            mesh.radio().rx_end_ms = rx_end;
+            let mut sys = rig.sys();
+            mesh.with_ctx(zc, &mut sys.env, |zc, ctx| {
+                assert_eq!(zc.initial_flood_jitter_ms(ctx, &p), 0);
+                [
+                    zc.retransmit_delay_ms(ctx, &p),
+                    zc.direct_retransmit_delay_ms(ctx, &p),
+                ]
+            })
+        };
+        for _ in 0..50 {
+            for d in draw(&mut zc, 0) {
+                assert!(d.is_multiple_of(12) && (12..=120).contains(&d), "{d}");
             }
+            // The reception ended 20 ms ago: that much of the draw has passed already.
+            for d in draw(&mut zc, 4_980) {
+                assert!(d == 1 || (d + 20).is_multiple_of(12), "{d}");
+                assert!((1..=100).contains(&d), "{d}");
+            }
+        }
+    }
+
+    /// Forwards are limited in production, by the size of the pool the role runs on.
+    #[test]
+    fn production_limits_what_forwards_take() {
+        let zc = ZcPolicy::new(Probe::default());
+        let l = zc.forward_limits(32);
+        assert_eq!((l.max_wait_ms, l.reserve), (1_800_000, 8));
+        assert_eq!(zc.forward_limits(4).reserve, 1);
+        assert_eq!(zc.forward_limits(usize::MAX).reserve, u8::MAX);
+    }
+
+    /// A resend is a repeat: it takes no slot of the reserve, and one refused is given up.
+    #[test]
+    fn a_resend_is_queued_as_a_forward() {
+        let mut zc = ZcPolicy::new(Probe {
+            cfg: retry_cfg(1, 500),
+            ..Probe::default()
         });
+        let mut rig = Rig::new();
+        let mut mesh = new_mesh();
+        let p = flood_packet(6);
+        zc.log_tx(&p, p.raw_len());
+        for _ in 0..2 {
+            let mut sys = rig.sys();
+            mesh.with_ctx(&mut zc, &mut sys.env, |zc, ctx| zc.on_maintenance(ctx));
+            rig.clock.advance(500);
+        }
+        let pool = mesh.dispatcher().pool();
+        assert_eq!(pool.outbound_total(), 1);
+        assert!(pool.outbound_is_forward(0));
+    }
+
+    #[test]
+    fn a_heard_copy_leaves_the_queued_forward_where_it_is() {
+        let mut zc = ZcPolicy::new(Probe::default());
+        let mut rig = Rig::new();
+        let mut mesh = new_mesh();
+        let p = flood_packet(1);
+        queue(&mut zc, &mut rig, &mut mesh, &p, 40);
+        let mut sys = rig.sys();
+        mesh.with_ctx(&mut zc, &mut sys.env, |zc, ctx| {
+            zc.on_forward_queued(ctx, &p);
+            zc.on_flood_heard(ctx, &p);
+        });
+        run(&mut zc, &mut rig, &mut mesh, 40);
+        assert!(mesh.radio().tx_log.is_empty());
+        run(&mut zc, &mut rig, &mut mesh, 2);
+        assert_eq!(mesh.radio().tx_log.len(), 1);
+        assert_eq!(
+            zc.contention
+                .extract_dupe_count(packet_hash32(&p))
+                .map(u32::from),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn the_ceiling_sends_a_long_refused_packet_without_lbt() {
+        let mut zc = ZcPolicy::new(Probe {
+            cfg: Some(ZcPolicyConfig {
+                lbt_ceiling_s: 5,
+                ..retry_cfg(0, 0).expect("a config")
+            }),
+            ..Probe::default()
+        });
+        let mut rig = Rig::new();
+        let mut mesh = new_mesh();
+        mesh.radio().lbt_refuse = u32::MAX;
+        queue(&mut zc, &mut rig, &mut mesh, &flood_packet(1), 0);
+        run(&mut zc, &mut rig, &mut mesh, 4_999);
+        assert!(mesh.radio().tx_log.is_empty());
+        // At most one more retry draw past the ceiling.
+        run(&mut zc, &mut rig, &mut mesh, 200);
+        assert_eq!(mesh.radio().tx_log.len(), 1);
+        assert_eq!(mesh.radio().no_lbt_sends, 1);
+        assert_eq!(mesh.lbt_stats(rig.clock.0.get()).forced, 1);
     }
 
     fn retry_cfg(count: u8, wait_ms: u16) -> Option<ZcPolicyConfig> {
@@ -649,6 +767,7 @@ mod tests {
             initial_flood_jitter: None,
             flood_retry: count,
             flood_retry_wait_ms: wait_ms,
+            lbt_ceiling_s: 15,
         })
     }
 
@@ -665,6 +784,7 @@ mod tests {
             ..NodePrefs::default()
         };
         let c = ZcPolicyConfig::from_prefs(&p, None);
+        assert_eq!(c.lbt_ceiling_s, 15);
         assert_eq!((c.flood_retry, c.flood_retry_wait_ms), (2, 1500));
     }
 

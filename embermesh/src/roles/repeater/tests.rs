@@ -22,7 +22,6 @@ use meshcore::txt::{TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, c_str};
 use super::flood_filter::FloodDropStats;
 use super::*;
 use crate::cli::CliCaps;
-use crate::ext::contention::flood_jitter_max_ms;
 use crate::prefs::{BuildDefaults, set_cstr};
 use crate::role::{Driver, IdentitySource, Step, perform};
 use crate::roles::server::{
@@ -519,12 +518,10 @@ fn initial_zero_hop_advert_is_heard_as_a_neighbour() {
 }
 
 #[test]
-fn flood_is_forwarded_once_after_the_adaptive_delay() {
+fn flood_is_forwarded_once_after_the_slot_draw() {
     let ext = LocalIdentity::from_seed(&[40; 32]);
     let mut w = World::new(vec![Node::new(1), Node::new(2)]);
     w.link_both(0, 1);
-    let factor = w.nodes[0].role.policy().contention().flood_delay_factor();
-    let max = flood_jitter_max_ms(QueueRadio::<32>::AIRTIME_MS, factor);
     let advert = signed_advert(&ext, ROUTE_TYPE_FLOOD, &[], b"ext");
     w.run(5);
     let t_in = w.t;
@@ -533,11 +530,8 @@ fn flood_is_forwarded_once_after_the_adaptive_delay() {
     let fw = w.frames_from(0, t_in);
     assert_eq!(fw.len(), 1, "forwarded exactly once");
     let dt = fw[0].0 - t_in;
-    assert!(
-        (20..=22 + max).contains(&dt),
-        "delay {dt} not in 20..={}",
-        20 + max
-    );
+    // One to ten slots of 10 ms (the radio double names no slot width), plus the poll steps.
+    assert!((10..=102).contains(&dt), "delay {dt} not in 10..=102");
     let p = parse(&fw[0].2);
     assert!(p.is_route_flood());
     assert_eq!(
@@ -1526,13 +1520,13 @@ fn tempradio_applies_after_two_seconds_and_reverts() {
 
 #[test]
 fn duty_cycle_follows_prefs_immediately() {
-    use meshcore::dispatcher::DutyCycle;
+    use meshcore::dispatcher::{AdminExempt, DutyCycle};
     use meshcore::mesh::MeshHandler;
     let mut w = World::new(vec![Node::new(1)]);
     w.run(2);
     let pct = |w: &World| match w.nodes[0].role.policy().duty_cycle() {
         DutyCycle::Percent { pct, admin_exempt } => {
-            assert!(admin_exempt);
+            assert_eq!(admin_exempt, AdminExempt::Local);
             pct
         }
         other => panic!("{other:?}"),
@@ -1557,6 +1551,174 @@ fn lbt_refusal_requeues_and_the_frame_goes_out() {
         1,
         "requeued after each refusal, then sent"
     );
+}
+
+/// On a spent duty budget, requests and responses this node only repeats wait like everything
+/// else, and do not let anything else out. Its own answer to the admin still goes.
+#[test]
+fn forwarded_admin_packets_do_not_lift_the_duty_limit() {
+    let a = Client::new(51);
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].role.zc.inner_mut().prefs.airtime_factor = 99.0; // 1 %
+    w.run(2);
+    admin_login(&mut w, 0, &a, 100);
+    w.run(12_000); // the boot advert is out
+
+    // Spend the hour's 36 s, one 50 ms frame at a time, down to nothing. The gate opens at 25 ms.
+    let budget = |w: &World| w.nodes[0].role.mesh().stats().tx_budget_ms;
+    for _ in 0..10_000 {
+        if budget(&w) == 0 {
+            break;
+        }
+        if budget(&w) >= 25 {
+            let n = &mut w.nodes[0];
+            let mut sys = n.rig.sys();
+            let role = &mut n.role;
+            role.mesh.with_ctx(&mut role.zc, &mut sys.env, |_, ctx| {
+                let h = ctx.create_raw_data(&[1, 2, 3, 4]).expect("free packet");
+                ctx.send_zero_hop(h, None, 0);
+            });
+        }
+        w.tick();
+    }
+    assert_eq!(budget(&w), 0);
+
+    let t = w.t + 1;
+    w.inject(0, &group_flood(1));
+    for ty in [PAYLOAD_TYPE_REQ, PAYLOAD_TYPE_RESPONSE] {
+        let far = [
+            0x11, 0x22, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, ty,
+        ];
+        w.inject(0, &build(ROUTE_TYPE_FLOOD, ty, None, &[], &far));
+    }
+    w.run(500);
+    assert_eq!(
+        w.nodes[0].role.mesh().dispatcher().pool().outbound_total(),
+        3
+    );
+    assert_eq!(w.frames_from(0, t).len(), 0, "the limit holds");
+
+    let rep = w.nodes[0].pub_key();
+    w.inject(0, &a.req(&rep, 200, &[0x01]));
+    w.run(500);
+    assert_eq!(replies_to(&w, 0, &a, t).len(), 1);
+    assert_eq!(w.frames_from(0, t).len(), 1, "the answer, and only it");
+    // The forwards go out as the budget comes back: 25 ms of it takes 2.5 s at 1 %.
+    w.run(20_000);
+    assert_eq!(w.frames_from(0, t).len(), 4);
+}
+
+/// The longest wait for airtime a forward can meet: a 1 % limit, and full packets of 29 s (SF12 at
+/// 62.5 kHz). It is held for 24 minutes and still sent, as ZephCore does.
+#[test]
+fn a_forward_outlives_the_longest_wait_for_airtime() {
+    let mut w = World::new(vec![Node::new(1)]);
+    w.nodes[0].role.zc.inner_mut().prefs.airtime_factor = 99.0; // 1 %: 36 s an hour
+    w.run(12_000); // the boot advert is out
+    w.nodes[0].radio().airtime_ms = 29_000;
+    let queued = |w: &World| w.nodes[0].role.mesh().dispatcher().pool().outbound_total();
+    let budget = |w: &World| w.nodes[0].role.mesh().stats().tx_budget_ms;
+    let second = |w: &mut World| {
+        w.t += 999;
+        w.tick();
+    };
+
+    // Two packets of its own spend the budget: the second goes out at half a packet's airtime.
+    {
+        let n = &mut w.nodes[0];
+        let mut sys = n.rig.sys();
+        let role = &mut n.role;
+        role.mesh.with_ctx(&mut role.zc, &mut sys.env, |_, ctx| {
+            for n in 0..2 {
+                let h = ctx.create_raw_data(&[n, 2, 3, 4]).expect("free packet");
+                ctx.send_zero_hop(h, None, 0);
+            }
+        });
+    }
+    for _ in 0..30 * 60 {
+        if queued(&w) == 0 && budget(&w) == 0 {
+            break;
+        }
+        second(&mut w);
+    }
+    assert_eq!((queued(&w), budget(&w)), (0, 0));
+
+    let t = w.t + 1;
+    w.inject(0, &group_flood(1));
+    for _ in 0..24 * 60 {
+        second(&mut w);
+    }
+    assert_eq!(w.frames_from(0, t).len(), 0, "no airtime yet");
+    assert_eq!(queued(&w), 1, "still waiting for it");
+    for _ in 0..60 {
+        second(&mut w);
+    }
+    assert_eq!(w.frames_from(0, t).len(), 1, "sent once there is");
+}
+
+/// A channel message from someone else, told apart by `n`.
+fn group_flood(n: u8) -> Vec<u8> {
+    build(
+        ROUTE_TYPE_FLOOD,
+        PAYLOAD_TYPE_GRP_TXT,
+        None,
+        &[],
+        &[0x5A, n, 1, 2, 3, 4, 5, 6],
+    )
+}
+
+/// Someone keeps the channel busy while flood after flood comes in to be forwarded. The queue
+/// fills, but the admin's requests are still heard and answered, and what has waited more than 30
+/// minutes is not sent any more.
+#[test]
+fn a_busy_channel_does_not_shut_the_admin_out() {
+    let a = Client::new(50);
+    let mut w = World::new(vec![Node::new(1)]);
+    w.run(2);
+    admin_login(&mut w, 0, &a, 100);
+    w.run(12_000); // the boot advert is out
+    let queued = |w: &World| w.nodes[0].role.mesh().dispatcher().pool().outbound_total();
+    assert_eq!(queued(&w), 0);
+
+    w.nodes[0].radio().receiving = true;
+    for n in 0..60 {
+        w.inject(0, &group_flood(n));
+        w.run(1_000);
+    }
+    assert_eq!(queued(&w), 24, "forwards stop short of the reserve");
+    let rep = w.nodes[0].pub_key();
+    w.inject(0, &a.req(&rep, 200, &[0x01]));
+    w.inject(0, &a.txt(&rep, 201, TXT_TYPE_CLI_DATA, "ver"));
+    w.run(1_000);
+    assert_eq!(queued(&w), 26, "both were heard and answered");
+
+    // The channel clears for a while: the answers go out.
+    let t = w.t;
+    w.nodes[0].radio().receiving = false;
+    w.run(5_000);
+    let got = replies_to(&w, 0, &a, t);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(queued(&w), 0);
+
+    // Busy again. The answer to a request made now outlives every forward.
+    w.nodes[0].radio().receiving = true;
+    for n in 100..110 {
+        w.inject(0, &group_flood(n));
+        w.run(100);
+    }
+    w.inject(0, &a.req(&rep, 300, &[0x01]));
+    w.run(1_000);
+    assert_eq!(queued(&w), 11);
+    for _ in 0..31 {
+        w.t += 60_000;
+        w.run(1_000);
+    }
+    assert_eq!(queued(&w), 1, "only the node's own packet is left");
+    let t = w.t;
+    w.nodes[0].radio().receiving = false;
+    w.run(2_000);
+    assert_eq!(replies_to(&w, 0, &a, t).len(), 1);
+    assert_eq!(w.frames_from(0, t).len(), 1, "nothing stale is forwarded");
 }
 
 // ---------------------------------------------------------------------------------------------

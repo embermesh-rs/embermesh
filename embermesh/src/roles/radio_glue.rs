@@ -6,7 +6,12 @@
 //! - Every step: [`CadSync`] surfaces offset changes so the role saves them
 //!   (`Dispatcher::maintenance` + `onCadOffsetChanged`), and relaxes CAD after TX starvation.
 
+use core::fmt;
+
+use meshcore::dispatcher::LbtStats;
+
 use crate::cli::DcState;
+use crate::ext::lbt_backoff::format_lbt_status;
 use crate::prefs::NodePrefs;
 use crate::radio_ctl::{CadPrefs, RadioCtl};
 use crate::role::RoleKind;
@@ -36,6 +41,19 @@ pub(crate) fn boot_radio_policy(prefs: &mut NodePrefs, kind: RoleKind, radio: &m
     radio.set_fem_rx_gain(prefs.fem_rxgain != 0);
     apply_cad_prefs(prefs, radio);
     apply_duty_cycle(prefs, kind, radio);
+}
+
+/// The text of `get lbt.stats`: the dispatcher's part, then the radio's counters.
+pub(crate) fn format_lbt_stats(
+    stats: &LbtStats,
+    radio: &mut dyn RadioCtl,
+    out: &mut dyn fmt::Write,
+) -> bool {
+    if format_lbt_status(stats, out).is_err() {
+        return false;
+    }
+    radio.format_lbt_counters(out);
+    true
 }
 
 /// The `dc:` field of `get radio.active`.

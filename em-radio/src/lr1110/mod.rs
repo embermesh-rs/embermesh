@@ -1117,13 +1117,15 @@ where
 
     /// No jammed-AGC fault on this part; drift is handled by
     /// [`recalibrate`](LoRaChip::recalibrate). No RX duty cycle.
+    fn cad_base_peak(&self, symbols: u8) -> u8 {
+        self.cfg.map_or(0, |c| cad_det_peak(c.sf, c.bw_hz, symbols))
+    }
+
     fn caps(&self) -> ChipCaps {
         ChipCaps {
             needs_agc_reset: false,
             image_cal_on_temp: true,
-            cad_base_peak: self.cfg.map_or(0, |c| {
-                cad_det_peak(c.sf, c.bw_hz, tables::DEFAULT_CAD_SYMBOLS)
-            }),
+            cad_base_peak: self.cad_base_peak(tables::DEFAULT_CAD_SYMBOLS),
             cad_peak_min: CAD_PEAK_MIN,
             cad_peak_max: CAD_PEAK_MAX,
             dc_wake_us: 0,

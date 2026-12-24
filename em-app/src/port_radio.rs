@@ -31,6 +31,8 @@ fn with_port<T>(none: T, f: impl FnOnce(&mut RadioPort) -> T) -> T {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PortRadio;
 
+// A method left out here would silently get the trait's default on every node.
+#[deny(clippy::missing_trait_methods)]
 impl Radio for PortRadio {
     fn recv_raw(&mut self, buf: &mut [u8; MAX_TRANS_UNIT]) -> Option<RxMeta> {
         with_port(None, |p| p.recv_raw(buf))
@@ -86,6 +88,20 @@ impl Radio for PortRadio {
     fn stats(&self) -> RadioStats {
         with_port(RadioStats::default(), |p| p.stats())
     }
+    fn lbt_slot_ms(&self) -> u32 {
+        with_port(0, |p| p.lbt_slot_ms())
+    }
+    fn rx_end_seq(&self) -> u32 {
+        with_port(0, |p| p.rx_end_seq())
+    }
+    fn last_rx_end_ms(&self) -> u32 {
+        with_port(0, |p| p.last_rx_end_ms())
+    }
+    fn start_send_raw_no_lbt(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
+        with_port(Err(TxStartError::NotReady), |p| {
+            p.start_send_raw_no_lbt(frame)
+        })
+    }
 }
 
 /// A fake chip and a service rig for host tests of the port and the control adapter.
@@ -93,7 +109,9 @@ impl Radio for PortRadio {
 pub(crate) mod testchip {
     extern crate std;
 
+    use core::task::Poll;
     use std::boxed::Box;
+    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::vec::Vec;
 
@@ -118,6 +136,11 @@ pub(crate) mod testchip {
         pub fem_capable: bool,
         /// Every FEM RX gain the service applied.
         pub fems: Vec<bool>,
+        /// Channel checks and transmit starts.
+        pub cads: u32,
+        pub txs: u32,
+        /// Interrupts still to raise on DIO1, oldest first.
+        pub irqs: VecDeque<Irq>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +150,7 @@ pub(crate) mod testchip {
         Refused,
     }
 
-    /// A chip that accepts everything and never raises DIO1.
+    /// A chip that accepts everything and raises DIO1 only for the test's [`State::irqs`].
     #[derive(Debug, Clone, Default)]
     pub struct Fake(Arc<Mutex<State>>);
 
@@ -176,10 +199,15 @@ pub(crate) mod testchip {
             Ok(())
         }
         async fn wait_dio1(&mut self) -> Result<(), FakeErr> {
-            core::future::pending().await
+            // The test script yields, which polls this again.
+            core::future::poll_fn(|_| match self.st().irqs.is_empty() {
+                true => Poll::Pending,
+                false => Poll::Ready(Ok(())),
+            })
+            .await
         }
         async fn take_irq(&mut self) -> Result<Irq, FakeErr> {
-            Ok(Irq::empty())
+            Ok(self.st().irqs.pop_front().unwrap_or(Irq::empty()))
         }
         async fn irq_status(&mut self) -> Result<Irq, FakeErr> {
             Ok(Irq::empty())
@@ -191,9 +219,11 @@ pub(crate) mod testchip {
             Err(FakeErr::Fault)
         }
         async fn cad(&mut self, _p: &CadParams) -> Result<bool, FakeErr> {
+            self.st().cads += 1;
             Ok(false)
         }
         async fn start_tx(&mut self, _data: &[u8]) -> Result<(), FakeErr> {
+            self.st().txs += 1;
             Ok(())
         }
         async fn standby(&mut self) -> Result<(), FakeErr> {
@@ -303,6 +333,8 @@ pub(crate) mod testchip {
 
 #[cfg(test)]
 mod tests {
+    use em_radio::Irq;
+
     use super::testchip::{Rig, drive, initial, rig};
     use super::*;
     use crate::signals::CLOCK_LOCK;
@@ -332,6 +364,9 @@ mod tests {
         assert_eq!(r.noise_floor(), 0);
         assert_eq!(r.ms_until_maintenance(0), None);
         assert_eq!(r.stats(), RadioStats::default());
+        assert_eq!(r.lbt_slot_ms(), 0);
+        assert_eq!((r.rx_end_seq(), r.last_rx_end_ms()), (0, 0));
+        assert_eq!(r.start_send_raw_no_lbt(&[1]), Err(TxStartError::NotReady));
         r.on_send_finished();
         r.recover_rx_state();
         r.maintenance(0);
@@ -348,6 +383,25 @@ mod tests {
             assert!(r.is_in_recv_mode());
             assert!(r.est_airtime_ms(20) > 0);
             assert_eq!(r.recv_raw(&mut buf), None);
+            // SF8 at 62.5 kHz: a 4-symbol channel check plus the turnaround.
+            assert_eq!(r.lbt_slot_ms(), 20);
+            // A reception that ends, even in an error, is reported with its time.
+            fake.st().irqs.push_back(Irq::CRC_ERR);
+            fake.until("the interrupt", |s| s.irqs.is_empty()).await;
+            for _ in 0..50 {
+                embassy_futures::yield_now().await;
+            }
+            assert_eq!(r.rx_end_seq(), 1);
+            assert_ne!(r.last_rx_end_ms(), 0);
+            // A send without listen-before-talk reaches the chip without a channel check.
+            assert_eq!(r.start_send_raw_no_lbt(&[1, 2, 3]), Ok(()));
+            fake.until("the transmit", |s| s.txs == 1).await;
+            assert_eq!(fake.st().cads, 0);
+            fake.st().irqs.push_back(Irq::TX_DONE);
+            for _ in 0..50 {
+                embassy_futures::yield_now().await;
+            }
+            assert!(!r.is_tx_active());
             // A transmission is accepted and keeps the port busy.
             assert_eq!(r.start_send_raw(&[1, 2, 3]), Ok(()));
             assert!(r.is_tx_active());

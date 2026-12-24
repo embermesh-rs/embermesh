@@ -1346,6 +1346,10 @@ impl ZcConfigSource for CompanionHandler {
     fn zc_config(&self) -> ZcPolicyConfig {
         ZcPolicyConfig::from_prefs(&self.prefs, Some((20, 150)))
     }
+    // Half the pool: the app's messages come first, and repeating is an off-grid extra.
+    fn forward_reserve(&self, pool: usize) -> usize {
+        pool / 2
+    }
 }
 
 impl MeshHandler for CompanionHandler {

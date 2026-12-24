@@ -179,6 +179,43 @@ pub fn cad_timeout_ms(sf: u8, bw_hz: u32, symbols: u8) -> u32 {
     u32::try_from(ms).unwrap_or(u32::MAX).max(200)
 }
 
+/// Fewest symbols of a listen-before-talk CAD, and the default request.
+pub const LBT_CAD_SYMBOLS_MIN: u8 = 4;
+
+/// What a listen-before-talk slot adds to the CAD itself, in microseconds: the step from CAD-done
+/// to transmit plus the PA ramp (ZephCore `LBT_TURNAROUND_US`).
+pub const LBT_TURNAROUND_US: u32 = 3_000;
+
+/// Symbols of the pre-TX CAD at `sf` when `want` are requested (ZephCore `lbtCadSymbolsFor`): the
+/// request, halved (not below 4) until a packet whose preamble starts with the CAD keeps 9 symbols
+/// of it for the receiver. 4, 8 and 16 fit up to SF8, only 4 from SF9.
+pub fn lbt_cad_symbols_for(want: u8, sf: u8) -> u8 {
+    let preamble = preamble_len_for_sf(sf);
+    let mut n = want;
+    while n > LBT_CAD_SYMBOLS_MIN && u16::from(n) + 9 > preamble {
+        n /= 2;
+    }
+    n
+}
+
+/// Width of one listen-before-talk slot in ms, rounded up: a CAD of `cad_symbols` (capped by
+/// [`lbt_cad_symbols_for`]) plus [`LBT_TURNAROUND_US`]. 0 (unknown) for an SF outside 5..=12 or no
+/// bandwidth. Port of ZephCore `getLbtSlotMs`.
+///
+/// ZephCore works from the bandwidth setting in tenths of a kHz, not from the chip's exact value,
+/// so `bw_hz` is rounded to 100 Hz first. The slot is printed, and narrow bandwidths at high SFs
+/// would otherwise differ by a few ms.
+pub fn lbt_slot_ms(sf: u8, bw_hz: u32, cad_symbols: u8) -> u32 {
+    let bw_hz = bw_hz.saturating_add(50) / 100 * 100;
+    if bw_hz == 0 || !(5..=12).contains(&sf) {
+        return 0;
+    }
+    let tsym_us = (1u64 << sf) * 1_000_000 / u64::from(bw_hz);
+    let us =
+        u64::from(lbt_cad_symbols_for(cad_symbols, sf)) * tsym_us + u64::from(LBT_TURNAROUND_US);
+    u32::try_from(us.div_ceil(1000)).unwrap_or(u32::MAX)
+}
+
 /// Milliseconds to a 24-bit SX126x timer count (15.625 µs steps),
 /// saturating at 0xFF_FFFF.
 pub fn ms_to_steps24(ms: u32) -> u32 {
@@ -455,6 +492,45 @@ mod tests {
         // SF12/BW62.5: Tsym 65.536 ms; 5 symbols = 327 + 100 = 427.
         assert_eq!(cad_timeout_ms(12, 62_500, 4), 427);
         assert_eq!(cad_timeout_ms(12, 0, 4), 200);
+    }
+
+    #[test]
+    fn lbt_symbols_fit_the_preamble() {
+        for sf in 5..=8 {
+            for want in [4, 8, 16] {
+                assert_eq!(lbt_cad_symbols_for(want, sf), want, "sf{sf}");
+            }
+        }
+        for sf in 9..=12 {
+            for want in [4, 8, 16] {
+                assert_eq!(lbt_cad_symbols_for(want, sf), 4, "sf{sf}");
+            }
+        }
+        // Capped twice is capped once.
+        assert_eq!(lbt_cad_symbols_for(lbt_cad_symbols_for(16, 9), 9), 4);
+    }
+
+    #[test]
+    fn lbt_slot_widths() {
+        // 4 * 2.048 ms + 3 ms = 11.192 ms, rounded up.
+        assert_eq!(lbt_slot_ms(7, 62_500, 4), 12);
+        assert_eq!(lbt_slot_ms(7, 62_500, 16), 36);
+        // Exactly on a millisecond: 4 * 2 ms + 3 ms (SF10, 512 kHz is not a LoRa bandwidth).
+        assert_eq!(lbt_slot_ms(10, 512_000, 4), 11);
+        // SF9 and up always take 4 symbols.
+        assert_eq!(lbt_slot_ms(9, 62_500, 16), lbt_slot_ms(9, 62_500, 4));
+        for (sf, bw) in [
+            (4, 62_500),
+            (13, 62_500),
+            (0, 62_500),
+            (255, 62_500),
+            (8, 0),
+            (8, 49),
+        ] {
+            assert_eq!(lbt_slot_ms(sf, bw, 4), 0, "sf{sf} bw{bw}");
+        }
+        // No overflow at the far end, where a symbol rounds down to 0 us.
+        assert_eq!(lbt_slot_ms(12, u32::MAX, 4), 3);
     }
 
     #[test]
