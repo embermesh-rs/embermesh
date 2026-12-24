@@ -47,16 +47,20 @@ function load() {
   vm.runInContext(script, ctx);
   const box = els.code;
   box.selectionStart = 0;
-  box.setSelectionRange = (a) => { box.selectionStart = a; };
+  box.selectionEnd = 0;
+  box.setSelectionRange = (a, z) => { box.selectionStart = a; box.selectionEnd = z === undefined ? a : z; };
   return box;
 }
 
 // The browser's own edit, then the page's `input` handler.
+function pre(box) { box.listeners.beforeinput({ target: box }); }
 function fire(box, inputType, composing) {
+  box.selectionEnd = box.selectionStart;
   box.listeners.input({ target: box, inputType, isComposing: !!composing });
 }
 function type(box, text) {
   for (const ch of text) {
+    pre(box);
     const p = box.selectionStart;
     box.value = box.value.slice(0, p) + ch + box.value.slice(p);
     box.selectionStart = p + 1;
@@ -66,21 +70,32 @@ function type(box, text) {
 function back(box) {
   const p = box.selectionStart;
   if (p === 0) return;
+  pre(box);
   box.value = box.value.slice(0, p - 1) + box.value.slice(p);
   box.selectionStart = p - 1;
   fire(box, "deleteContentBackward");
 }
 function del(box) {
   const p = box.selectionStart;
+  pre(box);
   box.value = box.value.slice(0, p) + box.value.slice(p + 1);
   fire(box, "deleteContentForward");
 }
 function paste(box, text) {
+  pre(box);
   box.value = text;
   box.selectionStart = text.length;
   fire(box, "insertFromPaste");
 }
-function caret(box, p) { box.selectionStart = p; }
+function caret(box, p) { box.setSelectionRange(p, p); }
+// Removes the selected range [a, z) the way a browser does, for the given input type.
+function cut(box, a, z, inputType) {
+  box.setSelectionRange(a, z);
+  pre(box);
+  box.value = box.value.slice(0, a) + box.value.slice(z);
+  box.selectionStart = a;
+  fire(box, inputType);
+}
 
 let fails = 0;
 function is(box, value, at, what) {
@@ -156,4 +171,33 @@ is(b, "K7QM2", 5, "not touched during composition");
 b.listeners.compositionend({ target: b });
 is(b, "K7QM-2", 6, "formatted when the composition ends");
 
+// Only the dash selected: Backspace, Delete and Cut take no symbol nobody selected.
+for (const type of ["deleteContentBackward", "deleteContentForward", "deleteByCut"]) {
+  b = load();
+  paste(b, "K7QM-2XPA");
+  cut(b, 4, 5, type);
+  is(b, "K7QM-2XPA", 5, "only the dash selected, " + type + ": the dash is restored, no symbol lost");
+}
+b = load();
+paste(b, "K7QM-2XPA");
+cut(b, 2, 7, "deleteByCut");
+is(b, "K7PA", 2, "a cut across the dash");
+b = load();
+paste(b, "K7QM-2XPA");
+cut(b, 1, 3, "deleteContentBackward");
+is(b, "KM2X-PA", 1, "a selection over symbols deleted by Backspace");
+
+// A keyboard that deletes the dash during composition: it does not come back to be deleted again.
+b = load();
+type(b, "K7QM");
+for (const [from, want, at] of [["K7QM-", "K7Q", 3], ["K7Q", "K7", 2]]) {
+  b.value = from;
+  b.setSelectionRange(from.length, from.length);
+  pre(b);
+  b.value = from.slice(0, -1);
+  b.selectionStart = b.value.length;
+  fire(b, "deleteContentBackward", true);
+  b.listeners.compositionend({ target: b });
+  is(b, want, at, "composed Backspace from " + JSON.stringify(from));
+}
 process.exit(fails ? 1 : 0);

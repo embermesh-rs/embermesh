@@ -437,7 +437,7 @@ pub const STAGED: &str = "staged; decide on the device";
 /// requests back to the device; no framing. The page uses no images (its logo is inline SVG).
 /// A test recomputes the hash from the page, so the two cannot drift apart.
 pub const PAGE_CSP: &str = "default-src 'none'; \
-    script-src 'sha256-1jrEeG6e+VDUBkPhJWx34zomyZOeLeFpHIyxjXk2k7o='; \
+    script-src 'sha256-Gf83CLtB/yy6J+LbEt9F5gQGRUK8LrL+13BT3/9H2mY='; \
     style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
 #[cfg(test)]
@@ -494,7 +494,8 @@ mod tests {
     fn the_code_box_sets_its_own_dash() {
         assert!(PAGE.contains(r#"$("code").addEventListener("input", dash)"#));
         assert!(PAGE.contains(r#"$("code").addEventListener("compositionend", dash)"#));
-        assert!(PAGE.contains("if (e.isComposing) return;"));
+        assert!(PAGE.contains("if (e.isComposing) { ct = t; return; }"));
+        assert!(PAGE.contains(r#"$("code").addEventListener("beforeinput""#));
         // What is sent is still `code()`'s reading of the box, and the label and error stay.
         assert!(PAGE.contains(r#"var c = code($("code").value);"#));
         assert!(
