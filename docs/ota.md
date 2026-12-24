@@ -172,6 +172,7 @@ OK: 0x<8 hex digits>
 - **Tested on one board.** A XIAO nRF52840 (Sense build) with GDFU 2026.12.3 and its 915 MHz
   profile, and an ESP32-S3 running the `gdfu-proxy` sender: `get bootloader.ver` replied
   `> gdfu-2026.12.3`, and `start ota` replied `OK: 0x<id>` with the ID the bootloader beacons.
+  The `-em1` package installed on the same board, and its data was put back.
 - **The upstream GDFU 2026.12.3 does not feed the watchdog**, and EmberMesh's 30 s watchdog keeps
   running across the reset. EmberMesh's `-em1` build feeds it. With the upstream release, start the
   sender within about 20 s of `start ota`: with no sender, the node reboots back into EmberMesh after about 25 s, and a transfer is cut by the

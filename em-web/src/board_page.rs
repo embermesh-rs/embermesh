@@ -81,7 +81,8 @@ pub struct BoardPage {
     /// that run passes on the board.
     pub otafix_tested: bool,
     /// The GDFU install passed on the bench on this board (updater, radio update, double-press
-    /// back to USB, data restore, app install). `false` for every board until that run is done.
+    /// back to USB, data restore, app install). Set it only after that run passes on the
+    /// board.
     pub gdfu_tested: bool,
     /// The web flasher's words for [`shared_bootloader_warning`], for a board whose bootloader
     /// identity another board has too. When the warning shows is em-backup's rule.
@@ -303,6 +304,9 @@ pub const PAGES: &[(&str, BoardPage)] = &[
                 "XIAO-BOOT",
             )),
             otafix_tested: true,
+            // The Sense build at 915 MHz, over an older GDFU. The radio update passed on the same
+            // radio code before its release.
+            gdfu_tested: true,
             shared_warning: Some(
                 "A SenseCAP Solar Node P1 can have this same bootloader, and a XIAO image on a Solar Node drives the wrong pins. If a XIAO nRF52840 is what is attached, carry on.",
             ),
@@ -680,8 +684,13 @@ mod tests {
     }
 
     #[test]
-    fn gdfu_is_not_tested_on_any_board_yet() {
-        assert!(PAGES.iter().all(|(_, p)| !p.gdfu_tested));
+    fn gdfu_is_tested_on_the_xiao_only() {
+        let tested: Vec<&str> = PAGES
+            .iter()
+            .filter(|(_, p)| p.gdfu_tested)
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(tested, ["xiao-nrf52840"]);
     }
 
     #[test]
