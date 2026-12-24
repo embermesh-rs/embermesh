@@ -76,7 +76,9 @@ is left for the chip layer.
 - `display`: the screen, if any.
 - `nrf_dcdc_reg1`: whether the board has the DC-DC inductor. Set it from the schematic or
   devicetree: without the inductor the chip browns out at boot.
-- `off_pins`: rails to drive to a fixed level before System OFF, so they do not draw current.
+- `off_pins`: pins to drive to a fixed level before System OFF, so they do not draw current: the
+  rails, and every LED at its off level (the LED task has stopped by then). A host test
+  (`fw-nrf/host-tests/src/off_pins.rs`) checks the LEDs of every board: add the new board there.
 - `default_tx_dbm`: the TX power of a fresh node, when the board sets one.
 
 Write the pin table as a comment at the top of the file, as the existing boards do, and note where

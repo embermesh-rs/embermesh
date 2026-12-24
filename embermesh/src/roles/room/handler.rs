@@ -356,6 +356,12 @@ impl<A: UplinkHook> RoomMesh<A> {
         }
     }
 
+    /// Whether the ACL files on flash are behind: a lazy ACL write (a `setperm`, a login) is
+    /// pending, or a client timestamp changed. A halt must not lose either.
+    pub(crate) fn acl_owed(&self) -> bool {
+        self.dirty_acl_at.is_some() || self.ts_flush.is_dirty()
+    }
+
     /// Re-derives the default flood scope from the map's default region (`onDefaultRegionChanged`).
     pub(crate) fn refresh_default_scope(&mut self) {
         match self.regions.map.default_region().copied() {

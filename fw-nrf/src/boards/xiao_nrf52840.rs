@@ -83,8 +83,10 @@ pub static SPEC: BoardSpec = BoardSpec {
     xtal: None,
     // NRESET P0.28.
     lora_nreset: (0, 28),
-    // No switched rail: ZephCore's power-off only holds the LoRa NRESET low.
-    off_pins: &[],
+    // No switched rail: ZephCore's power-off only holds the LoRa NRESET low. The LEDs (blue P0.06,
+    // red P0.26) go off (active low: the LED task cannot run once the executor halts, so a lit LED
+    // would stay lit).
+    off_pins: &[(0, 6, Level::High), (0, 26, Level::High)],
     // An SX1262 board.
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,
