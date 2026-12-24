@@ -1204,7 +1204,11 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 886;
 /// Raised from 2499 to 2509 KiB for the read-only list of the card's folders (the stepped listing,
 /// its way through the bridge and the UI's Files page): 2,567,712 bytes keyed against 2,558,304
 /// before, built at the same path (+9,408). The rest is for the spread between checkout paths.
-const ESP_TDECK_TARGET: u32 = 2509;
+/// Raised from 2509 to 2511 KiB for the upload page's code box (the dash by itself, and its handling
+/// of selections, cuts and composed deletions: +452 bytes gzipped in the page): 2,570,000 bytes keyed
+/// against 2,569,552 before, built at the same path (+448). The rest of the last KiB is for the spread
+/// between checkout paths.
+const ESP_TDECK_TARGET: u32 = 2511;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration

@@ -114,6 +114,8 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
   // old tab never goes on sending an old code into a later window. More than one, because the
   // device may briefly refuse a connection while an upload holds one of its two listeners.
   var MAX_MISSES = 5;
+  // Symbols in the code box, the last composed edit and whether the caret was alone, for the dash.
+  var pn = 0, ct = "", one = true;
 
   // The device's code: eight Crockford base32 symbols, shown as K7QM-2XPA. Read as the device
   // reads it: any case, hyphens and spaces ignored, O as 0, I and L as 1. "" when it is not one.
@@ -170,7 +172,7 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
     token = ""; setBusy(false);
     $("cerr").textContent = why || "";
     $("cc").hidden = false;
-    $("code").value = "";
+    $("code").value = ""; pn = 0;
     $("code").focus();
   }
   // A 403 from the device: a wrong code (ask again), this computer locked out or the window
@@ -399,6 +401,26 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
     token = c; $("cerr").textContent = "";
     start();
   });
+  // The dash of XXXX-XXXX, from the value alone (phone keyboards send no keys); not during an IME.
+  // A lone Backspace or Delete over the dash takes a symbol; a selection or a cut only restores it.
+  function dash(e) {
+    var t = e.inputType || ct;
+    if (e.isComposing) { ct = t; return; }
+    ct = "";
+    var i = $("code"), v = i.value, s = v.replace(/[-\s]/g, ""), k = v.slice(0, i.selectionStart).replace(/[-\s]/g, "").length;
+    var d = /^delete/.test(t);
+    if (one && s.length === pn && /^deleteContent[BF]/.test(t)) {
+      var f = t === "deleteContentForward";
+      s = f ? s.slice(0, 4) + s.slice(5) : s.slice(0, 3) + s.slice(4);
+      if (!f) k--;
+    }
+    var o = s.length > 4 || (s.length === 4 && !d) ? s.slice(0, 4) + "-" + s.slice(4) : s;
+    if (o !== v) { i.value = o; k += o.length > 4 && k >= 4 ? 1 : 0; i.setSelectionRange(k, k); }
+    pn = s.length;
+  }
+  $("code").addEventListener("beforeinput", function () { var i = $("code"); one = i.selectionStart === i.selectionEnd; });
+  $("code").addEventListener("input", dash);
+  $("code").addEventListener("compositionend", dash);
   if (token) start(); else askCode("");
 })();
 </script>
