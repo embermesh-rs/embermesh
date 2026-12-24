@@ -2017,9 +2017,9 @@ macro_rules! firmware {
             // is left is the main stack, about 45 KB. Checking and saving the heard adverts takes
             // 28 to 30 KB of it, and an interrupt up to 4 KB more, so do not add a heap here: with
             // 16 KiB more the stack was 28.7 KB and overran. `cargo xtask build` fails under
-            // 40 KiB. Of the 64 KiB about 33 KB stay free with BLE up and about 17 KB with the
-            // hotspot up (from the 33 KB and 49 KB in use, measured with a heap of 80 KiB; the
-            // hotspot never runs next to BLE). With `companion-wifi` the role moves to the PSRAM, which frees
+            // 40 KiB. Of the 64 KiB about 31 KB stay free with BLE under load and 8.3 KB during an
+            // upload through the hotspot, which never runs next to BLE (measured on a XIAO ESP32-S3
+            // built this way; the hotspot's buffers are in `net::softap`). With `companion-wifi` the role moves to the PSRAM, which frees
             // the internal RAM for BLE and the WiFi station together: 80 KiB more, as the
             // coexistence trial ran. The T-Deck (`tdeck-ui`) adds none: its role is on the PSRAM,
             // so BLE (32 KiB in use, 34 KiB at the boot peak, measured) is the only user of the
