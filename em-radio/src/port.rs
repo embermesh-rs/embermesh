@@ -10,7 +10,7 @@
 //! State the service publishes is one service step old when read here. The
 //! decisions that need it fresh (the RX-busy gate before a transmit) are
 //! taken again by the service, which reports a refusal as
-//! [`TxOutcome::LbtRefused`].
+//! [`TxOutcome::Gated`].
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicU8, AtomicU32, Ordering};
@@ -25,7 +25,9 @@ use meshcore::consts::MAX_TRANS_UNIT;
 use meshcore::radio::{Radio, RadioStats, RxMeta, TxOutcome, TxStartError};
 
 use crate::cad::{CadConfig, CadState};
+use crate::lbt::LbtCounters;
 use crate::time_on_air_ms;
+use crate::timing::{LBT_CAD_SYMBOLS_MIN, lbt_cad_symbols_for, lbt_slot_ms};
 use crate::types::{CadParams, ModemConfig};
 
 /// `RadioShared::last_rssi_inst` before any sample was taken.
@@ -105,10 +107,12 @@ pub(crate) struct RxFrame {
     pub(crate) meta: RxMeta,
 }
 
-/// The frame handed to the service by `start_send_raw`.
+/// The frame handed to the service by `start_send_raw` or `start_send_raw_no_lbt`.
 pub(crate) struct TxFrame {
     pub(crate) data: [u8; MAX_TRANS_UNIT],
     pub(crate) len: usize,
+    /// Check the channel (CAD) before sending; the receive gate applies either way.
+    pub(crate) lbt: bool,
 }
 
 /// The RX queue and the TX frame, kept apart from [`RadioShared`] so that they live in their own
@@ -133,6 +137,8 @@ impl RadioBufs {
             tx: Mutex::new(RefCell::new(TxFrame {
                 data: [0; MAX_TRANS_UNIT],
                 len: 0,
+                // False keeps every byte zero; each send sets it.
+                lbt: false,
             })),
         }
     }
@@ -299,6 +305,17 @@ pub struct RadioShared {
     pub(crate) cad_status: Mutex<Cs, Cell<CadStatus>>,
     /// Adaptive CAD state; the lock is never held across an `.await`.
     pub(crate) cad: Mutex<Cs, RefCell<CadState>>,
+    /// Requested symbols of the pre-TX CAD (4, 8 or 16); `lbt_cad_symbols_for` caps it per SF.
+    pub(crate) cad_symbols: AtomicU8,
+    /// Wrapping millisecond stamp of the last reception's end; 0 = none (a real 0 reads as 1).
+    /// Written before `rx_end_seq`.
+    pub(crate) rx_end_ms: AtomicU32,
+    /// Receptions ended, good or bad, wrapping.
+    pub(crate) rx_end_seq: AtomicU32,
+    pub(crate) lbt: Mutex<Cs, Cell<LbtCounters>>,
+    /// Until when (wrapping ms) a reception still vouches for the last busy verdict; 0 = not
+    /// armed.
+    pub(crate) lbt_busy_until: AtomicU32,
     /// Interval between noise-floor/probe measurements, ms; 0 = [`NOISE_FLOOR_INTERVAL_MS`].
     pub(crate) measure_interval_ms: AtomicU32,
     /// RX duty cycle wanted (applied at the next RX entry).
@@ -395,6 +412,17 @@ impl RadioShared {
                 errors: 0,
             })),
             cad: Mutex::new(RefCell::new(CadState::new())),
+            cad_symbols: AtomicU8::new(LBT_CAD_SYMBOLS_MIN),
+            rx_end_ms: AtomicU32::new(0),
+            rx_end_seq: AtomicU32::new(0),
+            lbt: Mutex::new(Cell::new(LbtCounters {
+                clear: 0,
+                busy: 0,
+                busy_rx: 0,
+                err: 0,
+                gate: 0,
+            })),
+            lbt_busy_until: AtomicU32::new(0),
             measure_interval_ms: AtomicU32::new(NOISE_FLOOR_INTERVAL_MS),
             dc_wanted: AtomicBool::new(false),
             dc_active: AtomicBool::new(false),
@@ -449,6 +477,41 @@ impl RadioShared {
             .store(rssi.max(NO_RSSI + 1), Ordering::Release);
     }
 
+    /// Updates the listen-before-talk counters.
+    pub(crate) fn count_lbt(&self, f: impl FnOnce(&mut LbtCounters)) {
+        self.lbt.lock(|c| {
+            let mut v = c.get();
+            f(&mut v);
+            c.set(v);
+        });
+    }
+
+    /// A reception ended at `now` (wrapping ms), with a packet or an error.
+    pub(crate) fn note_rx_end(&self, now: u32) {
+        // Counted once per busy verdict, and only within its window.
+        let until = self.lbt_busy_until.load(Ordering::Acquire);
+        if until != 0
+            && self
+                .lbt_busy_until
+                .compare_exchange(until, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            && not_after(now, until)
+        {
+            self.count_lbt(|c| c.busy_rx = c.busy_rx.wrapping_add(1));
+        }
+        // Time before sequence: a reader that sees the new sequence sees its time.
+        self.rx_end_ms.store(now.max(1), Ordering::Release);
+        self.rx_end_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The channel check found the channel busy: a reception ending within `window_ms` of `now`
+    /// confirms it.
+    pub(crate) fn note_lbt_busy(&self, now: u32, window_ms: u32) {
+        self.count_lbt(|c| c.busy = c.busy.wrapping_add(1));
+        self.lbt_busy_until
+            .store(now.wrapping_add(window_ms).max(1), Ordering::Release);
+    }
+
     pub(crate) fn request(&self, r: Request) {
         self.requests.fetch_or(r.bits(), Ordering::AcqRel);
         self.wake.signal(());
@@ -460,6 +523,13 @@ impl RadioShared {
 
     pub(crate) fn modem(&self) -> Option<ModemConfig> {
         self.modem.lock(Cell::get)
+    }
+
+    /// Width of a listen-before-talk slot for the modem in force; 0 before one is configured.
+    fn lbt_slot_ms(&self) -> u32 {
+        self.modem().map_or(0, |cfg| {
+            lbt_slot_ms(cfg.sf, cfg.bw_hz, self.cad_symbols.load(Ordering::Relaxed))
+        })
     }
 
     /// Whether a configuration was asked for that is not the one applied: refused, or not taken
@@ -531,6 +601,41 @@ impl RadioPort {
         }
     }
 
+    /// Hands `frame` to the service; `lbt`: with the channel check.
+    fn start_send(&mut self, frame: &[u8], lbt: bool) -> Result<(), TxStartError> {
+        let s = self.shared;
+        if frame.len() > MAX_TRANS_UNIT {
+            return Err(TxStartError::TooLong);
+        }
+        // The single choke point of every transmission (adverts, floods, repeats, replies, KISS
+        // data): a closed gate drops the frame. It is counted, never queued for later.
+        if !s.tx_open.load(Ordering::Acquire) || s.cfg_refused.load(Ordering::Acquire) {
+            s.tx_blocked.fetch_add(1, Ordering::Relaxed);
+            return Err(TxStartError::Blocked);
+        }
+        if !s.ready.load(Ordering::Acquire) {
+            s.count_lbt(|c| c.gate = c.gate.wrapping_add(1));
+            return Err(TxStartError::NotReady);
+        }
+        if s.tx_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            s.count_lbt(|c| c.gate = c.gate.wrapping_add(1));
+            return Err(TxStartError::Busy);
+        }
+        // An uncollected outcome belongs to the previous frame.
+        s.outcome.lock(|o| o.set(None));
+        s.bufs.tx.lock(|t| {
+            let mut t = t.borrow_mut();
+            t.data[..frame.len()].copy_from_slice(frame);
+            t.len = frame.len();
+            t.lbt = lbt;
+        });
+        s.request(Request::TX);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn shared_requests_for_test(&self) -> Request {
         Request::from_bits_truncate(self.shared.requests.load(Ordering::Acquire))
@@ -553,6 +658,11 @@ impl RadioPort {
 fn until(now: u32, deadline: u32) -> u32 {
     let d = deadline.wrapping_sub(now);
     if d > u32::MAX / 2 { 0 } else { d }
+}
+
+/// Whether `now` is at or before `deadline` on a wrapping millisecond clock.
+fn not_after(now: u32, deadline: u32) -> bool {
+    deadline.wrapping_sub(now) <= u32::MAX / 2
 }
 
 impl Radio for RadioPort {
@@ -599,34 +709,25 @@ impl Radio for RadioPort {
     }
 
     fn start_send_raw(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
-        let s = self.shared;
-        if frame.len() > MAX_TRANS_UNIT {
-            return Err(TxStartError::TooLong);
-        }
-        // The single choke point of every transmission (adverts, floods, repeats, replies, KISS
-        // data): a closed gate drops the frame. It is counted, never queued for later.
-        if !s.tx_open.load(Ordering::Acquire) || s.cfg_refused.load(Ordering::Acquire) {
-            s.tx_blocked.fetch_add(1, Ordering::Relaxed);
-            return Err(TxStartError::Blocked);
-        }
-        if !s.ready.load(Ordering::Acquire) {
-            return Err(TxStartError::NotReady);
-        }
-        if s.tx_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(TxStartError::Busy);
-        }
-        // An uncollected outcome belongs to the previous frame.
-        s.outcome.lock(|o| o.set(None));
-        s.bufs.tx.lock(|t| {
-            let mut t = t.borrow_mut();
-            t.data[..frame.len()].copy_from_slice(frame);
-            t.len = frame.len();
-        });
-        s.request(Request::TX);
-        Ok(())
+        self.start_send(frame, true)
+    }
+
+    /// As [`start_send_raw`](Radio::start_send_raw) without the CAD. The transmit gate and the
+    /// receive gate still apply.
+    fn start_send_raw_no_lbt(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
+        self.start_send(frame, false)
+    }
+
+    fn lbt_slot_ms(&self) -> u32 {
+        self.shared.lbt_slot_ms()
+    }
+
+    fn rx_end_seq(&self) -> u32 {
+        self.shared.rx_end_seq.load(Ordering::Acquire)
+    }
+
+    fn last_rx_end_ms(&self) -> u32 {
+        self.shared.rx_end_ms.load(Ordering::Acquire)
     }
 
     fn take_send_outcome(&mut self) -> Option<TxOutcome> {
@@ -895,6 +996,55 @@ impl RadioControl {
     /// LBT/CAD counters and the parameters last used.
     pub fn cad_status(&self) -> CadStatus {
         self.shared.cad_status.lock(Cell::get)
+    }
+
+    /// Listen-before-talk outcome counters since boot or the last
+    /// [`reset_lbt_counters`](Self::reset_lbt_counters); print them with
+    /// [`format_lbt_counters`](crate::format_lbt_counters).
+    pub fn lbt_counters(&self) -> LbtCounters {
+        self.shared.lbt.lock(Cell::get)
+    }
+
+    /// Clears the listen-before-talk counters.
+    pub fn reset_lbt_counters(&self) {
+        // Together, so that a busy verdict of the radio task cannot come in between: it would lose
+        // its count but keep its window, and the next reception would confirm nothing.
+        self.shared.lbt.lock(|c| {
+            self.shared.lbt_busy_until.store(0, Ordering::Release);
+            c.set(LbtCounters::default());
+        });
+    }
+
+    /// Width of one listen-before-talk slot in ms: one CAD plus the turnaround to transmit; 0
+    /// before a modem is configured.
+    pub fn lbt_slot_ms(&self) -> u32 {
+        self.shared.lbt_slot_ms()
+    }
+
+    /// Symbols of the pre-TX CAD at the current SF; 0 without CAD (or not configured yet).
+    pub fn lbt_cad_symbols(&self) -> u8 {
+        if self.cad_offset_base().1 == 0 {
+            return 0;
+        }
+        let want = self.shared.cad_symbols.load(Ordering::Relaxed);
+        self.shared
+            .modem()
+            .map_or(0, |cfg| lbt_cad_symbols_for(want, cfg.sf))
+    }
+
+    /// Requests a pre-TX CAD of `n` symbols (4, 8 or 16; capped per SF), until a reboot. `false`,
+    /// with nothing changed, for another count or without CAD. The service reconfigures the radio
+    /// and the CAD probe statistics start afresh. For bench use.
+    pub fn set_lbt_cad_symbols(&self, n: u8) -> bool {
+        if !matches!(n, 4 | 8 | 16) || self.cad_offset_base().1 == 0 {
+            return false;
+        }
+        self.shared.cad_symbols.store(n, Ordering::Relaxed);
+        self.cad_reset_stats();
+        // A recovery is a full reconfigure on the service's own configuration, so it cannot undo
+        // a modem change that is still pending or being applied.
+        self.shared.request(Request::RECOVER);
+        true
     }
 
     /// Applies the CAD prefs synchronously; returns `(offset, base)` for the prefs read-back
@@ -1344,5 +1494,70 @@ mod tests {
         c.set_cad_params(Some(cp));
         assert_eq!(p.shared.cad_override.lock(Cell::get), Some(cp));
         assert_eq!(c.cad_status(), CadStatus::default());
+    }
+
+    #[test]
+    fn a_send_carries_its_lbt_choice_and_both_pass_the_tx_gate() {
+        let mut p = port(Some(cfg(8)));
+        p.shared.ready.store(true, Ordering::Release);
+        let handed = |p: &RadioPort| p.shared.bufs.tx.lock(|t| t.borrow().lbt);
+        assert_eq!(p.start_send_raw(&[1]), Ok(()));
+        assert!(handed(&p));
+        assert_eq!(p.start_send_raw_no_lbt(&[1]), Err(TxStartError::Busy));
+        assert!(handed(&p), "a refused send changes nothing");
+        assert_eq!(p.control().lbt_counters().gate, 1);
+        p.shared.tx_active.store(false, Ordering::Release);
+        assert_eq!(p.start_send_raw_no_lbt(&[1]), Ok(()));
+        assert!(!handed(&p));
+        p.shared.tx_active.store(false, Ordering::Release);
+        p.control().set_tx_open(false);
+        assert_eq!(p.start_send_raw_no_lbt(&[1]), Err(TxStartError::Blocked));
+        assert_eq!(
+            p.start_send_raw_no_lbt(&[0; MAX_TRANS_UNIT + 1]),
+            Err(TxStartError::TooLong)
+        );
+        assert_eq!(p.control().lbt_counters().gate, 1);
+    }
+
+    #[test]
+    fn busy_window_survives_the_clock_wrap() {
+        let p = port(Some(cfg(8)));
+        let s = p.shared;
+        let busy_rx = || p.control().lbt_counters().busy_rx;
+        // Armed just before the wrap, received just after it, inside the window.
+        s.note_lbt_busy(u32::MAX - 10, 100);
+        s.note_rx_end(50);
+        assert_eq!(busy_rx(), 1);
+        // The last millisecond of the window counts, the next does not.
+        s.note_lbt_busy(u32::MAX - 10, 100);
+        s.note_rx_end(89);
+        assert_eq!(busy_rx(), 2);
+        s.note_lbt_busy(u32::MAX - 10, 100);
+        s.note_rx_end(90);
+        assert_eq!(busy_rx(), 2);
+        // An expired window is disarmed, not left for a later wrap.
+        assert_eq!(s.lbt_busy_until.load(Ordering::Acquire), 0);
+        // A deadline that lands on 0 stays armed.
+        s.note_lbt_busy(u32::MAX - 99, 100);
+        assert_eq!(s.lbt_busy_until.load(Ordering::Acquire), 1);
+        // A reset disarms.
+        p.control().reset_lbt_counters();
+        s.note_rx_end(0);
+        assert_eq!(p.control().lbt_counters(), LbtCounters::default());
+        assert_eq!((p.last_rx_end_ms(), p.rx_end_seq()), (1, 4));
+        // The sequence wraps.
+        s.rx_end_seq.store(u32::MAX, Ordering::Release);
+        s.note_rx_end(7);
+        assert_eq!((p.last_rx_end_ms(), p.rx_end_seq()), (7, 0));
+    }
+
+    #[test]
+    fn slot_and_symbols_without_a_modem() {
+        let p = port(None);
+        assert_eq!(p.lbt_slot_ms(), 0);
+        assert_eq!(p.control().lbt_cad_symbols(), 0);
+        assert!(!p.control().set_lbt_cad_symbols(4));
+        assert_eq!(p.shared.take_requests(), Request::empty());
+        assert_eq!(port(Some(cfg(8))).lbt_slot_ms(), 20);
     }
 }

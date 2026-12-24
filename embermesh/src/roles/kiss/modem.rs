@@ -1086,8 +1086,8 @@ impl Core {
                         io.radio.on_send_finished();
                         self.set_tx_done_pending(0x00);
                     }
-                    Some(TxOutcome::LbtRefused) => {
-                        // Listen-before-talk refused after the start: nothing went out.
+                    Some(TxOutcome::LbtRefused | TxOutcome::Gated) => {
+                        // The radio refused after the start: nothing went out.
                         io.radio.on_send_finished();
                         self.tx_refused(io);
                     }

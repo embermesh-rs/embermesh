@@ -112,7 +112,7 @@ impl<R: Radio> SensorRole<R> {
     pub const fn blank(radio: R) -> Self {
         Self {
             mesh: Mesh::blank(radio),
-            zc: ZcPolicy::blank(SensorMesh::blank()),
+            zc: ZcPolicy::new(SensorMesh::blank()),
             console: CliConsole::new(),
             wake: Wake::Now,
             last_ms: 0,
@@ -182,7 +182,6 @@ impl<R: Radio> SensorRole<R> {
     }
 
     fn poll(&mut self, sys: &mut Sys<'_>) {
-        self.zc.inner_mut().flood_factor = self.zc.contention().flood_delay_factor();
         self.wake = self.mesh.poll(&mut self.zc, &mut sys.env);
     }
 
@@ -507,9 +506,6 @@ impl<R: Radio, S: Storage> BootInPlace<S> for SensorRole<R> {
         sys.radio.set_rx_boosted_gain(handler.prefs.rx_boost != 0);
         boot_radio_policy(&mut handler.prefs, RoleKind::Sensor, &mut *sys.radio);
 
-        let bm = handler.prefs.backoff_multiplier;
-        self.zc.contention_mut().init_defaults();
-        self.zc.contention_mut().set_backoff_multiplier(bm);
         self.publish_tx_gate(sys);
         self.mesh.start(id, now);
         self.wake = Wake::Now;

@@ -6,6 +6,8 @@
 //! moves the operating offset. Radio-side only: it backs the `interference_threshold` /
 //! LBT path, not a `MeshHandler` hook.
 
+use crate::timing::LBT_CAD_SYMBOLS_MIN;
+
 /// Most sensitive probe level.
 pub const CAD_LEVEL_MIN: i8 = -8;
 /// Least sensitive probe level.
@@ -493,6 +495,9 @@ pub struct CadState {
     /// The chip can run a CAD_RX calibration probe (ZephCore `hwCadRxTimeoutMs() != 0`).
     /// The service sets it from the chip; false prints ` probe:n/a`.
     pub probe_supported: bool,
+    /// Symbols of the pre-TX CAD at the current SF, which `ctl`'s base peak and statistics belong
+    /// to. Set by the service with the base.
+    pub symbols: u8,
 }
 
 impl CadState {
@@ -524,6 +529,7 @@ impl CadState {
                 dc_blocked: 0,
             },
             probe_supported: false,
+            symbols: LBT_CAD_SYMBOLS_MIN,
         }
     }
 }
@@ -591,8 +597,9 @@ fn write_cad_status(s: &CadState, w: &mut Trunc<'_>, cap: usize) -> core::fmt::R
     };
     write!(
         w,
-        "a:{mode} o:{eff_off} pk:{}(b{base}/4s) sp:{}.{}/{degen_pct}%",
+        "a:{mode} o:{eff_off} pk:{}(b{base}/{}s) sp:{}.{}/{degen_pct}%",
         i32::from(base) + eff_off,
+        s.symbols,
         spread_mean10 / 10,
         spread_mean10 % 10,
     )?;

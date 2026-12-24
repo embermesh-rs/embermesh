@@ -1,6 +1,7 @@
 //! Conformance against ZephCore's real C++: `get cad.stats` formatter (differential, random and
 //! directed scripts through the real `CadController.cpp` + the extracted `formatCadStatus` text) and the
-//! RX duty-cycle window math (extracted `startReceive` arithmetic, swept). Host g++ only; nothing is
+//! RX duty-cycle window math (extracted `startReceive` arithmetic, swept), and the listen-before-talk
+//! slot width, CAD length and `get lbt.stats` radio text (extracted, swept). Host g++ only; nothing is
 //! installed and the ZephCore tree is read-only. Source of the expected bytes: ZephCore C++ (independent).
 #![allow(missing_docs)]
 
@@ -11,7 +12,8 @@ use std::process::{Command, Stdio};
 
 use em_radio::ModemConfig;
 use em_radio::cad::{CadState, PendingOutcome, format_cad_status};
-use em_radio::timing::dc_window;
+use em_radio::lbt::{LbtCounters, format_lbt_counters};
+use em_radio::timing::{dc_window, lbt_cad_symbols_for, lbt_slot_ms};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -132,6 +134,7 @@ fn apply(s: &mut CadState, line: &str) -> Option<String> {
             h.pmax = a[2] as u8;
         }
         "cadrx" => s.probe_supported = a[0] != 0,
+        "sym" => s.symbols = a[0] as u8,
         "cfg" => s
             .ctl
             .configure(a[0] != 0, a[1] as i8, a[2] as u8, a[3] as u8),
@@ -188,8 +191,7 @@ fn apply(s: &mut CadState, line: &str) -> Option<String> {
 /// burst counters, `/c<confirm re-reads>/l<below thermal floor>`, and per level the probes that saw
 /// a preamble but decoded nothing (`<n>u`, CAD outcome 3). EmberMesh keeps none of them. The oracle
 /// holds the counters at 0 and the scripts never send outcome 3, so this adds exactly `/c0/l0` to
-/// the burst group and ` 0u` before each level's percentage; nothing else may differ. The CAD
-/// symbol count (`b<base>/4s`, set by `lbt.cad` in 1.18.3) matches because the oracle is held at 4.
+/// the burst group and ` 0u` before each level's percentage; nothing else may differ.
 fn as_zc_1_18_3(full: &str, cap: usize) -> String {
     let mut lines = full.split('\n');
     let first = lines.next().expect("one line");
@@ -271,11 +273,12 @@ fn cad_status_directed_states_match_cpp() {
     ] {
         for cadrx in [0, 1] {
             for auto in [0, 1] {
-                for off in [-8, -7, -4, 0, 3, 11, 12] {
+                for off in [-8i32, -7, -4, 0, 3, 11, 12] {
                     let _ = writeln!(
                         sc,
-                        "hw {base} {pmin} {pmax}\ncadrx {}\ncfg {auto} {off} 15 {base}",
-                        cadrx * 500
+                        "hw {base} {pmin} {pmax}\ncadrx {}\nsym {}\ncfg {auto} {off} 15 {base}",
+                        cadrx * 500,
+                        [4, 8, 16][off.unsigned_abs() as usize % 3]
                     );
                     let _ = writeln!(sc, "burst 7 23 3 100 4 1 2");
                     for c in caps {
@@ -452,4 +455,100 @@ fn dc_window_matches_cpp_start_receive_sweep() {
     }
     assert_eq!(out.lines().count(), cases.len());
     assert!(some > 1000);
+}
+
+/// Bandwidths as the settings give them (kHz) and as the chip runs them (Hz).
+const BANDWIDTHS: [(&str, u32); 14] = [
+    ("7.8", 7_812),
+    ("10.4", 10_417),
+    ("15.6", 15_625),
+    ("20.8", 20_833),
+    ("31.25", 31_250),
+    ("41.7", 41_667),
+    ("62.5", 62_500),
+    ("125", 125_000),
+    ("203", 203_000),
+    ("250", 250_000),
+    ("406", 406_000),
+    ("500", 500_000),
+    ("812", 812_000),
+    ("1000", 1_000_000),
+];
+
+/// ZephCore's own `lbtCadSymbolsFor`, `getLbtSlotMs`, `getLbtCadSymbols` and `formatLbtCounters`
+/// against the Rust ones: every SF (and two outside the range), every bandwidth and every CAD
+/// length, with and without CAD, over counters that round, are zero and overflow.
+#[test]
+fn lbt_slot_symbols_and_counters_match_cpp() {
+    let src =
+        std::fs::read_to_string(zc().join("adapters/radio/LoRaRadio.cpp")).expect("ZephCore tree");
+    let turnaround = src
+        .lines()
+        .find(|l| l.starts_with("#define LBT_TURNAROUND_US"))
+        .expect("LBT_TURNAROUND_US");
+    let mut inc = format!("{turnaround}\n");
+    for f in [
+        "static uint16_t preambleLengthForSF",
+        "static uint8_t lbtCadSymbolsFor",
+        "uint16_t LoRaRadio::getActiveBandwidthKHzX10",
+        "uint32_t LoRaRadio::getLbtSlotMs",
+        "uint8_t LoRaRadio::getLbtCadSymbols",
+        "int LoRaRadio::formatLbtCounters",
+    ] {
+        inc.push_str(&extract(&src, f).replace("LoRaRadio::", "R::"));
+        inc.push('\n');
+    }
+    let exe = build("lbt_harness", &[("lbt_extract.inc", inc)]);
+
+    let mut r = Lcg(0x1B7_5107);
+    let mut input = String::new();
+    let mut want = Vec::new();
+    for sf in 4u8..=13 {
+        for (khz, bw_hz) in BANDWIDTHS {
+            for sym in [4u8, 8, 16] {
+                for has_cad in [true, false] {
+                    let small = |r: &mut Lcg| r.n(200) as u32;
+                    let any = |r: &mut Lcg| r.n(1 << 31) as u32 * 2 + 1;
+                    for c in [
+                        LbtCounters::default(),
+                        LbtCounters {
+                            clear: small(&mut r),
+                            busy: small(&mut r),
+                            busy_rx: small(&mut r),
+                            err: small(&mut r),
+                            gate: small(&mut r),
+                        },
+                        LbtCounters {
+                            clear: any(&mut r),
+                            busy: any(&mut r),
+                            busy_rx: any(&mut r),
+                            err: any(&mut r),
+                            gate: any(&mut r),
+                        },
+                    ] {
+                        let _ = writeln!(
+                            input,
+                            "{sf} {khz} {sym} {} {} {} {} {} {}",
+                            u8::from(has_cad),
+                            c.clear,
+                            c.busy,
+                            c.busy_rx,
+                            c.err,
+                            c.gate
+                        );
+                        let slot = lbt_slot_ms(sf, bw_hz, sym);
+                        let used = lbt_cad_symbols_for(sym, sf);
+                        let mut line = format!("{slot} {} |", if has_cad { used } else { 0 });
+                        format_lbt_counters(&c, has_cad, slot, used, &mut line).unwrap();
+                        want.push((format!("sf{sf} bw{khz} sym{sym}"), line));
+                    }
+                }
+            }
+        }
+    }
+    let out = run(&exe, &input);
+    assert_eq!(out.lines().count(), want.len());
+    for (got, (case, exp)) in out.lines().zip(&want) {
+        assert_eq!(exp, got, "{case}");
+    }
 }

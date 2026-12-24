@@ -26,8 +26,8 @@ use embedded_hal_async::spi::{Operation, SpiDevice};
 use crate::chip::LoRaChip;
 use crate::timing::{cad_timeout_ms, ldro_enabled, ms_to_steps24, tx_timeout_ms};
 use crate::types::{
-    CadParams, CadProbe, ChipCaps, ChipInfo, DcWindow, Irq, LoraChipKind, LoraHwCaps, ModemConfig,
-    PaMode, RxMeta, RxRead,
+    CadParams, CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, Irq, LoraChipKind, LoraHwCaps,
+    ModemConfig, PaMode, RxMeta, RxRead,
 };
 use regs::*;
 pub use tables::{
@@ -402,6 +402,14 @@ where
             .map_err(Error::Spi)
     }
 
+    /// Several commands in order. One await for all of them: each await of its own costs flash.
+    async fn commands(&mut self, list: &[(u8, &[u8])]) -> Res<(), SPI::Error> {
+        for (op, args) in list {
+            self.command(*op, args).await?;
+        }
+        Ok(())
+    }
+
     /// Opcode, NOP (status byte), then `out`.
     async fn read_command(&mut self, op: u8, out: &mut [u8]) -> Res<(), SPI::Error> {
         self.wait_busy().await?;
@@ -655,10 +663,13 @@ where
     /// read as a parked chip, a leftover HEADER_VALID keeps DIO1 high), then StopTimerOnPreamble
     /// and SetRxDutyCycle again.
     async fn dc_rearm(&mut self, args: [u8; 6]) -> Res<(), SPI::Error> {
-        self.clear_irq_raw(IRQ_ALL).await?;
         self.reset_irq_state();
-        self.command(SET_STOP_RX_TIMER_ON_PREAMBLE, &[0x01]).await?;
-        self.command(SET_RX_DUTY_CYCLE, &args).await?;
+        self.commands(&[
+            (CLEAR_IRQ_STATUS, &IRQ_ALL.to_be_bytes()),
+            (SET_STOP_RX_TIMER_ON_PREAMBLE, &[0x01]),
+            (SET_RX_DUTY_CYCLE, &args),
+        ])
+        .await?;
         self.mode = Mode::Rx;
         Ok(())
     }
@@ -827,17 +838,26 @@ where
         self.sensi_adjust = cal.sensi_adjust;
         self.update_register(REG_AGC_RSSI_MEAS_CAL_H, 0x1F, cal.rssi_meas_cal_h & 0x1F)
             .await?;
-        self.write_register(REG_AGC_RSSI_MEAS_CAL_L, cal.rssi_meas_cal_l)
-            .await?;
-        self.write_register(REG_AGC_GFORST_POWTHR, cal.gforst_powthr)
-            .await?;
+        let [l_hi, l_lo] = REG_AGC_RSSI_MEAS_CAL_L.to_be_bytes();
+        let [g_hi, g_lo] = REG_AGC_GFORST_POWTHR.to_be_bytes();
+        self.commands(&[
+            (WRITE_REGISTER, &[l_hi, l_lo, cal.rssi_meas_cal_l]),
+            (WRITE_REGISTER, &[g_hi, g_lo, cal.gforst_powthr]),
+        ])
+        .await?;
         self.write_registers(REG_AGC_GAIN_TUNE_1_2, &cal.gain_tune)
             .await
     }
 
-    async fn write_rx_gain(&mut self) -> Res<(), SPI::Error> {
+    /// The WriteRegister arguments that set the RX gain.
+    fn rx_gain_args(&self) -> [u8; 3] {
+        let [hi, lo] = REG_RX_GAIN.to_be_bytes();
         let v = tables::rx_gain_byte(self.sensi_adjust, self.rx_boosted);
-        self.write_register(REG_RX_GAIN, v).await
+        [hi, lo, v]
+    }
+
+    async fn write_rx_gain(&mut self) -> Res<(), SPI::Error> {
+        self.command(WRITE_REGISTER, &self.rx_gain_args()).await
     }
 
     /// DS §15.1: modulation quality workaround, bit 2 of 0x0889 clear at
@@ -851,20 +871,43 @@ where
         .await
     }
 
-    async fn apply_pa(&mut self, kind: LoraChipKind, dbm: i8) -> Res<(), SPI::Error> {
+    /// Programs the PA for `dbm`; with `hold` SetTxParams asks for the chip's lowest power
+    /// instead. Returns the power byte SetTxParams needs for `dbm` with this PA configuration,
+    /// which is not the requested dBm.
+    async fn apply_pa(&mut self, kind: LoraChipKind, dbm: i8, hold: bool) -> Res<i8, SPI::Error> {
         let (mode, max_dbm) = self
             .hw
             .map_or((PaMode::Table, i8::MAX), |h| (h.pa_mode, h.max_power_dbm));
         let pa = tables::pa_setting_for(kind, dbm, mode, max_dbm);
-        self.command(
-            SET_PA_CONFIG,
-            &[pa.duty_cycle, pa.hp_max, pa.device_sel, PA_LUT],
-        )
+        let (power, ramp) = if hold {
+            (tables::power_range(kind).0, RAMP_40_US)
+        } else {
+            (pa.power, RAMP_800_US)
+        };
+        let [ocp_hi, ocp_lo] = REG_OCP.to_be_bytes();
+        self.commands(&[
+            (
+                SET_PA_CONFIG,
+                &[pa.duty_cycle, pa.hp_max, pa.device_sel, PA_LUT],
+            ),
+            // SetPaConfig does not update OCP; the HP PA needs 140 mA.
+            (WRITE_REGISTER, &[ocp_hi, ocp_lo, pa.ocp]),
+            (SET_TX_PARAMS, &[power.to_be_bytes()[0], ramp]),
+        ])
         .await?;
-        // SetPaConfig does not update OCP; the HP PA needs 140 mA.
-        self.write_register(REG_OCP, pa.ocp).await?;
-        self.command(SET_TX_PARAMS, &[pa.power.to_be_bytes()[0], RAMP_800_US])
-            .await
+        Ok(pa.power)
+    }
+
+    /// Packet parameters for RX, from standby. Also when a full-length frame left the length
+    /// right but the chip may still be transmitting it.
+    async fn rx_packet_params(&mut self, preamble: u16) -> Res<(), SPI::Error> {
+        if self.packet_len == Some(0xFF) && self.mode != Mode::Tx {
+            return Ok(());
+        }
+        if self.mode != Mode::Standby {
+            self.standby_rc().await?;
+        }
+        self.set_packet_params(preamble, 0xFF).await
     }
 
     async fn set_packet_params(&mut self, preamble: u16, len: u8) -> Res<(), SPI::Error> {
@@ -887,8 +930,10 @@ where
     TXEN: OutputPin,
     D: DelayNs,
 {
-    /// One CAD: `true` when activity was detected. The chip is left in standby either way.
-    async fn cad_run(&mut self, p: &CadParams) -> Res<bool, SPI::Error> {
+    /// One CAD: `true` when activity was detected. With `CAD_ONLY` the chip is left in standby
+    /// either way; with `CAD_LBT` it is transmitting when nothing was detected, and the RF path
+    /// is still the receive one.
+    async fn cad_run(&mut self, p: &CadParams, exit: u8) -> Res<bool, SPI::Error> {
         let (_, cfg) = self.ensure_configured()?;
         self.dc_wake(true).await?;
         let Some(symbols) = tables::cad_symbols_code(p.symbols) else {
@@ -896,15 +941,19 @@ where
         };
         let timeout = cad_timeout_ms(cfg.sf, cfg.bw_hz, p.symbols);
         self.standby_rc().await?;
-        self.command(
-            SET_CAD_PARAMS,
-            &[symbols, p.det_peak, p.det_min, CAD_ONLY, 0, 0, 0],
-        )
+        self.commands(&[
+            (
+                SET_CAD_PARAMS,
+                &[symbols, p.det_peak, p.det_min, exit, 0, 0, 0],
+            ),
+            (CLEAR_IRQ_STATUS, &IRQ_ALL.to_be_bytes()),
+        ])
         .await?;
-        self.clear_irq_raw(IRQ_ALL).await?;
         self.set_rf_path(RfPath::Rx)?;
         self.command(SET_CAD, &[]).await?;
-        self.mode = Mode::Cad;
+        // From here on `CAD_LBT` may be transmitting. As `Tx`, `take_irq` leaves the RF path
+        // alone at CAD_DONE and a later RX entry does not take the chip for idle.
+        self.mode = if exit == CAD_LBT { Mode::Tx } else { Mode::Cad };
 
         // IRQs were cleared before SetCad, so the one DIO1 edge must be
         // CAD_DONE; anything else is an error, not a reason to wait again.
@@ -925,7 +974,21 @@ where
         Err(irq.map_or(Error::CadTimeout, Error::CadNotDone))
     }
 
-    async fn start_tx_inner(&mut self, data: &[u8]) -> Res<(), SPI::Error> {
+    /// Transmit `data`, after a CAD when `cad` is given. `false`: the CAD found activity,
+    /// nothing was sent and the chip is in STDBY_RC. One function for both, as a second one
+    /// would double the state machine in flash.
+    ///
+    /// `CAD_ONLY` ends in STDBY_RC, which switches a DIO3-supplied TCXO off, so a SetTx after it
+    /// waits the board's whole start-up time while the verdict ages. `CAD_LBT` goes from a clear
+    /// CAD to TX with the oscillator running. The chip starts that TX before the MCU can move a
+    /// board's RX/TX enable or FEM lines, so it runs at the chip's lowest power and only holds
+    /// the oscillator: it is stopped into STDBY_XOSC, the RF path and the real power are set,
+    /// and an explicit SetTx sends the frame from its start.
+    ///
+    /// That SetTx also re-programs the chip's timeout, which a CAD exit does not after
+    /// SetRxDutyCycle, and sends the frame (after the start-up time) if the chip stayed in
+    /// standby.
+    async fn tx_inner(&mut self, cad: Option<&CadParams>, data: &[u8]) -> Res<bool, SPI::Error> {
         let (info, cfg) = self.ensure_configured()?;
         self.dc_wake(true).await?;
         let len = match u8::try_from(data.len()) {
@@ -945,20 +1008,39 @@ where
             .map_err(Error::Spi)?;
         // Re-assert PA, OCP and power: the chip keeps them in retention RAM,
         // which a disturbed bus can corrupt silently.
-        self.apply_pa(info.kind, cfg.tx_power_dbm).await?;
+        let power = self
+            .apply_pa(info.kind, cfg.tx_power_dbm, cad.is_some())
+            .await?;
         if info.kind != LoraChipKind::Sx1261 {
             // DS §15.2: TX clamp workaround for the high-power PA.
             self.update_register(REG_TX_CLAMP_CFG, 0, 0x1E).await?;
         }
         self.apply_tx_modulation_workaround(cfg.bw_hz).await?;
-        self.clear_irq_raw(IRQ_ALL).await?;
-        self.reset_irq_state();
+        if let Some(p) = cad {
+            let busy = self.cad_run(p, CAD_LBT).await?;
+            // Clear: end the low-power start before any RF line moves, with the oscillator kept.
+            // Busy: the chip is in STDBY_RC by itself; this makes sure of it.
+            let standby = if busy { STANDBY_RC } else { STANDBY_XOSC };
+            self.command(SET_STANDBY, &[standby]).await?;
+            if busy {
+                self.mode = Mode::Standby;
+                self.set_rf_path(RfPath::Off)?;
+                return Ok(false);
+            }
+        }
         self.set_rf_path(RfPath::Tx)?;
+        self.reset_irq_state();
         let steps = ms_to_steps24(tx_timeout_ms(&cfg, data.len()));
         let [_, t2, t1, t0] = steps.to_be_bytes();
-        self.command(SET_TX, &[t2, t1, t0]).await?;
+        let tail: [(u8, &[u8]); 3] = [
+            (SET_TX_PARAMS, &[power.to_be_bytes()[0], RAMP_800_US]),
+            (CLEAR_IRQ_STATUS, &IRQ_ALL.to_be_bytes()),
+            (SET_TX, &[t2, t1, t0]),
+        ];
+        // Without a CAD the power is already set.
+        self.commands(&tail[usize::from(cad.is_none())..]).await?;
         self.mode = Mode::Tx;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -973,6 +1055,8 @@ where
     D: DelayNs,
 {
     type Error = Error<SPI::Error>;
+
+    const HOST_LBT: bool = false;
 
     fn is_config_refused(e: &Self::Error) -> bool {
         matches!(e, Error::InvalidConfig(_))
@@ -1040,29 +1124,36 @@ where
         if let Some((code, steps)) = tcxo {
             // XOSC_START_ERR is set at POR on TCXO boards: clear, enable the
             // TCXO, recalibrate everything against it, then check.
-            self.command(CLEAR_DEVICE_ERRORS, &[0x00, 0x00]).await?;
             let [_, s2, s1, s0] = steps.to_be_bytes();
-            self.command(SET_DIO3_AS_TCXO_CTRL, &[code, s2, s1, s0])
-                .await?;
+            self.commands(&[
+                (CLEAR_DEVICE_ERRORS, &[0x00, 0x00]),
+                (SET_DIO3_AS_TCXO_CTRL, &[code, s2, s1, s0]),
+            ])
+            .await?;
             self.calibrate_all().await?;
             let errors = self.device_errors().await?;
             if errors & ERR_XOSC_START != 0 {
                 return Err(Error::OscillatorFailed(errors));
             }
         }
-        self.command(SET_BUFFER_BASE_ADDRESS, &[0x00, 0x00]).await?;
-        self.command(SET_PACKET_TYPE, &[PACKET_TYPE_LORA]).await?;
+        self.commands(&[
+            (SET_BUFFER_BASE_ADDRESS, &[0x00, 0x00]),
+            (SET_PACKET_TYPE, &[PACKET_TYPE_LORA]),
+        ])
+        .await?;
         if hw.dio2_rf_switch {
             self.command(SET_DIO2_AS_RF_SWITCH_CTRL, &[0x01]).await?;
         }
-        self.command(SET_RX_TX_FALLBACK_MODE, &[FALLBACK_FS])
-            .await?;
         let [m_hi, m_lo] = IRQ_MASK.to_be_bytes();
         let [d_hi, d_lo] = DIO1_MASK.to_be_bytes();
-        self.command(SET_DIO_IRQ_PARAMS, &[m_hi, m_lo, d_hi, d_lo, 0, 0, 0, 0])
-            .await?;
-        self.write_register(REG_OCP, tables::pa_setting(info.kind, 0).ocp)
-            .await?;
+        let [ocp_hi, ocp_lo] = REG_OCP.to_be_bytes();
+        let ocp = tables::pa_setting(info.kind, 0).ocp;
+        self.commands(&[
+            (SET_RX_TX_FALLBACK_MODE, &[FALLBACK_FS]),
+            (SET_DIO_IRQ_PARAMS, &[m_hi, m_lo, d_hi, d_lo, 0, 0, 0, 0]),
+            (WRITE_REGISTER, &[ocp_hi, ocp_lo, ocp]),
+        ])
+        .await?;
         self.install_retention_list().await?;
         self.clear_irq_raw(IRQ_ALL).await?;
         self.set_rf_path(RfPath::Off)?;
@@ -1117,7 +1208,7 @@ where
         self.set_packet_params(cfg.preamble_len, 0xFF).await?;
         // DS §15.4: with standard IQ, bit 2 of 0x0736 must be set.
         self.update_register(REG_IQ_POLARITY, 0, 0x04).await?;
-        self.apply_pa(info.kind, cfg.tx_power_dbm).await?;
+        self.apply_pa(info.kind, cfg.tx_power_dbm, false).await?;
         self.write_rx_gain().await?;
         self.apply_rx_strong_signal_fix().await?;
         self.cfg = Some(*cfg);
@@ -1127,21 +1218,19 @@ where
     async fn start_rx_continuous(&mut self) -> Result<(), Self::Error> {
         let (_, cfg) = self.ensure_configured()?;
         self.dc_wake(true).await?;
-        if self.packet_len != Some(0xFF) {
-            if self.mode != Mode::Standby {
-                self.standby_rc().await?;
-            }
-            self.set_packet_params(cfg.preamble_len, 0xFF).await?;
-        }
+        self.rx_packet_params(cfg.preamble_len).await?;
         self.clear_irq_raw(IRQ_ALL).await?;
         self.reset_irq_state();
         self.set_rf_path(RfPath::Rx)?;
         let [_, t2, t1, t0] = RX_CONTINUOUS.to_be_bytes();
-        self.command(SET_RX, &[t2, t1, t0]).await?;
         self.mode = Mode::Rx;
-        // Known gain state for the next frame (cheap insurance; DS §9.6
-        // documents the loss on warm-start wake only).
-        self.write_rx_gain().await
+        self.commands(&[
+            (SET_RX, &[t2, t1, t0]),
+            // Known gain state for the next frame (cheap insurance; DS §9.6
+            // documents the loss on warm-start wake only).
+            (WRITE_REGISTER, &self.rx_gain_args()),
+        ])
+        .await
     }
 
     async fn wait_dio1(&mut self) -> Result<(), Self::Error> {
@@ -1234,11 +1323,21 @@ where
     }
 
     async fn cad(&mut self, p: &CadParams) -> Result<bool, Self::Error> {
-        self.cad_run(p).await
+        self.cad_run(p, CAD_ONLY).await
+    }
+
+    /// On an error the chip may be transmitting or in STDBY_XOSC: the caller must call
+    /// [`standby`](LoRaChip::standby), as the service does.
+    async fn cad_then_tx(&mut self, p: &CadParams, data: &[u8]) -> Result<CadTx, Self::Error> {
+        Ok(if self.tx_inner(Some(p), data).await? {
+            CadTx::Started
+        } else {
+            CadTx::Busy
+        })
     }
 
     async fn start_tx(&mut self, data: &[u8]) -> Result<(), Self::Error> {
-        self.start_tx_inner(data).await
+        self.tx_inner(None, data).await.map(|_| ())
     }
 
     async fn cad_probe(
@@ -1252,7 +1351,7 @@ where
             self.standby_rc().await?;
             self.set_packet_params(cfg.preamble_len, 0xFF).await?;
         }
-        if !self.cad_run(p).await? {
+        if !self.cad_run(p, CAD_ONLY).await? {
             return Ok(CadProbe::Free);
         }
         // CAD_ONLY left the chip in standby: arm the follow-on single RX ourselves, so a
@@ -1261,9 +1360,12 @@ where
         self.set_rf_path(RfPath::Rx)?;
         // StopTimerOnPreamble (set by a duty-cycle entry) would stop this timeout on a false
         // preamble; 0 steps would mean no timeout at all.
-        self.command(SET_STOP_RX_TIMER_ON_PREAMBLE, &[0x00]).await?;
         let [_, t2, t1, t0] = ms_to_steps24(rx_timeout_ms).max(1).to_be_bytes();
-        self.command(SET_RX, &[t2, t1, t0]).await?;
+        self.commands(&[
+            (SET_STOP_RX_TIMER_ON_PREAMBLE, &[0x00]),
+            (SET_RX, &[t2, t1, t0]),
+        ])
+        .await?;
         self.mode = Mode::Rx;
         Ok(CadProbe::Busy)
     }
@@ -1271,23 +1373,22 @@ where
     async fn start_rx_duty_cycle(&mut self, w: &DcWindow) -> Result<bool, Self::Error> {
         let (_, cfg) = self.ensure_configured()?;
         self.dc_wake(true).await?;
-        if self.packet_len != Some(0xFF) {
-            if self.mode != Mode::Standby {
-                self.standby_rc().await?;
-            }
-            self.set_packet_params(cfg.preamble_len, 0xFF).await?;
-        }
+        self.rx_packet_params(cfg.preamble_len).await?;
         self.clear_irq_raw(IRQ_ALL).await?;
         self.reset_irq_state();
         self.set_rf_path(RfPath::Rx)?;
         // The gain goes in before the cycle starts (ZephCore). The retention list that keeps it
         // across the chip-internal sleep->RX wakes was installed by `init` and survives them.
-        self.write_rx_gain().await?;
+        let gain = self.rx_gain_args();
         let [_, r2, r1, r0] = dc_steps(w.rx_us).to_be_bytes();
         let [_, s2, s1, s0] = dc_steps(w.sleep_us).to_be_bytes();
         let args = [r2, r1, r0, s2, s1, s0];
-        self.command(SET_STOP_RX_TIMER_ON_PREAMBLE, &[0x01]).await?;
-        self.command(SET_RX_DUTY_CYCLE, &args).await?;
+        self.commands(&[
+            (WRITE_REGISTER, &gain),
+            (SET_STOP_RX_TIMER_ON_PREAMBLE, &[0x01]),
+            (SET_RX_DUTY_CYCLE, &args),
+        ])
+        .await?;
         self.mode = Mode::Rx;
         self.dc_args = Some(args);
         Ok(true)
@@ -1394,13 +1495,15 @@ where
         Ok(())
     }
 
+    fn cad_base_peak(&self, symbols: u8) -> u8 {
+        self.cfg.map_or(0, |c| cad_det_peak(c.sf, c.bw_hz, symbols))
+    }
+
     fn caps(&self) -> ChipCaps {
         ChipCaps {
             needs_agc_reset: true,
             image_cal_on_temp: false,
-            cad_base_peak: self
-                .cfg
-                .map_or(0, |c| cad_det_peak(c.sf, c.bw_hz, DEFAULT_CAD_SYMBOLS)),
+            cad_base_peak: self.cad_base_peak(DEFAULT_CAD_SYMBOLS),
             // SX126X_CAD_PEAK_MIN / SX126X_CAD_PEAK_MAX (ZephCore patch 0003).
             cad_peak_min: 12,
             cad_peak_max: 48,

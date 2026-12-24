@@ -47,8 +47,8 @@ use crate::bridge::{BridgeHook, BridgeSrc, NoBridge};
 use crate::cli::util::cli_on_off;
 use crate::cli::{CliCaps, Neighbor, RegionState};
 use crate::effects::{ModemConfig, SaveMask};
-use crate::ext::contention::flood_jitter_max_ms;
 use crate::ext::dead_pair::DeadPairFilter;
+use crate::ext::lbt_backoff::discover_reply_delay_ms;
 use crate::ext::rate_limiter::RateLimiter;
 use crate::ext::req_limit::ReqLimit;
 use crate::ext::timesync::MeshTimeSync;
@@ -186,8 +186,6 @@ pub struct RepeaterMesh<A = NoUplink, B = NoBridge> {
     /// The packet log file (`log start`, `log`, `log erase`).
     pub(crate) pktlog: PacketLog,
     pub(crate) staged_identity: Option<LocalIdentity>,
-    /// The contention tracker's flood-delay factor, refreshed by the role before each poll.
-    pub(crate) flood_factor: f32,
     pub(crate) next_local_advert: Option<u32>,
     pub(crate) next_flood_advert: Option<u32>,
     pub(crate) initial_advert_at: Option<u32>,
@@ -273,7 +271,6 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             pending_save: SaveMask::NONE,
             pktlog: PacketLog::new(),
             staged_identity: None,
-            flood_factor: 0.0,
             next_local_advert: None,
             next_flood_advert: None,
             initial_advert_at: None,
@@ -316,7 +313,6 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         self.discover_limiter = RateLimiter::new(4, 120);
         self.anon_limiter = RateLimiter::new(4, 180);
         self.login_fail_limiter = RateLimiter::new(4, 180);
-        self.flood_factor = 0.5;
         self.telemetry = TelemetryLpp::new();
     }
 
@@ -1695,10 +1691,9 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
                 data[6..].copy_from_slice(&ctx.self_id().identity().pub_key);
                 let n = if prefix_only { 6 + 8 } else { 6 + PUB_KEY_SIZE };
                 if let Some(h) = ctx.create_control_data(&data[..n]) {
-                    // Widened x4: several nodes answer the same request.
+                    // Several nodes answer the same request.
                     let airtime = ctx.airtime_ms(2 + n);
-                    let max = flood_jitter_max_ms(airtime, self.flood_factor);
-                    let delay = (20 + ctx.rng().next_int(0, max + 1)) * 4;
+                    let delay = discover_reply_delay_ms(ctx.rng(), airtime);
                     ctx.send_zero_hop(h, None, delay);
                 }
             }

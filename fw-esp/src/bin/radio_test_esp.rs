@@ -178,7 +178,7 @@ async fn radio_test(mut port: RadioPort) -> ! {
         if let Some(o) = port.take_send_outcome() {
             info!("TX outcome: {o:?} (try {tries})");
             port.on_send_finished();
-            if o == TxOutcome::LbtRefused && tries < MAX_TRIES {
+            if matches!(o, TxOutcome::LbtRefused | TxOutcome::Gated) && tries < MAX_TRIES {
                 want_tx = true;
                 next_try = up + RETRY_SECS;
             }

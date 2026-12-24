@@ -1602,6 +1602,7 @@ fn caps() {
             dc_wake_us: 0,
         }
     );
+    assert_eq!([4, 8, 16].map(|n| d.cad_base_peak(n)), [50, 49, 49]);
     assert_eq!(cad_det_peak(7, 62_500, 4), 44);
 }
 

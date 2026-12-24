@@ -24,6 +24,11 @@ pub trait LoRaChip {
     /// Driver error.
     type Error: core::fmt::Debug;
 
+    /// Whether [`cad_then_tx`](Self::cad_then_tx) can answer [`CadTx::Unsupported`]. A chip that
+    /// always does its own listen-before-talk says `false`, which keeps the unused CAD-then-start
+    /// path out of its images.
+    const HOST_LBT: bool = true;
+
     /// Identify the chip without writing to it. No configuration command is
     /// sent before this returns `Ok`.
     async fn probe(&mut self) -> Result<ChipInfo, Self::Error>;
@@ -148,7 +153,8 @@ pub trait LoRaChip {
     /// is clear. [`CadTx::Started`] means the chip is transmitting (TX_DONE or
     /// TIMEOUT follows); [`CadTx::Busy`] leaves it in standby;
     /// [`CadTx::Unsupported`] means nothing was sent and the caller uses CAD
-    /// then [`start_tx`](Self::start_tx).
+    /// then [`start_tx`](Self::start_tx). After an error the chip may still be
+    /// transmitting: the caller calls [`standby`](Self::standby).
     async fn cad_then_tx(&mut self, _p: &CadParams, _data: &[u8]) -> Result<CadTx, Self::Error> {
         Ok(CadTx::Unsupported)
     }
@@ -166,6 +172,12 @@ pub trait LoRaChip {
 
     /// Chip properties the layer above needs.
     fn caps(&self) -> ChipCaps;
+
+    /// Base CAD detection peak of the current modem configuration for a CAD of `symbols` symbols;
+    /// 0 when not configured or without CAD. Default: `ChipCaps::cad_base_peak` for every length.
+    fn cad_base_peak(&self, _symbols: u8) -> u8 {
+        self.caps().cad_base_peak
+    }
 
     /// Diagnostics `(packet-status retries, frames delivered with RSSI raw 0)`; chips that do
     /// not track them report zeros.

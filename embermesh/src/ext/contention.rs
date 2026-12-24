@@ -1,28 +1,21 @@
-//! Adaptive contention window: dupe-counting EMA and reactive backoff
-//! (`src/ContentionTracker.cpp`).
+//! Contention estimate: an EMA of the duplicates heard per forward (`src/ContentionTracker.cpp`).
+//! It sizes the listen-before-talk slot window ([`ContentionTracker::window_slots`]).
 //!
 //! Hook mapping: [`ContentionTracker::track_retransmit`] when a flood retransmit is queued
-//! (`on_forward_queued`), [`ContentionTracker::record_dupe_if_tracked`] plus
-//! [`ContentionTracker::reactive_headroom`] from `on_flood_heard` (every flood, before dedup, as
-//! `Mesh.cpp:171`; not `on_duplicate_heard`, which sees the inner packet of multipart ACKs whose
-//! `hash32` differs),
-//! [`ContentionTracker::flood_delay_factor`] from `initial_flood_jitter_ms` /
-//! `retransmit_delay_ms` (see [`flood_jitter_max_ms`]), and [`ContentionTracker::tick`] with
+//! (`on_forward_queued`), [`ContentionTracker::record_dupe_if_tracked`] from `on_flood_heard`
+//! (every flood, before dedup, as `Mesh.cpp`; not `on_duplicate_heard`, which sees the inner
+//! packet of multipart ACKs whose `hash32` differs), and [`ContentionTracker::tick`] with
 //! [`ContentionTracker::ms_until_next_tick`] from `ms_until_maintenance`.
 
 use meshcore::packet::Packet;
 
+use super::lbt_backoff::lbt_backoff_slots;
 use super::{MAINTENANCE_IDLE, maintenance_sooner, maintenance_until};
 
 const RING_SIZE: usize = 24;
 const WINDOW_MS: u32 = 10_000;
 const EMA_SHIFT: u32 = 3;
 const WARMUP_PACKETS: u32 = 4;
-const MIN_FLOOD_FACTOR: f32 = 0.40;
-const MAX_FLOOD_FACTOR: f32 = 1.00;
-const FLOOD_EST_HALFPOINT: f32 = 4.0;
-const DEFAULT_BACKOFF_MULT: f32 = 0.2;
-const REACTIVE_HARD_CAP_MS: u32 = 2000;
 const STALE_MS: u32 = 300_000;
 const DECAY_PERIOD_MS: u32 = 5000;
 const MAX_DECAY_CATCHUP: u32 = 8;
@@ -38,20 +31,11 @@ pub fn packet_hash32(pkt: &Packet) -> u32 {
     h
 }
 
-/// Upper bound of the random initial flood jitter in ms (`Mesh::computeAdaptiveFloodDelay`):
-/// `5 * airtime * factor`, capped at 6 airtimes and 2000 ms. Callers add 20 ms plus
-/// `rng.next_int(0, max + 1)`.
-pub fn flood_jitter_max_ms(airtime_ms: u32, factor: f32) -> u32 {
-    let max = (5.0 * airtime_ms as f32 * factor) as u32;
-    max.min(airtime_ms.saturating_mul(6)).min(2000)
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Entry {
     hash32: u32,
     first_seen_ms: u32,
     dupe_count: u8,
-    reactive_added_ms: u16,
     active: bool,
 }
 
@@ -64,7 +48,6 @@ pub struct ContentionTracker {
     finalized_count: u32,
     last_retransmit_ms: u32,
     last_decay_ms: u32,
-    backoff_multiplier: f32,
 }
 
 impl Default for ContentionTracker {
@@ -74,22 +57,13 @@ impl Default for ContentionTracker {
 }
 
 impl ContentionTracker {
-    /// An empty tracker with the default backoff multiplier (0.2 x airtime per dupe).
+    /// An empty tracker (all zero).
     pub const fn new() -> Self {
-        let mut t = Self::blank();
-        t.backoff_multiplier = DEFAULT_BACKOFF_MULT;
-        t
-    }
-
-    /// An all-zero tracker (backoff multiplier 0) for a blank role in `.bss`;
-    /// [`init_defaults`](Self::init_defaults) makes it equal to [`new`](Self::new).
-    pub const fn blank() -> Self {
         Self {
             ring: [Entry {
                 hash32: 0,
                 first_seen_ms: 0,
                 dupe_count: 0,
-                reactive_added_ms: 0,
                 active: false,
             }; RING_SIZE],
             next_idx: 0,
@@ -97,13 +71,7 @@ impl ContentionTracker {
             finalized_count: 0,
             last_retransmit_ms: 0,
             last_decay_ms: 0,
-            backoff_multiplier: 0.0,
         }
-    }
-
-    /// Sets the non-zero defaults of a [`blank`](Self::blank) tracker.
-    pub fn init_defaults(&mut self) {
-        self.backoff_multiplier = DEFAULT_BACKOFF_MULT;
     }
 
     fn find(&self, hash32: u32) -> Option<usize> {
@@ -140,7 +108,6 @@ impl ContentionTracker {
             hash32,
             first_seen_ms: now_ms,
             dupe_count: 0,
-            reactive_added_ms: 0,
             active: true,
         };
         self.next_idx = (i + 1) % RING_SIZE;
@@ -168,34 +135,6 @@ impl ContentionTracker {
         let count = self.ring[idx].dupe_count;
         self.finalize(idx);
         Some(count)
-    }
-
-    /// `backoff_multiplier * airtime`, clamped by the packet's remaining headroom (cap: 12
-    /// airtimes, at most 2000 ms). 0 when the hash is untracked, the cap is reached or backoff is
-    /// disabled.
-    pub fn reactive_headroom(&self, hash32: u32, airtime_ms: u32) -> u16 {
-        let Some(idx) = self.find(hash32) else {
-            return 0;
-        };
-        let mut per_dupe = (self.backoff_multiplier * airtime_ms as f32) as u32;
-        if per_dupe == 0 {
-            return 0;
-        }
-        let cap = airtime_ms.saturating_mul(12).min(REACTIVE_HARD_CAP_MS);
-        let added = u32::from(self.ring[idx].reactive_added_ms);
-        if added >= cap {
-            return 0;
-        }
-        per_dupe = per_dupe.min(cap - added);
-        per_dupe.min(0xFFFF) as u16
-    }
-
-    /// Records `added_ms` of reactive deferral applied to `hash32` (saturating).
-    pub fn add_reactive_extension(&mut self, hash32: u32, added_ms: u16) {
-        if let Some(idx) = self.find(hash32) {
-            let e = &mut self.ring[idx];
-            e.reactive_added_ms = e.reactive_added_ms.saturating_add(added_ms);
-        }
     }
 
     /// Finalizes expired entries and decays the EMA toward 0 after 5 minutes without a retransmit
@@ -256,48 +195,21 @@ impl ContentionTracker {
         self.ema_x256 as f32 / 256.0
     }
 
-    /// Saturating curve `MIN + (MAX-MIN) * est/(est+HALFPOINT)` in 0.40..=1.00; 0.5 until warmed up.
-    pub fn flood_delay_factor(&self) -> f32 {
-        if !self.is_warmed_up() {
-            return 0.5;
-        }
-        let est = self.contention_estimate();
-        if est <= 0.0 {
-            return MIN_FLOOD_FACTOR;
-        }
-        (MIN_FLOOD_FACTOR
-            + (MAX_FLOOD_FACTOR - MIN_FLOOD_FACTOR) * (est / (est + FLOOD_EST_HALFPOINT)))
-            .min(MAX_FLOOD_FACTOR)
-    }
-
     /// Whether enough samples have been folded in to trust the EMA.
     pub const fn is_warmed_up(&self) -> bool {
         self.finalized_count >= WARMUP_PACKETS
     }
 
-    /// Sets the reactive backoff multiplier (0 disables reactive backoff).
-    pub fn set_backoff_multiplier(&mut self, m: f32) {
-        self.backoff_multiplier = m;
-    }
-
-    /// The reactive backoff multiplier.
-    pub const fn backoff_multiplier(&self) -> f32 {
-        self.backoff_multiplier
+    /// The listen-before-talk window in slots; the smallest one until warmed up
+    /// (`Mesh::lbtWindowSlots`).
+    pub fn window_slots(&self) -> u32 {
+        lbt_backoff_slots(self.is_warmed_up().then(|| self.contention_estimate()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A blank tracker has a zero multiplier until `init_defaults`, which makes it `new()`.
-    #[test]
-    fn blank_then_init_defaults_matches_new() {
-        let mut c = ContentionTracker::blank();
-        assert_eq!(c.backoff_multiplier(), 0.0);
-        c.init_defaults();
-        assert_eq!(c, ContentionTracker::new());
-    }
 
     /// UNIT-CONTENTION-001.
     #[test]
@@ -326,36 +238,16 @@ mod tests {
         assert!(!c.record_dupe_if_tracked(99, 101));
     }
 
-    /// UNIT-CONTENTION-003.
-    #[test]
-    fn unit_contention_003_reactive_caps_and_disabled() {
-        let mut c = ContentionTracker::new();
-        c.track_retransmit(1, 100);
-        c.set_backoff_multiplier(2.0);
-        assert_eq!(c.reactive_headroom(1, 10), 20);
-        c.add_reactive_extension(1, 115);
-        assert_eq!(c.reactive_headroom(1, 10), 5);
-        c.add_reactive_extension(1, 5);
-        assert_eq!(c.reactive_headroom(1, 10), 0);
-        c.track_retransmit(2, 100);
-        c.add_reactive_extension(2, 1999);
-        assert_eq!(c.reactive_headroom(2, 1000), 1);
-        c.add_reactive_extension(2, 1);
-        assert_eq!(c.reactive_headroom(2, 1000), 0);
-        c.set_backoff_multiplier(0.0);
-        assert_eq!(c.reactive_headroom(1, 1000), 0);
-    }
-
     /// UNIT-CONTENTION-004.
     #[test]
     fn unit_contention_004_warmup_eviction_decay() {
         let mut c = ContentionTracker::new();
-        assert_eq!(c.flood_delay_factor(), 0.5);
+        assert!(!c.is_warmed_up());
         for hash in 0..4 {
             c.track_retransmit(hash, 100);
             assert_eq!(c.extract_dupe_count(hash), Some(0));
         }
-        assert!(c.is_warmed_up() && c.flood_delay_factor() == 0.4);
+        assert!(c.is_warmed_up() && c.window_slots() == 10);
         let mut d = ContentionTracker::new();
         d.track_retransmit(100, 100);
         for _ in 0..8 {
@@ -420,10 +312,17 @@ mod tests {
     }
 
     #[test]
-    fn jitter_bound_caps() {
-        assert_eq!(flood_jitter_max_ms(100, 0.4), 200);
-        assert_eq!(flood_jitter_max_ms(100, 1.0), 500);
-        assert_eq!(flood_jitter_max_ms(1000, 1.0), 2000);
-        assert_eq!(flood_jitter_max_ms(0, 1.0), 0);
+    fn window_grows_with_the_estimate_once_warmed_up() {
+        let mut c = ContentionTracker::new();
+        for hash in 0..4 {
+            assert_eq!(c.window_slots(), 10, "{hash} samples");
+            c.track_retransmit(hash, 100);
+            for _ in 0..12 {
+                assert!(c.record_dupe_if_tracked(hash, 101));
+            }
+            assert_eq!(c.extract_dupe_count(hash), Some(12));
+        }
+        assert_eq!(c.contention_estimate(), 12.0);
+        assert_eq!(c.window_slots(), 26);
     }
 }

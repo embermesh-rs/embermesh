@@ -1930,6 +1930,42 @@ fn answers_node_discovery_for_sensors_only() {
 
 const CTL_NODE_DISCOVER_REQ: u8 = 0x80;
 
+/// ZephCore `discover_limiter(4, 120)`: anyone in range can ask, and the answers may pass a spent
+/// duty budget.
+#[test]
+fn answers_at_most_four_discovery_requests_in_120_s() {
+    let mut w = World::new(vec![Node::new(3)]);
+    w.run(2);
+    let mut tag = 0u32;
+    let mut ask = |w: &mut World, n: usize| {
+        let t = w.t + 1;
+        for _ in 0..n {
+            tag += 1;
+            let mut payload = vec![CTL_NODE_DISCOVER_REQ, 1 << ADV_TYPE_SENSOR];
+            payload.extend_from_slice(&tag.to_le_bytes());
+            w.inject(
+                0,
+                &build(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_CONTROL, None, &[], &payload),
+            );
+            w.run(1_000);
+        }
+        w.frames_from(0, t)
+            .iter()
+            .filter(|f| parse(&f.2).payload_type() == PAYLOAD_TYPE_CONTROL)
+            .count()
+    };
+    assert_eq!(ask(&mut w, 10), 4);
+    // The window runs on the wall clock.
+    w.nodes[0].rig.rtc.0 += 119;
+    assert_eq!(ask(&mut w, 1), 0);
+    w.nodes[0].rig.rtc.0 += 1;
+    assert_eq!(ask(&mut w, 5), 4);
+    // A clock set back does not shut it until the old time comes round again.
+    w.nodes[0].rig.rtc.0 -= 100_000;
+    w.nodes[0].h().shift_clock_bookkeeping(-100_000);
+    assert_eq!(ask(&mut w, 5), 4);
+}
+
 #[test]
 fn blank_role_is_const_and_idle_deadline_is_bounded() {
     let r = SensorRole::<Rd>::blank(QueueRadio::new());
