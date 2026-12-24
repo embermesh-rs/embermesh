@@ -437,7 +437,7 @@ pub const STAGED: &str = "staged; decide on the device";
 /// requests back to the device; no framing. The page uses no images (its logo is inline SVG).
 /// A test recomputes the hash from the page, so the two cannot drift apart.
 pub const PAGE_CSP: &str = "default-src 'none'; \
-    script-src 'sha256-6bKD3MW2Zd4TEY53weUmDsk3Japo+ucGFj5WaJSL0Mc='; \
+    script-src 'sha256-1jrEeG6e+VDUBkPhJWx34zomyZOeLeFpHIyxjXk2k7o='; \
     style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
 #[cfg(test)]
@@ -486,6 +486,21 @@ mod tests {
         );
         assert_eq!((crc, size as usize), (crc32(PAGE.as_bytes()), PAGE.len()));
         assert!(gz.len() < PAGE.len() / 2);
+    }
+
+    /// The code box sets its own dash from the `input` event, and leaves an IME alone while it
+    /// composes; `fw-esp/tools/hil/tdeck-ota/page_code_dash.js` runs the behaviour itself.
+    #[test]
+    fn the_code_box_sets_its_own_dash() {
+        assert!(PAGE.contains(r#"$("code").addEventListener("input", dash)"#));
+        assert!(PAGE.contains(r#"$("code").addEventListener("compositionend", dash)"#));
+        assert!(PAGE.contains("if (e.isComposing) return;"));
+        // What is sent is still `code()`'s reading of the box, and the label and error stay.
+        assert!(PAGE.contains(r#"var c = code($("code").value);"#));
+        assert!(
+            PAGE.contains(r#"<label for="code">"#)
+                && PAGE.contains(r#"<p id="cerr" role="alert">"#)
+        );
     }
 
     fn base64(data: &[u8]) -> String {
