@@ -126,8 +126,9 @@ has no native USB port, only a CP2102 USB-UART bridge whose name carries no MAC:
 the MAC, the 8 MB flash and the chip's PSRAM are checked once it answers). --port is for the
 Heltec V3 only. backup reads the whole
 flash twice; restore takes a safety backup, writes full.bin (--data-only: bond.bin, lfs.bin)
-and reads it back; `recover` erases the whole flash and writes full.bin back. --app, --image
-and --stock-hex are not for ESP32-S3.
+and reads it back; `recover` erases the whole flash and writes full.bin back, with no safety
+backup of the backup's own node: use it only if restore fails. --app, --image and --stock-hex are
+not for ESP32-S3.
 nRF52840: --serial is required. The tool flashes the `maint` image (built if it is
 missing), reads or writes the bond store, /lfs and /ext over USB, and flashes the
 app back. restore first takes a safety backup into <dir>.before-<UTC> (or --safety-backup),

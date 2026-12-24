@@ -8,7 +8,8 @@ name: Release
 # the tools bundle (embermesh-tools-<tag>.tar.gz: the nRF52 maint and wipe tools, the pinned
 # OTAFIX bootloader updaters (.github/otafix.lock), the pinned GDFU bootloader updaters
 # (.github/gdfu.lock) with GDFU's licence, Lua's licence, and em-web.tar.gz, the web flasher's wasm
-# package), Lua's licence (LICENSE-lua.txt: Lua is part of the T-Deck images), SHA256SUMS and the signed
+# package), the licences (LICENSE, THIRD_PARTY_NOTICES.txt, and LICENSE-lua.txt: Lua is part of the
+# T-Deck images; the bundle has them too), SHA256SUMS and the signed
 # manifest.json (+ manifest.json.sig), with notes generated from the commits since the release before
 # it (.github/scripts/release-notes.sh). A final also needs its hand-written summary,
 # docs/releases/<tag>.md. The Prerelease workflow makes both kinds of tag and starts this workflow on
@@ -61,7 +62,8 @@ name: Release
 #     and the signed manifest, compares its files with the ones here, and publishes it last, so a
 #     published release always has all its files. If the job dies before that, a draft is left: a
 #     re-run deletes it and starts again. It stops at a published release of the tag, and at a draft
-#     that somebody else made. Nothing is deployed anywhere.
+#     that somebody else made. Nothing is deployed anywhere; the web flasher looks for new
+#     releases every hour.
 # The signer binary is built by a job without the environment, so what the signing jobs run is only
 # as trustworthy as that build; the key still never meets a build script or proc-macro.
 on:
@@ -669,7 +671,7 @@ jobs:
       # *update-gdfu*, with gdfu-LICENSE.txt) are published only inside embermesh-tools-<tag>.tar.gz.
       # The collect script lists the release files by name; this refuses one that slips into dist or
       # SHA256SUMS on its own, and checks that the bundle holds exactly the maint and wipe packages,
-      # the wipe UF2s, the updaters the locks name, GDFU's and Lua's licences and em-web.tar.gz.
+      # the wipe UF2s, the updaters the locks name, the licences and em-web.tar.gz.
       - name: Tool images only inside the tools bundle
         run: |
           set -euo pipefail
@@ -689,19 +691,19 @@ jobs:
             python3 -I .github/scripts/otafix_lock.py --names .github/otafix.lock | sed 's|^|tools/|'
             python3 -I .github/scripts/gdfu_lock.py --names .github/gdfu.lock | sed 's|^|tools/|'
             echo tools/gdfu-LICENSE.txt
-            echo tools/LICENSE-lua.txt
+            printf 'tools/%s\n' LICENSE THIRD_PARTY_NOTICES.txt LICENSE-lua.txt
             echo tools/em-web.tar.gz
           } | LC_ALL=C sort)"
           actual="$(tar -tzf "dist/embermesh-tools-$TAG.tar.gz" | LC_ALL=C sort)"
           if [ "$actual" != "$expected" ]; then
-            echo "::error::embermesh-tools-$TAG.tar.gz must hold exactly the maint and wipe packages, the wipe UF2s, the OTAFIX and GDFU updaters, gdfu-LICENSE.txt, LICENSE-lua.txt and em-web.tar.gz, has: $actual"
+            echo "::error::embermesh-tools-$TAG.tar.gz must hold exactly the maint and wipe packages, the wipe UF2s, the OTAFIX and GDFU updaters, the four licence files and em-web.tar.gz, has: $actual"
             exit 1
           fi
 
       # Only images of released and untested boards (Board::status in xtask/src/table.rs), of
       # roles with `release: true`, and not the `repeater_bridge_*` images (BRIDGE_RELEASED allows
       # them, but the collect script does not publish them yet); besides those only SHA256SUMS,
-      # Lua's licence and the two tool bundles. The collect script lists the files by name; this
+      # the licences and the two tool bundles. The collect script lists the files by name; this
       # refuses one that slips into dist or SHA256SUMS, an unreleased board's image (the AB Labs LR2021 carrier), or
       # a board status the script does not know.
       - name: Only released and untested boards in the release
@@ -952,43 +954,3 @@ jobs:
             sha256sum manifest/manifest.json manifest/manifest.json.sig
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-
-  # Tell the web flasher a release exists, so it mirrors it without waiting for its hourly poll.
-  # Best effort: no environment, no checkout, no repository token (permissions: {}) and no repository
-  # code. The only secret is FLASHER_DISPATCH_TOKEN, a fine-grained token limited to
-  # embermesh-rs/flasher with the repository permission "Contents: Read and write" (the minimum GitHub
-  # documents for creating a repository_dispatch event; Metadata: read is added automatically). The
-  # flasher ignores the payload and re-lists and re-verifies the releases itself, so this carries no
-  # trust. Without the secret, or if the call fails, the job still succeeds: the flasher's hourly poll
-  # finds the release anyway, and a published release must never turn red because of this.
-  notify-flasher:
-    name: Notify the web flasher
-    needs: publish
-    if: ${{ github.ref_type == 'tag' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    env:
-      TAG: ${{ github.ref_name }}
-    steps:
-      - name: Send repository_dispatch to embermesh-rs/flasher
-        env:
-          FLASHER_DISPATCH_TOKEN: ${{ secrets.FLASHER_DISPATCH_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "$FLASHER_DISPATCH_TOKEN" ]; then
-            echo "::notice::FLASHER_DISPATCH_TOKEN is not set; skipping. The web flasher's hourly poll will pick up $TAG."
-            exit 0
-          fi
-          body="$(jq -nc --arg tag "$TAG" '{event_type: "embermesh-release", client_payload: {tag: $tag}}')"
-          if curl --silent --show-error --fail --max-time 30 \
-            --request POST \
-            --header "Accept: application/vnd.github+json" \
-            --header "X-GitHub-Api-Version: 2022-11-28" \
-            --header "Authorization: Bearer $FLASHER_DISPATCH_TOKEN" \
-            --data "$body" \
-            "https://api.github.com/repos/embermesh-rs/flasher/dispatches"; then
-            echo "Notified embermesh-rs/flasher of $TAG."
-          else
-            echo "::warning::Could not notify embermesh-rs/flasher; its hourly poll will pick up $TAG."
-          fi

@@ -98,7 +98,18 @@ GitHub shows it as the latest release.
 4. Open Actions, then Prerelease, then Run workflow, on `dev`. Set `kind` to `final`, and type the
    version again in `confirm_final`. Leave `ember_meshcore_ref` empty. With the default,
    `pre-release`, you get a `-rc.<n>` tag.
-5. After the release, set `.github/ember-meshcore-ref` back to `dev` with another pull request.
+5. When the release is published, bring `main` to the release commit. This is the commit of `dev`
+   below the tag. Fast-forward `main` to it:
+
+   ```sh
+   git fetch origin --tags
+   git push origin 'v<version>^:refs/heads/main'
+   ```
+
+   Or, while `dev` has nothing newer, open a pull request from `dev` to `main` and merge it with a
+   merge commit. GitHub takes the front page, the "Hardware test report" form that the notes link to
+   and the scheduled checks from `main`, so without this step they stay those of the release before.
+6. Set `.github/ember-meshcore-ref` back to `dev` with another pull request.
 
 The workflow stops, and makes no tag, when:
 

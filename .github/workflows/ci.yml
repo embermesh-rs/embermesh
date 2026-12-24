@@ -1,8 +1,8 @@
 name: CI
 
 # Format, lint and the host tests, on every pull request and on pushes to dev and main, all jobs in
-# parallel. The firmware images are built by Firmware (firmware.yml), the weekly advisory check is
-# Advisories (advisories.yml).
+# parallel. The firmware images are built by Firmware (firmware.yml), the check of advisories and
+# licences is Advisories (advisories.yml).
 # The firmware needs the sibling repository ember-meshcore (.github/ember-meshcore-ref).
 on:
   # Not for a change to the documentation alone: no job here reads docs/ or the root *.md files.

@@ -1,35 +1,37 @@
 name: Advisories
 
-# cargo audit of every lockfile that ships or builds code: weekly, when a lockfile changes on a
-# pull request, and on demand. A scheduled failure is how GitHub tells the watchers of a new
-# RustSec advisory.
+# cargo deny over every lockfile (.github/scripts/cargo_deny.py): security advisories, also those of
+# the crates copied into vendor/, and the licences and sources of all crates (deny.toml). On every
+# pull request, on demand, and weekly on dev: a scheduled failure is how GitHub tells the watchers
+# of a new RustSec advisory. GitHub runs a schedule with the workflow file of the default branch
+# (main), so the job checks out dev by name.
 on:
   schedule:
     - cron: "0 13 * * 0"
   pull_request:
-    paths:
-      - "**/Cargo.lock"
-      - ".cargo/audit.toml"
-      - "fw-esp/.cargo/audit.toml"
-      - ".github/workflows/advisories.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: advisories-${{ github.workflow }}-${{ github.ref }}
+  group: advisories-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_AUDIT_VERSION: "0.23.0"
+  CARGO_DENY_VERSION: "0.22.3"
+  # Of cargo-deny-<version>-x86_64-unknown-linux-musl.tar.gz; its release has it beside the file.
+  CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
 
 jobs:
-  audit:
-    name: cargo audit
+  deny:
+    name: cargo deny
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      # The stable toolchain of the runner, as it is: nothing is compiled here.
+      RUSTUP_TOOLCHAIN: stable
     defaults:
       run:
         working-directory: embermesh
@@ -37,45 +39,43 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: embermesh
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '' }}
           persist-credentials: false
-      # The firmware check below resolves the path dependencies, so ember-meshcore is needed.
+      # The crates of the workspaces depend on it by path.
       - uses: ./embermesh/.github/actions/ember-meshcore
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/bin/cargo-audit
-          key: cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      - name: Install cargo-audit
-        run: command -v cargo-audit >/dev/null || cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
-      # Accepted advisories belong in .cargo/audit.toml with a reason.
-      - name: Audit lockfiles
+      # No cache in this job. The runs of one pull request share theirs, so a fork could put a fake
+      # cargo-deny or crate into it, take that change out again, and have the next run trust it.
+      - name: Install cargo-deny
+        working-directory: ${{ runner.temp }}
         run: |
-          status=0
-          for lock in Cargo.lock fw-nrf/Cargo.lock fw-nrf/host-tests/Cargo.lock fw-nrf/tools/p256-vectors/Cargo.lock; do
-            echo "::group::cargo audit $lock"
-            cargo audit --file "$lock" || status=1
-            echo "::endgroup::"
-          done
-          # fw-esp is audited from its own directory, so its .cargo/audit.toml applies, not the
-          # root one.
-          echo "::group::cargo audit fw-esp/Cargo.lock"
-          # `cargo-audit audit`, not `cargo audit`: fw-esp/rust-toolchain.toml selects the esp
-          # toolchain, which this runner does not install, and the rustup `cargo` proxy would need it.
-          (cd fw-esp && cargo-audit audit) || status=1
-          echo "::endgroup::"
-          exit $status
+          name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 --retry 3 \
+            --output cargo-deny.tar.gz \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz"
+          sha256sum --check --strict <<< "$CARGO_DENY_SHA256  cargo-deny.tar.gz"
+          mkdir cargo-deny
+          tar -xzf cargo-deny.tar.gz -C cargo-deny --strip-components=1 "$name/cargo-deny"
+          echo "$RUNNER_TEMP/cargo-deny" >> "$GITHUB_PATH"
+      - name: Unit tests of cargo_deny.py
+        run: python3 -I .github/scripts/test_cargo_deny.py
+      - name: Unit tests of third_party_notices.py
+        run: python3 -I .github/scripts/test_third_party_notices.py
+      # An accepted advisory belongs in deny.toml (fw-esp/deny.toml for fw-esp) with a reason.
+      - name: Advisories, licences and sources of every lockfile
+        run: python3 -I .github/scripts/cargo_deny.py
+      # Here, because this job has the sources of all crates.
+      - name: THIRD_PARTY_NOTICES.txt is up to date
+        run: python3 -I .github/scripts/third_party_notices.py --check
       # Prove separately that the shipped firmware never links the crates of RUSTSEC-2026-0387
       # (the fw-nrf P-256 backend is the Cortex-M4 assembly, not RustCrypto). `cargo tree -i`
       # fails both when the crate is absent (what we want) and when the tree cannot be resolved
       # (which must not pass silently).
       - name: Firmware does not link crypto-bigint or p256
-        working-directory: embermesh/fw-nrf
         run: |
-          rustup toolchain install
           status=0
           for crate in crypto-bigint p256; do
-            if out="$(cargo tree --locked -i "$crate" 2>&1)"; then
+            if out="$(cargo tree --locked --manifest-path fw-nrf/Cargo.toml --all-features --target all -i "$crate" 2>&1)"; then
               echo "::error::fw-nrf depends on $crate (RUSTSEC-2026-0387 must not reach the firmware)"
               status=1
             elif ! grep -q 'did not match any packages' <<< "$out"; then

@@ -10,8 +10,9 @@ the expected ones: per nRF52 board the maint package (kind "maint-dfu"), the wip
 ("wipe-dfu") and the wipe UF2 ("wipe-uf2"); the OTAFIX bootloader updater packages the lock names
 ("otafix-dfu", with a `bootloader` object made from the lock); the GDFU ones likewise ("gdfu-dfu",
 whose `bootloader` object also has the radio `band`) with GDFU's licence, tools/gdfu-LICENSE.txt
-(kind "license"); Lua's licence, tools/LICENSE-lua.txt (the same kind; also published on its own as
-LICENSE-lua.txt); and tools/em-web.tar.gz, kind "em-web"; board and role are null where they do not
+(kind "license"); our licence, the third-party notices and Lua's licence, tools/LICENSE,
+tools/THIRD_PARTY_NOTICES.txt and tools/LICENSE-lua.txt (the same kind; also published on their
+own, without tools/); and tools/em-web.tar.gz, kind "em-web"; board and role are null where they do not
 apply). The nRF52 DFU entries carry sdReq, read from the zip's own manifest.json (for a bootloader
 package it must be the one SoftDevice the lock names).
 
@@ -122,7 +123,8 @@ def table():
             yield f"{prefix}_{r}.ota", "esp-ota", board, ROLE[r]
     yield f"{TDECK_PREFIX}_companion-merged.bin", "esp-merged", TDECK_BOARD, ROLE["companion"]
     yield f"{TDECK_PREFIX}_companion.ota", "esp-ota", TDECK_BOARD, ROLE["companion"]
-    yield LUA_LICENSE, "license", None, None
+    for name in LICENSES:
+        yield name, "license", None, None
 
 
 def tool_table():
@@ -147,7 +149,9 @@ def load_lock(path, script="otafix_lock"):
 
 EM_WEB = "tools/em-web.tar.gz"  # the web flasher's wasm package, in the tools bundle
 GDFU_LICENSE = "tools/gdfu-LICENSE.txt"  # the licence of the GDFU binaries in the bundle
-LUA_LICENSE = "LICENSE-lua.txt"  # the licence of the Lua in the T-Deck images; also in the bundle
+# Published on their own and in the bundle: our licence, those of the third-party code in the images,
+# and Lua's (in the T-Deck images).
+LICENSES = ("LICENSE", "THIRD_PARTY_NOTICES.txt", "LICENSE-lua.txt")
 
 
 def die(msg):
@@ -218,7 +222,7 @@ def main():
         for e in pins["entries"]:
             expected[f"tools/{e['package']}"] = (kind, e["board"], (pins, e))
     expected[GDFU_LICENSE] = ("license", None, None)
-    expected[f"tools/{LUA_LICENSE}"] = ("license", None, None)
+    expected.update({f"tools/{name}": ("license", None, None) for name in LICENSES})
     expected[EM_WEB] = ("em-web", None, None)
     try:
         with tarfile.open(bundle, "r:gz") as t:

@@ -1252,8 +1252,8 @@ not count.
 - `flash`: an image for another board onto a node whose app names the T-Deck is refused, with
   or without `--backup`. A T-Deck image onto a node of ours whose app is not marked needs
   `--backup`, a current backup of that node, as for a foreign image.
-- `backup` (and the safety backup `restore` takes): a node whose app names the T-Deck is read
-  only as `lilygo-tdeck`. An unmarked node of ours is read as `lilygo-tdeck` only if its app
+- `backup` (and the safety backup of `restore --data-only` and `restore --clone-identity`): a node
+  whose app names the T-Deck is read only as `lilygo-tdeck`. An unmarked node of ours is read as `lilygo-tdeck` only if its app
   carries the T-Deck's name (`LilyGo T-Deck`, in every T-Deck image), else it is a RAK3112. A node
   with a foreign image is read as the board you name.
 
@@ -1312,8 +1312,8 @@ piece are left out. For messages they count journal entries in the journal file 
 **The transition.** A T-Deck that runs a T-Deck image built before the marker reads as unmarked:
 back it up (`cargo xtask backup lilygo-tdeck ...`; its image carries the T-Deck's name), then flash
 with `--backup` once. From then on its app is marked. If a gate stops a board you cannot otherwise
-flash, `cargo xtask recover <board> --serial <MAC> <backup>` writes a verified backup of that
-very node back, whole.
+flash, `cargo xtask restore <board> --serial <MAC> <backup>` writes a verified backup of that
+very node back, whole, and saves the board as it is first ([a wrong image](#a-wrong-image)).
 
 **A node that runs another image needs a backup.** If the node has no EmberMesh partition table, or
 its bond store and `/lfs` sit elsewhere, it runs a "foreign" image: stock ZephCore, Arduino
@@ -1344,7 +1344,7 @@ cargo xtask flash rak3112 repeater --serial AA:BB:CC:DD:EE:FF --backup ~/em-back
 
 If the flash fails after the erase, the error says so and names the backup. Put the data back with
 `cargo xtask restore <board> --serial <MAC> <dir> --data-only` once the node runs an image of this
-layout, or use `recover` for the whole flash.
+layout, or without `--data-only` for the whole flash.
 
 `--backup` and `--erase-data` are for ESP32-S3 boards only, and `--erase-data` without `--backup`
 is refused. Do not run `espflash erase-flash` yourself. xtask erases only in `recover` (the whole
@@ -1479,8 +1479,9 @@ stock ZephCore (see [migrating-from-zephcore.md](migrating-from-zephcore.md#go-b
 
 `--data-only` writes only `bond.bin` and then `lfs.bin`, and keeps the app that runs now. It checks
 the partition table on the chip first and refuses if the node runs a foreign layout, because the
-backup's windows would then not be this node's bond store and `/lfs`. Use a full restore or
-`recover` in that case. The safety backup is taken first either way.
+backup's windows would then not be this node's bond store and `/lfs`. It also refuses if that app
+is an image for another board. Use a full restore in both cases. The safety backup is taken before
+anything is written.
 
 If a write does not read back, `restore` stops and says so. If a step fails (for example
 `Timeout while running FlashDeflData`), the error names the step and the address range that may
@@ -1497,11 +1498,39 @@ Restore also stops, with nothing written, when:
   `--data-only`, `bond.bin` or `lfs.bin`);
 - the backup was read from another node. A backup holds one node's identity, so restoring it on a
   different node would give two nodes the same key. Add `--clone-identity` only if you mean that;
+- with `--clone-identity` or `--data-only`, the image on the node is for another board
+  ([below](#a-wrong-image));
+- the backup is of another node and holds an image for another board, as the safety backup of a node
+  with a wrong image does. That image would drive the pins of the other node wrongly. Keep the
+  backup: it may be the only copy of that node's identity. `--data-only --clone-identity` moves
+  only the identity and data;
+- with `--data-only`, the backup holds an image for another board that keeps its data elsewhere:
+  `bond.bin` and `lfs.bin` may then not be the node's data;
 - the safety directory is not empty or is in a git work tree.
+
+#### A wrong image
+
+If an image for another board got onto the node, `backup`, `flash` and `restore --data-only` refuse
+it. Put a backup of this very node back whole:
+
+```sh
+cargo xtask restore xiaos3 --serial AA:BB:CC:DD:EE:FF ~/em-backup/xiaos3
+```
+
+`restore` takes the node's own backup whatever image is on the node, and saves the node as it is
+first. If the node has changed since the backup (new contacts, for example), put its newer data back
+from that safety backup:
+
+```sh
+cargo xtask restore xiaos3 --serial AA:BB:CC:DD:EE:FF ~/em-backup/xiaos3.before-<UTC> --data-only
+```
+
+Use `recover` only if `restore` cannot do it: it erases the whole flash and saves nothing of it. If
+you have no backup of the node, erase nothing: the node has the only copy of its identity.
 
 ### Recover
 
-`recover` is for a node that does not work:
+`recover` is the last way, for a node that `restore` cannot read or write:
 
 ```sh
 cargo xtask recover xiaos3 --serial AA:BB:CC:DD:EE:FF ~/em-backup/xiaos3
@@ -1509,7 +1538,8 @@ cargo xtask recover xiaos3 --serial AA:BB:CC:DD:EE:FF ~/em-backup/xiaos3
 
 It erases the whole flash, writes `full.bin` (in the same steps as `restore`, minus the erases, which the whole-flash erase made redundant), reads all of it back and compares, then resets. It
 is the only command that erases the whole flash. For a backup of the same node it takes no safety
-backup, so run `backup` first if the board still answers. With `--clone-identity`, a backup of
+backup: what changed on the node since that backup is lost. Use `restore` if the board still
+answers. With `--clone-identity`, a backup of
 another node is accepted and the board is backed up first, as in `restore`. If the board does not answer, hold
 BOOT while you plug it in, then run the command.
 

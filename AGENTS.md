@@ -262,14 +262,24 @@ cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask b
   `docs/releases/v<version>.md`, its hand-written summary, exists and `.github/ember-meshcore-ref` on
   `dev` names a full commit (a pull request sets it first). It is published as the latest
   release, not as a pre-release. An agent never starts one.
+- After a final is published, a maintainer brings `main` to the release commit: a fast-forward to the
+  commit of `dev` below the tag, or a pull request from `dev` to `main`
+  (`docs/develop/contributing.md`, "Make a final release"). GitHub takes the README, the issue forms
+  and the scheduled workflows from `main`.
 - The Prerelease workflow writes the full ember-meshcore commit into the tag's
   `.github/ember-meshcore-ref`. Every job of a release builds with that commit, and `manifest.json`
   (`emberMeshcoreCommit`) and the notes name it. The jobs of a release use no caches.
 - A release holds the firmware images, the nRF54 tools, `SHA256SUMS`, the signed manifest and the
   tools bundle `embermesh-tools-<tag>.tar.gz`: the nRF52840 `maint` and `wipe` tools, `em-web`, and
   the bootloader updaters pinned in `.github/otafix.lock` and `.github/gdfu.lock` (with
-  `.github/gdfu-LICENSE.txt`). Lua's licence (`vendor/lua/LICENSE`; Lua is in the T-Deck image) is
-  published as `LICENSE-lua.txt`, on its own and in the bundle.
+  `.github/gdfu-LICENSE.txt`). `LICENSE`, `THIRD_PARTY_NOTICES.txt` and Lua's licence
+  (`vendor/lua/LICENSE`, as `LICENSE-lua.txt`; Lua is in the T-Deck image) are published on their own
+  and in the bundle.
+- `THIRD_PARTY_NOTICES.txt` holds the licences of all software in a release that is not ours. After
+  a change to a `Cargo.lock` or to `vendor/`, make it again with
+  `python3 -I .github/scripts/third_party_notices.py` and commit it; CI (Advisories) refuses an old
+  one. Ported code, C code, fonts and binary libraries are listed by hand in that script (`EXTRAS`):
+  add yours there, with its licence text.
 - A wrong bootloader pin can leave a board that only an SWD probe
   recovers: change a lock only from the released files, and have it reviewed.
 - Firmware version: `<upstream MeshCore version>.<EmberMesh revision>`, for example `1.19.0.1`,
@@ -311,6 +321,12 @@ Reason: a node must be upgradeable from ZephCore in place, and put back.
 - Each local change to a crate in `vendor/` is listed in that crate's `PATCHES.md` and in
   `vendor/VENDOR.md`, in the same commit.
 - Keep patches small. Report a patch upstream when it fixes a bug there.
+- When you change a `Cargo.lock`, a crate in `vendor/` or a dependency, run
+  `python3 -I .github/scripts/cargo_deny.py` (needs `cargo install cargo-deny --locked`; CI:
+  `.github/workflows/advisories.yml`). It checks every lockfile and the vendored crates for security
+  advisories, licences and sources, and refuses a path crate that is neither ours nor in `vendor/`.
+  An accepted advisory goes into `deny.toml` (into
+  `fw-esp/deny.toml` for `fw-esp`), with the reason. Read the terms of a licence before you allow it.
 
 ## Hardware safety
 
