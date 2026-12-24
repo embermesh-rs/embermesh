@@ -186,16 +186,20 @@ pub(crate) fn status_facts<R: Radio>(
     }
 }
 
-/// Applies a network time reading taken at `s.at_ms` (now `now_ms`): sets the wall clock, which
-/// becomes the admin floor's anchor, and holds off the mesh time sync as a manual set does
-/// (ZephCore `noteManualSync` on its SNTP callback). The reading anchors what the uplink signs
-/// with (`sign`) only when [`net_time_signable`] allows it: inside the token window, and within
-/// a day of the time already trusted unless the mesh time sync's consensus agrees. Returns the
-/// step in seconds when the clock was set.
-pub(crate) fn apply_network_time(
+/// Applies a network time reading taken at `s.at_ms` (now `now_ms`): sets the wall clock and
+/// holds off the mesh time sync as a manual set does (ZephCore `noteManualSync` on its SNTP
+/// callback). The reading anchors what the uplink signs with (`sign`) only when
+/// [`net_time_signable`] allows it: inside the token window, and within a day of the time
+/// already trusted unless the mesh time sync's consensus agrees. The admin floor (`anchor`)
+/// follows [`ClockAnchor::set_by_network`] instead. That has no token window, so a node with
+/// firmware too old to sign still gets a floor. `hook` is told whether to ask the time server
+/// again soon (this stands until the next answer, even if a command sets the time meanwhile).
+/// Returns the step in seconds when the clock was set.
+pub(crate) fn apply_network_time<A: UplinkHook>(
     s: SntpSample,
     now_ms: u32,
     sys: &mut Sys<'_>,
+    hook: &mut A,
     anchor: &mut ClockAnchor,
     sign: &mut ClockAnchor,
     timesync: &mut MeshTimeSync,
@@ -207,11 +211,9 @@ pub(crate) fn apply_network_time(
     let trusted = sign.projected(now_ms);
     // `Gps` is the wall clock's trusted external reference: an earlier time is slewed to.
     sys.env.rtc.set(t, TimeSource::Gps).ok()?;
-    anchor.set(t, now_ms);
-    let ts = &*timesync;
-    if net_time_signable(t, ts.build_epoch(), trusted, || {
-        ts.corroborates(now_ms, t, NET_STEP_TRUST_SECS)
-    }) {
+    let agreed = timesync.corroborates(now_ms, t, NET_STEP_TRUST_SECS);
+    hook.ask_time_again(anchor.set_by_network(t, now_ms, agreed));
+    if net_time_signable(t, timesync.build_epoch(), trusted, || agreed) {
         // The time signed with never goes back, even when the clock slews back to `t`.
         sign.set_slewed(t, now_ms, t < before);
     }

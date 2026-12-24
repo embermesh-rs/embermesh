@@ -10,6 +10,11 @@ name: Build images
 # packages, which Release bundles as embermesh-tools-<tag>.tar.gz); Release builds and signs the ESP32-S3
 # images in its own job (esp: false here). Called by Firmware (pull requests, dev and main) and by
 # Release (a tag).
+#
+# Any job of a run can replace another job's artifact, but not its outputs. So each nRF shard gives the
+# hashes of its files as an output, which `images` checks, and `images` gives those of
+# "firmware-images" and "firmware-tools" to Release (.github/scripts/artifact-hashes.sh). Not for the
+# ESP32-S3 files made here: they are never released.
 on:
   workflow_call:
     inputs:
@@ -25,6 +30,17 @@ on:
         description: How long the artifact is kept
         type: number
         default: 14
+      ember-meshcore-ref:
+        description: The ember-meshcore commit to build with (Release gives it; empty for .github/ember-meshcore-ref)
+        type: string
+        default: ""
+    outputs:
+      images-sha256:
+        description: The SHA-256 and name of every file in the "firmware-images" artifact
+        value: ${{ jobs.images.outputs.images }}
+      tools-sha256:
+        description: The same for the "firmware-tools" artifact
+        value: ${{ jobs.images.outputs.tools }}
 
 permissions:
   contents: read
@@ -35,8 +51,10 @@ env:
 
 jobs:
   # One job per shard. To change how many there are, edit the two lists here: `total` is the number
-  # of shards of that family, `index` counts from 0. The esp shards are left out of the list for
-  # Release (not skipped with `if`: a skipped job would make the jobs that need this one skip too).
+  # of shards of that family, `index` counts from 0. For nrf, also change the `nrf-<index>` outputs
+  # below and the step of `images` that checks them (it fails if they do not agree). The esp shards
+  # are left out of the list for Release (not skipped with `if`: a skipped job would make the jobs
+  # that need this one skip too).
   shard:
     name: ${{ matrix.family == 'nrf' && 'nRF52840 and nRF54L15' || 'ESP32-S3' }} images (shard ${{ matrix.index }}, ${{ matrix.total }} in all)
     runs-on: ubuntu-24.04
@@ -49,6 +67,14 @@ jobs:
           ${{ fromJSON(inputs.esp
           && '[{"family":"nrf","index":0,"total":2},{"family":"nrf","index":1,"total":2},{"family":"esp","index":0,"total":4},{"family":"esp","index":1,"total":4},{"family":"esp","index":2,"total":4},{"family":"esp","index":3,"total":4}]'
           || '[{"family":"nrf","index":0,"total":2},{"family":"nrf","index":1,"total":2}]') }}
+    # The hashes of each nRF shard's files. All shards share these names, and the last one that sets
+    # a name wins: so a name per shard, which is empty (not set) in every other shard.
+    # This protects against other jobs, not against a shard that sets another shard's name: both
+    # build from the same lockfile and are trusted alike.
+    outputs:
+      nrf-total: ${{ matrix.family == 'nrf' && matrix.total || '' }}
+      nrf-0: ${{ matrix.family == 'nrf' && matrix.index == 0 && steps.sha256.outputs.files || '' }}
+      nrf-1: ${{ matrix.family == 'nrf' && matrix.index == 1 && steps.sha256.outputs.files || '' }}
     env:
       # A CI-ONLY stand-in OTA public key (the generated private half was deleted unread; nobody
       # can sign for it), built into the ESP32-S3 images so the size gates measure the images
@@ -66,7 +92,12 @@ jobs:
           path: embermesh
           persist-credentials: false
       - uses: ./embermesh/.github/actions/ember-meshcore
+        with:
+          ref: ${{ inputs.ember-meshcore-ref }}
+      # Not on a release tag: cargo does not check a crate it finds in the cache again, so an
+      # earlier run could put its own code into a release.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ github.ref_type != 'tag' }}
         with:
           path: |
             ~/.cargo/registry/index
@@ -111,6 +142,15 @@ jobs:
         env:
           ONLY: p256_selftest
         run: .github/scripts/build-images.sh --p256-selftest
+      # Exactly the files of fw-nrf/out that the upload below takes; `images` refuses any other.
+      - name: SHA-256 of the nRF files
+        id: sha256
+        if: ${{ matrix.family == 'nrf' }}
+        run: |
+          set -euo pipefail
+          shopt -s extglob nullglob
+          .github/scripts/artifact-hashes.sh list files fw-nrf/out/!(*_maint|*_wipe).uf2 \
+            fw-nrf/out/*-ota.zip fw-nrf/out/xiao_nrf54l15_*.{elf,hex} >> "$GITHUB_OUTPUT"
       # Every file the `images` job checks or uploads, the tool images too. For the ESP32-S3 only
       # .bin and .elf, as in "firmware-images-esp" below. Not the plain maint and wipe UF2s, which
       # no artifact below has either: a wipe image is only handed out under its *_WIPE-* name.
@@ -135,6 +175,9 @@ jobs:
     needs: shard
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      images: ${{ steps.sha256.outputs.images }}
+      tools: ${{ steps.sha256.outputs.tools }}
     defaults:
       run:
         working-directory: embermesh
@@ -146,6 +189,26 @@ jobs:
           pattern: image-shard-*
           path: embermesh
           merge-multiple: true
+      # For the script that checks the download: after it and beside it, so that no downloaded file
+      # can take the script's place.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: checkout
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: The nRF files are the ones their shards made
+        env:
+          TOTAL: ${{ needs.shard.outputs.nrf-total }}
+          NRF_0: ${{ needs.shard.outputs.nrf-0 }}
+          NRF_1: ${{ needs.shard.outputs.nrf-1 }}
+        run: |
+          set -euo pipefail
+          lists=("$NRF_0" "$NRF_1")
+          if [ "$TOTAL" != "${#lists[@]}" ]; then
+            echo "::error::there are ${TOTAL:-no} nRF shards, but this step checks the hashes of ${#lists[@]} (see the comment on the job \`shard\`)"
+            exit 1
+          fi
+          printf '%s\n' "${lists[@]}" | ../checkout/.github/scripts/artifact-hashes.sh check fw-nrf/out
       - name: Check the shipped images exist
         run: |
           set -euo pipefail
@@ -217,6 +280,17 @@ jobs:
               test -s "fw-esp/out/${board}_${role}-merged.bin" || { echo "::error::missing ${board}_${role}-merged.bin"; exit 1; }
             done
           done
+      # Exactly the files that the two uploads below take from fw-nrf/out; Release refuses any other.
+      - name: SHA-256 of the images and of the tool images
+        id: sha256
+        run: |
+          set -euo pipefail
+          shopt -s extglob
+          {
+            ../checkout/.github/scripts/artifact-hashes.sh list images fw-nrf/out/!(*_maint-*|*_wipe-*|*_WIPE-*)
+            ../checkout/.github/scripts/artifact-hashes.sh list tools fw-nrf/out/*_maint-ota.zip \
+              fw-nrf/out/*_wipe-ota.zip fw-nrf/out/*_WIPE-identity-and-contacts.uf2
+          } >> "$GITHUB_OUTPUT"
       # Tool images (*_maint.*, *_wipe.*, and the wipe UF2 *_WIPE-*) are not in "firmware-images":
       # they are published only inside the tools bundle (see "firmware-tools" below). The
       # exclusions must come after the includes they remove from.

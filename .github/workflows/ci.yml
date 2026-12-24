@@ -238,6 +238,10 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-root-
       - name: Unit tests of release-manifest.py
         run: python3 -I .github/scripts/test_release_manifest.py
+      # The release tag, its notes, the ember-meshcore commit, the check that CI passed, and what the
+      # publish job of release.yml tells GitHub.
+      - name: Unit tests of the tag, notes and publish steps
+        run: python3 -I .github/scripts/test_release_scripts.py
       - name: Unit tests of check-release-boards.py
         run: python3 -I .github/scripts/test_check_release_boards.py
       # The split of build.yml's image jobs.

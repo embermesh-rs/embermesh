@@ -404,7 +404,13 @@ fn s6_never_forwards_even_with_repeat_on() {
                 .expect("node");
             sim.cli(node, "set repeat on").expect("cli");
             let out = sim.console_output(node);
-            assert!(out.contains("repeat is now ON"), "{out}");
+            // The sensor refuses the setting, as ZephCore's.
+            let want = if kind == RoleKind::Sensor {
+                "ERR - repeat now deprecated"
+            } else {
+                "OK - repeat is now ON"
+            };
+            assert!(out.contains(want), "{out}");
             let src = Pc::new(&mut sim, "src", 40, &[node]);
             let far = Pc::new(&mut sim, "far", 41, &[node]);
             sim.run_for(2_000);

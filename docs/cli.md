@@ -92,7 +92,7 @@ the BLE PIN from the app. The `wifi.*` commands exist on companions with WiFi on
 |---|---|
 | `clock` | Current UTC time |
 | `clock sync` | Set the clock from the sender's timestamp. A later time is set at once: `OK - clock set: <time>`. An earlier one is slewed: the clock runs at 11/12 speed until it matches, so it never goes back (`OK - clock slewing back <n> s`; a minute ahead takes 12 minutes, an hour 12 hours). A time before the firmware's build day is refused: `ERR: clock cannot go before the build day` |
-| `time <unix>` | Set the clock, as `clock sync`: `OK - clock set: <time>`, `OK - clock slewing back <n> s`, or `(ERR: clock cannot go before the build day)` |
+| `time <unix>` | Set the clock, as `clock sync`: `OK - clock set: <time>`, `OK - clock slewing back <n> s`, or `(ERR: clock cannot go before the build day)`. On a repeater, room server or sensor, a wrong time sent by a remote admin locks nobody out: send the right one before the node reboots **(EM)** |
 
 A new set while the clock is slewing starts from the time shown: an earlier time restarts the slew,
 a later one steps the clock and ends it. The companion app's time sync, GPS, network time and the
@@ -111,8 +111,8 @@ and the mesh time sync cannot set an earlier time while a slew is running.
 | `neighbor.remove <pubkey hex>` | `OK`, or `ERR: bad pubkey`. A key prefix matches |
 | `discover.neighbors` | Repeater only. `OK - Discover sent`; anything after the command gives `Err - discover.neighbors has no options`. EM refusals as for `advert` |
 | `password <new>` | Set the admin password (up to 15 characters). `password now: <new>`. An empty password replies `Error: empty admin password` **(EM: so does one of only spaces)**. One equal to the guest password, or to a set read-only password, replies `Error, must differ from guest and ro passwords` |
-| `setperm <perms hex> <pubkey hex>` | Repeater, room server, sensor. App format. `OK`, `Err - bad params`, `Err - bad pubkey`, `Err - invalid params`. Saved at once **(EM)** |
-| `setperm <pubkey hex> <perms dec>` | Same, Arduino format |
+| `setperm <perms hex> <pubkey hex>` | Repeater, room server, sensor. App format. `OK`, `Err - bad params`, `Err - bad pubkey`, `Err - invalid params`. Saved at once **(EM)**; on the room server about 5 s later, or before a reboot or power-off |
+| `setperm <pubkey hex> <perms dec>` | Same, Arduino format. `setperm <pubkey hex> 0` removes the client. It also lets a client back in that is refused because its clock was once far ahead: remove it, then let it log in again with the right time. Do it on the local console, or from another admin if the node's clock was set by a trusted source **(EM)**. Check the node's clock first, and set it with `time <unix>` if it is behind: what someone recorded of that client that is dated after the node's time can work again after the removal. On the local console of a node whose clock no trusted source has set, any older recording of it can too. See [differences.md](differences.md#security-and-access) |
 | `get acl` | **Local only.** Repeater, room server, sensor. `ACL:` then one `<perms hex> <pubkey hex>` line per entry. Guest entries (permissions 0) are skipped |
 | `room.post <message>` | Room server. Post as the server: `OK`, or `Err - empty message` |
 | `io`, `io <hex>`, `io r\|s\|t <hex>` | Sensor. Reads the board's GPIO word in hex, or writes it, or resets, sets or toggles the given bits, and replies the word read back. Whole word only: `iox` is not `io`. Unreadable hex: `Err - bad params`. **(EM: no board here has GPIO; it reads 0 and ignores writes)** |
@@ -162,7 +162,7 @@ replies `OK` but changes nothing. Changing the power in the phone app works at o
 
 | Command | Reply or effect |
 |---|---|
-| `get repeat`, `set repeat <on\|off>` | Forwarding. A room server and a sensor never forward: `set repeat on` on a room server replies `ERR - repeat now deprecated`. On a companion it is off-grid mode: local only, moves the radio to the nearest of 433.000, 869.495 or 918.000 MHz |
+| `get repeat`, `set repeat <on\|off>` | Forwarding. A room server and a sensor never forward: `set repeat on` on either replies `ERR - repeat now deprecated`. On a companion it is off-grid mode: local only, moves the radio to the nearest of 433.000, 869.495 or 918.000 MHz |
 | `get flood.max`, `set flood.max <0-64>` | Max flood hops. Default 64 |
 | `get flood.max.unscoped`, `set flood.max.unscoped <0-64>` | For floods with no region. Default 64 |
 | `get flood.max.advert`, `set flood.max.advert <0-64>` | For advert floods. Default 8 |
@@ -379,7 +379,7 @@ Repeater, room server and sensor roles with a region table.
 | `get guest.password`, `set guest.password <pw>` | Guest password. A non-empty one equal to the admin or read-only password replies `Error, must differ from admin and ro passwords` |
 | `get ro.password`, `set ro.password <pw>`, `set ro.password` | Read-only password (repeater and sensor logins get the read-only role; the room server keeps it unused). `> <pw>`; `OK`. With no value it is cleared (read-only logins off). A non-empty one equal to the admin or guest password replies `Error, must differ from admin and guest passwords` |
 | `get owner.info`, `set owner.info <text>` | Use `\|` for a newline |
-| `get allow.read.only`, `set allow.read.only <on\|off>` | Room server only |
+| `get allow.read.only`, `set allow.read.only <on\|off>` | Room server only. On: anyone can log in as a read-only guest. After 4 wrong passwords in 180 seconds no password is checked until the time is over: a login gets guest rights, also with the right password. Admins and members the room knows keep their rights. If someone keeps sending wrong passwords, this goes on for as long as they do. The way out: add the key with `setperm <pubkey hex> 3` (admin) or `2` (member), on the local console or from an admin the room knows **(EM)** |
 | `get tz.offset`, `set tz.offset <-12..14>` | Display time zone in hours. Companion: any number in range, `OK`, else `Error, must be from -12 to +14`; shown as set (`> 5.3`, `> 5.75`). Other roles: whole quarter hours (`5.75`), `OK - tz.offset=5.75`. Display only; the clock stays UTC. On the T-Deck companion it also sets the screen's time zone to "Manual offset" (see [differences.md](differences.md)) |
 | `get bootloader.ver` | The UF2 bootloader's version token, for example `> 0.9.2-OTAFIX2.3-BP1.4` or `> gdfu-<version>`, or `> unknown` if the board has none (nRF54L15, ESP32-S3) or the bootloader's version text is not found |
 | `get ota.ap`, `set ota.ap <open\|password>` | **(EM)** ESP32-S3 repeater and room server with the hotspot only; elsewhere, also on the `repeater_uplink` and `room_server_uplink` images (no hotspot), `??: ota.ap` and `unknown config: ota.ap ...`. Whether the OTA hotspot is open (default) or WPA2 with a new key for each `start ota`, shown in its reply. `> open` or `> password`; `OK - ota.ap=<value>`; any other value: `Error: must be open or password`. See [ota.md](ota.md#protect-the-hotspot) |

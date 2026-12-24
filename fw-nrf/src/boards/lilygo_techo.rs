@@ -128,8 +128,14 @@ pub static SPEC: BoardSpec = BoardSpec {
     // P1.05, `tcxo_enable` P0.21) as they are and holds the LoRa NRESET low, and the e-paper
     // keeps its picture; the UI only switches the front light (`disp_pwr_enable`, P1.11, active
     // high) off. The GPS enable (P1.02) goes with `gps::shutdown`. Whether cutting the three
-    // rails as well saves current is a System OFF measurement, not a ZephCore fact.
-    off_pins: &[(1, 11, Level::Low)],
+    // rails as well saves current is a System OFF measurement, not a ZephCore fact. The LEDs (blue
+    // P0.14, green P0.15) go off (active low: the LED task cannot run once the executor halts, so a
+    // lit LED would stay lit).
+    off_pins: &[
+        (1, 11, Level::Low),
+        (0, 14, Level::High),
+        (0, 15, Level::High),
+    ],
     // An SX1262 board.
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,

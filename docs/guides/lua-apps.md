@@ -63,15 +63,17 @@ A new app, or an app whose files changed, asks first. The page is called "Allow 
 two pages: "1 of 2" and "2 of 2". Cancel is the button that is lit when a page opens. Move with the
 trackball or Left and Right, and press Enter.
 
-On the first page you read the app's name, its version and id, and what it asks for. The words are:
+On the first page you read the app's name, its version and id, and what it asks for. While a line
+about a permission is below the edge, the right button says "More" and scrolls down. When you have
+seen all of them it says "Next". The words, in the order of the page, are:
 
 | The page says | What the app can do |
 |---|---|
+| "Read your messages, old and new." | Read the messages in all your chats, also new ones as they arrive. The device keeps the last 1,000 |
+| "Offer to send messages. You OK each one." | Ask you to send a message. Nothing goes out until you press Send |
 | "Use the whole screen. It can look like a page of this device." | Draw anything on the whole screen, also the top bar. It can imitate a screen of the T-Deck |
 | "See your contacts: names, when last heard, hops." | Read your contact list. It does not get your contacts' keys, only the first 6 bytes of each public key as an id |
 | "See the names of your channels." | Read the names of your channels. It does not get their secrets |
-| "Read your messages, old and new." | Read the messages in all your chats, also new ones as they arrive. The device keeps the last 1,000 |
-| "Offer to send messages. You OK each one." | Ask you to send a message. Nothing goes out until you press Send |
 
 If the app asks for none of these, you read "It asks for nothing special." Every app can always
 read keys pressed, trackball and touch, keep its own notes, and read the node's name, battery, time
@@ -158,7 +160,8 @@ seconds. After three such answers in a row, it cannot ask again until you open i
 If the files of an allowed app change on the card, the row says "Changed since you allowed it" and
 the app asks again when you open it. The "Allow app?" page says "Changed since you allowed it." If
 the version number is the same, it adds "Same version number, different files." A permission that is
-new is marked "NEW:". If nothing was added, the page says "Permissions are the same."
+new is marked "NEW:" and stands before the old ones; only reading and offering messages always come
+first. If nothing was added, the page says "Permissions are the same."
 
 Read the page as for a new app. Allow it only if you expected the change. Cancel leaves it as it is:
 the app does not open.

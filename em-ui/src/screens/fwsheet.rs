@@ -846,7 +846,8 @@ impl Ask {
                 "Discard update?",
                 fmt!(
                     160,
-                    "The staged update is deleted. The running firmware stays."
+                    "The staged update is deleted. The running firmware stays. Restart the T-Deck \
+                     before another update."
                 ),
                 "Discard",
                 "Cancel",

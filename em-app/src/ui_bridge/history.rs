@@ -41,6 +41,9 @@ pub(crate) struct Entry {
     pub(crate) rx: Option<RxPath>,
     /// Outgoing: the packet hash of the flooded packet last sent for it (all zero: none).
     pub(crate) sent_hash: [u8; 8],
+    /// Outgoing, to a channel: the [`short_tag`](super::CChannel::short_tag) of that channel, because
+    /// another one can take its slot (0: not known, for a message of an earlier boot).
+    pub(crate) chan: u32,
     /// Outgoing: whether an app on the card proposed it, and to whom exactly.
     #[cfg(feature = "apps")]
     pub(crate) card_app: super::card_apps::CardApp,
@@ -116,6 +119,7 @@ impl Entry {
             prev_ack: self.prev_ack,
             rx: self.rx,
             sent_hash: self.sent_hash,
+            chan: self.chan,
             #[cfg(feature = "apps")]
             card_app: self.card_app,
             old_uid: self.old_uid,
@@ -124,8 +128,9 @@ impl Entry {
         e
     }
 
-    /// The UI's copy.
-    pub(crate) fn to_message(&self) -> Message {
+    /// The UI's copy. `chan`: the tag, as in [`chan`](Self::chan), of the channel that its
+    /// conversation is now.
+    pub(crate) fn to_message(&self, chan: Option<u32>) -> Message {
         Message {
             id: self.id,
             conv: self.conv,
@@ -138,6 +143,7 @@ impl Entry {
             snr_x4: self.snr_x4,
             sent_as_flood: self.sent_as_flood,
             via_app: self.via_app,
+            other_channel: self.outgoing && chan.is_some_and(|c| c != self.chan),
             #[cfg(feature = "apps")]
             by_card_app: self.card_app != super::card_apps::CardApp::No,
         }
@@ -270,6 +276,7 @@ impl History {
             prev_ack: 0,
             rx: None,
             sent_hash: [0; 8],
+            chan: 0,
             #[cfg(feature = "apps")]
             card_app: super::card_apps::CardApp::No,
             #[cfg(any(test, feature = "sd"))]
@@ -400,10 +407,11 @@ impl History {
 
     /// One bounded step of the forward copy of a page: copies the messages of `conv` from
     /// `cur` up to (not including) `end` into `out`, until `out` is full or `chunk` ids were
-    /// looked at. Never grows `out` past its capacity. Done (true) once `cur` reached `end`.
+    /// looked at. `chan`: see [`Entry::to_message`]. Never grows `out` past its capacity. Done (true) once `cur` reached `end`.
     pub(crate) fn copy_forward(
         &self,
         conv: ConvId,
+        chan: Option<u32>,
         cur: &mut u32,
         end: u32,
         out: &mut Vec<Message>,
@@ -423,7 +431,7 @@ impl History {
             if let Some(e) = self.get(MsgId(*cur))
                 && e.conv == conv
             {
-                out.push(e.to_message());
+                out.push(e.to_message(chan));
             }
             *cur = cur.wrapping_add(1);
         }
@@ -622,6 +630,6 @@ mod tests {
         let e = h.get(id).expect("held");
         assert_eq!(e.text_len(), 160);
         assert!(e.text().chars().all(|c| c == '\u{e9}'));
-        assert_eq!(e.to_message().text.as_str(), e.text());
+        assert_eq!(e.to_message(None).text.as_str(), e.text());
     }
 }

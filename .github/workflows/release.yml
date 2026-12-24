@@ -1,15 +1,31 @@
 name: Release
 
-# Pushing a pre-release tag (v1.19.0.1-rc.1) builds every image and makes a GitHub pre-release with
+# A release tag builds every image and makes a GitHub release: a pre-release for v1.19.0.1-rc.1, the
+# latest release for v1.19.0.1 (a final; .github/scripts/release-tag.sh tells them apart, and the
+# GitHub flag, the manifest's `prerelease` and the notes follow it). The release has
 # the nRF52840 UF2 images and OTA packages (*-ota.zip), the nRF54L15 hex and ELF images, the
 # ESP32-S3 signed OTA packages (.ota) and merged images (-merged.bin), the nRF54 flashing tools,
 # the tools bundle (embermesh-tools-<tag>.tar.gz: the nRF52 maint and wipe tools, the pinned
 # OTAFIX bootloader updaters (.github/otafix.lock), the pinned GDFU bootloader updaters
 # (.github/gdfu.lock) with GDFU's licence, Lua's licence, and em-web.tar.gz, the web flasher's wasm
 # package), Lua's licence (LICENSE-lua.txt: Lua is part of the T-Deck images), SHA256SUMS and the signed
-# manifest.json (+ manifest.json.sig), with notes generated from the commits since the previous tag. The Prerelease
-# workflow starts it by hand on the tag it makes (Run workflow, on a tag, does the same as pushing
-# that tag). Only -rc.<n> tags are accepted: a final release is a decision for a later change here.
+# manifest.json (+ manifest.json.sig), with notes generated from the commits since the release before
+# it (.github/scripts/release-notes.sh). A final also needs its hand-written summary,
+# docs/releases/<tag>.md. The Prerelease workflow makes both kinds of tag and starts this workflow on
+# them (Run workflow, on a tag, does the same as pushing that tag). Do not make a tag by hand: a
+# final that is not what that workflow makes, on top of a commit of dev that passed CI, is refused
+# (.github/scripts/check-final-tag.sh).
+#
+# The protocol library. The check job looks up the ember-meshcore commit once (one of a branch or a
+# tag of that repository, never of a fork), every job checks out that commit, and the manifest
+# (`emberMeshcoreCommit`) and the notes name it. "Re-run failed jobs" and the re-run of one job keep
+# the check job's result, so they build with the same commit.
+#
+# No caches. The jobs of a release restore nothing that an earlier run saved: cargo does not check
+# a crate it finds in its cache again, so code that once ran in CI could change what is released,
+# or the signer. Everything is downloaded anew and checked by cargo, rustup or a lock (the
+# Espressif toolchain has no published checksums that espup checks: only HTTPS from GitHub's
+# releases, with or without a cache).
 # Boards whose status is `untested` (Board::status in xtask/src/table.rs; `xtask list --json`: the
 # RAK3112, the LilyGo T-Deck, the Heltec WiFi LoRa 32 V3, V4 and V4-R8, the
 # B&Q Station G2, the LilyGo T-Beam Supreme, the Seeed SenseCAP Solar Node P1, the Heltec T114, the Seeed Wio Tracker L1, the RAK WisMesh Tag, the Elecrow ThinkNode M3 and M1 and the LilyGo T-Echo Lite) are published too, marked Untested in the notes and
@@ -26,22 +42,30 @@ name: Release
 #
 # Trust boundary. Code that runs third-party build code (cargo build scripts and proc-macros, the
 # ember-meshcore checkout) never runs in a job that has a secret or the `release` environment, and
-# the jobs that have one run no repository code but a few scripts and no cargo:
+# the jobs that have one run no repository code but a few scripts and no cargo. A build job could
+# replace another job's artifact, but not its outputs: so every job that makes files for another one
+# gives their SHA-256 as an output, and every job that downloads files checks them against it before
+# it uses one. Mostly with .github/scripts/artifact-hashes.sh, which stops the release at a changed,
+# missing, extra or linked file and at an empty output. The jobs:
 #   - build jobs (build, esp-build, em-web, signer, scripts, otafix, gdfu): no environment, no
 #     secret, read-only token. They upload artifacts. otafix and gdfu download the pinned OTAFIX and
 #     GDFU updaters (data only, sha256 checked against the lock) and repackage them with the
 #     signer's xtask.
 #   - signing jobs (esp-sign, manifest-sign): environment `release`, token {contents: read,
-#     actions: read}, no checkout, no cargo, no composite action. They download artifacts (the
-#     signer binary built by `signer`, and two scripts uploaded by `scripts` from a checkout of
-#     this commit that ran nothing else), then generate, sign and verify. The signing key is in the
-#     environment of one step each; GH_TOKEN only in the steps that run `gh`.
+#     actions: read}, no checkout, no cargo, no composite action. They download artifacts (the files
+#     to sign, the signer binary built by `signer`, and the scripts uploaded by `scripts` from a
+#     checkout of this commit that ran nothing else), check them, then generate, sign and verify.
+#     They run only copies of the named files, and sign nothing if a file to sign is changed, missing
+#     or extra. The signing key is in the environment of one step each; GH_TOKEN only in the steps
+#     that run `gh`.
 #   - assemble: no environment; collects and checks the files, no key. It runs the signer's xtask
 #     only for `xtask list --json` (the board table the checks and the notes read).
-#   - publish: contents: write, no environment, no secret; creates a DRAFT release with every file
-#     and the signed manifest, and publishes it last, so a published release always has its
-#     manifest. If the job dies between the draft and the publish step, a draft is left: delete
-#     it (and its tag stays) before re-running. Nothing is deployed anywhere.
+#   - publish: contents: write, no environment, no secret, and of the repository's code only
+#     artifact-hashes.sh (from `scripts`, checked); creates a DRAFT release with every file
+#     and the signed manifest, compares its files with the ones here, and publishes it last, so a
+#     published release always has all its files. If the job dies before that, a draft is left: a
+#     re-run deletes it and starts again. It stops at a published release of the tag, and at a draft
+#     that somebody else made. Nothing is deployed anywhere.
 # The signer binary is built by a job without the environment, so what the signing jobs run is only
 # as trustworthy as that build; the key still never meets a build script or proc-macro.
 on:
@@ -61,28 +85,61 @@ jobs:
     name: Check the tag
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # For a final release: whether CI and Firmware passed.
+      actions: read
+    outputs:
+      # "true" for v1.19.0.1-rc.1, "false" for v1.19.0.1.
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      # The full commit of ember-meshcore that every job of this release builds with.
+      ember-meshcore-sha: ${{ steps.library.outputs.sha }}
     steps:
-      - name: A pre-release tag
-        env:
-          REF: ${{ github.ref }}
-        run: |
-          if ! [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
-            echo "::error::Run this on a pre-release tag like v1.19.0.1-rc.1 (Use workflow from: Tags), not $REF"
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # dev and its history, for a final release.
+          fetch-depth: 0
           persist-credentials: false
+      # Use workflow from: Tags. A branch is refused, whatever its name.
+      - name: A release tag (v1.19.0.1-rc.1 or v1.19.0.1)
+        id: tag
+        env:
+          REF: ${{ github.ref }}
+        run: .github/scripts/release-tag.sh "$REF" >> "$GITHUB_OUTPUT"
       - name: Tag matches embermesh/src/version.rs
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          TAG_VERSION: ${{ steps.tag.outputs.version }}
         run: |
           version="$(.github/scripts/version.sh)"
-          if [ "${TAG%%-*}" != "v$version" ]; then
+          if [ "$TAG_VERSION" != "$version" ]; then
             echo "::error::Tag $TAG does not match the version in embermesh/src/version.rs ($version)"
             exit 1
           fi
-          .github/scripts/ember-meshcore-ref.sh > /dev/null
+      - name: A final release has its summary and names a full ember-meshcore commit
+        if: ${{ steps.tag.outputs.prerelease != 'true' }}
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          .github/scripts/release-summary.sh "$TAG" > /dev/null
+          ref="$(.github/scripts/ember-meshcore-ref.sh)"
+          if ! [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::.github/ember-meshcore-ref of $TAG names \"$ref\", not a full commit: make a final release with the Prerelease workflow, not by hand"
+            exit 1
+          fi
+      # The Prerelease workflow checks CI before it tags; this holds for a tag pushed by hand too.
+      - name: A final release is a commit of dev that passed CI and Firmware
+        if: ${{ steps.tag.outputs.prerelease != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check-final-tag.sh dev
+      - name: The ember-meshcore commit, once for every job
+        id: library
+        run: |
+          ref="$(.github/scripts/ember-meshcore-ref.sh)"
+          sha="$(.github/scripts/ember-meshcore-sha.sh "$ref")"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Built with ember-meshcore \`$sha\` (\`$ref\`)" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: check
@@ -91,6 +148,7 @@ jobs:
       selftest: false
       esp: false
       retention-days: 7
+      ember-meshcore-ref: ${{ needs.check.outputs.ember-meshcore-sha }}
 
   # The signer: the xtask, built here with no environment and no secret, uploaded as an artifact
   # for the signing jobs to run (`xtask sign`, `sign-manifest`, `verify-manifest`). The signing jobs
@@ -103,6 +161,9 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      # Of the xtask, for the signing jobs to check what they download.
+      sha256: ${{ steps.sha256.outputs.sha256 }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
@@ -115,18 +176,17 @@ jobs:
           path: embermesh
           persist-credentials: false
       - uses: ./embermesh/.github/actions/ember-meshcore
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-root-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-root-
+          ref: ${{ needs.check.outputs.ember-meshcore-sha }}
       - name: Install the stable host toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Build the xtask
         run: cargo build --locked -p xtask --release
+      - name: SHA-256 of the xtask
+        id: sha256
+        run: |
+          sum="$(sha256sum target/release/xtask)"
+          echo "sha256=${sum%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: xtask-signer
@@ -134,21 +194,32 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The scripts the signing jobs run, copied out of a checkout of this commit by a job that runs
-  # nothing else (no cargo, no ember-meshcore), so they cannot have been changed by a build. An
-  # artifact, not a checkout in the signing jobs, which have no checkout step at all.
+  # The scripts that the signing jobs and publish run, copied out of a checkout of this commit by a
+  # job that runs nothing else (no cargo, no ember-meshcore), so they cannot have been changed by a
+  # build. An artifact, not a checkout in those jobs, which have no checkout step at all.
   scripts:
-    name: Release scripts for the signing jobs
+    name: Release scripts for the signing jobs and publish
     needs: check
     if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      # Of the scripts and of the locks, as `sha256sum` prints them, for the signing jobs to check
+      # what they download.
+      scripts-sha256: ${{ steps.sha256.outputs.scripts }}
+      locks-sha256: ${{ steps.sha256.outputs.locks }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: SHA-256 of the scripts and the locks
+        id: sha256
+        run: |
+          scripts="$(cd .github/scripts && sha256sum release-manifest.py otafix_lock.py gdfu_lock.py verify-esp-key.py artifact-hashes.sh)"
+          locks="$(cd .github && sha256sum otafix.lock gdfu.lock)"
+          printf 'scripts<<END\n%s\nEND\nlocks<<END\n%s\nEND\n' "$scripts" "$locks" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-scripts
@@ -157,8 +228,10 @@ jobs:
             .github/scripts/otafix_lock.py
             .github/scripts/gdfu_lock.py
             .github/scripts/verify-esp-key.py
+            .github/scripts/artifact-hashes.sh
           if-no-files-found: error
-          retention-days: 1
+          # As the other inputs of `publish`, so that job can be run again later.
+          retention-days: 7
       # The OTAFIX pin, for the manifest (the signing job has no checkout).
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -188,6 +261,9 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+    outputs:
+      # Of the list of the uploaded images, for esp-sign to check what it downloads.
+      images-sha256: ${{ steps.images.outputs.sha256 }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
@@ -209,14 +285,8 @@ jobs:
           path: embermesh
           persist-credentials: false
       - uses: ./embermesh/.github/actions/ember-meshcore
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-fw-esp-${{ hashFiles('embermesh/fw-esp/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-fw-esp-
+          ref: ${{ needs.check.outputs.ember-meshcore-sha }}
       - name: Install the stable host toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: ./embermesh/.github/actions/esp-toolchain
@@ -288,6 +358,16 @@ jobs:
           fw-esp/out/station_g2_*.bin fw-esp/out/lilygo_tbeam_supreme_*.bin
           fw-esp/out/heltec_v3_*.bin fw-esp/out/heltec_v4_*.bin fw-esp/out/heltec_v4r8_*.bin
           fw-esp/out/lilygo_tdeck_companion*.bin
+      # The list holds exactly the files uploaded below; esp-sign refuses anything else.
+      - name: SHA-256 of the images to sign
+        id: images
+        run: |
+          set -euo pipefail
+          cd fw-esp/out
+          sha256sum {xiao_esp32s3,rak3112,lilygo_tbeam_1w,station_g2,lilygo_tbeam_supreme}_*{.ota,-merged.bin} \
+            {heltec_v3,heltec_v4,heltec_v4r8}_*{.ota,-merged.bin} lilygo_tdeck_companion{.ota,-merged.bin} > SHA256SUMS
+          sum="$(sha256sum SHA256SUMS)"
+          echo "sha256=${sum%% *}" >> "$GITHUB_OUTPUT"
       # The published ones only: the OTA packages (unsigned here) and the merged images.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -311,6 +391,7 @@ jobs:
             embermesh/fw-esp/out/heltec_v4r8_*-merged.bin
             embermesh/fw-esp/out/lilygo_tdeck_companion.ota
             embermesh/fw-esp/out/lilygo_tdeck_companion-merged.bin
+            embermesh/fw-esp/out/SHA256SUMS
           if-no-files-found: error
           retention-days: 1
 
@@ -328,6 +409,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      # Of the uploaded files, for assemble to check what it downloads.
+      sha256: ${{ steps.sha256.outputs.sha256 }}
     env:
       EM_OTA_PUBKEY: ${{ vars.EM_OTA_PUBKEY }}
     steps:
@@ -344,9 +428,32 @@ jobs:
         run: |
           set -euo pipefail
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name firmware-images-esp-unsigned --dir images
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-scripts --dir scripts
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer-download
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-scripts --dir scripts-download
+      # Copied by name into new directories, checked there and run there: a download may hold more,
+      # such as a __pycache__ that Python would run instead of a checked script.
+      - name: The signer and the scripts are the ones their jobs made
+        env:
+          SIGNER_SHA256: ${{ needs.signer.outputs.sha256 }}
+          SCRIPTS_SHA256: ${{ needs.scripts.outputs.scripts-sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir signer scripts
+          cp signer-download/xtask signer/
+          cp scripts-download/release-manifest.py scripts-download/otafix_lock.py \
+            scripts-download/gdfu_lock.py scripts-download/verify-esp-key.py \
+            scripts-download/artifact-hashes.sh scripts/
+          (cd signer && sha256sum --check --strict <<< "$SIGNER_SHA256  xtask")
+          (cd scripts && sha256sum --check --strict <<< "$SCRIPTS_SHA256")
           chmod 0755 signer/xtask
+      # Exactly the files of SHA256SUMS, which esp-build made, and that list itself, whose hash is the
+      # output of that job.
+      - name: The images are the ones esp-build made
+        env:
+          LIST_SHA256: ${{ needs.esp-build.outputs.images-sha256 }}
+        run: |
+          set -euo pipefail
+          { cat images/SHA256SUMS; echo "$LIST_SHA256  SHA256SUMS"; } | bash scripts/artifact-hashes.sh check images
       # The only step with the signing key: on stdin, out of the environment of the xtask, and no core dump.
       - name: Sign the OTA packages
         env:
@@ -370,6 +477,10 @@ jobs:
           images/heltec_v4_*.ota images/heltec_v4_*-merged.bin
           images/heltec_v4r8_*.ota images/heltec_v4r8_*-merged.bin
           images/lilygo_tdeck_companion.ota images/lilygo_tdeck_companion-merged.bin
+      # images/ holds exactly the files that esp-build listed (checked above), the .ota files signed since.
+      - name: SHA-256 of the signed images
+        id: sha256
+        run: bash scripts/artifact-hashes.sh list sha256 images/*.ota images/*-merged.bin >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: firmware-images-esp-release
@@ -404,6 +515,9 @@ jobs:
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      # Of em-web.tar.gz, for assemble to check what it downloads.
+      sha256: ${{ steps.sha256.outputs.sha256 }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
@@ -416,14 +530,8 @@ jobs:
           path: embermesh
           persist-credentials: false
       - uses: ./embermesh/.github/actions/ember-meshcore
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-${{ runner.os }}-em-web-${{ hashFiles('embermesh/Cargo.lock', 'ember-meshcore/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-em-web-
+          ref: ${{ needs.check.outputs.ember-meshcore-sha }}
       - name: Install the stable host toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Build em-web
@@ -436,6 +544,9 @@ jobs:
             -cf - em_web.js em_web_bg.wasm em_web.d.ts em_web_bg.wasm.d.ts \
             | gzip -n > "$RUNNER_TEMP/em-web/em-web.tar.gz"
           tar -tzf "$RUNNER_TEMP/em-web/em-web.tar.gz"
+      - name: SHA-256 of em-web.tar.gz
+        id: sha256
+        run: .github/scripts/artifact-hashes.sh list sha256 "$RUNNER_TEMP/em-web/em-web.tar.gz" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: em-web-tools
@@ -457,6 +568,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      # Of the packages, for assemble to check what it downloads.
+      sha256: ${{ steps.sha256.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -468,8 +582,16 @@ jobs:
           set -euo pipefail
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
           chmod 0755 signer/xtask
+      - name: The xtask is the one the signer job built
+        env:
+          SIGNER_SHA256: ${{ needs.signer.outputs.sha256 }}
+        run: |
+          sha256sum --check --strict <<< "$SIGNER_SHA256  signer/xtask"
       - name: Fetch, verify and repackage the updaters
         run: .github/scripts/otafix.sh .github/otafix.lock "$RUNNER_TEMP/otafix" signer/xtask
+      - name: SHA-256 of the OTAFIX packages
+        id: sha256
+        run: .github/scripts/artifact-hashes.sh list sha256 "$RUNNER_TEMP"/otafix/*.zip >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: otafix-tools
@@ -490,6 +612,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      # Of the packages, for assemble to check what it downloads.
+      sha256: ${{ steps.sha256.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -501,8 +626,16 @@ jobs:
           set -euo pipefail
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
           chmod 0755 signer/xtask
+      - name: The xtask is the one the signer job built
+        env:
+          SIGNER_SHA256: ${{ needs.signer.outputs.sha256 }}
+        run: |
+          sha256sum --check --strict <<< "$SIGNER_SHA256  signer/xtask"
       - name: Fetch, verify and repackage the updaters
         run: .github/scripts/gdfu.sh .github/gdfu.lock "$RUNNER_TEMP/gdfu" signer/xtask
+      - name: SHA-256 of the GDFU packages
+        id: sha256
+        run: .github/scripts/artifact-hashes.sh list sha256 "$RUNNER_TEMP"/gdfu/*.zip >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: gdfu-tools
@@ -515,12 +648,17 @@ jobs:
   # the publish job publishes.
   assemble:
     name: Collect the release files
-    needs: [build, esp-sign, em-web, otafix, gdfu, signer]
+    needs: [check, build, esp-sign, em-web, otafix, gdfu, signer]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
       actions: read
+    outputs:
+      # Of dist/SHA256SUMS, the list of the published files, and of the notes, for manifest-sign and
+      # publish to check what they download.
+      dist-sha256: ${{ steps.dist.outputs.sha256 }}
+      notes-sha256: ${{ steps.notes.outputs.sha256 }}
     env:
       TAG: ${{ github.ref_name }}
     steps:
@@ -551,6 +689,32 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
           chmod 0755 signer/xtask
 
+      # It runs here, before a step that has a token, and what this job collects is signed.
+      - name: The xtask is the one the signer job built
+        env:
+          SIGNER_SHA256: ${{ needs.signer.outputs.sha256 }}
+        run: |
+          sha256sum --check --strict <<< "$SIGNER_SHA256  signer/xtask"
+
+      # Each directory of the download step holds exactly the files that the job which made them
+      # listed. Nothing has used one of them yet.
+      - name: The files are the ones their jobs made
+        env:
+          IMAGES_SHA256: ${{ needs.build.outputs.images-sha256 }}
+          TOOLS_SHA256: ${{ needs.build.outputs.tools-sha256 }}
+          ESP_SHA256: ${{ needs.esp-sign.outputs.sha256 }}
+          EM_WEB_SHA256: ${{ needs.em-web.outputs.sha256 }}
+          OTAFIX_SHA256: ${{ needs.otafix.outputs.sha256 }}
+          GDFU_SHA256: ${{ needs.gdfu.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          .github/scripts/artifact-hashes.sh check images <<< "$IMAGES_SHA256"
+          .github/scripts/artifact-hashes.sh check images-tools <<< "$TOOLS_SHA256"
+          .github/scripts/artifact-hashes.sh check images-esp <<< "$ESP_SHA256"
+          .github/scripts/artifact-hashes.sh check images-em-web <<< "$EM_WEB_SHA256"
+          .github/scripts/artifact-hashes.sh check images-otafix <<< "$OTAFIX_SHA256"
+          .github/scripts/artifact-hashes.sh check images-gdfu <<< "$GDFU_SHA256"
+
       # The board table of this commit: each board's status (released, untested, unreleased) and
       # which of its images are released. The release checks and the notes read it.
       - name: The board table (xtask list --json)
@@ -567,7 +731,8 @@ jobs:
       - name: Tool images only inside the tools bundle
         run: |
           set -euo pipefail
-          if find dist \( -name '*_maint*' -o -name '*_wipe*' -o -name '*_WIPE*' -o -name '*update-otafix*' -o -name '*update-gdfu*' -o -name 'gdfu-LICENSE.txt' \) | grep -q .; then
+          stray="$(find dist \( -name '*_maint*' -o -name '*_wipe*' -o -name '*_WIPE*' -o -name '*update-otafix*' -o -name '*update-gdfu*' -o -name 'gdfu-LICENSE.txt' \))"
+          if [ -n "$stray" ]; then
             echo "::error::maint, wipe and bootloader updater files must not be published on their own (found in dist)"
             exit 1
           fi
@@ -600,9 +765,23 @@ jobs:
       - name: Only released and untested boards in the release
         run: python3 -I .github/scripts/check-release-boards.py "$RUNNER_TEMP/boards.json" dist "$TAG"
 
+      # GH_TOKEN: the notes count from the last published release (a final's from the last final one).
       - name: Release notes
-        run: .github/scripts/release-notes.sh "$TAG" "$RUNNER_TEMP/boards.json" > "$RUNNER_TEMP/notes.md"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EMBER_MESHCORE_SHA: ${{ needs.check.outputs.ember-meshcore-sha }}
+        run: .github/scripts/release-notes.sh "$TAG" "$RUNNER_TEMP/boards.json" "$EMBER_MESHCORE_SHA" > "$RUNNER_TEMP/notes.md"
 
+      # collect-assets.sh lists every other file of dist/ in SHA256SUMS; manifest-sign refuses one
+      # that is not listed.
+      - name: SHA-256 of the list of the published files
+        id: dist
+        run: |
+          sum="$(sha256sum dist/SHA256SUMS)"
+          echo "sha256=${sum%% *}" >> "$GITHUB_OUTPUT"
+      - name: SHA-256 of the notes
+        id: notes
+        run: .github/scripts/artifact-hashes.sh list sha256 "$RUNNER_TEMP/notes.md" >> "$GITHUB_OUTPUT"
       # The manifest-sign job signs exactly these files, and publish uploads exactly these.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -624,13 +803,16 @@ jobs:
   # signed manifest leaves as an artifact; the publish job uploads it.
   manifest-sign:
     name: Signed manifest
-    needs: [assemble, signer, scripts]
+    needs: [check, assemble, signer, scripts]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
     permissions:
       contents: read
       actions: read
+    outputs:
+      # Of manifest.json and its signature, for publish to check what it downloads.
+      sha256: ${{ steps.sha256.outputs.sha256 }}
     env:
       TAG: ${{ github.ref_name }}
       EM_OTA_PUBKEY: ${{ vars.EM_OTA_PUBKEY }}
@@ -654,18 +836,45 @@ jobs:
         run: |
           set -euo pipefail
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-dist --dir dist
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-scripts --dir scripts
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name xtask-signer --dir signer-download
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-scripts --dir scripts-download
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-otafix-lock --dir otafix-lock
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-gdfu-lock --dir gdfu-lock
+      # Copied by name into new directories, checked there and run there: a download may hold more,
+      # such as a __pycache__ that Python would run instead of a checked script.
+      - name: The signer, the scripts and the locks are the ones their jobs made
+        env:
+          SIGNER_SHA256: ${{ needs.signer.outputs.sha256 }}
+          SCRIPTS_SHA256: ${{ needs.scripts.outputs.scripts-sha256 }}
+          LOCKS_SHA256: ${{ needs.scripts.outputs.locks-sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir signer scripts locks
+          cp signer-download/xtask signer/
+          cp scripts-download/release-manifest.py scripts-download/otafix_lock.py \
+            scripts-download/gdfu_lock.py scripts-download/verify-esp-key.py \
+            scripts-download/artifact-hashes.sh scripts/
+          cp otafix-lock/otafix.lock gdfu-lock/gdfu.lock locks/
+          (cd signer && sha256sum --check --strict <<< "$SIGNER_SHA256  xtask")
+          (cd scripts && sha256sum --check --strict <<< "$SCRIPTS_SHA256")
+          (cd locks && sha256sum --check --strict <<< "$LOCKS_SHA256")
           chmod 0755 signer/xtask
+      # Exactly the files of SHA256SUMS, which assemble made, and that list itself, whose hash is the
+      # output of that job.
+      - name: The published files are the ones assemble made
+        env:
+          LIST_SHA256: ${{ needs.assemble.outputs.dist-sha256 }}
+        run: |
+          set -euo pipefail
+          { cat dist/SHA256SUMS; echo "$LIST_SHA256  SHA256SUMS"; } | bash scripts/artifact-hashes.sh check dist
       - name: Make manifest.json
         env:
           GITHUB_SHA: ${{ github.sha }}
+          EMBER_MESHCORE_SHA: ${{ needs.check.outputs.ember-meshcore-sha }}
         run: |
           set -euo pipefail
           mkdir manifest
-          python3 -I scripts/release-manifest.py dist "$TAG" otafix-lock/otafix.lock gdfu-lock/gdfu.lock > manifest/manifest.json
+          python3 -I scripts/release-manifest.py dist "$TAG" locks/otafix.lock locks/gdfu.lock > manifest/manifest.json
       # The only step with the signing key: on stdin, out of the environment of the xtask, and no core dump.
       - name: Sign the manifest
         env:
@@ -676,6 +885,9 @@ jobs:
           printf '%s\n' "$EM_MANIFEST_SIGNING_KEY" | env -u EM_MANIFEST_SIGNING_KEY signer/xtask sign-manifest --key-stdin manifest/manifest.json
       - name: Verify the signature against EM_MANIFEST_PUBKEY
         run: signer/xtask verify-manifest --pubkey "$EM_MANIFEST_PUBKEY" manifest/manifest.json
+      - name: SHA-256 of the manifest and its signature
+        id: sha256
+        run: bash scripts/artifact-hashes.sh list sha256 manifest/manifest.json manifest/manifest.json.sig >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-manifest
@@ -686,12 +898,13 @@ jobs:
           retention-days: 7
 
   # Publish. The only job that writes to the repository, and it has no environment, no secret, no
-  # checkout and runs no repository code. The release is created as a DRAFT with every file and the
-  # signed manifest, then published as the last step, so a published release always has its
-  # manifest. A failure between the two leaves a draft, not a release without a manifest.
+  # checkout and runs no repository code but the script that checks what it downloads. The release is
+  # created as a DRAFT with every file and the signed manifest, compared with the files here, then
+  # published as the last step, so a published release always has every file. A failure before that
+  # leaves a draft, which a re-run replaces.
   publish:
-    name: GitHub pre-release
-    needs: [assemble, manifest-sign]
+    name: GitHub release
+    needs: [check, assemble, manifest-sign, scripts]
     if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -700,8 +913,9 @@ jobs:
       actions: read
     env:
       TAG: ${{ github.ref_name }}
+      PRERELEASE: ${{ needs.check.outputs.prerelease }}
     steps:
-      - name: Download the files, the notes and the signed manifest
+      - name: Download the files, the notes, the signed manifest and the script that checks them
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -709,8 +923,58 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-dist --dir dist
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-notes --dir notes
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-manifest --dir manifest
-      - name: The files match their checksums
-        run: cd dist && sha256sum --check --strict SHA256SUMS
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-scripts --dir scripts-download
+      # The script first, against its line in the output of `scripts`. Then each directory holds
+      # exactly the files its job listed: dist/ those of SHA256SUMS and that list itself, whose hash
+      # is assemble's output.
+      - name: The files, the notes and the manifest are the ones their jobs made
+        env:
+          SCRIPTS_SHA256: ${{ needs.scripts.outputs.scripts-sha256 }}
+          DIST_SHA256: ${{ needs.assemble.outputs.dist-sha256 }}
+          NOTES_SHA256: ${{ needs.assemble.outputs.notes-sha256 }}
+          MANIFEST_SHA256: ${{ needs.manifest-sign.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          (cd scripts-download && grep '  artifact-hashes\.sh$' <<< "$SCRIPTS_SHA256" | sha256sum --check --strict)
+          { cat dist/SHA256SUMS; echo "$DIST_SHA256  SHA256SUMS"; } \
+            | bash scripts-download/artifact-hashes.sh check dist
+          bash scripts-download/artifact-hashes.sh check notes <<< "$NOTES_SHA256"
+          bash scripts-download/artifact-hashes.sh check manifest <<< "$MANIFEST_SHA256"
+      # The web flasher refuses a release whose GitHub flag is not the manifest's `prerelease`.
+      - name: The tag and the manifest name the same kind of release
+        run: |
+          set -euo pipefail
+          signed="$(jq -r '"\(.tag) \(.prerelease)"' manifest/manifest.json)"
+          if [ "$signed" != "$TAG $PRERELEASE" ]; then
+            echo "::error::the manifest is for \"$signed\" (tag, pre-release), this is \"$TAG $PRERELEASE\""
+            exit 1
+          fi
+      # A run that failed after "Create the draft release" left a draft of this tag, perhaps without
+      # some files. GitHub would take a second one beside it. Nothing is deleted before every release
+      # of the tag was looked at.
+      - name: No other release of this tag, and no draft of an earlier run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | "\(.id) \(.draft) \(.author.login) \(.html_url)"')"
+          drafts=()
+          while read -r id draft author url; do
+            [ -n "$id" ] || continue
+            if [ "$draft" != true ]; then
+              echo "::error::$TAG is published already: $url. Nothing was changed"
+              exit 1
+            elif [ "$author" != "github-actions[bot]" ]; then
+              echo "::error::$author made a draft release of $TAG, not this workflow: $url. Nothing was changed. Delete that draft, then run this job again"
+              exit 1
+            fi
+            drafts+=("$id")
+          done <<< "$releases"
+          for id in "${drafts[@]}"; do
+            echo "Deleting the draft of $TAG that an earlier run left ($id)"
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+          done
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -720,18 +984,48 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --draft \
-            --prerelease \
+            --prerelease="$PRERELEASE" \
             --title "EmberMesh $TAG" \
             --notes-file notes/notes.md
+      - name: The draft holds every file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # GitHub may list a new release, or drop a deleted one, a moment late.
+          for wait in 0 5 15 30; do
+            sleep "$wait"
+            draft="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.tag_name == env.TAG) | "\(.id) \(.draft)"')"
+            ! [[ "$draft" =~ ^[0-9]+\ true$ ]] || break
+          done
+          if ! [[ "$draft" =~ ^[0-9]+\ true$ ]]; then
+            echo "::error::there must be one release of $TAG now, a draft; GitHub has: ${draft:-none}"
+            exit 1
+          fi
+          uploaded="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/${draft% *}/assets?per_page=100" \
+            --jq '.[] | "\(.name) \(.size) \(.state)"' | LC_ALL=C sort)"
+          files="$(find dist manifest/manifest.json manifest/manifest.json.sig -type f -printf '%f %s uploaded\n' | LC_ALL=C sort)"
+          if [ "$uploaded" != "$files" ]; then
+            echo "::error::the draft of $TAG does not hold exactly the files of this run: run this job again (< in the draft, > in this run)"
+            diff <(printf '%s\n' "$uploaded") <(printf '%s\n' "$files") || true
+            exit 1
+          fi
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+          # A draft cannot be the latest release, so a final becomes it here.
+          case "$PRERELEASE" in
+            true) kind="a pre-release" flags=(--prerelease) ;;
+            false) kind="the latest release" flags=(--prerelease=false --latest) ;;
+            *) echo "::error::a pre-release or a final? (got \"$PRERELEASE\")"; exit 1 ;;
+          esac
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
           {
             echo "### $TAG"
-            echo "Published as a pre-release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+            echo "Published as $kind: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
             echo '```'
             cat dist/SHA256SUMS
             echo

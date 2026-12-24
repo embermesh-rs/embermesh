@@ -256,6 +256,10 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
             let now = sys.env.rtc.now();
             self.zc.inner_mut().uplink.set_rx_clock(now);
         }
+        // The clocks of the packet log's lines and flush timer, as in the repeater.
+        let now_ms = sys.env.ms.millis();
+        let epoch = sys.env.rtc.now();
+        self.zc.inner_mut().pktlog.set_clock(epoch, now_ms);
         self.wake = self.mesh.poll(&mut self.zc, &mut sys.env);
     }
 
@@ -464,6 +468,7 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
                 s,
                 now,
                 sys,
+                &mut h.uplink,
                 &mut h.anchor,
                 &mut h.sign_anchor,
                 &mut h.timesync,
@@ -693,10 +698,11 @@ impl<R: Radio, A: UplinkHook> Role for RoomServerRole<R, A> {
 
         self.last_rtc = sys.env.rtc.now();
         let mut pending = core::mem::replace(&mut self.zc.inner_mut().pending_save, SaveMask::NONE);
-        // The admin timestamps go to flash lazily, and before a deliberate reboot or halt.
+        // The admin timestamps and a `setperm` go to flash lazily, and before a deliberate reboot
+        // or halt.
         let halting = self.out_reboot.as_ref().is_some() || self.out_power_off;
         let h = self.zc.inner_mut();
-        if h.ts_flush.take_due(now) || (h.ts_flush.is_dirty() && halting) {
+        if h.ts_flush.take_due(now) || (halting && h.acl_owed()) {
             pending |= SaveMask::ACL;
         }
         // The packet log is written in batches, and before a deliberate reboot or halt.
@@ -722,7 +728,7 @@ impl<R: Radio, A: UplinkHook> Role for RoomServerRole<R, A> {
     /// The admin floor follows `target`, the true time; what the uplink signs follows `shown`.
     fn trust_clock_slewing(&mut self, shown: u32, target: u32, now_ms: u32) {
         let h = self.zc.inner_mut();
-        h.anchor.set(target, now_ms);
+        h.anchor.set_restored(target, now_ms);
         // The uplink signs with it only up to two years after the build.
         if below_sign_ceiling(shown, h.timesync.build_epoch()) {
             h.sign_anchor.set(shown, now_ms);
@@ -838,7 +844,10 @@ impl<R: Radio, A: UplinkHook, S: Storage> Persist<S> for RoomServerRole<R, A> {
             );
         }
         if acl_wanted && !failed.contains(SaveMask::ACL) {
-            self.zc.inner_mut().ts_flush.clear();
+            // The files hold the whole list now, a change still waiting for its 5 s included.
+            let h = self.zc.inner_mut();
+            h.ts_flush.clear();
+            h.dirty_acl_at = None;
         }
         if identity_saved {
             // The private key does not stay in RAM once it is stored.
@@ -849,6 +858,24 @@ impl<R: Radio, A: UplinkHook, S: Storage> Persist<S> for RoomServerRole<R, A> {
             None => Ok(()),
             Some(error) => Err(SaveFailed { failed, error }),
         }
+    }
+
+    /// What a halt must not lose: the lazy ACL write, the client timestamps and the buffered
+    /// packet log. Covers a halt the platform asked for (the UI's power-off, the reboot after an
+    /// update) and a change made after the command that asked for the halt, while it runs down.
+    async fn flush_pending(&mut self, storage: &mut S) -> Result<(), SaveFailed> {
+        let h = self.zc.inner();
+        let mut mask = SaveMask::NONE;
+        if h.acl_owed() {
+            mask |= SaveMask::ACL;
+        }
+        if h.pktlog.save_wanted(self.last_ms, true) {
+            mask |= SaveMask::PKTLOG;
+        }
+        if mask.is_empty() {
+            return Ok(());
+        }
+        self.save(mask, storage).await
     }
 
     async fn dump_log<K: DumpSink + ?Sized>(&mut self, storage: &mut S, out: &mut K) {

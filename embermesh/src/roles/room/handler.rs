@@ -150,7 +150,8 @@ pub struct RoomMesh<A = NoUplink> {
     /// Admin timestamps not yet in the sidecar file.
     pub(crate) ts_flush: TsFlush,
     login_fail_limiter: RateLimiter,
-    /// Logins refused by the failed-login limit (ZephCore only logs them).
+    /// Logins whose password was not compared because the failed-login limit was spent (ZephCore
+    /// only logs them): refused, or let in as a guest by an open room.
     pub(crate) login_rate_limited: u32,
     /// The last CLI replies, refused when they come back as commands.
     pub(crate) reply_echo: ReplyEchoGuard,
@@ -313,7 +314,7 @@ impl<A: UplinkHook> RoomMesh<A> {
         &self.default_scope
     }
 
-    /// Wrong-password attempts beyond the failed-login limit so far.
+    /// Logins whose password was not compared, the failed-login limit being spent, so far.
     pub fn login_rate_limited(&self) -> u32 {
         self.login_rate_limited
     }
@@ -353,6 +354,12 @@ impl<A: UplinkHook> RoomMesh<A> {
         if self.dirty_acl_at.is_none() {
             self.dirty_acl_at = Some(now_ms.wrapping_add(LAZY_ACL_WRITE_DELAY_MS));
         }
+    }
+
+    /// Whether the ACL files on flash are behind: a lazy ACL write (a `setperm`, a login) is
+    /// pending, or a client timestamp changed. A halt must not lose either.
+    pub(crate) fn acl_owed(&self) -> bool {
+        self.dirty_acl_at.is_some() || self.ts_flush.is_dirty()
     }
 
     /// Re-derives the default flood scope from the map's default region (`onDefaultRegionChanged`).
@@ -770,8 +777,15 @@ impl<A: UplinkHook> RoomMesh<A> {
                 .acl
                 .get_client(&sender.pub_key)
                 .is_some_and(|c| c.is_admin());
-            if self.login_fail_limiter.blocked(now_rtc) && !admin_entry {
+            let blocked = self.login_fail_limiter.blocked(now_rtc) && !admin_entry;
+            // An open room (`allow.read.only`) lets everyone in as a guest, so it refuses nobody
+            // while the limit is spent: no password is compared, and the sender is a guest.
+            let open = self.prefs.allow_read_only != 0;
+            // A guest without a password loses nothing, so only the others count.
+            if blocked && !(open && text.is_empty()) {
                 self.login_rate_limited = self.login_rate_limited.saturating_add(1);
+            }
+            if blocked && !open {
                 return;
             }
             // Zero-padded, full-width constant-time compare (strnlen caps at 15).
@@ -785,20 +799,29 @@ impl<A: UplinkHook> RoomMesh<A> {
             // guest password disables guest access instead of matching an empty request
             // (`guest_password[0] == 0`); `allow_read_only` is the way to run an open room.
             let guest_set = guest_pw[0] != 0;
-            let matched = match_password(text, &admin_pw, &guest_pw);
+            let matched = if blocked {
+                PwMatch::None
+            } else {
+                match_password(text, &admin_pw, &guest_pw)
+            };
             admin_pw.zeroize();
             guest_pw.zeroize();
             let perms = match matched {
                 PwMatch::Admin => PERM_ACL_ADMIN,
                 PwMatch::Guest if guest_set => PERM_ACL_READ_WRITE,
-                _ if self.prefs.allow_read_only != 0 => PERM_ACL_GUEST,
+                // No password is no guess.
+                _ if open && (blocked || text.is_empty()) => PERM_ACL_GUEST,
                 _ => {
-                    // A wrong password counts against the limit; once it is spent, `blocked`
-                    // above refuses every password until the window ends.
+                    // A wrong password counts against the limit, in an open room too, where the
+                    // reply says whether a guess was right; once it is spent, `blocked` above
+                    // keeps every password from being compared until the window ends.
                     if !self.login_fail_limiter.allow(now_rtc) {
                         self.login_rate_limited = self.login_rate_limited.saturating_add(1);
                     }
-                    return;
+                    if !open {
+                        return;
+                    }
+                    PERM_ACL_GUEST
                 }
             };
 

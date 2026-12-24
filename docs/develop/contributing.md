@@ -52,9 +52,11 @@ trailing period.
 - Scopes, for example: `xtask`, `fw-nrf`, `em-radio`, `em-app`, `em-host`, `em-conformance`,
   `cli`, `prefs`, `ble`, `vendor`, `docs`, `release`.
 - A breaking change has `!` after the scope and a `BREAKING CHANGE:` footer that says what breaks
-  and what to do. Release notes are generated from commit messages, so write them for users.
+  and what to do. Release notes are generated from commit messages, so write them for users. The
+  notes list breaking commits first, each with the text of that footer.
 - Commits are signed. Do not skip signing.
-- Do not tag or push release tags. Pre-releases are made by the Prerelease workflow.
+- Do not tag or push release tags. The Prerelease workflow makes them, for pre-releases and for
+  final releases.
 
 Example:
 
@@ -73,6 +75,69 @@ A pre-release is made from `dev` with Actions, then Prerelease, then Run workflo
 release tags by hand. The version is `<upstream MeshCore version>.<EmberMesh revision>`, for
 example `1.19.0.1`. It is defined once, in `embermesh/src/version.rs`. Cargo package versions stay
 at `0.1.0`.
+
+### Make a final release
+
+Only a maintainer does this. A final release has the tag `v<version>`, for example `v1.19.0.1`, and
+GitHub shows it as the latest release.
+
+1. Write its summary in `docs/releases/v<version>.md` and merge it to `dev`. It is the first part of
+   the release notes, so say what is new and what breaks. Without this file there is no final
+   release.
+2. Set the library commit. Open a small pull request to `dev` that replaces the ref in
+   `.github/ember-meshcore-ref` (normally `dev`) with a full `ember-meshcore` commit, and merge it.
+   CI then tests the firmware with the library that the release is built with. This command prints
+   the newest commit:
+
+   ```sh
+   git ls-remote https://github.com/embermesh-rs/ember-meshcore refs/heads/dev
+   ```
+
+3. Wait until CI and Firmware have passed on the newest commit of `dev`. A commit that changes only
+   documentation has no run of its own; the code commit before it counts.
+4. Open Actions, then Prerelease, then Run workflow, on `dev`. Set `kind` to `final`, and type the
+   version again in `confirm_final`. Leave `ember_meshcore_ref` empty. With the default,
+   `pre-release`, you get a `-rc.<n>` tag.
+5. After the release, set `.github/ember-meshcore-ref` back to `dev` with another pull request.
+
+The workflow stops, and makes no tag, when:
+
+- the confirmation is not the version in `embermesh/src/version.rs`, or its tag exists already;
+- CI or Firmware did not pass;
+- the summary is missing;
+- `.github/ember-meshcore-ref` does not name a full commit (the hash of an annotated tag is not one),
+  or `ember_meshcore_ref` is not empty.
+
+Otherwise it tags the commit and starts the Release workflow. For a final tag, that workflow checks
+again that the commit below the tag is on `dev`, that CI passed on it, and that the tag changes
+nothing but `.github/ember-meshcore-ref`. So a final tag made by hand is refused.
+
+For a final release, the notes list the commits since the last published final release. The first one
+has none before it, so its summary stands for the whole history. The notes of a pre-release list the
+commits since the last release that was published, so nothing is lost when a candidate failed.
+
+### When a release stops halfway
+
+The tag stays. Do not delete it, and do not run Prerelease again for a final release: it refuses a
+tag that exists.
+
+- **The tag is there, but the Release workflow never started** (the step "Start the release"
+  failed). Open Actions, then Release, then Run workflow. Under "Use workflow from", choose Tags and
+  the tag.
+- **A job of the Release workflow failed.** Open the run and choose "Re-run failed jobs". After more
+  than a day, choose "Re-run all jobs": some files are kept for one day only.
+
+A failed run can leave a draft release. The next run deletes that draft and makes a new one. It stops,
+and changes nothing, when the release is published already, or when a person made the draft.
+
+### The protocol library in a release
+
+The Prerelease workflow looks up the commit that the ember-meshcore ref stands for
+(`.github/ember-meshcore-ref`, or for a pre-release its `ember_meshcore_ref` input) and writes it into
+the tag. The commit must be on a branch or a tag of `ember-meshcore`: a commit of a fork or of an
+unmerged pull request from one is refused. Every job of
+the release builds with that commit, also when you re-run a failed job. The field
+`emberMeshcoreCommit` in `manifest.json` and the release notes name it.
 
 ## Changes that span both repositories
 
@@ -156,9 +221,9 @@ data such as serial numbers or addresses.
 
 To add a page:
 
-1. Create the file. Files in `docs/guides/` appear under **Get started**, and files in
-   `docs/develop/` under **Develop**, with no config change. Other files in `docs/` need an entry
-   in `sidebar` in `docs/site/astro.config.ts`.
+1. Create the file. Files in `docs/guides/` appear under **Get started**, files in `docs/develop/`
+   under **Develop**, and files in `docs/releases/` under **Releases**, with no config change. Other
+   files in `docs/` need an entry in `sidebar` in `docs/site/astro.config.ts`.
 2. Name it in lower case with hyphens, for example `over-the-air.md`.
 3. Start it with one `# Title`. The site uses it as the page title. No front matter is needed.
 4. Link to other pages with relative links that work on GitHub, for example

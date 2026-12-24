@@ -95,8 +95,10 @@ pub(crate) fn server<const FILTER: bool>(cx: &mut Cx<'_>, command: &[u8], role: 
             cx.host.room_post(utf8_prefix(msg));
             say!(cx, "OK");
         }
-    } else if role == Role::RoomServer && command.starts_with(b"set repeat on") {
-        // A room server never forwards (upstream 8579c667, 481f72ca).
+    } else if matches!(role, Role::Sensor | Role::RoomServer)
+        && command.starts_with(b"set repeat on")
+    {
+        // Neither ever forwards (upstream 8579c667, 481f72ca; ZephCore `SensorMesh.cpp:656`).
         say!(cx, "ERR - repeat now deprecated");
     } else {
         handle_command(cx, command);
@@ -124,7 +126,7 @@ fn sensor_io(cx: &mut Cx<'_>, command: &[u8]) {
     if let Some(args) = command.strip_prefix(b"io ") {
         let g = cx.host.gpio();
         let op = args.first().copied().unwrap_or(0);
-        let bits = if matches!(op, b'r' | b's' | b't') {
+        let bits = if matches!(op, b'r'..=b't') {
             &args[1..]
         } else {
             args
