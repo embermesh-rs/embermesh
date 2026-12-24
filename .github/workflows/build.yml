@@ -34,6 +34,10 @@ on:
         description: The ember-meshcore commit to build with (Release gives it; empty for .github/ember-meshcore-ref)
         type: string
         default: ""
+      release-tag:
+        description: The release tag, which the images report as their version (Release gives it; empty for the plain version)
+        type: string
+        default: ""
     outputs:
       images-sha256:
         description: The SHA-256 and name of every file in the "firmware-images" artifact
@@ -83,6 +87,8 @@ jobs:
       # images take no update from anyone, and must never be published or flashed to a user's
       # node (the "firmware-images-esp" artifact is not released).
       CI_SIZE_GATE_OTA_PUBKEY: c48354bcc834b69c9ed0748cadb776d869687660b9cd0950dd0924c19e9610e0
+      # Read by embermesh/src/version.rs, in the xtask and in every image. Empty: the plain version.
+      EM_RELEASE_TAG: ${{ inputs.release-tag }}
     defaults:
       run:
         working-directory: embermesh

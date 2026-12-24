@@ -94,6 +94,13 @@ mod tests {
         let next = std::format!("v{MESHCORE_BASE}.{}", EMBERMESH_REVISION + 1);
         assert_eq!(compare(&next, VERSION), Some(Greater));
         assert_eq!(compare(VERSION_SHORT, VERSION), Some(Equal));
+        // The final of this version is newer than a candidate, and the same as itself.
+        let last = std::format!("v{MESHCORE_BASE}.{EMBERMESH_REVISION}");
+        let candidate = VERSION.contains("-rc.");
+        assert_eq!(
+            compare(&last, VERSION),
+            Some(if candidate { Greater } else { Equal })
+        );
         if EMBERMESH_REVISION > 0 {
             let prev = std::format!("v{MESHCORE_BASE}.{}", EMBERMESH_REVISION - 1);
             assert_eq!(compare(&prev, VERSION), Some(Less));

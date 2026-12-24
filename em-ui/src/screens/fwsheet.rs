@@ -1,6 +1,6 @@
 //! The firmware-update sheets: the decision about a verified image ("Update ready" for a signed,
 //! newer one; "Custom firmware" for anything unsigned, foreign-keyed or not newer), the
-//! questions the update screens ask (restart, older version, discard) and the web-upload
+//! questions the update screens ask (restart, older or same version, discard) and the web-upload
 //! address as a QR code ([`QrSheet`]).
 //!
 //! The decision sheet is the only place where a custom image can be installed, so it is built
@@ -348,6 +348,8 @@ impl Decide {
         let _ = v.push(Row::From);
         if img.downgrade_from.is_some() {
             let _ = v.push(Row::Downgrade);
+        } else if img.same_version {
+            let _ = v.push(Row::Same);
         }
         if img.no_key {
             let _ = v.push(Row::NoKey);
@@ -472,6 +474,7 @@ impl Decide {
                 h.str(title)
                     .str(&ver)
                     .str(&down)
+                    .bool(img.same_version)
                     .str(&label)
                     .u8(img.trust as u8)
                     .u8(img.source.via as u8)
@@ -666,9 +669,25 @@ impl Decide {
                 widgets::label(c, face, vx, y, ROW_H, inner - LABEL_W, &t, col);
             }
             Row::Downgrade => {
-                let t = fmt!(64, "DOWNGRADE {down} \u{2192} {ver}");
+                // A candidate's number makes the line too long: then without the product's name,
+                // so that both versions are whole.
+                let line = |from: &str| fmt!(80, "DOWNGRADE {from} \u{2192} {ver}");
+                let mut t = line(down);
+                if text::width(&Face::Small.font(), &t) > inner as u32 {
+                    t = line(down.strip_prefix("EmberMesh ").unwrap_or(down));
+                }
                 widgets::label(c, Face::Small, x, y, ROW_H, inner, &t, ERROR);
             }
+            Row::Same => drop(widgets::label(
+                c,
+                Face::Small,
+                x,
+                y,
+                ROW_H,
+                inner,
+                "Same version as the running one",
+                CONTACTS,
+            )),
             Row::NoKey => drop(widgets::label(
                 c,
                 Face::Small,
@@ -764,6 +783,7 @@ enum Row {
     Sha,
     From,
     Downgrade,
+    Same,
     NoKey,
     Https,
     Http,
@@ -793,6 +813,8 @@ fn wrap_rows(s: &str, w: u32, face: Face) -> i32 {
 pub enum AskKind {
     /// Restart into the staged image.
     Restart(Version),
+    /// Install an image with the running version (this one).
+    Same(Version),
     /// Install an image that is not newer.
     Older {
         /// Its version.
@@ -829,6 +851,18 @@ impl Ask {
                     "Restart now?",
                     fmt!(160, "The device restarts and starts {v}."),
                     "Restart",
+                    "Cancel",
+                )
+            }
+            AskKind::Same(v) => {
+                let v: HString<VERSION_LEN> = clean(v);
+                (
+                    "Same version",
+                    fmt!(
+                        160,
+                        "{v} is the same version as the running one. Install it again?"
+                    ),
+                    "Install",
                     "Cancel",
                 )
             }

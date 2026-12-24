@@ -19,8 +19,9 @@ use core::fmt;
 use heapless::String;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Longest version text kept (longer text is cut).
-pub const VERSION_MAX: usize = 24;
+/// Longest version text kept (longer text is cut): the running version of a release candidate,
+/// `EmberMesh v1.19.0.1-rc.10`, is the longest there is.
+pub const VERSION_MAX: usize = 25;
 /// Longest Wi-Fi name (802.11 SSID).
 pub const SSID_MAX: usize = 32;
 /// Longest Wi-Fi password (WPA2 passphrase).
@@ -409,11 +410,13 @@ pub struct PendingImage {
     pub https_unverified: bool,
     /// The download came from the update URL over plain http: neither encrypted nor verified.
     pub plain_http: bool,
-    /// The running version, when this image is not newer (a downgrade or a re-install).
+    /// The running version, when this image is not known to be newer or the same (a downgrade).
     pub downgrade_from: Option<Version>,
+    /// The image has the running version (a re-install, no downgrade).
+    pub same_version: bool,
     /// Where it came from.
     pub source: UpdateSource,
-    /// Needs the typed code: unsigned, foreign-key or downgrade. The UI also treats any such
+    /// Needs the typed code: unsigned, foreign-key or not newer. The UI also treats any such
     /// image as custom when this is false ([`PendingImage::needs_code`]).
     pub custom: bool,
     /// Seconds until it is discarded; `None` for no countdown.
@@ -425,7 +428,10 @@ impl PendingImage {
     /// says so, and also for anything that is not a signed, newer image: the UI never relies
     /// on the flag alone.
     pub fn needs_code(&self) -> bool {
-        self.custom || self.trust != Trust::Signed || self.downgrade_from.is_some()
+        self.custom
+            || self.trust != Trust::Signed
+            || self.downgrade_from.is_some()
+            || self.same_version
     }
 }
 
@@ -931,6 +937,7 @@ mod tests {
             https_unverified: false,
             plain_http: false,
             downgrade_from: None,
+            same_version: false,
             source: UpdateSource {
                 via: Via::Web,
                 label: Label::new(),
@@ -945,6 +952,9 @@ mod tests {
         img.downgrade_from = Some(Version::try_from("0.9.4").unwrap());
         assert!(img.needs_code(), "downgrade with custom == false");
         img.downgrade_from = None;
+        img.same_version = true;
+        assert!(img.needs_code(), "same version with custom == false");
+        img.same_version = false;
         img.custom = true;
         assert!(img.needs_code());
     }

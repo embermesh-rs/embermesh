@@ -244,6 +244,8 @@ jobs:
         run: python3 -I .github/scripts/test_release_scripts.py
       - name: Unit tests of check-release-boards.py
         run: python3 -I .github/scripts/test_check_release_boards.py
+      - name: Unit tests of check-image-versions.py
+        run: python3 -I .github/scripts/test_check_image_versions.py
       # The split of build.yml's image jobs.
       - name: Unit tests of image_shards.py
         run: python3 -I .github/scripts/test_image_shards.py
