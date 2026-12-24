@@ -633,8 +633,10 @@ impl Ui {
             Target::ShadeFw => self.shade_fw(),
             Target::Pull | Target::ShadeSlider => {}
             Target::Toast => {
+                // With text in the open chat the tap only dismisses it.
                 if let Some(t) = self.toast.take()
                     && let Some(conv) = t.conv
+                    && !self.drafting()
                 {
                     self.open_chat(conv, node);
                 }

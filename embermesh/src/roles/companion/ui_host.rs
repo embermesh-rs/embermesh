@@ -14,10 +14,9 @@
 use meshcore::advert::ADV_TYPE_CHAT;
 use meshcore::advert::ADV_TYPE_NONE;
 use meshcore::chat::ChatHandler as _;
-use meshcore::chat::{
-    ChannelDetails, ContactInfo, MAX_TEXT_LEN, OUT_PATH_UNKNOWN, SendError, SendRoute,
-};
+use meshcore::chat::{ChannelDetails, ContactInfo, MAX_TEXT_LEN, SendError, SendRoute};
 use meshcore::consts::{MAX_PATH_SIZE, PATH_COUNT_MASK, PATH_SIZE_SHIFT};
+use meshcore::packet::Packet;
 use meshcore::radio::Radio;
 
 use hkdf::Hkdf;
@@ -267,7 +266,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 let ct = &c.contacts()[i];
                 (ct.out_path_len, ct.out_path)
             };
-            if out_len == OUT_PATH_UNKNOWN {
+            // An app or a contacts file can store any byte here; `OUT_PATH_UNKNOWN` is not valid
+            // either.
+            if !Packet::is_valid_path_len(out_len) {
                 return UiReply::Refused(UiRefusal::NoPath);
             }
             let (hops, size) = (
@@ -3095,6 +3096,25 @@ mod tests {
         );
         sent_frames(&mut a, 2000);
         assert!(sent_frames(&mut a, 1000).is_empty(), "nothing went out");
+    }
+
+    /// Every path length byte an app can store in a contact gets an answer.
+    #[test]
+    fn a_trace_survives_any_stored_path_length() {
+        for len in 0..=255u8 {
+            let (mut a, b) = pair();
+            let key = b.key();
+            {
+                let mut t = a.role.zc.inner_mut().tables();
+                t.lookup_contact_by_pub_key(&key, 32)
+                    .expect("b")
+                    .out_path_len = len;
+            }
+            let r = a.ui(&UiCommand::Trace { to: b.prefix() });
+            if !Packet::is_valid_path_len(len) {
+                assert_eq!(r, UiReply::Refused(UiRefusal::NoPath), "{len:#04x}");
+            }
+        }
     }
 
     #[test]
