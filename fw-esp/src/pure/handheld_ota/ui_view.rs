@@ -83,6 +83,7 @@ pub const fn fail_reason(r: Reason, expected_sha: bool) -> FailReason {
         Reason::Hash => FailReason::Hash,
         Reason::Flash => FailReason::Flash,
         Reason::Busy | Reason::Unconfirmed | Reason::Locked => FailReason::Busy,
+        Reason::RestartFirst => FailReason::RestartFirst,
         Reason::Cancelled | Reason::Declined => FailReason::Cancelled,
         Reason::Timeout => FailReason::Timeout,
         Reason::Dns => FailReason::Dns,
@@ -425,6 +426,9 @@ pub trait Controller {
     fn cancel(&mut self) -> bool;
     /// Opens or closes the web upload window.
     fn web_window(&mut self, open: bool);
+    /// Whether no update can start before a restart (see
+    /// [`Machine::restart_first`](super::controller::Machine::restart_first)).
+    fn restart_first(&self) -> bool;
     /// Whether Bluetooth uploads are locked (after failed or discarded updates).
     fn ble_locked(&self) -> bool;
     /// Allows Bluetooth uploads again.
@@ -494,9 +498,22 @@ fn activated_sha(c: &dyn Controller) -> Option<[u8; 32]> {
 ///
 /// The UI's refusal: the hotspot's ([`UpdateErr::Unavailable`] in a build without it),
 /// [`UpdateErr::NotNow`] for an unlock of Bluetooth uploads that are not locked, [`UpdateErr::NotNow`] for a command the state does not take
-/// ("Install" needs a checked newer image, "Install anyway" any checked image), and the
-/// fetches', decisions' and settings' refusals.
+/// ("Install" needs a checked newer image, "Install anyway" any checked image),
+/// [`UpdateErr::RestartFirst`] for every way to another update once an installed one was taken
+/// back, and the fetches', decisions' and settings' refusals.
 pub fn run(c: &mut dyn Controller, cmd: UpdateCmd) -> Result<(), UpdateErr> {
+    let starts = matches!(
+        cmd,
+        UpdateCmd::Hotspot(true)
+            | UpdateCmd::WebWindow(true)
+            | UpdateCmd::BleUnlock
+            | UpdateCmd::Check
+            | UpdateCmd::Install
+            | UpdateCmd::InstallAnyway
+    );
+    if starts && c.restart_first() {
+        return Err(UpdateErr::RestartFirst);
+    }
     match cmd {
         UpdateCmd::Hotspot(on) => c.hotspot(on),
         UpdateCmd::BleUnlock => {
@@ -877,6 +894,7 @@ mod tests {
             (Reason::Network, FailReason::Stalled),
             (Reason::Header, FailReason::BadHeader),
             (Reason::Busy, FailReason::Busy),
+            (Reason::RestartFirst, FailReason::RestartFirst),
             (Reason::Signature, FailReason::NoExpectedSha),
         ] {
             assert_eq!(
@@ -908,6 +926,7 @@ mod tests {
         set_url_err: Option<SaveError>,
         fetch_err: Option<UpdateErr>,
         ble_locked: bool,
+        restart_first: bool,
     }
 
     impl Fake {
@@ -925,6 +944,7 @@ mod tests {
                 set_url_err: None,
                 fetch_err: None,
                 ble_locked: false,
+                restart_first: false,
             }
         }
     }
@@ -943,6 +963,9 @@ mod tests {
         }
         fn web_window(&mut self, open: bool) {
             self.log.push(alloc::format!("web {open}"));
+        }
+        fn restart_first(&self) -> bool {
+            self.restart_first
         }
         fn ble_locked(&self) -> bool {
             self.ble_locked
@@ -1056,6 +1079,28 @@ mod tests {
             Err(UpdateErr::NotNow)
         );
         assert!(c.decided.is_empty());
+    }
+
+    #[test]
+    fn every_way_to_another_update_says_restart_first() {
+        let mut c = Fake::new(State::Checked(info(Trust::Signed, Some(Ordering::Greater))));
+        c.restart_first = true;
+        c.ble_locked = true;
+        for cmd in [
+            UpdateCmd::Hotspot(true),
+            UpdateCmd::WebWindow(true),
+            UpdateCmd::BleUnlock,
+            UpdateCmd::Check,
+            UpdateCmd::Install,
+            UpdateCmd::InstallAnyway,
+        ] {
+            let what = alloc::format!("{cmd:?}");
+            assert_eq!(run(&mut c, cmd), Err(UpdateErr::RestartFirst), "{what}");
+        }
+        assert!(c.log.is_empty() && c.ble_locked);
+        // What is open can still be closed.
+        assert_eq!(run(&mut c, UpdateCmd::WebWindow(false)), Ok(()));
+        assert_eq!(c.log, ["web false"]);
     }
 
     #[test]

@@ -841,6 +841,15 @@ from it:
   ZephCore's keys; the T-Deck edits and uses them. The backlight has 16 steps, so the brightness
   goes in steps of about 6 %, and the lowest setting is still lit. `msg_lt` (the message light)
   is not offered: the T-Deck has no LED.
+- **A channel that changes under an open chat.** When the phone app puts another channel in the slot
+  of the open chat (or gives the channel another name or secret), the screen closes the chat, drops
+  the unsent text and says "Channel changed". A text that still waited to go out fails instead. The
+  messages of the old channel stay in the chat of that slot. The text of one goes to the new channel
+  only when you select "Send as new" and confirm it: the screen asks first and names the channel of
+  now. After a restart the T-Deck cannot tell which channel an older message went to, so it asks for
+  each of them.
+- **One unsent text is kept** in RAM when you leave a chat, and is there again when you open that chat
+  again. A text in another chat replaces it. A restart loses it.
 - The chat view puts a day divider ("Today", "Yesterday", a weekday within the last week, else
   the date) above the first message of each day, while the node's clock is set. Days, like every
   time on the screen, follow the time zone (next item): the divider changes at the zone's
@@ -901,7 +910,9 @@ from it:
   be trying codes. The next window has a new code. A browser on the same network uploads the
   `.ota` file, and the image is installed only after the user decides on the device (a signed,
   newer image: Restart now or Later; anything else: typing the first four characters of its
-  SHA-256 within two minutes). The decision lights the screen if it was dark, and a decision
+  SHA-256 within two minutes). After "Later" the user can still discard the installed image; the
+  T-Deck then takes no other update before a restart and says "Restart the T-Deck first." (over
+  Bluetooth the refusal has the code for busy). The decision lights the screen if it was dark, and a decision
   with the two-minute limit keeps it lit until it is answered. The code is valid only while
   that window is open, but it is part of the address the user opens: the page removes it from
   the address bar and the history at once, though a browser may still keep it (in its history,
@@ -1016,6 +1027,12 @@ MeshCore do not use the card. What this changes:
   or a change made on a computer) is left out of the history and of backups; the Storage screen
   says some stored data is damaged, and a backup records each skipped range as a `damaged` line
   (see [flashing.md](flashing.md#the-t-decks-microsd-card)).
+- **The oldest history goes only for a small reserve.** The device deletes the oldest pieces of the
+  history when less than 64 MiB, or less than 10% on a card under 640 MiB, is free, and only when that
+  is enough to get there: files of the user that fill the card do not cost the history. A full card is
+  not treated as a broken one: the store stays in use, a snapshot of the contacts or channels that
+  does not fit is left out (the one before it stays), and the screen says "Card full" once. See
+  [flashing.md](flashing.md#the-t-decks-microsd-card).
 - **A reboot or power-off from the device writes the latest contacts and channels to the card**
   (it waits up to 4 seconds for that, less when the list is short), after the waiting messages
   and a commit. A backup that is running then is stopped and deleted.

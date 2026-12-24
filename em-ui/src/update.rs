@@ -137,6 +137,9 @@ pub struct UpdateSource {
     pub label: Label,
 }
 
+/// The words for an update refused until the next restart.
+const RESTART_FIRST: &str = "Restart the T-Deck first.";
+
 /// Why an update stopped. The words are the UX spec's ([`FailReason::text`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FailReason {
@@ -152,6 +155,8 @@ pub enum FailReason {
     Cancelled,
     /// Another update is running.
     Busy,
+    /// An installed update was taken back: no other one before a restart.
+    RestartFirst,
     /// The server name did not resolve.
     Dns,
     /// The TLS handshake failed.
@@ -193,6 +198,7 @@ impl FailReason {
             FailReason::Timeout => "Not confirmed in 2 minutes. Discarded.",
             FailReason::Cancelled => "Cancelled.",
             FailReason::Busy => "Another update is in progress.",
+            FailReason::RestartFirst => RESTART_FIRST,
             FailReason::Dns => "Cannot find the server. Check the URL.",
             FailReason::Tls => "Secure connection failed.",
             FailReason::Http => "The server refused the download. Check the URL.",
@@ -243,6 +249,7 @@ impl FailReason {
             FailReason::Timeout => "Not confirmed in time",
             FailReason::Cancelled => "Cancelled",
             FailReason::Busy => "Another update running",
+            FailReason::RestartFirst => "Restart first",
             FailReason::Dns => "Cannot find the server",
             FailReason::Tls => "Secure connection failed",
             FailReason::Http => "Server refused",
@@ -782,6 +789,8 @@ pub enum UpdateErr {
     Unavailable,
     /// Another update is in progress.
     Busy,
+    /// An installed update was taken back: no other one before a restart.
+    RestartFirst,
     /// The command does not fit the state the flow is in.
     NotNow,
     /// The running image is not confirmed yet.
@@ -801,6 +810,7 @@ impl UpdateErr {
         match self {
             UpdateErr::Unavailable => "Not available yet",
             UpdateErr::Busy => "Another update is in progress.",
+            UpdateErr::RestartFirst => RESTART_FIRST,
             UpdateErr::NotNow => "Not possible right now.",
             UpdateErr::Unconfirmed => "Wait: new firmware is still being tested.",
             UpdateErr::WrongCode => "Those characters do not match the hash.",
@@ -948,6 +958,7 @@ mod tests {
             FailReason::Timeout,
             FailReason::Cancelled,
             FailReason::Busy,
+            FailReason::RestartFirst,
             FailReason::Dns,
             FailReason::Tls,
             FailReason::Http,
@@ -961,6 +972,9 @@ mod tests {
         ] {
             assert!(!r.text().is_empty() && r.short().len() <= 26, "{r:?}");
         }
+        // One sentence for the page and the toast.
+        assert_eq!(FailReason::RestartFirst.text(), "Restart the T-Deck first.");
+        assert_eq!(UpdateErr::RestartFirst.text(), "Restart the T-Deck first.");
         assert_eq!(
             FailReason::Http.text_with(Some(404)).as_str(),
             "Server answered 404. Check the URL."

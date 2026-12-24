@@ -655,10 +655,9 @@ pub fn captures() -> Vec<(&'static str, Vec<u8>)> {
     focus_app(&mut ui, &mut n, "CHAT", t);
     key(&mut ui, &mut n, enter, t);
     out.push(("shelf-ask-five-perms", render_full(&ui)));
-    for _ in 0..3 {
-        ball(&mut ui, &mut n, 0, 1, t);
-    }
-    out.push(("shelf-ask-five-perms-scrolled", render_full(&ui)));
+    ball(&mut ui, &mut n, 1, 0, t);
+    key(&mut ui, &mut n, enter, t);
+    out.push(("shelf-ask-five-perms-more", render_full(&ui)));
 
     let mut n = sample_node();
     n.shelf.add("SNAKE", "Snake", "1.2", "", "-- first");
@@ -695,6 +694,25 @@ pub fn captures() -> Vec<(&'static str, Vec<u8>)> {
     focus_app(&mut ui, &mut n, "SNAKE", t);
     key(&mut ui, &mut n, enter, t);
     out.push(("shelf-ask-changed-same-perms", render_full(&ui)));
+
+    let mut n = sample_node();
+    n.shelf
+        .add("SNAKE", "Snake", "1.1", "fullscreen,contacts", "-- first");
+    n.shelf.allow("SNAKE");
+    n.shelf.add(
+        "SNAKE",
+        "Snake",
+        "1.2",
+        "fullscreen,contacts,channels,messages.read,messages.send",
+        "-- changed",
+    );
+    let mut ui = on_apps(&mut n, t);
+    focus_app(&mut ui, &mut n, "SNAKE", t);
+    key(&mut ui, &mut n, enter, t);
+    ball(&mut ui, &mut n, 1, 0, t);
+    out.push(("shelf-ask-changed-adds-messages", render_full(&ui)));
+    key(&mut ui, &mut n, enter, t);
+    out.push(("shelf-ask-changed-adds-messages-more", render_full(&ui)));
 
     // Older saved data: the question, and the page after it.
     let mut n = sample_node();

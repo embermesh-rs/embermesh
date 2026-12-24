@@ -96,6 +96,8 @@ pub struct Chat {
     pub title: Name,
     /// Header right side: route or channel kind.
     pub route: heapless::String<24>,
+    /// [`ChannelSummary::tag`](crate::model::ChannelSummary::tag) of an open channel.
+    pub tag: Option<u32>,
     /// Accent colour.
     pub accent: Rgb565,
     /// Loaded messages, oldest first.
@@ -129,6 +131,7 @@ impl Chat {
             conv,
             title,
             route: heapless::String::new(),
+            tag: None,
             accent,
             msgs: Vec::new(),
             rows: Vec::new(),
@@ -744,6 +747,7 @@ mod tests {
             snr_x4: None,
             sent_as_flood: false,
             via_app: false,
+            other_channel: false,
             #[cfg(feature = "apps")]
             by_card_app: false,
         }
