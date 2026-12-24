@@ -295,6 +295,8 @@ You need:
    EmberMesh v1.19.0.1 (Build: 7 Dec 2026)
    ```
 
+   A pre-release adds its number: `EmberMesh v1.19.0.1-rc.8`.
+
 The upload page shows the board, the role and the firmware version the node runs now. Use it to
 pick the matching file.
 
@@ -371,7 +373,8 @@ does the wrong thing. Update one node first, and watch it before you do the rest
 ### Downgrade
 
 You can install an older signed release. The node checks the signature, the board and the role, not
-the version number.
+the version number. The T-Deck compares the version too, and asks first (see
+[Decide on the device](#decide-on-the-device)).
 
 ### Your first OTA update
 
@@ -536,7 +539,8 @@ The T-Deck can fetch a package itself.
    ```
 
 2. Select **Check for update**. The page shows "Update available: `<version>`" with the size, or
-   says the version is the latest or older. **Install** (or **Install anyway...**) downloads it.
+   says that the version is the same as the running one, or older. **Install** (or
+   **Install anyway...**) downloads it.
 3. Decide on the device.
 
 The URL:
@@ -661,11 +665,17 @@ EmberMesh key. Choose **Restart now**, **Later** (it boots at the next restart; 
 
 **Anything else** is custom firmware: unsigned, signed with another key, a build with no update
 key, the same version or older, or an unreadable version. The sheet "Custom firmware" shows a
-warning and the facts (trust, version, SHA-256, where it came from; `UNSIGNED`, `DOWNGRADE`, "No
-update key: accepts unsigned from anyone", and the `http` or `https` server notes for a URL).
+warning and the facts (trust, version, SHA-256, where it came from; `UNSIGNED`, `DOWNGRADE` for an
+older version, "Same version as the running one", "No update key: accepts unsigned from anyone", and
+the `http` or `https` server notes for a URL).
 To install it, type the first 4 characters of the SHA-256 shown ("First 4 of the hash:"; upper or
 lower case), then choose **Install & restart** or **Install, restart later**. A wrong code
 installs nothing. You have 2 minutes; after that the image is discarded.
+
+A pre-release is older than the final release of the same version, and `rc.9` is older than `rc.10`.
+The pre-releases `v1.19.0.1-rc.1` to `rc.7` report `1.19.0.1`, like the final. So a T-Deck on one of
+them takes a later pre-release of that version for older, and the final for the same version. Install
+it with the code.
 
 Any discard, and a timeout, also locks uploads: the web window until you reopen it, Bluetooth until
 you unlock it.
@@ -753,7 +763,9 @@ the Prerelease workflow makes both (see
 (cargo build scripts, proc-macros) have no secret and no environment. Only the two signing jobs run
 in the protected `release` environment, and they run no repository code and no cargo. Before they
 sign, they check the SHA-256 of the `xtask`, the scripts and the files to sign, and refuse a file to
-sign that is missing or extra. No job restores a cache that an earlier run saved. The jobs:
+sign that is missing or extra. No job restores a cache that an earlier run saved. The build jobs get
+the tag, and every image reports it as its version (see
+[building.md](building.md#the-version)). The jobs:
 
 | Job | Environment | What it does |
 |---|---|---|
@@ -761,12 +773,12 @@ sign that is missing or extra. No job restores a cache that an earlier run saved
 | `signer` | none | Builds `xtask`, which the signing jobs run. |
 | `scripts` | none | Uploads the release scripts, `.github/otafix.lock` and `.github/gdfu.lock` for the signing jobs. |
 | `build` | none | Builds the nRF images and the maint and wipe tools. |
-| `esp-build` | none | Builds the XIAO ESP32-S3 images with `EM_OTA_PUBKEY`. The `.ota` files leave it unsigned. It fails if the variable is not 64 hex digits. |
+| `esp-build` | none | Builds the XIAO ESP32-S3 images with `EM_OTA_PUBKEY`. The `.ota` files leave it unsigned. It fails if the variable is not 64 hex digits, or if an image reports another version than the tag (`.github/scripts/check-image-versions.py`). |
 | `esp-sign` | `release` | Signs the `.ota` files with `EM_OTA_SIGNING_KEY` (one step, on standard input) and checks that each published ESP32-S3 file carries the release key (`.github/scripts/verify-esp-key.py`). |
 | `em-web` | none | Builds the web flasher's wasm package, `em-web.tar.gz`. |
 | `otafix` | none | Fetches the OTAFIX bootloader updaters pinned in `.github/otafix.lock`, checks their SHA-256 and repackages them as DFU packages. |
 | `gdfu` | none | The same for the GDFU updaters pinned in `.github/gdfu.lock`, and checks that each image is built for its board and band. |
-| `assemble` | none | Collects the files to publish, checks them, writes the tools bundle `embermesh-tools-<tag>.tar.gz`. |
+| `assemble` | none | Collects the files to publish, checks them (also that every image reports the version of the tag), writes the tools bundle `embermesh-tools-<tag>.tar.gz`. |
 | `manifest-sign` | `release` | Makes `manifest.json` and signs it with `EM_MANIFEST_SIGNING_KEY`. It checks the signature against `EM_MANIFEST_PUBKEY`. |
 | `publish` | none | Creates a draft release with every file and the signed manifest, checks that every file arrived, then publishes it: a `-rc.<n>` tag as a pre-release, a final one as the latest release. |
 

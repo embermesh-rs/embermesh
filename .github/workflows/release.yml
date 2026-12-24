@@ -88,6 +88,8 @@ jobs:
     outputs:
       # "true" for v1.19.0.1-rc.1, "false" for v1.19.0.1.
       prerelease: ${{ steps.tag.outputs.prerelease }}
+      # The tag, which the images report as their version (EM_RELEASE_TAG, embermesh/src/version.rs).
+      tag: ${{ steps.tag.outputs.tag }}
       # The full commit of ember-meshcore that every job of this release builds with.
       ember-meshcore-sha: ${{ steps.library.outputs.sha }}
     steps:
@@ -145,6 +147,7 @@ jobs:
       esp: false
       retention-days: 7
       ember-meshcore-ref: ${{ needs.check.outputs.ember-meshcore-sha }}
+      release-tag: ${{ needs.check.outputs.tag }}
 
   # The signer: the xtask, built here with no environment and no secret, uploaded as an artifact
   # for the signing jobs to run (`xtask sign`, `sign-manifest`, `verify-manifest`). The signing jobs
@@ -262,6 +265,8 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
       EM_OTA_PUBKEY: ${{ vars.EM_OTA_PUBKEY }}
+      # The version that the images report (embermesh/src/version.rs), and the xtask with them.
+      EM_RELEASE_TAG: ${{ needs.check.outputs.tag }}
     defaults:
       run:
         working-directory: embermesh
@@ -352,6 +357,9 @@ jobs:
           fw-esp/out/station_g2_*.bin fw-esp/out/lilygo_tbeam_supreme_*.bin
           fw-esp/out/heltec_v3_*.bin fw-esp/out/heltec_v4_*.bin fw-esp/out/heltec_v4r8_*.bin
           fw-esp/out/lilygo_tdeck_companion*.bin
+      # Read from the files, before a package is signed.
+      - name: Every ESP32-S3 image reports the version of the tag
+        run: python3 -I .github/scripts/check-image-versions.py "$EM_RELEASE_TAG" fw-esp/out/*.ota fw-esp/out/*-merged.bin
       # The list holds exactly the files uploaded below; esp-sign refuses anything else.
       - name: SHA-256 of the images to sign
         id: images
@@ -706,6 +714,11 @@ jobs:
       # a board status the script does not know.
       - name: Only released and untested boards in the release
         run: python3 -I .github/scripts/check-release-boards.py "$RUNNER_TEMP/boards.json" dist "$TAG"
+
+      # Read from the files that are published: an image that was built without the tag, or for
+      # another one, would report another version than its release.
+      - name: Every image reports the version of the tag
+        run: python3 -I .github/scripts/check-image-versions.py "$TAG" dist
 
       # GH_TOKEN: the notes count from the last published release (a final's from the last final one).
       - name: Release notes

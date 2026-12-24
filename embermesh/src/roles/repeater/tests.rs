@@ -1008,6 +1008,45 @@ fn request_status_acl_and_replay() {
     assert!(c_str(&b[4..]).starts_with(b"1.18.2-zephcore\nRepeater-"));
 }
 
+/// A long owner info is answered by a candidate wherever the final answers it, and the final's
+/// reply is as ever.
+#[test]
+fn a_candidate_answers_an_owner_info_that_fits_the_finals_reply() {
+    for (firmware_version, hops, len, shown) in crate::roles::server::owner::LIMITS {
+        let cfg = BootCfg {
+            firmware_version,
+            ..cfg()
+        };
+        let node = Node::boot_cfg(7, configured_store(), 0, 0, &cfg).0;
+        let mut w = World::new(vec![node]);
+        let c = Client::new(10);
+        w.run(2);
+        admin_login(&mut w, 0, &c, 100);
+        let (name, owner) = ("n".repeat(31), "o".repeat(len - 31));
+        let prefs = &mut w.nodes[0].role.zc.inner_mut().prefs;
+        set_cstr(&mut prefs.node_name, &name);
+        set_cstr(&mut prefs.owner_info, &owner);
+        let mut frame = c.req(&w.nodes[0].pub_key(), 200, &[0x07]);
+        if let Some(hops) = hops {
+            let p = parse(&frame);
+            let (path, payload) = (vec![0x55; hops], &p.payload[..usize::from(p.payload_len)]);
+            frame = build(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_REQ, None, &path, payload);
+        }
+        let t = w.t;
+        w.inject(0, &frame);
+        w.run(800);
+        let got: Vec<_> = replies_to(&w, 0, &c, t)
+            .iter()
+            .map(|r| std::string::String::from_utf8_lossy(c_str(&r.1[4..])).into_owned())
+            .collect();
+        let want: Vec<_> = shown
+            .iter()
+            .map(|v| std::format!("{v}\n{name}\n{owner}"))
+            .collect();
+        assert_eq!(got, want, "{firmware_version}, hops {hops:?}, {len} bytes");
+    }
+}
+
 const LPP_VOLTAGE: u8 = meshcore::lpp::LPP_VOLTAGE;
 
 #[test]

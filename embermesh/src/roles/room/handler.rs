@@ -52,6 +52,7 @@ use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{NodePrefs, cstr_bytes};
 use crate::role::Slot;
 use crate::roles::repeater::{SERVER_RESPONSE_DELAY_MS, TXT_ACK_DELAY_MS};
+use crate::roles::server::owner::owner_info_reply;
 use crate::roles::server::pktlog::PacketLog;
 use crate::roles::server::scope::send_flood_scoped;
 use crate::roles::server::{
@@ -971,21 +972,20 @@ impl<A: UplinkHook> RoomMesh<A> {
         };
         // The replay window was checked and advanced when the request arrived.
         let (admin, perms) = (client.is_admin(), client.permissions);
-        self.handle_request(admin, perms, job.ts, &job.data, stats, board, reply)
+        self.handle_request(admin, perms, job, stats, board, reply)
     }
 
-    /// `handleRequest`; `payload` is the request after the timestamp.
-    #[allow(clippy::too_many_arguments)] // the port keeps upstream's one-call shape
+    /// `handleRequest`; `job.data` is the request after the timestamp.
     fn handle_request(
         &mut self,
         admin: bool,
         perms: u8,
-        ts: u32,
-        payload: &[u8],
+        job: &Job,
         st: &StatsInput,
         board: &mut dyn Board,
         reply: &mut [u8; MAX_PACKET_PAYLOAD],
     ) -> usize {
+        let (ts, payload) = (job.ts, &job.data[..]);
         reply[..4].copy_from_slice(&ts.to_le_bytes());
         let Some(&kind) = payload.first() else {
             return 0;
@@ -1054,22 +1054,13 @@ impl<A: UplinkHook> RoomMesh<A> {
                 }
                 ofs
             }
-            REQ_TYPE_GET_OWNER_INFO => {
-                let mut n = 4;
-                for part in [
-                    self.fw_version().as_bytes(),
-                    b"\n",
-                    cstr_bytes(&self.prefs.node_name),
-                    b"\n",
-                    cstr_bytes(&self.prefs.owner_info),
-                ] {
-                    let room = MAX_PACKET_PAYLOAD - n;
-                    let k = part.len().min(room);
-                    reply[n..n + k].copy_from_slice(&part[..k]);
-                    n += k;
-                }
-                n
-            }
+            REQ_TYPE_GET_OWNER_INFO => owner_info_reply(
+                self.fw_version(),
+                &self.prefs,
+                job.is_flood,
+                job.path_len,
+                reply,
+            ),
             _ => 0,
         }
     }

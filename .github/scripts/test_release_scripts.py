@@ -185,8 +185,14 @@ class Tag(Case):
     def test_anything_else_is_refused(self):
         for bad in ("v1.19.0", "1.19.0.1", "v1.19.0.1-rc", "v1.19.0.1-rc.", "v1.19.0.1-rc.1a", "v1.19.0.1-beta.1",
                     "v1.19.0.1-rc.1-rc.2", "v1.19.0.1.2", "v1.19.0.1\nprerelease=true", "dev",
-                    "refs/heads/v1.19.0.1", "refs/heads/dev"):
+                    "refs/heads/v1.19.0.1", "refs/heads/dev", "v1.19.0.1-rc.0", "v1.19.0.1-rc.08"):
             self.refused(self.parse(bad), "not a release tag")
+
+    def test_a_tag_that_the_images_cannot_report_is_refused(self):
+        self.ok(self.parse("v1.19.0.1-rc.99"))
+        self.ok(self.parse("v1.19.10.1-rc.9"))
+        for long in ("v1.19.0.1-rc.100", "refs/tags/v1.19.0.1-rc.100", "v1.19.10.1-rc.10"):
+            self.refused(self.parse(long), "is too long: a release tag has at most 15 characters")
 
 
 class Library(Case):
@@ -205,7 +211,7 @@ class Library(Case):
         # The repository to release, with the scripts under test.
         self.init()
         for name in ("prepare-prerelease.sh", "version.sh", "ember-meshcore-ref.sh", "ember-meshcore-sha.sh",
-                     "release-summary.sh"):
+                     "release-summary.sh", "release-tag.sh"):
             os.makedirs(os.path.join(self.repo, ".github", "scripts"), exist_ok=True)
             shutil.copy(os.path.join(HERE, name), os.path.join(self.repo, ".github", "scripts", name))
         self.write(".github/ember-meshcore-ref", "# The ref.\ndev\n")
@@ -258,6 +264,15 @@ class Library(Case):
         self.git("tag", "v1.19.0.1-rc.1")
         self.assertEqual(self.ok(self.prepare("1.19.0.1", "v0.1.0", "pre-release", "")), "v1.19.0.1-rc.2\n")
         self.assertEqual(self.pinned(), self.first)
+
+    def test_a_candidate_number_that_the_images_cannot_report_is_not_tagged(self):
+        for n in range(1, 99):
+            self.git("tag", f"v1.19.0.1-rc.{n}")
+        self.assertEqual(self.ok(self.prepare()), "v1.19.0.1-rc.99\n")
+        self.git("tag", "v1.19.0.1-rc.99")
+        self.git("checkout", "-q", ".github/ember-meshcore-ref")
+        self.refused(self.prepare(), "v1.19.0.1-rc.100 is too long")
+        self.assertEqual(self.pinned(), "dev", "a refusal changes nothing")
 
     def test_a_final_needs_its_kind_the_typed_version_and_a_summary(self):
         self.refused(self.prepare("", "", "final", FINAL), "docs/releases/v1.19.0.1.md is missing")
@@ -1006,6 +1021,36 @@ class Workflows(Case):
         for path in ("workflows/build.yml", "actions/esp-toolchain/action.yml"):
             caches = re.findall(r"uses: actions/cache@.*\n\s*(.*)\n|(if: .*)\n\s*uses: actions/cache@", text(path))
             self.assertEqual(["".join(c) for c in caches], ["if: ${{ github.ref_type != 'tag' }}"], path)
+
+    def test_every_image_is_built_and_checked_with_the_tag(self):
+        """The images report the tag (EM_RELEASE_TAG); a release with another number in one fails."""
+        def text(path):
+            with open(os.path.join(GITHUB, path), encoding="utf-8") as f:
+                return f.read()
+
+        def job(name, path="workflows/release.yml"):
+            return re.split(r"\n  [\w-]+:\n", text(path).split(f"\n  {name}:\n", 1)[1], maxsplit=1)[0]
+
+        tag = "${{ needs.check.outputs.tag }}"
+        self.assertIn("      tag: ${{ steps.tag.outputs.tag }}\n", job("check"))
+        self.assertIn(f"      release-tag: {tag}\n", job("build"))
+        # For the whole job: the xtask is built with the tag too.
+        self.assertIn("      EM_RELEASE_TAG: ${{ inputs.release-tag }}\n", job("shard", "workflows/build.yml").split("    steps:\n")[0])
+        esp = job("esp-build")
+        self.assertIn(f"      EM_RELEASE_TAG: {tag}\n", esp.split("    steps:\n")[0])
+        # The other callers of build.yml build no release: their images keep the plain version.
+        self.assertNotIn("release-tag", text("workflows/firmware.yml"))
+        # Before the packages are signed, and then every file that is published.
+        check = "python3 -I .github/scripts/check-image-versions.py"
+        name = "Every ESP32-S3 image reports the version of the tag"
+        self.assertEqual(step("workflows/release.yml", name),
+                         f'{check} "$EM_RELEASE_TAG" fw-esp/out/*.ota fw-esp/out/*-merged.bin')
+        self.assertLess(esp.index(f"- name: {name}\n"), esp.index("actions/upload-artifact@"))
+        name = "Every image reports the version of the tag"
+        self.assertEqual(step("workflows/release.yml", name), f'{check} "$TAG" dist')
+        assemble = job("assemble")
+        self.assertLess(assemble.index("- name: Collect the files to publish\n"), assemble.index(f"- name: {name}\n"))
+        self.assertLess(assemble.index(f"- name: {name}\n"), assemble.index("actions/upload-artifact@"))
 
 
 if __name__ == "__main__":
