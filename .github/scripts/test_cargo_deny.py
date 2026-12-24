@@ -69,7 +69,8 @@ class PathCrates(unittest.TestCase):
 
     def test_a_path_crate_from_elsewhere_fails(self):
         for stray in ("embermesh/third_party/lib",  # a copy that cargo makes a member by itself
-                      "embermesh/app/lib", "ember-meshcore/lib", "other/lib"):
+                      "embermesh/app/lib", "ember-meshcore/lib", "other/lib",
+                      "embermesh/third_party/vendor/lib", "other/vendor/lib"):
             with self.subTest(stray):
                 code, out = self.run_main("embermesh/app", stray)
                 self.assertEqual(code, 1, out)

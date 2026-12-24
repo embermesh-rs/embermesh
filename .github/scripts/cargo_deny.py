@@ -50,9 +50,11 @@ def metadata(directory):
 
 
 def is_vendored(package):
-    """Whether the crate is in vendor/, here or in the repository checked out beside this one."""
-    path, workspace = Path(package["manifest_path"]), ROOT.parent
-    return path.is_relative_to(workspace) and "vendor" in path.relative_to(workspace).parts
+    """Whether the crate is in vendor/, here or in the ember-meshcore checked out beside this
+    repository. A directory of that name anywhere else is not ours to trust."""
+    path = Path(package["manifest_path"])
+    return any(path.is_relative_to(top / "vendor")
+               for top in (ROOT, ROOT.parent / "ember-meshcore"))
 
 
 @functools.cache
