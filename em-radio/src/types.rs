@@ -123,7 +123,8 @@ pub struct ChipCaps {
     /// Image calibration should be re-run when the temperature drifts.
     pub image_cal_on_temp: bool,
     /// Base CAD detection peak for the current modem configuration, from
-    /// which adaptive CAD offsets are applied. 0 when not configured.
+    /// which adaptive CAD offsets are applied, for a 4-symbol CAD (other lengths:
+    /// [`LoRaChip::cad_base_peak`](crate::LoRaChip::cad_base_peak)). 0 when not configured.
     pub cad_base_peak: u8,
     /// Driver clamp on the adaptive CAD peak, lower bound; 0 = none.
     pub cad_peak_min: u8,

@@ -46,6 +46,8 @@ struct TwoApps {
     events: VecDeque<LinkEvent>,
     /// App 1 is a TCP client.
     untrusted_1: bool,
+    /// Counts app 1's clients: raise it when one replaces another.
+    session_1: u16,
 }
 
 impl TwoApps {
@@ -87,10 +89,16 @@ impl CompanionLink for TwoApps {
         }
     }
     fn reply_target(&self) -> Option<ClientId> {
-        self.target.map(|i| ClientId::default().via(i == 1))
+        self.target.map(|i| {
+            let session = if i == 1 { self.session_1 } else { 0 };
+            ClientId::default().with_session(session).via(i == 1)
+        })
     }
     fn set_reply_target(&mut self, to: Option<ClientId>) {
         self.target = to.map(|c| usize::from(c.split().0));
+        if self.reply_target() != to {
+            self.target = None;
+        }
     }
     fn try_recv(&mut self) -> Option<Frame> {
         self.try_recv_with_trust().map(|(f, _)| f)
@@ -338,4 +346,57 @@ fn a_trusted_app_start_still_resets_the_session() {
     assert!(!n.role.iter.active);
     assert!(!n.role.h().sync_pending);
     assert!(n.role.h().hold_msgwait);
+}
+
+/// Queues two messages for the apps, told apart by their second byte.
+fn with_two_messages(n: &mut Node) {
+    for i in 1..=2 {
+        n.role
+            .h()
+            .offline
+            .push(&[RESP_CODE_CONTACT_MSG_RECV_V3, i], false);
+    }
+}
+
+/// App `i` asks for the next message; what it got.
+fn sync_next(n: &mut Node, i: usize) -> Vec<u8> {
+    n.take_got(i);
+    n.send(i, &[CMD_SYNC_NEXT_MESSAGE]);
+    n.take_got(i).remove(0)
+}
+
+#[test]
+fn a_message_its_client_never_confirmed_goes_to_the_client_that_replaced_it() {
+    let mut n = Node::new();
+    n.link.untrusted_1 = true;
+    with_two_messages(&mut n);
+    assert_eq!(sync_next(&mut n, 1), [RESP_CODE_CONTACT_MSG_RECV_V3, 1]);
+    // Another TCP client takes over; app 0 stays connected, so no session ends.
+    n.link.session_1 += 1;
+    assert_eq!(sync_next(&mut n, 1), [RESP_CODE_CONTACT_MSG_RECV_V3, 1]);
+    // Its own requests confirm as always.
+    assert_eq!(sync_next(&mut n, 1), [RESP_CODE_CONTACT_MSG_RECV_V3, 2]);
+    assert_eq!(sync_next(&mut n, 1), [RESP_CODE_NO_MORE_MESSAGES]);
+}
+
+#[test]
+fn a_replaced_tcp_client_leaves_another_apps_pending_message_alone() {
+    let mut n = Node::new();
+    n.link.untrusted_1 = true;
+    with_two_messages(&mut n);
+    assert_eq!(sync_next(&mut n, 0), [RESP_CODE_CONTACT_MSG_RECV_V3, 1]);
+    n.link.session_1 += 1;
+    n.send(1, APP_START);
+    // App 0 is still there, so its next request confirms the message.
+    assert_eq!(sync_next(&mut n, 0), [RESP_CODE_CONTACT_MSG_RECV_V3, 2]);
+    assert_eq!(sync_next(&mut n, 0), [RESP_CODE_NO_MORE_MESSAGES]);
+}
+
+#[test]
+fn two_connected_apps_that_sync_in_turns_still_empty_the_queue() {
+    let mut n = Node::new();
+    with_two_messages(&mut n);
+    assert_eq!(sync_next(&mut n, 0), [RESP_CODE_CONTACT_MSG_RECV_V3, 1]);
+    assert_eq!(sync_next(&mut n, 1), [RESP_CODE_CONTACT_MSG_RECV_V3, 2]);
+    assert_eq!(sync_next(&mut n, 0), [RESP_CODE_NO_MORE_MESSAGES]);
 }

@@ -45,6 +45,10 @@ ui = ["dep:em-ui", "embermesh/ui-tap"]
 # and channels snapshots, the contact overflow restore, status, commands and the backup passphrase
 # hand-off for the firmware storage task. Only the T-Deck image enables it.
 sd = ["ui", "dep:em-sdstore", "zeroize/alloc"]
+# Messages for the apps on the T-Deck's card (`ui_bridge::card_apps`): a send that an app proposed and
+# the owner confirmed, only to exactly the recipient they saw, and the range of the history. Only the
+# T-Deck image that runs such apps enables it (through fw-esp's `lua-apps`).
+apps = ["ui", "em-ui/apps", "embermesh/ui-apps"]
 # The Bluetooth update service (`ble::ota_proto`, `ble::ota_port`) after NUS: the firmware's
 # update controller behind a port. Only the T-Deck image enables it (through fw-esp's
 # `handheld-ota`).

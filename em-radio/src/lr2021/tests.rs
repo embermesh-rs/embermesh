@@ -1808,3 +1808,20 @@ fn all_ones_irq_is_not_an_event() {
     f.borrow_mut().irq = u32::MAX;
     assert_eq!(block_on(d.take_irq()), Ok(Irq::empty()));
 }
+
+#[test]
+fn start_tx_from_rx_goes_through_standby_without_a_cad() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    assert_eq!([4, 8, 16].map(|n| d.cad_base_peak(n)), [54; 3]);
+    block_on(d.start_rx_continuous()).unwrap();
+    f.borrow_mut().log.clear();
+    block_on(d.start_tx(&[1, 2, 3])).unwrap();
+    assert_eq!(d.mode(), Mode::Tx);
+    let ops = f.borrow().ops();
+    let standby = ops.iter().position(|&o| o == SET_STANDBY).unwrap();
+    let write = ops.iter().position(|&o| o == WRITE_TX_FIFO).unwrap();
+    let tx = ops.iter().position(|&o| o == SET_TX).unwrap();
+    assert!(standby < write && write < tx);
+    assert_eq!(f.borrow().count(SET_LORA_CAD), 0);
+}

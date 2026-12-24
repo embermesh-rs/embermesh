@@ -12,6 +12,7 @@
 //! - [`busy::RxBusyGate`]: the HEADER_VALID / PREAMBLE_DETECTED RX-busy gate
 //!   (ZephCore ADR 0006).
 //! - [`cad`]: the adaptive CAD controller and its status line.
+//! - [`lbt`]: listen-before-talk counters and their status text.
 //! - [`noise_floor`]: the noise-floor estimator.
 
 #![no_std]
@@ -22,6 +23,7 @@ pub mod cad;
 mod chip;
 #[cfg(feature = "dmg-test")]
 mod dmg_test;
+pub mod lbt;
 pub mod lr1110;
 pub mod lr2021;
 pub mod noise_floor;
@@ -33,6 +35,7 @@ mod types;
 
 pub use busy::{GateVerdict, RxBusyGate};
 pub use chip::LoRaChip;
+pub use lbt::{LbtCounters, format_lbt_counters};
 pub use port::{
     CadStatus, DamagedSlot, DcFallback, RadioBufs, RadioControl, RadioEvent, RadioFault, RadioPort,
     RadioShared, RadioWake,
@@ -43,3 +46,7 @@ pub use types::{
     CadParams, CadProbe, CadTx, ChipCaps, ChipHealth, ChipInfo, DcWindow, Irq, LoraChipKind,
     LoraHwCaps, ModemConfig, PaMode, RxMeta, RxRead, Tcxo,
 };
+
+/// This image never transmits (feature `tx-lock`): the port refuses every frame, as with a closed gate,
+/// while the node itself takes its gate for open. So a bench can go through everything up to the radio.
+pub const TX_LOCKED: bool = cfg!(feature = "tx-lock");

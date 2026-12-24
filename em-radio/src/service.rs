@@ -7,11 +7,13 @@
 //! - **RX:** continuous receive; each RX_DONE frame goes to the RX queue,
 //!   or is counted as a receive error when the queue is full or the frame is
 //!   bad. HEADER_VALID latches the RX-busy gate ([`RxBusyGate`], ADR 0006).
-//! - **TX:** RX-busy gate, then LBT (one CAD), then SetTx and a wait for
+//! - **TX:** RX-busy gate, then LBT (one CAD, unless the frame was handed over
+//!   without it), then SetTx and a wait for
 //!   TX_DONE bounded by [`tx_wait_budget_ms`]. Nothing on air for any reason
-//!   before SetTx (gate busy, CAD busy, CAD or SetTx error) is
-//!   [`TxOutcome::LbtRefused`]: ZephCore's `startSendRaw` returns false on
-//!   all of these and the dispatcher re-queues. A lost transmit after SetTx
+//!   before SetTx is a refusal, and the dispatcher re-queues:
+//!   [`TxOutcome::Gated`] before the CAD (gate busy, radio not configured),
+//!   [`TxOutcome::LbtRefused`] from it on (CAD busy, CAD or SetTx error).
+//!   Only the second feeds the dispatcher's CAD relief. A lost transmit after SetTx
 //!   (chip TIMEOUT, no TX_DONE in time, bus error) is [`TxOutcome::Failed`].
 //!   The outcome is published before RX is re-entered, and `tx_active` is
 //!   cleared after.
@@ -31,7 +33,9 @@
 //! - **Chip health:** [`FAULT_MISSES`] failures of one kind in a row mean the chip is not usable:
 //!   [`LoRaChip::check`] at a noise-floor sample or among many events, DIO1 with no IRQ to read
 //!   (confirmed by as many checks),
-//!   a calibration CAD that does not finish, or an RX start error. The chip is then reset and
+//!   a calibration CAD that does not finish, or an RX start error. A failed channel check or
+//!   transmit start counts as one and has the chip checked twice at once; if it shows that the chip
+//!   was reset, that alone is enough. The chip is then reset and
 //!   brought up again as after a failed configuration, for as long as it takes, and nothing is
 //!   transmitted meanwhile. A chip that does not answer at boot is treated the same.
 //! - **RX lost** (an RX start, DIO1 or IRQ-read error): the service stops
@@ -75,7 +79,8 @@ use crate::port::{
     CadStatus, DcFallback, RadioEvent, RadioFault, RadioPort, RadioShared, Request, RxFrame,
 };
 use crate::timing::{
-    dc_detect_symbols, dc_off_pct, dc_watchdog_ms, dc_window, max_payload_ms, time_on_air_ms,
+    dc_detect_symbols, dc_off_pct, dc_watchdog_ms, dc_window, lbt_cad_symbols_for, max_payload_ms,
+    time_on_air_ms,
 };
 use crate::types::{
     CadParams, CadProbe, CadTx, ChipHealth, DcWindow, Irq, LoraHwCaps, ModemConfig, RxRead,
@@ -94,10 +99,9 @@ const DC_PARKED_STRIKES: u8 = 2;
 /// Floor of the TX_DONE wait, ms (ZephCore `TX_TIMEOUT_MS`).
 pub const TX_WAIT_MIN_MS: u32 = 5_000;
 
-/// CAD symbols for LBT on every SF (ZephCore `LORA_CAD_SYMB_4`).
-pub const CAD_SYMBOLS: u8 = 4;
-// The chip-side CAD accepts 1, 2, 4, 8 or 16 symbols only; the default must be one of them.
-const _: () = assert!(matches!(CAD_SYMBOLS, 1 | 2 | 4 | 8 | 16));
+/// Slack on the airtime of a full-length packet within which a reception confirms a busy verdict,
+/// ms.
+const LBT_BUSY_RX_SLACK_MS: u32 = 100;
 
 /// Attempts at one recalibration request before it is dropped.
 const RECAL_MAX_TRIES: u8 = 3;
@@ -657,6 +661,15 @@ impl<C: LoRaChip> RadioService<C> {
         };
         self.misses.irq = 0;
         self.gate.on_irq(irq, now_ms());
+        let now = now_ms();
+        self.gate.on_irq(irq, now);
+        // Every end of a reception, good or bad, before the frame reaches the RX queue. A header
+        // error next to a valid header is left over from an earlier frame.
+        let rx_ended = irq.intersects(Irq::RX_DONE | Irq::CRC_ERR)
+            || (irq.contains(Irq::HEADER_ERR) && !irq.contains(Irq::HEADER_VALID));
+        if rx_ended {
+            self.shared.note_rx_end(now);
+        }
         // The SX126x leaves duty cycle after a packet or a timeout.
         let was_dc = self.shared.dc_active.load(Ordering::Acquire) || self.dc_resume;
         let timed_out = irq.contains(Irq::TIMEOUT);
@@ -690,6 +703,10 @@ impl<C: LoRaChip> RadioService<C> {
         self.shared
             .rx_busy
             .store(self.gate.is_latched(), Ordering::Release);
+        // A deferred transmit waits for any reception to end; `receive` wakes for the others.
+        if rx_ended && !irq.contains(Irq::RX_DONE) {
+            self.shared.mesh.wake(RadioEvent::RX);
+        }
     }
 
     async fn receive(&mut self) {
@@ -719,7 +736,6 @@ impl<C: LoRaChip> RadioService<C> {
                 s.recv_errors.fetch_add(1, Ordering::Relaxed);
                 if slot.is_some_and(|slot| slot.put(&frame.data, meta)) {
                     s.dmg_captured.fetch_add(1, Ordering::Relaxed);
-                    s.mesh.wake(RadioEvent::RX);
                 } else {
                     s.dmg_dropped.fetch_add(1, Ordering::Relaxed);
                 }
@@ -741,10 +757,10 @@ impl<C: LoRaChip> RadioService<C> {
                     s.dmg_test_injected.fetch_add(1, Ordering::Relaxed);
                     if slot.put(&frame.data, meta) {
                         s.dmg_captured.fetch_add(1, Ordering::Relaxed);
-                        s.mesh.wake(RadioEvent::RX);
                     } else {
                         s.dmg_dropped.fetch_add(1, Ordering::Relaxed);
                     }
+                    s.mesh.wake(RadioEvent::RX);
                     return;
                 }
                 // Full queue: the new frame is dropped (ZephCore's ring keeps
@@ -755,12 +771,13 @@ impl<C: LoRaChip> RadioService<C> {
                     &s.recv_errors
                 };
                 counter.fetch_add(1, Ordering::Relaxed);
-                s.mesh.wake(RadioEvent::RX);
             }
             Err(_) => {
                 s.recv_errors.fetch_add(1, Ordering::Relaxed);
             }
         }
+        // Errors too: a deferred transmit waits for any reception to end.
+        s.mesh.wake(RadioEvent::RX);
     }
 
     /// The duty-cycle window for this RX entry, or `None` for continuous RX;
@@ -975,52 +992,34 @@ impl<C: LoRaChip> RadioService<C> {
 
     async fn transmit(&mut self) {
         let mut data = [0u8; MAX_TRANS_UNIT];
-        let len = self.shared.bufs.tx.lock(|t| {
+        let (len, lbt) = self.shared.bufs.tx.lock(|t| {
             let t = t.borrow();
             data[..t.len].copy_from_slice(&t.data[..t.len]);
-            t.len
+            (t.len, t.lbt)
         });
-        if len == 0 || self.stage == Stage::Down {
+        if len == 0 {
+            // No retry can send it.
             return self.finish(TxOutcome::Failed, false).await;
         }
-
-        // Final gate before leaving RX (startSendRaw's isReceiving()).
-        if self.rx_armed && self.receiving_now().await {
-            return self.finish(TxOutcome::LbtRefused, false).await;
+        // Final gate before leaving RX. The mesh task only sees the last published verdict, so
+        // this is the first read of the chip and stands for the dispatcher's own final gate.
+        //
+        // Then the last word before the chip, whatever the port accepted and whichever way the
+        // frame goes out: back to the queue unless the chip runs what was last asked for.
+        if (self.rx_armed && self.receiving_now().await) || !self.on_request() {
+            self.lbt_gated();
+            return self.finish(TxOutcome::Gated, false).await;
         }
-        // The last word before the chip, whatever the port accepted: back to the queue unless the
-        // chip runs what was last asked for (the port drops frames once that was refused).
-        if !self.on_request() {
-            return self.finish(TxOutcome::LbtRefused, false).await;
-        }
 
-        // LBT: chip-side CAD then TX where the chip offers it, else one host
-        // CAD (which leaves the chip in standby) and a separate TX start.
-        let params = self.cad_params();
         self.leave_rx();
-        match self.chip.cad_then_tx(&params, &data[..len]).await {
-            Ok(CadTx::Started) => self.record_cad::<()>(params, &Ok(false)),
-            Ok(CadTx::Busy) => {
-                self.record_cad::<()>(params, &Ok(true));
-                return self.finish(TxOutcome::LbtRefused, true).await;
-            }
-            Ok(CadTx::Unsupported) => {
-                let cad = self.chip.cad(&params).await;
-                self.record_cad(params, &cad);
-                // Asked again: a new configuration may have come during the CAD.
-                if !matches!(cad, Ok(false)) || !self.on_request() {
-                    return self.finish(TxOutcome::LbtRefused, true).await;
-                }
-                if self.chip.start_tx(&data[..len]).await.is_err() {
-                    let _ = self.chip.standby().await;
-                    return self.finish(TxOutcome::LbtRefused, true).await;
-                }
-            }
-            Err(e) => {
-                self.record_cad(params, &Err::<bool, _>(e));
-                let _ = self.chip.standby().await;
-                return self.finish(TxOutcome::LbtRefused, true).await;
-            }
+        let started = if lbt {
+            self.start_after_cad(&data[..len]).await
+        } else {
+            // Not a clear channel: nobody looked.
+            self.start_plain(&data[..len]).await
+        };
+        if let Err(outcome) = started {
+            return self.finish(outcome, true).await;
         }
         self.gate.reset();
         // 0 means "never", so a real stamp of 0 is stored as 1.
@@ -1060,11 +1059,81 @@ impl<C: LoRaChip> RadioService<C> {
         self.finish(outcome, true).await
     }
 
+    /// Listen before talk, then start the transmission: chip-side CAD then TX where the chip offers
+    /// it, else one host CAD (which leaves the chip in standby) and a separate TX start. Books the
+    /// verdict; an error is the outcome of a frame that did not go on air (chip in standby).
+    async fn start_after_cad(&mut self, data: &[u8]) -> Result<(), TxOutcome> {
+        let params = self.cad_params();
+        let cad = match self.chip.cad_then_tx(&params, data).await {
+            Ok(CadTx::Started) => Ok((false, true)),
+            Ok(CadTx::Unsupported) if C::HOST_LBT => {
+                self.chip.cad(&params).await.map(|busy| (busy, false))
+            }
+            Ok(CadTx::Busy | CadTx::Unsupported) => Ok((true, false)),
+            Err(e) => Err(e),
+        };
+        self.record_cad(params, &cad.as_ref().map(|&(busy, _)| busy));
+        let on_air = match cad {
+            Ok((true, _)) => {
+                let window =
+                    time_on_air_ms(&self.cfg, MAX_TRANS_UNIT).saturating_add(LBT_BUSY_RX_SLACK_MS);
+                self.shared.note_lbt_busy(now_ms(), window);
+                return Err(TxOutcome::LbtRefused);
+            }
+            Ok((false, on_air)) => on_air,
+            Err(e) => return Err(self.start_failed(&e).await),
+        };
+        if C::HOST_LBT && !on_air {
+            // Asked again: a new configuration may have come during the CAD.
+            if !self.on_request() {
+                self.lbt_gated();
+                return Err(TxOutcome::Gated);
+            }
+            self.start_plain(data).await?;
+        }
+        self.shared.count_lbt(|c| c.clear = c.clear.wrapping_add(1));
+        Ok(())
+    }
+
+    /// Starts the transmission without a channel check. A failure leaves the chip in standby.
+    async fn start_plain(&mut self, data: &[u8]) -> Result<(), TxOutcome> {
+        match self.chip.start_tx(data).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.start_failed(&e).await),
+        }
+    }
+
+    /// A channel check or a start that failed: the chip goes to standby and the packet back to the
+    /// queue. A chip that was reset is restarted, any other if two checks fail as well: one that
+    /// takes no command could still be in the start that follows a clear CAD.
+    async fn start_failed(&mut self, e: &C::Error) -> TxOutcome {
+        let _ = self.chip.standby().await;
+        self.lbt_error();
+        if C::error_health(e) == ChipHealth::Reset {
+            // Not left to a check: the failed start may have hidden the reset from it.
+            self.fault = Some(RadioFault::ChipReset);
+        } else {
+            self.misses.check = self.misses.check.saturating_add(1);
+            self.misses.ask_twice = true;
+            self.check_chip().await;
+        }
+        TxOutcome::LbtRefused
+    }
+
+    fn lbt_error(&self) {
+        self.shared.count_lbt(|c| c.err = c.err.wrapping_add(1));
+    }
+
+    fn lbt_gated(&self) {
+        self.shared.count_lbt(|c| c.gate = c.gate.wrapping_add(1));
+    }
+
     /// Publish the outcome, optionally re-enter RX, then end the transmit.
     async fn finish(&mut self, outcome: TxOutcome, rearm: bool) {
         let s = self.shared;
         s.outcome.lock(|o| o.set(Some(outcome)));
-        if rearm {
+        // A condemned chip is restarted next.
+        if rearm && self.fault.is_none() {
             self.enter_rx().await;
         }
         s.tx_active.store(false, Ordering::Release);
@@ -1076,20 +1145,20 @@ impl<C: LoRaChip> RadioService<C> {
         if let Some(p) = self.shared.cad_override.lock(Cell::get) {
             return p;
         }
-        let (base, pmin, pmax, offset) = self.shared.cad.lock(|c| {
+        let (base, pmin, pmax, offset, symbols) = self.shared.cad.lock(|c| {
             let c = c.borrow();
             let h = c.ctl.hw();
-            (h.base, h.pmin, h.pmax, c.ctl.effective_offset())
+            (h.base, h.pmin, h.pmax, c.ctl.effective_offset(), c.symbols)
         });
         let det_peak = if base == 0 {
-            self.chip.caps().cad_base_peak
+            self.chip.cad_base_peak(symbols)
         } else {
             clamp_peak(base, offset, pmin, pmax)
         };
         CadParams {
             det_peak,
             det_min: CAD_DET_MIN,
-            symbols: CAD_SYMBOLS,
+            symbols,
         }
     }
 
@@ -1143,10 +1212,13 @@ impl<C: LoRaChip> RadioService<C> {
         result
     }
 
-    /// Copy the chip's CAD base and clamps into the shadow; on a base change
-    /// keep the peak, not the offset (ZephCore's base-table change).
+    /// Copy the CAD length, the chip's CAD base for it and its clamps into the shadow; on a base
+    /// change keep the peak, not the offset (ZephCore's base-table change).
     fn anchor_cad(&mut self) {
         let caps = self.chip.caps();
+        let want = self.shared.cad_symbols.load(Ordering::Relaxed);
+        let symbols = lbt_cad_symbols_for(want, self.cfg.sf);
+        let base = self.chip.cad_base_peak(symbols);
         self.shared.cad.lock(|c| {
             let mut c = c.borrow_mut();
             let old = c.ctl.hw().base;
@@ -1154,17 +1226,31 @@ impl<C: LoRaChip> RadioService<C> {
             // Only a change of the clamps re-derives support, so an
             // Unsupported answer from the chip is remembered.
             let clamps_changed = (hw.pmin, hw.pmax) != (caps.cad_peak_min, caps.cad_peak_max);
-            hw.base = caps.cad_base_peak;
+            hw.base = base;
             hw.pmin = caps.cad_peak_min;
             hw.pmax = caps.cad_peak_max;
             if clamps_changed {
                 c.probe_supported = caps.cad_peak_min != 0 || caps.cad_peak_max != 0;
             }
-            if old != caps.cad_base_peak {
+            let symbols_changed = c.symbols != symbols;
+            if symbols_changed {
+                // The statistics belong to one CAD length.
+                c.symbols = symbols;
+                c.ctl.reset_stats();
+            }
+            if old != base {
                 let p = c.prefs;
-                // First configuration: the prefs were applied against base 0,
-                // so the persisted base is still the one to re-anchor from.
-                let from = if old == 0 { p.stored_base } else { old };
+                let from = if old == 0 {
+                    // First configuration: the prefs were applied against base 0,
+                    // so the persisted base is still the one to re-anchor from.
+                    p.stored_base
+                } else if symbols_changed {
+                    // Another CAD length needs another peak for the same sensitivity, so here
+                    // the offset stays.
+                    base
+                } else {
+                    old
+                };
                 let offset = c.ctl.offset();
                 c.ctl.configure(p.auto, offset, p.busycap_pct, from);
             }
@@ -1458,7 +1544,7 @@ impl<C: LoRaChip> RadioService<C> {
             let p = CadParams {
                 det_peak: clamp_peak(h.base, level, h.pmin, h.pmax),
                 det_min: CAD_DET_MIN,
-                symbols: CAD_SYMBOLS,
+                symbols: c.symbols,
             };
             (level, p)
         });

@@ -55,9 +55,19 @@ reported rather than read as shorter than it is (the end of a chain still ends t
   and `update_info_sector` writes nothing. This matches `em-sdstore`'s own geometry reader, which
   ignores the field.
 
+## 4. No cluster past the end of the volume (`src/fat/volume.rs`)
+
+- `find_next_free_cluster` checked the end of the volume only between FAT blocks. The last FAT block
+  mostly has entries past the last cluster, and they are 0, so on a full card one of them was
+  handed out as a free cluster. Both inner loops now stop at the end too.
+- `alloc_cluster` looks for the next free cluster after it has taken one. When it had taken the last
+  one, that search failed, and with it the whole call, although the cluster was in the chain already.
+  `next_free_cluster` is now `None` then, and the next allocation reports `NotEnoughSpace`.
+
 ## Tests
 
 `em-sdstore/tests/fat_hostile.rs` mounts crafted images: a FAT32 root cluster of `0x4000_0000`,
 directory entries with `cluster_hi = 0xFFFF`, a looped directory chain, a FAT link outside the
 volume, and a boot sector with blocks-per-cluster 0. Each one ends in an error, never a panic or a
-hang.
+hang. It also fills a FAT16 and a FAT32 volume to the last cluster: every cluster can be used, and
+no FAT entry past the end is touched.

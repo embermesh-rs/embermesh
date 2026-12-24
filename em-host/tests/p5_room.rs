@@ -465,10 +465,12 @@ fn r6_direct_push_through_a_repeater_scales_its_timeout_and_replies_stay_in_scop
 
         // A member's post (also a flood across the repeater) is pushed direct to the admin.
         let f = m.txt_via(&rk, 200, TXT_TYPE_PLAIN, "via", ROUTE_TYPE_FLOOD, &[]);
-        w.send(&m, &f, 3_000);
+        // Watched from the start: the push may leave within the first 3 s, and the timeout must be
+        // read at the instant it is set.
+        w.send(&m, &f, 0);
         let ak = a.pubk();
         let mut timeout = None;
-        w.sim.run_until(15_000, |s| {
+        w.sim.run_until(18_000, |s| {
             let e = s
                 .room(room)
                 .and_then(|r| r.handler().acl().get_client(&ak).cloned());

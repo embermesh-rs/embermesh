@@ -192,7 +192,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
     pub const fn with_parts(radio: R, uplink: A, bridge: B) -> Self {
         Self {
             mesh: Mesh::blank(radio),
-            zc: ZcPolicy::blank(RepeaterMesh::blank(uplink, bridge)),
+            zc: ZcPolicy::new(RepeaterMesh::blank(uplink, bridge)),
             console: CliConsole::new(),
             wake: Wake::Now,
             last_ms: 0,
@@ -344,7 +344,6 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
         let now_ms = sys.env.ms.millis();
         let epoch = sys.env.rtc.now();
         self.zc.inner_mut().pktlog.set_clock(epoch, now_ms);
-        self.zc.inner_mut().flood_factor = self.zc.contention().flood_delay_factor();
         self.wake = self.mesh.poll(&mut self.zc, &mut sys.env);
     }
 
@@ -793,9 +792,6 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> BootInPlace<S> for Repe
         sys.radio.set_rx_boosted_gain(handler.prefs.rx_boost != 0);
         boot_radio_policy(&mut handler.prefs, RoleKind::Repeater, &mut *sys.radio);
 
-        let bm = handler.prefs.backoff_multiplier;
-        self.zc.contention_mut().init_defaults();
-        self.zc.contention_mut().set_backoff_multiplier(bm);
         self.publish_tx_gate(sys);
         self.mesh.start(id, now);
         if B::KIND.is_some() {

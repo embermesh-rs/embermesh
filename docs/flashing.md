@@ -1274,6 +1274,10 @@ is in the slot and you allow it.
   node is reset (`erase`, `--erase-data`) or gets another identity, the folder can never be read
   again, by anyone. Make backups. A folder from another identity is left alone; the Storage screen
   offers to delete such folders.
+- **Look at the card:** Storage screen, "Browse files" lists the folders and files with their sizes.
+  It only shows them: nothing can be opened, copied or deleted there. The names are the short ones
+  (8 characters, a dot and 3), as the device uses them: a file that shows as `UTILIT~1.LUA` has a name
+  that is too long. Hidden entries are marked, and only the first 200 entries of a folder are shown.
 - **Card almost full:** the device warns at 80% full and deletes its oldest message history (in
   1 MiB pieces) at 90%.
 

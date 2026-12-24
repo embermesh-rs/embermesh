@@ -42,6 +42,44 @@ pub enum AppEnd<'a> {
     Ended(&'static str),
     /// It did not start, and why not.
     NotOpened(&'static str),
+    /// The device ended it, for a reason the UI knows the words for.
+    Cause(EndCause),
+}
+
+/// Why the device ended an app, for the page that says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndCause {
+    /// It did not answer within its time.
+    TooLong,
+    /// It used all its memory.
+    NoMemory,
+    /// WiFi was turned on, and the memory is WiFi's.
+    WifiOn,
+    /// Something of the device needed the screen.
+    NeededScreen,
+    /// A phone is being paired, and the user may have to look up the PIN.
+    Pairing,
+}
+
+impl EndCause {
+    /// What the page says.
+    pub fn text(self) -> &'static str {
+        match self {
+            EndCause::TooLong => "It took too long to answer.",
+            EndCause::NoMemory => "It ran out of memory.",
+            EndCause::WifiOn => "WiFi was turned on. Apps cannot run with it.",
+            EndCause::NeededScreen => "This device needed the screen.",
+            EndCause::Pairing => "A phone is pairing.",
+        }
+    }
+
+    /// What the title says of the app: it `stopped` of itself, or the device closed it.
+    fn what(self) -> &'static str {
+        match self {
+            EndCause::TooLong | EndCause::NoMemory => "stopped",
+            EndCause::WifiOn | EndCause::NeededScreen | EndCause::Pairing => "was closed",
+        }
+    }
 }
 
 /// The page that says why an app ended.
@@ -59,7 +97,15 @@ pub(crate) struct AppPage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Running {
     title: String,
+    /// It takes the whole screen: the notice about it comes first.
+    fullscreen: bool,
+    /// When it started, ms.
+    since: u32,
 }
+
+/// How long the notice before a full-screen app stays up, ms: long enough to read that the hold of
+/// the trackball ends the app, before the app draws on the whole screen.
+pub const NOTICE_MS: u32 = 1_200;
 
 /// For how long after an app the UI ignores the input, from when it is seen again: the user may
 /// still be typing into the app (as long as [`crate::screens::fwsheet::GUARD_MS`]).
@@ -102,7 +148,7 @@ fn start_of(s: &str, max: usize) -> &str {
 }
 
 /// An app's name as part of the device's own text: in quotes, which it cannot end itself.
-fn quoted(name: &str) -> String {
+pub(crate) fn quoted(name: &str) -> String {
     alloc::format!("\"{}\"", start_of(name, NAME_MAX).replace('"', "'"))
 }
 
@@ -126,6 +172,7 @@ impl AppPage {
             AppEnd::Error(t) => ("stopped", t, true),
             AppEnd::Ended(t) => ("was closed", t, false),
             AppEnd::NotOpened(t) => ("did not open", t, false),
+            AppEnd::Cause(c) => (c.what(), c.text(), false),
         };
         let place = split_place(text).filter(|_| quoted);
         let message = place.map_or(text, |p| p.2);
@@ -186,16 +233,27 @@ impl Running {
     /// Paints the page that is up until the app shows a picture, under the status bar.
     pub(super) fn paint(&self, p: &mut Paint<'_, '_>) {
         paint_title(p, &self.title);
+        let fullscreen = self.fullscreen;
         p.cell(
             CONTENT,
             |h| {
-                h.str(WAITING);
+                h.str(WAITING).bool(fullscreen);
             },
             |c| {
                 c.fill_rect(CONTENT, BG);
                 let y = i32::from(CONTENT.y) + 6;
                 let h = i32::from(Face::Body.font().line_height()) + 2;
-                widgets::label(c, Face::Body, 8, y, h, 304, WAITING, TEXT2);
+                if fullscreen {
+                    widgets::label(c, Face::Body, 8, y, h, 304, "Opening...", TEXT);
+                    let font = Face::Body.font();
+                    let mut at = y + h;
+                    text::wrap(&font, NOTICE, 304, &mut |range| {
+                        widgets::label(c, Face::Body, 8, at, h, 304, &NOTICE[range], TEXT);
+                        at += h;
+                    });
+                } else {
+                    widgets::label(c, Face::Body, 8, y, h, 304, WAITING, TEXT2);
+                }
             },
         );
         paint_hint(p, "Hold the trackball for 2 seconds to close");
@@ -204,6 +262,12 @@ impl Running {
 
 /// What the page of an app says that has not drawn yet, or not since the screen was dark.
 const WAITING: &str = "Waiting for the app to draw.";
+
+/// What the user reads about saved data that was damaged. It fits a toast.
+pub(crate) const DAMAGED: (&str, &str) = ("Data damaged", "An older copy may be in use.");
+
+/// What the page says before a full-screen app takes the screen.
+const NOTICE: &str = "Hold the trackball for 2 seconds to close.";
 
 fn paint_title(p: &mut Paint<'_, '_>, title: &str) {
     p.cell(
@@ -267,9 +331,24 @@ impl Ui {
         self.refresh();
     }
 
+    /// The app that has just started goes on from an older copy of its saved data, because some of it was
+    /// damaged. The user reads it when the app is gone.
+    pub fn app_data_damaged(&mut self, now_ms: u32) {
+        self.set_now(now_ms);
+        self.show_toast(None, DAMAGED.0, DAMAGED.1, true);
+        self.refresh();
+    }
+
     /// The app `name` has the screen from now on, until [`Ui::app_ended`]. Whatever was held or
     /// touched is let go.
     pub fn app_started(&mut self, name: &str, now_ms: u32) {
+        self.app_started_with(name, false, now_ms);
+    }
+
+    /// Like [`Ui::app_started`], and says whether the app takes the whole screen. Then the page says
+    /// so, and how to end it, and the app may draw only when [`Ui::app_notice_over`] says yes: the
+    /// owner reads the notice before an app that can look like anything takes the screen.
+    pub fn app_started_with(&mut self, name: &str, fullscreen: bool, now_ms: u32) {
         self.set_now(now_ms);
         self.last_input_ms = now_ms;
         self.gesture = None;
@@ -280,9 +359,25 @@ impl Ui {
         self.after_app.key = None;
         self.app = Some(Running {
             title: quoted(name),
+            fullscreen,
+            since: now_ms,
         });
         self.force_full = true;
         self.refresh();
+    }
+
+    /// Whether the app that has the screen may draw: always, unless it takes the whole screen and the
+    /// notice has been up for less than [`NOTICE_MS`].
+    pub fn app_notice_over(&self, now_ms: u32) -> bool {
+        self.app
+            .as_ref()
+            .is_none_or(|a| !a.fullscreen || now_ms.wrapping_sub(a.since) >= NOTICE_MS)
+    }
+
+    /// When [`Ui::app_notice_over`] turns true, if it is not yet.
+    pub fn app_notice_deadline(&self) -> Option<u32> {
+        let a = self.app.as_ref().filter(|a| a.fullscreen)?;
+        (self.now_ms.wrapping_sub(a.since) < NOTICE_MS).then(|| a.since.wrapping_add(NOTICE_MS))
     }
 
     /// The UI is on the lit screen: what follows an app counts from the first call after it.
@@ -391,6 +486,14 @@ impl Ui {
     /// that runs out, or the words of a backup.
     pub fn app_must_yield(&self) -> bool {
         self.fw_sheet_open() || self.pass.active
+    }
+
+    /// The title and the text of the page about an ended app, for tests.
+    #[cfg(all(test, feature = "apps"))]
+    pub(crate) fn app_page_text(&self) -> Option<(&str, &str)> {
+        self.app_page
+            .as_ref()
+            .map(|p| (p.title.as_str(), p.text.as_str()))
     }
 
     /// The page about an ended app is up.

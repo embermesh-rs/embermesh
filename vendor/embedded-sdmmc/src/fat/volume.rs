@@ -1180,7 +1180,10 @@ impl FatVolume {
                     let block = block_cache
                         .read(this_fat_block_num)
                         .map_err(Error::DeviceError)?;
-                    while this_fat_ent_offset <= Block::LEN - 2 {
+                    // EmberMesh patch (PATCHES.md section 4): the last FAT block has entries past
+                    // the end of the volume, which are no clusters.
+                    while this_fat_ent_offset <= Block::LEN - 2 && current_cluster.0 < end_cluster.0
+                    {
                         let fat_entry = LittleEndian::read_u16(
                             &block[this_fat_ent_offset..=this_fat_ent_offset + 1],
                         );
@@ -1209,7 +1212,9 @@ impl FatVolume {
                     let block = block_cache
                         .read(this_fat_block_num)
                         .map_err(Error::DeviceError)?;
-                    while this_fat_ent_offset <= Block::LEN - 4 {
+                    // EmberMesh patch (PATCHES.md section 4): as for FAT16.
+                    while this_fat_ent_offset <= Block::LEN - 4 && current_cluster.0 < end_cluster.0
+                    {
                         let fat_entry = LittleEndian::read_u32(
                             &block[this_fat_ent_offset..=this_fat_ent_offset + 3],
                         ) & 0x0FFF_FFFF;
@@ -1283,9 +1288,14 @@ impl FatVolume {
                         end_cluster,
                     ) {
                         Ok(cluster) => Some(cluster),
+                        // EmberMesh patch (PATCHES.md section 4): the new cluster was the last free
+                        // one. It is in the chain already, so this is no error; there is no hint.
+                        Err(Error::NotEnoughSpace) => None,
                         Err(e) => return Err(e),
                     }
                 }
+                // EmberMesh patch (PATCHES.md section 4): as above.
+                Err(Error::NotEnoughSpace) => None,
                 Err(e) => return Err(e),
             };
         debug!("Next free cluster is {:?}", self.next_free_cluster);

@@ -22,7 +22,7 @@ use embedded_hal_async::delay::DelayNs;
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::{self, Operation, SpiDevice};
 use meshcore::consts::MAX_TRANS_UNIT;
-use meshcore::radio::Radio;
+use meshcore::radio::{Radio, TxOutcome};
 
 // Opcodes and registers from the SX126x datasheet.
 const SET_SLEEP: u8 = 0x84;
@@ -37,6 +37,9 @@ const SET_DIO2_AS_RF_SWITCH: u8 = 0x9D;
 const SET_DIO3_AS_TCXO: u8 = 0x97;
 const SET_RF_FREQUENCY: u8 = 0x86;
 const GET_IRQ_STATUS: u8 = 0x12;
+const SET_CAD_PARAMS: u8 = 0x88;
+const SET_PACKET_TYPE: u8 = 0x8A;
+const GET_PACKET_TYPE: u8 = 0x11;
 const CLEAR_IRQ_STATUS: u8 = 0x02;
 const GET_RX_BUFFER_STATUS: u8 = 0x13;
 const GET_PACKET_STATUS: u8 = 0x14;
@@ -69,16 +72,18 @@ struct Chip {
     irq: u16,
     /// MISO held at this byte, whatever is asked.
     stuck: Option<u8>,
+    /// The chip takes no command any more.
+    deaf: bool,
+    /// MISO sticks at this byte, and DIO1 or the command input die with it if so said, right
+    /// before this many further transactions.
+    stick_in: Option<(u32, u8, Option<bool>, bool)>,
     /// DIO1 held at this level.
     dio1: Option<bool>,
     /// The supply dips right before this many further transactions.
     dip_in: Option<u32>,
     transactions: u32,
-    /// The register read after this many more comes with a status byte no chip sends.
+    /// The read of a register or the packet type after this many more comes with a status byte no chip sends.
     bad_status: Option<u32>,
-    /// SetPaConfig sets OCP to the default for the PA. RadioLib's handling suggests so, ZephCore
-    /// denies it.
-    pa_sets_ocp: bool,
     /// Duty cycle: when it began, and its RX and sleep times in us.
     cycle: Option<(u64, u64, u64)>,
     /// A header was received in this RX, which holds a duty-cycled chip awake for the payload.
@@ -87,12 +92,22 @@ struct Chip {
     ocp_reads: u32,
     now: u64,
     in_ms: u32,
+    /// SetTx on a chip that was set up in full, and on any other.
     transmits: u32,
+    foreign: u32,
+    /// CADs that may end in TX.
+    lbt_cads: u32,
+    /// The count of transactions at the last SetTx.
+    tx_at: u32,
+    /// The low-power TX the last such CAD went into: when it began, and how long the longest took.
+    low_power: Option<u64>,
+    longest_low_power: u64,
 }
 
 impl Chip {
     /// What a reset, by NRESET or by a dip, leaves.
     fn reset(&mut self) {
+        self.end_low_power();
         self.set.clear();
         self.regs.clear();
         self.cycle = None;
@@ -106,9 +121,17 @@ impl Chip {
         }
     }
 
+    fn end_low_power(&mut self) {
+        if let Some(t) = self.low_power.take() {
+            let ms = Instant::now().as_millis() - t;
+            self.longest_low_power = self.longest_low_power.max(ms);
+        }
+    }
+
     /// A sleep with warm start. The retention list holds, as ZephCore's driver relies on, and the
     /// LoRa modem's own registers (0x07xx), as RadioLib documents for `sleep(true)`. Everything
-    /// else not on the list is lost here, OCP too: ZephCore says it is kept, which is not proven.
+    /// else not on the list is lost here, OCP too: an SX1262 was measured to keep it, so this is
+    /// the harder case.
     fn warm_sleep(&mut self) {
         self.warm_sleeps += 1;
         let n = u16::from(*self.regs.get(&REG_RETENTION_LIST).unwrap_or(&0));
@@ -178,9 +201,13 @@ impl Chip {
 
     fn receiving_as_set_up(&mut self) -> bool {
         self.asleep();
-        self.mode == 5
-            && self.regs[&REG_OCP] == 0x38
+        self.mode == 5 && self.set_up()
+    }
+
+    fn set_up(&self) -> bool {
+        self.regs[&REG_OCP] == 0x38
             && self.regs.contains_key(&REG_RX_GAIN)
+            && self.lora()
             && [
                 SET_DIO3_AS_TCXO,
                 SET_DIO2_AS_RF_SWITCH,
@@ -191,16 +218,32 @@ impl Chip {
             .all(|op| self.set.contains_key(op))
     }
 
-    fn answer(&self, w: &[u8], buf: &mut [u8]) {
+    fn lora(&self) -> bool {
+        self.set.get(&SET_PACKET_TYPE).is_some_and(|a| a[0] == 1)
+    }
+
+    /// The status byte, or the glitch asked for.
+    fn status(&mut self) -> u8 {
+        let glitch = self.bad_status == Some(0);
+        self.bad_status = self.bad_status.and_then(|n| n.checked_sub(1));
+        if glitch { 0xFF } else { self.mode << 4 | 2 }
+    }
+
+    fn answer(&mut self, w: &[u8], buf: &mut [u8]) {
         // The status byte comes out behind the opcode; commands read here with a NOP after it
         // have had it already.
-        let status = self.mode << 4 | 2;
+        let status = if w == [GET_PACKET_TYPE] {
+            self.status()
+        } else {
+            self.mode << 4 | 2
+        };
         let mut out = Vec::new();
         if w.len() == 1 {
             out.push(status);
         }
         match w[0] {
             GET_IRQ_STATUS => out.extend(self.irq.to_be_bytes()),
+            GET_PACKET_TYPE => out.push(self.lora().into()),
             GET_RX_BUFFER_STATUS => out.extend([4, 0]),
             GET_PACKET_STATUS => out.extend([160, 40, 160]),
             GET_RSSI_INST => out.push(220),
@@ -218,6 +261,7 @@ impl Chip {
     fn command(&mut self, w: &[u8]) {
         match w[0] {
             SET_STANDBY | SET_SLEEP | SET_RX | SET_RX_DUTY_CYCLE | SET_CAD | SET_TX => {
+                self.end_low_power();
                 self.cycle = None;
                 self.header = false;
                 self.mode = 2;
@@ -233,12 +277,26 @@ impl Chip {
                 self.cycle = Some((Instant::now().as_micros(), us(&w[1..4]), us(&w[4..7])));
                 self.set.remove(&SET_SLEEP);
             }
-            SET_PA_CONFIG if self.pa_sets_ocp => {
+            // As measured on an SX1262, from 0x18 and from 0x20.
+            SET_PA_CONFIG => {
                 self.regs.insert(REG_OCP, 0x38);
             }
-            SET_CAD => self.raise(IRQ_CAD_DONE),
+            SET_CAD => {
+                self.raise(IRQ_CAD_DONE);
+                // The exit into TX, which a reset forgets.
+                if self.set.get(&SET_CAD_PARAMS).is_some_and(|a| a[3] == 0x10) {
+                    self.lbt_cads += 1;
+                    self.low_power = Some(Instant::now().as_millis());
+                    self.mode = 6;
+                }
+            }
             SET_TX => {
-                self.transmits += 1;
+                self.tx_at = self.transactions;
+                if self.set_up() {
+                    self.transmits += 1;
+                } else {
+                    self.foreign += 1;
+                }
                 self.mode = 6;
                 self.raise(IRQ_TX_DONE);
             }
@@ -287,6 +345,14 @@ impl SpiDevice for Spi {
             Some(n) => c.dip_in = Some(n - 1),
             None => {}
         }
+        match c.stick_in {
+            Some((0, byte, dio1, deaf)) => {
+                c.stick_in = None;
+                (c.stuck, c.dio1, c.deaf) = (Some(byte), dio1, deaf);
+            }
+            Some((n, byte, dio1, deaf)) => c.stick_in = Some((n - 1, byte, dio1, deaf)),
+            None => {}
+        }
         if c.asleep() {
             // NSS wakes the chip into STBY_RC, which ends the cycle; it takes no command yet.
             c.cycle = None;
@@ -309,12 +375,7 @@ impl SpiDevice for Spi {
                 },
                 Operation::TransferInPlace(b) => {
                     w.extend_from_slice(b);
-                    let status = if c.bad_status == Some(0) {
-                        0xFF
-                    } else {
-                        c.mode << 4 | 2
-                    };
-                    c.bad_status = c.bad_status.and_then(|n| n.checked_sub(1));
+                    let status = c.status();
                     b.fill(c.stuck.unwrap_or(status));
                 }
                 Operation::DelayNs(_) => {}
@@ -324,7 +385,9 @@ impl SpiDevice for Spi {
         if w[..3.min(w.len())] == [READ_REGISTER, 0x08, 0xE7] {
             c.ocp_reads += 1;
         }
-        c.command(&w);
+        if !c.deaf {
+            c.command(&w);
+        }
         Ok(())
     }
 }
@@ -579,19 +642,15 @@ fn a_dip_at_any_point_of_a_settings_change_ends_in_a_full_set_up() {
     }
 }
 
-/// SetPaConfig may set OCP: the dip then has to show before that command. One right between that
-/// read and the command shows only by the CAD probes, which never finish without the IRQ routing.
+/// SetPaConfig sets OCP, so the dip has to show before that command or by the packet type. Without
+/// transmits, and without the CAD probes in half of the runs.
 #[test]
-fn a_dip_is_found_too_if_set_pa_config_sets_ocp() {
+fn a_dip_during_a_settings_change_is_found_without_transmits_and_probes() {
     let _c = clock();
     for duty_cycle in [false, true] {
         for interval in [15, 0] {
-            // In duty cycle the lost retention list gives it away as well.
-            let unseen = usize::from(interval == 0 && !duty_cycle);
-            let mut missed = Vec::new();
             for at in 0..60 {
                 let (chip, service, mut port) = rig(duty_cycle, interval);
-                chip.borrow_mut().pa_sets_ocp = true;
                 port.control().set_tx_open(false);
                 drive(service, async {
                     live(&mut port, 32, |_| false).await;
@@ -599,16 +658,168 @@ fn a_dip_is_found_too_if_set_pa_config_sets_ocp() {
                     port.control().set_modem_config(modem(9));
                     live(&mut port, 45, |_| false).await;
                     assert!(chip.borrow().dip_in.is_none());
-                    if !chip.borrow_mut().receiving_as_set_up() {
-                        missed.push(at);
-                    }
+                    assert!(
+                        chip.borrow_mut().receiving_as_set_up(),
+                        "{at}, duty cycle {duty_cycle}, interval {interval}"
+                    );
                 });
             }
-            assert_eq!(
-                missed.len(),
-                unseen,
-                "{missed:?}, duty cycle {duty_cycle}, interval {interval}"
-            );
+        }
+    }
+}
+
+/// A dip during the bring-up that follows an earlier one: what `init` had set by then is gone.
+#[test]
+fn a_dip_at_any_point_of_a_bring_up_ends_in_a_full_set_up() {
+    let _c = clock();
+    for interval in [15, 0] {
+        for at in 0..90 {
+            let (chip, service, mut port) = rig(false, interval);
+            port.control().set_tx_open(false);
+            chip.borrow_mut().dip_in = Some(at);
+            drive(service, async {
+                live(&mut port, 45, |_| false).await;
+                assert!(chip.borrow().dip_in.is_none());
+                assert!(
+                    chip.borrow_mut().receiving_as_set_up(),
+                    "{at}, interval {interval}"
+                );
+            });
+        }
+    }
+}
+
+fn start(port: &mut RadioPort, lbt: bool) {
+    if lbt {
+        port.start_send_raw(&[1, 2, 3]).unwrap();
+    } else {
+        port.start_send_raw_no_lbt(&[1, 2, 3]).unwrap();
+    }
+}
+
+/// Hands one frame to the service and gives it `ms`; whether it was reported as sent.
+async fn send(port: &mut RadioPort, lbt: bool, ms: u32) -> bool {
+    start(port, lbt);
+    let mut sent = false;
+    for _ in 0..ms {
+        for _ in 0..4 {
+            yield_now().await;
+        }
+        sent |= matches!(port.take_send_outcome(), Some(TxOutcome::Sent { .. }));
+        MockDriver::get().advance(Duration::from_millis(1));
+    }
+    sent
+}
+
+/// The transactions of a transmit on a sound chip, up to and including SetTx and in all.
+fn transmit_steps(duty_cycle: bool, lbt: bool) -> (u32, u32) {
+    let (chip, service, mut port) = rig(duty_cycle, 0);
+    drive(service, async {
+        live(&mut port, 2, |_| false).await;
+        let before = chip.borrow().transactions;
+        start(&mut port, lbt);
+        for _ in 0..50 {
+            yield_now().await;
+        }
+        let c = chip.borrow();
+        assert_eq!((c.transmits, c.foreign, c.lbt_cads), (1, 0, lbt.into()));
+        (c.tx_at - before, c.transactions - before)
+    })
+}
+
+/// A dip at any point of a transmit, with and without its CAD. Nothing is reported as sent by a chip
+/// that was reset before, the restart follows at once wherever the dip came before SetTx, and only a
+/// dip right between the last check and SetTx has a reset chip told to send.
+#[test]
+fn a_dip_at_any_point_of_a_transmit_is_found_and_sends_nothing() {
+    let _c = clock();
+    for duty_cycle in [false, true] {
+        for lbt in [true, false] {
+            let (set_tx, steps) = transmit_steps(duty_cycle, lbt);
+            for at in 0..steps {
+                let what = format!("duty cycle {duty_cycle}, LBT {lbt}, {at} of {set_tx}/{steps}");
+                let (chip, service, mut port) = rig(duty_cycle, 15);
+                drive(service, async {
+                    live(&mut port, 2, |_| false).await;
+                    chip.borrow_mut().dip_in = Some(at);
+                    let sent = send(&mut port, lbt, 1_000).await;
+                    {
+                        let c = chip.borrow();
+                        assert!(c.dip_in.is_none(), "{what}");
+                        assert_eq!(c.foreign, u32::from(at + 1 == set_tx), "{what}");
+                        assert!(!sent || at >= set_tx, "{what}");
+                        assert_eq!(c.transmits, u32::from(at >= set_tx), "{what}");
+                        assert_eq!(c.longest_low_power, 0, "{what}");
+                    }
+                    live(&mut port, 60, |_| false).await;
+                    assert_eq!(port.control().restarts().0, 1, "{what}");
+                    assert!(chip.borrow_mut().receiving_as_set_up(), "{what}");
+                    let c = chip.borrow();
+                    assert_eq!(c.foreign, u32::from(at + 1 == set_tx), "{what}");
+                });
+            }
+        }
+    }
+}
+
+/// The bus sticks at any byte at any point of a transmit. From the last check before SetTx on nothing
+/// more is sent; from the one before SetCad on the chip does not even listen by itself.
+#[test]
+fn a_bus_that_sticks_during_a_transmit_starts_no_other() {
+    let _c = clock();
+    for duty_cycle in [false, true] {
+        let (set_tx, steps) = transmit_steps(duty_cycle, true);
+        for byte in 0..=0xFF {
+            for at in 0..steps {
+                let what = format!("duty cycle {duty_cycle}, {byte:#04x} from {at} of {set_tx}");
+                let (chip, service, mut port) = rig(duty_cycle, 15);
+                drive(service, async {
+                    live(&mut port, 1, |_| false).await;
+                    chip.borrow_mut().stick_in = Some((at, byte, None, false));
+                    let sent = send(&mut port, true, 1_000).await;
+                    let (transmits, cads) = (chip.borrow().transmits, chip.borrow().lbt_cads);
+                    assert_eq!(transmits, u32::from(at + 1 >= set_tx), "{what}");
+                    assert!(!sent || transmits == 1, "{what}");
+                    // Stopped as soon as DIO1 says that the CAD is done.
+                    assert_eq!(chip.borrow().longest_low_power, 0, "{what}");
+                    // A frame held back by the receive gate leaves finding it to the samples.
+                    assert!(live(&mut port, 45, restarted).await, "{what}");
+                    live(&mut port, 6, |_| false).await;
+                    assert_eq!(chip.borrow().transmits, transmits, "{what}");
+                    assert_eq!(chip.borrow().lbt_cads, cads, "{what}");
+                    assert_eq!(chip.borrow().foreign, 0, "{what}");
+                });
+            }
+        }
+    }
+}
+
+/// The chip hears nothing any more: a low-power start in progress ends with the reset of the
+/// restart, at once if DIO1 still works and after the CAD's time limit if it does not.
+#[test]
+fn a_chip_that_goes_deaf_during_a_transmit_is_reset() {
+    let _c = clock();
+    for duty_cycle in [false, true] {
+        let (_, steps) = transmit_steps(duty_cycle, true);
+        for byte in [0x00, 0xFF, 0x22, 0x80] {
+            for (dio1, limit) in [(None, 1), (Some(false), 201)] {
+                let mut longest = 0;
+                for at in 0..steps {
+                    let (chip, service, mut port) = rig(duty_cycle, 15);
+                    drive(service, async {
+                        live(&mut port, 1, |_| false).await;
+                        chip.borrow_mut().stick_in = Some((at, byte, dio1, true));
+                        send(&mut port, true, 1_000).await;
+                        live(&mut port, 45, |_| false).await;
+                        assert!(restarted(&port), "{byte:#04x} from {at}");
+                        let c = chip.borrow();
+                        assert!(c.low_power.is_none(), "{byte:#04x} from {at}");
+                        assert!(c.transmits <= 1 && c.foreign == 0);
+                        longest = longest.max(c.longest_low_power);
+                    });
+                }
+                assert!(longest <= limit, "{byte:#04x}, {dio1:?}: {longest} ms");
+            }
         }
     }
 }
@@ -742,6 +953,8 @@ fn at_the_longest_interval_a_dead_chip_is_found_within_nine_minutes() {
     for duty_cycle in [false, true] {
         let (chip, service, mut port) = rig(duty_cycle, 255);
         drive(service, async {
+            // A transmit would find it at once.
+            port.control().set_tx_open(false);
             live(&mut port, 300, |_| false).await;
             chip.borrow_mut().stuck = Some(0xFF);
             chip.borrow_mut().dio1 = Some(false);

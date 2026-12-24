@@ -7,13 +7,17 @@
 //! A corrupted frame behaves as on a real radio whose payload CRC failed: it counts as a receive
 //! error and never reaches the receive queue. A radio with damaged-frame capture on keeps it in
 //! a one-frame side slot instead ([`RadioCtl::take_damaged`]).
+//!
+//! A reception ends (`Radio::rx_end_seq`) with a frame, a corrupted frame or a collision, which a
+//! real receiver sees as a CRC or header error. A frame the link lost was never detected, so it
+//! ends none.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 
-use em_radio::timing::preamble_len_for_sf;
+use em_radio::timing::{LBT_CAD_SYMBOLS_MIN, lbt_slot_ms, preamble_len_for_sf};
 use em_radio::{ModemConfig as AirCfg, time_on_air_ms};
 use embermesh::effects::ModemConfig;
 use embermesh::radio_ctl::RadioCtl;
@@ -173,6 +177,11 @@ struct NodeState {
     /// Damaged frames stored in the slot, and dropped because it was full.
     dmg_captured: u32,
     dmg_dropped: u32,
+    /// Receptions ended, and the wrapped clock at the last one (0: none).
+    rx_end_seq: u32,
+    rx_end_ms: u32,
+    /// The channel check always reads busy ([`Medium::set_cad_jammed`]).
+    cad_jammed: bool,
 }
 
 impl NodeState {
@@ -197,6 +206,9 @@ impl NodeState {
             dmg_slot: None,
             dmg_captured: 0,
             dmg_dropped: 0,
+            rx_end_seq: 0,
+            rx_end_ms: 0,
+            cad_jammed: false,
         }
     }
 }
@@ -217,6 +229,10 @@ pub struct Medium {
     pub capture_db: f32,
     /// Whether overlapping frames interfere (on by default).
     pub collisions: bool,
+    /// Whether a frame stays unnoticed by the other radios for its first listen-before-talk slot,
+    /// as on air, so that two starts within one slot both read a clear channel and overlap. Off
+    /// by default: a frame is noticed at once.
+    pub cad_window: bool,
 }
 
 impl Medium {
@@ -233,6 +249,7 @@ impl Medium {
             max_air_ms: 0,
             capture_db: 6.0,
             collisions: true,
+            cad_window: false,
         }
     }
 
@@ -272,6 +289,8 @@ impl Medium {
             n.outcome = None;
             n.pending = None;
             n.wake = 0;
+            n.rx_end_seq = 0;
+            n.rx_end_ms = 0;
             // The new boot owns a fresh radio. A frame the old boot had on air still finishes
             // for the listeners, but reports no outcome to anybody.
             n.tx = None;
@@ -281,6 +300,14 @@ impl Medium {
             n.air = to_air(&n.set, n.dbm);
             // A reboot closes the gate until the new boot's role publishes one.
             n.gate = TxGate::Unconfigured;
+        }
+    }
+
+    /// Makes a node's channel check always read busy (`true`), as next to an interferer that its
+    /// receiver cannot decode: every normal send is refused, one without the check goes out.
+    pub fn set_cad_jammed(&mut self, id: NodeId, on: bool) {
+        if let Some(n) = self.nodes.get_mut(id) {
+            n.cad_jammed = on;
         }
     }
 
@@ -401,15 +428,29 @@ impl Medium {
 
     fn channel_busy(&self, id: NodeId) -> bool {
         let now = self.now();
+        let unnoticed = if self.cad_window {
+            u64::from(self.slot_ms(id))
+        } else {
+            0
+        };
         self.active.iter().any(|&i| {
             let f = &self.log[i];
-            f.start_ms <= now && now < f.end_ms && self.audible(f.src, id, &f.cfg)
+            f.start_ms + unnoticed <= now && now < f.end_ms && self.audible(f.src, id, &f.cfg)
         })
     }
 
-    fn start_send(&mut self, id: NodeId, frame: &[u8]) -> Result<(), TxStartError> {
+    /// Width of a listen-before-talk slot for a node's modem.
+    fn slot_ms(&self, id: NodeId) -> u32 {
+        self.nodes.get(id).map_or(0, |n| {
+            lbt_slot_ms(n.air.sf, n.air.bw_hz, LBT_CAD_SYMBOLS_MIN)
+        })
+    }
+
+    /// Starts a transmission; `lbt`: with the channel check. A frame being received refuses it
+    /// either way.
+    fn start_send(&mut self, id: NodeId, frame: &[u8], lbt: bool) -> Result<(), TxStartError> {
         let now = self.now();
-        let busy = self.channel_busy(id);
+        let receiving = self.channel_busy(id);
         let n = &mut self.nodes[id];
         if frame.len() > MAX_TRANS_UNIT {
             return Err(TxStartError::TooLong);
@@ -426,8 +467,11 @@ impl Medium {
             n.wake |= WAKE_TX_DONE;
             return Ok(());
         }
-        if busy {
-            n.outcome = Some(TxOutcome::LbtRefused);
+        if receiving || (lbt && n.cad_jammed) {
+            n.outcome = Some(match receiving {
+                true => TxOutcome::Gated,
+                false => TxOutcome::LbtRefused,
+            });
             n.wake |= WAKE_TX_DONE;
             return Ok(());
         }
@@ -490,6 +534,9 @@ impl Medium {
                     self.deliver(dst, &bytes, link);
                 }
             }
+            if matches!(fate, Fate::Delivered | Fate::Damaged | Fate::Collided) {
+                self.note_rx_end(dst, end);
+            }
             heard.push((dst, fate));
         }
         self.log[idx].heard = heard;
@@ -506,6 +553,16 @@ impl Medium {
                 n.air = to_air(&set, dbm);
             }
         }
+    }
+
+    /// A reception ended at `end` (elapsed ms), with a frame or an error: a deferred send waits
+    /// for it, so the node wakes either way.
+    fn note_rx_end(&mut self, dst: NodeId, end: u64) {
+        let at = self.clock.wrap(end).max(1);
+        let n = &mut self.nodes[dst];
+        n.rx_end_ms = at;
+        n.rx_end_seq = n.rx_end_seq.wrapping_add(1);
+        n.wake |= WAKE_RX;
     }
 
     fn judge(&mut self, idx: usize, dst: NodeId, start: u64, end: u64) -> Fate {
@@ -701,7 +758,23 @@ impl Radio for SimRadio {
     }
 
     fn start_send_raw(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
-        self.medium.borrow_mut().start_send(self.id, frame)
+        self.medium.borrow_mut().start_send(self.id, frame, true)
+    }
+
+    fn start_send_raw_no_lbt(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
+        self.medium.borrow_mut().start_send(self.id, frame, false)
+    }
+
+    fn lbt_slot_ms(&self) -> u32 {
+        self.medium.borrow().slot_ms(self.id)
+    }
+
+    fn rx_end_seq(&self) -> u32 {
+        self.medium.borrow().nodes[self.id].rx_end_seq
+    }
+
+    fn last_rx_end_ms(&self) -> u32 {
+        self.medium.borrow().nodes[self.id].rx_end_ms
     }
 
     fn take_send_outcome(&mut self) -> Option<TxOutcome> {

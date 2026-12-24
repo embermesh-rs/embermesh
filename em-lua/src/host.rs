@@ -29,7 +29,54 @@ pub enum Event {
     /// see this one. It must never be dropped, also when a queue of events is full: nothing else
     /// tells the runtime, and the app would go on sending only what changes.
     Redraw,
+    /// The user did something on the app's page of widgets or in its dialog.
+    ///
+    /// A dialog is over with the choice of a button, and that must always arrive, also when the app
+    /// gave no function for it: until then the app counts as waiting for it.
+    Ui {
+        /// The number of the page or dialog it belongs to, from the request that showed it: one meant
+        /// for an earlier one is dropped.
+        page: u8,
+        /// The item, from 1; 254 is the page's `back`, 255 the dialog.
+        item: u8,
+        /// The row of a list or the button of a dialog, from 1; else 0.
+        arg: u16,
+    },
+    /// There are new messages. Like [`Event::Redraw`] it is kept outside a queue that can be full;
+    /// several become one.
+    News,
+    /// The user has answered the app's request to send a message. Never dropped either: there is at
+    /// most one request at a time.
+    Answer {
+        /// 0 sent, 1 failed, 2 cancelled, 3 nobody answered in time.
+        code: u8,
+    },
 }
+
+/// The most bytes in the request of a [`Host::call`].
+pub const REQUEST_MAX: usize = 8192;
+/// The most bytes in the reply to one.
+pub const REPLY_MAX: usize = 16_448;
+/// The [`Reply::status`] of a call that this device does not have.
+pub const UNSUPPORTED: u8 = 9;
+/// The status of a reply to a second request to send, while the first is open.
+pub(crate) const BUSY: u8 = 6;
+/// The operation `send.ask`.
+pub(crate) const SEND_ASK: u16 = 0x0801;
+
+/// The answer to a [`Host::call`]. Its bytes are in the session's
+/// [`Mailbox`](crate::vm::Mailbox).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reply {
+    /// 0 when it worked, else why not.
+    pub status: u8,
+    /// Bytes of reply. More than [`REPLY_MAX`] count as that many.
+    pub len: usize,
+}
+
+/// The app must end; there is no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stopped;
 
 /// What a finger did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,8 +114,8 @@ pub enum PresentErr {
 ///
 /// Everything an app passes in is untrusted: any text, any coordinates.
 ///
-/// There is no method to send a message, so no app can. A later one must only *ask*: the user
-/// confirms every message outside the app.
+/// There is no method to send a message, so no app can. An operation of [`Host::call`] about one may
+/// only *ask*: the user confirms every message outside the app.
 pub trait Host {
     /// Milliseconds since some moment; never goes back.
     fn now_ms(&self) -> u64;
@@ -108,6 +155,56 @@ pub trait Host {
     ///
     /// See [`PresentErr`].
     fn present(&mut self, pic: &[u8], full: bool, changed: &Changed) -> Result<u32, PresentErr>;
+
+    /// Asks the firmware for operation `op`. The request is the first `len` bytes of the session's
+    /// [`Mailbox`](crate::vm::Mailbox), at most [`REQUEST_MAX`]; the reply will be there too. Waits
+    /// until it is answered or the app must end.
+    ///
+    /// Without an answer the mailbox still belongs to whoever answers. So a host on two threads:
+    ///
+    /// - publishes the call with a release store, and nothing on the app's thread touches the mailbox
+    ///   from there until an acquire load has seen the answer to this very call (its id, and no id
+    ///   comes twice);
+    /// - forgets a call that is still open when the session ends;
+    /// - clamps both lengths on its own side too.
+    ///
+    /// Whether the app may do this is decided there, never here. The default has no operations.
+    ///
+    /// # What is in it
+    ///
+    /// The numbers of the operations are in `em-appkit`'s `call`, the encoding in its `value`. The
+    /// request is one array, and has always all the elements the function can have: one the app left
+    /// out is nil. Most are the function's arguments in order. The others:
+    ///
+    /// | operation | request |
+    /// |---|---|
+    /// | `ui.page` | the page's number, whether it has a `back`, the array of items |
+    /// | `ui.dialog` | the dialog's number, `text`, `buttons` |
+    /// | `messages.on` | whether there is a function |
+    /// | `send.ask` | `chat`, `text` |
+    ///
+    /// An item is a map: its `kind` (`label`, `field`, `button` or `list`), whichever of `id`,
+    /// `text`, `style`, `max` and `items` the app gave, and `on_enter`, `on_click` or `on_pick` =
+    /// true when there is a function for it. There are at most 253 items. Beyond that and the
+    /// encoding, nothing about these values was checked.
+    ///
+    /// The reply is the function's result. That of `contacts.list` is an array of its two results,
+    /// that of `messages.since` one of its three.
+    ///
+    /// A new page takes the place of the last one, its dialog and the picture; a dialog lies over
+    /// what is there; a picture that [`Host::present`] took ends both. When a dialog over a picture
+    /// ends, the runtime sends the whole picture again by itself.
+    ///
+    /// # Errors
+    ///
+    /// [`Stopped`]. Nothing of the app runs any more, and nobody reads the mailbox.
+    fn call(&mut self, op: u16, len: usize) -> Result<Reply, Stopped> {
+        let _ = (op, len);
+        Ok(Reply {
+            status: UNSUPPORTED,
+            len: 0,
+        })
+    }
 }
 
 /// The last `N` bytes of output nobody has read yet. Writing never waits: when there is no room, the

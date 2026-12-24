@@ -11,10 +11,11 @@
 //!   `loop()`, so the scripted radio hands out at most one frame per poll in this policy.
 //! * `@zephcore` cases run with [`Node`] in ZephCore policy: no RX delay, LBT requeue (+ 60 s
 //!   starvation), percentage duty cycle with admin exemption, computed airtime accounting,
-//!   deadline maintenance, and embermesh's `ContentionTracker` behind `on_flood_heard`
-//!   (`recordDupeIfTracked` + `extendPendingRetransmit`), `on_forward_queued`
-//!   (`trackRetransmit`), adaptive flood/direct delays when `zc_adaptive_delays`, and
-//!   `ms_until_maintenance`/`on_maintenance` (`msUntilNextTick`/`tick`).
+//!   deadline maintenance, an LBT slot draw for every busy retry (`getCADFailRetryDelay`), and
+//!   embermesh's `ContentionTracker` behind `on_flood_heard` (`recordDupeIfTracked`),
+//!   `on_forward_queued` (`trackRetransmit`), the flood and direct forward delays when
+//!   `zc_adaptive_delays` (`computeForwardDelay`), and `ms_until_maintenance`/`on_maintenance`
+//!   (`msUntilNextTick`/`tick`).
 //!
 //! ZephCore's `wake_req` events (the TX-queued callback) describe its event loop and have no Rust
 //! counterpart (the Rust mesh returns a `Wake` instead): they are dropped from the expected log.
@@ -32,13 +33,17 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use embermesh::ext::MAINTENANCE_IDLE;
-use embermesh::ext::contention::{ContentionTracker, flood_jitter_max_ms, packet_hash32};
+use embermesh::ext::contention::{ContentionTracker, packet_hash32};
 use embermesh::policy::{ZcConfigSource, ZcPolicy, ZcPolicyConfig};
 use meshcore::consts::MAX_TRANS_UNIT;
-use meshcore::dispatcher::{AirtimeAccounting, DutyCycle, Env, LbtRefusal};
+use meshcore::dispatcher::{
+    AdminExempt, AirtimeAccounting, DutyCycle, Env, ForwardLimits, LbtRefusal, LbtStats,
+};
 use meshcore::envelope::Envelope;
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
-use meshcore::mesh::{MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, Mesh, MeshCtx, MeshHandler};
+use meshcore::mesh::{
+    EnvelopePeer, MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, Mesh, MeshCtx, MeshHandler,
+};
 use meshcore::packet::Packet;
 use meshcore::radio::{Radio, RxMeta, TxOutcome, TxStartError};
 use meshcore::rng::Rng;
@@ -56,95 +61,14 @@ struct Allow {
     entries: &'static [(&'static str, &'static str)],
 }
 
-/// Named, deliberate divergences (accepted differences only).
-const ZC_NON_PRODUCTION: &str = "ZC_NON_PRODUCTION_TRACE";
+/// The traces in which ZephCore's admin exemption lets other packets out on a spent duty budget.
+/// Production exempts only the node's own admin packet (`AdminExempt::Local`), so these run with
+/// ZephCore's rule. `the_production_admin_exemption_sends_only_the_admin_packet` runs the same trace
+/// with the production rule. Every other trace runs with the production rule.
+const ADMIN_GATE_TRACES: &[&str] = &["scenario/21-duty-cycle-admin@zephcore"];
 
-/// ZephCore 1.18.3's listen-before-talk rework, not ported yet (docs/differences.md, "Not yet
-/// ported from ZephCore 1.18.3").
-const LBT_NOT_PORTED: &str = "ZC_1_18_3_LBT_NOT_PORTED";
-
 /// Named, deliberate divergences (accepted differences only).
-const ALLOW: &[Allow] = &[
-    Allow {
-        name: LBT_NOT_PORTED,
-        reason: "Not yet ported: ZephCore 1.18.3 draws every forward and every post-busy retry from \
-             a contention-sized LBT slot window counted from the reception end, keeps a refused \
-             packet's place in its queue, clears a transmit hold on reaching it and refills the \
-             duty budget with the remainder carried; EmberMesh keeps the 1.18.2 adaptive delays \
-             and retry timing",
-        entries: &[
-            ("scenario/01-advert-flood-repeat-adaptive@zephcore", "out"),
-            ("scenario/04-advert-dedup@zephcore", "out"),
-            ("scenario/05-advert-dedup-adaptive@zephcore", "out"),
-            ("scenario/09-direct-forward-adaptive@zephcore", "out"),
-            (
-                "scenario/09-direct-forward-adaptive@zephcore",
-                "final.rng_consumed",
-            ),
-            ("scenario/22-channel-busy@zephcore", "out"),
-            ("scenario/22-channel-busy@zephcore", "final.rng_consumed"),
-            ("scenario/23-channel-busy-timeout@zephcore", "out"),
-            (
-                "scenario/23-channel-busy-timeout@zephcore",
-                "final.err_flags",
-            ),
-            (
-                "scenario/23-channel-busy-timeout@zephcore",
-                "final.free_packets",
-            ),
-            (
-                "scenario/23-channel-busy-timeout@zephcore",
-                "final.queued_outbound",
-            ),
-            (
-                "scenario/23-channel-busy-timeout@zephcore",
-                "final.rng_consumed",
-            ),
-            (
-                "scenario/23-channel-busy-timeout@zephcore",
-                "final.sent_flood",
-            ),
-            (
-                "scenario/23-channel-busy-timeout@zephcore",
-                "final.total_air_ms",
-            ),
-            (
-                "scenario/23-channel-busy-timeout@zephcore",
-                "final.tx_budget_ms",
-            ),
-            ("scenario/24-lbt-refusal@zephcore", "out"),
-            ("scenario/26-pool-exhaustion@zephcore", "final.tx_budget_ms"),
-        ],
-    },
-    Allow {
-        name: ZC_NON_PRODUCTION,
-        reason: "Accepted difference: trace uses ZephCore settings no production role uses \
-             (non-adaptive delays or a non-default duty window); every production-reachable \
-             trace matches (zephcore_production_policy_split, zephcore_reference_handler)",
-        entries: &[
-            ("scenario/00-advert-flood-repeat@zephcore", "out"),
-            ("scenario/03-advert-high-score@zephcore", "out"),
-            ("scenario/08-direct-forward@zephcore", "out"),
-            ("scenario/08-direct-forward@zephcore", "final.rng_consumed"),
-            ("scenario/13-ack-flood@zephcore", "out"),
-            ("scenario/14-ack-direct-multi@zephcore", "out"),
-            (
-                "scenario/14-ack-direct-multi@zephcore",
-                "final.rng_consumed",
-            ),
-            ("scenario/15-trace-forward@zephcore", "out"),
-            ("scenario/15-trace-forward@zephcore", "final.rng_consumed"),
-            ("scenario/17-group-and-anon@zephcore", "out"),
-            ("scenario/20-duty-cycle@zephcore", "out"),
-            ("scenario/20-duty-cycle@zephcore", "final.tx_budget_ms"),
-            ("scenario/21-duty-cycle-admin@zephcore", "out"),
-            (
-                "scenario/21-duty-cycle-admin@zephcore",
-                "final.tx_budget_ms",
-            ),
-        ],
-    },
-];
+const ALLOW: &[Allow] = &[];
 
 // ---------------------------------------------------------------------------------------------
 // Shared scripted environment
@@ -215,6 +139,10 @@ struct RxFrame {
 ///
 /// A `refuse_tx` refusal (C++ `startSendRaw` returning false) is expressed as follows: `start_send_raw` succeeds and the outcome is `TxOutcome::LbtRefused`. A `fail_tx`
 /// transmit ends without a completion latch, so no outcome is ever reported (as in C++).
+///
+/// With `refusal_delay` 0, which every vector uses, the refusal is collected in the poll that
+/// started the send, as in C++. The firmware's radio task reports it in a later poll: a longer
+/// delay does the same, with the radio reading as transmitting until then.
 struct ScriptRadio {
     now: Now,
     log: Log,
@@ -233,10 +161,20 @@ struct ScriptRadio {
     tx_failing: bool,
     tx_end: u32,
     tx_len: usize,
-    refused_pending: bool,
+    /// A refusal, and when it can be collected.
+    refused_pending: Option<(TxOutcome, u32)>,
+    /// Polls (one per ms) between a start and its refusal.
+    refusal_delay: u32,
+    /// `gate_tx`: this many starts are refused by the radio's own receive gate.
+    gate: u32,
     /// Upstream: one `recvRaw` per `loop()`.
     one_frame_per_poll: bool,
     popped_this_poll: bool,
+    /// `radio.lbt_slot_ms` (0 = unknown).
+    lbt_slot: u32,
+    /// Moved by the `rx_end` events only.
+    rx_end_seq: u32,
+    rx_end_at: u32,
 }
 
 impl ScriptRadio {
@@ -252,6 +190,25 @@ impl ScriptRadio {
                 self.tx_latched = true;
             }
         }
+    }
+}
+
+impl ScriptRadio {
+    /// Refuses a transmit with `outcome`, logged as `ev`.
+    fn refuse(&mut self, ev: &str, outcome: TxOutcome, frame: &[u8]) {
+        emit(&self.log, &self.now, ev, json!({"bytes": hex(frame)}));
+        self.refused_pending = Some((outcome, self.now.0.get() + self.refusal_delay));
+    }
+
+    /// Starts a transmit, logged as `ev`.
+    fn start(&mut self, ev: &str, frame: &[u8]) {
+        emit(&self.log, &self.now, ev, json!({"bytes": hex(frame)}));
+        self.tx_active = true;
+        self.tx_latched = false;
+        self.tx_failing = self.fail_next > 0;
+        self.fail_next = self.fail_next.saturating_sub(1);
+        self.tx_len = frame.len();
+        self.tx_end = self.now.0.get().wrapping_add(self.airtime(frame.len()));
     }
 }
 
@@ -281,30 +238,39 @@ impl Radio for ScriptRadio {
         self.last_score
     }
     fn start_send_raw(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
-        if self.refuse > 0 {
-            self.refuse -= 1;
-            emit(
-                &self.log,
-                &self.now,
-                "tx_refused",
-                json!({"bytes": hex(frame)}),
-            );
-            self.refused_pending = true;
+        if self.gate > 0 {
+            self.gate -= 1;
+            self.refuse("tx_gated", TxOutcome::Gated, frame);
             return Ok(());
         }
-        emit(&self.log, &self.now, "tx", json!({"bytes": hex(frame)}));
-        self.tx_active = true;
-        self.tx_latched = false;
-        self.tx_failing = self.fail_next > 0;
-        self.fail_next = self.fail_next.saturating_sub(1);
-        self.tx_len = frame.len();
-        self.tx_end = self.now.0.get().wrapping_add(self.airtime(frame.len()));
+        if self.refuse > 0 {
+            self.refuse -= 1;
+            self.refuse("tx_refused", TxOutcome::LbtRefused, frame);
+            return Ok(());
+        }
+        self.start("tx", frame);
         Ok(())
     }
+    fn start_send_raw_no_lbt(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
+        // Never refused, and `refuse_tx` keeps its count.
+        self.start("tx_nolbt", frame);
+        Ok(())
+    }
+    fn lbt_slot_ms(&self) -> u32 {
+        self.lbt_slot
+    }
+    fn rx_end_seq(&self) -> u32 {
+        self.rx_end_seq
+    }
+    fn last_rx_end_ms(&self) -> u32 {
+        self.rx_end_at
+    }
     fn take_send_outcome(&mut self) -> Option<TxOutcome> {
-        if self.refused_pending {
-            self.refused_pending = false;
-            return Some(TxOutcome::LbtRefused);
+        if let Some((outcome, at)) = self.refused_pending
+            && self.now.0.get() >= at
+        {
+            self.refused_pending = None;
+            return Some(outcome);
         }
         if self.tx_latched {
             self.tx_latched = false;
@@ -315,7 +281,7 @@ impl Radio for ScriptRadio {
         None
     }
     fn is_tx_active(&self) -> bool {
-        self.tx_active
+        self.tx_active || self.refused_pending.is_some()
     }
     fn on_send_finished(&mut self) {
         self.tx_active = false;
@@ -361,6 +327,18 @@ struct Policy {
     zc_duty_pct: u8,
     up_airtime_budget_factor: f32,
     duty_window_ms: u32,
+    zc_lbt_ceiling_ms: u32,
+    /// Run the production policy with ZephCore's admin exemption ([`ADMIN_GATE_TRACES`]).
+    zc_admin_gate: bool,
+}
+
+impl Policy {
+    /// The ceiling in the whole seconds `cad.ceiling` has.
+    fn ceiling_s(&self) -> u8 {
+        let ms = self.zc_lbt_ceiling_ms;
+        assert!(ms.is_multiple_of(1000), "ceiling {ms} ms");
+        u8::try_from(ms / 1000).expect("ceiling in seconds")
+    }
 }
 
 struct Node {
@@ -379,24 +357,22 @@ impl Node {
         emit(&self.log, &self.now, ev, fields);
     }
 
-    /// ZephCore `Mesh::extendPendingRetransmit`.
-    fn extend_pending_retransmit(&mut self, ctx: &mut MeshCtx<'_>, hash32: u32) {
-        let now = ctx.millis();
-        for i in 0..ctx.outbound_total() {
-            let Some(p) = ctx.outbound_packet(i) else {
-                continue;
-            };
-            if p.is_route_flood() && packet_hash32(p) == hash32 {
-                let airtime = ctx.airtime_ms(p.raw_len());
-                let delay = self.contention.reactive_headroom(hash32, airtime);
-                if delay == 0 {
-                    break;
-                }
-                ctx.reschedule_outbound(i, now.wrapping_add(u32::from(delay)));
-                self.contention.add_reactive_extension(hash32, delay);
-                break;
-            }
-        }
+    /// `Mesh::getCADFailRetryDelay`, written out here rather than taken from `embermesh`.
+    fn slot_draw(&self, rng: &mut dyn Rng, lbt_slot_ms: u32) -> u32 {
+        let slot = if lbt_slot_ms == 0 { 10 } else { lbt_slot_ms };
+        let win = if self.contention.is_warmed_up() {
+            ((2.0 * self.contention.contention_estimate()) as u32 + 2).clamp(10, 64)
+        } else {
+            10
+        };
+        slot * (1 + rng.next_int(0, u32::MAX) % win)
+    }
+
+    /// `Mesh::computeForwardDelay`.
+    fn forward_delay(&self, ctx: &mut MeshCtx<'_>) -> u32 {
+        let slot = ctx.lbt_slot_ms();
+        let d = self.slot_draw(ctx.rng(), slot);
+        d.saturating_sub(ctx.ms_since_rx_end()).max(1)
     }
 }
 
@@ -409,11 +385,26 @@ impl MeshHandler for Node {
             meshcore::dispatcher::upstream_rx_delay_ms(score, airtime_ms)
         }
     }
+    fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng, lbt_slot_ms: u32) -> u32 {
+        if self.zc {
+            self.slot_draw(rng, lbt_slot_ms)
+        } else {
+            // The `MeshHandler` default (upstream `Mesh::getCADFailRetryDelay`).
+            rng.next_int(1, 4) * 120
+        }
+    }
+    fn rx_stuck_duration_ms(&self, mtu_airtime_ms: u32) -> Option<u32> {
+        // Dispatcher::getRxStuckDuration
+        self.zc.then(|| (3 * mtu_airtime_ms).max(10_000))
+    }
+    fn lbt_ceiling_ms(&self) -> u32 {
+        self.pol.zc_lbt_ceiling_ms
+    }
     fn duty_cycle(&self) -> DutyCycle {
         if self.zc {
             DutyCycle::Percent {
                 pct: self.pol.zc_duty_pct,
-                admin_exempt: true,
+                admin_exempt: AdminExempt::AnyDue,
             }
         } else {
             DutyCycle::AirtimeBudgetFactor(self.pol.up_airtime_budget_factor)
@@ -449,23 +440,14 @@ impl MeshHandler for Node {
     }
     fn retransmit_delay_ms(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> u32 {
         if self.zc && self.pol.zc_adaptive_delays {
-            // Mesh::computeAdaptiveFloodDelay
-            let factor = self.contention.flood_delay_factor();
-            let airtime = ctx.airtime_ms(p.path_byte_len() + usize::from(p.payload_len) + 2);
-            let max = flood_jitter_max_ms(airtime, factor);
-            20 + ctx.rng().next_int(0, max + 1)
+            self.forward_delay(ctx)
         } else {
-            let t = ctx.airtime_ms(p.raw_len()) * 52 / 50 / 2;
-            ctx.rng().next_int(0, 5) * t
+            base_retransmit_delay_ms(ctx, p)
         }
     }
-    fn direct_retransmit_delay_ms(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> u32 {
+    fn direct_retransmit_delay_ms(&mut self, ctx: &mut MeshCtx<'_>, _p: &Packet) -> u32 {
         if self.zc && self.pol.zc_adaptive_delays {
-            // Mesh::computeAdaptiveDirectDelay
-            let airtime = ctx.airtime_ms(p.path_byte_len() + usize::from(p.payload_len) + 2);
-            let factor_milli = ctx.rng().next_int(250, 401);
-            let max = airtime * factor_milli / 1000;
-            20 + ctx.rng().next_int(0, max + 1)
+            self.forward_delay(ctx)
         } else {
             0
         }
@@ -478,9 +460,7 @@ impl MeshHandler for Node {
             return;
         }
         let h = packet_hash32(p);
-        if self.contention.record_dupe_if_tracked(h, ctx.millis()) {
-            self.extend_pending_retransmit(ctx, h);
-        }
+        self.contention.record_dupe_if_tracked(h, ctx.millis());
         // passivelyTrackFloods() is false in the oracle's Node (Mesh default).
     }
     fn on_forward_queued(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) {
@@ -667,6 +647,241 @@ struct Outcome {
     out: Vec<Value>,
     maintenance: Vec<Value>,
     finals: BTreeMap<String, Value>,
+    /// The refusal streak at the end of the trace.
+    lbt: LbtStats,
+    /// The production policy asked for a CAD relief.
+    relaxed: bool,
+}
+
+/// `Mesh::getRetransmitDelay`, which a trace without `zc_adaptive_delays` keeps.
+fn base_retransmit_delay_ms(ctx: &mut MeshCtx<'_>, p: &Packet) -> u32 {
+    let t = ctx.airtime_ms(p.raw_len()) * 52 / 50 / 2;
+    ctx.rng().next_int(0, 5) * t
+}
+
+/// The production [`ZcPolicy`] under a trace's policy. Every production role draws its forward
+/// delays (`computeForwardDelay`) and keeps the one-hour duty window; a trace may ask for
+/// MeshCore's own delays (`zc_adaptive_delays` false) or another window, and only those two are
+/// answered here. The rest goes to `ZcPolicy`; the lint keeps a new `MeshHandler` hook from being
+/// answered by the trait's default instead.
+struct TracePolicy(ZcPolicy<Node>);
+
+impl TracePolicy {
+    fn pol(&self) -> Policy {
+        self.0.inner().pol
+    }
+}
+
+#[deny(clippy::missing_trait_methods)]
+impl MeshHandler for TracePolicy {
+    fn rx_delay_ms(&self, score: f32, airtime_ms: u32) -> u32 {
+        self.0.rx_delay_ms(score, airtime_ms)
+    }
+    fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng, lbt_slot_ms: u32) -> u32 {
+        self.0.cad_fail_retry_delay_ms(rng, lbt_slot_ms)
+    }
+    fn cad_fail_max_duration_ms(&self) -> u32 {
+        self.0.cad_fail_max_duration_ms()
+    }
+    fn rx_stuck_duration_ms(&self, mtu_airtime_ms: u32) -> Option<u32> {
+        self.0.rx_stuck_duration_ms(mtu_airtime_ms)
+    }
+    fn lbt_ceiling_ms(&self) -> u32 {
+        self.0.lbt_ceiling_ms()
+    }
+    fn interference_threshold(&self) -> i16 {
+        self.0.interference_threshold()
+    }
+    fn duty_cycle(&self) -> DutyCycle {
+        match self.0.duty_cycle() {
+            DutyCycle::Percent { pct, .. } if self.pol().zc_admin_gate => DutyCycle::Percent {
+                pct,
+                admin_exempt: AdminExempt::AnyDue,
+            },
+            production => production,
+        }
+    }
+    fn duty_cycle_window_ms(&self) -> u32 {
+        match self.pol().duty_window_ms {
+            // The one-hour traces check the production value.
+            3_600_000 => self.0.duty_cycle_window_ms(),
+            other => other,
+        }
+    }
+    fn lbt_refusal(&self) -> LbtRefusal {
+        self.0.lbt_refusal()
+    }
+    fn tx_starvation_ms(&self) -> Option<u32> {
+        self.0.tx_starvation_ms()
+    }
+    fn on_tx_starvation(&mut self, streak_ms: u32) {
+        self.0.on_tx_starvation(streak_ms);
+    }
+    fn airtime_accounting(&self) -> AirtimeAccounting {
+        self.0.airtime_accounting()
+    }
+    fn deadline_maintenance(&self) -> bool {
+        self.0.deadline_maintenance()
+    }
+    fn forward_limits(&self, pool: usize) -> ForwardLimits {
+        self.0.forward_limits(pool)
+    }
+    fn retransmit_delay_ms(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> u32 {
+        if self.pol().zc_adaptive_delays {
+            self.0.retransmit_delay_ms(ctx, p)
+        } else {
+            base_retransmit_delay_ms(ctx, p)
+        }
+    }
+    fn direct_retransmit_delay_ms(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> u32 {
+        if self.pol().zc_adaptive_delays {
+            self.0.direct_retransmit_delay_ms(ctx, p)
+        } else {
+            0
+        }
+    }
+    fn initial_flood_jitter_ms(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> u32 {
+        self.0.initial_flood_jitter_ms(ctx, p)
+    }
+    fn filter_recv_flood(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> bool {
+        self.0.filter_recv_flood(ctx, p)
+    }
+    fn allow_packet_forward(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> bool {
+        self.0.allow_packet_forward(ctx, p)
+    }
+    fn extra_ack_transmit_count(&self) -> u8 {
+        self.0.extra_ack_transmit_count()
+    }
+    fn mac_fail_throttle(&self) -> bool {
+        self.0.mac_fail_throttle()
+    }
+    fn on_flood_heard(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) {
+        self.0.on_flood_heard(ctx, p);
+    }
+    fn on_duplicate_heard(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) {
+        self.0.on_duplicate_heard(ctx, p);
+    }
+    fn on_forward_queued(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) {
+        self.0.on_forward_queued(ctx, p);
+    }
+    fn ms_until_maintenance(&self, now: u32) -> Option<u32> {
+        self.0.ms_until_maintenance(now)
+    }
+    fn on_maintenance(&mut self, ctx: &mut MeshCtx<'_>) {
+        self.0.on_maintenance(ctx);
+    }
+    fn search_peers_by_hash(
+        &mut self,
+        self_id: &LocalIdentity,
+        hash: u8,
+        out: &mut heapless::Vec<u16, MAX_SEARCH_RESULTS>,
+    ) {
+        self.0.search_peers_by_hash(self_id, hash, out);
+    }
+    fn peer_shared_secret(&mut self, self_id: &LocalIdentity, idx: u16, out: &mut [u8; 32]) {
+        self.0.peer_shared_secret(self_id, idx, out);
+    }
+    fn search_channels_by_hash(
+        &mut self,
+        hash: u8,
+        out: &mut heapless::Vec<GroupChannel, MAX_HASH_MATCHES>,
+    ) {
+        self.0.search_channels_by_hash(hash, out);
+    }
+    fn accept_envelope(&mut self, from: EnvelopePeer<'_>, env: Envelope) -> bool {
+        self.0.accept_envelope(from, env)
+    }
+    fn on_peer_data_recv(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        ty: u8,
+        sender: u16,
+        secret: &[u8; 32],
+        data: &[u8],
+    ) {
+        self.0.on_peer_data_recv(ctx, p, ty, sender, secret, data);
+    }
+    fn on_peer_path_recv(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        sender: u16,
+        secret: &[u8; 32],
+        path: &[u8],
+        path_len: u8,
+        extra_type: u8,
+        extra: &[u8],
+    ) -> bool {
+        self.0
+            .on_peer_path_recv(ctx, p, sender, secret, path, path_len, extra_type, extra)
+    }
+    fn on_advert_recv(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        id: &Identity,
+        ts: u32,
+        app_data: &[u8],
+    ) {
+        self.0.on_advert_recv(ctx, p, id, ts, app_data);
+    }
+    fn on_anon_data_recv(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        secret: &[u8; 32],
+        sender: &Identity,
+        data: &[u8],
+    ) {
+        self.0.on_anon_data_recv(ctx, p, secret, sender, data);
+    }
+    fn on_group_data_recv(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        ty: u8,
+        ch: &GroupChannel,
+        data: &[u8],
+    ) {
+        self.0.on_group_data_recv(ctx, p, ty, ch, data);
+    }
+    fn on_ack_recv(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet, ack: u32) -> bool {
+        self.0.on_ack_recv(ctx, p, ack)
+    }
+    fn on_trace_recv(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        tag: u32,
+        auth: u32,
+        flags: u8,
+        snrs: &[u8],
+        hashes: &[u8],
+    ) {
+        self.0.on_trace_recv(ctx, p, tag, auth, flags, snrs, hashes);
+    }
+    fn on_control_data_recv(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) {
+        self.0.on_control_data_recv(ctx, p);
+    }
+    fn on_raw_data_recv(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) {
+        self.0.on_raw_data_recv(ctx, p);
+    }
+    fn log_rx_raw(&mut self, snr: f32, rssi: f32, raw: &[u8]) {
+        self.0.log_rx_raw(snr, rssi, raw);
+    }
+    fn log_rx(&mut self, p: &Packet, len: usize, score: f32) {
+        self.0.log_rx(p, len, score);
+    }
+    fn log_tx(&mut self, p: &Packet, len: usize) {
+        self.0.log_tx(p, len);
+    }
+    fn log_tx_fail(&mut self, p: &Packet, len: usize) {
+        self.0.log_tx_fail(p, len);
+    }
+    fn log_tx_requeued(&mut self, p: &Packet, len: usize) {
+        self.0.log_tx_requeued(p, len);
+    }
 }
 
 /// A scenario handler that exposes the harness [`Node`] (lookups, event log).
@@ -680,9 +895,9 @@ impl Driven for Node {
     }
 }
 
-impl Driven for ZcPolicy<Node> {
+impl Driven for TracePolicy {
     fn node(&mut self) -> &mut Node {
-        self.inner_mut()
+        self.0.inner_mut()
     }
 }
 
@@ -696,6 +911,7 @@ impl ZcConfigSource for Node {
             // The oracle has no flood resend.
             flood_retry: 0,
             flood_retry_wait_ms: 0,
+            lbt_ceiling_s: self.pol.ceiling_s(),
         }
     }
 }
@@ -705,7 +921,7 @@ impl ZcConfigSource for Node {
 enum Mode {
     /// `@upstream`: `Node` with MeshHandler defaults.
     Upstream,
-    /// `@zephcore` through the production `embermesh::policy::ZcPolicy<Node>` (inner `Node` in
+    /// `@zephcore` through the production `embermesh::policy::ZcPolicy<Node>` in [`TracePolicy`] (inner `Node` in
     /// upstream mode supplies only lookups, `allow_packet_forward`, `extra_ack_transmit_count`
     /// and the event log).
     ZcProduction,
@@ -812,8 +1028,14 @@ fn replay(case: &Value) -> Outcome {
     replay_with(case, None, default_mode(case))
 }
 
-/// `drain_all`: override the upstream one-frame-per-poll radio (None = README model).
 fn replay_with(case: &Value, drain_all: Option<bool>, mode: Mode) -> Outcome {
+    let id = case["id"].as_str().unwrap();
+    replay_gate(case, drain_all, mode, ADMIN_GATE_TRACES.contains(&id))
+}
+
+/// `drain_all`: override the upstream one-frame-per-poll radio (None = README model).
+/// `admin_gate`: ZephCore's admin exemption in place of the production one.
+fn replay_gate(case: &Value, drain_all: Option<bool>, mode: Mode, admin_gate: bool) -> Outcome {
     let i = &case["input"];
     let zc = case["oracle"] == "zephcore";
     let p = &i["policy"];
@@ -825,6 +1047,8 @@ fn replay_with(case: &Value, drain_all: Option<bool>, mode: Mode) -> Outcome {
         zc_duty_pct: p["zc_duty_pct"].as_u64().unwrap() as u8,
         up_airtime_budget_factor: p["up_airtime_budget_factor"].as_f64().unwrap() as f32,
         duty_window_ms: p["duty_window_ms"].as_u64().unwrap() as u32,
+        zc_lbt_ceiling_ms: p["zc_lbt_ceiling_ms"].as_u64().unwrap_or(0) as u32,
+        zc_admin_gate: admin_gate,
     };
     let t_start = i["t_start"].as_u64().unwrap() as u32;
     let now = Now(Rc::new(Cell::new(t_start)));
@@ -853,9 +1077,14 @@ fn replay_with(case: &Value, drain_all: Option<bool>, mode: Mode) -> Outcome {
         tx_failing: false,
         tx_end: 0,
         tx_len: 0,
-        refused_pending: false,
+        refused_pending: None,
+        refusal_delay: i["radio"]["refusal_delay_ms"].as_u64().unwrap_or(0) as u32,
+        gate: 0,
         one_frame_per_poll: !drain_all.unwrap_or(zc),
         popped_this_poll: false,
+        lbt_slot: i["radio"]["lbt_slot_ms"].as_u64().unwrap_or(0) as u32,
+        rx_end_seq: 0,
+        rx_end_at: 0,
     };
     let mut node = Node {
         // In production mode the policy is ZcPolicy's; the inner Node keeps upstream hooks.
@@ -893,14 +1122,18 @@ fn replay_with(case: &Value, drain_all: Option<bool>, mode: Mode) -> Outcome {
     let mut mesh: Mesh<ScriptRadio> = Mesh::new(radio, self_id, t_start);
     let mut rng = rng;
     let mut rtc = rtc;
+    let mut relaxed = false;
     let (maintenance, rng) = match mode {
         Mode::ZcProduction => {
-            let mut h = ZcPolicy::new(node);
-            drive(&mut mesh, &mut h, i, zc, &now, &mut rtc, &mut rng)
+            let mut h = TracePolicy(ZcPolicy::new(node));
+            let r = drive(&mut mesh, &mut h, i, zc, &now, &mut rtc, &mut rng);
+            relaxed = h.0.take_cad_relax();
+            r
         }
         _ => drive(&mut mesh, &mut node, i, zc, &now, &mut rtc, &mut rng),
     };
-    finish_outcome(&mut mesh, rng, &log, maintenance)
+    let lbt = mesh.lbt_stats(now.0.get());
+    finish_outcome(&mut mesh, rng, &log, maintenance, lbt, relaxed)
 }
 
 fn drive<'r, H: Driven>(
@@ -932,7 +1165,13 @@ fn drive<'r, H: Driven>(
                     score: e["score"].as_f64().unwrap() as f32,
                 }),
                 "busy" => mesh.radio().busy = e["on"].as_bool().unwrap(),
+                "gate_tx" => mesh.radio().gate = e["count"].as_u64().unwrap() as u32,
                 "refuse_tx" => mesh.radio().refuse = e["count"].as_u64().unwrap() as u32,
+                "rx_end" => {
+                    let r = mesh.radio();
+                    r.rx_end_seq = r.rx_end_seq.wrapping_add(1);
+                    r.rx_end_at = e["at"].as_u64().unwrap() as u32;
+                }
                 "fail_tx" => mesh.radio().fail_next = e["count"].as_u64().unwrap() as u32,
                 "send" => {
                     let mut env = Env {
@@ -966,6 +1205,8 @@ fn finish_outcome(
     rng: &mut ScriptRng,
     log: &Log,
     maintenance: Vec<Value>,
+    lbt: LbtStats,
+    relaxed: bool,
 ) -> Outcome {
     let st = mesh.stats();
     let pool = mesh.dispatcher().pool();
@@ -994,6 +1235,8 @@ fn finish_outcome(
         out,
         maintenance,
         finals,
+        lbt,
+        relaxed,
     }
 }
 
@@ -1262,65 +1505,182 @@ fn zephcore_reference_handler() {
     );
 }
 
-/// Whether a ZephCore trace's policy is one a production ZephCore role can have: every role
-/// overrides `get(Direct)RetransmitDelay` with `computeAdaptive*` (RepeaterMesh.cpp:669-675,
-/// CompanionMesh.cpp:1530-1537, RoomServerMesh.cpp:340-345) and none overrides
-/// `getDutyCycleWindowMs` (3 600 000).
-fn production_reachable(case: &Value) -> bool {
-    let p = &case["input"]["policy"];
-    p["zc_adaptive_delays"] == true && p["duty_window_ms"] == 3_600_000
+/// The trace that needs ZephCore's admin exemption, with the production one. The budget is spent
+/// on raw packets and more of them wait when the node's own REQ is queued at 2500 ms. ZephCore then
+/// sends every raw packet and the REQ last; production sends the REQ at once and nothing else
+/// before the budget is back.
+#[test]
+fn the_production_admin_exemption_sends_only_the_admin_packet() {
+    let doc = load("scenario.json");
+    let [id] = ADMIN_GATE_TRACES else {
+        panic!("one trace expected");
+    };
+    let case = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == *id)
+        .expect("the trace");
+    // `(time, is the REQ)` of every transmission from the REQ on.
+    let sent = |admin_gate: bool| -> Vec<(u64, bool)> {
+        replay_gate(case, None, Mode::ZcProduction, admin_gate)
+            .out
+            .iter()
+            .filter(|e| e["ev"] == "tx" && e["t"].as_u64().unwrap() >= 2500)
+            .map(|e| {
+                let header = &e["bytes"].as_str().unwrap()[..2];
+                (e["t"].as_u64().unwrap(), header == "01")
+            })
+            .collect()
+    };
+    let zephcore = sent(true);
+    assert_eq!(zephcore[0], (2500, false));
+    assert_eq!(zephcore.iter().position(|s| s.1), Some(10));
+
+    let production = sent(false);
+    assert_eq!(production[0], (2500, true));
+    assert_eq!(production.iter().filter(|s| s.1).count(), 1);
+    // The raw packets wait for budget: each takes 154 ms of airtime at 10 %. ZephCore sends
+    // them back to back.
+    assert!(production.len() > 2, "the others follow");
+    for w in production[1..].windows(2) {
+        assert!(w[1].0 - w[0].0 >= 1500, "{production:?}");
+    }
+    assert!(zephcore[1].0 - zephcore[0].0 < 200);
 }
 
-/// `ZcPolicy` on the traces whose policy a production ZephCore role can have, plus every trace
-/// in which no retransmit delay is drawn and the window is the default. Prints the split.
-#[test]
-fn zephcore_production_policy_split() {
+// ---------------------------------------------------------------------------------------------
+// Refusals reported in a later poll
+// ---------------------------------------------------------------------------------------------
+
+/// Runs the production policy for `t_end` ms from 1000 over `events`, with each refusal reported
+/// `delay` polls after its start. The LBT slot is 20 ms and the RNG gives zeros, so every retry
+/// draw is one slot. This has no oracle: C++ reports a refusal at once.
+fn late(delay: u32, t_end: u32, events: Value) -> Outcome {
     let doc = load("scenario.json");
-    let mut bad = vec![];
-    for c in doc["cases"].as_array().unwrap() {
-        if c["oracle"] != "zephcore" {
-            continue;
-        }
-        let r = check_case_mode(c, Mode::ZcProduction);
-        let reach = production_reachable(c);
-        let status = if r.fails.is_empty() {
-            "match"
-        } else {
-            "DIFFERS"
-        };
-        println!(
-            "  {:<45} production-reachable={reach:<5} ZcPolicy {status}",
-            r.id
-        );
-        if reach && !r.fails.is_empty() {
-            bad.push(r.id);
+    let mut case = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["oracle"] == "zephcore")
+        .expect("a ZephCore case")
+        .clone();
+    let i = &mut case["input"];
+    i["t_start"] = json!(1000);
+    i["t_end"] = json!(t_end);
+    i["rng"] = json!("");
+    i["events"] = events;
+    i["policy"]["zc_duty_pct"] = json!(100);
+    i["policy"]["duty_window_ms"] = json!(3_600_000);
+    i["policy"]["zc_lbt_ceiling_ms"] = json!(0);
+    i["radio"]["lbt_slot_ms"] = json!(20);
+    i["radio"]["refusal_delay_ms"] = json!(delay);
+    replay(&case)
+}
+
+/// Queues a zero-hop raw packet with payload `data`.
+fn raw(t: u32, data: &str) -> Value {
+    json!({"t": t, "ev": "send", "kind": 7, "route": 2, "a0": 0, "a1": 0, "a2": 0, "data": data,
+           "path": "", "path_len": 0, "rpath": "", "rpath_len": 0, "path_hash_size": 1,
+           "delay_ms": 0, "codes": [0, 0]})
+}
+
+/// `(time, event, last payload byte)` of every transmit start, refused or not.
+fn starts(o: &Outcome) -> Vec<(u64, &str, &str)> {
+    o.out
+        .iter()
+        .filter(|e| e["ev"].as_str().unwrap().starts_with("tx"))
+        .map(|e| {
+            let b = e["bytes"].as_str().unwrap();
+            (
+                e["t"].as_u64().unwrap(),
+                e["ev"].as_str().unwrap(),
+                &b[b.len() - 2..],
+            )
+        })
+        .collect()
+}
+
+/// A second packet queued while the refusal is outstanding does not overtake the refused one, and
+/// without a reception the hold runs one draw from when the refusal is known.
+#[test]
+fn a_late_refusal_keeps_its_place_and_holds_from_its_report() {
+    for (kind, ev) in [("refuse_tx", "tx_refused"), ("gate_tx", "tx_gated")] {
+        for delay in [0, 1, 5] {
+            let o = late(
+                delay,
+                1500,
+                json!([{"t": 1000, "ev": kind, "count": 1}, raw(1000, "aa"), raw(1001, "bb")]),
+            );
+            let s = starts(&o);
+            assert_eq!(s.len(), 3, "{kind} {delay}: {s:?}");
+            assert_eq!(s[0], (1000, ev, "aa"), "{kind} {delay}");
+            let again = u64::from(1000 + delay + 20);
+            assert_eq!(s[1], (again, "tx", "aa"), "{kind} {delay}");
+            assert_eq!((s[2].1, s[2].2), ("tx", "bb"), "{kind} {delay}");
+            assert_eq!(o.finals["free_packets"], 32);
         }
     }
-    assert!(
-        bad.is_empty(),
-        "ZcPolicy diverges on production-reachable traces: {bad:?}"
-    );
 }
 
-/// Re-proves ZC_NON_PRODUCTION from each trace's policy: `zc_adaptive_delays` false or a
-/// `duty_window_ms` other than 3 600 000 (what no production ZephCore role configures).
+/// A reception that ends between the start and the late refusal is not missed: the retry counts
+/// from its end, at the same time as if the refusal had been immediate.
 #[test]
-fn allow_list_rationales_hold() {
-    let doc = load("scenario.json");
-    let a = ALLOW.iter().find(|a| a.name == ZC_NON_PRODUCTION).unwrap();
-    for (id, _) in a.entries {
-        let c = doc["cases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["id"] == *id)
-            .unwrap_or_else(|| panic!("no case {id}"));
-        assert_eq!(c["oracle"], "zephcore", "{id}");
-        let p = &c["input"]["policy"];
-        assert!(
-            p["zc_adaptive_delays"] == false || p["duty_window_ms"] != 3_600_000,
-            "{id}: policy is production-reachable"
+fn a_reception_that_ends_before_a_late_refusal_sets_the_retry() {
+    for (kind, ev) in [("refuse_tx", "tx_refused"), ("gate_tx", "tx_gated")] {
+        for delay in [0, 1, 5, 12] {
+            let o = late(
+                delay,
+                1500,
+                json!([
+                    {"t": 1000, "ev": kind, "count": 1},
+                    raw(1000, "aa"),
+                    raw(1002, "bb"),
+                    {"t": 1003, "ev": "rx_end", "at": 1003},
+                ]),
+            );
+            let s = starts(&o);
+            assert_eq!(
+                s[..2],
+                [(1000, ev, "aa"), (1023, "tx", "aa")],
+                "{kind} {delay}"
+            );
+            assert_eq!((s[2].1, s[2].2), ("tx", "bb"), "{kind} {delay}");
+        }
+    }
+}
+
+/// Late busy verdicts build one streak, which asks for a CAD relief after 60 s and ends with a
+/// clear send. Late receive-gate refusals over the same time do neither.
+#[test]
+fn late_busy_verdicts_feed_the_streak_and_gate_refusals_do_not() {
+    for delay in [0, 5] {
+        let run = |kind: &str, count: u32, t_end| {
+            late(
+                delay,
+                t_end,
+                json!([{"t": 1000, "ev": kind, "count": count}, raw(1000, "aa"), raw(1001, "bb")]),
+            )
+        };
+        let o = run("refuse_tx", 1_000_000, 60_000);
+        assert!(!o.relaxed, "{delay}: not before 60 s");
+        assert_eq!(o.lbt.streak_ms, 60_000 - 1000 - delay);
+        assert_eq!(o.lbt.refusals, 255);
+        assert!(run("refuse_tx", 1_000_000, 62_000).relaxed, "{delay}");
+
+        let o = run("refuse_tx", 3, 2_000);
+        assert_eq!((o.lbt.streak_ms, o.lbt.refusals), (0, 0), "{delay}");
+        // First refusal to the clear start: three holds, and two more reports.
+        assert_eq!(o.lbt.max_ms, 3 * 20 + 2 * delay, "{delay}");
+
+        let o = run("gate_tx", 1_000_000, 62_000);
+        assert!(!o.relaxed, "{delay}");
+        assert_eq!(
+            (o.lbt.streak_ms, o.lbt.max_ms, o.lbt.refusals),
+            (0, 0, 0),
+            "{delay}"
         );
-        assert!(!production_reachable(c), "{id}");
+        // Queued, or in flight when the trace ends.
+        assert_eq!(o.finals["free_packets"], 30, "both packets are kept");
     }
 }

@@ -22,9 +22,14 @@
 //! | `timer.now()` | milliseconds since some moment |
 //! | `gfx.clear(color)`, `gfx.rect(x, y, w, h, color)`, `gfx.blit(x, y, w, h, pixels [, key])`, `gfx.text(x, y, s, color)` | draw into the picture |
 //! | `gfx.present([full])` | shows the changed parts (or everything); the number of pixels sent |
+//! | `ui.close()` | ends the app |
+//! | `ui.label(t)`, `ui.field(t)`, `ui.button(t)`, `ui.list(t)` | make `t` an item of a page |
+//! | `ui`, `store`, `assets`, `node`, `contacts`, `channels`, `messages`, `send`: all else | ask the firmware, see [`host::Host::call`] |
+//! | `API` | 1; more with every function that is added |
 //!
-//! `gfx` needs [`vm::Permissions::fullscreen`]. `main.lua` runs first, then the handlers, one at a
-//! time. The app ends when `main.lua` has returned and no handler and no timer is left. The error it
+//! `gfx` needs [`vm::Permissions::fullscreen`]. What the firmware is asked it allows or refuses
+//! itself. `main.lua` runs first, then the handlers, one at a time. The app ends when `main.lua` has
+//! returned and no handler, no timer, no page and no request to send is left. The error it
 //! ends with is one line without control and format characters.
 //!
 //! # Stopping
@@ -37,7 +42,8 @@
 #![cfg_attr(target_os = "none", no_std)]
 #![deny(unsafe_code)]
 
-// All `unsafe` that runs on the chip; every block says why it holds. (`std_run` has one more.)
+// All `unsafe` that runs on the chip; every block says why it holds. (`std_run` has
+// a little more.)
 #[allow(unsafe_code)]
 mod ffi;
 pub mod gfx;

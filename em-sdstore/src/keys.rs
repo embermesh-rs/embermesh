@@ -4,6 +4,7 @@
 //! - folder id: `Expand(root, "embermesh/sd/v1/dir-id", 4)`
 //! - KEK: `Expand(root, "embermesh/sd/v1/kek" || header salt, 32)`
 //! - file key: `Expand(dek, "embermesh/sd/v1/file" || file_id u32 LE || generation u32 LE, 32)`
+//! - app data key: `Expand(dek, "embermesh/sd/v1/app-data" || app id, NUL padded to 8 bytes, 32)`
 //! - manifest key: `Expand(dek, "embermesh/sd/v1/manifest", 32)`
 
 use hkdf::Hkdf;
@@ -48,6 +49,13 @@ pub(crate) fn file_key(dek: &[u8; 32], file_id: u32, generation: u32) -> Key {
     out
 }
 
+/// The key of what the app `id` (NUL padded) saves, for all its generations.
+pub(crate) fn app_data_key(dek: &[u8; 32], id: &[u8; 8]) -> Key {
+    let mut out = Zeroizing::new([0u8; 32]);
+    expand(dek, &[b"embermesh/sd/v1/app-data", id], &mut out[..]);
+    out
+}
+
 /// The manifest key.
 pub(crate) fn manifest_key(dek: &[u8; 32]) -> Key {
     let mut out = Zeroizing::new([0u8; 32]);
@@ -68,7 +76,31 @@ mod tests {
         assert_ne!(*a, *file_key(&dek, 1, 3));
         assert_ne!(*a, *manifest_key(&dek));
         assert_ne!(*kek(&root, &[0; 32]), *kek(&root, &[1; 32]));
+        let app = app_data_key(&dek, b"SNAKE\0\0\0");
+        assert_ne!(*app, *app_data_key(&dek, b"SNAKE2\0\0"));
+        assert_ne!(*app, *app_data_key(&root, b"SNAKE\0\0\0"));
+        assert_ne!(*app, *a);
+        assert_ne!(*app, *manifest_key(&dek));
         assert_ne!(dir_id(&root), dir_id(&[5u8; 32]));
+    }
+
+    #[test]
+    fn app_data_key_matches_rfc5869_expand() {
+        // T(1) = HMAC-SHA256(prk, info || 0x01), all 32 bytes of it.
+        use hmac::{KeyInit, Mac};
+        let dek: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let mut mac = <hmac::Hmac<Sha256> as KeyInit>::new_from_slice(&dek).unwrap();
+        mac.update(b"embermesh/sd/v1/app-dataSNAKE\0\0\0\x01");
+        let t = mac.finalize().into_bytes();
+        let key = app_data_key(&dek, b"SNAKE\0\0\0");
+        assert_eq!(key[..], t[..]);
+        // The same, computed by Python's hmac and hashlib.
+        let fixed: [u8; 32] = [
+            0x7C, 0xDD, 0xD0, 0x95, 0xAE, 0x2D, 0xC2, 0x0B, 0xEE, 0x9F, 0xE2, 0xC9, 0x61, 0x63,
+            0xA1, 0x21, 0xA8, 0x7D, 0xA3, 0x48, 0xBD, 0x33, 0xF2, 0xBF, 0x6C, 0xB6, 0x9C, 0xCC,
+            0x9C, 0x1B, 0xD4, 0x01,
+        ];
+        assert_eq!(*key, fixed);
     }
 
     #[test]

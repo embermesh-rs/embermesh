@@ -410,6 +410,8 @@ pub struct CompanionHandler {
     pub(crate) offline: OfflineQueue,
     /// The last peeked offline message is not yet acknowledged by the app.
     pub(crate) sync_pending: bool,
+    /// The client that the message [`sync_pending`](Self::sync_pending) waits for went to.
+    pub(crate) sync_client: Option<crate::link::ClientId>,
     acks: [AckEntry; ACK_TABLE_SIZE],
     /// Routes that delivered a direct text (ZephCore 1.19.0); RAM only.
     pub(crate) route_hold: RouteHold,
@@ -591,6 +593,7 @@ impl CompanionHandler {
             out: Deque::new(),
             offline: OfflineQueue::new(),
             sync_pending: false,
+            sync_client: None,
             acks: [AckEntry::EMPTY; ACK_TABLE_SIZE],
             route_hold: RouteHold::new(),
             text_repeats: TextRepeats::new(),
@@ -1342,6 +1345,10 @@ impl CompanionHandler {
 impl ZcConfigSource for CompanionHandler {
     fn zc_config(&self) -> ZcPolicyConfig {
         ZcPolicyConfig::from_prefs(&self.prefs, Some((20, 150)))
+    }
+    // Half the pool: the app's messages come first, and repeating is an off-grid extra.
+    fn forward_reserve(&self, pool: usize) -> usize {
+        pool / 2
     }
 }
 

@@ -22,6 +22,9 @@
 //! row of the Settings pages, [`em_ui::model::SettingId`]) is in the `settings` submodule; it
 //! shares that single slot.
 //!
+//! Messages that an app on the card proposed and the owner confirmed (feature `apps`) are in the
+//! `card_apps` submodule: they go out only to exactly the recipient the owner saw.
+//!
 //! The state lives behind a critical-section mutex (the mesh task and the UI task may run on
 //! different executors, and the radio's interrupt executor must not wait long), so every lock is
 //! short and bounded:
@@ -43,6 +46,8 @@
 //! them (its cached rows, its draw buffers). History and unread counts live in RAM only and are lost on reboot; reading on the
 //! device does not touch the phone's offline queue.
 
+#[cfg(feature = "apps")]
+mod card_apps;
 mod convert;
 mod history;
 mod repeats;
@@ -52,12 +57,14 @@ mod settings;
 mod small_sort;
 
 #[cfg(any(test, feature = "sd"))]
-pub use sd::{SD, SdShared, Snapshot};
+pub use sd::{SD, SdShared, Snapshot, folder_list};
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+#[cfg(feature = "apps")]
+use em_ui::model::SendTarget;
 use em_ui::model::{
     AdvertKind, Battery, BleInfo, ChannelKind, ChannelSummary, ContactKind, ContactSummary, ConvId,
     ConvKind, ConvSummary, Delivery, GpsStatus, Heard, Message, MsgId, Name, NodeEvent, NodeStatus,
@@ -169,6 +176,9 @@ struct CContact {
     /// When we last heard it, by our clock (0: never).
     lastmod: u32,
     path: PathInfo,
+    /// The whole public key.
+    #[cfg(feature = "apps")]
+    key: [u8; 32],
 }
 
 /// A channel as copied from the role's table.
@@ -176,6 +186,9 @@ struct CChannel {
     idx: u8,
     name: Name,
     kind: ChannelKind,
+    /// [`embermesh::ui_tap::channel_tag`]. Never shown or logged.
+    #[cfg(feature = "apps")]
+    tag: [u8; 32],
 }
 
 /// A queued UI command. The text stays in the history entry `id`.
@@ -203,6 +216,15 @@ enum Pending {
     Trace {
         id: MsgId,
         to: [u8; 6],
+    },
+    /// A `Dm` or `Channel` whose message an app on the card proposed. Never queued:
+    /// [`State::next_command`] makes it, from what the history holds about the message.
+    #[cfg(feature = "apps")]
+    Bound {
+        id: MsgId,
+        to: embermesh::ui_tap::UiBound,
+        attempt: u8,
+        ts: Option<u32>,
     },
 }
 
@@ -413,6 +435,8 @@ impl State {
                 | Pending::Channel { id, .. }
                 | Pending::Resend { id, .. }
                 | Pending::Trace { id, .. } => *id != old,
+                #[cfg(feature = "apps")]
+                Pending::Bound { id, .. } => *id != old,
                 Pending::Advert { .. } => true,
             });
             self.repeats.forget(old);
@@ -583,6 +607,8 @@ impl State {
                 Pending::Advert { .. } | Pending::Resend { .. } | Pending::Trace { .. } => {
                     return Some((p, 0));
                 }
+                #[cfg(feature = "apps")]
+                Pending::Bound { id, .. } => id,
             };
             // Gone from the history (evicted): nothing to send.
             let Some(e) = self.hist.get(id) else { continue };
@@ -591,6 +617,11 @@ impl State {
             if e.delivery == Some(Delivery::Acked) {
                 continue;
             }
+            #[cfg(feature = "apps")]
+            let Some(p) = p.bind(e) else {
+                self.set_delivery(id, Delivery::Failed);
+                continue;
+            };
             let t = e.text().as_bytes();
             let n = t.len().min(MAX_TEXT_LEN);
             buf[..n].copy_from_slice(&t[..n]);
@@ -820,6 +851,9 @@ impl State {
 
     /// Records what the role did with a command.
     fn apply(&mut self, p: Pending, r: UiReply, now: u32) {
+        // From here on it is a message like any other.
+        #[cfg(feature = "apps")]
+        let p = p.unbind();
         match (p, r) {
             (
                 Pending::Dm { id, attempt, .. },
@@ -853,6 +887,8 @@ impl State {
             (Pending::Dm { id, .. } | Pending::Channel { id, .. }, _) => {
                 self.set_delivery(id, Delivery::Failed);
             }
+            #[cfg(feature = "apps")]
+            (Pending::Bound { id, .. }, _) => self.set_delivery(id, Delivery::Failed),
             // The same packet went out again: nothing about the message changes.
             (Pending::Resend { .. }, _) => {}
             (Pending::Trace { id, .. }, UiReply::TraceSent { tag, timeout_ms }) => {
@@ -1210,6 +1246,15 @@ impl UiBridge {
                 Pending::Advert { flood } => UiCommand::Advert { flood },
                 Pending::Resend { hash, .. } => UiCommand::Resend { hash },
                 Pending::Trace { to, .. } => UiCommand::Trace { to },
+                #[cfg(feature = "apps")]
+                Pending::Bound {
+                    to, attempt, ts, ..
+                } => UiCommand::SendBound {
+                    to,
+                    attempt,
+                    ts,
+                    text,
+                },
             };
             let r = role.ui_command(&cmd, sys);
             buf.zeroize();
@@ -1325,6 +1370,8 @@ impl UiBridge {
                 kind: convert::contact_kind(c.adv_type),
                 lastmod: c.lastmod,
                 path: convert::path_info(c.out_path_len),
+                #[cfg(feature = "apps")]
+                key: c.id.pub_key,
             });
         });
         if !ok {
@@ -1338,6 +1385,8 @@ impl UiBridge {
                     idx: i,
                     name: convert::name(&d.name),
                     kind: convert::channel_kind(d),
+                    #[cfg(feature = "apps")]
+                    tag: embermesh::ui_tap::channel_tag(d),
                 });
             }
         });
@@ -1489,6 +1538,12 @@ impl UiHandle {
                 if !e.outgoing || !may {
                     return Err(SendError::NotFound);
                 }
+                // Proposed by an app before a restart: who the owner confirmed is not known any
+                // more.
+                #[cfg(feature = "apps")]
+                if e.card_app == card_apps::CardApp::Lost {
+                    return Err(SendError::NotFound);
+                }
                 let attempt = if e.ts_known {
                     e.attempt.saturating_add(1)
                 } else {
@@ -1515,7 +1570,14 @@ impl UiHandle {
         r
     }
 
-    fn queue_send(&self, conv: ConvId, text: &str) -> Result<MsgId, SendError> {
+    /// Stores `text` as a message to `conv` and queues it for the mesh task. `bind`: an app on the
+    /// card proposed it, and it may go to this confirmed recipient only.
+    fn queue_send(
+        &self,
+        conv: ConvId,
+        text: &str,
+        #[cfg(feature = "apps")] bind: Option<[u8; 32]>,
+    ) -> Result<MsgId, SendError> {
         let text = core::str::from_utf8(convert::c_str(text.as_bytes())).unwrap_or("");
         if text.is_empty() {
             return Err(SendError::Empty);
@@ -1565,6 +1627,12 @@ impl UiHandle {
                     route: em_ui::model::Route::Unknown,
                     snr_x4: None,
                 });
+                #[cfg(feature = "apps")]
+                if let Some(b) = bind
+                    && let Some(e) = s.hist.get_mut(id)
+                {
+                    e.card_app = card_apps::CardApp::Bound(b);
+                }
                 #[cfg(any(test, feature = "sd"))]
                 s.journal_msg(id);
                 let pending = match pending {
@@ -1724,8 +1792,14 @@ impl UiNode for UiHandle {
         self.0.with(|s| s.events.pop_front()).flatten()
     }
 
+    #[cfg(not(feature = "apps"))]
     fn send_text(&mut self, conv: ConvId, text: &str) -> Result<MsgId, SendError> {
         self.queue_send(conv, text)
+    }
+
+    #[cfg(feature = "apps")]
+    fn send_text(&mut self, conv: ConvId, text: &str) -> Result<MsgId, SendError> {
+        self.queue_send(conv, text, None)
     }
 
     fn retry(&mut self, id: MsgId) -> Result<(), SendError> {
@@ -1749,6 +1823,12 @@ impl UiNode for UiHandle {
                     .with(|s| {
                         let e = s.hist.get(id).ok_or(SendError::NotFound)?;
                         let hash = e.sent_hash;
+                        // An app's message that never went out: "too old" would point the owner
+                        // to sending it as new, to whatever channel the slot holds now.
+                        #[cfg(feature = "apps")]
+                        if hash == [0; 8] && e.card_app != card_apps::CardApp::No {
+                            return Err(SendError::NotFound);
+                        }
                         // Not flooded by this node, or no longer remembered by the role.
                         if hash == [0; 8] || s.repeats.get(id).is_none() {
                             return Err(SendError::Expired);
@@ -1858,6 +1938,11 @@ impl UiNode for UiHandle {
         self.0.sd_take_passphrase(out)
     }
 
+    #[cfg(any(test, feature = "sd"))]
+    fn take_folder(&mut self) -> Option<em_ui::model::FolderList> {
+        self.0.sd_take_folder()
+    }
+
     fn settings_limits(&self) -> Option<SettingsLimits> {
         self.0.with(|s| s.limits).flatten()
     }
@@ -1936,6 +2021,21 @@ impl UiNode for UiHandle {
             // No state: nothing can hold the event either; the UI sees no answer.
             None => {}
         }
+    }
+
+    #[cfg(feature = "apps")]
+    fn send_target(&self, conv: ConvId) -> Option<SendTarget> {
+        self.0.with(|s| s.send_target(conv)).flatten()
+    }
+
+    #[cfg(feature = "apps")]
+    fn send_bound(&mut self, to: &SendTarget, text: &str) -> Result<MsgId, SendError> {
+        self.queue_bound(to, text)
+    }
+
+    #[cfg(feature = "apps")]
+    fn message_range(&self) -> Option<(MsgId, MsgId)> {
+        self.0.with(|s| s.hist.range()).flatten()
     }
 }
 
@@ -2043,6 +2143,10 @@ mod tests {
                 }
                 UiCommand::Resend { hash } => self.ran.push(("resend", 0, None, hash.to_vec())),
                 UiCommand::Trace { to } => self.ran.push(("trace", 0, None, to.to_vec())),
+                #[cfg(feature = "apps")]
+                UiCommand::SendBound {
+                    attempt, ts, text, ..
+                } => self.ran.push(("bound", attempt, ts, text.to_vec())),
             }
             self.replies
                 .pop_front()
@@ -3648,8 +3752,8 @@ mod tests {
 
         use em_sdstore::{Conv as JConv, Delivery as JDelivery, LogRecord, RecordKind};
         use em_ui::model::{
-            NotReadable, Route, StorageCommand, StorageError, StorageJob, StorageState,
-            StorageStatus,
+            FileKind, FileRow, FolderError, FolderId, FolderList, FolderRows, NotReadable, Route,
+            StorageCommand, StorageError, StorageJob, StorageState, StorageStatus,
         };
 
         use super::*;
@@ -3932,6 +4036,180 @@ mod tests {
             s.set_status(status(StorageState::Ready));
             assert_eq!(b.handle().storage().state, StorageState::Ready);
             assert_eq!(s.preload_older(&[]), 0, "no history yet");
+        }
+
+        fn list(folder: Option<u32>, bytes: u32) -> FolderList {
+            FolderList {
+                folder: FolderId(folder),
+                result: Ok(FolderRows {
+                    rows: vec![FileRow {
+                        name: "A.TXT".try_into().unwrap(),
+                        kind: FileKind::File { bytes },
+                        hidden: false,
+                    }],
+                    more: false,
+                }),
+            }
+        }
+
+        #[test]
+        fn a_folder_is_listed_only_on_a_ready_card() {
+            let mut t = T::new();
+            let s = SdShared::new(t.bridge);
+            let ask = StorageCommand::ListFolder(FolderId(None));
+            assert_eq!(t.ui.storage_command(ask), Err(StorageError::Unavailable));
+            let not = StorageState::NotReadable;
+            for (state, want) in [
+                (StorageState::NoCard, StorageError::Unavailable),
+                (StorageState::Starting, StorageError::Unavailable),
+                (StorageState::NeedsConsent, StorageError::Unavailable),
+                (StorageState::Lost, StorageError::Unavailable),
+                (StorageState::NotWritable, StorageError::Unavailable),
+                (not(NotReadable::NotFat), StorageError::Unavailable),
+                (not(NotReadable::RolledBack), StorageError::Unavailable),
+                (
+                    StorageState::Working {
+                        what: StorageJob::Backup,
+                        pct: 1,
+                    },
+                    StorageError::Busy,
+                ),
+            ] {
+                s.set_status(status(state));
+                assert_eq!(t.ui.storage_command(ask), Err(want), "{state:?}");
+                assert!(!s.command_waiting());
+            }
+            s.set_status(status(StorageState::Ready));
+            assert_eq!(t.ui.storage_command(ask), Ok(()));
+            assert_eq!(s.take_command(), Some(ask));
+        }
+
+        #[test]
+        fn a_newer_folder_request_replaces_a_waiting_one() {
+            let mut t = T::new();
+            let s = ready(&t);
+            let ask = |c| StorageCommand::ListFolder(FolderId(c));
+            let other = StorageCommand::DeleteOtherIds;
+            assert_eq!(t.ui.storage_command(ask(None)), Ok(()));
+            for _ in 0..3 {
+                assert_eq!(t.ui.storage_command(other), Ok(()));
+            }
+            // The queue is full, but the request has its place in it.
+            for c in 2..20 {
+                assert_eq!(t.ui.storage_command(ask(Some(c))), Ok(()));
+            }
+            assert_eq!(s.take_command(), Some(ask(Some(19))));
+            assert_eq!(s.take_command(), Some(other));
+            assert_eq!(t.ui.storage_command(other), Ok(()));
+            assert_eq!(t.ui.storage_command(other), Ok(()));
+            assert_eq!(t.ui.storage_command(ask(None)), Err(StorageError::Busy));
+            // One that waits does not outlive the card; the other commands do.
+            while s.take_command().is_some() {}
+            assert_eq!(t.ui.storage_command(other), Ok(()));
+            assert_eq!(t.ui.storage_command(ask(None)), Ok(()));
+            assert_eq!(t.ui.storage_command(StorageCommand::UseCard), Ok(()));
+            s.set_status(status(StorageState::Lost));
+            assert_eq!(s.take_command(), Some(other));
+            assert_eq!(s.take_command(), Some(StorageCommand::UseCard));
+            assert_eq!(s.take_command(), None);
+        }
+
+        #[test]
+        fn a_folder_list_reaches_the_ui_once() {
+            let mut t = T::new();
+            let s = ready(&t);
+            t.events();
+            assert_eq!(t.ui.take_folder(), None);
+            let r0 = t.ui.revisions().storage;
+            s.put_folder(0, list(None, 1));
+            s.put_folder(0, list(Some(7), 2));
+            assert!(t.ui.revisions().storage > r0);
+            assert_eq!(t.events(), [NodeEvent::Storage; 2]);
+            assert_eq!(t.ui.take_folder(), Some(list(Some(7), 2)));
+            assert_eq!(t.ui.take_folder(), None);
+            // A new request drops a list that was not taken: it may be of another card.
+            s.put_folder(0, list(None, 3));
+            let ask = StorageCommand::ListFolder(FolderId(None));
+            assert_eq!(t.ui.storage_command(ask), Ok(()));
+            assert_eq!(t.ui.take_folder(), None);
+        }
+
+        #[test]
+        fn a_scan_that_a_newer_request_passed_does_not_answer_it() {
+            let mut t = T::new();
+            let s = ready(&t);
+            let ask = StorageCommand::ListFolder(FolderId(Some(7)));
+            assert_eq!(t.ui.storage_command(ask), Ok(()));
+            assert_eq!(s.take_command(), Some(ask));
+            let old = s.folder_request();
+            // The user opens the same folder again while that scan is still going on.
+            assert_eq!(t.ui.storage_command(ask), Ok(()));
+            let new = s.folder_request();
+            assert_ne!(old, new);
+            t.events();
+            let r0 = t.ui.revisions().storage;
+            s.put_folder(old, list(Some(7), 1));
+            assert_eq!(
+                t.ui.take_folder(),
+                None,
+                "rows of the older scan are dropped"
+            );
+            assert_eq!(t.ui.revisions().storage, r0, "and nothing is signalled");
+            assert!(t.events().is_empty());
+            // The scan of the newer request answers it.
+            assert_eq!(s.take_command(), Some(ask));
+            s.put_folder(s.folder_request(), list(Some(7), 2));
+            assert_eq!(t.ui.take_folder(), Some(list(Some(7), 2)));
+            // A refused request does not pass a running scan.
+            let running = s.folder_request();
+            s.set_status(status(StorageState::Lost));
+            assert!(t.ui.storage_command(ask).is_err());
+            assert_eq!(s.folder_request(), running);
+        }
+
+        #[test]
+        fn a_list_of_the_card_becomes_one_of_the_ui() {
+            use em_sdstore::browse::{DirKind, DirList, DirRow};
+            let row = |name: &[u8; 12], kind, hidden| DirRow {
+                name: *name,
+                kind,
+                hidden,
+            };
+            let l = folder_list(
+                FolderId(Some(9)),
+                Ok(DirList {
+                    rows: vec![
+                        row(b"APPS\0\0\0\0\0\0\0\0", DirKind::Folder(5), true),
+                        row(b"UTILIT~1.LUA", DirKind::File { bytes: u32::MAX }, false),
+                    ],
+                    more: true,
+                }),
+            );
+            assert_eq!(l.folder, FolderId(Some(9)));
+            let rows = l.result.unwrap();
+            assert!(rows.more);
+            assert_eq!(
+                rows.rows,
+                [
+                    FileRow {
+                        name: "APPS".try_into().unwrap(),
+                        kind: FileKind::Folder(FolderId(Some(5))),
+                        hidden: true,
+                    },
+                    FileRow {
+                        name: "UTILIT~1.LUA".try_into().unwrap(),
+                        kind: FileKind::File { bytes: u32::MAX },
+                        hidden: false,
+                    },
+                ]
+            );
+            for (e, want) in [
+                (em_sdstore::SdError::Card, FolderError::Card),
+                (em_sdstore::SdError::Fs, FolderError::Damaged),
+            ] {
+                let l = folder_list(FolderId(None), Err(e));
+                assert_eq!(l.result, Err(want));
+            }
         }
 
         #[test]

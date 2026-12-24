@@ -59,12 +59,12 @@ fn slot_center(ui: &Ui, slot: Slot) -> (u16, u16) {
 
 #[test]
 fn the_open_app_is_reported() {
-    use crate::screens::apps::AppId;
+    use crate::screens::apps::BuiltIn;
     let mut n = node_with(UpdateState::Idle);
     let mut ui = home_ui(&mut n);
     assert_eq!(ui.app_open(), None);
     open_update(&mut ui, &mut n, T);
-    assert_eq!(ui.app_open(), Some(AppId::Firmware));
+    assert_eq!(ui.app_open(), Some(BuiltIn::Firmware));
 }
 
 #[test]
@@ -762,7 +762,11 @@ fn the_web_row_shows_the_full_address_and_the_time_left() {
     )));
     assert!(rows.iter().any(|r| matches!(
         r,
-        Row::Mono { text } if text.as_str() == "http://192.168.1.50/u#K7QM-2XPA"
+        Row::Info { label: "Open", text, .. } if text.as_str() == "http://192.168.1.50/u"
+    )));
+    assert!(rows.iter().any(|r| matches!(
+        r,
+        Row::Code { text, .. } if text.as_str() == "K7QM-2XPA"
     )));
     ui.tick(&mut n, T + 31_000);
     assert!(rows_of(&ui).iter().any(|r| matches!(
@@ -1489,7 +1493,7 @@ fn the_web_address_shows_once_the_wifi_has_one() {
     let mono = |v: &UpdateView| {
         update::status_rows(v, &st, 0, 0)
             .iter()
-            .any(|r| matches!(r, Row::Mono { .. }))
+            .any(|r| matches!(r, Row::Code { .. }))
     };
     assert!(!mono(&v), "no empty address row while joining");
     v.wifi = WifiView::Station { ip: [10, 0, 0, 2] };
@@ -1614,4 +1618,81 @@ fn a_bluetooth_source_reads_bluetooth_on_the_sheet() {
     };
     let rows = crate::screens::fwsheet::source_text(&img.source);
     assert_eq!(rows.as_str(), "Bluetooth 4F:2A");
+}
+
+// ---- the web upload's address and code are readable ----------------------------------------------
+
+/// Whether `Open` and `Code` are on screen with the page's top at `top`.
+fn open_and_code_shown(rows: &[Row], top: usize) -> bool {
+    let shown: Vec<usize> = update::layout(rows, top).iter().map(|&(i, _)| i).collect();
+    let at = |f: &dyn Fn(&Row) -> bool| rows.iter().position(f).is_some_and(|i| shown.contains(&i));
+    at(&|r| matches!(r, Row::Info { label: "Open", .. })) && at(&|r| matches!(r, Row::Code { .. }))
+}
+
+#[test]
+fn the_web_address_and_code_are_on_screen_with_the_web_row_focused() {
+    let st = update::State::default();
+    for hotspot in [false, true] {
+        let mut v = UpdateView::idle("0.9.2");
+        v.web = Some(WebWindow {
+            left_s: 600,
+            url: Secret::from_str_lossy("http://192.168.1.50/u#K7QM-2XPA"),
+        });
+        v.wifi = if hotspot {
+            WifiView::Hotspot {
+                ssid: heapless::String::try_from("EmberMesh-1234").expect("fits"),
+                key: Secret::from_str_lossy("abcd-efgh-jklm"),
+            }
+        } else {
+            WifiView::Station {
+                ip: [192, 168, 1, 50],
+            }
+        };
+        let rows = update::status_rows(&v, &st, 0, 0);
+        let web = rows
+            .iter()
+            .position(|r| matches!(r, Row::Action { act: Act::Web, .. }))
+            .expect("web row");
+        // Reached from above (the page at the top) or from below (the row at the top).
+        for top in [0, web] {
+            let top = update::fit_top(&rows, top, web);
+            assert!(
+                open_and_code_shown(&rows, top),
+                "hotspot {hotspot}, top {top}"
+            );
+        }
+        // The address to type has no code in it; the code is its own row, in the alphabet that
+        // has no 0/O or 1/I/L confusion.
+        let (addr, code) = match (
+            rows.iter().find_map(|r| match r {
+                Row::Info {
+                    label: "Open",
+                    text,
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            }),
+            rows.iter().find_map(|r| match r {
+                Row::Code { text, .. } => Some(text.clone()),
+                _ => None,
+            }),
+        ) {
+            (Some(a), Some(c)) => (a, c),
+            _ => panic!("both rows"),
+        };
+        assert_eq!(addr.as_str(), "http://192.168.1.50/u");
+        assert_eq!(code.as_str(), "K7QM-2XPA");
+    }
+}
+
+#[test]
+fn a_window_without_a_code_shows_only_the_address() {
+    let st = update::State::default();
+    let mut v = UpdateView::idle("0.9.2");
+    v.web = Some(WebWindow {
+        left_s: 600,
+        url: Secret::from_str_lossy("http://10.0.0.2/u"),
+    });
+    let rows = update::status_rows(&v, &st, 0, 0);
+    assert!(!rows.iter().any(|r| matches!(r, Row::Code { .. })));
 }

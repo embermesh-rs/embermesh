@@ -19,7 +19,7 @@ use crate::ext::flood_retry::FloodRetryStats;
 use crate::policy::ZcPolicy;
 use crate::prefs::NodePrefs;
 use crate::role::{BootCfg, RoleKind, Sys};
-use crate::roles::radio_glue::{apply_cad_prefs, dc_state};
+use crate::roles::radio_glue::{apply_cad_prefs, dc_state, format_lbt_stats};
 use crate::tx_guard::TxGate;
 
 /// The CLI's view of a companion for one command.
@@ -202,6 +202,10 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     fn format_cad_status(&mut self, out: &mut dyn fmt::Write, cap: usize) -> bool {
         self.sys.radio.format_cad_status(out, cap)
     }
+    fn format_lbt_stats(&mut self, out: &mut dyn fmt::Write, _cap: usize) -> bool {
+        let stats = self.mesh.lbt_stats(self.sys.env.ms.millis());
+        format_lbt_stats(&stats, &mut *self.sys.radio, out)
+    }
     fn apply_cad_prefs(&mut self) {
         apply_cad_prefs(
             &mut self.zc.inner_mut().handler_mut().prefs,
@@ -216,6 +220,7 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     }
     fn clear_stats(&mut self) {
         self.mesh.reset_stats();
+        self.sys.radio.reset_lbt_counters();
         self.zc.flood_retry_mut().reset_stats();
     }
     fn flood_retry_stats(&self) -> Option<FloodRetryStats> {

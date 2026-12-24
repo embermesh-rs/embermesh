@@ -1,0 +1,17 @@
+[package]
+name = "em-appkit"
+description = "Rules for apps on the T-Deck's card, without hardware or UI: APP.CFG, package hash, approvals, the opening state machine, saved data, call values and the send gate (no_std + alloc)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+heapless = "0.9"
+# The package hash and the check bytes of an approval record.
+sha2 = { version = "0.11.1", default-features = false }
+# An app's saved data is wiped when it is dropped.
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
+[lints]
+workspace = true

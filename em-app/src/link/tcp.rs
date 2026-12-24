@@ -5,12 +5,12 @@
 //! feeds received bytes to a [`TcpDeframer`] and moves frames between the socket and
 //! [`TcpShared`]. [`TcpLink`] is the mesh side. There is no authentication, as upstream.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use core::time::Duration;
 
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
-use embermesh::link::{CompanionLink, Frame, LinkBusy, LinkEvent, LinkTrust};
+use embermesh::link::{ClientId, CompanionLink, Frame, LinkBusy, LinkEvent, LinkTrust};
 use meshcore::consts::MAX_FRAME_SIZE;
 
 use zeroize::Zeroize;
@@ -174,6 +174,8 @@ pub struct TcpShared {
     released: Signal<Cs, ()>,
     /// Frames dropped because [`tx`](Self::tx) was full (the client is not reading).
     dropped: AtomicU32,
+    /// Counts the clients, so that one that replaced another is told apart (it may wrap).
+    session: AtomicU16,
 }
 
 impl Default for TcpShared {
@@ -192,6 +194,7 @@ impl TcpShared {
             connected: AtomicBool::new(false),
             released: Signal::new(),
             dropped: AtomicU32::new(0),
+            session: AtomicU16::new(0),
         }
     }
 
@@ -228,6 +231,7 @@ impl TcpShared {
     /// Socket side: a client was accepted. Purges both queues and raises `Connected`.
     pub fn on_connect(&self) {
         self.purge();
+        self.session.fetch_add(1, Ordering::Relaxed);
         self.connected.store(true, Ordering::Release);
         let _ = self.events.try_send(LinkEvent::Connected);
     }
@@ -302,6 +306,11 @@ impl CompanionLink for TcpLink {
     /// A frame for trusted links only never goes to a TCP client: dropped.
     fn try_send_trusted(&mut self, _frame: &[u8]) -> Result<(), LinkBusy> {
         Ok(())
+    }
+
+    /// The one client, numbered by its session: a client that replaced another is not it.
+    fn reply_target(&self) -> Option<ClientId> {
+        Some(ClientId::default().with_session(self.0.session.load(Ordering::Relaxed)))
     }
 
     fn try_recv(&mut self) -> Option<Frame> {

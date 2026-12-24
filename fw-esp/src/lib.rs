@@ -937,6 +937,9 @@ enum PlatformFile {
     Settings,
     /// The bonds trusted for Bluetooth updates (`/ble_ota_trust`).
     Trust,
+    /// An app the owner has allowed (`/lua_ok0` to `/lua_okf`).
+    #[cfg(feature = "lua-apps")]
+    Approval,
 }
 
 impl MeshHooks for Hooks {
@@ -1039,7 +1042,15 @@ impl MeshHooks for Hooks {
             self.platform_file = Some(PlatformFile::Settings);
             return Some((pure::handheld_ota::config_file::PATH, n));
         }
+        #[cfg(not(feature = "lua-apps"))]
         let n = handheld::ble_ota::take_trust_file(buf)?;
+        #[cfg(feature = "lua-apps")]
+        let Some(n) = handheld::ble_ota::take_trust_file(buf) else {
+            // The approvals of apps come last.
+            let f = tdeck::app_shelf::take_file(buf)?;
+            self.platform_file = Some(PlatformFile::Approval);
+            return Some(f);
+        };
         self.platform_file = Some(PlatformFile::Trust);
         Some((pure::handheld_ota::ble::TRUST_PATH, n))
     }
@@ -1050,6 +1061,8 @@ impl MeshHooks for Hooks {
             Some(PlatformFile::Settings) => handheld::ota::settings_file_written(ok),
             Some(PlatformFile::Counters) => tdeck::sd_task::counters_written(ok),
             Some(PlatformFile::Trust) => handheld::ble_ota::trust_file_written(ok),
+            #[cfg(feature = "lua-apps")]
+            Some(PlatformFile::Approval) => tdeck::app_shelf::file_written(ok),
             None => {}
         }
     }
@@ -1094,6 +1107,9 @@ impl MeshHooks for Hooks {
     }
 
     fn on_factory_reset(&mut self) {
+        // Before anything is erased. This task writes the approvals too, so none is on its way.
+        #[cfg(feature = "lua-apps")]
+        tdeck::app_shelf::forget();
         // The bonds go before the halt/reboot, with or without a BLE task.
         match chip::flash::erase_bond_region() {
             Ok(()) => info!("factory reset: bond region erased"),
@@ -1393,6 +1409,9 @@ where
     // The T-Deck's card rollback counters, for the storage task.
     #[cfg(feature = "tdeck-ui")]
     tdeck::sd_task::load_counters(&mut store).await;
+    // The apps the owner has allowed, for the UI task.
+    #[cfg(feature = "lua-apps")]
+    tdeck::app_shelf::load(&mut store).await;
     // The Bluetooth update gate from its retained word (first: nothing may run on the update
     // controller before it), the handheld's update URL and expected hash (`/handheld_ota`), and
     // the Bluetooth upload's port with the bonds trusted for updates (`/ble_ota_trust`), before
@@ -2209,3 +2228,14 @@ const CPU_CLOCK: esp_hal::clock::CpuClock = esp_hal::clock::CpuClock::max();
 /// The CPU clock `early_init` sets: the T-Deck build's choice ([`tdeck::CPU_CLOCK`]).
 #[cfg(feature = "tdeck-ui")]
 const CPU_CLOCK: esp_hal::clock::CpuClock = tdeck::CPU_CLOCK;
+
+// The update bench puts input into the UI by itself, and an image with apps may ask there whether to send
+// a message.
+#[cfg(all(feature = "ota-bench", feature = "lua-apps"))]
+compile_error!("features `ota-bench` and `lua-apps` do not go together");
+
+// An image that never transmits is the Lua bench's only.
+const _: () = assert!(
+    !em_radio::TX_LOCKED || cfg!(feature = "lua-bench"),
+    "em-radio's `tx-lock` is for `lua-bench` only"
+);

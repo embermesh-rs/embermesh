@@ -55,6 +55,7 @@ def tool_members(lock=None):
     for e in rm.load_lock(GDFU_LOCK, "gdfu_lock")["entries"]:
         members[f"tools/{e['package']}"] = dfu_bytes("bootloader", e["sd_req"])
     members[rm.GDFU_LICENSE] = b"MIT License"
+    members[f"tools/{rm.LUA_LICENSE}"] = b"Lua licence"
     members[rm.EM_WEB] = rm.EM_WEB.encode()
     return members
 
@@ -128,7 +129,7 @@ class Table(unittest.TestCase):
         paths = ([t[0] for t in rm.table()] + [p for p, _, _ in rm.tool_table()] + [rm.EM_WEB]
                  + [f"tools/{e['package']}" for e in rm.load_lock(LOCK)["entries"]]
                  + [f"tools/{e['package']}" for e in rm.load_lock(GDFU_LOCK, "gdfu_lock")["entries"]]
-                 + [rm.GDFU_LICENSE])
+                 + [rm.GDFU_LICENSE, f"tools/{rm.LUA_LICENSE}"])
         self.assertEqual(len(paths), len(set(paths)))
         for p in paths:
             self.assertRegex(p, r"^(tools/)?[A-Za-z0-9._-]+$")
@@ -204,7 +205,7 @@ class Main(unittest.TestCase):
         want = sorted([t[0] for t in rm.table()] + [p for p, _, _ in rm.tool_table()] + [rm.EM_WEB]
                       + [f"tools/{e['package']}" for e in lock["entries"]]
                       + [f"tools/{e['package']}" for e in rm.load_lock(GDFU_LOCK, "gdfu_lock")["entries"]]
-                      + [rm.GDFU_LICENSE])
+                      + [rm.GDFU_LICENSE, f"tools/{rm.LUA_LICENSE}"])
         self.assertEqual(listed, want)
         kinds = {f["kind"] for f in m["files"]}
         self.assertTrue({"maint-dfu", "wipe-dfu", "wipe-uf2", "otafix-dfu", "em-web"} <= kinds)
@@ -251,6 +252,25 @@ class Main(unittest.TestCase):
         lic = by_path[rm.GDFU_LICENSE]
         self.assertEqual((lic["kind"], lic["board"], lic["role"]), ("license", None, None))
         self.assertNotIn("bootloader", lic)
+
+    def test_the_lua_licence_is_listed_on_its_own_and_in_the_bundle(self):
+        by_path = {f["path"]: f for f in json.loads(run(self.dist).stdout)["files"]}
+        for path in ("LICENSE-lua.txt", "tools/LICENSE-lua.txt"):
+            f = by_path[path]
+            self.assertEqual((f["kind"], f["board"], f["role"]), ("license", None, None))
+
+    def test_a_missing_lua_licence_fails(self):
+        members = tool_members()
+        del members["tools/LICENSE-lua.txt"]
+        write_bundle(self.dist, members)
+        r = run(self.dist)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("must hold exactly", r.stderr)
+        write_bundle(self.dist, tool_members())
+        os.remove(os.path.join(self.dist, "LICENSE-lua.txt"))
+        r = run(self.dist)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("LICENSE-lua.txt", r.stderr)
 
     def test_bundle_missing_gdfu_files_fails(self):
         for part in ("update-gdfu", "gdfu-LICENSE"):

@@ -296,11 +296,18 @@ impl<A: CompanionLink, B: CompanionLink> CompanionLink for MultiLink<A, B> {
                 self.target = Some(Side::A);
                 self.a.set_reply_target(Some(inner));
                 self.b.set_reply_target(None);
+                // Another client took the leaf link over: the one asked for is gone.
+                if self.a.reply_target() != Some(inner) {
+                    self.target = None;
+                }
             }
             Some((true, inner)) => {
                 self.target = Some(Side::B);
                 self.b.set_reply_target(Some(inner));
                 self.a.set_reply_target(None);
+                if self.b.reply_target() != Some(inner) {
+                    self.target = None;
+                }
             }
             None => {
                 self.target = None;

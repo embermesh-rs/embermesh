@@ -7,14 +7,18 @@ mod common;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use common::{End, Event, Options, Permissions, Phase, PresentErr, Script, Source, StopFlag, run};
+use common::{
+    Answer, End, Event, Options, Permissions, Phase, PresentErr, Script, Source, StopFlag,
+    run_serving,
+};
 
-const SCRIPTS: [&str; 5] = [
+const SCRIPTS: [&str; 6] = [
     include_str!("scripts/strings.lua"),
     include_str!("scripts/tables.lua"),
     include_str!("scripts/flow.lua"),
     include_str!("scripts/game.lua"),
     include_str!("scripts/bad.lua"),
+    include_str!("scripts/calls.lua"),
 ];
 
 const UTIL: Source = Source {
@@ -23,7 +27,7 @@ const UTIL: Source = Source {
 };
 
 /// Pieces that are more likely to matter than random bytes.
-const PIECES: [&str; 40] = [
+const PIECES: [&str; 44] = [
     "nil",
     "0",
     "-1",
@@ -64,6 +68,10 @@ const PIECES: [&str; 40] = [
     "\x1b",
     "\u{ff}",
     "\n",
+    "ui.page",
+    "store.set",
+    "{{{{1}}}}",
+    "items=t",
 ];
 
 struct Random(u64);
@@ -139,8 +147,27 @@ fn try_one(text: &[u8], random: &mut Random) -> End {
             },
         ),
         (9999, Event::Click),
+        (9999, Event::News),
+        (9999, Event::Answer { code: 1 }),
     ]
     .into();
+    // Pages are numbered from 1, so some of these are for one that is there.
+    for _ in 0..random.below(20) {
+        let event = Event::Ui {
+            page: random.below(6) as u8,
+            item: [1, 2, 3, 4, 254, 255][random.below(6)],
+            arg: random.below(4) as u16,
+        };
+        host.events.push_back((10_000, event));
+    }
+    host.answers = (0..random.below(12))
+        .map(|_| match random.below(3) {
+            // Else no page would ever be shown.
+            0 => Answer::new(0, &[2]),
+            _ => Answer::random(&mut |n| random.below(n)),
+        })
+        .collect();
+    host.answers_again = random.below(4) != 0;
     let src = [
         Source {
             name: "main.lua",
@@ -148,7 +175,7 @@ fn try_one(text: &[u8], random: &mut Random) -> End {
         },
         UTIL,
     ];
-    let ran = run(&src, &options, &stop, host).expect("the app loads");
+    let ran = run_serving(&src, &options, &stop, host).expect("the app loads");
     assert!(ran.stopped_in.unwrap_or_default() < Duration::from_millis(200));
     assert!(ran.host.calls_after_stop <= 1);
     ran.end

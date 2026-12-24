@@ -271,6 +271,7 @@ pub fn storage_summary(st: &crate::model::StorageStatus) -> (HString<24>, Rgb565
         StorageState::Starting => (fmt!(24, "Reading\u{2026}"), TEXT2),
         StorageState::NeedsConsent => (fmt!(24, "New card"), theme::CONTACTS),
         StorageState::Lost => (fmt!(24, "Card lost"), ERROR),
+        StorageState::NotWritable => (fmt!(24, "Not writable"), ERROR),
         StorageState::NotReadable(_) => (fmt!(24, "Not usable"), ERROR),
         StorageState::Working { what, pct } => {
             let w = match what {

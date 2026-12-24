@@ -490,17 +490,23 @@ new firmware is still being tested.").
 1. In the app, select **Settings...** and enter your WiFi network's name and password, then save.
    (The password is not shown again. It is saved as `wifi.ssid` and `wifi.pwd` in the prefs.)
 2. Select **Web upload**. The T-Deck joins the network. The WiFi row shows its address, and the
-   screen shows the upload address with a one-window code:
+   screen shows the upload address (**Open**) and a one-window code (**Code**, in large type):
 
    ```text
-   http://<address>/u#K7QM-2XPA
+   Open  http://<address>/u
+   Code  K7QM-2XPA
    ```
 
-   **Show QR code** displays the same address as a QR code to scan.
-3. On a computer or phone on the same network, open that address. Choose the `.ota` file and upload.
+   The code has eight symbols from letters and digits without 0/O, 1/I/L and U, so none can be
+   mistaken for another. **Show QR code** displays the address and the code as a QR code to scan,
+   with both written under it too.
+3. On a computer or phone on the same network, open the address (the page asks for the code if
+   you typed it without one, or scanned nothing). Type the code. Choose the `.ota` file and upload.
 4. Decide on the device.
 
-The code is eight letters and digits and is good only for this window. The page removes it from
+The code is eight letters and digits and is good only for this window. The page's box puts
+the dash in by itself after the fourth symbol, and takes it with or without the dash, in any
+case, when pasted. The page removes it from
 the address bar at once, but a browser may keep it in its history, so close the window on the
 device when you are done (select **Web upload** again).
 

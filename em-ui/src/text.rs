@@ -5,6 +5,7 @@
 //! bounds-checked, and the wrapper always makes progress even when a single character is wider
 //! than the line.
 
+use alloc::string::String;
 use core::ops::Range;
 
 use embedded_graphics_core::pixelcolor::Rgb565;
@@ -277,9 +278,74 @@ pub fn wrap(font: &Font<'_>, s: &str, max_w: u32, f: &mut dyn FnMut(Range<usize>
     }
 }
 
+/// Whether `c` is a character that draws nothing, or that changes how the text around it is drawn
+/// or read: the format characters (Unicode category Cf) and the two separators U+2028 and U+2029.
+/// Among them are the ones that turn the direction of the text, such as U+202E.
+///
+/// The list is the one of `em-lua`'s `rt.rs`, which makes an app's output printable too; a test
+/// compares the two.
+pub fn is_hidden(c: char) -> bool {
+    matches!(c,
+        '\u{ad}'
+        | '\u{600}'..='\u{605}'
+        | '\u{61c}'
+        | '\u{6dd}'
+        | '\u{70f}'
+        | '\u{890}'..='\u{891}'
+        | '\u{8e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}')
+}
+
+/// The characters of text that is not the device's own, with a `?` for what could make it look like
+/// something else. Lazy: it does the work as it is read, and reads at most the bytes it is given.
+///
+/// - A run of bytes that is not UTF-8 becomes one `?` (the bytes up to the next valid sequence).
+/// - A control character becomes `?`, except the ones in `keep`.
+/// - A hidden character ([`is_hidden`]) becomes `?`, also if it is in `keep`: `keep` lets a
+///   control character through, not a format character.
+pub fn plain_chars<'a>(bytes: &'a [u8], keep: &'a str) -> impl Iterator<Item = char> + 'a {
+    bytes
+        .utf8_chunks()
+        .flat_map(|part| {
+            let bad = (!part.invalid().is_empty()).then_some('?');
+            part.valid().chars().chain(bad)
+        })
+        .map(move |c| match c {
+            _ if is_hidden(c) => '?',
+            _ if keep.contains(c) => c,
+            _ if c.is_control() => '?',
+            _ => c,
+        })
+}
+
+/// One line of text of an app, or of the mesh, made safe to show on a page of the device: see
+/// [`plain_chars`]. Nothing is kept, not even a line break, so the result is one line.
+///
+/// Characters that the face has no picture for are not changed here: they are drawn as a box,
+/// which cannot pass for anything else.
+pub fn plain(bytes: &[u8]) -> String {
+    plain_keeping(bytes, "")
+}
+
+/// Like [`plain`], but the control characters in `keep` (usually `"\n"`) stay.
+pub fn plain_keeping(bytes: &[u8], keep: &str) -> String {
+    plain_chars(bytes, keep).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use alloc::string::String;
+    use alloc::string::{String, ToString};
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -465,5 +531,74 @@ mod tests {
             .filter(|&(x, y)| c.pixel(x, y) != Rgb565::new(0, 0, 0))
             .count();
         assert!(lit > 10);
+    }
+
+    /// The ranges of `em-lua`'s list, read from its source, so that the two cannot drift.
+    fn list_of_the_runtime() -> Vec<(u32, u32)> {
+        let src = include_str!("../../em-lua/src/rt.rs");
+        let from = src.find("fn printable").expect("printable");
+        let body = &src[from..];
+        let start = body.find("// The format characters").expect("its comment");
+        let end = start + body[start..].find("=> '?',").expect("the arm");
+        let arm = &body[start..end];
+        let mut out = Vec::new();
+        for line in arm.lines().filter(|l| l.contains("'\\u{")) {
+            let nums: Vec<u32> = line
+                .split("\\u{")
+                .skip(1)
+                .map(|p| {
+                    u32::from_str_radix(p.split('}').next().expect("a number"), 16).expect("hex")
+                })
+                .collect();
+            match nums[..] {
+                [a] => out.push((a, a)),
+                [a, b] => out.push((a, b)),
+                _ => panic!("{line}"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn plain_has_the_character_list_of_the_runtime() {
+        let list = list_of_the_runtime();
+        assert!(list.len() >= 18, "{list:?}");
+        for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+            let hidden = list.iter().any(|&(a, b)| (a..=b).contains(&(c as u32)));
+            assert_eq!(is_hidden(c), hidden, "U+{:04X}", c as u32);
+            let mut buf = [0u8; 4];
+            let out = plain(c.encode_utf8(&mut buf).as_bytes());
+            let want = if hidden || c.is_control() {
+                "?".to_string()
+            } else {
+                c.to_string()
+            };
+            assert_eq!(out, want, "U+{:04X}", c as u32);
+        }
+    }
+
+    #[test]
+    fn plain_handles_bad_bytes_and_keeps_only_what_it_is_told() {
+        assert_eq!(plain(b"abc"), "abc");
+        assert_eq!(plain(b""), "");
+        assert_eq!(plain(b"a\nb\tc\r"), "a?b?c?");
+        assert_eq!(plain_keeping(b"a\nb\tc", "\n"), "a\nb?c");
+        // A format character is not kept even when asked.
+        assert_eq!(plain_keeping("a\u{202e}b".as_bytes(), "\u{202e}"), "a?b");
+        assert_eq!(plain(&[0xFF]), "?");
+        assert_eq!(plain(&[0xC3]), "?");
+        assert_eq!(plain(b"a\xE2\x82"), "a?");
+        assert_eq!(plain(&[0xF0, 0x9F, 0x98, 0x80]), "\u{1F600}");
+        assert_eq!(plain("\u{e9}\u{4e2d}".as_bytes()), "\u{e9}\u{4e2d}");
+        // The characters that turn text around, and the ones that hide.
+        for c in [
+            '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{200b}',
+            '\u{feff}', '\u{2028}',
+        ] {
+            assert_eq!(plain(c.to_string().as_bytes()), "?", "U+{:04X}", c as u32);
+        }
+        // Lazy: it reads only what is asked.
+        let long = vec![b'a'; 1 << 20];
+        assert_eq!(plain_chars(&long, "").take(3).collect::<String>(), "aaa");
     }
 }

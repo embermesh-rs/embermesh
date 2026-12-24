@@ -202,12 +202,16 @@ fn tapping_the_storage_tile_or_the_settings_row_opens_storage() {
 #[test]
 fn every_state_has_only_the_actions_it_allows() {
     use RowAction::*;
-    let cases: [(StorageState, &[RowAction]); 10] = [
+    let cases: [(StorageState, &[RowAction]); 11] = [
         (StorageState::NoCard, &[]),
         (StorageState::Starting, &[]),
         (StorageState::NeedsConsent, &[UseCard]),
-        (StorageState::Ready, &[Backup, ToggleKey, ToggleOverflow]),
+        (
+            StorageState::Ready,
+            &[Backup, Browse, ToggleKey, ToggleOverflow],
+        ),
         (StorageState::Lost, &[]),
+        (StorageState::NotWritable, &[]),
         (StorageState::NotReadable(NotReadable::NotFat), &[]),
         (StorageState::NotReadable(NotReadable::CardError), &[]),
         (StorageState::NotReadable(NotReadable::HeaderDamaged), &[]),
@@ -239,10 +243,10 @@ fn every_state_has_only_the_actions_it_allows() {
     };
     let l = storage::layout(&st, true, 0, crate::tz::Tz::UTC);
     let got: Vec<_> = l.rows.iter().map(|r| r.action).collect();
-    assert_eq!(got, [Backup, ToggleKey, ToggleOverflow, DeleteOld]);
-    assert_eq!(l.rows[3].label.as_str(), "Delete 3 old folders");
-    assert_eq!(l.rows[1].checked, Some(true));
-    assert_eq!(l.rows[2].checked, Some(false), "overflow is off by default");
+    assert_eq!(got, [Backup, Browse, ToggleKey, ToggleOverflow, DeleteOld]);
+    assert_eq!(l.rows[4].label.as_str(), "Delete 3 old folders");
+    assert_eq!(l.rows[2].checked, Some(true));
+    assert_eq!(l.rows[3].checked, Some(false), "overflow is off by default");
 }
 
 #[test]
@@ -252,6 +256,7 @@ fn layouts_fit_the_content_area_and_touch_targets_are_28_px() {
         StorageState::NeedsConsent,
         StorageState::Ready,
         StorageState::Lost,
+        StorageState::NotWritable,
         StorageState::NotReadable(NotReadable::NotFat),
         StorageState::NotReadable(NotReadable::RolledBack),
         StorageState::Working {
@@ -319,13 +324,14 @@ fn keyboard_walks_the_rows_and_the_toggle_flips() {
     for _ in 0..5 {
         ball(&mut ui, &mut n, 0, 1, T);
     }
-    assert_eq!(ui.storage_view.unwrap().sel, 2, "clamped at the last row");
+    assert_eq!(ui.storage_view.unwrap().sel, 3, "clamped at the last row");
     ball(&mut ui, &mut n, 0, -1, T);
     key(&mut ui, &mut n, 13, T);
     assert!(ui.storage_view.unwrap().include_identity);
     ui.input(InputEvent::Click, &mut n, T);
     assert!(!ui.storage_view.unwrap().include_identity);
     assert!(n.storage_cmds.is_empty(), "toggling sends nothing");
+    ball(&mut ui, &mut n, 0, -1, T);
     ball(&mut ui, &mut n, 0, -1, T);
     assert_eq!(ui.storage_view.unwrap().sel, 0);
     key(&mut ui, &mut n, 8, T);
@@ -336,7 +342,9 @@ fn keyboard_walks_the_rows_and_the_toggle_flips() {
 fn backup_now_sends_the_toggle_and_the_key_is_not_remembered() {
     let (mut n, mut ui) = ready_storage();
     ball(&mut ui, &mut n, 0, 1, T);
+    ball(&mut ui, &mut n, 0, 1, T);
     key(&mut ui, &mut n, 13, T); // Include node key on
+    ball(&mut ui, &mut n, 0, -1, T);
     ball(&mut ui, &mut n, 0, -1, T);
     key(&mut ui, &mut n, 13, T); // Back up now
     assert_eq!(
@@ -413,10 +421,10 @@ fn a_refused_command_toasts_and_changes_nothing() {
 fn touch_drives_the_storage_screen() {
     let (mut n, mut ui) = ready_storage();
     let r = rows(&ui);
-    let (x, y) = center(r[1].rect);
+    let (x, y) = center(r[2].rect);
     tap(&mut ui, &mut n, x, y, T0);
     assert!(ui.storage_view.unwrap().include_identity);
-    assert_eq!(ui.storage_view.unwrap().sel, 1);
+    assert_eq!(ui.storage_view.unwrap().sel, 2);
     // The whole 30 px row is the target, edge to edge.
     tap(&mut ui, &mut n, 3, r[0].rect.y + 1, T0 + 1000);
     assert!(ui.passphrase_open(), "Back up now by touch");
@@ -528,6 +536,11 @@ fn problem_dialogs_say_what_is_wrong_and_open_the_storage_screen() {
             "Card is older than expected. Use anyway?",
         ),
         (StorageState::Lost, DialogKind::Lost, "stopped answering"),
+        (
+            StorageState::NotWritable,
+            DialogKind::NotWritable,
+            "lock switch",
+        ),
     ];
     for (state, kind, text) in cases {
         let mut n = FakeNode::with_card();
@@ -578,6 +591,9 @@ fn the_screen_texts_match_the_guidance() {
             .contains("Card is older than expected. Use anyway?")
     );
     assert!(text(StorageState::NeedsConsent).contains("can never be read again"));
+    let t = text(StorageState::NotWritable);
+    assert!(t.contains("Card not writable") && t.contains("lock switch"));
+    assert!(t.contains("another card") && !t.contains("lost"));
 }
 
 #[test]
@@ -1025,6 +1041,7 @@ fn random_input_with_storage_never_panics_wipes_the_passphrase_and_strips_match(
         StorageState::NeedsConsent,
         StorageState::Ready,
         StorageState::Lost,
+        StorageState::NotWritable,
         StorageState::NotReadable(NotReadable::NotFat),
         StorageState::NotReadable(NotReadable::CardError),
         StorageState::NotReadable(NotReadable::HeaderDamaged),
@@ -1171,6 +1188,10 @@ fn keys_and_trackball_flip_the_overflow_setting() {
 #[test]
 fn touch_flips_the_overflow_setting_and_a_refusal_changes_nothing() {
     let (mut n, mut ui) = ready_storage();
+    // The row and its explanation are on screen once it has the focus.
+    for _ in 0..3 {
+        ball(&mut ui, &mut n, 0, 1, T);
+    }
     let (x, y) = center(rows(&ui)[overflow_row(&ui)].rect);
     tap(&mut ui, &mut n, x, y, T0);
     assert_eq!(n.storage_cmds, [StorageCommand::SetOverflow(true)]);
@@ -1191,7 +1212,7 @@ fn a_tall_screen_scrolls_to_the_focused_row() {
     });
     let _ = ui.take_dirty();
     let count = rows(&ui).len();
-    assert_eq!(count, 4);
+    assert_eq!(count, 5);
     for _ in 0..count {
         ball(&mut ui, &mut n, 0, 1, T);
     }

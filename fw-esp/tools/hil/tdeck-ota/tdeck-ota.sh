@@ -213,6 +213,7 @@ case "$sub" in
     page)
         [ "$#" -eq 0 ] || die "page"
         node "$here/page_old_tab.js" "$repo/fw-esp/web/handheld-update.html"
+        node "$here/page_code_dash.js" "$repo/fw-esp/web/handheld-update.html"
         ;;
     final)
         [ "$#" -eq 1 ] || die "final <MAC>"

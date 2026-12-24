@@ -18,10 +18,11 @@
 //! - **Pacing**: work nobody waits for (the count, the snapshots, the preallocation of journal
 //!   segments) sleeps after each step for about as long as the step took, and longer while the
 //!   display draws (`pure::sd_policy::step_pause_us`), so the UI stays at its normal frame time
-//!   and the threads below the main executor get to run. Work the user waits for goes on with
-//!   only a yield between steps: the reads of the start, a backup, the deletion of old folders,
-//!   the halt, and the count itself while a command, or a record that needs new clusters, waits for
-//!   its end.
+//!   and the threads below the main executor get to run; so do the reads of a reopening, during
+//!   which an app may run. The count hurries, with shorter pauses, while a command, or a record that
+//!   needs new clusters, waits for its end; the save of an app does not hurry it, because the app
+//!   would stand still meanwhile. Work the user waits for goes on with only a yield between steps:
+//!   the reads of the first start, a backup, the deletion of old folders, the halt.
 //! - **Journal**: takes the bridge's records 8 at a time and appends them, when 8 wait, when the
 //!   oldest has waited 2 s, or when the UI has been idle 300 ms. Each record leaves the task's
 //!   buffer as soon as its slot is written: after a card error the store is reopened, and the
@@ -32,7 +33,10 @@
 //!   unit at a time.
 //! - **Commands** from the UI: use the card, accept an older card (rollback), back up (with the
 //!   node key only when asked), delete the backup whose passphrase was not saved, delete the
-//!   folders of other identities.
+//!   folders of other identities, list a folder.
+//! - **Folder lists** for the UI (read-only): one bounded step a pass, after the journal and the other
+//!   writes, with the pauses of the work nobody waits for. A newer request replaces the running one. A
+//!   damaged folder is reported and does not end the session: it says nothing about the store.
 //! - **Backups**: a fresh 8-word passphrase goes to the UI (never logged, except in the
 //!   `sd-bench` bench build), the export (JSON Lines) is encrypted with em-age's writer and
 //!   written to `BACKUPS/BACKUPnn.AGE` in pieces; a failed backup is deleted.
@@ -53,6 +57,13 @@
 //! - **Lost card**: a card error drops the store; the card is probed again every 2 s and, when it
 //!   answers, opened again in full (with the rollback check). Records wait in the bridge
 //!   meanwhile (up to 256).
+//! - **Failing writes**: after a failed write the store is opened again, but nothing is written
+//!   until a pause is over that grows with each failure (`pure::sd_policy::WriteRetry`). The card
+//!   can be read meanwhile, records wait as for a lost card, and the state is `NotWritable` until a
+//!   write works. During a pause a block is read every 5 s: a card that was put in again does not
+//!   answer. That, or another card, ends the pauses; a card that answers with an error, or is still
+//!   busy, does not. The saves of apps have their own limit, and one that waits goes before the
+//!   next try.
 //!
 //! Every store call is blocking and bounded (a command and a few blocks, or one unit of
 //! background work); the task yields or sleeps between them, and the radio's interrupt executor
@@ -78,16 +89,21 @@ compile_error!(
 );
 
 use em_age::{AgeWriter, CHUNK_SIZE, DEFAULT_WRITE_LOG_N};
-use em_app::ui_bridge::{HISTORY_CAP, SD, Snapshot, UI_BRIDGE};
+use em_app::ui_bridge::{HISTORY_CAP, SD, Snapshot, UI_BRIDGE, folder_list};
 use em_app::{CryptoHwRng, MESH};
+use em_sdstore::browse::{BrowseCursor, Folder};
 use em_sdstore::{
-    BackupFile, Export, ExportMeta, LogRecord, OpenError, OpenReport, RecordKind, Retention,
-    SdCard, SdError, SdStore, SnapKind,
+    BackupFile, CardError, Export, ExportMeta, LogRecord, OpenError, OpenReport, RecordKind,
+    Retention, SdCard, SdError, SdStore, SnapKind,
 };
 use em_ui::model::{
-    NotReadable, StorageCommand, StorageJob, StorageState, StorageStatus, UiNode as _,
+    FolderId, NotReadable, StorageCommand, StorageJob, StorageState, StorageStatus, UiNode as _,
 };
-use embassy_futures::select::{select, select3};
+use embassy_futures::select::select;
+#[cfg(not(feature = "lua-apps"))]
+use embassy_futures::select::select3;
+#[cfg(feature = "lua-apps")]
+use embassy_futures::select::select4;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
@@ -101,10 +117,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::chip::rng::EspEntropy;
 use crate::chip::shared_spi::SdPort;
-use crate::pure::sd_policy::{self, CtrTable, FILE_MAX};
+use crate::pure::sd_policy::{self, CtrTable, FILE_MAX, Write, WriteRetry};
 
 type Card = SdCard<SdPort>;
-type Store = SdStore<Card, SdRng>;
+pub(super) type Store = SdStore<Card, SdRng>;
 
 /// How often a lost card is probed again.
 const LOST_PROBE: Duration = Duration::from_secs(2);
@@ -461,6 +477,17 @@ pub fn bench(b: Bench) -> bool {
 /// Wakes the ready loop for a halt or a bench request.
 static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
+/// Wakes the ready loop for a request about apps ([`super::app_card`]). Apart from [`WAKE`], because an
+/// app can ask without pause, and must not end the pause after a step of card work.
+#[cfg(feature = "lua-apps")]
+static APP_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Has the ready loop look at the requests about apps, once it has paused.
+#[cfg(feature = "lua-apps")]
+pub(super) fn nudge() {
+    APP_WAKE.signal(());
+}
+
 // --- the task ----------------------------------------------------------------------------------
 
 /// Why a session with an open store ended.
@@ -486,6 +513,10 @@ struct Task {
     waiting_since: Option<u64>,
     appended: bool,
     last_checkpoint: u64,
+    /// When to write again after a failure.
+    retry: WriteRetry,
+    /// The manifest counter seen last: a higher one says that a commit worked.
+    counter: u64,
     preloaded: bool,
     /// The channels snapshot that waits for the contacts snapshot to be written.
     channels: Option<Zeroizing<Vec<u8>>>,
@@ -537,6 +568,8 @@ async fn sd_task() {
         waiting_since: None,
         appended: false,
         last_checkpoint: now_ms(),
+        retry: WriteRetry::new(),
+        counter: 0,
         preloaded: false,
         channels: None,
         last_backup_no: None,
@@ -572,7 +605,11 @@ impl Task {
                     match self.session(card).await {
                         End::Lost => {
                             self.status = StorageStatus {
-                                state: StorageState::Lost,
+                                state: if self.retry.is_failing() {
+                                    StorageState::NotWritable
+                                } else {
+                                    StorageState::Lost
+                                },
                                 ..StorageStatus::default()
                             };
                             SD.set_status(self.status);
@@ -582,7 +619,14 @@ impl Task {
                     }
                 }
                 Err((_, e)) => {
-                    if self.status.state == StorageState::Lost {
+                    self.retry.card_failed(e == CardError::NoCard);
+                    if self.status.state == StorageState::NotWritable && !self.retry.is_failing() {
+                        self.set_state(StorageState::Lost);
+                    }
+                    if matches!(
+                        self.status.state,
+                        StorageState::Lost | StorageState::NotWritable
+                    ) {
                         LOST_PROBE
                     } else {
                         if self.status.state != StorageState::NoCard {
@@ -594,7 +638,10 @@ impl Task {
                     }
                 }
             };
-            if self.status.state != StorageState::Lost {
+            if !matches!(
+                self.status.state,
+                StorageState::Lost | StorageState::NotWritable
+            ) {
                 self.drop_commands();
             }
             Timer::after(wait).await;
@@ -603,7 +650,9 @@ impl Task {
 
     /// Opens the store on `card`, then runs it until it fails.
     async fn session(&mut self, card: Card) -> End {
-        self.set_state(StorageState::Starting);
+        if !self.retry.is_failing() {
+            self.set_state(StorageState::Starting);
+        }
         if self.root.is_none() {
             self.root = fetch_root().await;
         }
@@ -642,6 +691,7 @@ impl Task {
             Err(e) => {
                 warn!("sd: open failed: {e}");
                 let nr = match e {
+                    // Why is not known here. The next start tells whether the card is gone.
                     OpenError::Card => return End::Lost,
                     OpenError::NotFat => NotReadable::NotFat,
                     OpenError::HeaderDamaged => NotReadable::HeaderDamaged,
@@ -667,28 +717,61 @@ impl Task {
             warn!("sd: stored data was damaged or rebuilt; some history may be missing");
         }
         self.card_id = rep.card_id;
+        self.retry.opened(rep.card_id);
         self.status.other_ids = rep.other_ids;
         self.status.damaged = rep.corrupt;
         self.status.rebuilt = rep.rebuilt;
         if rep.rolled_back {
             match self.await_rollback(&mut store).await {
                 Ok(()) => {}
-                Err(e) => return self.fail(e),
+                Err(e) => return self.fail(&store, e),
             }
         }
-        note_counter(&self.card_id, store.counter());
+        self.counter = store.counter();
+        note_counter(&self.card_id, self.counter);
         match self.start(&mut store, &rep).await {
             Ok(()) => {}
-            Err(e) => return self.fail(e),
+            Err(e) => return self.fail(&store, e),
         }
         match self.ready(&mut store).await {
-            Err(e) => self.fail(e),
+            Err(e) => self.fail(&store, e),
         }
     }
 
-    fn fail(&mut self, e: SdError) -> End {
+    /// The state of an open store.
+    fn open_state(&self) -> StorageState {
+        if self.retry.is_failing() {
+            StorageState::NotWritable
+        } else {
+            StorageState::Ready
+        }
+    }
+
+    /// A write of this task failed.
+    fn write_failed(&mut self, what: Write, e: SdError) {
+        if !fatal(e) {
+            return;
+        }
+        self.retry.failed(what, now_ms());
+        warn!(
+            "sd: a write failed; the next one in {} s at the earliest",
+            self.retry.wait_ms(now_ms()) / 1000
+        );
+    }
+
+    /// Reads a block, to learn whether the card is still the one that was started.
+    fn probe(&mut self, store: &Store) -> Result<(), SdError> {
+        store.probe().map_err(|e| {
+            self.retry.card_failed(e == CardError::NoCard);
+            SdError::Card
+        })
+    }
+
+    fn fail(&mut self, store: &Store, e: SdError) -> End {
         warn!("sd: store error: {e}");
         if fatal(e) {
+            // A write also fails on a card that was put in again.
+            let _ = self.probe(store);
             End::Lost
         } else {
             self.set_state(StorageState::NotReadable(NotReadable::CardError));
@@ -728,8 +811,16 @@ impl Task {
     }
 
     /// After an open: the contacts snapshot to the bridge, the history preload, the status. Both
-    /// reads go in bounded steps with a yield between them.
+    /// reads go in bounded steps with a yield between them, or a pause when an app may run.
     async fn start(&mut self, store: &mut Store, rep: &OpenReport) -> Result<(), SdError> {
+        // The record whose write failed may have arrived: the open has then recovered it, and it
+        // must not be written twice.
+        if let Some(r) = self.pending.first()
+            && store.is_newest(r)?
+        {
+            self.pending.remove(0);
+            self.appended = true;
+        }
         let t0 = Instant::now();
         let mut cur = store.snapshot_begin(SnapKind::Contacts);
         // Reserved once for the whole snapshot: no reallocation leaves copies behind.
@@ -740,9 +831,17 @@ impl Task {
             warn!("sd: no memory for the contacts snapshot; contacts stay as they are");
         } else {
             loop {
+                let t = Instant::now();
                 match store.snapshot_step(&mut cur, SNAP_READ_CHUNKS, &mut |b| {
                     contacts.extend_from_slice(b)
                 }) {
+                    Ok(true) if self.preloaded => {
+                        Timer::after_micros(u64::from(sd_policy::step_pause_us(
+                            t.elapsed().as_micros(),
+                            crate::chip::shared_spi::display_idle_ms(),
+                        )))
+                        .await;
+                    }
                     Ok(true) => embassy_futures::yield_now().await,
                     Ok(false) => break,
                     Err(SdError::Corrupt) => {
@@ -814,12 +913,18 @@ impl Task {
             self.status.backups,
             if rep.created { ", folder created" } else { "" }
         );
-        self.set_state(StorageState::Ready);
+        self.set_state(self.open_state());
         Ok(())
     }
 
-    /// Refreshes the card figures in the status (the state is left as it is).
+    /// Refreshes the card figures in the status, and whether writes fail.
     fn refresh(&mut self, store: &mut Store) -> Result<(), SdError> {
+        if matches!(
+            self.status.state,
+            StorageState::Ready | StorageState::NotWritable
+        ) {
+            self.status.state = self.open_state();
+        }
         if self.counted {
             let u = store.usage()?;
             self.status.total_mb = sd_policy::mb(u.total_bytes);
@@ -890,14 +995,19 @@ impl Task {
         // One record per append, dropped from the buffer once on the card: if a later one
         // fails, the reopened store recovers the slots already written, and they must not be
         // appended twice.
-        sd_policy::write_waiting(&mut self.pending, |r| {
+        let r = sd_policy::write_waiting(&mut self.pending, |r| {
             if !any && !store.append_in_place() {
                 return Ok(false);
             }
             store.append(core::slice::from_ref(r))?;
             self.appended = true;
+            self.retry.worked(Write::Record);
             Ok(true)
-        })?;
+        });
+        if let Err(e) = r {
+            self.write_failed(Write::Record, e);
+            return Err(e);
+        }
         self.waiting_since = (self.records_waiting() > 0).then_some(now);
         let dropped = SD.take_dropped();
         if dropped > 0 {
@@ -905,10 +1015,26 @@ impl Task {
         }
         // Only once the free space is counted: `SdStore::prune` needs it to know how full the
         // card is.
-        if self.counted && store.prune(Retention::default())? > 0 {
-            info!("sd: card over 90% full; oldest journal segments deleted");
+        if self.counted {
+            match store.prune(Retention::default()) {
+                Ok(0) => {}
+                Ok(_) => info!("sd: card over 90% full; oldest journal segments deleted"),
+                Err(e) => {
+                    self.write_failed(Write::Index, e);
+                    return Err(e);
+                }
+            }
         }
         Ok(true)
+    }
+
+    /// Notes the manifest counter; a new one says that a commit worked.
+    fn committed(&mut self, counter: u64) {
+        note_counter(&self.card_id, counter);
+        if counter != self.counter {
+            self.counter = counter;
+            self.retry.worked(Write::Index);
+        }
     }
 
     /// Commits the manifest and notes the counter.
@@ -916,7 +1042,7 @@ impl Task {
         let c = store.checkpoint()?;
         self.appended = false;
         self.last_checkpoint = now_ms();
-        note_counter(&self.card_id, c);
+        self.committed(c);
         Ok(())
     }
 
@@ -937,6 +1063,9 @@ impl Task {
         STORE_OPEN.store(true, Ordering::Release);
         let r = self.ready_loop(store).await;
         STORE_OPEN.store(false, Ordering::Release);
+        // A snapshot that was being written is gone with the store, whatever has failed. It is also
+        // what the next try writes when nothing else waits.
+        SD.request_snapshot();
         r
     }
 
@@ -945,36 +1074,46 @@ impl Task {
         store: &mut Store,
     ) -> Result<core::convert::Infallible, SdError> {
         let mut busy = false;
+        // The folder the UI looks at, while it is being read.
+        let mut browse: Option<(FolderId, BrowseCursor, u32)> = None;
         // How long the last pass worked, for the pause after it.
         let mut worked = Duration::from_ticks(0);
+        // Answers every request that waits when this function ends, however it does.
+        #[cfg(feature = "lua-apps")]
+        let mut apps = super::app_card::Runner::new(self.card_id);
         loop {
             // A halt beats everything, checked at the top of every pass (busy or not).
             if HALT.try_take().is_some() {
+                #[cfg(not(feature = "lua-apps"))]
                 return self.halt(store).await;
+                #[cfg(feature = "lua-apps")]
+                return self.halt(store, apps).await;
             }
             // Until the free space is known only records that fit in place are written (anything
             // else starts the count over). Commands and other records wait for it, so it hurries
             // while one does.
             let t0 = Instant::now();
             if !self.count_step(store)? {
-                if self.flush(store, false)? {
+                // After a failure the count ends first: another one would start it over, and what
+                // waits for its end, as an app's save does, would never have its turn.
+                let write = !self.retry.is_failing();
+                if write && self.flush(store, false)? {
                     self.refresh(store)?;
                 }
-                match sd_policy::count_pause_us(
-                    t0.elapsed().as_micros(),
+                let worked = t0.elapsed();
+                #[cfg(feature = "lua-apps")]
+                let worked = worked + app_step(&mut apps, store, false).await?;
+                let us = sd_policy::count_pause_us(
+                    worked.as_micros(),
                     crate::chip::shared_spi::display_idle_ms(),
                     sd_policy::count_awaited(
                         SD.command_waiting(),
-                        self.records_waiting(),
+                        if write { self.records_waiting() } else { 0 },
                         store.append_in_place(),
                     ),
-                ) {
-                    0 => embassy_futures::yield_now().await,
-                    // A halt ends the sleep; the top of the loop takes it.
-                    us => {
-                        select(Timer::after_micros(u64::from(us)), WAKE.wait()).await;
-                    }
-                }
+                );
+                // A halt ends the sleep; the top of the loop takes it.
+                select(Timer::after_micros(u64::from(us)), WAKE.wait()).await;
                 // The sleep may have used up the wake of a bench request: the first pass after
                 // the count looks at everything at once instead of sleeping until a wake.
                 busy = true;
@@ -985,6 +1124,8 @@ impl Task {
                     worked.as_micros(),
                     crate::chip::shared_spi::display_idle_ms(),
                 )))
+            } else if self.retry.wait_ms(now_ms()) > 0 {
+                Duration::from_millis(u64::from(self.retry.idle_ms(now_ms()).max(10)))
             } else {
                 let ckpt = if self.appended {
                     sd_policy::CHECKPOINT_MS
@@ -995,12 +1136,51 @@ impl Task {
                 Duration::from_millis(u64::from(self.flush_wait().min(ckpt).max(10)))
             };
             // Records, a command, a halt or a bench request end the pause early.
+            #[cfg(not(feature = "lua-apps"))]
             select3(SD.changed(), Timer::after(wait), WAKE.wait()).await;
+            // A request about apps does so only when the pause that its last step needs is over.
+            #[cfg(feature = "lua-apps")]
+            {
+                let rest = sd_policy::step_pause_us(
+                    worked.as_micros(),
+                    crate::chip::shared_spi::display_idle_ms(),
+                );
+                let asked = async {
+                    Timer::after_micros(u64::from(rest)).await;
+                    APP_WAKE.wait().await;
+                };
+                select4(SD.changed(), Timer::after(wait), WAKE.wait(), asked).await;
+            }
             if HALT.signaled() {
                 continue;
             }
             while let Some(c) = SD.take_command() {
+                if let StorageCommand::ListFolder(id) = c {
+                    let folder = id.0.map_or(Folder::Root, Folder::At);
+                    // The request number is the newest one: a request taken here is always the
+                    // one waiting, and a newer one replaces it before it is taken.
+                    browse = Some((id, store.browse_begin(folder), SD.folder_request()));
+                    continue;
+                }
+                #[cfg(feature = "lua-apps")]
+                let long = matches!(
+                    c,
+                    StorageCommand::Backup { .. } | StorageCommand::DeleteOtherIds
+                );
+                #[cfg(feature = "lua-apps")]
+                if long && let Err(e) = apps.begin_work(store).await {
+                    // The command is taken, and the UI has not seen it begin.
+                    if matches!(c, StorageCommand::Backup { .. }) {
+                        warn!("sd: backup not started: an app's save before it failed");
+                        super::app_shelf::backup_failed();
+                    }
+                    return Err(e);
+                }
                 self.command(store, c).await?;
+                #[cfg(feature = "lua-apps")]
+                if long {
+                    apps.end_work();
+                }
                 if HALT.signaled() {
                     break;
                 }
@@ -1010,38 +1190,82 @@ impl Task {
                 self.bench(store, b).await?;
             }
             let t0 = Instant::now();
-            let mut did = self.flush(store, false)?;
-            if let Some(snap) = SD.take_snapshot() {
-                self.put_snapshot(store, snap)?;
-                did = true;
+            #[cfg(feature = "lua-apps")]
+            let app_waits = apps.count_awaited();
+            #[cfg(not(feature = "lua-apps"))]
+            let app_waits = false;
+            if self.retry.look(now_ms()) {
+                self.probe(store)?;
             }
-            busy = store.step()?;
-            if !busy && let Some(ch) = self.channels.take() {
-                store.put_snapshot(SnapKind::Channels, &ch)?;
-                busy = true;
-            }
-            if sd_policy::checkpoint_due(self.appended, self.last_checkpoint, now_ms()) {
-                self.checkpoint(store)?;
-            } else if busy || did {
-                // Snapshot switches and segment rolls commit on their own.
-                note_counter(&self.card_id, store.counter());
+            let mut did = false;
+            busy = false;
+            if self.retry.may_write(app_waits, now_ms()) {
+                did = self.flush(store, false)?;
+                busy = match self.background(store) {
+                    Ok(more) => more,
+                    Err(e) => {
+                        self.write_failed(Write::Index, e);
+                        return Err(e);
+                    }
+                };
             }
             if did || !busy {
                 self.refresh(store)?;
             }
             worked = t0.elapsed();
+            #[cfg(feature = "lua-apps")]
+            {
+                worked += app_step(&mut apps, store, true).await?;
+                busy |= apps.has_work(true);
+            }
+            if browse.is_some() {
+                // The other tasks run before it, as before an app's step.
+                embassy_futures::yield_now().await;
+                let t0 = Instant::now();
+                browse_step(store, &mut browse)?;
+                worked += t0.elapsed();
+                busy |= browse.is_some();
+            }
         }
+    }
+
+    /// One step of the writes besides the journal: a snapshot, a segment, a due commit. Whether
+    /// more is to be done.
+    fn background(&mut self, store: &mut Store) -> Result<bool, SdError> {
+        if let Some(snap) = SD.take_snapshot() {
+            self.put_snapshot(store, snap)?;
+        }
+        let mut busy = store.step()?;
+        if !busy && let Some(ch) = self.channels.take() {
+            store.put_snapshot(SnapKind::Channels, &ch)?;
+            busy = true;
+        }
+        if sd_policy::checkpoint_due(self.appended, self.last_checkpoint, now_ms()) {
+            self.checkpoint(store)?;
+        } else {
+            // Snapshot switches and segment rolls commit on their own.
+            self.committed(store.counter());
+        }
+        Ok(busy)
     }
 
     /// The halt: the journal first (append everything waiting, commit), then the last snapshot
     /// the mesh loop produced, within [`HALT_SNAPSHOT_MS`]. Reports done and then waits for the
     /// reset.
-    async fn halt(&mut self, store: &mut Store) -> Result<core::convert::Infallible, SdError> {
+    async fn halt(
+        &mut self,
+        store: &mut Store,
+        #[cfg(feature = "lua-apps")] apps: super::app_card::Runner,
+    ) -> Result<core::convert::Infallible, SdError> {
         let t0 = Instant::now();
         match self.halt_writes(store, t0).await {
             Ok(()) => info!("sd: halt work done in {} ms", t0.elapsed().as_millis()),
             Err(e) => warn!("sd: halt work failed: {e}"),
         }
+        // What an app has saved last, in the time that is left.
+        #[cfg(feature = "lua-apps")]
+        apps.halt(store, t0 + Duration::from_millis(HALT_SNAPSHOT_MS))
+            .await;
         STORE_OPEN.store(false, Ordering::Release);
         HALT_DONE.store(true, Ordering::Release);
         loop {
@@ -1139,9 +1363,11 @@ impl Task {
     async fn command(&mut self, store: &mut Store, c: StorageCommand) -> Result<(), SdError> {
         info!("sd: command {c:?}");
         match c {
-            // `SetOverflow` is applied by the node and never reaches this task.
+            // `SetOverflow` is applied by the node and never reaches this task; `ListFolder` is
+            // taken in the ready loop, which reads the folder.
             StorageCommand::UseCard
             | StorageCommand::AcceptRollback
+            | StorageCommand::ListFolder(_)
             | StorageCommand::SetOverflow(_) => {}
             StorageCommand::Backup { include_identity } => {
                 self.backup(store, include_identity).await?;
@@ -1183,7 +1409,7 @@ impl Task {
             }
         }
         self.refresh(store)?;
-        self.set_state(StorageState::Ready);
+        self.set_state(self.open_state());
         Ok(())
     }
 
@@ -1295,7 +1521,7 @@ impl Task {
                     // That commit also took the records appended so far.
                     self.appended = false;
                     self.last_checkpoint = now_ms();
-                    note_counter(&self.card_id, c);
+                    self.committed(c);
                 }
                 self.status.last_backup = store.last_backup();
                 info!(
@@ -1421,6 +1647,44 @@ impl Task {
         out.clear();
         Ok(true)
     }
+}
+
+/// One step of the folder list the UI asked for; hands it over, and empties `browse`, once it is
+/// complete or has failed. Only an error of the card itself is one of the session: a damaged folder
+/// of the user's is no damage of the store.
+fn browse_step(
+    store: &mut Store,
+    browse: &mut Option<(FolderId, BrowseCursor, u32)>,
+) -> Result<(), SdError> {
+    let Some((id, cursor, request)) = browse else {
+        return Ok(());
+    };
+    let r = match store.browse_step(cursor) {
+        Ok(None) => return Ok(()),
+        Ok(Some(list)) => Ok(list),
+        Err(e) => Err(e),
+    };
+    let lost = r.as_ref().err() == Some(&SdError::Card);
+    SD.put_folder(*request, folder_list(*id, r));
+    *browse = None;
+    if lost { Err(SdError::Card) } else { Ok(()) }
+}
+
+/// One step for the apps on the card, if something waits. The other tasks run before it, so that it
+/// does not add to the step of the storage task's own work. Returns how long it took.
+#[cfg(feature = "lua-apps")]
+async fn app_step(
+    apps: &mut super::app_card::Runner,
+    store: &mut Store,
+    counted: bool,
+) -> Result<Duration, SdError> {
+    if !apps.has_work(counted) {
+        return Ok(Duration::from_ticks(0));
+    }
+    embassy_futures::yield_now().await;
+    let t0 = Instant::now();
+    apps.step(store, counted)?;
+    Ok(t0.elapsed())
 }
 
 /// Opens the store on `card` with this task's RNG.
