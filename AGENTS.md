@@ -375,9 +375,13 @@ A mistake here can brick a board or flash someone else's.
   passphrase; it compiles only together with `ui-stress`; `settings-probe` changes the node's
   settings on a script, and only `cargo xtask build lilygo-tdeck companion --settings-probe` builds
   it, as a `-settings-probe` image, never in `build all` or a signed image; `ota-bench` is the T-Deck
-  update bench: its USB console injects keys into the UI, saves WiFi settings and prints the web
-  upload window's code, and only `cargo xtask build lilygo-tdeck companion --ota-bench` builds it,
-  as an `-ota-bench` image, never in `build all`, a release or a signed image; its hardware test is
+  update bench: its USB console injects keys into the UI, saves WiFi settings, prints the web
+  upload window's code and sends a picture of what the UI draws (`ui shot`: the UI's drawing, not
+  the panel; it shows whatever the allowed pages show: messages, contact names and positions, and anything
+  typed or received, a password somebody wrote in a chat included, so a picture stays out of shared
+  logs, issues and commits; the device refuses the backup passphrase, the update page, the QR code and the
+  Bluetooth PIN; see `fw-esp/src/tdeck/ota_shot.rs`), and only `cargo xtask build lilygo-tdeck
+  companion --ota-bench` builds it, as an `-ota-bench` image, never in `build all`, a release or a signed image; its hardware test is
   `fw-esp/tools/hil/tdeck-ota/tdeck-ota.sh`, which follows the WiFi env-file rules of "Observer
   hardware tests" and uses throwaway OTA keys only; `lua-bench` is the Lua bench:
   its USB console opens built-in test apps, hostile ones among them, and only `cargo xtask build
