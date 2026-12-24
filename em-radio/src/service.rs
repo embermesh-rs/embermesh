@@ -77,6 +77,16 @@ use crate::types::{CadParams, CadProbe, CadTx, DcWindow, Irq, LoraHwCaps, ModemC
 /// Halve the burst counters together at this many bursts (`RSSI_BURST_STATS_CAP`).
 const RSSI_BURST_STATS_CAP: u32 = 8192;
 
+/// Time the chip's RSSI needs after a receive start to read the channel.
+const RSSI_START_UP: Duration = Duration::from_millis(noise_floor::CONFIRM_DELAY_MS);
+
+/// IRQs that end a noise-floor burst: a frame on air or waiting to be read. Not HEADER_ERR, which
+/// marks the end of a frame: the SX126x does not raise DIO1 for it and keeps it in the status until
+/// the next good frame or transmit, so on a quiet node it would stop the samples for hours.
+const BURST_STOP: Irq = Irq::RX_PROGRESS
+    .difference(Irq::HEADER_ERR)
+    .union(Irq::RX_DONE);
+
 /// Slack on a probe's own RX timeout before the service gives up on its
 /// terminal IRQ, ms (ZephCore: interrupt-to-work-queue latency).
 const PROBE_DEADLINE_SLACK_MS: u64 = 100;
@@ -308,8 +318,12 @@ enum Burst {
     /// A read failed (`active` false) or a signal appeared (`active`); the
     /// reads measure no floor.
     Abandoned { active: bool },
-    /// Median and last raw reading.
-    Sample { median: i32, latest: i16 },
+    /// Median, last raw reading, and the highest less the lowest reading.
+    Sample {
+        median: i32,
+        latest: i16,
+        spread: u16,
+    },
 }
 
 fn now_ms() -> u32 {
@@ -394,7 +408,7 @@ impl<C: LoRaChip> RadioService<C> {
             self.enter_rx().await;
         }
         if req.contains(Request::GATE_POLL) {
-            self.receiving_now().await;
+            self.busy_now().await;
         }
         if req.contains(Request::NOISE_SAMPLE) {
             self.sample_noise_floor().await;
@@ -786,16 +800,38 @@ impl<C: LoRaChip> RadioService<C> {
         self.shared.rx_busy.store(false, Ordering::Release);
     }
 
-    /// ZephCore `isReceiving` with a fresh chip read: the RX-busy gate, a
-    /// finished frame not yet taken, and the RSSI interference check.
-    /// Publishes the verdict for the port.
+    /// Whether a frame is arriving. Not the RSSI interference check: noise must not keep the floor
+    /// from following it, nor the receiver from being looked after.
     async fn receiving_now(&mut self) -> bool {
+        self.look().await.0
+    }
+
+    /// Whether a transmit has to wait: a frame is arriving, or the RSSI interference check says so.
+    async fn busy_now(&mut self) -> bool {
+        // Before the look for a frame, which would miss one that starts during the wait.
+        self.await_rssi_start_up().await;
+        self.look().await.1
+    }
+
+    /// Whether a frame is arriving, and whether a transmit has to wait, for that or for the RSSI
+    /// interference check (ZephCore `isReceiving`). Publishes the second for the port at every
+    /// look: with nothing to send, the port does not ask, and the CPU stays awake for as long as
+    /// an old busy verdict stands.
+    async fn look(&mut self) -> (bool, bool) {
+        let receiving = self.frame_arriving().await;
+        let busy = receiving || self.rx_armed && self.channel_active().await;
+        self.shared.rx_busy.store(busy, Ordering::Release);
+        (receiving, busy)
+    }
+
+    /// Whether a frame is arriving, or has arrived and is not yet taken, with a fresh chip read
+    /// (ZephCore `isReceivingPacket`).
+    async fn frame_arriving(&mut self) -> bool {
         if !self.rx_armed {
-            self.shared.rx_busy.store(false, Ordering::Release);
             return false;
         }
         let now = now_ms();
-        let gate_busy = match self.gate.latched_busy(now) {
+        match self.gate.latched_busy(now) {
             Some(busy) => busy,
             None => match self.chip.irq_status().await {
                 Ok(status) => {
@@ -810,10 +846,22 @@ impl<C: LoRaChip> RadioService<C> {
                 // Conservative: an unreadable status may hide a frame.
                 Err(_) => true,
             },
-        };
-        let busy = gate_busy || self.channel_active().await;
-        self.shared.rx_busy.store(busy, Ordering::Release);
-        busy
+        }
+    }
+
+    /// Waits out what is left of [`RSSI_START_UP`] if [`channel_active`](Self::channel_active) is
+    /// about to read the RSSI: until then any channel reads quiet, and every transmit would pass.
+    async fn await_rssi_start_up(&mut self) {
+        if !self.rx_armed
+            || self.shared.threshold.load(Ordering::Relaxed) == 0
+            || self.shared.dc_active.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let left = (self.rx_entry + RSSI_START_UP).saturating_duration_since(Instant::now());
+        if left > Duration::from_ticks(0) {
+            Timer::after(left).await;
+        }
     }
 
     /// RSSI above floor + threshold (ZephCore `isChannelActive`); off while
@@ -848,7 +896,7 @@ impl<C: LoRaChip> RadioService<C> {
         //
         // Then the last word before the chip, whatever the port accepted and whichever way the
         // frame goes out: back to the queue unless the chip runs what was last asked for.
-        if (self.rx_armed && self.receiving_now().await) || !self.on_request() {
+        if (self.rx_armed && self.busy_now().await) || !self.on_request() {
             self.lbt_gated();
             return self.finish(TxOutcome::Gated, false).await;
         }
@@ -1179,12 +1227,9 @@ impl<C: LoRaChip> RadioService<C> {
             Burst::Sample {
                 median: rssi,
                 latest,
+                spread,
             } => {
-                // The last raw reading (before the sort) is the freshest instantaneous sample.
-                self.shared.publish_rssi_inst(latest, Instant::now());
-                self.shared.floor_landed.store(seq, Ordering::Release);
-
-                // A live front end dithers; a desensitised one reads the same value.
+                // A live front end dithers; a desensitised one reads the same value, however low.
                 if rssi == self.agc.rssi_last {
                     self.agc.frozen = self.agc.frozen.saturating_add(1);
                 } else {
@@ -1193,12 +1238,20 @@ impl<C: LoRaChip> RadioService<C> {
                 }
                 // Judged against the floor before this sample is folded in.
                 let quiet = self.floor.is_quiet(rssi);
-                self.floor
-                    .update(rssi, noise_floor::floor_min_dbm(self.cfg.bw_hz));
-                self.shared
-                    .noise_floor
-                    .store(self.floor.floor(), Ordering::Relaxed);
-                probed = self.maybe_probe(quiet).await;
+                let floor_min = noise_floor::floor_min_dbm(self.cfg.bw_hz);
+                // A reading below the thermal noise is not one of the channel. It does not count as
+                // landed, so the port asks again soon.
+                if rssi >= floor_min {
+                    self.book_burst(spread);
+                    // The last raw reading (before the sort) is the freshest instantaneous sample.
+                    self.shared.publish_rssi_inst(latest, Instant::now());
+                    self.shared.floor_landed.store(seq, Ordering::Release);
+                    self.floor.update(rssi, floor_min);
+                    self.shared
+                        .noise_floor
+                        .store(self.floor.floor(), Ordering::Relaxed);
+                    probed = self.maybe_probe(quiet).await;
+                }
             }
             Burst::Abandoned { active: true } if from_dc => {
                 // A signal on air: stay in continuous RX until it is over.
@@ -1220,10 +1273,29 @@ impl<C: LoRaChip> RadioService<C> {
         }
     }
 
+    /// [`rssi_burst`](Self::rssi_burst), and a second one [`RSSI_START_UP`] later in its place
+    /// if the first reads suspiciously low ([`NoiseFloorEstimator::wants_confirm`]): most starts of
+    /// the receiver are the chip's own and not known here.
+    async fn floor_burst(&mut self, mut from_dc: bool) -> Burst {
+        let mut again = false;
+        loop {
+            let burst = self.rssi_burst(from_dc).await;
+            match burst {
+                Burst::Sample { median, .. } if !again && self.floor.wants_confirm(median) => {}
+                _ => return burst,
+            }
+            // A frame that arrives meanwhile is latched in the status, which stops the second burst.
+            Timer::after(RSSI_START_UP).await;
+            again = true;
+            from_dc = false;
+        }
+    }
+
     /// Eight RSSI reads one averaging window apart, from settled continuous
     /// RX. From duty cycle the chip is first switched to continuous RX and
-    /// given the settle time. Stops at a signal. Books the burst counters.
-    async fn floor_burst(&mut self, from_dc: bool) -> Burst {
+    /// given the settle time, at least [`RSSI_START_UP`]. Stops at a signal.
+    /// Books its reads; [`book_burst`](Self::book_burst) books a burst that counts.
+    async fn rssi_burst(&mut self, from_dc: bool) -> Burst {
         let bw = self.cfg.bw_hz;
         let settle = Duration::from_micros(u64::from(noise_floor::rssi_settle_delay_us(bw)));
         if from_dc {
@@ -1233,6 +1305,7 @@ impl<C: LoRaChip> RadioService<C> {
                 return Burst::Abandoned { active: false };
             }
             self.rx_entry = Instant::now();
+            let settle = settle.max(RSSI_START_UP);
             Timer::after(settle).await;
         } else if Instant::now().saturating_duration_since(self.rx_entry) < settle {
             return Burst::Skipped;
@@ -1248,7 +1321,7 @@ impl<C: LoRaChip> RadioService<C> {
             }
             // A preamble or header mid-burst: the reads measure a signal.
             match self.chip.irq_status().await {
-                Ok(st) if !st.intersects(Irq::RX_PROGRESS | Irq::RX_DONE) => {}
+                Ok(st) if !st.intersects(BURST_STOP) => {}
                 _ => {
                     active = true;
                     break;
@@ -1270,27 +1343,10 @@ impl<C: LoRaChip> RadioService<C> {
         } else {
             0
         };
-        // Sorted when done, so the ends are the extremes.
-        let spread = u32::from(samples[SAMPLES_PER_TICK - 1].abs_diff(samples[0]));
         self.shared.cad.lock(|c| {
             let b = &mut c.borrow_mut().bursts;
             b.reads_ok = b.reads_ok.wrapping_add(got);
-            if done {
-                b.bursts += 1;
-                b.spread_sum = b.spread_sum.wrapping_add(spread);
-                if spread == 0 {
-                    b.degenerate += 1;
-                }
-                if b.bursts >= RSSI_BURST_STATS_CAP {
-                    b.bursts >>= 1;
-                    b.spread_sum >>= 1;
-                    b.degenerate >>= 1;
-                    b.reads_ok >>= 1;
-                    b.reads_busy >>= 1;
-                    b.abandoned >>= 1;
-                    b.dc_blocked >>= 1;
-                }
-            } else {
+            if !done {
                 if failed {
                     b.reads_busy = b.reads_busy.wrapping_add(1);
                 }
@@ -1298,10 +1354,37 @@ impl<C: LoRaChip> RadioService<C> {
             }
         });
         if done {
-            Burst::Sample { median, latest }
+            // Sorted, so the ends are the extremes.
+            let spread = samples[SAMPLES_PER_TICK - 1].abs_diff(samples[0]);
+            Burst::Sample {
+                median,
+                latest,
+                spread,
+            }
         } else {
             Burst::Abandoned { active }
         }
+    }
+
+    /// Books a burst that was folded into the floor. All counters are halved together.
+    fn book_burst(&self, spread: u16) {
+        self.shared.cad.lock(|c| {
+            let b = &mut c.borrow_mut().bursts;
+            b.bursts += 1;
+            b.spread_sum = b.spread_sum.wrapping_add(u32::from(spread));
+            if spread == 0 {
+                b.degenerate += 1;
+            }
+            if b.bursts >= RSSI_BURST_STATS_CAP {
+                b.bursts >>= 1;
+                b.spread_sum >>= 1;
+                b.degenerate >>= 1;
+                b.reads_ok >>= 1;
+                b.reads_busy >>= 1;
+                b.abandoned >>= 1;
+                b.dc_blocked >>= 1;
+            }
+        });
     }
 
     /// ZephCore `cadMaintenance` probe step, riding on a fresh quiet floor
@@ -1320,7 +1403,7 @@ impl<C: LoRaChip> RadioService<C> {
                 && c.ctl.hw().base != 0
         });
         // The burst is old; a probe must never cost a reception.
-        if !eligible || self.receiving_now().await {
+        if !eligible || self.busy_now().await {
             return false;
         }
         let (level, params) = self.shared.cad.lock(|c| {
@@ -1358,6 +1441,7 @@ impl<C: LoRaChip> RadioService<C> {
                     );
                 });
                 self.probe_deadline = Some(deadline);
+                self.rx_entry = Instant::now();
                 // The probe RX must run to its terminal IRQ: no duty-cycle
                 // watchdog resume while it does.
                 self.dc_resume = false;
