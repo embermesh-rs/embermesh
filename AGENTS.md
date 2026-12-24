@@ -8,13 +8,15 @@ not obvious.
 
 - Check out `ember-meshcore` beside this repo: `<workspace>/embermesh` and `<workspace>/ember-meshcore`.
   The crates depend on `../../ember-meshcore`. CI uses the ref in `.github/ember-meshcore-ref`.
-- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `em-sensors`, `em-lua`, `xtask`.
+- Root workspace (stable Rust): `embermesh`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `em-maint`, `em-flashrules`, `em-backup`, `em-web`, `em-sensors`, `em-lua`, `em-appkit`, `xtask`.
   `em-lua` (the runtime for untrusted Lua apps: patched Lua in C from `vendor/lua`, with its
   `unsafe` kept in `src/ffi.rs`) must also build for the ESP32-S3 (below). On the T-Deck,
-  `fw-esp/src/tdeck/apps.rs` runs it (feature `lua-apps`), so far only in the bench image. Its fuzzer
+  `fw-esp/src/tdeck/apps.rs` runs it (feature `lua-apps`, in the T-Deck companion only). Its fuzzer
   is `em-lua/fuzz/run.sh`; run it after a change to the C code, also in 32 bits as on the chip
   (`EM_FUZZ_TARGET=i686-unknown-linux-gnu`), and then the crate's tests too: `cargo +nightly test
   -Zbuild-std --target i686-unknown-linux-gnu -p em-lua` (needs the nightly's `rust-src`).
+  `em-appkit` (the rules for Lua apps on the card: `APP.CFG`, hash, approvals, saved data, call
+  numbers) must stay `no_std` without `unsafe`, hardware or UI, and build for the ESP32-S3 too.
   `em-flashrules` (the rules for flashing foreign images) must stay `no_std` and do no I/O, so it
   can build for the web flasher (`wasm32-unknown-unknown`, built in CI).
 - `fw-nrf/` is a separate workspace on the nightly pinned in `fw-nrf/rust-toolchain.toml`. Run
@@ -43,7 +45,7 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   `xiao-esp32s3` (`xiaos3`), `rak3112`, `rak4631` (no alias: `rak` is the RAK3401; WisBlock core, nRF52840, all five roles with feature
   `env-sensors`; released, tested on hardware as a repeater), `heltec-t096`
   (`t096`; nRF52840 with a KCT8103L PA, all five roles, the T1's features; released), `lilygo-tdeck`
-  (`tdeck`; companion only, with the on-device UI, features `tdeck-ui` and `handheld-hotspot` (the
+  (`tdeck`; companion only, with the on-device UI, features `tdeck-ui`, `lua-apps` and `handheld-hotspot` (the
   on-demand WiFi and the update controller with its web upload, and the live WPA2 hotspot that a
   local `start ota` or the device opens; a mesh contact never reaches `start ota`)),
   `heltec-v3` (`hv3`), `heltec-v4` (`hv4`; one image for the V4.2 with a GC1109 FEM and the V4.3 with a
@@ -82,10 +84,19 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   no screen; features `lr1110` and `gps`; the RAK4631's role set; the OTAFIX bootloader's id is
   `nRF52840-ThinkNode-M3-v1`, accepted for it only; the stock Elecrow bootloader's id is not known,
   so the tools need `--allow-unknown-bootloader` for it), `untested`. GNSS reset P0.25 must stay
-  unconfigured.
+  unconfigured. `elecrow-thinknode-m1` (`m1`): the Elecrow ThinkNode M1 (nRF52840 with an SX1262, the
+  T-Echo's 200x200 e-paper, a buzzer on P0.06, a GPS that works on hardware V1.0 only, and 2 MB QSPI
+  flash; the T-Echo's features and role set; the OTAFIX bootloader's id is
+  `nRF52840-ThinkNodeM1-v1`, accepted for it only; the stock drive label `ELECROWBOOT` is the M3's
+  too, and its id is not known, so `--allow-unknown-bootloader`), `untested`. P1.01 and P1.08 must
+  never be driven. `lilygo-techo-lite` (`techo-lite`): the LilyGo T-Echo Lite, not a T-Echo
+  (nRF52840 with an SX1262 behind a two-GPIO RF switch, a 192x176 e-paper, an optional GPS module,
+  one button; features `epd-192x176` and `gps`; the T-Echo's role set; its QSPI flash is not used;
+  bootloader id `T-Echo-Lite-nRF52840`, refused for `techo`, as a T-Echo's id is for it), `untested`.
+  There is no OTAFIX build for the Lite: never install the T-Echo's on it. Leave P0.18 (reset) alone.
   Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
   `cargo xtask list --json`): `released`, `untested` or `unreleased`. The RAK3112 (the
-  module on the RAK3312 core), the T-Deck, the three Heltec WiFi LoRa 32 boards, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag, the ThinkNode M3, the B&Q Station G2 and the LilyGo T-Beam Supreme are `untested`: they are released and the web flasher offers them (not yet the Heltec V3, V4 and V4-R8, the Station G2 or the T-Beam Supreme: it lacks their ESP32-S3 board checks, so use `cargo xtask` for those until then; the same goes for the T-Beam 1W, which is `released`),
+  module on the RAK3312 core), the T-Deck, the three Heltec WiFi LoRa 32 boards, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag, the ThinkNode M3 and M1, the T-Echo Lite, the B&Q Station G2 and the LilyGo T-Beam Supreme are `untested`: they are released and the web flasher offers them (not yet the Heltec V3, V4 and V4-R8, the Station G2 or the T-Beam Supreme: it lacks their ESP32-S3 board checks, so use `cargo xtask` for those until then; the same goes for the T-Beam 1W, which is `released`),
   but the release notes and the flasher mark them "Untested" (not tested on hardware, or not soaked
   yet; expect bugs), to attract testers. The AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
@@ -150,10 +161,12 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace
 cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
+cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu --features epd
+cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu --features epd-192x176
 cargo test --locked --manifest-path fw-nrf/tools/p256-vectors/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
 cargo test --locked -p embermesh --features handheld-pin,handheld-cli
-cargo test --locked -p em-app --features ble,ble-ota,lfs-cache
+cargo test --locked -p em-app --features ble,ble-ota,lfs-cache,apps
 python3 -I fw-nrf/tools/tests/test_tools.py
 cargo build --locked -p em-flashrules --target wasm32-unknown-unknown
 cargo xtask build all 2>&1 | tee /tmp/xtask.log; ! grep WARN /tmp/xtask.log
@@ -176,6 +189,7 @@ cargo clippy --locked --lib --bins --features rs232-bridge -- -D warnings
 cargo clippy --locked --lib --bins --features env-sensors -- -D warnings
 cargo clippy --locked --lib --bins --features gps,env-sensors -- -D warnings
 cargo clippy --locked --lib --bins --features nrf52840,lr1110,gps -- -D warnings
+cargo clippy --locked --lib --bins --features epd-192x176,gps -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
   --features nrf54l15,uart-companion,debug-awake -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
@@ -218,8 +232,9 @@ cargo clippy --locked --release --bin lilygo_tdeck_companion --features ota-benc
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-apps -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-hotspot,lua-bench -- -D warnings
 cargo clippy --locked --release --manifest-path ../em-lua/Cargo.toml --target xtensa-esp32s3-none-elf -- -D warnings
+cargo clippy --locked --release --manifest-path ../em-appkit/Cargo.toml --target xtensa-esp32s3-none-elf -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_ui_stress --features ui-stress -- -D warnings
-cargo build --locked --release
+cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask build all` builds the rest
 ```
 
 `xtask` exits 0 on a size warning. CI fails on any `WARN` line, so you must check for it.
@@ -240,6 +255,13 @@ cargo build --locked --release
 - Work on `dev`. `main` holds releases.
 - Pre-releases run from `dev`: Actions, Prerelease, Run workflow. It tags `v<version>-rc.<n>`; the
   Release workflow then builds and publishes a GitHub pre-release. Do not create release tags by hand.
+- A release holds the firmware images, the nRF54 tools, `SHA256SUMS`, the signed manifest and the
+  tools bundle `embermesh-tools-<tag>.tar.gz`: the nRF52840 `maint` and `wipe` tools, `em-web`, and
+  the bootloader updaters pinned in `.github/otafix.lock` and `.github/gdfu.lock` (with
+  `.github/gdfu-LICENSE.txt`). Lua's licence (`vendor/lua/LICENSE`; Lua is in the T-Deck image) is
+  published as `LICENSE-lua.txt`, on its own and in the bundle.
+- A wrong bootloader pin can leave a board that only an SWD probe
+  recovers: change a lock only from the released files, and have it reviewed.
 - Firmware version: `<upstream MeshCore version>.<EmberMesh revision>`, for example `1.19.0.1`,
   defined once in `embermesh/src/version.rs`. Bump it there only. The tag must match it.
 - The Release workflow builds the XIAO ESP32-S3 images with the repository variable
@@ -349,14 +371,14 @@ A mistake here can brick a board or flash someone else's.
   hardware tests" and uses throwaway OTA keys only; `lua-bench` is the Lua bench:
   its USB console opens built-in test apps, hostile ones among them, and only `cargo xtask build
   lilygo-tdeck companion --lua-bench` builds it, as a `-lua-bench` image, never in `build all`, a
-  release or a signed image. The feature `lua-apps` itself stays out of the shipped image until users
-  can choose an app and its permissions; permissions come from the user, never from an app's files). The same goes for `dmg-test` on nRF52840: only
+  release or a signed image. The companion itself has `lua-apps`: an app's permissions come from the
+  user, never from the app's files, and nothing an app prints goes into its log). The same goes for `dmg-test` on nRF52840: only
   `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
   `build all`), for the bench. The experimental `crypto-v2` companion is kept out the same way:
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112, LilyGo T-Deck, Heltec V3, V4 and V4-R8, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3, B&Q Station G2 and LilyGo T-Beam Supreme images are released, marked Untested (`Board::status`). Only
+- RAK3112, LilyGo T-Deck, Heltec V3, V4 and V4-R8, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3 and M1, LilyGo T-Echo Lite, B&Q Station G2 and LilyGo T-Beam Supreme images are released, marked Untested (`Board::status`). Only
   the AB Labs LR2021 carrier is unreleased: do not publish its images. The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
   feature `ui-stress`) never goes on a node the user uses. The T1000-E's `bringup_t1000e` image is
   dev only and never shipped. The T1000-E bootloader may not read its button (it expects the

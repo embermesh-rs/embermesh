@@ -58,7 +58,51 @@ fn writes_of_full_session(base: &Image) -> u64 {
     card.faults.writes.get()
 }
 
-fn check_recovery(base: &Image, cut_at: u64, tear: bool) {
+/// A card with a store of three records and room for more in the open segment, and its counter.
+fn count_base() -> (Image, u64) {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 11, true, 0, SLOTS).unwrap();
+    s.append(&[rec(0), rec(1), rec(2)]).unwrap();
+    while s.step().unwrap() {}
+    let c = s.checkpoint().unwrap();
+    drop(s);
+    (card.image(), c)
+}
+
+/// Opens the card of [`count_base`] and appends a record before every step of the free-space
+/// count: in place until the segment is full, then one that rolls to a new segment, then more
+/// into that one's preallocated slots. Returns how many were in place and how many not.
+fn count_session(card: &Card, counter: u64, acked: &mut Acked) -> Result<(u32, u32), SdError> {
+    (acked.records, acked.counter) = (3, counter);
+    let (mut s, _) = open(card, 1, 12, false, counter, SLOTS).map_err(|_| SdError::Card)?;
+    let (mut in_place, mut others) = (0, 0);
+    while !s.usage_step(16)? {
+        if acked.records == 13 {
+            continue;
+        }
+        if s.append_in_place() {
+            in_place += 1;
+        } else {
+            others += 1;
+        }
+        s.append(&[rec(acked.records)])?;
+        acked.records += 1;
+        if others == 1 {
+            while s.step()? {}
+        }
+    }
+    let free = u64::from(Pc::mount(&card.image()).free_clusters()) * 512;
+    assert_eq!(s.usage()?.free_bytes, free);
+    acked.counter = s.checkpoint()?;
+    Ok((in_place, others))
+}
+
+fn check_recovery(
+    base: &Image,
+    cut_at: u64,
+    tear: bool,
+    session: impl Fn(&Card, &mut Acked) -> Result<(), SdError>,
+) {
     let card = Card::new(base.clone());
     card.faults.cut_at.set(Some(cut_at));
     card.faults.tear.set(tear);
@@ -99,7 +143,14 @@ fn check_recovery(base: &Image, cut_at: u64, tear: bool) {
             "{ctx}: acknowledged snapshot lost"
         );
     }
-    // The store keeps working.
+    // The store keeps working, and so does a count with records written in between.
+    let mut n = n;
+    while !s.usage_step(64).unwrap() {
+        if s.append_in_place() {
+            s.append(&[rec(n)]).unwrap();
+            n += 1;
+        }
+    }
     s.append(&(n..n + 4).map(rec).collect::<Vec<_>>()).unwrap();
     while s.step().unwrap() {}
     s.checkpoint().unwrap();
@@ -108,8 +159,18 @@ fn check_recovery(base: &Image, cut_at: u64, tear: bool) {
         (0..n + 4).collect::<Vec<_>>(),
         "{ctx}"
     );
+    let free = s.usage().unwrap().free_bytes;
     drop(s);
     let img = card.image();
+    // Never more than there is. It may be a few clusters less: a cut between a cluster's
+    // allocation and the new size leaves the chain longer than the size, and the store charges
+    // that cluster again when the file grows into it (at most one write unit; the next open
+    // counts afresh).
+    let real = u64::from(Pc::mount(&img).free_clusters()) * 512;
+    assert!(
+        free <= real && real - free <= 8 * 512,
+        "{ctx}: {free} of {real} bytes free"
+    );
     let fc = fat_check(&img);
     assert_eq!((fc.crosslinked, fc.short_chains), (0, 0), "{ctx}: {fc:?}");
     if cut_at.is_multiple_of(97) {
@@ -124,7 +185,7 @@ fn every_cut_point_recovers_a_prefix() {
     let total = writes_of_full_session(&base);
     assert!(total > 200, "{total}");
     for n in 0..=total {
-        check_recovery(&base, n, false);
+        check_recovery(&base, n, false, session);
     }
 }
 
@@ -133,6 +194,25 @@ fn every_torn_write_recovers_a_prefix() {
     let base = fat32_image(40);
     let total = writes_of_full_session(&base);
     for n in 0..=total {
-        check_recovery(&base, n, true);
+        check_recovery(&base, n, true, session);
+    }
+}
+
+#[test]
+fn cuts_between_and_in_appends_during_a_free_space_count_recover() {
+    let (base, counter) = count_base();
+    let card = Card::new(base.clone());
+    let mut acked = Acked::default();
+    let (in_place, others) = count_session(&card, counter, &mut acked).unwrap();
+    assert!(in_place >= 8 && others >= 1, "{in_place} {others}");
+    assert_eq!(acked.records, 13);
+    let total = card.faults.writes.get();
+    assert!(total > u64::from(in_place + others), "{total}");
+    for tear in [false, true] {
+        for n in 0..=total {
+            check_recovery(&base, n, tear, |c, a| {
+                count_session(c, counter, a).map(drop)
+            });
+        }
     }
 }

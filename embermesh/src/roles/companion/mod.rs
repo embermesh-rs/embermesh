@@ -815,6 +815,12 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         if !self.iter.active {
             return;
         }
+        // First of all: a reply that waits for another app must not keep the dump of a client
+        // that has left alive.
+        if !crate::link::has_client(link, self.iter.client) {
+            self.end_iteration();
+            return;
+        }
         // Replies to the last command go first, to the client that sent it.
         self.flush(link);
         if !self.h().out.is_empty() {
@@ -822,12 +828,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         }
         let commands_client = link.reply_target();
         link.set_reply_target(self.iter.client);
-        // `reply_target` is `None` once the pinned client has left.
-        if link.is_connected() && link.reply_target().is_some() {
-            self.stream_contacts(link);
-        } else {
-            self.end_iteration();
-        }
+        self.stream_contacts(link);
         link.set_reply_target(commands_client);
     }
 

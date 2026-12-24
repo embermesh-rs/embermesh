@@ -11,6 +11,11 @@
 //! check of the running image (`otadata`, a flash read) is repeated at most every
 //! [`CONFIRM_POLL_MS`] while the image is still on trial, and never after it was confirmed.
 
+#[cfg(feature = "lua-apps")]
+extern crate alloc;
+
+#[cfg(feature = "lua-apps")]
+use alloc::boxed::Box;
 use core::cell::{Cell, RefCell};
 
 use em_ui::update::{
@@ -42,6 +47,10 @@ pub struct TdeckUpdate {
     confirmed: Cell<bool>,
     /// When the confirmation was last read (ms since boot).
     confirm_read_ms: Cell<Option<u64>>,
+    /// The apps on the card, which the UI reads through the same node. On the heap, whose first
+    /// region is the PSRAM: the UI task holds this for good.
+    #[cfg(feature = "lua-apps")]
+    pub(super) apps: Box<super::app_shelf::CardApps>,
 }
 
 impl core::fmt::Debug for TdeckUpdate {
@@ -63,6 +72,8 @@ impl TdeckUpdate {
             revs: RefCell::new(Revs::new()),
             confirmed: Cell::new(false),
             confirm_read_ms: Cell::new(None),
+            #[cfg(feature = "lua-apps")]
+            apps: Box::default(),
         }
     }
 
@@ -165,6 +176,16 @@ impl UpdatePort for TdeckUpdate {
     fn cmd(&mut self, c: UpdateCmd) -> Result<(), UpdateErr> {
         let mut ctl = self.ctl().ok_or(UpdateErr::Unavailable)?;
         ui_view::run(&mut ctl, c)
+    }
+
+    #[cfg(feature = "lua-apps")]
+    fn apps(&self) -> Option<&dyn em_ui::update_node::AppPort> {
+        Some(&*self.apps)
+    }
+
+    #[cfg(feature = "lua-apps")]
+    fn apps_mut(&mut self) -> Option<&mut dyn em_ui::update_node::AppPort> {
+        Some(&mut *self.apps)
     }
 }
 

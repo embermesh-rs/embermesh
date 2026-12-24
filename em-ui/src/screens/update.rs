@@ -38,7 +38,8 @@ pub const DRAG_ROW_H: u16 = 20;
 pub const ACTION_H: u16 = 28;
 const INFO_H: u16 = 18;
 const TEXT_LH: u16 = 16;
-const MONO_LH: u16 = 13;
+/// The code row: the code is large and bold.
+const CODE_H: u16 = 26;
 const FIELD_LABEL_H: u16 = 14;
 const FIELD_BOX_H: u16 = 22;
 const NOTE_H: u16 = 14;
@@ -145,10 +146,14 @@ pub enum Row {
         /// Their colour.
         tone: Tone,
     },
-    /// A wrapped line of fixed-width text (an address).
-    Mono {
-        /// The text.
-        text: HString<{ crate::update::WEB_URL_MAX }>,
+    /// A label and a code in large bold type, to be read at arm's length (the web upload's code).
+    /// The code is a secret of its window: this row lives only as long as the rows built from the
+    /// view, and is never logged.
+    Code {
+        /// What it is.
+        label: &'static str,
+        /// The code, `K7QM-2XPA`.
+        text: HString<16>,
     },
     /// A progress bar with a caption.
     Bar {
@@ -205,7 +210,7 @@ impl Row {
         match self {
             Row::Info { .. } => INFO_H,
             Row::Text { text, .. } => wrap_count(Face::Body, text) * TEXT_LH + 2,
-            Row::Mono { text } => wrap_count(Face::Mono, text) * MONO_LH + 2,
+            Row::Code { .. } => CODE_H,
             Row::Bar { .. } => BAR_H,
             Row::Action { .. } => ACTION_H,
             Row::Field { tall, .. } => {
@@ -642,6 +647,15 @@ fn wifi_text(w: &WifiView) -> HString<ROW_TEXT> {
     }
 }
 
+/// The address to type (`http://192.168.1.50/u`) and the code (`K7QM-2XPA`) of a web window.
+pub fn web_parts(w: &crate::update::WebWindow) -> (HString<ROW_TEXT>, HString<16>) {
+    let addr = w.url.as_str().split('#').next().unwrap_or_default();
+    (
+        HString::try_from(addr).unwrap_or_default(),
+        HString::try_from(w.code()).unwrap_or_default(),
+    )
+}
+
 fn act(a: Act, label: &'static str, enabled: bool) -> Row {
     Row::Action {
         act: a,
@@ -708,9 +722,20 @@ pub fn status_rows(v: &UpdateView, st: &State, now: u32, at_ms: u32) -> Vec<Row>
             // The address once the WiFi has one (the WiFi row says it is joining until then),
             // and the same as a QR code.
             if let Some(w) = v.web.as_ref().filter(|w| !w.url.is_empty()) {
-                r.push(Row::Mono {
-                    text: HString::try_from(w.url.as_str()).unwrap_or_default(),
+                // What is typed into a browser, and the code on its own row, large. The page
+                // asks for the code when the address has none.
+                let (addr, code) = web_parts(w);
+                r.push(Row::Info {
+                    label: "Open",
+                    text: addr,
+                    warn: false,
                 });
+                if !code.is_empty() {
+                    r.push(Row::Code {
+                        label: "Code",
+                        text: code,
+                    });
+                }
                 r.push(act(Act::ShowQr, "Show QR code", true));
             } else if v.web.is_none()
                 && let Some(why) = v.web_closed
@@ -1202,8 +1227,8 @@ fn hash_row(h: &mut crate::paint::Fnv, row: &Row, focused: bool) {
         Row::Text { text, tone } => {
             h.u8(2).str(text).u8(*tone as u8);
         }
-        Row::Mono { text } => {
-            h.u8(3).str(text);
+        Row::Code { label, text } => {
+            h.u8(3).str(label).str(text);
         }
         Row::Bar { pct, caption } => {
             h.u8(4).u8(*pct).str(caption);
@@ -1263,8 +1288,9 @@ fn paint_row(c: &mut crate::Canvas<'_>, row: &Row, r: Rect, focused: bool) {
                 tone.color(),
             );
         }
-        Row::Mono { text } => {
-            paint_wrapped(c, Face::Mono, text, 8, y + 1, i32::from(MONO_LH), TEXT);
+        Row::Code { label, text } => {
+            widgets::label(c, Face::Body, 8, y, hh, 60, label, TEXT2);
+            widgets::label(c, Face::LargeBold, 72, y, hh, w - 80, text, TEXT);
         }
         Row::Bar { pct, caption } => {
             let bar = rect(8, y + 4, 300, 8);

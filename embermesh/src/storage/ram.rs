@@ -6,10 +6,24 @@ use core::task::{Context, Poll, Waker};
 
 use zeroize::Zeroize;
 
-use super::{Patch, Storage, StorageUsage, StoreError, WriteSource};
+use super::{
+    DEFAULT_BLOCK_SIZE, FreeBlocks, Patch, Storage, StorageUsage, StoreError, WriteSource,
+};
 
 /// Longest path a [`RamStorage`] file can have.
 pub const RAM_PATH_MAX: usize = 40;
+
+/// Longest file that takes no block of its own (littlefs keeps such a file in its directory).
+const INLINE_MAX: usize = 64;
+
+/// Blocks a file of `len` bytes takes.
+const fn blocks(len: usize) -> usize {
+    if len <= INLINE_MAX {
+        0
+    } else {
+        len.div_ceil(DEFAULT_BLOCK_SIZE as usize)
+    }
+}
 
 struct Slot<const CAP: usize> {
     path: [u8; RAM_PATH_MAX],
@@ -58,6 +72,22 @@ pub struct RamStorage<const FILES: usize = 12, const CAP: usize = 6144> {
     /// Power-cut model: every mutating call whose index (the value [`Self::ops`] had when it
     /// started) is at or above this fails with [`StoreError::Io`] and changes nothing.
     pub cut_at_op: Option<u32>,
+    /// Only the mutating call with this index (as [`Self::cut_at_op`]) fails, with
+    /// [`StoreError::Io`], and changes nothing; the later ones work again.
+    pub fail_at_op: Option<u32>,
+    /// The [`Storage::write_atomic`] or [`Storage::remove`] with this index does its work and
+    /// reports [`StoreError::Io`] all the same.
+    pub late_error_at_op: Option<u32>,
+    /// Fail the next `n` calls of [`Storage::read`] with [`StoreError::Io`].
+    pub fail_next_reads: u32,
+    /// [`Storage::write_atomic`] and [`Storage::remove`] report success and change nothing, like
+    /// a volume that is not trusted and discards its writes.
+    pub discard_writes: bool,
+    /// Size of the volume in blocks of 4 KiB. A file takes whole blocks, but one of up to 64 bytes
+    /// takes none; directories take none either. [`Storage::free_blocks`] reports what is left,
+    /// and a write that needs more fails with [`StoreError::NoSpace`]; a file that is replaced
+    /// needs room for both copies. `None` (the default): no limit.
+    pub volume_blocks: Option<u32>,
     /// Number of times [`Storage::format`] ran.
     pub formats: u32,
     /// Path for which [`Storage::atomic_replace_preferred`] answers true (empty: every path).
@@ -99,17 +129,29 @@ impl<const FILES: usize, const CAP: usize> RamStorage<FILES, CAP> {
             writes: 0,
             ops: 0,
             cut_at_op: None,
+            fail_at_op: None,
+            late_error_at_op: None,
+            fail_next_reads: 0,
+            discard_writes: false,
+            volume_blocks: None,
             formats: 0,
             atomic_preferred: None,
             unmountable: false,
         }
     }
 
-    /// Counts one mutating call; true if the power-cut model refuses it.
+    /// Counts one mutating call; true if the power-cut model or [`Self::fail_at_op`] refuses it.
     fn cut(&mut self) -> bool {
         let op = self.ops;
         self.ops = self.ops.saturating_add(1);
-        self.cut_at_op.is_some_and(|k| op >= k)
+        self.cut_at_op.is_some_and(|k| op >= k) || self.fail_at_op == Some(op)
+    }
+
+    /// Blocks not in use; no limit counts as very many.
+    fn free(&self) -> usize {
+        let used: usize = self.slots.iter().map(|s| blocks(s.len)).sum();
+        self.volume_blocks
+            .map_or(usize::MAX, |t| (t as usize).saturating_sub(used))
     }
 
     fn find(&self, path: &str) -> Option<usize> {
@@ -158,8 +200,37 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
         self.unmountable
     }
 
+    fn discards_writes(&self) -> bool {
+        self.unmountable || self.discard_writes
+    }
+
+    async fn list_files(
+        &mut self,
+        dir: &str,
+        visit: &mut dyn FnMut(&str),
+    ) -> Result<(), StoreError> {
+        if self.fail_reads || self.discards_writes() {
+            return Err(StoreError::Io);
+        }
+        for s in self.slots.iter().filter(|s| s.path_len != 0) {
+            let path = s.path.get(..s.path_len).unwrap_or_default();
+            if let Some(name) = core::str::from_utf8(path)
+                .ok()
+                .and_then(|p| p.strip_prefix(dir)?.strip_prefix('/'))
+                .filter(|n| !n.contains('/'))
+            {
+                visit(name);
+            }
+        }
+        Ok(())
+    }
+
     async fn read(&mut self, path: &str, offset: u32, buf: &mut [u8]) -> Result<usize, StoreError> {
         if self.fail_reads {
+            return Err(StoreError::Io);
+        }
+        if self.fail_next_reads > 0 {
+            self.fail_next_reads -= 1;
             return Err(StoreError::Io);
         }
         let idx = self.find(path).ok_or(StoreError::NotFound)?;
@@ -183,6 +254,7 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
         path: &str,
         src: &mut S,
     ) -> Result<(), StoreError> {
+        let late = self.late_error_at_op == Some(self.ops);
         if self.cut() {
             return Err(StoreError::Io);
         }
@@ -192,6 +264,9 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
         }
         if self.fail_path == Some(path) {
             return Err(StoreError::Io);
+        }
+        if self.discard_writes {
+            return Ok(());
         }
         if path.is_empty() || path.len() > RAM_PATH_MAX {
             return Err(StoreError::NoSpace);
@@ -212,6 +287,9 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
             }
             len += n.min(CAP - len);
         }
+        if blocks(len) > self.free() {
+            return Err(StoreError::NoSpace);
+        }
         let idx = match self.find(path) {
             Some(i) => i,
             None => self
@@ -227,7 +305,7 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
         s.len = len;
         self.staging[..len].zeroize();
         self.writes += 1;
-        Ok(())
+        if late { Err(StoreError::Io) } else { Ok(()) }
     }
 
     async fn write_in_place<S: WriteSource>(
@@ -254,12 +332,16 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
                 .ok_or(StoreError::NoSpace)?,
         };
         let fail_after = self.fail_in_place_after.take();
+        let cap = match self.free() {
+            0 => INLINE_MAX.min(CAP),
+            n => n.saturating_mul(DEFAULT_BLOCK_SIZE as usize).min(CAP),
+        };
         let s = &mut self.slots[idx];
         s.path[..path.len()].copy_from_slice(path.as_bytes());
         s.path_len = path.len();
         let mut pos = 0;
         loop {
-            let limit = fail_after.map_or(CAP, |f| f.min(CAP));
+            let limit = fail_after.map_or(cap, |f| f.min(cap));
             if pos >= limit {
                 // Either the injected fault or a full file with data still pending.
                 let mut probe = [0u8; 1];
@@ -293,10 +375,11 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
             return Err(StoreError::Io);
         }
         let idx = self.find(path).ok_or(StoreError::NotFound)?;
+        let free = self.free();
         let s = &mut self.slots[idx];
         let start = usize::try_from(offset).map_err(|_| StoreError::NoSpace)?;
         let end = start.checked_add(data.len()).ok_or(StoreError::NoSpace)?;
-        if end > CAP {
+        if end > CAP || blocks(end).saturating_sub(blocks(s.len)) > free {
             return Err(StoreError::NoSpace);
         }
         if start > s.len {
@@ -373,12 +456,26 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
 
     /// Not subject to [`Self::fail_writes`]; the power-cut model applies.
     async fn remove(&mut self, path: &str) -> Result<(), StoreError> {
+        let late = self.late_error_at_op == Some(self.ops);
         if self.cut() {
             return Err(StoreError::Io);
         }
+        if self.discard_writes {
+            return Ok(());
+        }
         let idx = self.find(path).ok_or(StoreError::NotFound)?;
         self.slots[idx] = Slot::EMPTY;
-        Ok(())
+        if late { Err(StoreError::Io) } else { Ok(()) }
+    }
+
+    async fn free_blocks(&mut self, _path: &str) -> Result<Option<FreeBlocks>, StoreError> {
+        let Some(total) = self.volume_blocks else {
+            return Ok(None);
+        };
+        Ok(Some(FreeBlocks {
+            free: u32::try_from(self.free()).unwrap_or(total),
+            block_size: DEFAULT_BLOCK_SIZE,
+        }))
     }
 
     async fn format(&mut self) -> Result<(), StoreError> {
@@ -549,6 +646,88 @@ mod tests {
         assert_eq!(block_on(s.len("/a")), Ok(3));
         s.cut_at_op = None;
         block_on(s.remove("/a")).unwrap();
+    }
+
+    #[test]
+    fn single_late_and_discarded_faults_and_free_blocks() {
+        let mut s = RamStorage::<3, 8192>::new();
+        s.fail_at_op = Some(0);
+        s.late_error_at_op = Some(2);
+        let w = |s: &mut RamStorage<3, 8192>, d: &[u8]| {
+            block_on(s.write_atomic("/a", &mut SliceSource::new(d)))
+        };
+        assert_eq!(w(&mut s, b"1"), Err(StoreError::Io));
+        assert_eq!(s.get("/a"), None);
+        assert_eq!(w(&mut s, b"2"), Ok(()));
+        assert_eq!(w(&mut s, b"3"), Err(StoreError::Io));
+        assert_eq!(s.get("/a"), Some(&b"3"[..]), "written although it failed");
+        s.discard_writes = true;
+        assert_eq!(w(&mut s, b"4"), Ok(()));
+        assert_eq!(block_on(s.remove("/a")), Ok(()));
+        assert_eq!(s.get("/a"), Some(&b"3"[..]));
+        s.fail_next_reads = 1;
+        let mut b = [0u8; 1];
+        assert_eq!(block_on(s.read("/a", 0, &mut b)), Err(StoreError::Io));
+        assert_eq!(block_on(s.read("/a", 0, &mut b)), Ok(1));
+
+        assert_eq!(block_on(s.free_blocks("/a")), Ok(None));
+        s.volume_blocks = Some(10);
+        s.put("/b", &[0; 4097]).unwrap();
+        let free = block_on(s.free_blocks("/a")).unwrap().unwrap();
+        assert_eq!(
+            (free.free, free.block_size),
+            (8, 4096),
+            "one byte is inline"
+        );
+    }
+
+    #[test]
+    fn a_volume_with_blocks_limits_writes() {
+        let mut s = RamStorage::<4, 8192>::new();
+        s.volume_blocks = Some(3);
+        let w = |s: &mut RamStorage<4, 8192>, p: &str, n: usize| {
+            block_on(s.write_atomic(p, &mut SliceSource::new(&[1; 8192][..n])))
+        };
+        w(&mut s, "/a", 8192).unwrap();
+        assert_eq!(
+            w(&mut s, "/a", 4097),
+            Err(StoreError::NoSpace),
+            "two copies"
+        );
+        assert_eq!(s.get("/a").map(<[u8]>::len), Some(8192));
+        w(&mut s, "/b", 100).unwrap();
+        assert_eq!(w(&mut s, "/b", 65), Err(StoreError::NoSpace));
+        w(&mut s, "/c", 64).unwrap();
+        w(&mut s, "/c", 64).unwrap();
+        assert_eq!(
+            block_on(s.write_at("/c", 64, b"x")),
+            Err(StoreError::NoSpace)
+        );
+        block_on(s.write_at("/b", 4000, b"x")).unwrap();
+        let mut src = SliceSource::new(&[2; 65]);
+        assert_eq!(
+            block_on(s.write_in_place("/d", &mut src)),
+            Err(StoreError::NoSpace)
+        );
+    }
+
+    #[test]
+    fn listing_gives_the_files_directly_in_a_directory() {
+        let mut s = RamStorage::<6, 8>::new();
+        for p in ["/x/a", "/x/b.tmp", "/xy", "/x/c/d", "/a"] {
+            s.put(p, b"").unwrap();
+        }
+        let mut got = std::vec::Vec::new();
+        block_on(s.list_files("/x", &mut |n| got.push(std::string::String::from(n)))).unwrap();
+        assert_eq!(got, ["a", "b.tmp"]);
+        got.clear();
+        block_on(s.list_files("/none", &mut |n| got.push(n.into()))).unwrap();
+        assert!(got.is_empty());
+        s.discard_writes = true;
+        assert_eq!(
+            block_on(s.list_files("/x", &mut |_| ())),
+            Err(StoreError::Io)
+        );
     }
 
     #[test]

@@ -13,6 +13,8 @@ description = "Host-side unit tests for the pure logic of fw-nrf (src/pure)"
 [features]
 # The 200x200 e-paper layout (`cargo test --features epd`).
 epd = []
+# The 192x176 one (the T-Echo Lite; `cargo test --features epd-192x176`).
+epd-192x176 = ["epd"]
 
 [dependencies]
 em-app = { path = "../../em-app" }

@@ -342,7 +342,7 @@ fn card_row(card: &StorageStatus) -> Row {
             value: text(storage_state_word(card)),
             warn: matches!(
                 card.state,
-                StorageState::Lost | StorageState::NotReadable(_)
+                StorageState::Lost | StorageState::NotWritable | StorageState::NotReadable(_)
             ),
         }
     }

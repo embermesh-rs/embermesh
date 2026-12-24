@@ -50,9 +50,9 @@ function keyPair(seedByte) {
 }
 
 // ---- boards ----
-test("boards: the twenty-three boards with their windows and backup files", () => {
+test("boards: the twenty-five boards with their windows and backup files", () => {
   const list = em.boards();
-  assert.equal(list.length, 23);
+  assert.equal(list.length, 25);
   const xiao = list.find((b) => b.name === "xiao-nrf52840");
   assert.equal(xiao.alias, "xiao");
   assert.equal(xiao.chip, "nRF52840");
@@ -142,6 +142,21 @@ test("boards: the twenty-three boards with their windows and backup files", () =
   assert.equal(m3.ext, null);
   assert.deepEqual(m3.backupFiles, m3Like.backupFiles);
   assert.equal(m3.status, "untested");
+  // The ThinkNode M1 has the T-Echo's windows, external flash and backup files, the T-Echo Lite the T1's.
+  for (const [name, alias, sibling] of [
+    ["elecrow-thinknode-m1", "m1", "lilygo-techo"],
+    ["lilygo-techo-lite", "techo-lite", "heltec-t1"],
+  ]) {
+    const like = list.find((b) => b.name === sibling);
+    const b = list.find((b) => b.name === name);
+    assert.equal(b.alias, alias);
+    assert.equal(b.chip, "nRF52840");
+    assert.deepEqual(b.app, like.app);
+    assert.deepEqual(b.data, like.data);
+    assert.deepEqual(b.ext, like.ext);
+    assert.deepEqual(b.backupFiles, like.backupFiles);
+    assert.equal(b.status, "untested");
+  }
   const s3 = list.find((b) => b.name === "xiao-esp32s3");
   assert.equal(s3.chip, "ESP32-S3");
   assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");
@@ -167,6 +182,7 @@ test("boards: every board has a page", () => {
     assert.ok(p.title && p.maker, b.name);
     assert.equal(typeof p.aliases, "string");
     assert.equal(typeof p.otafixTested, "boolean");
+    assert.equal(p.gdfuTested, false, b.name);
     for (const k of ["check", "antenna", "connect", "downloadMode"]) {
       assert.ok(p[k] === null || typeof p[k] === "string", `${b.name} ${k}`);
     }
@@ -188,6 +204,13 @@ test("boards: every board has a page", () => {
   assert.deepEqual(by("elecrow-thinknode-m3").hints.reset, null);
   assert.equal(by("elecrow-thinknode-m3").hints.stockDrive, "ELECROWBOOT");
   assert.equal(by("heltec-t1").hints.unknownIdNote, null);
+  const m1 = by("elecrow-thinknode-m1").hints;
+  assert.deepEqual([m1.bleName, m1.drive, m1.stockDrive], ["TNM1_DFU", "ThinkNodeM1", "ELECROWBOOT"]);
+  assert.match(m1.unknownIdNote, /ThinkNode M1/);
+  const lite = by("lilygo-techo-lite");
+  assert.deepEqual([lite.hints.bleName, lite.hints.drive, lite.hints.stockDrive], ["AdaDFU", "NRF52BOOT", null]);
+  assert.deepEqual(lite.ports.bootloader, [{ vid: 0x239a, pid: 0x00da }]);
+  assert.equal(lite.otafixTested, false);
 });
 
 test("sharedBootloaderWarning: a text or null, hostile input throws", () => {
@@ -695,6 +718,37 @@ test("checkBootInfo keeps the ThinkNode ids apart", () => {
     const other = info(`ELECROW ThinkNodeM${n}`, `nRF52840-ThinkNodeM${n}-v1`);
     throwsCode(() => em.checkBootInfo("elecrow-thinknode-m3", other), "E_BOOT_OTHER_BOARD");
   }
+  const m1 = info("ELECROW ThinkNodeM1", "nRF52840-ThinkNodeM1-v1");
+  assert.equal(em.checkBootInfo("elecrow-thinknode-m1", m1), "match");
+  assert.equal(em.checkBootInfo("elecrow-thinknode-m1", info("?", "Mystery")), "unknown");
+  for (const board of ["lilygo-techo", "rak4631"]) {
+    throwsCode(() => em.checkBootInfo(board, m1), "E_BOOT_OTHER_BOARD");
+  }
+  const m6 = info("ELECROW ThinkNodeM6", "nRF52840-ThinkNodeM6-v1");
+  for (const other of [m3, m6]) {
+    throwsCode(() => em.checkBootInfo("elecrow-thinknode-m1", other), "E_BOOT_OTHER_BOARD");
+  }
+});
+
+test("checkBootInfo keeps the T-Echo and the T-Echo Lite apart", () => {
+  const info = (model, boardId) => ({ version: "UF2 Bootloader 0.6.1", model, boardId });
+  const lite = info("Lilygo", "T-Echo-Lite-nRF52840");
+  assert.equal(em.checkBootInfo("lilygo-techo-lite", lite), "match");
+  for (const board of ["lilygo-techo", "elecrow-thinknode-m1", "xiao-nrf52840"]) {
+    throwsCode(() => em.checkBootInfo(board, lite), "E_BOOT_OTHER_BOARD");
+  }
+  for (const id of ["nRF52840-TEcho-v1", "LilyGo-T-Echo-v1"]) {
+    const techo = info("LilyGo T-Echo", id);
+    assert.equal(em.checkBootInfo("lilygo-techo", techo), "match");
+    throwsCode(() => em.checkBootInfo("lilygo-techo-lite", techo), "E_BOOT_OTHER_BOARD");
+  }
+});
+
+test("the T-Echo Lite takes no OTAFIX build, the T-Echo's included", () => {
+  const { pinned } = LOCK.find((e) => e.board === "lilygo-techo");
+  const lite = "UF2 Bootloader 0.6.1\nModel: Lilygo\nBoard-ID: T-Echo-Lite-nRF52840\nSoftDevice: S140 version 6.1.1\n";
+  throwsCode(() => em.otafixCheck("lilygo-techo-lite", lite, JSON.stringify(pinned)), "E_OTAFIX_BOARD");
+  assert.equal(LOCK.some((e) => e.board === "lilygo-techo-lite"), false);
 });
 
 test("parseBootInfo and checkBootInfo", () => {
@@ -898,6 +952,81 @@ test("otafixCheck: the stock T1 and the refusals", () => {
     throwsEm(() => em.otafixAfterCheck(info(OTAFIX_VERSION, "Heltec-T1"), bad), bad.slice(0, 40));
   }
   throwsCode(() => em.otafixCheck("heltec-t1", T1_STOCK, "x".repeat(20000)), "E_INPUT");
+});
+
+// ---- GDFU ----
+const GDFU_VERSION = "gdfu-2026.12.3-em1";
+// The boards of .github/gdfu.lock, as the manifest's `bootloader` object has them.
+const GDFU_LOCK = [
+  ["xiao-nrf52840", "nRF52840-SeeedXiao-v1", [], "S140 7.3.0"],
+  ["xiao-nrf52840", "nRF52840-SeeedXiaoSense-v1", ["Seeed_XIAO_nRF52840_Sense"], "S140 7.3.0"],
+  ["rak3401-1w", "WisBlock-RAK3401-Board", ["WisBlock-RAK4631-Board"], "S140 6.1.1"],
+  ["rak4631", "WisBlock-RAK4631-Board", [], "S140 6.1.1"],
+  ["heltec-t114", "HT-n5262", [], "S140 6.1.1"],
+  ["seeed-sensecap-solar", "nRF52840-SeeedSenseCAPSolarP1-v1", [], "S140 7.3.0"],
+].map(([board, boardId, replacesBoardIds, softdevice]) => ({
+  board,
+  pinned: { name: "GDFU", version: GDFU_VERSION, boardId, softdevice, replacesBoardIds, band: "915" },
+}));
+
+test("gdfuCheck and gdfuAfterCheck: every board", () => {
+  for (const { board, pinned } of GDFU_LOCK) {
+    const json = JSON.stringify(pinned);
+    const sd = pinned.softdevice;
+    const appBase = sd === "S140 7.3.0" ? 0x27000 : 0x26000;
+    const stock = info("0.6.1", pinned.replacesBoardIds[0] ?? pinned.boardId, sd);
+    assert.deepEqual(em.gdfuCheck(board, stock, json, false), {
+      from: "UF2 Bootloader 0.6.1",
+      to: GDFU_VERSION,
+      appBase,
+      switching: true,
+      reinstall: false,
+    });
+    const after = info(GDFU_VERSION, pinned.boardId, sd);
+    em.gdfuAfterCheck(after, json);
+    throwsCode(() => em.gdfuCheck(board, after, json, false), "E_GDFU_NOT_NEWER");
+    const again = em.gdfuCheck(board, after, json, true);
+    assert.equal(again.reinstall, true);
+    assert.equal(again.switching, false);
+    throwsCode(() => em.gdfuAfterCheck(stock, json), "E_GDFU_NOT_APPLIED");
+    throwsCode(() => em.gdfuCheck(board, info("gdfu-2027.1.1", pinned.boardId, sd), json, true), "E_GDFU_NOT_NEWER");
+    throwsCode(() => em.gdfuCheck(board, info("gdfu-x", pinned.boardId, sd), json, true), "E_GDFU_VERSION");
+    throwsCode(() => em.gdfuCheck(board, info("0.6.1", pinned.boardId, ""), json, false), "E_GDFU_SD");
+    throwsCode(() => em.gdfuCheck(board, info("0.6.1", "nope", sd), json, false), "E_GDFU_BOARD");
+  }
+});
+
+test("gdfuCheck and otafixCheck: a stock id under GDFU is another board", () => {
+  const rak = GDFU_LOCK[2];
+  const drive = info("gdfu-2026.12.2", "WisBlock-RAK4631-Board", "S140 6.1.1");
+  throwsCode(() => em.gdfuCheck(rak.board, drive, JSON.stringify(rak.pinned), false), "E_GDFU_BOARD");
+  const otafix = { ...rak.pinned, name: "OTAFIX", version: "0.9.2-OTAFIX2.3-BP1.4" };
+  throwsCode(() => em.otafixCheck(rak.board, drive, JSON.stringify(otafix)), "E_OTAFIX_BOARD");
+});
+
+test("gdfuCheck: hostile pins, boards and text", () => {
+  const { pinned } = GDFU_LOCK[0];
+  const json = JSON.stringify(pinned);
+  const stock = info("0.6.1", pinned.boardId, pinned.softdevice);
+  throwsCode(() => em.gdfuCheck("xiao-esp32s3", stock, json, false), "E_LAYOUT");
+  throwsCode(() => em.gdfuCheck("nope", stock, json, false), "E_BOARD_UNKNOWN");
+  throwsCode(() => em.gdfuCheck("xiao-nrf52840", "", json, false), "E_BOOT_INFO");
+  throwsCode(() => em.gdfuCheck("xiao-nrf52840", stock, JSON.stringify({ ...pinned, name: "OTAFIX" }), false), "E_GDFU_INPUT");
+  throwsCode(() => em.gdfuCheck("xiao-nrf52840", stock, JSON.stringify({ ...pinned, version: "latest" }), false), "E_GDFU_INPUT");
+  throwsCode(() => em.gdfuCheck("xiao-nrf52840", stock, "x".repeat(20000), false), "E_INPUT");
+  for (const bad of ["", "{", "null", "[]", "{}"]) {
+    throwsEm(() => em.gdfuCheck("xiao-nrf52840", stock, bad, false), bad);
+    throwsEm(() => em.gdfuAfterCheck(stock, bad), bad);
+  }
+});
+
+test("otafixCheck: the way back from GDFU needs the SoftDevice line", () => {
+  for (const { board, pinned } of LOCK) {
+    const json = JSON.stringify(pinned);
+    const plan = em.otafixCheck(board, info(GDFU_VERSION, pinned.boardId, pinned.softdevice), json);
+    assert.equal(plan.to, OTAFIX_VERSION);
+    throwsCode(() => em.otafixCheck(board, info(GDFU_VERSION, pinned.boardId, ""), json), "E_OTAFIX_SD");
+  }
 });
 
 // ---- maint ----
@@ -1163,6 +1292,8 @@ test("no export panics on random or mutated input (a panic is a RuntimeError, no
     (b) => em.bondFromCurrentUf2("xiao-nrf52840", b),
     (b) => em.otafixCheck("heltec-t1", Buffer.from(b).toString("latin1"), Buffer.from(b).toString("latin1")),
     (b) => em.otafixAfterCheck(Buffer.from(b).toString("latin1"), Buffer.from(b).toString("latin1")),
+    (b) => em.gdfuCheck("heltec-t114", Buffer.from(b).toString("latin1"), Buffer.from(b).toString("latin1"), true),
+    (b) => em.gdfuAfterCheck(Buffer.from(b).toString("latin1"), Buffer.from(b).toString("latin1")),
     (b) => em.classifyApp("xiao-nrf52840", b),
     (b) => em.maintCheckInfo("xiao-nrf52840", b, null),
     (b) => em.unpackArchive("xiao-nrf52840", b),

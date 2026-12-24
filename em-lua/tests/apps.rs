@@ -25,9 +25,10 @@ fn the_libraries_are_there_and_nothing_else() {
     );
     assert_eq!(
         log,
-        "_G _VERSION assert collectgarbage coroutine error getmetatable gfx input ipairs log math \
-         next pairs pcall print rawequal rawget rawlen rawset require select setmetatable string \
-         table timer tonumber tostring type utf8 warn xpcall\nnil\ttrue\tä\ttrue\n"
+        "API _G _VERSION assert assets channels collectgarbage contacts coroutine error getmetatable \
+         gfx input ipairs log math messages next node pairs pcall print rawequal rawget rawlen \
+         rawset require select send setmetatable store string table timer tonumber tostring type ui \
+         utf8 warn xpcall\nnil\ttrue\tä\ttrue\n"
     );
     assert_eq!(
         output("print(1, 2.5, 'a', nil, true)"),
@@ -747,4 +748,32 @@ fn a_stop_is_for_one_app_only() {
         assert_eq!(endless.join().expect("no panic"), End::Stopped);
         assert!(steady.join().expect("no panic") > 1);
     });
+}
+
+/// They have handlers of their own; the input handler never sees them.
+#[test]
+fn page_news_and_answer_events_are_no_input() {
+    let mut ran = app(
+        &[(
+            "main.lua",
+            "input.on(function(...) log(...) if ... == 'click' then input.on(nil) end end)",
+        )],
+        &Options::default(),
+        |h| {
+            h.events = [
+                Event::Ui {
+                    page: 1,
+                    item: 2,
+                    arg: 3,
+                },
+                Event::News,
+                Event::Answer { code: 0 },
+                Event::Click,
+            ]
+            .map(|e| (0, e))
+            .into();
+        },
+    );
+    assert_eq!(ran.host.take_log(), "click\n");
+    assert_eq!(ran.end, End::Finished);
 }

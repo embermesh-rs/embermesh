@@ -42,6 +42,8 @@ ESP32-S3; the RAK3112 ones too, marked Untested (see
 | Seeed Wio Tracker L1 (and L1 Pro; not the L1 1W) | nRF52840 | SX1262 (GPS: Quectel L76KB) | all five, headless (the screen stays off), with RAK1901 and RAK1906 sensor support on the Grove port | UF2. Untested on hardware: released, marked Untested |
 | RAK WisMesh Tag | nRF52840 | SX1262 (GPS: AT6558R) | all five | UF2. Untested on hardware: released, marked Untested |
 | Elecrow ThinkNode M3 | nRF52840 | LR1110 (with GPS) | all five (no screen) | UF2. Untested on hardware: released, marked Untested |
+| Elecrow ThinkNode M1 | nRF52840 | SX1262 (GPS on hardware V1.0 only) | all five, with the e-paper screen | UF2. Untested on hardware: released, marked Untested |
+| LilyGo T-Echo Lite | nRF52840 | SX1262 (GPS: optional L76K module) | all five, with the e-paper screen | UF2. Untested on hardware: released, marked Untested |
 | Seeed XIAO nRF54L15 + Wio-SX1262 | nRF54L15 | SX1262 | all five | SWD (`probe-rs` and the scripts in `fw-nrf/tools/`) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | SX1262 | all five, the observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB (`espflash`) |
 | RAK3112 (ESP32-S3 module of the RAK3312 core) | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (little hardware testing; expect bugs) |
@@ -78,6 +80,14 @@ WisMesh Tag's UF2 drive is labelled `RAK4631`, but it is not a RAK4631. See
 The Elecrow ThinkNode M3 (`elecrow-thinknode-m3`, alias `m3`) has no screen and an LR1110 radio.
 Its stock bootloader's identity is not known yet; see
 [docs/flashing.md](docs/flashing.md#elecrow-thinknode-m3-untested).
+
+The Elecrow ThinkNode M1 (`elecrow-thinknode-m1`, alias `m1`) has the T-Echo's screen, front light
+and flash, and a buzzer. Its GPS works on hardware V1.0; V2.0 has another receiver and runs without
+a GPS. See [docs/flashing.md](docs/flashing.md#elecrow-thinknode-m1-untested).
+
+The LilyGo T-Echo Lite (`lilygo-techo-lite`, alias `techo-lite`) is not a T-Echo: the pins and the
+screen (192x176) differ. **Do not flash T-Echo images or the T-Echo's bootloader on it.** See
+[docs/flashing.md](docs/flashing.md#lilygo-t-echo-lite-untested).
 
 The Heltec Mesh Node T096 images use the T1's screen UI (one button, no buzzer) and GPS. Its front
 end adds gain to the radio's setting: a new node starts at 9 dBm, and `set tx` stops at 22 dBm
@@ -163,7 +173,9 @@ Espressif toolchain; `cargo xtask build all --no-esp` skips them
 | [docs/bridges.md](docs/bridges.md) | Repeater bridges (RS232 and ESP-NOW): wiring, `bridge.*` commands, security, limits |
 | [docs/companion-wifi.md](docs/companion-wifi.md) | Serving the phone app over WiFi (TCP) on the XIAO ESP32-S3 companion: setup, security, limits |
 | [docs/observer.md](docs/observer.md) | Setting up the observer: WiFi, MQTT, TLS and the CA, what it publishes |
+| [docs/guides/lua-apps.md](docs/guides/lua-apps.md) | T-Deck: opening Lua apps from the microSD card, what each permission lets an app do, closing and deleting; your first app |
 | [docs/migrating-from-zephcore.md](docs/migrating-from-zephcore.md) | Upgrading a ZephCore node in place, and going back |
+| [docs/extensions.md](docs/extensions.md) | Adding features to the repeater in your own firmware image (the interface only; nothing calls it yet) |
 | [docs/differences.md](docs/differences.md) | What differs from ZephCore and MeshCore |
 | [AGENTS.md](AGENTS.md) | Contributor rules: commits, gates, hardware safety |
 | [fw-nrf/README.md](fw-nrf/README.md) | The nRF firmware crate, for contributors |

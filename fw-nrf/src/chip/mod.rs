@@ -11,9 +11,9 @@
 //! `unsafe` is confined to the modules that need it, each with `SAFETY` comments: interrupt
 //! binding and the radio executor handler (`irq`), the stack guard (`mpu_guard`), the one bounded
 //! read of the bootloader's flash (`nrf52::soc::bootloader_version`), the nRF54L
-//! re-reset record and its unnamed registers (`nrf54l::soc`), the retained RAM
-//! block (`retained`), the panic and fault handlers (`boot`), the MPSL and SoftDevice Controller
-//! FFI (`mpsl`, `flash`, `temp`).
+//! re-reset record and its unnamed registers (`nrf54l::soc`), the nRF52 SAADC's power cycle
+//! (`nrf52::saadc`), the retained RAM block (`retained`), the panic and fault handlers (`boot`),
+//! the MPSL and SoftDevice Controller FFI (`mpsl`, `flash`, `temp`).
 
 #[cfg(all(feature = "nrf52840", feature = "nrf54l15"))]
 compile_error!("features `nrf52840` and `nrf54l15` are mutually exclusive: pick one chip");

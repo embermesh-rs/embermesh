@@ -42,6 +42,7 @@ use crate::prefs::{
     radio_freq_valid,
 };
 use crate::role::Sys;
+use crate::sign_guard;
 
 fn le32(d: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]])
@@ -378,11 +379,17 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             }
             CMD_SIGN_FINISH => {
                 if self.sign.active && self.sign.len > 0 {
-                    let sig = self.mesh.self_id().sign(&self.sign.buf[..self.sign.len]);
-                    let mut rsp = [0u8; 65];
-                    rsp[0] = RESP_CODE_SIGNATURE;
-                    rsp[1..].copy_from_slice(&sig);
-                    self.h().reply_secret(&rsp);
+                    // The whole collected message: the prefix can be split over chunks.
+                    if sign_guard::is_reserved(&self.sign.buf[..self.sign.len]) {
+                        self.h()
+                            .reply_secret(&[RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]);
+                    } else {
+                        let sig = self.mesh.self_id().sign(&self.sign.buf[..self.sign.len]);
+                        let mut rsp = [0u8; 65];
+                        rsp[0] = RESP_CODE_SIGNATURE;
+                        rsp[1..].copy_from_slice(&sig);
+                        self.h().reply_secret(&rsp);
+                    }
                     self.sign.clear();
                 } else {
                     self.h().reply_secret(&[RESP_CODE_ERR, ERR_CODE_BAD_STATE]);
@@ -1208,11 +1215,15 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
 
     fn cmd_sync_next(&mut self, sys: &mut Sys<'_>) {
         let now = sys.env.ms.millis();
+        let client = sys.link.reply_target();
         let h = self.h();
         h.last_sync_req_ms = now;
-        // Asking for the next one acknowledges the previous one.
+        // Asking for the next one acknowledges the previous one, unless the client that got it
+        // has left: nobody can say that it arrived, so this client gets it again.
         if h.sync_pending {
-            h.offline.confirm();
+            if crate::link::has_client(&mut *sys.link, h.sync_client) {
+                h.offline.confirm();
+            }
             h.sync_pending = false;
         }
         let mut buf = [0u8; MAX_FRAME_SIZE];
@@ -1224,6 +1235,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             Some(n) => {
                 if h.reply(&buf[..n]) {
                     h.sync_pending = true; // confirmed by the next request, kept on disconnect
+                    h.sync_client = client;
                 }
             }
             None => {

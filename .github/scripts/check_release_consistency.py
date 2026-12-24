@@ -4,15 +4,17 @@
     python3 -I .github/scripts/check_release_consistency.py [--boards <boards.json>]
 
 Runs collect-assets.sh over stub files shaped like the release inputs (an xtask output directory,
-the nRF54 tools, the signed ESP32-S3 files, the maint and wipe packages, the OTAFIX updater
-packages the lock names and em-web.tar.gz), then
+the nRF54 tools, the signed ESP32-S3 files, the maint and wipe packages, the OTAFIX and GDFU
+updater packages the locks name and em-web.tar.gz), then
 release-manifest.py over what it collected, and checks that
   - every collected file is listed in the manifest, or is on the short list below of files that
     are published but deliberately not listed;
   - every listed file exists: directly in dist, or as a member of the tools bundle;
   - the manifest and SHA256SUMS cover the same files;
   - with --boards (the output of `cargo xtask list --json`), check-release-boards.py accepts the
-    collected files, as the release workflow runs it: only released and untested boards.
+    collected files, as the release workflow runs it: only released and untested boards; and
+    release-notes.sh names Lua's licence file.
+  - Lua's licence is published unchanged, on its own and in the tools bundle.
 A file that collect-assets.sh starts to publish, or that the manifest table starts to list, without
 the other side changing makes this fail. Standard library only; no key, no network.
 """
@@ -35,6 +37,8 @@ NOT_LISTED = ["*.elf", "embermesh-nrf54-tools-*.tar.gz", f"embermesh-tools-{TAG}
 
 ROLES = ["repeater", "companion", "room_server", "sensor", "kiss"]
 LOCK = os.path.join(HERE, "..", "otafix.lock")
+GDFU_LOCK = os.path.join(HERE, "..", "gdfu.lock")
+LUA_LICENSE = os.path.join(HERE, "..", "..", "vendor", "lua", "LICENSE")
 SD_REQ = {"S140 6.1.1": 0x00B6, "S140 7.3.0": 0x0123}
 
 
@@ -52,12 +56,12 @@ def dfu(path, image="application", sd_req=182):
 
 
 def stub_inputs(root):
-    out, tools, esp, maint, emweb, otafix = (os.path.join(root, d) for d in
-                                             ("out", "fw-nrf/tools", "esp", "maint", "emweb", "otafix"))
+    out, tools, esp, maint, emweb, otafix, gdfu = (
+        os.path.join(root, d) for d in ("out", "fw-nrf/tools", "esp", "maint", "emweb", "otafix", "gdfu"))
     for board in ("xiao_nrf52840", "heltec_t1", "heltec_t096", "lilygo_techo", "rak3401_1w", "rak4631",
                   "seeed_sensecap_solar", "heltec_t114",
                   "seeed_wio_tracker_l1", "rak_wismesh_tag",
-                  "elecrow_thinknode_m3"):
+                  "elecrow_thinknode_m3", "elecrow_thinknode_m1", "lilygo_techo_lite"):
         for role in ROLES:
             put(os.path.join(out, f"{board}_{role}.uf2"))
             dfu(os.path.join(out, f"{board}_{role}-ota.zip"))
@@ -75,6 +79,11 @@ def stub_inputs(root):
         lock = json.load(f)
     for e in lock["entries"]:
         dfu(os.path.join(otafix, f"{e['file']}_update-otafix-{lock['version']}.zip"), "bootloader",
+            SD_REQ[e["softdevice"]])
+    with open(GDFU_LOCK, encoding="utf-8") as f:
+        lock = json.load(f)
+    for e in lock["entries"]:
+        dfu(os.path.join(gdfu, f"{e['file']}_{e['band']}_update-{lock['version']}.zip"), "bootloader",
             SD_REQ[e["softdevice"]])
     for role in ROLES:
         for ext in ("hex", "elf"):
@@ -108,7 +117,21 @@ def stub_inputs(root):
                  "elf-guard.py", "words2bin.py"):
         put(os.path.join(tools, name))
     put(os.path.join(emweb, "em-web.tar.gz"))
-    return out, tools, esp, maint, emweb, otafix
+    return out, tools, esp, maint, emweb, otafix, gdfu
+
+
+def release_notes(root, boards):
+    """What release-notes.sh prints for the tag, in a throwaway repository that has it."""
+    repo = os.path.join(root, "notes")
+    # No configuration of the user's or the system's: it could ask to sign.
+    env = {"PATH": os.environ.get("PATH", ""), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    for name in ("AUTHOR", "COMMITTER"):
+        env[f"GIT_{name}_NAME"], env[f"GIT_{name}_EMAIL"] = "test", "test@example.invalid"
+    for args in (["init", "-q", repo], ["-C", repo, "commit", "-q", "--allow-empty", "-m", "test: x"],
+                 ["-C", repo, "tag", TAG]):
+        subprocess.run(["git", *args], env=env, check=True)
+    return subprocess.run(["bash", "--noprofile", "--norc", os.path.join(HERE, "release-notes.sh"), TAG,
+                           os.path.abspath(boards)], cwd=repo, env=env, capture_output=True, text=True, check=True).stdout
 
 
 def main():
@@ -117,13 +140,13 @@ def main():
     args = ap.parse_args()
     failures = []
     with tempfile.TemporaryDirectory() as root:
-        out, tools, esp, maint, emweb, otafix = stub_inputs(root)
+        out, tools, esp, maint, emweb, otafix, gdfu = stub_inputs(root)
         dist = os.path.join(root, "dist")
         subprocess.run(["bash", "--noprofile", "--norc", os.path.join(HERE, "collect-assets.sh"),
-                        out, tools, TAG, dist, esp, maint, emweb, otafix, LOCK], check=True)
+                        out, tools, TAG, dist, esp, maint, emweb, otafix, LOCK, gdfu, GDFU_LOCK], check=True)
         env = {"PATH": os.environ.get("PATH", ""), "GITHUB_SHA": "c" * 40,
                "EM_OTA_PUBKEY": "d" * 64, "SOURCE_DATE_EPOCH": "0"}
-        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "release-manifest.py"), dist, TAG, LOCK],
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "release-manifest.py"), dist, TAG, LOCK, GDFU_LOCK],
                            env=env, capture_output=True, text=True, check=False)
         if r.returncode != 0:
             sys.exit(f"release-manifest.py failed over the collected files:\n{r.stderr}")
@@ -133,6 +156,10 @@ def main():
                            for d, _, names in os.walk(dist) for n in names)
         with tarfile.open(os.path.join(dist, f"embermesh-tools-{TAG}.tar.gz")) as t:
             members = {m.name for m in t.getmembers()}
+            bundled = t.extractfile("tools/LICENSE-lua.txt").read()
+        with open(LUA_LICENSE, "rb") as f, open(os.path.join(dist, "LICENSE-lua.txt"), "rb") as g:
+            if not f.read() == g.read() == bundled:
+                failures.append("LICENSE-lua.txt is not vendor/lua/LICENSE")
 
         for c in collected:
             if c not in listed and not any(fnmatch.fnmatchcase(c, p) for p in NOT_LISTED):
@@ -152,7 +179,7 @@ def main():
             failures.append("SHA256SUMS does not list exactly the collected files")
         for c in collected:
             if any(bad in c for bad in ("ablabs_xiao_nrf54l15_lr2021", "_bridge_", "_maint", "_wipe", "_WIPE",
-                                        "update-otafix", "-dev", "selftest", "bringup", "dmg", "ui_stress")):
+                                        "update-otafix", "update-gdfu", "gdfu-LICENSE", "-dev", "selftest", "bringup", "dmg", "ui_stress")):
                 failures.append(f"a file that must not be published was collected: {c}")
 
         if args.boards:
@@ -160,6 +187,8 @@ def main():
                                 args.boards, dist, TAG], capture_output=True, text=True, check=False)
             if r.returncode != 0:
                 failures.append(f"check-release-boards.py refused the collected files:\n{r.stdout}{r.stderr}")
+            if "`LICENSE-lua.txt`" not in release_notes(root, args.boards):
+                failures.append("release-notes.sh does not name LICENSE-lua.txt")
         else:
             print("no --boards: check-release-boards.py was not run over the collected files")
 

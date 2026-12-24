@@ -652,6 +652,44 @@ impl SentLog {
     }
 }
 
+/// Exactly one recipient, for [`UiCommand::SendBound`]: enough to tell it from any other that
+/// takes its place in the tables. `Debug` prints neither the key nor the tag.
+#[cfg(any(test, feature = "ui-apps"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UiBound {
+    /// The contact with this public key.
+    Contact([u8; 32]),
+    /// The channel in slot `idx`, with this [`channel_tag`].
+    Channel {
+        /// Channel slot.
+        idx: u8,
+        /// The tag of its name and secret.
+        tag: [u8; 32],
+    },
+}
+
+#[cfg(any(test, feature = "ui-apps"))]
+impl core::fmt::Debug for UiBound {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Contact(_) => f.write_str("Contact(..)"),
+            Self::Channel { idx, .. } => write!(f, "Channel({idx}, ..)"),
+        }
+    }
+}
+
+/// What identifies a channel for [`UiBound::Channel`]: a SHA-256 over its secret and its name. It
+/// depends on the secret, so it never goes to an app, into a log or onto the card.
+#[cfg(any(test, feature = "ui-apps"))]
+pub fn channel_tag(d: &ChannelDetails) -> [u8; 32] {
+    let mut tag = [0u8; 32];
+    meshcore::crypto::sha256_into(
+        &mut tag,
+        &[b"embermesh/ui/channel", &d.channel.secret, &d.name],
+    );
+    tag
+}
+
 /// A command from the on-screen UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiCommand<'a> {
@@ -691,6 +729,28 @@ pub enum UiCommand<'a> {
     Trace {
         /// The contact, by the first six bytes of its key.
         to: [u8; 6],
+    },
+    /// A message that an app on the card proposed and the owner confirmed. In the same call as
+    /// the send, the role looks at its live tables, and answers [`UiRefusal::NotFound`] without
+    /// sending unless they hold exactly this recipient:
+    ///
+    /// - a contact: one slot alone has the first six bytes of the key (slots that are not real
+    ///   contacts count too), it has the whole key, and it is a person's node. Its name may have
+    ///   changed.
+    /// - a channel: the slot has this tag, so neither its name nor its secret changed.
+    ///
+    /// A channel message that no longer fits behind the node's name as it is now is refused with
+    /// [`UiRefusal::TooLong`] instead of being cut.
+    #[cfg(any(test, feature = "ui-apps"))]
+    SendBound {
+        /// The recipient the owner confirmed.
+        to: UiBound,
+        /// A direct message: as in [`UiCommand::SendDm`] (0 for a channel).
+        attempt: u8,
+        /// A direct message: as in [`UiCommand::SendDm`] (`None` for a channel).
+        ts: Option<u32>,
+        /// The text (UTF-8, no NUL).
+        text: &'a [u8],
     },
 }
 

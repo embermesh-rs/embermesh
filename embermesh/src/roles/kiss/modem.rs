@@ -58,6 +58,7 @@ use crate::prefs::{
     NodePrefs, RADIO_FREQ_MAX_MHZ, RADIO_FREQ_MIN_MHZ, RadioKind, radio_bw_valid, radio_freq_valid,
 };
 use crate::radio_ctl::RadioCtl;
+use crate::sign_guard;
 use crate::tx_guard::TxGate;
 
 /// Encoded frames the output queue holds (`KISS_TX_FRAME_QUEUE_DEPTH`).
@@ -717,6 +718,9 @@ impl Core {
             HW_CMD_SIGN_DATA => {
                 if len < 1 {
                     return self.error(&mut *io.host, HW_ERR_INVALID_LENGTH);
+                }
+                if sign_guard::is_reserved(data) {
+                    return self.error(&mut *io.host, HW_ERR_INVALID_PARAM);
                 }
                 let sig = Zeroizing::new(io.id.sign(data));
                 self.reply(&mut *io.host, hw_resp(sub), &sig[..]);

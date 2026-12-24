@@ -8,7 +8,7 @@ use std::process::Command;
 
 use crate::elf;
 use crate::platform;
-use crate::table::{Board, Chip, Image, Role};
+use crate::table::{Board, Chip, Feature, Image, Role};
 use crate::{Error, Result, run};
 
 use crate::platform::ESP_HELP;
@@ -863,16 +863,32 @@ pub fn esp_elf_path(fw: &Path, img: &Image) -> PathBuf {
         .join(img.bin)
 }
 
+/// The Cargo features of an ESP32-S3 build: those of the table, and the bench feature asked for.
+fn esp_features(img: &Image, opts: &Options) -> Vec<&'static str> {
+    // The update bench reads its log on the console: it keeps every record, as with VERBOSE=1
+    // (a plain companion compiles them out with `quiet-logs`).
+    let mut feats = features(img, false, opts.verbose || opts.ota_bench || opts.lua_bench);
+    if opts.settings_probe {
+        feats.push("settings-probe");
+    }
+    if opts.ota_bench {
+        // Its console presses keys, which must not answer an app that asks to send a message:
+        // `fw-esp` refuses to build the two together.
+        feats.retain(|f| *f != Feature::LuaApps.name());
+        feats.push("ota-bench");
+    }
+    if opts.lua_bench {
+        feats.push("lua-bench");
+    }
+    feats
+}
+
 /// Builds one ESP32-S3 image: cargo in `fw-esp`, then `espflash save-image` for the app image
 /// (size gate) and the merged image. The ELF load range and RAM gates of the nRF images do not
 /// apply: the heap is sized in the firmware and logged at boot.
 pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built> {
     let chip = img.chip;
     let mut stem = img.stem(false);
-    // The update bench reads its log on the console: it keeps every record, as with VERBOSE=1
-    // (a plain companion compiles them out with `quiet-logs`).
-    let mut feats =
-        features(img, false, opts.verbose || opts.ota_bench || opts.lua_bench).join(",");
     if opts.settings_probe {
         if img.board != Board::LilygoTdeck || img.role != Role::Companion {
             return Err(Error::from(format!(
@@ -880,7 +896,6 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
                 img.bin
             )));
         }
-        feats.push_str(",settings-probe");
         stem.push_str(SETTINGS_PROBE_SUFFIX);
         println!("    {SETTINGS_PROBE_WARNING}");
     }
@@ -891,7 +906,6 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
                 img.bin
             )));
         }
-        feats.push_str(",ota-bench");
         stem.push_str(OTA_BENCH_SUFFIX);
         println!("    {OTA_BENCH_WARNING}");
     }
@@ -906,11 +920,11 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
                 img.bin
             )));
         }
-        feats.push_str(",lua-bench");
         stem.push_str(LUA_BENCH_SUFFIX);
         println!("    {LUA_BENCH_WARNING}");
     }
     println!("==> {stem} (ESP32-S3, base {:#x})", img.base);
+    let feats = esp_features(img, opts);
     let mut cargo = tools.command("cargo");
     cargo.args([
         "build",
@@ -919,9 +933,9 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
         img.bin,
         "--no-default-features",
         "--features",
-        &feats,
+        &feats.join(","),
     ]);
-    if opts.lua_bench {
+    if feats.contains(&Feature::LuaApps.name()) {
         cargo.env(STACK_CHECK_ENV, "true");
     }
     run(&mut cargo)?;
@@ -1034,6 +1048,8 @@ mod tests {
                 "seeed_wio_tracker_l1_WIPE-identity-and-contacts.uf2",
                 "rak_wismesh_tag_WIPE-identity-and-contacts.uf2",
                 "elecrow_thinknode_m3_WIPE-identity-and-contacts.uf2",
+                "elecrow_thinknode_m1_WIPE-identity-and-contacts.uf2",
+                "lilygo_techo_lite_WIPE-identity-and-contacts.uf2",
                 "lilygo_techo_WIPE-identity-and-contacts.uf2",
             ]
         );
@@ -1216,6 +1232,36 @@ mod tests {
         assert_eq!(
             feats(Board::ElecrowThinkNodeM3, Role::Kiss, false, false),
             "nrf52840,lr1110,stack-logs,info-logs"
+        );
+    }
+
+    #[test]
+    fn thinknode_m1_and_techo_lite_images_carry_their_own_screen() {
+        for role in [
+            Role::Companion,
+            Role::Repeater,
+            Role::RoomServer,
+            Role::Kiss,
+            Role::Wipe,
+        ] {
+            assert_eq!(
+                feats(Board::ElecrowThinkNodeM1, role, false, false),
+                feats(Board::Techo, role, false, false),
+                "{role}"
+            );
+        }
+        let lite = feats(Board::LilygoTechoLite, Role::Companion, false, false);
+        for f in ["display", "epd", "epd-192x176", "gps"] {
+            assert!(lite.split(',').any(|g| g == f), "{f}: {lite}");
+        }
+        assert!(!lite.contains("qspi"), "{lite}");
+        assert_eq!(
+            feats(Board::LilygoTechoLite, Role::Sensor, false, false),
+            "nrf52840,gps,stack-logs,info-logs"
+        );
+        assert_eq!(
+            feats(Board::LilygoTechoLite, Role::Kiss, false, false),
+            "nrf52840,stack-logs,info-logs"
         );
     }
 
@@ -1541,7 +1587,6 @@ mod tests {
                         "settings-probe",
                         "ota-bench",
                         "lua-bench",
-                        "lua-apps",
                     ] {
                         assert!(
                             !f.contains(&bad),
@@ -1555,6 +1600,42 @@ mod tests {
         assert!(elf_has_fault_test(b"\x7fELF..fault test: panic..."));
         assert!(!elf_has_fault_test(b"\x7fELF..fault-test.."));
         assert!(!elf_has_fault_test(b""));
+    }
+
+    /// Card apps are in the T-Deck's companion, with and without the test console of the Lua bench,
+    /// and not in the update bench image, whose console presses keys.
+    #[test]
+    fn lua_apps_are_in_the_tdeck_companion_but_not_in_its_update_bench() {
+        let img = table::find(Board::LilygoTdeck, Role::Companion).unwrap();
+        let plain = Options::default();
+        assert_eq!(
+            esp_features(img, &plain).join(","),
+            "esp32s3,tdeck-ui,handheld-hotspot,lua-apps,quiet-logs"
+        );
+        let lua = Options {
+            lua_bench: true,
+            ..Options::default()
+        };
+        assert_eq!(
+            esp_features(img, &lua).join(","),
+            "esp32s3,tdeck-ui,handheld-hotspot,lua-apps,verbose-logs,stack-logs,lua-bench"
+        );
+        let ota = Options {
+            ota_bench: true,
+            ..Options::default()
+        };
+        assert_eq!(
+            esp_features(img, &ota).join(","),
+            "esp32s3,tdeck-ui,handheld-hotspot,verbose-logs,stack-logs,ota-bench"
+        );
+        let probe = Options {
+            settings_probe: true,
+            ..Options::default()
+        };
+        assert_eq!(
+            esp_features(img, &probe).join(","),
+            "esp32s3,tdeck-ui,handheld-hotspot,lua-apps,quiet-logs,settings-probe"
+        );
     }
 
     #[test]

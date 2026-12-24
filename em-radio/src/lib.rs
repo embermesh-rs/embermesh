@@ -46,3 +46,7 @@ pub use types::{
     CadParams, CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, Irq, LoraChipKind, LoraHwCaps,
     ModemConfig, PaMode, RxMeta, RxRead, Tcxo,
 };
+
+/// This image never transmits (feature `tx-lock`): the port refuses every frame, as with a closed gate,
+/// while the node itself takes its gate for open. So a bench can go through everything up to the radio.
+pub const TX_LOCKED: bool = cfg!(feature = "tx-lock");

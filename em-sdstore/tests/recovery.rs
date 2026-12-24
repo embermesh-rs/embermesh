@@ -378,6 +378,41 @@ fn both_headers_damaged_is_refused_and_nothing_is_written() {
 }
 
 #[test]
+fn damaged_headers_are_refused_while_an_app_has_data() {
+    // The saved table alone is a reason: with new headers it could never be read again.
+    for name in ["SNAKE.AP0", "SNAKE.AP1"] {
+        let card = Card::new(fat32_image(40));
+        let (s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+        drop(s);
+        let mut img = card.image();
+        for (n, _) in folder(&img) {
+            if n.ends_with(".EMB") || n.starts_with("MANIF") {
+                let p = in_folder(&img, &n);
+                remove_file(&mut img, &p);
+            }
+        }
+        for n in ["HEADER", "HEADER.BAK"] {
+            let p = in_folder(&img, n);
+            patch_file(&mut img, &p, 59, &[0x01]);
+        }
+        let p = in_folder(&img, name);
+        put_files(&mut img, &[(p, [7; 1024])]);
+        let names: Vec<String> = folder(&img).into_iter().map(|f| f.0).collect();
+        assert_eq!(names, ["HEADER", "HEADER.BAK", name]);
+        // Settle the FSInfo hint the store writes on every open.
+        let warm = Card::new(img);
+        let _ = open(&warm, 1, 2, false, 0, 16);
+        let img = warm.image();
+        for create in [false, true] {
+            let card = Card::new(img.clone());
+            let r = open(&card, 1, 2, create, 0, 16).map(drop);
+            assert_eq!(r, Err(OpenError::HeaderDamaged));
+            assert_eq!(card.image(), img, "nothing is written");
+        }
+    }
+}
+
+#[test]
 fn headers_of_a_folder_without_data_are_recreated() {
     let card = Card::new(fat32_image(40));
     let (s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
@@ -489,6 +524,47 @@ fn unused_preallocation_is_removed_at_open() {
 }
 
 #[test]
+fn a_card_that_takes_no_writes_opens_for_reading() {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    s.append(&(0..13).map(rec).collect::<Vec<_>>()).unwrap();
+    drain(&mut s);
+    let c = s.checkpoint().unwrap();
+    // A backup and a segment that power cuts left, and a free count from a PC.
+    let _cut = s.backup_create().unwrap();
+    drop(s);
+    let mut img = card.image();
+    patch(&mut img, PART_START + 1, 488, &1000u32.to_le_bytes());
+    let card = Card::new(img);
+    let before = card.image();
+    card.faults.read_only.set(true);
+    for seed in 2..5 {
+        let (mut s, rep) = open(&card, 1, seed, false, c, 16).unwrap();
+        assert_eq!((rep.orphans_removed, rep.orphans_kept), (0, 1));
+        assert!(!rep.corrupt && !rep.rebuilt);
+        assert_eq!(s.backup_count(), Ok(0));
+        assert_eq!(all(&mut s).unwrap(), (0..13).collect::<Vec<_>>());
+        while !s.usage_step(4).unwrap() {}
+        assert_eq!(s.append(&[rec(13)]), Err(SdError::Card));
+    }
+    assert!(card.image() == before);
+    // The card works again, with the store open: nothing that failed is taken for done.
+    card.faults.read_only.set(true);
+    let (mut s, _) = open(&card, 1, 5, false, c, 16).unwrap();
+    card.faults.read_only.set(false);
+    s.append(&[rec(13)]).unwrap();
+    let c = s.checkpoint().unwrap();
+    drop(s);
+    assert_eq!(fat_check(&card.image()), FatCheck::default());
+    let (mut s, rep) = open(&card, 1, 6, false, c, 16).unwrap();
+    assert_eq!(rep.orphans_removed, 1);
+    assert_eq!(s.backup_count(), Ok(0));
+    assert_eq!(all(&mut s).unwrap(), (0..14).collect::<Vec<_>>());
+    drop(s);
+    assert_eq!(fat_check(&card.image()), FatCheck::default());
+}
+
+#[test]
 fn missing_listed_segment_is_corrupt() {
     let (card, c) = card_with(40);
     let mut img = card.image();
@@ -496,4 +572,54 @@ fn missing_listed_segment_is_corrupt() {
     remove_file(&mut img, &seg.path);
     let (mut s, _) = open(&Card::new(img), 1, 2, false, c, 16).unwrap();
     assert_eq!(all(&mut s), Err(SdError::Corrupt));
+}
+
+#[test]
+fn a_record_that_arrived_with_an_error_is_known_after_the_next_open() {
+    for arrives in [true, false] {
+        // The slots are there, or are not; the last case starts a segment.
+        for (n, prealloc) in [(5, true), (5, false), (16, true)] {
+            let card = Card::new(fat32_image(40));
+            let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+            s.append(&(0..n).map(rec).collect::<Vec<_>>()).unwrap();
+            if prealloc {
+                drain(&mut s);
+            }
+            s.checkpoint().unwrap();
+            // With the free space known, a failed allocation is not taken for a full card.
+            s.usage().unwrap();
+            assert_eq!(s.is_newest(&rec(n - 1)), Ok(true));
+            assert_eq!(s.is_newest(&rec(n - 2)), Ok(false));
+            let fault = if arrives {
+                &card.faults.lies
+            } else {
+                &card.faults.read_only
+            };
+            fault.set(true);
+            assert_eq!(s.append(&[rec(n)]), Err(SdError::Card));
+            fault.set(false);
+            drop(s);
+            let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+            let there = s.is_newest(&rec(n)).unwrap();
+            assert_eq!(there, arrives && n == 5 && prealloc, "{n} {prealloc}");
+            if !there {
+                s.append(&[rec(n)]).unwrap();
+            }
+            s.checkpoint().unwrap();
+            assert_eq!(all(&mut s).unwrap(), (0..=n).collect::<Vec<_>>());
+        }
+    }
+    let (mut s, _) = open(&Card::new(fat32_image(40)), 1, 1, true, 0, 16).unwrap();
+    assert_eq!(s.is_newest(&rec(0)), Ok(false), "an empty journal");
+}
+
+#[test]
+fn a_probe_asks_the_card_every_time() {
+    let (card, c) = card_with(3);
+    let (s, _) = open(&card, 1, 2, false, c, 16).unwrap();
+    assert!(s.probe().is_ok());
+    card.faults.read_only.set(true);
+    assert!(s.probe().is_ok(), "it can be read");
+    card.faults.dead.set(true);
+    assert!(s.probe().is_err());
 }

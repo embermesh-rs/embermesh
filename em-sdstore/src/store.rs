@@ -22,6 +22,7 @@ use crate::header::{self, HEADER_LEN};
 use crate::keys;
 use crate::manifest::{self, KIND_SEGMENT, MAX_SEGMENTS, Manifest, SegEntry, SnapEntry};
 use crate::record::{LogRecord, RecordKind};
+use crate::walk::Walk;
 
 const MAX_DIRS: usize = 4;
 const MAX_FILES: usize = 8;
@@ -29,6 +30,9 @@ type Vm<D> = VolumeManager<D, FixedTime, MAX_DIRS, MAX_FILES, 1>;
 
 /// Record slots in a full 1 MiB journal segment (block 0 is the plaintext file header).
 pub const SEGMENT_SLOTS: u16 = 2047;
+/// The most blocks of the identity folder or of `BACKUPS`: room for 8192 files, twice the most
+/// journal segments a manifest lists. A longer one is damaged or crafted.
+pub(crate) const FOLDER_BLOCKS_MAX: u32 = 512;
 /// Blocks written per [`SdStore::step`] unit (preallocation, snapshot chunks).
 const UNIT: u32 = 8;
 /// Largest snapshot, in bytes.
@@ -361,18 +365,20 @@ fn chunks_for(len: u32) -> u32 {
 }
 
 /// The filesystem side: the volume manager, handles and free-space tracking.
-struct Io<D: BlockDevice> {
+pub(crate) struct Io<D: BlockDevice> {
     vm: Vm<D>,
     vol: RawVolume,
     root: RawDirectory,
     dir: RawDirectory,
-    geom: Geom,
-    free: Option<u64>,
+    pub(crate) geom: Geom,
+    pub(crate) free: Option<u64>,
     /// The free-cluster count in progress ([`SdStore::usage_step`]): the next FAT block and the
     /// free clusters counted before it. Any allocation or deletion starts it over.
     scan: Option<(u32, u64)>,
     /// First cluster of the identity folder (its growth is charged to `free`).
-    dir_first: u32,
+    pub(crate) dir_first: u32,
+    /// The FAT block where [`Walk::claim`] looks for free clusters first.
+    pub(crate) alloc_at: u32,
 }
 
 impl<D: BlockDevice> Io<D> {
@@ -428,8 +434,10 @@ impl<D: BlockDevice> Io<D> {
         Ok(v)
     }
 
-    /// Writes `data` at `off`, zero-filling any gap. `len` tracks the file length; with
-    /// `persist`, a write that grows the file updates its directory entry at once.
+    /// Writes `data` at `off`, zero-filling any gap. `len` tracks the file length, also when the
+    /// write fails halfway; with `persist`, a write that grows the file updates its directory entry
+    /// at once, also then: a later write inside `len` does not, and without the entry a power cut
+    /// would lose it.
     fn write_at(
         &mut self,
         raw: RawFile,
@@ -443,16 +451,14 @@ impl<D: BlockDevice> Io<D> {
             .and_then(|n| off.checked_add(n))
             .ok_or(SdError::Full)?;
         let before = *len;
-        while *len < off {
-            let n = (off - *len).min(BLOCK as u32) as usize;
-            self.vm.file_seek_from_start(raw, *len).map_err(sd_err)?;
-            self.vm.write(raw, &[0u8; BLOCK][..n]).map_err(sd_err)?;
-            *len += n as u32;
+        let mut r = Ok(());
+        while r.is_ok() && *len < off {
+            let n = (off - *len).min(BLOCK as u32);
+            r = self.write_part(raw, *len, &[0u8; BLOCK][..n as usize], len);
         }
-        self.vm.file_seek_from_start(raw, off).map_err(sd_err)?;
-        self.vm.write(raw, data).map_err(sd_err)?;
-        if end > *len {
-            *len = end;
+        if r.is_ok() {
+            r = self.write_part(raw, off, data, len);
+            debug_assert!(r.is_err() || *len >= end);
         }
         if *len > before {
             self.restart_scan();
@@ -461,11 +467,41 @@ impl<D: BlockDevice> Io<D> {
                     - self.geom.clusters_for(u64::from(before));
                 *f = f.saturating_sub(grown);
             }
-            if persist {
-                self.vm.flush_file(raw).map_err(sd_err)?;
-            }
         }
-        Ok(())
+        let flushed = if *len > before && persist {
+            self.vm.flush_file(raw).map_err(sd_err)
+        } else {
+            Ok(())
+        };
+        // The error of the write counts, whatever came of the flush.
+        if let Err(mut e) = r {
+            // embedded-sdmmc calls every failed allocation a full card. With room left, it was
+            // the card that failed.
+            if e == SdError::Full && self.free.is_some_and(|f| f > 0) {
+                e = SdError::Card;
+            }
+            self.forget_free_after(e);
+            return Err(e);
+        }
+        flushed
+    }
+
+    /// Writes `data` at `at` and moves `len` to where the write came, also when it fails.
+    fn write_part(&self, raw: RawFile, at: u32, data: &[u8], len: &mut u32) -> Result<(), SdError> {
+        self.vm.file_seek_from_start(raw, at).map_err(sd_err)?;
+        let r = self.vm.write(raw, data).map_err(sd_err);
+        *len = (*len).max(self.vm.file_offset(raw).map_err(sd_err)?);
+        r
+    }
+
+    /// After a failed write that may have taken a cluster nothing tells of, the free space is not
+    /// known any more. A full card takes none, so there the count stays: it is needed right then, and
+    /// to count again reads the whole FAT.
+    fn forget_free_after(&mut self, e: SdError) {
+        if e != SdError::Full {
+            self.free = None;
+            self.scan = None;
+        }
     }
 
     /// The first cluster of the entry `name` in `parent` (0 if it has none).
@@ -480,6 +516,36 @@ impl<D: BlockDevice> Io<D> {
             .map_err(|_| SdError::Card)
     }
 
+    /// The bytes of the open file `raw` (the entry `name` in the folder) that have clusters: its
+    /// size, or less if the card is damaged and the cluster chain ends early. A write past them
+    /// allocates, whatever the size in the directory says. Also whether the chain ends within the
+    /// clusters of the largest segment: if not, it is a loop or leads into something else, and
+    /// nothing may be written to it.
+    fn backed_len(&self, raw: RawFile, name: &[u8]) -> Result<(u32, bool), SdError> {
+        let len = self.len(raw)?;
+        let g = self.geom;
+        let first = self.first_cluster(self.dir, name)?;
+        let max = (u32::from(SEGMENT_SLOTS) + 1).div_ceil(g.blocks_per_cluster);
+        let clusters = self
+            .vm
+            .device(|d| fat::chain_len(d, &g, first, max))
+            .map_err(|_| SdError::Card)?;
+        let backed = u64::from(clusters.unwrap_or(max)) * g.cluster_bytes();
+        let backed = u32::try_from(backed).map_or(len, |b| b.min(len));
+        Ok((backed, clusters.is_some()))
+    }
+
+    /// The clusters of the directory that starts at `first`. One with more than
+    /// [`FOLDER_BLOCKS_MAX`] blocks, looped or not, is [`SdError::Fs`].
+    fn dir_len(&self, first: u32) -> Result<u32, SdError> {
+        let g = self.geom;
+        let max = FOLDER_BLOCKS_MAX.div_ceil(g.blocks_per_cluster);
+        self.vm
+            .device(|d| fat::chain_len(d, &g, first, max))
+            .map_err(|_| SdError::Card)?
+            .ok_or(SdError::Fs)
+    }
+
     /// Runs `f`, which may add an entry to the directory starting at `dir_first`, and charges
     /// any clusters the directory grew by to the free count.
     fn tracking_dir<T>(
@@ -491,15 +557,20 @@ impl<D: BlockDevice> Io<D> {
             self.restart_scan();
             return f(self);
         }
-        let g = self.geom;
-        let len = |io: &Self| {
-            io.vm
-                .device(|d| fat::chain_len(d, &g, dir_first))
-                .map_err(|_| SdError::Card)
-        };
-        let before = len(self)?;
+        let before = self.dir_len(dir_first)?;
         let r = f(self);
-        let after = len(self)?;
+        let after = match self.dir_len(dir_first) {
+            Ok(n) => n,
+            // It has just grown past the most: `f` did its work, only its cost is not known.
+            Err(SdError::Fs) => {
+                self.forget_free_after(SdError::Fs);
+                return r;
+            }
+            Err(e) => {
+                self.forget_free_after(e);
+                return Err(e);
+            }
+        };
         if let Some(free) = self.free.as_mut() {
             *free = free.saturating_sub(u64::from(after.saturating_sub(before)));
         }
@@ -531,6 +602,20 @@ impl<D: BlockDevice> Io<D> {
         }
     }
 
+    /// [`delete`](Self::delete) for a file that may stay until the next open: `false` when the card
+    /// failed. A card that is gone fails again at the next read.
+    fn delete_if_writable(&mut self, dir: RawDirectory, name: &[u8]) -> Result<bool, SdError> {
+        match self.delete(dir, name) {
+            Ok(()) => Ok(true),
+            Err(SdError::Card) => {
+                // embedded-sdmmc still has the block as it was to be written. This empties its cache.
+                self.vm.device(|_| ());
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Deletes the closed file whose directory entry has exactly the 8.3 name `sfn` (as listed:
     /// any bytes, never turned into text and back) and frees its clusters. A missing entry is
     /// [`SdError::Fs`].
@@ -558,6 +643,28 @@ impl<D: BlockDevice> Io<D> {
             *f += u64::from(freed);
         }
         Ok(())
+    }
+
+    /// Runs one bounded step (see [`Walk`]) and charges the clusters it took or freed to the free
+    /// count, also when it fails after that. The access to the device empties the block cache of
+    /// embedded-sdmmc, so nothing there is out of date afterwards.
+    pub(crate) fn walk<T>(
+        &mut self,
+        f: impl FnOnce(&mut Walk<'_, D>) -> Result<T, SdError>,
+    ) -> Result<T, SdError> {
+        let g = self.geom;
+        let (r, taken, freed) = self.vm.device(|d| {
+            let mut w = Walk::new(d, g);
+            let r = f(&mut w);
+            (r, w.taken, w.freed)
+        });
+        if taken != 0 || freed != 0 {
+            self.restart_scan();
+            if let Some(f) = self.free.as_mut() {
+                *f = f.saturating_sub(u64::from(taken)) + u64::from(freed);
+            }
+        }
+        r
     }
 
     /// The FAT changed while the free count is not known yet: count again from the start.
@@ -689,9 +796,9 @@ impl SnapCursor {
 /// Created by [`SdStore::open`]. Card errors leave it in an unknown state: drop it (or
 /// [`close`](SdStore::close) it), re-probe the card and open again.
 pub struct SdStore<D: BlockDevice, R: CryptoRng> {
-    io: Io<D>,
-    rng: R,
-    dek: Key,
+    pub(crate) io: Io<D>,
+    pub(crate) rng: R,
+    pub(crate) dek: Key,
     man_key: Key,
     card_id: [u8; 16],
     /// This identity's folder name in `EMBER/` (8 hex digits).
@@ -761,7 +868,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             Err(GeomError::Device(_)) => return Err(OpenError::Card),
             Err(GeomError::NotFat) => return Err(OpenError::NotFat),
         };
-        fat::invalidate_fsinfo_count(&dev, &geom).map_err(|_| OpenError::Card)?;
+        let alloc_at = fat::invalidate_fsinfo_count(&dev, &geom).map_err(|_| OpenError::Card)?;
         let vm: Vm<D> = VolumeManager::new_with_limits(dev, FixedTime, 5000);
         let vol = vm.open_raw_volume(VolumeIdx(0)).map_err(|e| match e {
             embedded_sdmmc::Error::DeviceError(_) => OpenError::Card,
@@ -822,8 +929,12 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             free: None,
             scan: None,
             dir_first: 0,
+            alloc_at,
         };
         io.dir_first = io.first_cluster(ember, &did).map_err(open_err)?;
+        // Before anything walks through the folder: embedded-sdmmc follows a looped chain for as
+        // many clusters as the volume has.
+        io.dir_len(io.dir_first).map_err(open_err)?;
         if create && !has_readme {
             io.write_file(ember, b"README.TXT", README)
                 .map_err(open_err)?;
@@ -866,7 +977,8 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
                 let mut has_data = false;
                 io.vm
                     .iterate_dir(io.dir, |e| {
-                        if e.name.extension() == b"EMB" || e.name.base_name().starts_with(b"MANIF")
+                        if [&b"EMB"[..], b"AP0", b"AP1"].contains(&e.name.extension())
+                            || e.name.base_name().starts_with(b"MANIF")
                         {
                             has_data = true;
                         }
@@ -996,12 +1108,15 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             }
             Err(e) => return Err(e),
         };
+        let (len, sound) = self.io.backed_len(raw, &emb_name(last.file_id))?;
         let mut seg = SegFile {
             raw,
             seg_no: last.seg_no,
             file_id: last.file_id,
             key: keys::file_key(&self.dek, last.file_id, last.seg_no),
-            len: self.io.len(raw)?,
+            // Not the size alone: on a damaged card a slot past the chain's end counts as growth,
+            // so the free count sees the cluster it takes.
+            len,
             append: last.committed,
             msgs: last.msgs,
         };
@@ -1028,6 +1143,16 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
                 }
                 seg.append += 1;
             }
+        }
+        if !sound {
+            // What is there stays listed and readable, but in a loop a new record would overwrite
+            // an older one: the next record starts a new segment.
+            report.corrupt = true;
+            if let Some(l) = self.man.segs.last_mut() {
+                l.committed = seg.append;
+                l.msgs = seg.msgs;
+            }
+            return self.io.close(raw);
         }
         self.open = Some(seg);
         Ok(())
@@ -1225,7 +1350,8 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     /// Handles files no manifest lists. With `delete`, removes the ones never written past
     /// their header and the authentic ones the manifest supersedes (older segments, older
     /// snapshot generations). Authentic newer ones, and ones holding data that does not
-    /// authenticate, are kept.
+    /// authenticate, are kept; so is one the card does not let go, for the next open: a card that
+    /// takes no writes can still be read.
     fn scan_orphans(&mut self, delete: bool) -> Result<(u16, u16), SdError> {
         let mut removed = 0u16;
         let mut kept = 0u16;
@@ -1257,8 +1383,9 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
                         .is_some_and(|e| generation < e.generation)
                 }
             };
-            if delete && superseded {
-                self.io.delete(self.io.dir, &emb_name(id))?;
+            let gone =
+                delete && superseded && self.io.delete_if_writable(self.io.dir, &emb_name(id))?;
+            if gone {
                 removed = removed.saturating_add(1);
             } else {
                 kept = kept.saturating_add(1);
@@ -1292,7 +1419,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         Ok(())
     }
 
-    fn writable(&self) -> Result<(), SdError> {
+    pub(crate) fn writable(&self) -> Result<(), SdError> {
         if self.held {
             Err(SdError::RollbackPending)
         } else {
@@ -1423,6 +1550,18 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the next record goes into a slot the open segment's file already has, with a
+    /// cluster behind it (a file whose chain is shorter than its size, on a damaged card, counts
+    /// only as long as the chain was when the store opened it). Such an
+    /// [`append`](Self::append) of one record writes one data block and nothing else: no cluster
+    /// is allocated and neither the FAT nor a directory changes, so it may run between the steps
+    /// of a free-space count ([`usage_step`](Self::usage_step)), which goes on and stays right.
+    pub fn append_in_place(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| {
+            o.append < self.cfg.segment_slots && (u32::from(o.append) + 2) * BLOCK as u32 <= o.len
+        })
     }
 
     /// Copies the open segment's append point and message count into its entry in `m` (the
@@ -1672,6 +1811,34 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         Ok(cur.read())
     }
 
+    /// Whether `r` is the newest record of the journal. After a failed [`append`](Self::append) and
+    /// a new open this tells whether the record is on the card all the same: a write can arrive and
+    /// still report an error, and the open recovers such a record. Reads up to 8 slots.
+    pub fn is_newest(&mut self, r: &LogRecord) -> Result<bool, SdError> {
+        let mut found = false;
+        let mut cur = self.newest_begin(1);
+        match self.newest_step(&mut cur, &mut |n| found = n == r) {
+            // What cannot be read is not taken for this record.
+            Ok(_) | Err(SdError::Corrupt) => Ok(found),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the card still answers: reads one block, always from the card. One that was taken out
+    /// and put back does not answer until it is initialised again.
+    ///
+    /// # Errors
+    ///
+    /// The card's own error: a card that is still busy with a write is not one that is gone.
+    pub fn probe(&self) -> Result<(), D::Error> {
+        self.io.vm.device(|d| {
+            d.read(
+                &mut [embedded_sdmmc::Block::new()],
+                embedded_sdmmc::BlockIdx(0),
+            )
+        })
+    }
+
     /// Starts a walk over up to `max` journal records, newest first, as committed (plus the
     /// records appended since) now. Step it with [`newest_step`](Self::newest_step); do not
     /// delete segments (no [`prune`](Self::prune), no segment roll) until it is done.
@@ -1846,8 +2013,9 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     /// One bounded part of the free-space count [`usage`](Self::usage) needs: reads up to
     /// `max_blocks` FAT blocks and returns whether the count is complete. Call it until it
     /// returns `true` before `usage` on a large card (a 32 GB card has about 8000 FAT blocks,
-    /// which `usage` would otherwise read in one call). A write or deletion in between starts
-    /// the count over, so do none until it is complete.
+    /// which `usage` would otherwise read in one call). A write that may allocate, a manifest
+    /// commit or a deletion in between starts the count over, so do none until it is complete;
+    /// only appends in place ([`append_in_place`](Self::append_in_place)) leave it alone.
     pub fn usage_step(&mut self, max_blocks: u32) -> Result<bool, SdError> {
         if self.io.free.is_some() {
             return Ok(true);
@@ -2226,13 +2394,20 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             Err(e) => return Err(sd_err(e)),
         };
         let mut used = [false; 100];
-        let r = self.io.vm.iterate_dir(dir, |e| {
-            if let Some(n) = backup_number(e.name.base_name(), e.name.extension()) {
-                used[usize::from(n)] = true;
-            }
-            ControlFlow::Continue(())
+        // The length first: embedded-sdmmc would follow a loop for a long time.
+        let first = self.io.first_cluster(root, b"BACKUPS");
+        let r = first.and_then(|c| self.io.dir_len(c)).and_then(|_| {
+            self.io
+                .vm
+                .iterate_dir(dir, |e| {
+                    if let Some(n) = backup_number(e.name.base_name(), e.name.extension()) {
+                        used[usize::from(n)] = true;
+                    }
+                    ControlFlow::Continue(())
+                })
+                .map_err(sd_err)
         });
-        let pick = r.map_err(sd_err).and_then(|()| {
+        let pick = r.and_then(|()| {
             let max = (1..100).rev().find(|&i| used[i]).unwrap_or(0);
             if max < 99 {
                 Ok((max + 1) as u8)
@@ -2244,9 +2419,8 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             }
         });
         let opened = pick.and_then(|n| {
-            let first = self.io.first_cluster(root, b"BACKUPS")?;
             self.io
-                .tracking_dir(first, |io| {
+                .tracking_dir(first?, |io| {
                     io.open(dir, &backup_name(n), Mode::ReadWriteCreate)
                 })
                 .map(|raw| (n, raw))
@@ -2288,7 +2462,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
 
     /// Counts the backups on the card (`BACKUPS/BACKUPnn.AGE` at the root; 0 without the
     /// folder). A zero-length backup file (one whose writing was cut by a power loss before
-    /// its directory entry was updated) is deleted and not counted.
+    /// its directory entry was updated) is deleted, if the card takes writes, and not counted.
     pub fn backup_count(&mut self) -> Result<u16, SdError> {
         let root = self.io.root;
         let dir = match self.io.vm.open_dir(root, "BACKUPS") {
@@ -2317,7 +2491,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         let r = r.and_then(|()| {
             empty
                 .iter()
-                .try_for_each(|&n| self.io.delete(dir, &backup_name(n)))
+                .try_for_each(|&n| self.io.delete_if_writable(dir, &backup_name(n)).map(drop))
         });
         let d = self.io.vm.close_dir(dir).map_err(sd_err);
         r.and(d)?;

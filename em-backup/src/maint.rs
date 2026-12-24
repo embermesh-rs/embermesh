@@ -186,6 +186,8 @@ mod tests {
             "seeed-wio-tracker-l1",
             "rak-wismesh-tag",
             "elecrow-thinknode-m3",
+            "elecrow-thinknode-m1",
+            "lilygo-techo-lite",
         ] {
             let c = check(&good(b), b, Some(SERIAL)).unwrap();
             assert_eq!(
@@ -196,6 +198,7 @@ mod tests {
                         | "lilygo-techo"
                         | "seeed-sensecap-solar"
                         | "seeed-wio-tracker-l1"
+                        | "elecrow-thinknode-m1"
                 )
             );
             assert_eq!(c.files.len(), 2 + usize::from(c.has_ext));

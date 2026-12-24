@@ -11,6 +11,7 @@
 //! - [`drive`]: `INFO_UF2.TXT`, `CURRENT.UF2` to `app.bin`, and what an app is.
 //! - [`maint`]: the INFO reply of the maint tool image, checked against a board's layout.
 //! - [`otafix`]: whether an OTAFIX bootloader update may go ahead, and whether it took.
+//! - [`gdfu`]: the same for the GDFU bootloader, which updates over the LoRa radio.
 //! - [`tar`] and [`archive`]: the ustar container and the backup inside it.
 //! - [`envelope`]: the 48-byte header of an encrypted backup file.
 
@@ -25,6 +26,7 @@ pub mod archive;
 pub mod drive;
 pub mod envelope;
 mod error;
+pub mod gdfu;
 pub mod layout;
 pub mod maint;
 pub mod manifest;

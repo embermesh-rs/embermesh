@@ -20,6 +20,7 @@ use em_backup::drive::{
     classify_app, parse_boot_info,
 };
 use em_backup::envelope::{EnvelopeParams, HEADER_LEN, envelope_header, envelope_parse};
+use em_backup::gdfu::{gdfu_after_check, gdfu_check};
 use em_backup::layout::Space;
 use em_backup::manifest::board_text as make_board_text;
 use em_backup::otafix::{Pinned, otafix_after_check, otafix_check};
@@ -112,6 +113,8 @@ export interface BoardPage {
   hints: BootloaderHints | null;
   /** The OTAFIX update passed on the bench on this board. */
   otafixTested: boolean;
+  /** The GDFU install passed on the bench on this board. */
+  gdfuTested: boolean;
 }
 
 export interface BoardInfo {
@@ -214,6 +217,16 @@ export interface OtafixPlan {
   appBase: number;
 }
 
+export interface GdfuPlan {
+  from: string;
+  to: string;
+  appBase: number;
+  /** The installed bootloader is not GDFU. */
+  switching: boolean;
+  /** The same version is installed again (to change the radio band). */
+  reinstall: boolean;
+}
+
 export type MaintCmd = 1 | 2 | 3 | 4 | 5;
 export type MaintRegion = 1 | 2 | 3;
 export interface MaintChecked {
@@ -283,6 +296,8 @@ pub const BOARD_STATUS: &[(&str, &str)] = &[
     ("station-g2", "untested"),
     ("lilygo-tbeam-supreme", "untested"),
     ("elecrow-thinknode-m3", "untested"),
+    ("elecrow-thinknode-m1", "untested"),
+    ("lilygo-techo-lite", "untested"),
 ];
 
 /// How a board's USB port reaches its chip, and what else the flasher may check about it.
@@ -394,6 +409,7 @@ fn board_page_value(p: &BoardPage) -> Object {
             .map_or(JsValue::NULL, |h| bootloader_hints(&h).into()),
     );
     set(&o, "otafixTested", p.otafix_tested);
+    set(&o, "gdfuTested", p.gdfu_tested);
     o
 }
 
@@ -905,7 +921,7 @@ fn pinned_from_json(text: &str) -> Out<Pinned> {
             let a = r
                 .dyn_ref::<js_sys::Array>()
                 .ok_or_else(|| WebError::input("replacesBoardIds must be an array"))?;
-            // Bounded before it is copied; `otafix_check` refuses a list that is too long.
+            // Bounded before it is copied; the checks refuse a list that is too long.
             a.iter()
                 .take(64)
                 .map(|e| {
@@ -949,6 +965,40 @@ pub fn otafix_after_check_js(infoText: &str, pinnedJson: &str) -> Out<()> {
     let info = parse_boot_info(infoText)?;
     let pinned = pinned_from_json(pinnedJson)?;
     Ok(otafix_after_check(&info, &pinned)?)
+}
+
+/// Decides whether the pinned GDFU bootloader (`pinnedJson`: the manifest's `bootloader`
+/// object) may be installed on `board` over the one `infoText` (`INFO_UF2.TXT`) describes.
+/// `reinstall` allows the installed version again, to change the radio band. Throws
+/// `E_GDFU_INPUT`, `E_GDFU_BOARD`, `E_GDFU_SD`, `E_GDFU_NOT_NEWER`, `E_GDFU_VERSION`, or
+/// `E_BOOT_INFO` / `E_LAYOUT`.
+#[wasm_bindgen(js_name = gdfuCheck, unchecked_return_type = "GdfuPlan")]
+pub fn gdfu_check_js(
+    board: &str,
+    infoText: &str,
+    pinnedJson: &str,
+    reinstall: bool,
+) -> Out<JsValue> {
+    let layout = canonical_layout(board)?;
+    let info = parse_boot_info(infoText)?;
+    let pinned = pinned_from_json(pinnedJson)?;
+    let plan = gdfu_check(layout.board, &info, &pinned, reinstall)?;
+    let o = obj();
+    set(&o, "from", plan.from.as_str());
+    set(&o, "to", plan.to.as_str());
+    set(&o, "appBase", plan.app_base);
+    set(&o, "switching", plan.switching);
+    set(&o, "reinstall", plan.reinstall);
+    Ok(o.into())
+}
+
+/// Checks the `INFO_UF2.TXT` read after a GDFU install: it must show the pinned version and
+/// Board-ID, else `E_GDFU_NOT_APPLIED`.
+#[wasm_bindgen(js_name = gdfuAfterCheck)]
+pub fn gdfu_after_check_js(infoText: &str, pinnedJson: &str) -> Out<()> {
+    let info = parse_boot_info(infoText)?;
+    let pinned = pinned_from_json(pinnedJson)?;
+    Ok(gdfu_after_check(&info, &pinned)?)
 }
 
 /// What an `app.bin` is. Without the tool images to compare against, only `"blank"` (erased) and

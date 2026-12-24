@@ -8,6 +8,11 @@
 //! 22 snr_x4 i8                                 23 delivery u8 (0 none .. 4 failed)
 //! 24 sender_len u8   25 sender[32]   57 text_len u8   58 text[160]   218.. zero
 //! ```
+//!
+//! The bytes of `sender` after `sender_len` are zero, with one exception: in an outgoing message
+//! that an app on the card proposed, the last one (offset 56) is 1. This is not a flag bit because
+//! a reader that does not know a flag refuses the whole record, while every reader skips these
+//! bytes.
 
 use core::fmt;
 
@@ -32,6 +37,8 @@ const OFF_SENDER: usize = 25;
 const OFF_TEXT_LEN: usize = 57;
 const OFF_TEXT: usize = 58;
 const END: usize = OFF_TEXT + TEXT_MAX;
+/// The last byte of `sender` in an outgoing message that an app on the card proposed.
+const BY_CARD_APP: u8 = 1;
 
 /// What a record says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +191,29 @@ impl LogRecord {
         self.sender = [0; SENDER_MAX];
         self.sender[..s.len()].copy_from_slice(s);
         self.sender_len = s.len() as u8;
+        Ok(())
+    }
+
+    /// Whether an app on the card proposed this message ([`mark_by_card_app`](Self::mark_by_card_app)).
+    pub fn by_card_app(&self) -> bool {
+        self.kind == RecordKind::Msg
+            && self.outgoing
+            && usize::from(self.sender_len) < SENDER_MAX
+            && self.sender[SENDER_MAX - 1] == BY_CARD_APP
+    }
+
+    /// Marks an outgoing message as proposed by an app on the card. Firmware that does not know
+    /// the mark reads the record as if it were not there, and backups do not show it.
+    /// [`set_sender`](Self::set_sender) removes the mark.
+    ///
+    /// # Errors
+    ///
+    /// [`TooLong`] when the sender name leaves no room for the mark (an own message has none).
+    pub fn mark_by_card_app(&mut self) -> Result<(), TooLong> {
+        if usize::from(self.sender_len) >= SENDER_MAX {
+            return Err(TooLong);
+        }
+        self.sender[SENDER_MAX - 1] = BY_CARD_APP;
         Ok(())
     }
 
@@ -390,6 +420,41 @@ mod tests {
         let mut r = LogRecord::new(RecordKind::Msg, Conv::Channel(1), 1, 1);
         r.via_app = true;
         assert_eq!(r.to_bytes()[1], 0b100);
+    }
+
+    #[test]
+    fn the_card_app_mark_is_one_byte_that_no_other_field_shows() {
+        let mut r = sample();
+        let plain = r.to_bytes();
+        assert!(!r.by_card_app());
+        assert!(plain[30..57].iter().all(|&x| x == 0), "no mark, no byte");
+        r.mark_by_card_app().unwrap();
+        let b = r.to_bytes();
+        let changed: alloc::vec::Vec<_> = (0..RECORD_LEN).filter(|&i| b[i] != plain[i]).collect();
+        assert_eq!((changed.as_slice(), b[56]), (&[56][..], 1));
+        let back = LogRecord::from_bytes(&b).unwrap();
+        assert!(back.by_card_app());
+        assert_eq!((back.sender(), back.text()), (r.sender(), r.text()));
+        // Only an outgoing message can have it.
+        r.outgoing = false;
+        assert!(!r.by_card_app());
+        r.outgoing = true;
+        r.kind = RecordKind::Delivery;
+        assert!(!r.by_card_app());
+    }
+
+    #[test]
+    fn a_full_sender_name_is_never_taken_for_the_card_app_mark() {
+        let mut r = sample();
+        r.set_sender(&[1; SENDER_MAX]).unwrap();
+        assert!(!r.by_card_app());
+        assert_eq!(r.mark_by_card_app(), Err(TooLong));
+        assert_eq!(r.sender(), [1; SENDER_MAX]);
+        r.set_sender(&[b'a'; SENDER_MAX - 1]).unwrap();
+        r.mark_by_card_app().unwrap();
+        assert!(r.by_card_app());
+        r.set_sender(b"Al").unwrap();
+        assert!(!r.by_card_app(), "set_sender clears it");
     }
 
     #[test]

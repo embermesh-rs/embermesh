@@ -175,6 +175,13 @@ pub enum Board {
     /// Elecrow ThinkNode M3 (nRF52840, LR1110 radio, NMEA GNSS, no screen; S140 6.1.1, app at
     /// 0x26000). Released, marked untested. Its stock bootloader's Board-ID is not known.
     ElecrowThinkNodeM3,
+    /// Elecrow ThinkNode M1 (nRF52840, SX1262, 200x200 e-paper, GPS, buzzer, 2 MB QSPI flash;
+    /// S140 6.1.1, app at 0x26000). Released, marked untested. Its stock bootloader's Board-ID is
+    /// not known.
+    ElecrowThinkNodeM1,
+    /// LilyGo T-Echo Lite (nRF52840, SX1262, 192x176 e-paper, optional GPS module; S140 6.1.1,
+    /// app at 0x26000). Released, marked untested. Not the T-Echo: other pins, another screen.
+    LilygoTechoLite,
 }
 
 impl Board {
@@ -191,7 +198,7 @@ impl Board {
     }
 
     /// Every board, in table order.
-    pub const ALL: [Board; 23] = [
+    pub const ALL: [Board; 25] = [
         Board::Xiao,
         Board::HeltecT1,
         Board::Rak3401,
@@ -215,6 +222,8 @@ impl Board {
         Board::StationG2,
         Board::LilygoTbeamSupreme,
         Board::ElecrowThinkNodeM3,
+        Board::ElecrowThinkNodeM1,
+        Board::LilygoTechoLite,
     ];
 
     /// Canonical command-line name.
@@ -243,6 +252,8 @@ impl Board {
             Board::StationG2 => "station-g2",
             Board::LilygoTbeamSupreme => "lilygo-tbeam-supreme",
             Board::ElecrowThinkNodeM3 => "elecrow-thinknode-m3",
+            Board::ElecrowThinkNodeM1 => "elecrow-thinknode-m1",
+            Board::LilygoTechoLite => "lilygo-techo-lite",
         }
     }
 
@@ -270,7 +281,9 @@ impl Board {
             | Board::RakWismeshTag
             | Board::StationG2
             | Board::LilygoTbeamSupreme
-            | Board::ElecrowThinkNodeM3 => BoardStatus::Untested,
+            | Board::ElecrowThinkNodeM3
+            | Board::ElecrowThinkNodeM1
+            | Board::LilygoTechoLite => BoardStatus::Untested,
             Board::Xiao54Lr2021 => BoardStatus::Unreleased,
         }
     }
@@ -301,6 +314,8 @@ impl Board {
             Board::StationG2 => "B&Q Station G2",
             Board::LilygoTbeamSupreme => "LilyGo T-Beam Supreme",
             Board::ElecrowThinkNodeM3 => "Elecrow ThinkNode M3",
+            Board::ElecrowThinkNodeM1 => "Elecrow ThinkNode M1",
+            Board::LilygoTechoLite => "LilyGo T-Echo Lite",
         }
     }
 
@@ -316,6 +331,8 @@ impl Board {
             | Board::HeltecT114
             | Board::RakWismeshTag
             | Board::ElecrowThinkNodeM3
+            | Board::ElecrowThinkNodeM1
+            | Board::LilygoTechoLite
             | Board::Techo => Some(0x00B6),
             // s140 7.3.0
             Board::Xiao
@@ -363,6 +380,8 @@ impl Board {
             Board::StationG2 => "g2",
             Board::LilygoTbeamSupreme => "tbeams3",
             Board::ElecrowThinkNodeM3 => "m3",
+            Board::ElecrowThinkNodeM1 => "m1",
+            Board::LilygoTechoLite => "techo-lite",
         }
     }
 
@@ -551,6 +570,9 @@ pub enum Feature {
     Display,
     /// SSD1681 e-paper in place of the TFT; implies `display` in `fw-nrf`.
     Epd,
+    /// The 192x176 e-paper of the T-Echo Lite instead of the 200x200 one; implies `epd` in
+    /// `fw-nrf`.
+    Epd192x176,
     /// GPS receiver.
     Gps,
     /// On-target P-256 known-answer test.
@@ -589,6 +611,9 @@ pub enum Feature {
     /// upload page's `ota`, but not the rebooting OTA hotspot `ota-ap`; the T-Deck companion
     /// only).
     HandheldOta,
+    /// Lua apps from the microSD card (`fw-esp` `lua-apps`; the T-Deck companion only). Without
+    /// the console that opens built-in test apps, which is `lua-bench`: never in this table.
+    LuaApps,
     /// Automatic light sleep between events (`fw-esp` `light-sleep`; the ESP32-S3 repeater, room
     /// server and sensor images), gated at run time by the stored `powersaving` setting.
     LightSleep,
@@ -611,6 +636,7 @@ impl Feature {
             Feature::Qspi => "qspi",
             Feature::Display => "display",
             Feature::Epd => "epd",
+            Feature::Epd192x176 => "epd-192x176",
             Feature::Gps => "gps",
             Feature::P256Selftest => "p256-selftest",
             Feature::Wifi => "wifi",
@@ -624,6 +650,7 @@ impl Feature {
             Feature::TdeckUi => "tdeck-ui",
             Feature::UiStress => "ui-stress",
             Feature::HandheldOta => "handheld-hotspot",
+            Feature::LuaApps => "lua-apps",
             Feature::LightSleep => "light-sleep",
             Feature::PaFan => "pa-fan",
             Feature::ExternalPa => "external-pa",
@@ -746,6 +773,11 @@ const ESP_BASE: u32 = 0x10000;
 /// bytes keyed against 1,279,680 before (+352), the RAK3112's 1,280,128 against 1,279,760 (+368).
 /// Raised from 1,251 to 1,253 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `rak3112_companion` 1,282,192 bytes keyed.
+/// Raised from 1,253 to 1,254 KiB for the second TCP socket that lets an app's new connection
+/// replace a quiet one from its address: `rak3112_companion` 1,283,408 bytes keyed
+/// against 1,282,192.
+/// Raised from 1,254 to 1,255 KiB for the smoltcp patch that sends a TCP reset when the
+/// neighbor is unknown: `rak3112_companion` 1,284,480 bytes keyed against 1,283,936.
 /// Raised from 1253 to 1257 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
 /// forwards and the radio settings retry: `rak3112_companion` 1,286,800 bytes keyed.
 const ESP_COMPANION_TARGET: u32 = 1257;
@@ -763,6 +795,8 @@ const ESP_COMPANION_TARGET: u32 = 1257;
 /// 1,249,296 bytes keyed against 1,249,232 before (+64).
 /// Raised from 1,221 to 1,222 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v3_companion` 1,251,136 bytes keyed.
+/// Raised from 1,222 to 1,223 KiB for telling a companion app from the one it replaced
+/// (sync state and contact dump): `heltec_v3_companion` 1,251,520 bytes keyed.
 /// Raised from 1222 to 1227 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
 /// forwards and the radio settings retry: `heltec_v3_companion` 1,256,272 bytes keyed.
 const HELTEC_V3_COMPANION_TARGET: u32 = 1227;
@@ -776,6 +810,9 @@ const HELTEC_V3_COMPANION_TARGET: u32 = 1227;
 /// DTR: 1,243,392 bytes keyed against 1,242,992 before (+400).
 /// Raised from 1,215 to 1,216 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v4_companion` 1,245,072 bytes keyed.
+/// Raised from 1,216 to 1,217 KiB for telling a companion app from the one it replaced (which left
+/// it exactly at 1,216) and the smoltcp patch that sends a lost segment again at once:
+/// `heltec_v4_companion` 1,245,232 bytes keyed.
 /// Raised from 1216 to 1221 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
 /// forwards and the radio settings retry: `heltec_v4_companion` 1,250,000 bytes keyed.
 const HELTEC_V4_COMPANION_TARGET: u32 = 1221;
@@ -794,6 +831,11 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1221;
 /// DTR: 1,286,160 bytes keyed against 1,285,728 before (+432).
 /// Raised from 1,257 to 1,258 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `heltec_v4r8_companion` 1,287,744 bytes keyed.
+/// Raised from 1,258 to 1,259 KiB for the second TCP socket that lets an app's new connection
+/// replace a quiet one from its address: `heltec_v4r8_companion` 1,288,912 bytes keyed
+/// against 1,287,744.
+/// Raised from 1,259 to 1,260 KiB for telling a companion app from the one it replaced
+/// (sync state and contact dump): `heltec_v4r8_companion` 1,289,440 bytes keyed.
 /// Raised from 1258 to 1262 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
 /// forwards and the radio settings retry: `heltec_v4r8_companion` 1,292,384 bytes keyed.
 /// Raised from 1262 to 1263 KiB for the merge with the contact dump and typed-command changes above:
@@ -1210,10 +1252,22 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 890;
 /// Raised from 2110 to 2113 KiB for the read cache under littlefs and the one-mount scans of a save
 /// (`em-app/lfs-cache`), which cut the main thread's stall from about 0.45 s to 0.1 s:
 /// 2,153,888 bytes keyed against 2,150,240 before (+3,648).
+/// Raised from 2113 to 2115 KiB for the pacing of the background card work (+1104) and the journal
+/// writes during the free-space count (+208): 2,151,552 bytes keyed against 2,150,240 before.
+/// Raised from 2115 to 2496 KiB for the apps from the card (`lua-apps`): the Lua interpreter with its
+/// libraries, the runtime around it, reading, approving and running apps, their saved data, and the
+/// UI's pages for them, with the page that asks before a message is sent: 2,554,400 bytes keyed against
+/// 2,164,800 before, built at the same path (+389,600). The rest of the last KiB is for the spread
+/// between checkout paths.
+/// Raised from 2496 to 2499 KiB for the longer pauses after failed card writes, the "Card not
+/// writable" page and the card probe: 2,556,752 bytes keyed against 2,554,400 before (+2,352).
+/// Raised from 2499 to 2509 KiB for the read-only list of the card's folders (the stepped listing,
+/// its way through the bridge and the UI's Files page): 2,567,712 bytes keyed against 2,558,304
+/// before, built at the same path (+9,408). The rest is for the spread between checkout paths.
 /// Raised from 2113 to 2117 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
 /// forwards and the radio settings retry: `lilygo_tdeck_companion` 2,166,688 bytes keyed. 2116 KiB
 /// would leave 96 bytes.
-const ESP_TDECK_TARGET: u32 = 2117;
+const ESP_TDECK_TARGET: u32 = 2509;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration
@@ -1231,6 +1285,11 @@ const ESP_TDECK_TARGET: u32 = 2117;
 /// DTR: 1,293,488 bytes keyed against 1,293,024 before (+464).
 /// Raised from 1,264 to 1,265 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_companion` 1,295,232 bytes keyed.
+/// Raised from 1,265 to 1,267 KiB for the second TCP socket that lets an app's new connection
+/// replace a quiet one from its address: `lilygo_tbeam_1w_companion` 1,296,656 bytes keyed
+/// against 1,295,232.
+/// Raised from 1,267 to 1,268 KiB for the smoltcp patch that sends a TCP reset when the
+/// neighbor is unknown: `lilygo_tbeam_1w_companion` 1,297,728 bytes keyed, 320 over the target.
 /// Raised from 1265 to 1270 KiB for ZephCore 1.19.1's listen-before-talk rework, the limits on
 /// forwards and the radio settings retry: `lilygo_tbeam_1w_companion` 1,300,032 bytes keyed.
 const TBEAM_1W_COMPANION_TARGET: u32 = 1270;
@@ -1340,10 +1399,10 @@ const TBEAM_SUPREME_TARGET: u32 = TBEAM_1W_TARGET;
 const TBEAM_SUPREME_OBSERVER_TARGET: u32 = HELTEC_V3_OBSERVER_TARGET;
 
 use Board::{
-    ElecrowThinkNodeM3, HeltecT1, HeltecT096, HeltecT114, HeltecV3, HeltecV4, HeltecV4R8,
-    LilygoTbeam1w, LilygoTbeamSupreme, LilygoTdeck, Rak3112, Rak3401, Rak4631, RakWismeshTag,
-    SeeedSensecapSolar, SeeedT1000e, SeeedWioTrackerL1, StationG2, Techo, Xiao, Xiao54,
-    Xiao54Lr2021, XiaoEsp32s3,
+    ElecrowThinkNodeM1, ElecrowThinkNodeM3, HeltecT1, HeltecT096, HeltecT114, HeltecV3, HeltecV4,
+    HeltecV4R8, LilygoTbeam1w, LilygoTbeamSupreme, LilygoTdeck, LilygoTechoLite, Rak3112, Rak3401,
+    Rak4631, RakWismeshTag, SeeedSensecapSolar, SeeedT1000e, SeeedWioTrackerL1, StationG2, Techo,
+    Xiao, Xiao54, Xiao54Lr2021, XiaoEsp32s3,
 };
 use Role::{
     Bringup, Companion, Kiss, Maint, Observer, P256Selftest, Repeater, RepeaterBridgeEspnow,
@@ -1351,6 +1410,13 @@ use Role::{
 };
 
 const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::Epd, Feature::Gps];
+/// The T-Echo Lite's: its own panel size, no external flash.
+const LITE_EPD_GPS: &[Feature] = &[
+    Feature::Display,
+    Feature::Epd,
+    Feature::Epd192x176,
+    Feature::Gps,
+];
 
 /// Every image, in build order. Each image is its own cargo invocation.
 ///
@@ -1359,7 +1425,7 @@ const DISPLAY_EPD_GPS: &[Feature] = &[Feature::Qspi, Feature::Display, Feature::
 /// (as `repeater-uplink` is the `repeater` with feature `wifi`): add a [`Role`] (whose
 /// [`Role::base`] is the node role it runs, so OTA packages stay interchangeable), a `fw-esp`
 /// binary with its `[[bin]]` entry, and the row's size target.
-pub const IMAGES: [Image; 158] = [
+pub const IMAGES: [Image; 172] = [
     img(
         Xiao,
         Repeater,
@@ -1819,6 +1885,90 @@ pub const IMAGES: [Image; 158] = [
         S140V6_BASE,
         240,
     ),
+    // The Elecrow ThinkNode M1: released, marked untested. The T-Echo's screen, GPS, external flash
+    // and size targets.
+    img(
+        ElecrowThinkNodeM1,
+        Companion,
+        "elecrow_thinknode_m1_companion",
+        DISPLAY_EPD_GPS,
+        S140V6_BASE,
+        600,
+    ),
+    img(
+        ElecrowThinkNodeM1,
+        Repeater,
+        "elecrow_thinknode_m1_repeater",
+        DISPLAY_EPD_GPS,
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        ElecrowThinkNodeM1,
+        RoomServer,
+        "elecrow_thinknode_m1_room_server",
+        &[Feature::Qspi, Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        ElecrowThinkNodeM1,
+        Sensor,
+        "elecrow_thinknode_m1_sensor",
+        &[Feature::Qspi, Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        ElecrowThinkNodeM1,
+        Kiss,
+        "elecrow_thinknode_m1_kiss",
+        &[Feature::Qspi],
+        S140V6_BASE,
+        240,
+    ),
+    // The LilyGo T-Echo Lite: released, marked untested. The T-Echo's roles and size targets, with
+    // its own screen size and without the external flash.
+    img(
+        LilygoTechoLite,
+        Companion,
+        "lilygo_techo_lite_companion",
+        LITE_EPD_GPS,
+        S140V6_BASE,
+        600,
+    ),
+    img(
+        LilygoTechoLite,
+        Repeater,
+        "lilygo_techo_lite_repeater",
+        LITE_EPD_GPS,
+        S140V6_BASE,
+        450,
+    ),
+    img(
+        LilygoTechoLite,
+        RoomServer,
+        "lilygo_techo_lite_room_server",
+        &[Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        LilygoTechoLite,
+        Sensor,
+        "lilygo_techo_lite_sensor",
+        &[Feature::Gps],
+        S140V6_BASE,
+        360,
+    ),
+    img(
+        LilygoTechoLite,
+        Kiss,
+        "lilygo_techo_lite_kiss",
+        &[],
+        S140V6_BASE,
+        240,
+    ),
     // Tool images: the backup and restore server, one per nRF52840 board. Warn-only size gate.
     img(
         Xiao,
@@ -1867,6 +2017,22 @@ pub const IMAGES: [Image; 158] = [
         48,
     ),
     img(
+        ElecrowThinkNodeM1,
+        Maint,
+        "elecrow_thinknode_m1_maint",
+        &[Feature::Qspi],
+        S140V6_BASE,
+        48,
+    ),
+    img(
+        LilygoTechoLite,
+        Maint,
+        "lilygo_techo_lite_maint",
+        &[],
+        S140V6_BASE,
+        48,
+    ),
+    img(
         Techo,
         Maint,
         "lilygo_techo_maint",
@@ -1875,7 +2041,7 @@ pub const IMAGES: [Image; 158] = [
         48,
     ),
     // Tool images: the wipe image, one per nRF52840 board. Warn-only size gate. The XIAO, the
-    // T-Echo, the SenseCAP Solar Node and the Wio Tracker L1 carry the external flash driver (the wipe clears it when its JEDEC id matches).
+    // T-Echo, the SenseCAP Solar Node, the Wio Tracker L1 and the ThinkNode M1 carry the external flash driver (the wipe clears it when its JEDEC id matches).
     img(
         Xiao,
         Wipe,
@@ -1918,6 +2084,22 @@ pub const IMAGES: [Image; 158] = [
         ElecrowThinkNodeM3,
         Wipe,
         "elecrow_thinknode_m3_wipe",
+        &[],
+        S140V6_BASE,
+        48,
+    ),
+    img(
+        ElecrowThinkNodeM1,
+        Wipe,
+        "elecrow_thinknode_m1_wipe",
+        &[Feature::Qspi],
+        S140V6_BASE,
+        48,
+    ),
+    img(
+        LilygoTechoLite,
+        Wipe,
+        "lilygo_techo_lite_wipe",
         &[],
         S140V6_BASE,
         48,
@@ -2499,7 +2681,7 @@ pub const IMAGES: [Image; 158] = [
         LilygoTdeck,
         Companion,
         "lilygo_tdeck_companion",
-        &[Feature::TdeckUi, Feature::HandheldOta],
+        &[Feature::TdeckUi, Feature::HandheldOta, Feature::LuaApps],
         ESP_BASE,
         ESP_TDECK_TARGET,
     ),
@@ -2600,7 +2782,7 @@ mod tests {
                 count(Chip::Nrf54l15),
                 count(Chip::Esp32s3)
             ),
-            (56, 7, 64)
+            (66, 7, 64)
         );
     }
 
@@ -2672,6 +2854,8 @@ mod tests {
                 Board::StationG2 => "station_g2",
                 Board::LilygoTbeamSupreme => "lilygo_tbeam_supreme",
                 Board::ElecrowThinkNodeM3 => "elecrow_thinknode_m3",
+                Board::ElecrowThinkNodeM1 => "elecrow_thinknode_m1",
+                Board::LilygoTechoLite => "lilygo_techo_lite",
             };
             let want = format!("{prefix}_{}", i.role.name().replace('-', "_"));
             assert_eq!(i.bin, want);
@@ -2822,6 +3006,40 @@ mod tests {
         assert_eq!(board.chip(), Chip::Nrf52840);
         assert!(!board.requires_probe_serial());
         for near in ["thinknode", "thinknode-m3", "M3", "elecrow_thinknode_m3"] {
+            assert_eq!(Board::parse(near), None, "{near}");
+        }
+    }
+
+    /// The ThinkNode M1's rows are the T-Echo's; the T-Echo Lite's have the smaller screen and no
+    /// external flash.
+    #[test]
+    fn thinknode_m1_and_techo_lite_rows_follow_the_techo() {
+        for (board, bin) in [
+            (Board::ElecrowThinkNodeM1, "elecrow_thinknode_m1"),
+            (Board::LilygoTechoLite, "lilygo_techo_lite"),
+        ] {
+            assert_eq!(IMAGES.iter().filter(|i| i.board == board).count(), 7);
+            for t in IMAGES.iter().filter(|i| i.board == Board::Techo) {
+                let i = find(board, t.role).unwrap();
+                assert_eq!(i.bin, t.bin.replace("lilygo_techo", bin));
+                assert_eq!((i.base, i.target_kib), (t.base, t.target_kib), "{bin}");
+                assert_eq!((i.shipped, i.release), (t.shipped, t.release), "{bin}");
+                let mut want: HashSet<Feature> = t.features.iter().copied().collect();
+                if board == Board::LilygoTechoLite {
+                    want.remove(&Feature::Qspi);
+                    if want.contains(&Feature::Epd) {
+                        want.insert(Feature::Epd192x176);
+                    }
+                }
+                let got: HashSet<Feature> = i.features.iter().copied().collect();
+                assert_eq!(got, want, "{}", i.bin);
+            }
+            assert_eq!(board.status(), BoardStatus::Untested);
+            assert_eq!(board.sd_fwid(), Some(0x00B6));
+            assert_eq!(board.chip(), Chip::Nrf52840);
+            assert!(!board.requires_probe_serial());
+        }
+        for near in ["thinknode-m1", "M1", "lite", "techo_lite", "t-echo-lite"] {
             assert_eq!(Board::parse(near), None, "{near}");
         }
     }
@@ -3042,6 +3260,7 @@ mod tests {
                         | Board::Techo
                         | Board::SeeedSensecapSolar
                         | Board::SeeedWioTrackerL1
+                        | Board::ElecrowThinkNodeM1
                 );
             assert_eq!(has, want, "{}", i.bin);
         }
@@ -3074,6 +3293,7 @@ mod tests {
                                 | Feature::TdeckUi
                                 | Feature::UiStress
                                 | Feature::HandheldOta
+                                | Feature::LuaApps
                                 | Feature::LightSleep
                                 | Feature::PaFan
                                 | Feature::ExternalPa
@@ -3187,6 +3407,13 @@ mod tests {
                 "{}",
                 i.bin
             );
+            // Lua apps exactly on the T-Deck companion.
+            assert_eq!(
+                i.features.contains(&Feature::LuaApps),
+                i.board == Board::LilygoTdeck && i.role == Role::Companion,
+                "{}",
+                i.bin
+            );
             assert_eq!(
                 i.features.contains(&Feature::UiStress),
                 i.board == Board::LilygoTdeck && i.role == Role::Bringup,
@@ -3228,6 +3455,12 @@ mod tests {
         for i in IMAGES.iter().filter(|i| i.features.contains(&Feature::Epd)) {
             assert!(i.features.contains(&Feature::Display), "{}", i.bin);
         }
+        // The panel size goes with the board: every T-Echo Lite image with a screen has it, and
+        // no other board's.
+        for i in &IMAGES {
+            let lite = i.board == Board::LilygoTechoLite && i.features.contains(&Feature::Epd);
+            assert_eq!(i.features.contains(&Feature::Epd192x176), lite, "{}", i.bin);
+        }
     }
 
     #[test]
@@ -3257,6 +3490,8 @@ mod tests {
             Board::SeeedWioTrackerL1,
             Board::RakWismeshTag,
             Board::ElecrowThinkNodeM3,
+            Board::ElecrowThinkNodeM1,
+            Board::LilygoTechoLite,
         ] {
             let i = find(b, Role::Wipe).unwrap_or_else(|| panic!("{b} has no wipe image"));
             let m = find(b, Role::Maint).unwrap();
@@ -3285,6 +3520,8 @@ mod tests {
             Board::SeeedWioTrackerL1,
             Board::RakWismeshTag,
             Board::ElecrowThinkNodeM3,
+            Board::ElecrowThinkNodeM1,
+            Board::LilygoTechoLite,
         ] {
             let i = find(b, Role::Maint).unwrap_or_else(|| panic!("{b} has no maint image"));
             assert!(!i.shipped && i.chip == Chip::Nrf52840, "{}", i.bin);
@@ -3297,7 +3534,14 @@ mod tests {
     #[test]
     fn size_targets_follow_the_role() {
         for i in IMAGES.iter().filter(|i| i.chip != Chip::Esp32s3) {
-            let display = matches!(i.board, Board::HeltecT1 | Board::HeltecT096 | Board::Techo);
+            let display = matches!(
+                i.board,
+                Board::HeltecT1
+                    | Board::HeltecT096
+                    | Board::Techo
+                    | Board::ElecrowThinkNodeM1
+                    | Board::LilygoTechoLite
+            );
             let want = match i.role {
                 Role::Companion if display => 600,
                 Role::Companion => 560,
@@ -3337,7 +3581,10 @@ mod tests {
             )
         );
         assert!(t.shipped && t.release);
-        assert_eq!(t.features, &[Feature::TdeckUi, Feature::HandheldOta]);
+        assert_eq!(
+            t.features,
+            &[Feature::TdeckUi, Feature::HandheldOta, Feature::LuaApps]
+        );
         assert!(t.target_kib > 0 && t.target_kib * 1024 < t.fail_bytes());
         assert_eq!(t.fail_bytes(), 0x7B_C000);
         for i in IMAGES.iter().filter(|i| i.board != Board::LilygoTdeck) {
@@ -3374,7 +3621,11 @@ mod tests {
                 }
             };
             let target = match i.bin {
-                "heltec_t1_companion" | "heltec_t096_companion" | "lilygo_techo_companion" => 600,
+                "heltec_t1_companion"
+                | "heltec_t096_companion"
+                | "lilygo_techo_companion"
+                | "elecrow_thinknode_m1_companion"
+                | "lilygo_techo_lite_companion" => 600,
                 _ => target,
             };
             assert_eq!(i.target_kib, target, "{} target", i.bin);
@@ -3425,6 +3676,10 @@ mod tests {
             ("wismesh-tag", Board::RakWismeshTag),
             ("elecrow-thinknode-m3", Board::ElecrowThinkNodeM3),
             ("m3", Board::ElecrowThinkNodeM3),
+            ("elecrow-thinknode-m1", Board::ElecrowThinkNodeM1),
+            ("m1", Board::ElecrowThinkNodeM1),
+            ("lilygo-techo-lite", Board::LilygoTechoLite),
+            ("techo-lite", Board::LilygoTechoLite),
             ("station-g2", Board::StationG2),
             ("g2", Board::StationG2),
             ("lilygo-tbeam-supreme", Board::LilygoTbeamSupreme),
@@ -3464,7 +3719,7 @@ mod tests {
             let want: &[Feature] = match i.role {
                 // The T-Deck companion: the display UI, no OTA hotspot.
                 Role::Companion if i.board == Board::LilygoTdeck => {
-                    &[Feature::TdeckUi, Feature::HandheldOta]
+                    &[Feature::TdeckUi, Feature::HandheldOta, Feature::LuaApps]
                 }
                 // The station images: the upload page runs on the station, no hotspot.
                 Role::Observer | Role::RepeaterUplink | Role::RoomServerUplink => &[Feature::Wifi],
@@ -3621,6 +3876,8 @@ mod tests {
             Board::SeeedWioTrackerL1,
             Board::RakWismeshTag,
             Board::ElecrowThinkNodeM3,
+            Board::ElecrowThinkNodeM1,
+            Board::LilygoTechoLite,
         ] {
             assert!(find(b, Role::Observer).is_none(), "{b}");
         }
@@ -3884,6 +4141,7 @@ mod tests {
         assert_eq!(Feature::Wifi.name(), "wifi");
         assert_eq!(Feature::CompanionWifi.name(), "companion-wifi");
         assert_eq!(Feature::HandheldOta.name(), "handheld-hotspot");
+        assert_eq!(Feature::LuaApps.name(), "lua-apps");
         assert_eq!(Role::parse("nope"), None);
     }
 

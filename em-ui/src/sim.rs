@@ -84,6 +84,14 @@ pub struct FakeNode {
     pub storage: StorageStatus,
     /// Storage commands received, oldest first.
     pub storage_cmds: Vec<StorageCommand>,
+    /// The card's folders, for [`StorageCommand::ListFolder`]; a folder not in it is damaged.
+    pub folders: Vec<(FolderId, Result<FolderRows, FolderError>)>,
+    /// The list that waits for the UI to take it.
+    pub folder_out: Option<FolderList>,
+    /// The list of a request that is not answered yet, while `folder_hold` is set.
+    pub folder_held: Option<FolderList>,
+    /// Keeps the answer to the next `ListFolder` back until [`FakeNode::release_folder`].
+    pub folder_hold: bool,
     /// Refuses every storage command with this error, when set.
     pub storage_error: Option<StorageError>,
     /// The passphrase of the backup in progress, until the UI takes it.
@@ -128,6 +136,25 @@ pub struct FakeNode {
     pub update_cmds: Vec<UpdateCmd>,
     /// Refuses every update command with this error, when set.
     pub update_error: Option<UpdateErr>,
+    /// The apps of the card, behind the real state machine.
+    #[cfg(feature = "apps")]
+    pub shelf: crate::sim_shelf::SimShelf,
+    /// The node opens apps from a card (off: the Apps list is as it was without the feature).
+    #[cfg(feature = "apps")]
+    pub shelf_on: bool,
+    /// Full keys of contacts by 6-byte prefix; a contact without an entry has the key made of its
+    /// 8 shown bytes, repeated.
+    #[cfg(feature = "apps")]
+    pub keys: Vec<([u8; 6], [u8; 32])>,
+    /// What makes a channel's tag besides its index and name (its secret, in the real node).
+    #[cfg(feature = "apps")]
+    pub salts: Vec<(u8, u8)>,
+    /// Messages of apps that wait for the mesh step: the message, the recipient, the text.
+    #[cfg(feature = "apps")]
+    pub bound_pending: Vec<(MsgId, crate::model::SendTarget, String)>,
+    /// What went on air for apps, oldest first.
+    #[cfg(feature = "apps")]
+    pub on_air: Vec<(crate::model::SendTarget, String)>,
     next_id: u32,
 }
 
@@ -228,6 +255,10 @@ impl FakeNode {
             adverts: Vec::new(),
             storage: StorageStatus::default(),
             storage_cmds: Vec::new(),
+            folders: Vec::new(),
+            folder_out: None,
+            folder_held: None,
+            folder_hold: false,
             storage_error: None,
             pending_passphrase: None,
             packets: Vec::new(),
@@ -249,6 +280,18 @@ impl FakeNode {
             update: None,
             update_cmds: Vec::new(),
             update_error: None,
+            #[cfg(feature = "apps")]
+            shelf: crate::sim_shelf::SimShelf::new(),
+            #[cfg(feature = "apps")]
+            shelf_on: false,
+            #[cfg(feature = "apps")]
+            keys: Vec::new(),
+            #[cfg(feature = "apps")]
+            salts: Vec::new(),
+            #[cfg(feature = "apps")]
+            bound_pending: Vec::new(),
+            #[cfg(feature = "apps")]
+            on_air: Vec::new(),
             next_id: 1,
         };
         n.status.last_heard = None;
@@ -543,6 +586,82 @@ impl FakeNode {
         id
     }
 
+    /// The full key of the contact with this 6-byte prefix at `shown` (8 bytes).
+    #[cfg(feature = "apps")]
+    fn key_of(&self, prefix: [u8; 6], shown: [u8; 8]) -> [u8; 32] {
+        if let Some((_, k)) = self.keys.iter().find(|(p, _)| *p == prefix) {
+            return *k;
+        }
+        let mut k = [0u8; 32];
+        for (i, b) in k.iter_mut().enumerate() {
+            *b = shown[i % 8];
+        }
+        k[..6].copy_from_slice(&prefix);
+        k
+    }
+
+    /// The recipient behind `conv` as the live tables say: one contact with the prefix, or the
+    /// channel.
+    #[cfg(feature = "apps")]
+    pub fn mesh_target(&self, conv: ConvId) -> Option<crate::model::SendTarget> {
+        use crate::model::{ConvKind, SendTarget};
+        match conv {
+            ConvId::Dm(p) => {
+                let mut same = self.contacts.iter().filter(|c| c.prefix == p);
+                let c = same.next()?;
+                if same.next().is_some() {
+                    return None;
+                }
+                Some(SendTarget {
+                    conv,
+                    kind: ConvKind::Dm(c.kind),
+                    name: c.name.clone(),
+                    bind: self.key_of(p, c.key_prefix8),
+                })
+            }
+            ConvId::Channel(i) => {
+                let c = self.channels.iter().find(|c| c.idx == i)?;
+                let salt = self.salts.iter().find(|(s, _)| *s == i).map_or(0, |s| s.1);
+                // A stand-in for the SHA-256 of the secret and the name: it moves with both.
+                let mut bind = [0u8; 32];
+                let mut h: u32 = 0x811C_9DC5 ^ u32::from(salt) ^ (u32::from(i) << 8);
+                for (n, b) in bind.iter_mut().enumerate() {
+                    let ch = c
+                        .name
+                        .as_bytes()
+                        .get(n % c.name.len().max(1))
+                        .copied()
+                        .unwrap_or(0);
+                    h = (h ^ u32::from(ch) ^ n as u32).wrapping_mul(0x0100_0193);
+                    *b = (h >> 24) as u8;
+                }
+                Some(SendTarget {
+                    conv,
+                    kind: ConvKind::Channel(c.kind),
+                    name: c.name.clone(),
+                    bind,
+                })
+            }
+        }
+    }
+
+    /// The mesh step: right before a message of an app goes out, the live tables must still hold
+    /// exactly the recipient. Otherwise the message fails and nothing goes on air.
+    #[cfg(feature = "apps")]
+    pub fn mesh_step(&mut self) {
+        for (id, to, body) in core::mem::take(&mut self.bound_pending) {
+            let ok = self.mesh_target(to.conv).as_ref() == Some(&to)
+                && body.len() <= self.max_text_bytes(to.conv);
+            if let Some(m) = self.msgs.iter_mut().find(|m| m.id == id) {
+                m.delivery = Some(if ok { Delivery::Sent } else { Delivery::Failed });
+            }
+            if ok {
+                self.on_air.push((to, body));
+            }
+            self.revs.messages += 1;
+        }
+    }
+
     /// Adds an incoming message (no event, no unread bump).
     pub fn push_in(
         &mut self,
@@ -565,6 +684,8 @@ impl FakeNode {
             snr_x4,
             sent_as_flood: false,
             via_app: false,
+            #[cfg(feature = "apps")]
+            by_card_app: false,
         })
     }
 
@@ -589,6 +710,8 @@ impl FakeNode {
             snr_x4: None,
             sent_as_flood: flood,
             via_app: false,
+            #[cfg(feature = "apps")]
+            by_card_app: false,
         })
     }
 
@@ -657,6 +780,14 @@ impl FakeNode {
             };
         });
         n
+    }
+
+    /// Delivers the held answer to a `ListFolder`.
+    pub fn release_folder(&mut self) {
+        if let Some(l) = self.folder_held.take() {
+            self.folder_out = Some(l);
+            self.set_storage(|_| {});
+        }
     }
 
     /// Edits the card state, moves the storage revision and queues the event.
@@ -802,6 +933,12 @@ impl FakeNode {
         }
         self.revs.convs += 1;
         self.refresh_counts();
+    }
+
+    /// The contacts or the channels were changed from outside.
+    pub fn tables_moved(&mut self) {
+        self.revs.contacts += 1;
+        self.revs.channels += 1;
     }
 
     fn refresh_counts(&mut self) {
@@ -961,7 +1098,8 @@ impl UiNode for FakeNode {
     ) -> usize {
         let all: Vec<&Message> = self.msgs.iter().filter(|m| m.conv == conv).collect();
         let end = match before {
-            Some(b) => all.iter().position(|m| m.id == b).unwrap_or(all.len()),
+            // Also an id of another chat, as in the node.
+            Some(b) => all.iter().position(|m| m.id >= b).unwrap_or(all.len()),
             None => all.len(),
         };
         let start = end.saturating_sub(max);
@@ -971,6 +1109,47 @@ impl UiNode for FakeNode {
 
     fn message(&self, id: MsgId) -> Option<Message> {
         self.msgs.iter().find(|m| m.id == id).cloned()
+    }
+
+    #[cfg(feature = "apps")]
+    fn message_range(&self) -> Option<(MsgId, MsgId)> {
+        Some((self.msgs.first()?.id, self.msgs.last()?.id))
+    }
+
+    #[cfg(feature = "apps")]
+    fn send_target(&self, conv: ConvId) -> Option<crate::model::SendTarget> {
+        self.mesh_target(conv)
+    }
+
+    #[cfg(feature = "apps")]
+    fn send_bound(
+        &mut self,
+        to: &crate::model::SendTarget,
+        body: &str,
+    ) -> Result<MsgId, SendError> {
+        if body.is_empty() || body.contains('\0') {
+            return Err(SendError::Empty);
+        }
+        if matches!(to.conv, ConvId::Dm(p) if p[..] != to.bind[..6]) {
+            return Err(SendError::NotFound);
+        }
+        // Like the node's queue: a chat that is not in the tables cannot be queued to.
+        if self.mesh_target(to.conv).is_none() {
+            return Err(SendError::NotFound);
+        }
+        if let Some(e) = self.send_error {
+            return Err(e);
+        }
+        if body.len() > self.max_text_bytes(to.conv) {
+            return Err(SendError::TooLong);
+        }
+        let id = self.push_out(to.conv, body, SAMPLE_NOW, Delivery::Sending, false);
+        if let Some(m) = self.msgs.iter_mut().find(|m| m.id == id) {
+            m.by_card_app = true;
+        }
+        self.bound_pending
+            .push((id, to.clone(), String::from(body)));
+        Ok(id)
     }
 
     fn max_text_bytes(&self, conv: ConvId) -> usize {
@@ -1070,6 +1249,39 @@ impl UiNode for FakeNode {
 
     fn update_view(&self) -> Option<UpdateView> {
         self.update.clone()
+    }
+
+    #[cfg(feature = "apps")]
+    fn card_apps(&self) -> Option<(u32, CardState)> {
+        self.shelf_on.then(|| self.shelf.card_apps())
+    }
+
+    #[cfg(feature = "apps")]
+    fn for_each_card_app(&self, f: &mut dyn FnMut(&CardApp)) {
+        self.shelf.card_list().iter().for_each(f);
+    }
+
+    #[cfg(feature = "apps")]
+    fn for_each_allowed_app(&self, f: &mut dyn FnMut(&AllowedApp)) {
+        self.shelf.allowed_list().iter().for_each(f);
+    }
+
+    #[cfg(feature = "apps")]
+    fn opening(&self) -> Opening {
+        self.shelf.opening()
+    }
+
+    #[cfg(feature = "apps")]
+    fn app_cmd(&mut self, c: AppCmd) -> Result<(), AppCmdErr> {
+        if !self.shelf_on {
+            return Err(AppCmdErr::Unsupported);
+        }
+        self.shelf.cmd(c)
+    }
+
+    #[cfg(feature = "apps")]
+    fn take_app_result(&mut self) -> Option<AppResult> {
+        self.shelf.results.pop_front()
     }
 
     fn update_cmd(&mut self, c: UpdateCmd) -> Result<(), UpdateErr> {
@@ -1181,8 +1393,40 @@ impl UiNode for FakeNode {
             }
             StorageCommand::DeleteOtherIds => self.set_storage(|s| s.other_ids = 0),
             StorageCommand::SetOverflow(on) => self.set_storage(|s| s.overflow = on),
+            StorageCommand::ListFolder(f) => {
+                match self.storage.state {
+                    StorageState::Ready => {}
+                    StorageState::Working { .. } => {
+                        self.storage_cmds.pop();
+                        return Err(StorageError::Busy);
+                    }
+                    _ => {
+                        self.storage_cmds.pop();
+                        return Err(StorageError::Unavailable);
+                    }
+                }
+                // An accepted request replaces whatever answer was there, held or not.
+                self.folder_out = None;
+                self.folder_held = None;
+                let result = self
+                    .folders
+                    .iter()
+                    .find(|(id, _)| *id == f)
+                    .map_or(Err(FolderError::Damaged), |(_, r)| r.clone());
+                let list = FolderList { folder: f, result };
+                if self.folder_hold {
+                    self.folder_held = Some(list);
+                } else {
+                    self.folder_out = Some(list);
+                    self.set_storage(|_| {});
+                }
+            }
         }
         Ok(())
+    }
+
+    fn take_folder(&mut self) -> Option<FolderList> {
+        self.folder_out.take()
     }
 
     fn take_backup_passphrase(&mut self, out: &mut Passphrase) -> bool {
@@ -2774,7 +3018,155 @@ pub fn passphrase_page() -> (FakeNode, Ui) {
     (n, ui)
 }
 
+/// A folder row.
+pub fn folder_row(name: &str, id: u32, hidden: bool) -> FileRow {
+    FileRow {
+        name: heapless::String::try_from(name).expect("a name of 12 bytes"),
+        kind: FileKind::Folder(FolderId(Some(id))),
+        hidden,
+    }
+}
+
+/// A file row.
+pub fn file_row(name: &str, bytes: u32, hidden: bool) -> FileRow {
+    FileRow {
+        name: heapless::String::try_from(name).expect("a name of 12 bytes"),
+        kind: FileKind::File { bytes },
+        hidden,
+    }
+}
+
+/// The folder ids of [`sample_folders`].
+pub mod sample_ids {
+    /// `APPS`.
+    pub const APPS: u32 = 10;
+    /// `APPS/NOTES`.
+    pub const NOTES: u32 = 11;
+    /// `EMPTY`.
+    pub const EMPTY: u32 = 12;
+    /// `MANY`, with more than 200 entries.
+    pub const MANY: u32 = 13;
+    /// `BAD`, which is damaged.
+    pub const BAD: u32 = 14;
+    /// `EMBER`.
+    pub const EMBER: u32 = 15;
+    /// `SYSTEM~1`, hidden.
+    pub const SYSTEM: u32 = 16;
+}
+
+/// A card with a root of folders and files, one folder inside another, an empty folder, one with
+/// more than 200 entries, a damaged one and hidden entries.
+pub fn sample_folders() -> Vec<(FolderId, Result<FolderRows, FolderError>)> {
+    use alloc::{format, vec};
+    use sample_ids::*;
+    let rows = |rows: Vec<FileRow>, more: bool| Ok(FolderRows { rows, more });
+    let many: Vec<FileRow> = (0..200)
+        .map(|i| file_row(&format!("F{i:04}.TXT"), 100 + i * 37, false))
+        .collect();
+    vec![
+        (
+            FolderId(None),
+            rows(
+                vec![
+                    folder_row("APPS", APPS, false),
+                    folder_row("BAD", BAD, false),
+                    folder_row("EMBER", EMBER, false),
+                    folder_row("EMPTY", EMPTY, false),
+                    folder_row("MANY", MANY, false),
+                    folder_row("SYSTEM~1", SYSTEM, true),
+                    file_row("BIG.BIN", 3_600_000, false),
+                    file_row("DESKTOP.INI", 62, true),
+                    file_row("NOTES.TXT", 1_234, false),
+                    file_row("README.MD", 512, false),
+                ],
+                false,
+            ),
+        ),
+        (
+            FolderId(Some(APPS)),
+            rows(vec![folder_row("NOTES", NOTES, false)], false),
+        ),
+        (
+            FolderId(Some(NOTES)),
+            rows(
+                vec![
+                    file_row("ICON.BMP", 2_048, false),
+                    file_row("INFO.TXT", 120, false),
+                    file_row("MAIN.LUA", 4_300, false),
+                ],
+                false,
+            ),
+        ),
+        (
+            FolderId(Some(EMBER)),
+            rows(vec![file_row("INDEX.DAT", 65_536, false)], false),
+        ),
+        (FolderId(Some(EMPTY)), rows(Vec::new(), false)),
+        (FolderId(Some(MANY)), rows(many, true)),
+        (FolderId(Some(BAD)), Err(FolderError::Damaged)),
+        (FolderId(Some(SYSTEM)), rows(Vec::new(), false)),
+    ]
+}
+
+/// A Storage screen on a ready card with [`sample_folders`], the Files page open at the root and
+/// its list taken.
+pub fn files_page() -> (FakeNode, Ui) {
+    let (mut n, mut ui) = storage_screen(StorageState::Ready, |_| {});
+    n.folders = sample_folders();
+    // "Browse files" is the second row.
+    ball(&mut ui, &mut n, 0, 1, 2200);
+    key(&mut ui, &mut n, 13, 2300);
+    ui.sync(&mut n, 2310);
+    (n, ui)
+}
+
+/// Opens the folder at entry `i` of the page (down `i` times, then Enter) and takes its list.
+pub fn files_enter(ui: &mut Ui, n: &mut FakeNode, i: usize, now: u32) {
+    for k in 0..i {
+        ball(ui, n, 0, 1, now + k as u32);
+    }
+    key(ui, n, 13, now + 50);
+    ui.sync(n, now + 60);
+}
+
+fn files_scenarios(out: &mut Vec<(&'static str, Ui)>) {
+    // The root: folders first, then files, hidden ones dimmed.
+    out.push(("files-root", files_page().1));
+    // A hidden entry focused.
+    let (mut n, mut ui) = files_page();
+    for _ in 0..5 {
+        ball(&mut ui, &mut n, 0, 1, 2400);
+    }
+    out.push(("files-hidden", ui));
+    // A sub-folder two levels down.
+    let (mut n, mut ui) = files_page();
+    files_enter(&mut ui, &mut n, 0, 2400);
+    files_enter(&mut ui, &mut n, 0, 2500);
+    out.push(("files-subfolder", ui));
+    // Empty.
+    let (mut n, mut ui) = files_page();
+    files_enter(&mut ui, &mut n, 3, 2400);
+    out.push(("files-empty", ui));
+    // More than 200: at the end of the list, where the note is.
+    let (mut n, mut ui) = files_page();
+    files_enter(&mut ui, &mut n, 4, 2400);
+    for _ in 0..205 {
+        ball(&mut ui, &mut n, 0, 1, 2600);
+    }
+    out.push(("files-many", ui));
+    // Damaged.
+    let (mut n, mut ui) = files_page();
+    files_enter(&mut ui, &mut n, 1, 2400);
+    out.push(("files-damaged", ui));
+    // Waiting for the node.
+    let (mut n, mut ui) = files_page();
+    n.folder_hold = true;
+    files_enter(&mut ui, &mut n, 0, 2400);
+    out.push(("files-reading", ui));
+}
+
 fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
+    files_scenarios(out);
     let t = 2000;
     // The Storage tile follows the card.
     let mut n = FakeNode::with_card();
@@ -2796,12 +3188,13 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     out.push(("home-storage-working", booted(&mut n)));
 
     // The Storage screen in each state.
-    let screens: [(&'static str, StorageState); 9] = [
+    let screens: [(&'static str, StorageState); 10] = [
         ("storage-no-card", StorageState::NoCard),
         ("storage-starting", StorageState::Starting),
         ("storage-first-use", StorageState::NeedsConsent),
         ("storage-ready", StorageState::Ready),
         ("storage-lost", StorageState::Lost),
+        ("storage-not-writable", StorageState::NotWritable),
         (
             "storage-not-fat",
             StorageState::NotReadable(NotReadable::NotFat),
@@ -2854,29 +3247,33 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     ));
     let (mut n, mut ui) = storage_screen(StorageState::Ready, |_| {});
     ball(&mut ui, &mut n, 0, 1, t);
+    ball(&mut ui, &mut n, 0, 1, t);
     key(&mut ui, &mut n, 13, t); // Include node key
     out.push(("storage-include-key", ui));
     let (mut n, mut ui) = storage_screen(StorageState::Ready, |s| s.other_ids = 2);
-    ball(&mut ui, &mut n, 0, 1, t);
+    for _ in 0..2 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
     key(&mut ui, &mut n, 13, t);
     ball(&mut ui, &mut n, 0, 1, t);
     ball(&mut ui, &mut n, 0, 1, t);
     out.push(("storage-other-identities", ui));
     let (mut n, mut ui) = storage_screen(StorageState::Ready, |s| s.other_ids = 2);
-    ball(&mut ui, &mut n, 0, 1, t);
-    ball(&mut ui, &mut n, 0, 1, t);
-    ball(&mut ui, &mut n, 0, 1, t);
+    for _ in 0..4 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
     key(&mut ui, &mut n, 13, t);
     out.push(("storage-delete-old-dialog", ui));
     // The overflow setting on, the row focused.
     let (mut n, mut ui) = storage_screen(StorageState::Ready, |_| {});
-    ball(&mut ui, &mut n, 0, 1, t);
-    ball(&mut ui, &mut n, 0, 1, t);
+    for _ in 0..3 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
     key(&mut ui, &mut n, 13, t);
     out.push(("storage-overflow-on", ui));
 
     // Dialogs over Home.
-    let dialogs: [(&'static str, StorageState); 4] = [
+    let dialogs: [(&'static str, StorageState); 5] = [
         ("dialog-first-use", StorageState::NeedsConsent),
         (
             "dialog-rolled-back",
@@ -2887,6 +3284,7 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
             StorageState::NotReadable(NotReadable::NotFat),
         ),
         ("dialog-card-lost", StorageState::Lost),
+        ("dialog-card-not-writable", StorageState::NotWritable),
     ];
     for (name, state) in dialogs {
         let mut n = FakeNode::with_card();
@@ -3031,6 +3429,24 @@ pub fn write_all(dir: &std::path::Path, big: bool) -> std::io::Result<Vec<String
     let mut names = Vec::new();
     for (name, ui) in scenarios() {
         let px = render_full(&ui);
+        std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
+        if big {
+            std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;
+        }
+        names.push(String::from(name));
+    }
+    // The apps of the card.
+    #[cfg(feature = "apps")]
+    for (name, px) in crate::sim_shelf::captures() {
+        std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
+        if big {
+            std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;
+        }
+        names.push(String::from(name));
+    }
+    // The send page.
+    #[cfg(feature = "apps")]
+    for (name, px) in crate::sim_send::captures() {
         std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
         if big {
             std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;

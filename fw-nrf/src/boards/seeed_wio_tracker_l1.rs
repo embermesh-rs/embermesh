@@ -221,6 +221,7 @@ impl BoardDef for SeeedWioTrackerL1 {
             dio1: p.P0_07.into(),
             // Driven low above; the radio driver raises it while receiving.
             rx_en: Some(p.P1_08.into()),
+            tx_en: None,
             lna_bypass: None,
         };
         let battery = BatteryHw {

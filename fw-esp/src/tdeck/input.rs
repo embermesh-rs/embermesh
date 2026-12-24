@@ -30,6 +30,8 @@ use esp_hal::time::Rate;
 use log::{debug, error, info, warn};
 
 use super::touch::{self, Touch};
+#[cfg(feature = "lua-apps")]
+use crate::pure::app_events::waits_since;
 use crate::pure::tdeck_power::{
     KB_LIGHT_OFF, KbLightOff, POLL_OFF_MS, ScreenEdge, ScreenEdges, poll_ms,
 };
@@ -92,9 +94,21 @@ fn emit(ev: InputEvent) {
         InputEvent::Click => debug!("input: click"),
         InputEvent::Touch { x, y, phase } => debug!("input: touch {phase:?} x={x} y={y}"),
     }
-    if INPUT.try_send(ev).is_err() {
+    if !queue(ev) {
         debug!("input: queue full, event dropped");
     }
+}
+
+/// Puts an input in the queue, if there is room.
+// Inlined, so that images without apps stay as they were.
+#[inline(always)]
+pub(super) fn queue(ev: InputEvent) -> bool {
+    let ok = INPUT.try_send(ev).is_ok();
+    #[cfg(feature = "lua-apps")]
+    if ok {
+        made();
+    }
+    ok
 }
 
 /// How long a direction's left-over edges (fewer than a step) are kept without a new edge: a
@@ -187,7 +201,15 @@ async fn click_task(mut pin: Input<'static>) -> ! {
         pin.wait_for_falling_edge().await;
         Timer::after_millis(CLICK_DEBOUNCE_MS).await;
         if pin.is_low() {
-            emit(InputEvent::Click);
+            // While the user is asked about a message of an app, a click counts when it ends: holding
+            // the trackball closes the app, and must not press "Send" before that.
+            #[cfg(feature = "lua-apps")]
+            let asked = super::apps::paused();
+            #[cfg(not(feature = "lua-apps"))]
+            let asked = false;
+            if !asked {
+                emit(InputEvent::Click);
+            }
             // Holding it closes the app that runs, whatever the app does: this task runs above it.
             #[cfg(feature = "lua-apps")]
             if embassy_time::with_timeout(APP_HOLD, pin.wait_for_high())
@@ -195,6 +217,8 @@ async fn click_task(mut pin: Input<'static>) -> ! {
                 .is_err()
             {
                 super::apps::hold();
+            } else if asked && super::apps::paused() {
+                emit(InputEvent::Click);
             }
             pin.wait_for_high().await;
             Timer::after_millis(CLICK_DEBOUNCE_MS).await;
@@ -263,10 +287,52 @@ async fn keyboard_task(mut bus: I2c<'static, Blocking>, touch_int: Input<'static
         if let Some(ev) = touch.poll(&mut bus, embassy_time::Instant::now().as_millis()) {
             touch::emit(ev).await;
         }
+        #[cfg(feature = "lua-bench")]
+        if let Some((x, y)) = BENCH_TAP.try_take() {
+            tap(x, y).await;
+        }
         let edges = core::array::from_fn(|i| BALL_EDGES[i].load(Ordering::Relaxed));
         let (dx, dy) = ball.update(edges, embassy_time::Instant::now().as_millis());
         if dx != 0 || dy != 0 {
             emit(InputEvent::Ball { dx, dy });
         }
+    }
+}
+
+/// Since when the queue has had something in it, at most ([`super::ui_task::now_ms`]).
+#[cfg(feature = "lua-apps")]
+static WAITS_SINCE_MS: AtomicU32 = AtomicU32::new(0);
+
+/// An input was put in the queue now. Whoever does that calls this, or the input may look older than it
+/// is.
+#[cfg(feature = "lua-apps")]
+pub(super) fn made() {
+    let before = WAITS_SINCE_MS.load(Ordering::Relaxed);
+    let since = waits_since(before, super::ui_task::now_ms(), INPUT.len());
+    WAITS_SINCE_MS.store(since, Ordering::Relaxed);
+}
+
+/// Since when the input that was just taken out of the queue has waited, at most.
+#[cfg(feature = "lua-apps")]
+pub(super) fn waits_since_ms() -> u32 {
+    WAITS_SINCE_MS.load(Ordering::Relaxed)
+}
+
+/// `lua touch`: where to tap, as a finger does.
+#[cfg(feature = "lua-bench")]
+pub(super) static BENCH_TAP: embassy_sync::signal::Signal<CriticalSectionRawMutex, (u16, u16)> =
+    embassy_sync::signal::Signal::new();
+
+/// A tap that takes the way of a real one from here on.
+#[cfg(feature = "lua-bench")]
+async fn tap(x: u16, y: u16) {
+    use crate::pure::touch::Phase;
+    for phase in [Phase::Down, Phase::Move, Phase::Up] {
+        if !em_radio::TX_LOCKED && super::apps::paused() {
+            // Only the user's own hand may press "Send" where that sends something.
+            return;
+        }
+        touch::emit(touch::TouchEvent { phase, x, y }).await;
+        Timer::after_millis(50).await;
     }
 }

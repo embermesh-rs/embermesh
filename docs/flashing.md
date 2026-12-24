@@ -18,6 +18,8 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Seeed Wio Tracker L1 (not the L1 1W) | nRF52840 | UF2 drive (label `TRACKER L1`). Untested on hardware: released, marked Untested | [Wio Tracker L1 and WisMesh Tag](#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested) |
 | RAK WisMesh Tag | nRF52840 | UF2 drive (label `RAK4631`, though it is not a RAK4631). Untested on hardware: released, marked Untested | [Wio Tracker L1 and WisMesh Tag](#seeed-wio-tracker-l1-and-rak-wismesh-tag-untested) |
 | Elecrow ThinkNode M3 | nRF52840 | UF2 drive (label `ELECROWBOOT` stock, `ThinkNodeM3` OTAFIX). Untested on hardware: released, marked Untested | [ThinkNode M3](#elecrow-thinknode-m3-untested) |
+| Elecrow ThinkNode M1 | nRF52840 | UF2 drive (label `ELECROWBOOT` stock, `ThinkNodeM1` OTAFIX). Untested on hardware: released, marked Untested | [ThinkNode M1](#elecrow-thinknode-m1-untested) |
+| LilyGo T-Echo Lite | nRF52840 | UF2 drive (label `NRF52BOOT`). Not a T-Echo. Untested on hardware: released, marked Untested | [T-Echo Lite](#lilygo-t-echo-lite-untested) |
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
@@ -48,7 +50,7 @@ it), `docs/security.md` and `docs/maintaining.md` (for maintainers).
   `observer` (hears the mesh and publishes to MQTT over WiFi; see [observer.md](observer.md)),
   `repeater-uplink` and `room-server-uplink` (the repeater and room server with the MQTT broker
   uplink; the plain `repeater` and `room_server` have none). The
-  RAK3401 has only `companion` and `repeater`; the RAK4631, the Heltec T096, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag and the ThinkNode M3 have the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
+  RAK3401 has only `companion` and `repeater`; the RAK4631, the Heltec T096, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag, the ThinkNode M3 and M1 and the T-Echo Lite have the five node roles. The bridge repeaters `repeater-bridge-rs232` (XIAO
   nRF52840, RAK3401, both ESP32-S3 boards) and `repeater-bridge-espnow` (ESP32-S3 boards) join two
   repeaters over a wire or ESP-NOW. They are released for the XIAO nRF52840, RAK3401 and XIAO
   ESP32-S3; the RAK3112 ones too, marked Untested ([bridges.md](bridges.md)). The three Heltec
@@ -197,7 +199,7 @@ as the release or the DEV variant (flagged). An ESP32-S3 build is signed or not 
 without it the summary says `DEV, UNSIGNED` and warns that it accepts unsigned updates; with it, it
 says the image is signed with that key, and a stand-in or throwaway key is not for a node in use. The
 summary also reminds you that an ESP32-S3 node running another image needs `cargo xtask backup`
-and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, SenseCAP Solar Node P1, T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3) say so, and the LR2021 carrier's, which
+and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, SenseCAP Solar Node P1, T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3 and M1, T-Echo Lite) say so, and the LR2021 carrier's, which
 are built but not released, say that.
 
 ```
@@ -293,7 +295,7 @@ The commands need `git` and, on Linux, `lsblk`, `stty` and `udisksctl` (the same
 `cargo xtask flash`). On Windows see [Windows](#windows). Only one process may use the board's serial port at a time.
 
 **Why a `maint` image.** The UF2 bootloader only accepts writes below `0xEA000`, so you cannot put
-data back by copying a UF2 file. The identity and settings are data, and on the XIAO, SenseCAP Solar Node P1, Wio Tracker L1 and T-Echo
+data back by copying a UF2 file. The identity and settings are data, and on the XIAO, SenseCAP Solar Node P1, Wio Tracker L1, ThinkNode M1 and T-Echo
 the contacts live in the external flash, which a UF2 cannot reach at all. `maint` is a small app
 that reads and writes these areas over USB. The tool flashes it for you, then puts an app back.
 If it is not built yet, the commands build it first (`--app <role>` builds that role's image too). One
@@ -331,7 +333,7 @@ says so and gives the `restore ... --app backup` command that finishes the job.
 | `app.bin` | The app from its base (`0x27000` on the XIAO, the T1000-E, the SenseCAP Solar Node P1 and the Wio Tracker L1, `0x26000` on the others) up to `0xD0000` |
 | `bond.bin` | The bond store at `0xD0000` (16 KiB) |
 | `lfs.bin` | The `/lfs` volume at `0xD4000` (128 KiB): identity, prefs, repeater files |
-| `ext.bin` | The external QSPI flash (2 MiB): contacts and channels. XIAO, SenseCAP Solar Node P1, Wio Tracker L1 and T-Echo only |
+| `ext.bin` | The external QSPI flash (2 MiB): contacts and channels. XIAO, SenseCAP Solar Node P1, Wio Tracker L1, T-Echo and ThinkNode M1 only |
 | `board.txt` | The board, the chip, `device=` (the node's 16-digit USB serial) and what the bootloader said it was |
 | `.crc` | SHA-256 and size of each file |
 
@@ -442,11 +444,13 @@ run's safety backup (`<dir>.before-*`) may hold the app too.
 - **Going back with a downloaded UF2.** `--image <stock ZephCore UF2>` has not been tested on
   hardware. The reliable way to return to stock ZephCore is a backup of it taken before you flash
   EmberMesh.
-- **The GDFU bootloader (these tools untested with it).** The tools do not install, back up specially or
-  recognise it. On a board that already has it, the bootloader's version (`gdfu-...`) cannot be
-  compared with OTAFIX's, so the web flasher's OTAFIX bootloader install refuses it; that is the safe
-  outcome, nothing is written. Backup, flash and restore go through the UF2 drive as before, and
-  are as safe as the GDFU bootloader's own UF2 mode (see [ota.md](ota.md#nrf52840-with-the-gdfu-bootloader)).
+- **The GDFU bootloader (these tools untested with it).** `cargo xtask` does not install it, back
+  it up specially or recognise it. Releases carry GDFU packages for six board builds
+  ([ota.md](ota.md#nrf52840-with-the-gdfu-bootloader)); they are not tested on hardware, except the
+  watchdog fix on one XIAO nRF52840 Sense at 915 MHz. On a board with GDFU, an OTAFIX package
+  replaces it only when the Board-ID matches and the drive shows the same SoftDevice. EmberMesh
+  has no OTAFIX package for the RAK4631, T114 or Solar Node. Backup, flash and restore go through
+  the UF2 drive as before, and are as safe as the GDFU bootloader's own UF2 mode.
 - **ESP32-S3.** These nRF52840 steps do not apply to ESP32-S3 boards. They have their own commands:
   see [ESP32-S3 backup, restore and recover](#esp32-s3-backup-restore-and-recover).
 - **No whole-chip erase.** The firmware keeps identity, settings and bonds outside the app area,
@@ -678,6 +682,77 @@ cargo xtask flash m3 repeater --serial <SERIAL>
 - **Radio firmware.** The LR1110 has its own firmware. Below version `0x0303` it cannot use the
   MeshCore sync word, so it will not hear the mesh. EmberMesh does not update it.
 - **If the radio does not start**, suspect the oscillator voltage (3.3 V here) and report it.
+- **Never write UICR.** The firmware does not, and you must not.
+
+## Elecrow ThinkNode M1 (untested)
+
+No one has run these images on hardware. The board is released, marked Untested, so expect bugs and
+please report what you find. It is wired much like the LilyGo T-Echo: an nRF52840, an SX1262, the
+same e-paper and front light, a GPS and a 2 MB flash for contacts and channels, and a buzzer. Its
+bootloader layout is SoftDevice S140 6.1.1, app base `0x26000`. It has the five node roles plus
+`maint` and `wipe`; every role but KISS supports the GPS.
+
+```sh
+cargo xtask build m1 companion
+cargo xtask flash m1 companion --serial <SERIAL>
+```
+
+- **Enter the bootloader.** On a node running EmberMesh, `flash` does the 1200-baud touch itself.
+  On any other firmware, do the touch by hand
+  ([1. Enter the bootloader](#1-enter-the-bootloader)) or double-tap reset. We have not verified
+  this on an M1.
+- **Stock bootloader.** Its drive is labelled `ELECROWBOOT`, **the same as the ThinkNode M3's**, so
+  the label does not tell you which board it is. The board id it reports is not known, so `flash`
+  and `backup` refuse it until you add `--allow-unknown-bootloader`. Check the board and `--serial`
+  first. `flash --foreign` does not take that option: install the OTAFIX bootloader (below) before
+  you use it. Take a backup first and restore the data afterwards, as in
+  [ota.md](ota.md#nrf52840-boards-ble-dfu): the install can damage the node's data. Please send us
+  its `INFO_UF2.TXT` (from the drive) in your test report.
+- **OTAFIX bootloader.** It reports `ELECROW ThinkNodeM1`, board id `nRF52840-ThinkNodeM1-v1`, drive
+  `ThinkNodeM1`, and `TNM1_DFU` over Bluetooth. The tools accept that for this board only. The ids
+  of the ThinkNode M3 and M6 are refused.
+- **GPS.** It works on hardware V1.0. V2.0 has another receiver, which these images leave in reset:
+  the node works, without a GPS.
+- **Buttons.** The page button turns the pages; held while the board resets, it opens the
+  bootloader. The function button switches the front light on, and wakes the board from power-off.
+- **From Meshtastic: flash the wipe image once, first**, as for the
+  [ThinkNode M3](#elecrow-thinknode-m3-untested):
+  `elecrow_thinknode_m1_WIPE-identity-and-contacts.uf2`, then the node image. The wipe erases the
+  identity, contacts, channels, settings and BLE bonds, so back up what you want to keep first.
+- **If the radio does not start**, suspect the oscillator voltage (1.8 V here) and report it.
+- **Never write UICR.** The firmware does not, and you must not.
+
+## LilyGo T-Echo Lite (untested)
+
+No one has run these images on hardware. The board is released, marked Untested, so expect bugs and
+please report what you find. **It is not a T-Echo**: the radio, the screen (192x176) and most pins
+differ, and a T-Echo image drives the wrong ones. It has an nRF52840, an SX1262, one button and an
+optional GPS module. Its bootloader layout is SoftDevice S140 6.1.1, app base `0x26000`. It has the
+five node roles plus `maint` and `wipe`; every role but KISS supports the GPS module.
+
+```sh
+cargo xtask build techo-lite companion
+cargo xtask flash techo-lite companion --serial <SERIAL>
+```
+
+- **Enter the bootloader.** On a node running EmberMesh, `flash` does the 1200-baud touch itself.
+  Otherwise press and release RST, wait until the LED lights, and press RST again (LilyGo's
+  instructions; we have not tested them).
+- **Bootloader.** LilyGo's own reports Model `Lilygo`, board id `T-Echo-Lite-nRF52840`, drive
+  `NRF52BOOT`, and `AdaDFU` over Bluetooth. The tools accept that for this board only, refuse it for
+  `lilygo-techo`, and refuse a T-Echo's bootloader for the Lite.
+- **Keep that bootloader.** There is no OTAFIX build for the T-Echo Lite. Do not install the
+  T-Echo's: it is for another board, and it does not take.
+- **The version without a screen** ("T-Echo Lite Core") has the same bootloader and pins, and runs
+  the same images.
+- **Screen.** If the picture keeps ghosts of old pages, report it: LilyGo advises against the quick
+  refresh that EmberMesh (as MeshCore and Meshtastic) uses.
+- **GPS.** It needs LilyGo's L76K module. Without one the GPS commands work, but it never gets a fix.
+- **From Meshtastic: flash the wipe image once, first**, as for the
+  [ThinkNode M3](#elecrow-thinknode-m3-untested):
+  `lilygo_techo_lite_WIPE-identity-and-contacts.uf2`, then the node image. The wipe erases the
+  identity, contacts, channels, settings and BLE bonds, so back up what you want to keep first.
+- **If the radio does not start**, suspect the oscillator voltage (3.0 V here) and report it.
 - **Never write UICR.** The firmware does not, and you must not.
 
 ## Heltec T096
@@ -1199,6 +1274,10 @@ is in the slot and you allow it.
   node is reset (`erase`, `--erase-data`) or gets another identity, the folder can never be read
   again, by anyone. Make backups. A folder from another identity is left alone; the Storage screen
   offers to delete such folders.
+- **Look at the card:** Storage screen, "Browse files" lists the folders and files with their sizes.
+  It only shows them: nothing can be opened, copied or deleted there. The names are the short ones
+  (8 characters, a dot and 3), as the device uses them: a file that shows as `UTILIT~1.LUA` has a name
+  that is too long. Hidden entries are marked, and only the first 200 entries of a folder are shown.
 - **Card almost full:** the device warns at 80% full and deletes its oldest message history (in
   1 MiB pieces) at 90%.
 

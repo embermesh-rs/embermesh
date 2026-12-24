@@ -11,7 +11,7 @@
 //! noise, which the magics and check words reject. A clock that is well formed but more than 20
 //! years past the build is refused as well (`em_app::clock::clamp_restored`).
 //!
-//! The hardware-free parts (the marker word and the clock estimate) are plain functions at the top
+//! The hardware-free parts (the marker, request and key seed words) are plain functions at the top
 //! of this file, so the host tests compile them too; the block and its accessors are in `hw`.
 //! Every accessor is a plain function: callers (the mesh hooks, the panic handler, the halts)
 //! never touch the block. The one `unsafe` block of this module is the volatile access to it.
@@ -84,31 +84,18 @@ pub(crate) const fn mark_of(word: u32) -> Option<u8> {
     }
 }
 
-/// The best estimate of the current time: `last_secs` (the last stored time, 0 for none) plus the
-/// whole seconds of uptime since `last_at_ms`, on the wrapping millisecond clock now at `now_ms`.
-/// `None` if no time was ever stored. The caller still checks the result is storable.
-pub(crate) const fn estimate(last_secs: u32, last_at_ms: u32, now_ms: u32) -> Option<u32> {
-    if last_secs == 0 {
-        return None;
-    }
-    let elapsed_ms = now_ms.wrapping_sub(last_at_ms);
-    Some(last_secs.saturating_add(elapsed_ms / 1000))
-}
-
 #[cfg(target_os = "none")]
 pub use hw::*;
 
 #[cfg(target_os = "none")]
 mod hw {
-    use core::sync::atomic::{AtomicU32, Ordering};
-
-    use em_app::clock::{decode, encode_now, is_storable};
+    use em_app::clock::{Keeper, Kept, decode};
     use embassy_time::Instant;
     use esp_hal::ram;
 
     use super::{
-        KEY_CHECK_WORD, KEY_WORD, MARK_WORD, OTA_REQUEST, OTA_WORD, WORDS, estimate,
-        is_ota_request, key_check, key_of, mark_of, mark_word,
+        KEY_CHECK_WORD, KEY_WORD, MARK_WORD, OTA_REQUEST, OTA_WORD, WORDS, is_ota_request,
+        key_check, key_of, mark_of, mark_word,
     };
 
     /// The block. `static mut` because the volatile accesses in [`word`] are its only users; it is
@@ -119,11 +106,8 @@ mod hw {
     #[ram(unstable(rtc_fast, persistent))]
     static mut RETAINED: [u32; WORDS] = [0; WORDS];
 
-    /// The last time passed to [`store`] and the uptime in milliseconds when it was.
-    static LAST_SECS: AtomicU32 = AtomicU32::new(0);
-    static LAST_AT_MS: AtomicU32 = AtomicU32::new(0);
-    /// The slew lead stored with `LAST_SECS` (0 for none).
-    static LAST_LEAD: AtomicU32 = AtomicU32::new(0);
+    /// The time last kept in the block, for [`store_estimate`].
+    static KEEPER: Keeper = Keeper::new();
 
     fn now_ms() -> u32 {
         // The wrapping millisecond clock the mesh uses.
@@ -207,29 +191,32 @@ mod hw {
         decode(access(None))
     }
 
+    /// Writes the clock words and the slew-lead word.
+    fn write(k: Kept) {
+        access(Some(k.clock));
+        word(super::LEAD_WORD, Some(k.lead));
+    }
+
     /// Saves `t` (Unix seconds) in the retained block, and returns whether it did. A time outside `em_app::clock::is_storable`
     /// (not after 2026-03-01, or more than 20 years past the build) is refused.
     pub fn store(t: u32) -> bool {
-        if !is_storable(t, crate::BUILD_EPOCH) {
-            return false;
+        KEEPER
+            .store(t, now_ms(), crate::BUILD_EPOCH)
+            .map(write)
+            .is_some()
+    }
+
+    /// An explicit clock set: [`store`], but a time too early to be kept discards the retained one.
+    pub fn set(t: u32) {
+        if let Some(k) = KEEPER.set(t, now_ms(), crate::BUILD_EPOCH) {
+            write(k);
         }
-        LAST_LEAD.store(0, Ordering::Relaxed);
-        LAST_AT_MS.store(now_ms(), Ordering::Relaxed);
-        LAST_SECS.store(t, Ordering::Relaxed);
-        access(Some(encode_now(t)));
-        // A time stored on its own (a step) ends any slew the lead word described.
-        word(super::LEAD_WORD, Some(0));
-        true
     }
 
     /// Saves the part of a slew still to run (`lead_secs`, 0 for none) with the time `shown` that
     /// was stored with it, so a reset in the middle of a slew can resume it.
     pub fn store_lead(shown: u32, lead_secs: u32) {
-        LAST_LEAD.store(lead_secs, Ordering::Relaxed);
-        word(
-            super::LEAD_WORD,
-            Some(em_app::clock::encode_lead(shown, lead_secs)),
-        );
+        word(super::LEAD_WORD, Some(KEEPER.store_lead(shown, lead_secs)));
     }
 
     /// The slew-lead word, for `em_app::clock::restore_slew` at boot.
@@ -238,26 +225,11 @@ mod hw {
     }
 
     /// Saves the best estimate of the current time: the last stored time plus the uptime since.
-    /// Does nothing if no time was stored in this run. For the panic handler and the halts, which
+    /// Does nothing if no time is kept from this run. For the panic handler and the halts, which
     /// have no wall clock at hand.
     pub fn store_estimate() {
-        let Some(est) = estimate(
-            LAST_SECS.load(Ordering::Relaxed),
-            LAST_AT_MS.load(Ordering::Relaxed),
-            now_ms(),
-        ) else {
-            return;
-        };
-        // Never encode an implausible time, whatever the statics held.
-        if is_storable(est, crate::BUILD_EPOCH) {
-            access(Some(encode_now(est)));
-            // The lead word is bound to the time it was stored with: re-bind it to the estimate.
-            let last = LAST_SECS.load(Ordering::Relaxed);
-            let lead = em_app::clock::lead_after(last, LAST_LEAD.load(Ordering::Relaxed), est);
-            word(
-                super::LEAD_WORD,
-                Some(em_app::clock::encode_lead(est, lead)),
-            );
+        if let Some(k) = KEEPER.estimate(now_ms(), crate::BUILD_EPOCH) {
+            write(k);
         }
     }
 
@@ -311,32 +283,6 @@ mod tests {
                 assert_eq!(mark_of(w ^ (1 << bit)), None, "byte {b:#x} bit {bit}");
             }
         }
-    }
-
-    #[test]
-    fn estimate_needs_a_stored_time() {
-        assert_eq!(estimate(0, 0, 123_456), None);
-        assert_eq!(estimate(0, 5, 5), None);
-    }
-
-    #[test]
-    fn estimate_adds_whole_seconds_of_uptime() {
-        assert_eq!(estimate(1_800_000_000, 1_000, 1_000), Some(1_800_000_000));
-        assert_eq!(estimate(1_800_000_000, 1_000, 1_999), Some(1_800_000_000));
-        assert_eq!(estimate(1_800_000_000, 1_000, 2_000), Some(1_800_000_001));
-        assert_eq!(estimate(1_800_000_000, 0, 61_500), Some(1_800_000_061));
-    }
-
-    #[test]
-    fn estimate_survives_the_millisecond_wrap() {
-        // Stored 1 s before the 49.7-day wrap, read 2.5 s later.
-        let at = u32::MAX - 999;
-        assert_eq!(estimate(1_800_000_000, at, 1_500), Some(1_800_000_002));
-    }
-
-    #[test]
-    fn estimate_saturates() {
-        assert_eq!(estimate(u32::MAX - 1, 0, 10_000), Some(u32::MAX));
     }
 
     #[test]

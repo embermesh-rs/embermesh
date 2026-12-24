@@ -141,7 +141,19 @@ pub fn parse_boot_info(text: &str) -> Result<BootInfo> {
 /// M1 and M6 ids (`nRF52840-ThinkNodeM1-v1`, `nRF52840-ThinkNodeM6-v1`) are refused for the M3.
 /// The stock Elecrow bootloader's drive is labelled `ELECROWBOOT`, but its Board-ID is not known,
 /// so it is not listed: it is an unknown id, as any other.
-const NRF52_BOARDS: [&str; 12] = [
+///
+/// `elecrow-thinknode-m1`: the same with the OTAFIX `thinknode_m1` build, Model `ELECROW
+/// ThinkNodeM1`, Board-ID `nRF52840-ThinkNodeM1-v1`. The M3 and M6 ids are refused for it. The
+/// stock drive has the M3's label, `ELECROWBOOT`, so the label cannot tell the two apart.
+///
+/// `lilygo-techo` and `lilygo-techo-lite`: the Lite's stock bootloader (there is no other) reads
+/// Model `Lilygo`, Board-ID `T-Echo-Lite-nRF52840`; the T-Echo's reads Model `LilyGo T-Echo`,
+/// Board-ID `nRF52840-TEcho-v1` (OTAFIX) or `LilyGo-T-Echo-v1`. The Lite's id starts with the
+/// T-Echo's name, so a T-Echo name counts as the Lite's exactly when `lite` follows it
+/// ([`names_techo`]), and each board refuses a drive that names the other in either field. The
+/// maker's name alone names neither: it is an unknown id for both, and is refused for every board
+/// of another maker.
+const NRF52_BOARDS: [&str; 14] = [
     "xiao-nrf52840",
     "heltec-t1",
     "rak3401-1w",
@@ -154,6 +166,8 @@ const NRF52_BOARDS: [&str; 12] = [
     "seeed-wio-tracker-l1",
     "rak-wismesh-tag",
     "elecrow-thinknode-m3",
+    "elecrow-thinknode-m1",
+    "lilygo-techo-lite",
 ];
 
 /// The words that put a Model or Board-ID in a board's family.
@@ -166,10 +180,10 @@ fn family_words(board: &str) -> &'static [&'static str] {
         "heltec-t1" => &["heltec", "mesh-node-t1"],
         "heltec-t096" => &["heltec", "t096"],
         "rak3401-1w" | "rak4631" => &["rak"],
-        "lilygo-techo" => &["techo", "t-echo", "t_echo", "lilygo"],
         // The RAK4631's bootloader, which a factory Tag has.
         "rak-wismesh-tag" => &["wisblock-rak4631-board"],
-        // The Wio Tracker L1 and the ThinkNode M3 are named by their whole ids only.
+        // The Wio Tracker L1 and the ThinkNodes are named by their whole ids only; the two T-Echos
+        // by `names_techo`.
         _ => &[],
     }
 }
@@ -183,6 +197,8 @@ fn whole_ids(board: &str) -> &'static [&'static str] {
         "seeed-wio-tracker-l1" => &["tracker l1"],
         "rak-wismesh-tag" => &["wismesh-tag", "wismesh tag"],
         "elecrow-thinknode-m3" => &["nrf52840-thinknode-m3-v1", "thinknode-m3"],
+        "elecrow-thinknode-m1" => &["nrf52840-thinknodem1-v1", "thinknodem1"],
+        "lilygo-techo-lite" => &["t-echo-lite-nrf52840"],
         _ => &[],
     }
 }
@@ -224,9 +240,13 @@ fn sibling_words(board: &str) -> &'static [(&'static [&'static str], &'static st
             (&["t1000"], "seeed-t1000e"),
         ],
         "rak-wismesh-tag" => &[(&["rak3401"], "rak3401-1w")],
-        // Boards this tool does not support, so named for the message only.
+        // This tool does not support the M6, so it is named for the message only.
         "elecrow-thinknode-m3" => &[
-            (&["thinknodem1", "thinknode-m1"], "ThinkNode M1"),
+            (&["thinknodem1", "thinknode-m1"], "elecrow-thinknode-m1"),
+            (&["thinknodem6", "thinknode-m6"], "ThinkNode M6"),
+        ],
+        "elecrow-thinknode-m1" => &[
+            (&["thinknode-m3", "thinknodem3"], "elecrow-thinknode-m3"),
             (&["thinknodem6", "thinknode-m6"], "ThinkNode M6"),
         ],
         _ => &[],
@@ -256,6 +276,21 @@ fn has_whole_word(text: &str, w: &str) -> bool {
             .next()
             .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         starts && ends
+    })
+}
+
+/// Whether `text` names the T-Echo Lite (`lite`) or the T-Echo: a T-Echo name at the start of a word
+/// that is, or is not, followed by `lite`. A text can name both.
+fn names_techo(text: &str, lite: bool) -> bool {
+    ["techo", "t-echo", "t_echo"].iter().any(|w| {
+        text.match_indices(w).any(|(i, _)| {
+            let starts = text[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            let rest = text[i + w.len()..].trim_start_matches(['-', '_', ' ']);
+            starts && rest.starts_with("lite") == lite
+        })
     })
 }
 
@@ -338,6 +373,13 @@ pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
         ));
     }
     let text = format!("{} {}", info.model, info.board_id).to_ascii_lowercase();
+    // Each field is read on its own, so that a Board-ID starting with `Lite` cannot turn the
+    // Model's T-Echo into a Lite.
+    let techo = |lite: bool| {
+        [&info.model, &info.board_id]
+            .iter()
+            .any(|f| names_techo(&f.to_ascii_lowercase(), lite))
+    };
     // The Wio Tracker L1 1W is not supported and wired differently: an id that names it is never the
     // L1's.
     if board == "seeed-wio-tracker-l1" && has_word(&text, "1w") {
@@ -353,6 +395,11 @@ pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
     let hits = |b: &str| {
         family_words(b).iter().any(|w| has_word(&text, w))
             || whole_ids(b).iter().any(|w| has_whole_word(&text, w))
+            || match b {
+                "lilygo-techo" => techo(false),
+                "lilygo-techo-lite" => techo(true),
+                _ => false,
+            }
     };
     let sibling = sibling_words(board)
         .iter()
@@ -363,6 +410,12 @@ pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
         .or_else(|| {
             (board == "heltec-t114" && T1_WORDS.iter().any(|w| has_whole_word(&text, w)))
                 .then_some("heltec-t1")
+        })
+        // Each T-Echo refuses the other's name in either field.
+        .or_else(|| match board {
+            "lilygo-techo" => techo(true).then_some("lilygo-techo-lite"),
+            "lilygo-techo-lite" => techo(false).then_some("lilygo-techo"),
+            _ => None,
         });
     // A whole id of another board (the T096's `HT-n5262G`, the T114's `HT-n5262`) is a hard
     // refusal even when another field names this board: a drive that reports both is not this
@@ -375,7 +428,14 @@ pub fn check_boot_info(info: &BootInfo, board: &str) -> Result<bool> {
     let other = match sibling.or_else(whole_other) {
         Some(b) => Some(b),
         None if hits(board) => return Ok(true),
-        None => NRF52_BOARDS.into_iter().find(|b| *b != board && hits(b)),
+        None => NRF52_BOARDS
+            .into_iter()
+            .find(|b| *b != board && hits(b))
+            // The maker's name alone, for a board of another maker.
+            .or_else(|| {
+                (!board.starts_with("lilygo-") && has_word(&text, "lilygo"))
+                    .then_some("LilyGo board")
+            }),
     };
     match other {
         Some(b) => Err(Error::new(
@@ -923,6 +983,111 @@ mod tests {
     }
 
     #[test]
+    fn the_thinknode_m1_is_named_by_its_own_id_only() {
+        let info = |model: &str, id: &str| BootInfo {
+            version: "UF2 Bootloader 0.9.2".into(),
+            model: model.into(),
+            board_id: id.into(),
+            softdevice: None,
+        };
+        const M1: &str = "elecrow-thinknode-m1";
+        for own in [
+            info("ELECROW ThinkNodeM1", "nRF52840-ThinkNodeM1-v1"),
+            info("", "nRF52840-ThinkNodeM1-v1"),
+        ] {
+            assert!(check_boot_info(&own, M1).unwrap());
+            for b in NRF52_BOARDS.into_iter().filter(|b| *b != M1) {
+                let e = check_boot_info(&own, b).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::OtherBoard, "{b}");
+                assert!(
+                    e.to_string().contains("that is a elecrow-thinknode-m1"),
+                    "{b}"
+                );
+            }
+        }
+        // The M3 and the M6 are refused, also when the other field names the M1.
+        for (model, id) in [
+            ("ELECROW ThinkNode-M3", "nRF52840-ThinkNode-M3-v1"),
+            ("ELECROW ThinkNodeM6", "nRF52840-ThinkNodeM6-v1"),
+            ("ELECROW ThinkNodeM1", "nRF52840-ThinkNode-M3-v1"),
+            ("ELECROW ThinkNodeM6", "nRF52840-ThinkNodeM1-v1"),
+        ] {
+            let e = check_boot_info(&info(model, id), M1).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{model} {id}");
+        }
+        // Other boards' ids are refused; the unknown stock id and near names are only unknown.
+        for (model, id) in [
+            ("LilyGo T-Echo", "nRF52840-TEcho-v1"),
+            ("Lilygo", "T-Echo-Lite-nRF52840"),
+            ("WisBlock RAK4631", "WisBlock-RAK4631-Board"),
+        ] {
+            assert!(check_boot_info(&info(model, id), M1).is_err(), "{id}");
+        }
+        for id in ["ELECROWBOOT", "nRF52840-ThinkNodeM1-v2", "ThinkNodeM10"] {
+            assert!(!check_boot_info(&info("", id), M1).unwrap(), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_two_techos_never_take_each_others_bootloader() {
+        let info = |model: &str, id: &str| BootInfo {
+            version: "UF2 Bootloader 0.6.1".into(),
+            model: model.into(),
+            board_id: id.into(),
+            softdevice: None,
+        };
+        const TECHO: &str = "lilygo-techo";
+        const LITE: &str = "lilygo-techo-lite";
+        let refused = |i: &BootInfo, board: &str, is: &str| {
+            let e = check_boot_info(i, board).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::OtherBoard, "{i:?} as {board}");
+            assert!(
+                e.to_string().contains(&format!("that is a {is}, not")),
+                "{e}"
+            );
+        };
+        // The Lite's stock bootloader, as its INFO_UF2.TXT reads, and with either field missing.
+        for i in [
+            info("Lilygo", "T-Echo-Lite-nRF52840"),
+            info("", "T-Echo-Lite-nRF52840"),
+            info("LilyGo T-Echo Lite", ""),
+            info("", "nRF52840-TEchoLite-v1"),
+        ] {
+            assert!(check_boot_info(&i, LITE).unwrap(), "{i:?}");
+            for b in NRF52_BOARDS.into_iter().filter(|b| *b != LITE) {
+                refused(&i, b, LITE);
+            }
+        }
+        // A real T-Echo's.
+        for i in [
+            info("LilyGo T-Echo", "nRF52840-TEcho-v1"),
+            info("LilyGo T-Echo", "LilyGo-T-Echo-v1"),
+            info("Lilygo", "nRF52840-TEcho-v1"),
+            info("LilyGo T-Echo", ""),
+            info("", "LilyGo_T-Echo_nRF52840"),
+            info("LilyGo T-Echo", "Lite-nRF52840"),
+        ] {
+            assert!(check_boot_info(&i, TECHO).unwrap(), "{i:?}");
+            for b in NRF52_BOARDS.into_iter().filter(|b| *b != TECHO) {
+                refused(&i, b, TECHO);
+            }
+        }
+        // One field each: neither board takes it.
+        let mixed = info("LilyGo T-Echo", "T-Echo-Lite-nRF52840");
+        refused(&mixed, TECHO, LITE);
+        refused(&mixed, LITE, TECHO);
+        // The maker alone: unknown for its own boards, refused for the others.
+        let bare = info("Lilygo", "nRF52840-Mystery-v1");
+        for b in NRF52_BOARDS {
+            if b.starts_with("lilygo-") {
+                assert!(!check_boot_info(&bare, b).unwrap(), "{b}");
+            } else {
+                refused(&bare, b, "LilyGo board");
+            }
+        }
+    }
+
+    #[test]
     fn the_thinknode_m3_is_named_by_its_own_id_only() {
         let info = |model: &str, id: &str| BootInfo {
             version: "UF2 Bootloader 0.9.2".into(),
@@ -1121,6 +1286,8 @@ mod tests {
             ("seeed-wio-tracker-l1", "TRACKER L1"),
             ("rak-wismesh-tag", "WisMesh-Tag"),
             ("elecrow-thinknode-m3", "nRF52840-ThinkNode-M3-v1"),
+            ("elecrow-thinknode-m1", "nRF52840-ThinkNodeM1-v1"),
+            ("lilygo-techo-lite", "T-Echo-Lite-nRF52840"),
         ];
         for (own, id) in ids {
             let info = BootInfo {
@@ -1230,6 +1397,8 @@ mod tests {
             "seeed-wio-tracker-l1",
             "rak-wismesh-tag",
             "elecrow-thinknode-m3",
+            "elecrow-thinknode-m1",
+            "lilygo-techo-lite",
         ] {
             assert_eq!(bond_from_current_uf2(b, &cur).unwrap(), bond);
         }

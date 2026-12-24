@@ -17,6 +17,10 @@
 //! stock Heltec 0.9.0) leaves the SoftDevice unknown, and then only the app-base rule below
 //! applies.
 //!
+//! The way back from GDFU (see [`crate::gdfu`]). An installed `gdfu-` version cannot be compared
+//! with an OTAFIX one, so it is taken as a switch of bootloader: the Board-ID must match and the
+//! `SoftDevice:` line must be there and name the pinned SoftDevice.
+//!
 //! SoftDevice to app base (the first flash address above the SoftDevice, which is where the
 //! board's `app.bin` starts): S140 6.1.1 is 0x26000 (152 KiB; Nordic's S140 v6.1.1 release
 //! notes and the Adafruit nRF52 bootloader's `linker/nrf52840.ld`, `FLASH ORIGIN = 0x26000`
@@ -33,9 +37,9 @@ use crate::layout::{NRF52840, layout};
 use crate::{Error, ErrorKind, Result};
 
 /// The most bytes of any one pinned field that is read.
-const MAX_FIELD: usize = 256;
+pub(crate) const MAX_FIELD: usize = 256;
 /// The most `replacesBoardIds` that are read.
-const MAX_REPLACES: usize = 16;
+pub(crate) const MAX_REPLACES: usize = 16;
 
 /// The `bootloader` object of the release manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -68,14 +72,14 @@ pub struct OtafixPlan {
 /// A bootloader version: the numeric core and the OTAFIX and BP release numbers, if any. The
 /// derived order is the update order: core first, then OTAFIX (none is lowest), then BP.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Version {
+pub(crate) struct Version {
     core: [u32; 3],
     otafix: Option<[u32; 2]>,
     bp: Option<[u32; 2]>,
 }
 
 /// A run of ASCII digits at the start of `s` and the rest.
-fn number(s: &str) -> Option<(u32, &str)> {
+pub(crate) fn number(s: &str) -> Option<(u32, &str)> {
     let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (d, rest) = s.split_at(end);
     if d.is_empty() {
@@ -95,7 +99,7 @@ fn pair(s: &str) -> Option<[u32; 2]> {
 /// first token that starts with a digit (after an optional `v`) must read `major.minor[.patch]`,
 /// then optional `-OTAFIX<a>.<b>` and `-BP<c>.<d>` parts; anything else after them (git
 /// describe suffixes) is ignored. `None` when there is no such token.
-fn parse_version(text: &str) -> Option<Version> {
+pub(crate) fn parse_version(text: &str) -> Option<Version> {
     let token = text.split_whitespace().find(|t| {
         t.strip_prefix(['v', 'V'])
             .unwrap_or(t)
@@ -140,7 +144,7 @@ pub fn softdevice_app_base(softdevice: &str) -> Option<u32> {
 
 /// A SoftDevice name in one form for comparing: lower case, words separated by one space, the
 /// word `version` and a `v` before the number dropped (`S140 version 7.3.0` is `s140 7.3.0`).
-fn normalize_softdevice(s: &str) -> String {
+pub(crate) fn normalize_softdevice(s: &str) -> String {
     let words: Vec<&str> = s
         .split_whitespace()
         .filter(|w| !w.eq_ignore_ascii_case("version"))
@@ -152,20 +156,38 @@ fn normalize_softdevice(s: &str) -> String {
     words.join(" ").to_ascii_lowercase()
 }
 
-fn err(kind: ErrorKind, msg: impl Into<String>) -> Error {
+pub(crate) fn err(kind: ErrorKind, msg: impl Into<String>) -> Error {
     Error::new(kind, msg)
 }
 
-/// Checks the pin: sizes bounded, a parseable version, no empty Board-ID.
-fn check_pinned(p: &Pinned) -> Result<Version> {
+/// The app base of `board`, or `E_LAYOUT` when it is not an nRF52840 board.
+pub(crate) fn nrf52840_app_base(board: &str) -> Result<u32> {
+    layout(board)
+        .filter(|l| l.chip == NRF52840)
+        .and_then(|l| l.file("app.bin"))
+        .map(|f| f.addr)
+        .ok_or_else(|| {
+            err(
+                ErrorKind::Layout,
+                format!("{} is not an nRF52840 board", clean_name(board)),
+            )
+        })
+}
+
+/// Whether a field of the pin is over its bound.
+pub(crate) fn too_long(p: &Pinned) -> bool {
     let long = |s: &str| s.len() > MAX_FIELD;
-    if long(&p.name)
+    long(&p.name)
         || long(&p.version)
         || long(&p.board_id)
         || long(&p.softdevice)
         || p.replaces_board_ids.len() > MAX_REPLACES
         || p.replaces_board_ids.iter().any(|s| long(s))
-    {
+}
+
+/// Checks the pin: sizes bounded, a parseable version, no empty Board-ID.
+fn check_pinned(p: &Pinned) -> Result<Version> {
+    if too_long(p) {
         return Err(err(
             ErrorKind::OtafixInput,
             "the pinned bootloader is malformed (a field is too long)",
@@ -199,20 +221,15 @@ fn check_pinned(p: &Pinned) -> Result<Version> {
 /// - [`ErrorKind::OtafixVersion`]: the installed version cannot be read and the Board-ID is not
 ///   a stock one.
 /// - [`ErrorKind::OtafixNotNewer`]: the installed version is equal to or newer than the pin.
-/// - [`ErrorKind::OtafixSd`]: the pinned SoftDevice's app base is not the board's, or the
-///   SoftDevice installed on the node (when the bootloader reports it) is not the pinned one.
+/// - [`ErrorKind::OtafixSd`]: the pinned SoftDevice's app base is not the board's, the
+///   SoftDevice installed on the node (when the bootloader reports it) is not the pinned one,
+///   or the installed bootloader is GDFU and reports no SoftDevice.
 pub fn otafix_check(board: &str, info: &BootInfo, pinned: &Pinned) -> Result<OtafixPlan> {
-    let l = layout(board)
-        .filter(|l| l.chip == NRF52840)
-        .and_then(|l| l.file("app.bin"))
-        .ok_or_else(|| {
-            err(
-                ErrorKind::Layout,
-                format!("{} is not an nRF52840 board", clean_name(board)),
-            )
-        })?;
+    let app_base = nrf52840_app_base(board)?;
     let want = check_pinned(pinned)?;
-    let stock = pinned.replaces_board_ids.contains(&info.board_id);
+    // GDFU reports its own board's id: a stock id under it is another board.
+    let from_gdfu = crate::gdfu::version_token(&info.version).is_some();
+    let stock = !from_gdfu && pinned.replaces_board_ids.contains(&info.board_id);
     if info.board_id != pinned.board_id && !stock {
         let mut ids = alloc::vec![pinned.board_id.as_str()];
         ids.extend(pinned.replaces_board_ids.iter().map(String::as_str));
@@ -226,9 +243,21 @@ pub fn otafix_check(board: &str, info: &BootInfo, pinned: &Pinned) -> Result<Ota
             ),
         ));
     }
+    // GDFU's version is on another scale: nothing to compare, but the SoftDevice must be known.
+    if from_gdfu && info.softdevice.is_none() {
+        return Err(err(
+            ErrorKind::OtafixSd,
+            format!(
+                "the installed GDFU bootloader reports no SoftDevice, so it cannot be shown that \
+                 the {} build ({}) would boot",
+                clean_name(&pinned.name),
+                clean_name(&pinned.softdevice)
+            ),
+        ));
+    }
     // An unreadable version is accepted only from a known stock bootloader (by its Board-ID).
-    match parse_version(&info.version) {
-        None if !stock => {
+    match (!from_gdfu).then(|| parse_version(&info.version)) {
+        Some(None) if !stock => {
             return Err(err(
                 ErrorKind::OtafixVersion,
                 format!(
@@ -238,7 +267,7 @@ pub fn otafix_check(board: &str, info: &BootInfo, pinned: &Pinned) -> Result<Ota
                 ),
             ));
         }
-        Some(have) if have.cmp(&want) != Ordering::Less => {
+        Some(Some(have)) if have.cmp(&want) != Ordering::Less => {
             return Err(err(
                 ErrorKind::OtafixNotNewer,
                 format!(
@@ -256,7 +285,7 @@ pub fn otafix_check(board: &str, info: &BootInfo, pinned: &Pinned) -> Result<Ota
         }
         _ => {}
     }
-    if softdevice_app_base(&pinned.softdevice) != Some(l.addr) {
+    if softdevice_app_base(&pinned.softdevice) != Some(app_base) {
         return Err(err(
             ErrorKind::OtafixSd,
             format!(
@@ -266,7 +295,7 @@ pub fn otafix_check(board: &str, info: &BootInfo, pinned: &Pinned) -> Result<Ota
                 clean_name(&pinned.version),
                 clean_name(&pinned.softdevice),
                 clean_name(board),
-                l.addr
+                app_base
             ),
         ));
     }
@@ -288,7 +317,7 @@ pub fn otafix_check(board: &str, info: &BootInfo, pinned: &Pinned) -> Result<Ota
         stock,
         from: info.version.clone(),
         to: pinned.version.clone(),
-        app_base: l.addr,
+        app_base,
     })
 }
 
@@ -643,6 +672,48 @@ mod tests {
             );
         }
         otafix_after_check(&info(&otafix_text(VER, "Heltec-T1")), &p).unwrap();
+    }
+
+    #[test]
+    fn an_installed_gdfu_is_a_switch_with_a_matching_softdevice() {
+        let gdfu = |id: &str, sd: &str| {
+            info(&format!(
+                "UF2 Bootloader gdfu-2026.12.3-em1 lib/nrfx (v2.0.0)\nModel: m\nBoard-ID: {id}\n{sd}"
+            ))
+        };
+        for e in &LOCK {
+            let p = pin(e);
+            let sd = format!("SoftDevice: {}\n", e.3);
+            let plan = otafix_check(e.0, &gdfu(e.1, &sd), &p).unwrap();
+            assert_eq!(plan.to, VER);
+            assert!(!plan.stock);
+            // Missing and wrong SoftDevice lines are refused.
+            let other = if e.3 == "S140 6.1.1" {
+                "SoftDevice: S140 version 7.3.0\n"
+            } else {
+                "SoftDevice: S140 version 6.1.1\n"
+            };
+            for bad in ["", "SoftDevice: \n", "SoftDevice: not found\n", other] {
+                assert_eq!(
+                    kind(otafix_check(e.0, &gdfu(e.1, bad), &p)),
+                    ErrorKind::OtafixSd,
+                    "{} {bad:?}",
+                    e.1
+                );
+            }
+            // The Board-ID still has to match.
+            assert_eq!(
+                kind(otafix_check(e.0, &gdfu("HT-n5262", &sd), &p)),
+                ErrorKind::OtafixBoard
+            );
+        }
+        // Under GDFU a stock id is another board: a RAK4631 is not a RAK3401.
+        let rak = pin(&LOCK[4]);
+        let i = gdfu("WisBlock-RAK4631-Board", "SoftDevice: S140 6.1.1\n");
+        assert_eq!(
+            kind(otafix_check("rak3401-1w", &i, &rak)),
+            ErrorKind::OtafixBoard
+        );
     }
 
     #[test]

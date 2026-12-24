@@ -454,7 +454,7 @@ impl Ui {
         }
         self.quick = None;
         self.screen = Screen::Section(Section::Apps);
-        self.apps.open = Some(Open::new(crate::screens::apps::AppId::Firmware));
+        self.apps.open = Some(Open::new(crate::screens::apps::BuiltIn::Firmware));
         self.fw_follow();
     }
 

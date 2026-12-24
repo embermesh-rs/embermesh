@@ -744,6 +744,8 @@ mod tests {
             snr_x4: None,
             sent_as_flood: false,
             via_app: false,
+            #[cfg(feature = "apps")]
+            by_card_app: false,
         }
     }
 

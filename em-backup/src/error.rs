@@ -45,6 +45,21 @@ pub enum ErrorKind {
     OtafixSd,
     /// After the update the drive does not show the pinned bootloader (`E_OTAFIX_NOT_APPLIED`).
     OtafixNotApplied,
+    /// The pinned GDFU bootloader of the manifest is not usable (`E_GDFU_INPUT`).
+    GdfuInput,
+    /// The installed bootloader's Board-ID is not the pinned one's or one it replaces
+    /// (`E_GDFU_BOARD`).
+    GdfuBoard,
+    /// The installed bootloader's version cannot be read (`E_GDFU_VERSION`).
+    GdfuVersion,
+    /// The installed GDFU is newer than the pin, or the same and no reinstall was asked for
+    /// (`E_GDFU_NOT_NEWER`).
+    GdfuNotNewer,
+    /// The pinned SoftDevice does not fit the board, or the installed one is not it or is not
+    /// reported (`E_GDFU_SD`).
+    GdfuSd,
+    /// After the update the drive does not show the pinned GDFU (`E_GDFU_NOT_APPLIED`).
+    GdfuNotApplied,
 }
 
 impl ErrorKind {
@@ -69,6 +84,12 @@ impl ErrorKind {
             ErrorKind::OtafixNotNewer => "E_OTAFIX_NOT_NEWER",
             ErrorKind::OtafixSd => "E_OTAFIX_SD",
             ErrorKind::OtafixNotApplied => "E_OTAFIX_NOT_APPLIED",
+            ErrorKind::GdfuInput => "E_GDFU_INPUT",
+            ErrorKind::GdfuBoard => "E_GDFU_BOARD",
+            ErrorKind::GdfuVersion => "E_GDFU_VERSION",
+            ErrorKind::GdfuNotNewer => "E_GDFU_NOT_NEWER",
+            ErrorKind::GdfuSd => "E_GDFU_SD",
+            ErrorKind::GdfuNotApplied => "E_GDFU_NOT_APPLIED",
         }
     }
 }

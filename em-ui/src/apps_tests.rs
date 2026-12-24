@@ -8,7 +8,7 @@ use crate::app::{Screen, Section, Ui};
 use crate::geom::Rect;
 use crate::input::{InputEvent, Key};
 use crate::model::*;
-use crate::screens::apps::{self, AppId, Open};
+use crate::screens::apps::{self, BuiltIn, Open};
 use crate::screens::sysinfo::{self, REFRESH_MS, Row};
 use crate::sim::*;
 use crate::theme::{self, BACK_HIT, BG, CONTENT, FOCUS};
@@ -68,7 +68,7 @@ fn pixel(ui: &Ui, x: u16, y: u16) -> embedded_graphics_core::pixelcolor::Rgb565 
 fn the_list_shows_system_info_only_when_the_node_offers_it() {
     let mut n = FakeNode::sample();
     let ui = on_list(&mut n);
-    assert_eq!(ui.apps.offered, [AppId::SystemInfo]);
+    assert_eq!(ui.apps.offered, [BuiltIn::SystemInfo]);
     assert_eq!(ui.section(), Some(Section::Apps));
     // The row is drawn: the focused row's accent bar is at its left edge.
     let r = apps::row_rect(0);
@@ -106,7 +106,7 @@ fn the_list_follows_the_node_when_the_section_is_opened_again() {
     key(&mut ui, &mut n, 8, T);
     n.system = Some(sample_system());
     key(&mut ui, &mut n, b'a', T);
-    assert_eq!(ui.apps.offered, [AppId::SystemInfo]);
+    assert_eq!(ui.apps.offered, [BuiltIn::SystemInfo]);
 }
 
 #[test]
@@ -128,7 +128,10 @@ fn keys_open_the_app_and_back_out_one_step_at_a_time() {
     let mut n = FakeNode::sample();
     let mut ui = on_list(&mut n);
     key(&mut ui, &mut n, 13, T);
-    assert_eq!(ui.apps.open.as_ref().map(Open::id), Some(AppId::SystemInfo));
+    assert_eq!(
+        ui.apps.open.as_ref().map(Open::id),
+        Some(BuiltIn::SystemInfo)
+    );
     key(&mut ui, &mut n, 8, T);
     assert!(ui.apps.open.is_none());
     assert_eq!(ui.section(), Some(Section::Apps), "the list, not Home");

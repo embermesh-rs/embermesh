@@ -10,6 +10,7 @@ mod cli;
 mod dfu_pkg;
 mod elf;
 mod flash;
+mod gdfu;
 mod image;
 mod menu;
 mod ota;
@@ -430,6 +431,19 @@ fn dispatch() -> Result<()> {
             };
             otafix::pack_file(&a.uf2, &expect, &a.out)?;
         }
+        cli::Command::GdfuPack(a) => {
+            let expect = gdfu::Expect {
+                bootloader: otafix::Expect {
+                    board: a.package.board,
+                    version: &a.package.version,
+                    board_id: &a.package.board_id,
+                    softdevice: &a.package.softdevice,
+                },
+                gdfu_board: a.gdfu_board,
+                band: a.band,
+            };
+            gdfu::pack_file(&a.package.uf2, &expect, &a.package.out)?;
+        }
         cli::Command::OtaKeygen(dir) => {
             let (path, public) = ota::keygen(&dir)?;
             write_text(
@@ -666,6 +680,46 @@ mod tests {
     }
 
     #[test]
+    fn list_json_shows_the_thinknode_m1_and_the_techo_lite_untested_with_five_released_images() {
+        let j = list_json();
+        for (name, alias, title, prefix) in [
+            (
+                "elecrow-thinknode-m1",
+                "m1",
+                "Elecrow ThinkNode M1",
+                "elecrow_thinknode_m1",
+            ),
+            (
+                "lilygo-techo-lite",
+                "techo-lite",
+                "LilyGo T-Echo Lite",
+                "lilygo_techo_lite",
+            ),
+        ] {
+            assert!(j.contains(&format!(
+                r#"{{"name":"{name}","alias":"{alias}","title":"{title}","chip":"nrf52840","status":"untested"}}"#
+            )));
+            for (role, node) in [
+                ("companion", true),
+                ("repeater", true),
+                ("room-server", true),
+                ("sensor", true),
+                ("kiss", true),
+                ("maint", false),
+                ("wipe", false),
+            ] {
+                let bin = format!("{prefix}_{}", role.replace('-', "_"));
+                assert!(
+                    j.contains(&format!(
+                        r#"{{"board":"{name}","role":"{role}","bin":"{bin}","shipped":{node},"release":{node}}}"#
+                    )),
+                    "{bin}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn board_status_matches_the_web_flasher() {
         for b in table::Board::ALL {
             assert_eq!(
@@ -680,10 +734,10 @@ mod tests {
     #[test]
     fn plan_all_is_the_shipped_set_in_order() {
         let steps = plan(&[], &[]).unwrap();
-        assert_eq!(steps.len(), 56 + 24 + 7 + 7 + 21 + 18 + 10 + 9 + 6);
+        assert_eq!(steps.len(), 66 + 28 + 7 + 7 + 21 + 18 + 10 + 9 + 6);
         assert_eq!(steps[0].0.bin, "xiao_nrf52840_repeater");
         assert!(
-            steps[..56]
+            steps[..66]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf52840 && i.shipped && !d)
         );
@@ -714,54 +768,59 @@ mod tests {
         // The ThinkNode M3's images (released, marked untested) follow them.
         assert_eq!(steps[51].0.bin, "elecrow_thinknode_m3_companion");
         assert_eq!(steps[55].0.bin, "elecrow_thinknode_m3_kiss");
-        assert!(steps[31..56].iter().all(|(i, _)| i.shipped && i.release));
-        // The twelve maint and the twelve wipe tool images follow the shipped nRF52840 images.
+        // The ThinkNode M1's and the T-Echo Lite's (released, marked untested) come last.
+        assert_eq!(steps[56].0.bin, "elecrow_thinknode_m1_companion");
+        assert_eq!(steps[60].0.bin, "elecrow_thinknode_m1_kiss");
+        assert_eq!(steps[61].0.bin, "lilygo_techo_lite_companion");
+        assert_eq!(steps[65].0.bin, "lilygo_techo_lite_kiss");
+        assert!(steps[31..66].iter().all(|(i, _)| i.shipped && i.release));
+        // The fourteen maint and the fourteen wipe tool images follow the shipped nRF52840 images.
         assert!(
-            steps[56..68]
+            steps[66..80]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf52840 && i.role == table::Role::Maint && !d)
         );
         assert!(
-            steps[68..80]
+            steps[80..94]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf52840 && i.role == table::Role::Wipe && !d)
         );
         assert!(
-            steps[80..87]
+            steps[94..101]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Nrf54l15 && !d)
         );
-        assert!(steps[87..94].iter().all(|(_, d)| *d));
+        assert!(steps[101..108].iter().all(|(_, d)| *d));
         // The ESP32-S3 images come last, XIAO first.
         assert!(
-            steps[94..]
+            steps[108..]
                 .iter()
                 .all(|(i, d)| i.chip == Chip::Esp32s3 && !d)
         );
-        assert_eq!(steps[94].0.bin, "xiao_esp32s3_companion");
-        assert_eq!(steps[99].0.bin, "xiao_esp32s3_observer");
-        assert_eq!(steps[100].0.bin, "xiao_esp32s3_repeater_uplink");
-        assert_eq!(steps[101].0.bin, "xiao_esp32s3_room_server_uplink");
-        assert_eq!(steps[102].0.bin, "xiao_esp32s3_repeater_bridge_rs232");
-        assert_eq!(steps[103].0.bin, "xiao_esp32s3_repeater_bridge_espnow");
-        assert_eq!(steps[108].0.bin, "rak3112_kiss");
-        assert_eq!(steps[109].0.bin, "rak3112_observer");
-        assert_eq!(steps[113].0.bin, "rak3112_repeater_bridge_espnow");
+        assert_eq!(steps[108].0.bin, "xiao_esp32s3_companion");
+        assert_eq!(steps[113].0.bin, "xiao_esp32s3_observer");
+        assert_eq!(steps[114].0.bin, "xiao_esp32s3_repeater_uplink");
+        assert_eq!(steps[115].0.bin, "xiao_esp32s3_room_server_uplink");
+        assert_eq!(steps[116].0.bin, "xiao_esp32s3_repeater_bridge_rs232");
+        assert_eq!(steps[117].0.bin, "xiao_esp32s3_repeater_bridge_espnow");
+        assert_eq!(steps[122].0.bin, "rak3112_kiss");
+        assert_eq!(steps[123].0.bin, "rak3112_observer");
+        assert_eq!(steps[127].0.bin, "rak3112_repeater_bridge_espnow");
         // The three Heltec WiFi LoRa 32 boards follow with six images each, then the T-Deck.
-        assert_eq!(steps[114].0.bin, "heltec_v3_companion");
-        assert_eq!(steps[119].0.bin, "heltec_v3_observer");
-        assert_eq!(steps[120].0.bin, "heltec_v4_companion");
-        assert_eq!(steps[126].0.bin, "heltec_v4r8_companion");
-        assert_eq!(steps[131].0.bin, "heltec_v4r8_observer");
+        assert_eq!(steps[128].0.bin, "heltec_v3_companion");
+        assert_eq!(steps[133].0.bin, "heltec_v3_observer");
+        assert_eq!(steps[134].0.bin, "heltec_v4_companion");
+        assert_eq!(steps[140].0.bin, "heltec_v4r8_companion");
+        assert_eq!(steps[145].0.bin, "heltec_v4r8_observer");
         // The T-Beam 1W follows with the RAK3112's ten images, then the T-Deck.
-        assert_eq!(steps[132].0.bin, "lilygo_tbeam_1w_companion");
-        assert_eq!(steps[141].0.bin, "lilygo_tbeam_1w_repeater_bridge_espnow");
+        assert_eq!(steps[146].0.bin, "lilygo_tbeam_1w_companion");
+        assert_eq!(steps[155].0.bin, "lilygo_tbeam_1w_repeater_bridge_espnow");
         // The Station G2's nine images and the T-Beam Supreme's six.
-        assert_eq!(steps[142].0.bin, "station_g2_companion");
-        assert_eq!(steps[150].0.bin, "station_g2_repeater_bridge_espnow");
-        assert_eq!(steps[151].0.bin, "lilygo_tbeam_supreme_companion");
-        assert_eq!(steps[156].0.bin, "lilygo_tbeam_supreme_observer");
-        assert_eq!(steps[157].0.bin, "lilygo_tdeck_companion");
+        assert_eq!(steps[156].0.bin, "station_g2_companion");
+        assert_eq!(steps[164].0.bin, "station_g2_repeater_bridge_espnow");
+        assert_eq!(steps[165].0.bin, "lilygo_tbeam_supreme_companion");
+        assert_eq!(steps[170].0.bin, "lilygo_tbeam_supreme_observer");
+        assert_eq!(steps[171].0.bin, "lilygo_tdeck_companion");
     }
 
     #[test]
@@ -772,10 +831,10 @@ mod tests {
             table::find(Board::Xiao54, Role::Bringup).unwrap(),
         ];
         let steps = plan(&extras, &[]).unwrap();
-        assert_eq!(steps.len(), 56 + 24 + 1 + 7 + 7 + 2 + 21 + 18 + 10 + 9 + 6);
-        assert_eq!(steps[80].0.bin, "p256_selftest");
-        assert_eq!(steps[80].0.chip, Chip::Nrf52840);
-        let tail: Vec<_> = steps[95..97].iter().map(|(i, d)| (i.bin, *d)).collect();
+        assert_eq!(steps.len(), 66 + 28 + 1 + 7 + 7 + 2 + 21 + 18 + 10 + 9 + 6);
+        assert_eq!(steps[94].0.bin, "p256_selftest");
+        assert_eq!(steps[94].0.chip, Chip::Nrf52840);
+        let tail: Vec<_> = steps[109..111].iter().map(|(i, d)| (i.bin, *d)).collect();
         assert_eq!(tail, [("bringup_nrf54", true), ("p256_selftest", true)]);
     }
 

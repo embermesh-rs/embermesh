@@ -14,6 +14,7 @@
 //! | UI -> node | "Keep extra contacts on the card" (`StorageCommand::SetOverflow`): never reaches the storage task; the next mesh exchange sets it on the role (no restart), and the state shows in `StorageStatus::overflow` | |
 //! | task -> bridge | older messages from the journal at boot | [`SdShared::preload_older`] |
 //! | task -> bridge | a backup passphrase, shown once by the UI | [`SdShared::put_passphrase`] |
+//! | task -> bridge | the folder the UI asked for with `StorageCommand::ListFolder` | [`folder_list`], [`SdShared::put_folder`] (with the request number) |
 //!
 //! # The storage task's loop
 //!
@@ -51,12 +52,15 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use em_sdstore::browse::{DirKind, DirList};
 use em_sdstore::{
     CHANNEL_ENTRY_LEN, Conv as JConv, Delivery as JDelivery, LogRecord, RecordKind, SENDER_MAX,
+    SdError,
 };
 use em_ui::model::{
-    ConvId, Delivery, MsgId, NodeEvent, NotReadable, Passphrase as UiPassphrase, Route,
-    StorageCommand, StorageError, StorageState, StorageStatus, TEXT_MAX,
+    ConvId, Delivery, FileKind, FileRow, FolderError, FolderId, FolderList, FolderRows, MsgId,
+    NodeEvent, NotReadable, Passphrase as UiPassphrase, Route, StorageCommand, StorageError,
+    StorageState, StorageStatus, TEXT_MAX,
 };
 use embermesh::role::MeshEvent;
 use embermesh::ui_tap::{CONTACT_RECORD_SIZE, UiRole};
@@ -150,6 +154,11 @@ pub(super) struct SdSmall {
     overflow: bool,
     /// A new setting from the UI, for the role to take at the next exchange.
     overflow_req: Option<bool>,
+    /// The folder the UI asked for, until it takes it.
+    folder: Option<FolderList>,
+    /// Number of the newest accepted folder request. A scan that began for an older one must not
+    /// answer a newer request for the same folder ([`SdShared::put_folder`]).
+    folder_req: u32,
 }
 
 impl SdSmall {
@@ -170,12 +179,61 @@ impl SdSmall {
             nonce: 0,
             overflow: false,
             overflow_req: None,
+            folder: None,
+            folder_req: 0,
         }
     }
 
     fn state(&self) -> StorageState {
         self.status.map(|s| s.state).unwrap_or_default()
     }
+
+    /// Forgets a folder request that waits: its cluster may mean nothing on the next card.
+    fn drop_folder_request(&mut self) {
+        for _ in 0..self.commands.len() {
+            if let Some(c) = self.commands.pop_front()
+                && !matches!(c, StorageCommand::ListFolder(_))
+            {
+                // Cannot fail: a place has just become free.
+                let _ = self.commands.push_back(c);
+            }
+        }
+    }
+}
+
+/// What the card's `folder` holds, or why it could not be listed, for the UI
+/// ([`SdShared::put_folder`]). Without memory for the rows there are none, and `more` is set.
+pub fn folder_list(folder: FolderId, r: Result<DirList, SdError>) -> FolderList {
+    let result = match r {
+        Err(SdError::Card) => Err(FolderError::Card),
+        Err(_) => Err(FolderError::Damaged),
+        Ok(list) => {
+            let mut rows = Vec::new();
+            let room = rows.try_reserve_exact(list.rows.len()).is_ok();
+            if room {
+                rows.extend(list.rows.iter().map(|r| {
+                    FileRow {
+                        name: r
+                            .name
+                            .iter()
+                            .take_while(|&&b| b != 0)
+                            .map(|&b| char::from(b))
+                            .collect(),
+                        kind: match r.kind {
+                            DirKind::Folder(c) => FileKind::Folder(FolderId(Some(c))),
+                            DirKind::File { bytes } => FileKind::File { bytes },
+                        },
+                        hidden: r.hidden,
+                    }
+                }));
+            }
+            Ok(FolderRows {
+                rows,
+                more: list.more || !room,
+            })
+        }
+    };
+    FolderList { folder, result }
 }
 
 /// Whether the bridge journals in this state.
@@ -260,11 +318,15 @@ impl State {
         r.route = route_byte(e.route);
         r.snr_x4 = e.snr_x4.unwrap_or(0);
         r.delivery = jdelivery(e.delivery);
+        #[cfg(feature = "apps")]
+        super::card_apps::hide_unsent(e, &mut r);
         let s = e.sender.as_bytes();
         // Both fit by construction (names are 32 bytes, texts 160, as in the record).
         let _ = r.set_sender(&s[..s.len().min(SENDER_MAX)]);
         let t = e.text().as_bytes();
         let _ = r.set_text(&t[..t.len().min(em_sdstore::TEXT_MAX)]);
+        #[cfg(feature = "apps")]
+        super::card_apps::mark(e, &mut r);
         self.journal.push(r);
     }
 
@@ -283,6 +345,8 @@ impl State {
         r.outgoing = e.outgoing;
         r.sent_as_flood = e.sent_as_flood;
         r.delivery = jdelivery(e.delivery);
+        #[cfg(feature = "apps")]
+        super::card_apps::hide_unsent(e, &mut r);
         self.journal.push(r);
     }
 
@@ -350,6 +414,9 @@ impl UiBridge {
         if let StorageCommand::SetOverflow(on) = cmd {
             return self.sd_set_overflow(on);
         }
+        if let StorageCommand::ListFolder(_) = cmd {
+            return self.sd_ask_folder(cmd);
+        }
         let r = self
             .with_sd(|d| match d.state() {
                 StorageState::NoCard => Err(StorageError::Unavailable),
@@ -395,6 +462,49 @@ impl UiBridge {
         }
         self.mesh.raise(MeshEvent::TIMER);
         Ok(())
+    }
+
+    /// The UI asks for a folder of the card: only on a ready card. The newest request is the one
+    /// that counts, so it takes the place of one that still waits, and a list the UI has not taken
+    /// goes.
+    fn sd_ask_folder(&self, cmd: StorageCommand) -> Result<(), StorageError> {
+        let (r, old) = self
+            .with_sd(|d| {
+                let r = match d.state() {
+                    StorageState::Ready => {
+                        let waits =
+                            |c: &&mut StorageCommand| matches!(c, StorageCommand::ListFolder(_));
+                        match d.commands.iter_mut().find(waits) {
+                            Some(c) => {
+                                *c = cmd;
+                                Ok(())
+                            }
+                            None => d.commands.push_back(cmd).map_err(|_| StorageError::Busy),
+                        }
+                    }
+                    StorageState::Working { .. } => Err(StorageError::Busy),
+                    _ => Err(StorageError::Unavailable),
+                };
+                let old = if r.is_ok() {
+                    d.folder_req = d.folder_req.wrapping_add(1);
+                    d.folder.take()
+                } else {
+                    None
+                };
+                (r, old)
+            })
+            .unwrap_or((Err(StorageError::Busy), None));
+        // Freed here, outside the lock.
+        drop(old);
+        if r.is_ok() {
+            self.sd_wake.signal(());
+        }
+        r
+    }
+
+    /// The UI takes the folder it asked for (one-shot).
+    pub(super) fn sd_take_folder(&self) -> Option<FolderList> {
+        self.with_sd(|d| d.folder.take()).flatten()
     }
 
     /// The UI takes the backup passphrase (one-shot).
@@ -598,6 +708,8 @@ impl UiBridge {
                     e.old_uid = Some(r.uid);
                     e.sent_as_flood = r.sent_as_flood;
                     e.via_app = r.via_app;
+                    #[cfg(feature = "apps")]
+                    super::card_apps::restore(e, r);
                 }
                 let unread = u16::from(!p.read);
                 match convs.iter().position(|c| c.id == conv) {
@@ -752,6 +864,9 @@ impl SdShared {
                 d.status = Some(st);
                 bump(&mut d.rev);
             }
+            if st.state != StorageState::Ready {
+                d.drop_folder_request();
+            }
             (changed, d.nonce)
         }) else {
             return;
@@ -837,6 +952,11 @@ impl SdShared {
         self.0.with_sd(|d| d.commands.pop_front()).flatten()
     }
 
+    /// Whether a command of the UI waits ([`take_command`](Self::take_command) would return one).
+    pub fn command_waiting(&self) -> bool {
+        self.0.with_sd(|d| !d.commands.is_empty()).unwrap_or(false)
+    }
+
     /// Hands a backup passphrase to the UI, which takes it once
     /// ([`UiNode::take_backup_passphrase`](em_ui::model::UiNode::take_backup_passphrase)); a
     /// passphrase not yet taken is wiped and replaced. Moves the storage revision and queues
@@ -877,6 +997,37 @@ impl SdShared {
     /// Whether a passphrase waits for the UI.
     pub fn passphrase_waiting(&self) -> bool {
         self.0.with_sd(|d| d.pass.is_some()).unwrap_or(false)
+    }
+
+    /// The number of the newest accepted folder request. The storage task reads it when it takes
+    /// a `ListFolder` command, and hands it back with the list ([`put_folder`](Self::put_folder)).
+    pub fn folder_request(&self) -> u32 {
+        self.0.with_sd(|d| d.folder_req).unwrap_or(0)
+    }
+
+    /// Hands a folder's list ([`folder_list`]) to the UI, which takes it once
+    /// ([`UiNode::take_folder`](em_ui::model::UiNode::take_folder)); it replaces one not taken yet.
+    /// `request` is the number the scan began under ([`folder_request`](Self::folder_request)): a
+    /// list of a scan that a newer request has passed is dropped, because it would answer that
+    /// request (for the same folder, say) with rows read before it. Moves the storage revision
+    /// and queues [`NodeEvent::Storage`] when the list is kept.
+    pub fn put_folder(&self, request: u32, list: FolderList) {
+        let kept = self.0.with_sd(|d| {
+            if d.folder_req != request {
+                return (false, None);
+            }
+            bump(&mut d.rev);
+            (true, d.folder.replace(list))
+        });
+        let Some((kept, old)) = kept else {
+            return;
+        };
+        // Freed here, outside the lock.
+        drop(old);
+        if kept {
+            self.0.with(|s| s.event(NodeEvent::Storage));
+            self.0.changed.signal(());
+        }
     }
 
     /// [`UiBridge::preload_older`].

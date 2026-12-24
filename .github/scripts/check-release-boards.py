@@ -5,7 +5,8 @@
 
 <boards.json> is the output of `cargo xtask list --json` (format 1). Every file in <dist dir>, and
 every file SHA256SUMS names, must be either
-  - SHA256SUMS, embermesh-nrf54-tools-<tag>.tar.gz or embermesh-tools-<tag>.tar.gz, or
+  - SHA256SUMS, LICENSE-lua.txt, embermesh-nrf54-tools-<tag>.tar.gz or
+    embermesh-tools-<tag>.tar.gz, or
   - an image file: a stem plus the suffix collect-assets.sh publishes for that board's chip
     (nRF52840: .uf2, -ota.zip; nRF54L15: .hex, .elf; ESP32-S3: -merged.bin, .ota), where the stem
     is the `bin` of an image with `release: true` whose board's status is `released` or
@@ -74,7 +75,8 @@ def load_boards(path):
 
 def check_name(name, releasable, tag):
     """None if `name` may be published, else the reason it may not."""
-    if name in ("SHA256SUMS", f"embermesh-nrf54-tools-{tag}.tar.gz", f"embermesh-tools-{tag}.tar.gz"):
+    if name in ("SHA256SUMS", "LICENSE-lua.txt", f"embermesh-nrf54-tools-{tag}.tar.gz",
+                f"embermesh-tools-{tag}.tar.gz"):
         return None
     for chip_suffixes in SUFFIXES.values():
         for suffix in chip_suffixes:

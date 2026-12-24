@@ -552,4 +552,16 @@ mod tests {
             "{s}"
         );
     }
+
+    #[test]
+    fn a_backup_does_not_show_the_card_app_mark() {
+        let mut r = LogRecord::new(RecordKind::Msg, Conv::Channel(1), 5, 7);
+        r.outgoing = true;
+        r.set_text(b"hi").unwrap();
+        let (mut plain, mut marked) = (Vec::new(), Vec::new());
+        record_line(&r, &mut plain);
+        r.mark_by_card_app().unwrap();
+        record_line(&r, &mut marked);
+        assert_eq!(plain, marked);
+    }
 }

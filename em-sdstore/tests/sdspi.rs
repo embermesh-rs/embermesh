@@ -922,6 +922,29 @@ fn store_runs_on_the_card() {
 // --- random answers ----------------------------------------------------------------------------
 
 #[test]
+fn a_probe_tells_a_busy_card_from_one_that_is_gone() {
+    let (card, link) = start(Cfg::new(Kind::Sdhc), fat32_image(40));
+    let cfg = StoreConfig { segment_slots: 64 };
+    let (mut s, _) = SdStore::open_with(card, root(1), TestRng(7), true, &mut |_| 0, cfg).unwrap();
+    s.append(&[rec(1)]).unwrap();
+    assert_eq!(s.probe(), Ok(()));
+    // Longer than the write waits, the probe after it, and the start that follows.
+    link.cfg(|c| c.busy_us = 2_000_000);
+    assert!(s.append(&[rec(2)]).is_err());
+    assert_eq!(s.probe(), Err(CardError::Timeout));
+    let (_, e) = SdCard::init(link.clone()).unwrap_err();
+    assert_ne!(e, CardError::NoCard);
+    // Pulled while it was busy, and put in again: silent until it is started.
+    let out = link.0.borrow_mut().card.take().unwrap();
+    assert_eq!(s.probe(), Err(CardError::NoCard));
+    let (_, e) = SdCard::init(link.clone()).unwrap_err();
+    assert_eq!(e, CardError::NoCard);
+    link.0.borrow_mut().card = Some(Card::new(Cfg::new(Kind::Sdhc), out.img));
+    assert_eq!(s.probe(), Err(CardError::NoCard));
+    assert!(SdCard::init(link.clone()).is_ok());
+}
+
+#[test]
 fn random_answers_never_panic_or_hang() {
     for seed in 1..200u64 {
         // A card that answers with noise from the start.

@@ -1,16 +1,22 @@
 //! Bench builds only (feature `lua-bench`, never in an image for use): `lua ...` lines on the USB
-//! console open the built-in test apps, stop them and report figures. None of them can send
-//! anything over the radio: the interpreter has no function for it.
+//! console open the built-in test apps, stop them and report figures.
+//!
+//! Some of the apps ask to send a message, and `lua click` or `lua key` can answer "Send". Nothing goes
+//! out: this image never transmits ([`em_radio::TX_LOCKED`]). The port refuses every frame, and the
+//! node's `get radio.active` counts them. The apps' names on the screen begin with "TX off". Should an
+//! image be built without that lock, no `lua` line gives an input while the user is asked.
 //!
 //! | line | does |
 //! |---|---|
 //! | `lua list` | the built-in apps |
-//! | `lua open <app> [KiB]` | opens one, as if the user had allowed it the screen |
-//! | `lua deny <app>` | opens one that may not have the screen |
+//! | `lua open <app> [KiB]` | opens one, as if the user had allowed it everything |
+//! | `lua deny <app>` | opens one that may do nothing that needs the user's permission |
 //! | `lua hold` | what holding the trackball for two seconds does: raises the same signal |
 //! | `lua kill <app or all> <n>` | `n` times: opens it and deletes its thread at a random moment without telling the app |
-//! | `lua key <character>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | an input event |
+//! | `lua key <character>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | an input event; the touch is a tap that goes the way of a real one |
 //! | `lua stat` | memory, the arbiter's state and the stacks' lowest marks |
+//! | `lua check` | how long the page about a message takes to look whether the contacts and channels still say the same, as they are and as for [`FULL`] contacts |
+//! | `lua times` | logs the longest times since the last report ([`super::app_times`]); so does the end of an app |
 //! | `lua reset` | forgets the lowest mark of the app's stack |
 
 extern crate alloc;
@@ -21,17 +27,20 @@ use core::alloc::Layout;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use em_lua::vm::Permissions;
-use em_ui::{InputEvent, Key, TouchPhase};
+use em_app::ui_bridge::UI_BRIDGE;
+use em_lua::vm::{End, Permissions};
+use em_ui::model::{ConvId, UiNode as _};
+use em_ui::screens::sendpage::draft;
+use em_ui::{InputEvent, Key};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
-use embassy_time::Timer;
+use embassy_time::{Instant, Timer};
 use esp_alloc::MemoryCapability;
 use log::{info, warn};
 use meshcore::rng::Rng as _;
 
 use super::apps::{self, Closed, OpenRequest, Session, internal_free};
-use super::input::INPUT;
+use super::input;
 
 /// A built-in app: its name, the start of its source, and what follows how often.
 struct Script {
@@ -94,6 +103,16 @@ const SCRIPTS: &[Script] = scripts![
     "collect",
     "gc",
     "spoof",
+    "pages",
+    "dialogs",
+    "calls",
+    "flood",
+    "ask",
+    "askpic",
+    "askloop",
+    "askend",
+    "askagain",
+    "news",
 ];
 
 impl Script {
@@ -120,6 +139,8 @@ impl Script {
         let _ = name.push_str(self.name);
         OpenRequest {
             name,
+            label: self.name,
+            from_card: false,
             files: Vec::from([("main.lua".into(), text.into_bytes())]),
             block_kib,
             permissions: Permissions { fullscreen },
@@ -161,17 +182,26 @@ fn external_free() -> usize {
     esp_alloc::HEAP.free_caps(MemoryCapability::External.into())
 }
 
-/// Notes and logs an app's figures after it is closed.
-pub(super) fn note(closed: &Closed) {
+/// Notes and logs an app's figures after it is closed. The text of an error of an app from the card can
+/// hold what the app has read, so it is left out.
+pub(super) fn note(closed: &Closed, from_card: bool) {
+    let end = match &closed.end {
+        Some(End::Error(_)) if from_card => "an error",
+        Some(End::Error(text)) => text.as_str(),
+        Some(End::Finished) => "finished",
+        Some(End::Stopped) => "stopped",
+        Some(End::NoMemory) => "no memory",
+        None => "none",
+    };
     let left = closed.stack_left.unwrap_or(usize::MAX);
     let least = LEAST_LEFT.fetch_min(left, Ordering::Relaxed).min(left);
     info!(
-        "bench: end {:?}, forced {}, stack left {left} (least {least}), internal {} external {}",
-        closed.end,
+        "bench: end: {end}, forced {}, stack left {left} (least {least}), internal {} external {}",
         closed.forced,
         internal_free(),
         external_free()
     );
+    super::app_times::report();
 }
 
 /// The UI task's turn: does what `lua kill` asked for.
@@ -183,7 +213,7 @@ pub(super) async fn turn() {
     let (mut done, mut ended, mut low, mut least) = (0, 0, usize::MAX, usize::MAX);
     for i in 0..rounds {
         let script = &SCRIPTS[which.unwrap_or(i as usize % SCRIPTS.len())];
-        let session = match Session::open(script.request(0, true)) {
+        let session = match Session::open(script.request(0, true)).await {
             Ok(s) => s,
             Err(e) => {
                 warn!("bench: round {i} did not open: {e:?}");
@@ -204,6 +234,42 @@ pub(super) async fn turn() {
         "bench: KILL END {done} of {rounds} threads deleted ({ended} had ended by themselves), internal and external free before {before:?} after {:?}, lowest internal {low}, least stack left {least}",
         (internal_free(), external_free())
     );
+}
+
+/// The contacts of a full table, for `lua check`.
+const FULL: usize = 350;
+
+/// `lua check`: times [`SendDraft::still_true`](em_ui::screens::sendpage::SendDraft::still_true), which
+/// draws the name of every contact, on the node's own tables. With fewer than [`FULL`] contacts it is done
+/// as often as it takes to pass that many. Nothing is asked or sent.
+fn check(r: &mut heapless::String<240>) -> core::fmt::Result {
+    let node = UI_BRIDGE.handle();
+    let mut chat = None;
+    node.for_each_channel(&mut |c| {
+        chat.get_or_insert(ConvId::Channel(c.idx));
+    });
+    let mut contacts = 0;
+    node.for_each_contact(&mut |_| contacts += 1);
+    let Some(chat) = chat else {
+        return r.write_str("ERR no channel");
+    };
+    let draft = match draft(&node, chat, b"check") {
+        Ok(d) => d,
+        Err(e) => return write!(r, "ERR {e:?}"),
+    };
+    let times = FULL.div_ceil(contacts.max(1)).min(FULL);
+    let began = Instant::now();
+    let same = draft.still_true(&node);
+    let one = began.elapsed().as_micros();
+    for _ in 1..times {
+        core::hint::black_box(draft.still_true(&node));
+    }
+    let all = began.elapsed().as_micros();
+    write!(
+        r,
+        "check: {contacts} contacts {one} us; {} contacts in {times} checks {all} us; same {same}",
+        contacts * times
+    )
 }
 
 /// The largest block of internal memory, to 1 KiB (0: less).
@@ -241,7 +307,10 @@ pub fn command(cmd: &str) -> heapless::String<240> {
     let mut r = heapless::String::new();
     // What does not fit the reply is cut off.
     let input = |ev: InputEvent| {
-        if INPUT.try_send(ev).is_ok() {
+        if !em_radio::TX_LOCKED && apps::paused() {
+            // Only the user's own hand may press "Send" where that sends something.
+            "ERR the user is asked, and this image can transmit"
+        } else if input::queue(ev) {
             "OK"
         } else {
             "ERR input queue full"
@@ -278,11 +347,13 @@ pub fn command(cmd: &str) -> heapless::String<240> {
         }
         "touch" => {
             let at = |w, max| number(w).unwrap_or(0).clamp(0, max) as u16;
-            let (x, y) = (at(a, 319), at(b, 239));
-            for phase in [TouchPhase::Down, TouchPhase::Move, TouchPhase::Up] {
-                let _ = input(InputEvent::Touch { x, y, phase });
-            }
+            input::BENCH_TAP.signal((at(a, 319), at(b, 239)));
             r.write_str("OK")
+        }
+        "check" => check(&mut r),
+        "times" => {
+            super::app_times::report();
+            r.write_str("OK (see the log)")
         }
         "reset" => {
             LEAST_LEFT.store(usize::MAX, Ordering::Relaxed);
@@ -294,11 +365,12 @@ pub fn command(cmd: &str) -> heapless::String<240> {
             write!(r, "keys: app {app} ui {ui} nobody {nobody}")
         }
         "stat" => {
-            let (gate, reserve) = apps::memory();
+            let (gate, fits) = (apps::state(), apps::thread_fits());
             let (main_size, main_left) = crate::chip::sysmem::main_stack().unwrap_or((0, 0));
             write!(
                 r,
-                "internal {} largest {} external {} gate {gate:?} reserve {reserve} app stack left at least {} main stack {main_size} left at least {main_left}",
+                "transmit locked off: {} internal {} largest {} external {} gate {gate:?} thread fits {fits} app stack left at least {} main stack {main_size} left at least {main_left}",
+                em_radio::TX_LOCKED,
                 internal_free(),
                 largest_internal(),
                 external_free(),
@@ -306,7 +378,7 @@ pub fn command(cmd: &str) -> heapless::String<240> {
             )
         }
         _ => r.write_str(
-            "ERR lua: list, open, deny, hold, kill, key, click, ball, touch, keys, stat, reset",
+            "ERR lua: list, open, deny, hold, kill, key, click, ball, touch, keys, stat, check, times, reset",
         ),
     };
     r

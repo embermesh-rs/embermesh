@@ -71,6 +71,7 @@ illegal where you are, so it listens but does not transmit.
 | Behaviour | ZephCore | EmberMesh |
 |---|---|---|
 | Empty admin password | Refused since 1.18.3 (`Error: empty admin password`) | Refused with the same reply, and a password of only spaces too; the default password prints a boot warning |
+| Signing a message that starts with `embermesh-fleet/` for an app (`CMD_SIGN_FINISH`) or a KISS host (`SignData`) | Signed like any other (MeshCore too) | Refused (`ERR_CODE_ILLEGAL_ARG` to the app, which ends the signing session; `InvalidParam` to the KISS host). EmberMesh Fleet signs its messages with the node's key under that prefix, so a caller could otherwise forge them. The match is byte for byte at the start; everything else is signed as before. This does not stop a caller that can read the key itself: an app with private-key export (on by default), the console's `get prv.key`, or a backup |
 | Remote CLI with timestamp 0 | Never reaches the command handler on a repeater, room server or sensor (replay check; see [Misconceptions](#misconceptions)) | Runs as remote: the local-only commands answer as to any remote admin |
 | Remote CLI replay (same or older timestamp, per contact) | Not checked | Refused |
 | Admin traffic when the client's clock is over 1 h behind the node | Accepted | Refused until the clock syncs (repeater, room server, sensor) |
@@ -109,6 +110,7 @@ differs:
 | Device Information, Firmware Revision | ZephCore's version, e.g. `1.18.3-zephcore` | EmberMesh's version, e.g. `EmberMesh v1.19.0.1` (what the app's device query shows, in both) |
 | Device Information, Model Number | A separate model string per board | The board name `ver` reports. The same on the T1, T-Echo, XIAO nRF54L15 and XIAO ESP32-S3; ZephCore says `Seeed XIAO nRF52840` (EmberMesh `XIAO nRF52840`) and `RAK3401 1W` (EmberMesh `RAK 3401`) |
 | A phone writes the GAP Device Name (encrypted link) | Becomes the Bluetooth name until the next name change | Answered as accepted, not applied: the name follows the node name |
+| Supervision timeout, T-Deck only | Preferred Connection Parameters say 420 ms | They say 5 s (the other three values, and every other board, are as ZephCore), and an authenticated link below 2 s is asked once for the relaxed parameters (15 to 45 ms, latency 4, 5 s): some computers use the reported value for the whole link and lose it on a weak signal |
 | When Service Changed is sent | Bonded, subscribed phone, when ZephCore's layout version number is newer than the one the phone saw | Bonded, subscribed phone, when the table's database hash differs from the one the phone saw |
 
 Both send Service Changed for the whole table, 1 s after the bonded link is encrypted, only to a
@@ -613,7 +615,7 @@ for rule: the commands and replies are in the [CLI reference](cli.md#gps), check
 against ZephCore built with the guard. Stock MeshCore has nothing like it.
 
 - **On by default, on every image with a GPS** (Heltec T1 and T096, LilyGo T-Echo and T-Deck,
-  SenseCAP Solar P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3, Seeed T1000-E). ZephCore's release builds leave the guard out
+  SenseCAP Solar P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3 and M1, T-Echo Lite, Seeed T1000-E). ZephCore's release builds leave the guard out
   (`CONFIG_ZEPHCORE_GPS_GUARD` is off), so on ZephCore the commands answer `Unknown command` and
   every fix is taken as it comes. `gps guard off` turns it off here. On an image without a GPS the
   commands answer `Unknown command`, as on ZephCore; with a GPS that did not answer at boot,
@@ -890,8 +892,9 @@ from it:
     `80`) runs the CPU slower, for less power at the cost of slower drawing.
 - **Firmware updates.** The T-Deck takes updates only through its own "Firmware update" app:
   the user turns on Web upload, which joins the saved WiFi and shows the upload page's address
-  with a one-window code (`http://<address>/u#K7QM-2XPA`: eight letters and digits, easy to
-  type, and a QR code of the address on request) on the screen. Five wrong codes from one
+  with a one-window code (the address `http://<address>/u` and, on its own row in large type,
+  the code `K7QM-2XPA`: eight letters and digits that cannot be mistaken for each other, easy
+  to type; a QR code of both on request) on the screen. Five wrong codes from one
   address shut that address out for the rest of the window; twenty from all addresses together
   close the window as if turned off on the device (an upload already running with the right
   code finishes first), and the device and the page then say that someone on the network may
@@ -974,6 +977,13 @@ from it:
     them; a power-off does.
   - *Logs.* The Bluetooth stack logs only its warnings and errors: its other lines name the
     connected device by its full address.
+- **Apps from the card (feature `lua-apps`).** The T-Deck runs small Lua programs from the microSD
+  card, one at a time, each after the user allowed it and its permissions on the device; see
+  [Lua apps on the T-Deck](develop/lua-apps.md) (for users: [guides/lua-apps.md](guides/lua-apps.md)). An app can only propose a message: the device
+  shows the recipient and the text, and sends it after the user presses Send. While an app is open the
+  WiFi is off. The approvals are in 16 new files in the internal flash, `/lua_ok0` to `/lua_okf`;
+  other firmware ignores them. An app takes about 25 KiB of internal memory while it is open; without
+  that much in one piece it does not open, and a page says so.
 
 ### The microSD card
 
@@ -1021,6 +1031,11 @@ MeshCore do not use the card. What this changes:
   you accept it). See [flashing.md](flashing.md#the-t-decks-microsd-card).
 - The message count on the Storage screen counts messages only, not the delivery and mark-read
   records the journal also holds.
+- **The card's folders can be looked at on the device** (Storage screen, "Browse files"): names,
+  sizes and sub-folders, read-only. No file is opened or changed, and nothing of the list is sent
+  anywhere. The names are the 8.3 short names (`UTILIT~1.LUA`), other characters show as `?`, and at
+  most 200 entries of a folder are listed. A damaged folder is reported and does not stop the
+  message history.
 - The card's FAT timestamps are fixed at 2000-01-01 (the node has no reliable calendar).
 
 ### Keeping extra contacts on the card (opt-in, off by default)
@@ -1098,6 +1113,12 @@ What differs from ZephCore:
   only if the TCP client asked for it, and it leaves the message-sync state (`MSG_WAITING` hold,
   the pending sync) and the signing session as they are. In ZephCore any app's `CMD_APP_START`
   resets them for every app. Over USB and Bluetooth it resets them as in ZephCore.
+- **A stored message is confirmed only while the app that got it is connected.** Asking for the next
+  message confirms the one before, whichever app asks, as in ZephCore. But if the app that got it
+  left, or another TCP client replaced it, before anyone asked again, the node sends that message
+  again and does not delete it. ZephCore does so only when the last app has left.
+  A USB or Bluetooth app that left and came back counts as the same app until its `CMD_APP_START`,
+  which clears the pending confirmation, as in ZephCore.
 - **A push no app can take waits.** ZephCore drops a push for every app whose link is full. EmberMesh
   sends it to every app with room, and waits only while no connected app has room, so a lone app
   loses no push. An app that is short of room while another takes the push misses it, as in
@@ -1175,6 +1196,11 @@ What differs from ZephCore:
 - **One client at a time, with a keep-alive.** As in ZephCore, a second client is refused while one
   is connected. EmberMesh also sends a keep-alive every 10 seconds and drops a client silent for
   30 seconds. ZephCore has no keep-alive, so a client that vanished can hold its slot there.
+  One exception to the refusal: once the client has sent no frame for 30 seconds, a new connection
+  from the same IP address replaces it, because a connection that an app forgot still answers
+  keep-alives.
+- **Small packets.** The companion's WiFi sends no IP packet longer than 576 bytes, so that a long
+  contact list gets through a weak link that loses large packets.
 - **The image needs PSRAM.** The XIAO ESP32-S3 has it. The companion's state lives there so that
   Bluetooth and WiFi fit in internal RAM together.
 - **`set wifi.pwd` echoes as `*` on the USB console** (see the typed-secrets difference under
@@ -1557,6 +1583,38 @@ differences:
   - **No RX duty cycle.** The LR1110 driver has none, so the receiver stays on.
   - **LR1110 firmware.** Below `0x0303` the radio cannot use the MeshCore sync word. EmberMesh does
     not update it.
+- **Elecrow ThinkNode M1** (nRF52840, SX1262, 200x200 e-paper, GPS, buzzer, 2 MB flash): untested
+  on hardware, released and marked Untested. Board name `elecrow-thinknode-m1` (alias `m1`); all
+  five roles. It behaves as the LilyGo T-Echo below. Other differences from ZephCore and MeshCore:
+  - **Buttons.** The page button (P1.10) is the T-Echo's user button: one tap is the next page,
+    more taps and holds act as on the T-Echo. The function button (P1.07) is the light key, as the
+    T-Echo's touch pad, and wakes the board from power-off. In ZephCore the function button is
+    "enter" and two taps on the page button go back.
+  - **GPS on hardware V1.0 only.** V2.0 has another receiver (an AG3352) whose reset works the
+    other way round, so it stays in reset and the node runs without a GPS. The GPS switch is not
+    read.
+  - **GPS off.** Off and between fixes the receiver gets its standby line (P1.02). ZephCore also
+    holds it in reset (P1.05 low) then, because the receiver may ignore standby. EmberMesh leaves
+    P1.05 high, so the GPS may keep drawing current while it is off, and in power-off.
+  - **Buzzer.** The T1's melodies and find-me alarm on P0.06. The Buzzer page is there.
+  - **TCXO 1.8 V**, as in ZephCore and MeshCore; Meshtastic uses 3.3 V.
+  - **Clock chip and sensors.** The PCF8563 is not read, and no I2C sensors are probed.
+- **LilyGo T-Echo Lite** (nRF52840, SX1262, 192x176 e-paper, optional GPS module): untested on
+  hardware, released and marked Untested. Board name `lilygo-techo-lite` (alias `techo-lite`); all
+  five roles. ZephCore does not have this board. The screen follows the T-Echo's rules below, but
+  for these points. Differences from MeshCore:
+  - **Partial refresh.** LilyGo's README says the panel has no fast refresh and advises full ones
+    only. EmberMesh uses partial refreshes, as MeshCore and Meshtastic do and the panel's
+    datasheet allows, with a full one after 16.
+  - **One button.** One tap is the next page, two the previous one, three toggle the LEDs, as on
+    the Heltec T096. There is no front light: a press only keeps the screen's controller awake for
+    10 s, so page turns stay partial refreshes.
+  - **GPS.** For the plug-in L76K module. Off and between fixes its supply is cut.
+  - **Flash not used.** Contacts and channels are in the chip's own flash.
+  - **Power-off** cuts the 3.3 V supply of the radio, the screen and the flash, as MeshCore does,
+    after it drives the pins into them low.
+  - **TCXO 3.0 V**, as in MeshCore and LilyGo's examples; Meshtastic uses 1.8 V.
+  - **I2C** is not used.
 - **Heltec T1**: wake from power-off with the bottom button (ZephCore's top button is read by the
   bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen
   only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode. A first long press on the Advert page sends zero-hop, and a second
@@ -1570,7 +1628,7 @@ differences:
   (1 s) on the pad toggles "light on incoming message" (off by default, shown as "Msg light:
   on/off", kept across reboots; while on, `prefs.json` has `zc.msg_lt:1`, which stock ZephCore ignores (it keeps your other settings, and the toggle is off after a downgrade). Messages still redraw the screen either way. Wake from power-off by touching the pad,
   pressing reset or plugging in USB. No buzzer page. GPS standby is a full power-off.
-- **Battery readout on USB (T1 and T-Echo)**: while USB power is present the screen shows "USB" in place of the battery percentage and voltage, because the battery sense then reads the charger rail. The CLI and the companion protocol report the measured value as before. No board exposes a charge-status pin, so there is no "Charging".
+- **Battery readout on USB (T1, T-Echo, ThinkNode M1, T-Echo Lite)**: while USB power is present the screen shows "USB" in place of the battery percentage and voltage, because the battery sense then reads the charger rail. The CLI and the companion protocol report the measured value as before. No board exposes a charge-status pin, so there is no "Charging".
 - **XIAO nRF54L15**: flashed over SWD, no UF2. Uses all 256 KiB of RAM. The bond store is a raw
   area at `0x14A000`; ZephCore's `/lfs/settings` is left alone. Boot after `reboot`, a panic or a
   probe reset is about 3 s slower. Release companions use BLE only; the cable companion is in
@@ -1748,12 +1806,12 @@ differences:
 
 ZephCore has no backup or restore tool. To change its firmware you copy a UF2 or flash over SWD,
 and nothing saves the node's identity first. EmberMesh adds `cargo xtask backup`, `restore` and
-`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, Heltec T114, RAK3401, RAK4631, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag, ThinkNode M3, LilyGo T-Echo, XIAO nRF54L15, XIAO ESP32-S3,
+`recover` for the XIAO nRF52840, Heltec T1, Heltec T096, Heltec T114, RAK3401, RAK4631, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag, ThinkNode M3, ThinkNode M1, LilyGo T-Echo, LilyGo T-Echo Lite, XIAO nRF54L15, XIAO ESP32-S3,
 RAK3112, the Heltec WiFi LoRa 32 V3, V4 and V4-R8, the LilyGo T-Beam 1W, the B&Q Station G2 and the
 LilyGo T-Beam Supreme. How they differ from a plain flash:
 
 - **They save the data, not only the app.** A backup holds the identity, settings, BLE bonds and
-  (XIAO nRF52840, SenseCAP Solar Node P1, Wio Tracker L1, T-Echo) the contacts, read twice and checked with SHA-256.
+  (XIAO nRF52840, SenseCAP Solar Node P1, Wio Tracker L1, T-Echo, ThinkNode M1) the contacts, read twice and checked with SHA-256.
 - **They can put the data back.** On the nRF52840 boards the UF2 bootloader only accepts writes
   below `0xEA000`, so a UF2 cannot restore data. The tools flash a small `maint` image that writes
   it over USB, then put an app back.
@@ -1999,7 +2057,7 @@ you move a node.
 | Companion UI tags, device-UI queued messages | Not ported. ZephCore uses them only on boards with a joystick or keyboard, and EmberMesh has none |
 | LR2021 radio | Only on the AB Labs XIAO LR2021 carrier (a XIAO nRF54L15). Its images are built, not released, until the hardware tests and a 24 h soak pass. Its Semtech firmware patch (PRAM) is vendored under the Clear BSD licence, which grants no patent licence (as in ZephCore). Other LR2021 boards and other chip families (SX127x, STM32WL): not supported. The LR1110 is supported only on the Seeed T1000-E and the Elecrow ThinkNode M3 (untested; see [Boards](#boards)) |
 | AB Labs XIAO LR2021 carrier | The board reports `AB Labs LLC Xiao-nrf54 LR2021` (the BLE model string is the same, ZephCore's differs). Transmit power is capped at 17 dBm (ZephCore's PA limit; `set tx` above it is clamped). No I2C. The radio interrupt reaches the chip through a hand wire from D8 to D0. The LED stays active low, as on the XIAO nRF54L15 (ZephCore's devicetree says active high). Flashed only with `cargo xtask ... xiao54lr --serial <probe>` |
-| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag and ThinkNode M3 (the last five not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, LilyGo T-Beam 1W, B&Q Station G2 and LilyGo T-Beam Supreme | Not supported |
+| Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3, ThinkNode M1 and LilyGo T-Echo Lite (the last seven not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, LilyGo T-Beam 1W, B&Q Station G2 and LilyGo T-Beam Supreme | Not supported |
 | Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
 

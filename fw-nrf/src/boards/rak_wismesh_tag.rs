@@ -197,6 +197,7 @@ impl BoardDef for RakWismeshTag {
             busy: p.P1_14.into(),
             dio1: p.P1_15.into(),
             rx_en: None,
+            tx_en: None,
             lna_bypass: None,
         };
         let battery = BatteryHw {

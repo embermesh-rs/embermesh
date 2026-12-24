@@ -242,6 +242,7 @@ impl BoardDef for ElecrowThinkNodeM3 {
             // DIO9, the LR1110's interrupt line (pulled down by the driver setup).
             dio1: p.P1_08.into(),
             rx_en: None,
+            tx_en: None,
             lna_bypass: None,
         };
         let battery = BatteryHw {

@@ -80,8 +80,13 @@ pub(crate) enum Target {
     RadioAction(usize),
     /// Row `i` of the Storage screen.
     StorageRow(usize),
-    /// Row `i` of the Apps list.
+    /// Entry `i` of the Files page.
+    FileRow(usize),
+    /// Row `i` of the Apps list (an index into its rows, not the visible position).
     AppRow(usize),
+    /// Something on a page of the apps of the card.
+    #[cfg(feature = "apps")]
+    Card(super::cards::Hit),
     /// The button of the passphrase page.
     PassButton,
     /// The back target of a section, a page or a chat.
@@ -127,6 +132,14 @@ enum Surface {
     Editor,
     /// The open System info page.
     App,
+    /// The Files page.
+    Files,
+    /// The Apps list, or the list of approvals, when it is longer than its band.
+    #[cfg(feature = "apps")]
+    AppList,
+    /// A page of the apps of the card that scrolls by lines.
+    #[cfg(feature = "apps")]
+    AppPage,
 }
 
 /// The overlays at the start of a gesture; any change cancels it.
@@ -188,6 +201,8 @@ impl Ui {
             && self.fw.sheet.is_none()
             && self.close_app_page()
         {
+            #[cfg(feature = "apps")]
+            self.card_page_closed(node);
             self.last_input_ms = self.now_ms;
             self.gesture = None;
             return;
@@ -268,6 +283,11 @@ impl Ui {
             Target::StorageRow(i) => {
                 if let Some(v) = self.storage_view.as_mut() {
                     v.sel = i;
+                }
+            }
+            Target::FileRow(i) => {
+                if let Some(f) = self.files.as_mut() {
+                    f.sel = i;
                 }
             }
             Target::AppRow(i) => self.apps.sel = i,
@@ -427,8 +447,13 @@ impl Ui {
             Some(Surface::Info) => settings::DRAG_ROW_H as i32,
             Some(Surface::Menu) => settings::MENU_ROW_H as i32,
             Some(Surface::Packets) => radio::PACKET_ROW_H as i32,
+            Some(Surface::Files) => ROW_H as i32,
             Some(Surface::Chat) => DRAG_ROW_H,
             Some(Surface::App) => sysinfo::DRAG_ROW_H as i32,
+            #[cfg(feature = "apps")]
+            Some(Surface::AppList) => ROW_H as i32,
+            #[cfg(feature = "apps")]
+            Some(Surface::AppPage) => 15,
             Some(Surface::Editor) => match self.edit.as_ref().and_then(|e| e.scroll_row_h()) {
                 Some(h) => h as i32,
                 None => return,
@@ -476,6 +501,15 @@ impl Ui {
                 Some(Open::Firmware(_)) => self.fw_scroll(-delta as isize),
                 None => {}
             },
+            #[cfg(feature = "apps")]
+            Some(Surface::AppList) => self.card_drag_list(-delta as isize),
+            #[cfg(feature = "apps")]
+            Some(Surface::AppPage) => self.card_drag_page(-delta * 15),
+            Some(Surface::Files) => {
+                if let Some(f) = self.files.as_mut() {
+                    f.scroll(-delta as isize);
+                }
+            }
             Some(Surface::Chat) => self.drag_chat(delta, node),
             Some(Surface::Editor) => {
                 if let Some(ed) = self.edit.as_mut() {
@@ -546,7 +580,21 @@ impl Ui {
             Target::EditHit(h) => self.editor_tap(h, node),
             Target::RadioAction(i) => self.radio_activate(i),
             Target::StorageRow(i) => self.storage_activate(i, node),
-            Target::AppRow(i) => self.open_app_row(i),
+            Target::FileRow(i) => {
+                if let Some(f) = self.files.as_mut() {
+                    f.sel = i;
+                }
+                self.files_activate(node);
+            }
+            Target::AppRow(i) => {
+                #[cfg(feature = "apps")]
+                if self.card_tap_row(i) {
+                    return;
+                }
+                self.open_app_row(i)
+            }
+            #[cfg(feature = "apps")]
+            Target::Card(h) => self.card_tap(h),
             Target::FwSlot(i) => self.fw_sheet_tap(i, node),
             Target::FwRow(i) => self.fw_row_tap(i, node),
             Target::FwLink => self.open_firmware(),
@@ -664,6 +712,9 @@ impl Ui {
         }
         match s {
             Section::Storage => {
+                if let Some(f) = &self.files {
+                    return f.entry_at(x, y).map_or(Target::Inert, Target::FileRow);
+                }
                 if let Some(view) = &self.storage_view {
                     let l =
                         storage::layout(&self.storage, view.include_identity, view.sel, self.tz);
@@ -727,9 +778,22 @@ impl Ui {
                 }
                 _ => {}
             },
+            #[cfg(feature = "apps")]
+            Section::Apps
+                if self.apps.open.is_none()
+                    && (self.card_page_active() || self.card_hit(x, y).is_some()) =>
+            {
+                if let Some(h) = self.card_hit(x, y) {
+                    return Target::Card(h);
+                }
+            }
             Section::Apps if self.apps.open.is_none() => {
-                if let Some(i) = (0..self.apps.offered.len().min(crate::theme::ROWS))
+                let top = self.apps.top;
+                let shown = self.apps.rows.len().saturating_sub(top);
+                if let Some(i) = (0..shown.min(crate::theme::ROWS))
                     .find(|&i| apps::row_rect(i).contains(xi, yi))
+                    .map(|i| top + i)
+                    .filter(|&i| self.apps.row(i).is_some_and(apps::Row::focusable))
                 {
                     return Target::AppRow(i);
                 }
@@ -765,6 +829,37 @@ impl Ui {
             .map_or(Target::Inert, Target::StripRow)
     }
 
+    /// Drops a touch that began on an entry of the Files page: what is drawn there changed.
+    pub(super) fn cancel_file_touch(&mut self) {
+        if self
+            .gesture
+            .as_ref()
+            .is_some_and(|g| matches!(g.target, Target::FileRow(_)))
+        {
+            self.gesture = None;
+        }
+    }
+
+    /// What a drag on the Apps list, or a page over it, scrolls.
+    fn apps_surface(&self) -> Option<Surface> {
+        #[cfg(feature = "apps")]
+        {
+            use crate::screens::card_apps::Page;
+            let long = |n: usize| (n > crate::theme::ROWS).then_some(Surface::AppList);
+            match &self.apps.card.page {
+                Page::None => long(self.apps.rows.len()),
+                Page::Allowed(_) => long(self.apps.card.allowed.len()),
+                Page::Details(_) => Some(Surface::AppPage),
+                Page::Ask(a) => a.scrolls().then_some(Surface::AppPage),
+                Page::Checking { .. } => None,
+            }
+        }
+        #[cfg(not(feature = "apps"))]
+        {
+            None
+        }
+    }
+
     /// The surface a drag starting at (`x`, `y`) would scroll, if any.
     fn surface_at(&self, x: u16, y: u16) -> Option<Surface> {
         let (xi, yi) = (x as i32, y as i32);
@@ -787,7 +882,18 @@ impl Ui {
                 None => Some(Surface::Menu),
             },
             Screen::Section(Section::Radio) => self.radio.packets.then_some(Surface::Packets),
-            Screen::Section(Section::Apps) => self.apps.open.is_some().then_some(Surface::App),
+            Screen::Section(Section::Storage) => self
+                .files
+                .as_ref()
+                .is_some_and(|f| f.lines() > crate::theme::ROWS)
+                .then_some(Surface::Files),
+            Screen::Section(Section::Apps) => {
+                if self.apps.open.is_some() {
+                    Some(Surface::App)
+                } else {
+                    self.apps_surface()
+                }
+            }
             _ => None,
         }
     }
