@@ -824,8 +824,10 @@ settings-probe = ["tdeck-ui", "verbose-logs"]
 # trackball events into the UI, so every update decision is still made on the real sheets with
 # the UI's capability; `ui state` prints the update state, INCLUDING the web window's code (a
 # per-window secret: this is what makes the image bench only); `bench panic` panics, so the
-# bench can make a new image fail its boots and roll back.
-ota-bench = ["handheld-ota", "verbose-logs"]
+# bench can make a new image fail its boots and roll back. `ui shot` sends a picture of what the UI
+# draws (`tdeck::ota_shot`; em-ui's `shot` rules refuse the pages that can show a secret). The
+# picture shows whatever the allowed pages show (messages, names, anything typed or received).
+ota-bench = ["handheld-ota", "verbose-logs", "em-ui/shot"]
 # Lua apps on the T-Deck (`tdeck::apps`): one app at a time from memory, on a thread that can always
 # be deleted, with the WiFi off; and the apps on the card (`tdeck::app_card`, `tdeck::app_shelf`):
 # the list, the approvals and the saved data. In the T-Deck's companion image; not with `ota-bench`.

@@ -40,6 +40,9 @@ pub mod ota_cap;
 // The update bench's console hooks (`ota-bench`; bench only, never in an image for use).
 #[cfg(feature = "ota-bench")]
 pub mod ota_bench;
+// `ui shot` of the update bench: a picture of what the UI draws (`ota-bench`; bench only).
+#[cfg(feature = "ota-bench")]
+pub mod ota_shot;
 #[cfg(any(feature = "verbose-logs", feature = "sd-bench"))]
 pub mod sd_console;
 pub mod sd_task;

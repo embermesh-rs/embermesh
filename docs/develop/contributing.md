@@ -29,6 +29,7 @@ cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64
 cargo test --locked --manifest-path fw-nrf/tools/p256-vectors/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
 python3 -I fw-nrf/tools/tests/test_tools.py
+python3 -I fw-esp/tools/hil/tdeck-ota/test_shot.py
 cargo build --locked -p em-flashrules --target wasm32-unknown-unknown
 cargo xtask build all 2>&1 | tee /tmp/xtask.log; ! grep WARN /tmp/xtask.log
 ```

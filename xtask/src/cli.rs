@@ -85,7 +85,8 @@ hang-test; a companion also keeps its logs at DEBUG, as with VERBOSE=1).
 the node's settings on a script (fw-esp/out/lilygo_tdeck_companion-settings-probe.*); never in
 `build all` or a signed image, never on a node in use.
 --ota-bench (build and flash, lilygo-tdeck companion only) is the update bench image: its USB
-console drives the update flow and PRINTS the web upload window's code
+console drives the update flow, PRINTS the web upload window's code and sends a picture of what
+the UI draws (`ui shot`; it shows whatever the allowed pages show, a password written in a chat included: keep it out of logs, issues and commits)
 (fw-esp/out/lilygo_tdeck_companion-ota-bench.*); never in `build all` or a signed image, never on
 a node in use.
 --lua-bench (build and flash, lilygo-tdeck companion only) is the Lua bench image: its USB
