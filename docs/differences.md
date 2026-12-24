@@ -1926,6 +1926,35 @@ that comes in needs a free place in the same pool.
   [Transmit guard](#transmit-guard)), also when they change during a channel check the node's
   processor runs. ZephCore counts a radio that is not configured as a failed start. A
   busy or failed channel check counts as in ZephCore.
+- **`int.thresh` and lasting noise.** In ZephCore the node takes no noise-floor sample and does not
+  look after its receiver while the channel reads above the threshold. The floor then cannot follow
+  a lasting rise in noise, and the node can stay silent for as long as the noise lasts. EmberMesh
+  goes on measuring: only an arriving frame stops a sample or a receiver check. The floor climbs to
+  the noise, and the node sends again. At the default `probe.interval` that takes about 12 minutes
+  for noise 20 dB above the floor and a threshold of 14, and about half an hour for 40 dB; a longer
+  interval makes it longer. A node can still stay silent while the noise lasts in two cases: with a
+  threshold of 3 dB or less, because the floor can stop 3 dB below the noise, and with noise far
+  above the floor, because the climb is slow and ends at -50 dBm. ZephCore still sends now and then
+  in such noise, for the reason in the next point. `int.thresh 0`, the default, is not affected.
+- **`int.thresh` right after the receiver starts.** The radio reads any channel as quiet for up to
+  8 ms after its receiver starts: after each transmit and each restart of the radio. With the
+  threshold on, EmberMesh compares no reading with it in the first 10 ms, and a packet due then
+  waits for the rest of them. ZephCore compares at once, so such a packet goes out whatever the
+  noise. That includes the packet that both firmwares try again right after they restart a receiver
+  that has read busy for too long (3 times the longest airtime, at least 10 s): in EmberMesh the
+  noise still holds it. The LR1110 also starts its receiver again after every frame it receives;
+  EmberMesh does not wait after that start.
+- **Noise floor.** The rules are ZephCore 1.19.1's: a first reading, or one 6 dB or more below the
+  floor, is taken again 10 ms later, and a reading below the thermal noise is dropped. Three things
+  differ:
+  - With `rxduty` on, EmberMesh switches the receiver on for a sample, then waits 10 ms, because the
+    chip reads too low just after the start. ZephCore reads when the chip happens to be awake.
+  - The first 8 samples after the start move the floor faster than later ones. ZephCore repeats this
+    every 256 samples (about once an hour), so one sample of interference can then move its floor by
+    half the difference. EmberMesh does it only after the start and, on an LR1110 or LR2021, after
+    it restarted the radio chip: the floor then starts again.
+  - A dropped reading still counts for the check that finds a jammed receiver. Otherwise a receiver
+    that reads nothing but the bottom of the scale would never be reset.
 - **LR2021 image recalibration** (LR2021 radios only). The baseline temperature is set when the
   recalibration is requested, not after it runs. The radio service runs it only when the radio is
   configured and not receiving. Until then it stays pending. If it fails, it is tried again, up to
@@ -2092,7 +2121,7 @@ EmberMesh follows ZephCore 1.18.3 (its conformance oracle) except for these, whi
 
 | ZephCore 1.18.3 | EmberMesh |
 |---|---|
-| `get cad.stats` prints two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | The 1.18.2 fields only. CAD is always 4 symbols, ZephCore's default (its `lbt.cadsym` exists only in LBT-logging trial builds) |
+| `get cad.stats` prints two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | The 1.18.2 fields only (the second readings are made, but not counted). CAD is always 4 symbols, ZephCore's default (its `lbt.cadsym` exists only in LBT-logging trial builds) |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
 | Forwarder role (two radios) | Not available |
 | RAK3401 image on a RAK4631 core puts the unused SX1262 to sleep | Not applied |

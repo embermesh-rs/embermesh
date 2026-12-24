@@ -1144,6 +1144,7 @@ where
         ChipCaps {
             needs_agc_reset: false,
             image_cal_on_temp: true,
+            check_reads_settings: false,
             cad_base_peak: self.cad_base_peak(tables::DEFAULT_CAD_SYMBOLS),
             cad_peak_min: CAD_PEAK_MIN,
             cad_peak_max: CAD_PEAK_MAX,

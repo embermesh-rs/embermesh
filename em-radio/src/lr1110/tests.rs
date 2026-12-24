@@ -1596,6 +1596,7 @@ fn caps() {
         ChipCaps {
             needs_agc_reset: false,
             image_cal_on_temp: true,
+            check_reads_settings: false,
             cad_base_peak: 50,
             cad_peak_min: 40,
             cad_peak_max: 100,

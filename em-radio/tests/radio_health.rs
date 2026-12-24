@@ -720,11 +720,13 @@ async fn send(port: &mut RadioPort, lbt: bool, ms: u32) -> bool {
 }
 
 /// The transactions of a transmit on a sound chip: up to and including SetTx, and in all. A busy
-/// channel has no SetTx, which then counts as later than all.
-fn transmit_steps(duty_cycle: bool, lbt: bool, busy: bool) -> (u32, u32) {
-    let (chip, service, mut port) = rig(duty_cycle, 0);
+/// channel has no SetTx, which then counts as later than all. `secs` is how long the radio ran before,
+/// as in the run it is for: in duty cycle a chip that is awake then is asked once more than one that
+/// sleeps.
+fn transmit_steps(duty_cycle: bool, secs: u32, lbt: bool, busy: bool) -> (u32, u32) {
+    let (chip, service, mut port) = rig(duty_cycle, 15);
     drive(service, async {
-        live(&mut port, 2, |_| false).await;
+        live(&mut port, secs, |_| false).await;
         let before = chip.borrow().transactions;
         chip.borrow_mut().busy = busy;
         start(&mut port, lbt);
@@ -748,7 +750,7 @@ fn a_dip_at_any_point_of_a_transmit_is_found_and_sends_nothing() {
     let _c = clock();
     for duty_cycle in [false, true] {
         for (lbt, busy) in [(true, false), (true, true), (false, false)] {
-            let (set_tx, steps) = transmit_steps(duty_cycle, lbt, busy);
+            let (set_tx, steps) = transmit_steps(duty_cycle, 2, lbt, busy);
             for at in 0..steps {
                 let what = format!(
                     "duty cycle {duty_cycle}, LBT {lbt}, busy {busy}, {at} of {set_tx}/{steps}"
@@ -785,7 +787,7 @@ fn a_dip_at_any_point_of_a_transmit_is_found_and_sends_nothing() {
 fn a_bus_that_sticks_during_a_transmit_starts_no_other() {
     let _c = clock();
     for duty_cycle in [false, true] {
-        let (set_tx, steps) = transmit_steps(duty_cycle, true, false);
+        let (set_tx, steps) = transmit_steps(duty_cycle, 1, true, false);
         for byte in 0..=0xFF {
             for at in 0..steps {
                 let what = format!("duty cycle {duty_cycle}, {byte:#04x} from {at} of {set_tx}");
@@ -817,7 +819,7 @@ fn a_bus_that_sticks_during_a_transmit_starts_no_other() {
 fn a_chip_that_goes_deaf_during_a_transmit_is_reset() {
     let _c = clock();
     for duty_cycle in [false, true] {
-        let (_, steps) = transmit_steps(duty_cycle, true, false);
+        let (_, steps) = transmit_steps(duty_cycle, 1, true, false);
         for byte in [0x00, 0xFF, 0x22, 0x80] {
             for (dio1, limit) in [(None, 1), (Some(false), 201)] {
                 let mut longest = 0;
@@ -846,7 +848,7 @@ fn a_chip_that_goes_deaf_during_a_transmit_is_reset() {
 fn a_chip_that_goes_deaf_again_is_reset_before_the_pause() {
     let _c = clock();
     for duty_cycle in [false, true] {
-        let (_, steps) = transmit_steps(duty_cycle, true, false);
+        let (_, steps) = transmit_steps(duty_cycle, 1, true, false);
         let mut waited = false;
         for at in 0..steps {
             let (chip, service, mut port) = rig(duty_cycle, 15);

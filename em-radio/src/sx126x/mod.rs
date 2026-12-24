@@ -1659,6 +1659,7 @@ where
         ChipCaps {
             needs_agc_reset: true,
             image_cal_on_temp: false,
+            check_reads_settings: true,
             cad_base_peak: self.cad_base_peak(DEFAULT_CAD_SYMBOLS),
             // SX126X_CAD_PEAK_MIN / SX126X_CAD_PEAK_MAX (ZephCore patch 0003).
             cad_peak_min: 12,

@@ -31,6 +31,8 @@ use crate::timing::preamble_len_for_sf;
 use crate::timing::{dc_window, max_payload_ms};
 use crate::types::{CadProbe, CadTx, ChipCaps, ChipHealth, ChipInfo, DcWindow, LoraChipKind};
 
+mod noise;
+
 /// The mock clock is global: tests that run the service take this lock.
 static CLOCK: Mutex<()> = Mutex::new(());
 
@@ -130,12 +132,18 @@ struct State {
     rssi_reads: usize,
     /// `caps().image_cal_on_temp`.
     image_cal: bool,
+    /// `caps().check_reads_settings`: true as on an SX126x.
+    reads_settings: bool,
     /// `recalibrate` succeeds.
     recal_ok: bool,
     /// The queued frames are CRC-failed: `read_rx` rejects them, `read_rx_any` returns them damaged.
     damaged: bool,
     read_rx_calls: u32,
     read_any_calls: u32,
+    /// RSSI reads after an RX start answer as an SX126x: -127 for 2 ms, then a climb to `rssi`
+    /// that ends after 8 ms.
+    slow_rssi: bool,
+    rx_at: Instant,
 }
 
 impl Default for State {
@@ -186,10 +194,13 @@ impl Default for State {
             preamble_after: None,
             rssi_reads: 0,
             image_cal: false,
+            reads_settings: true,
             recal_ok: true,
             damaged: false,
             read_rx_calls: 0,
             read_any_calls: 0,
+            slow_rssi: false,
+            rx_at: Instant::from_ticks(0),
         }
     }
 }
@@ -287,6 +298,7 @@ impl LoRaChip for Fake {
         st.polled = st.polled_after_rx;
         st.mode = Mode::Rx;
         st.dc = false;
+        st.rx_at = Instant::now();
         Ok(())
     }
     async fn start_rx_duty_cycle(&mut self, w: &DcWindow) -> Result<bool, FakeErr> {
@@ -318,6 +330,7 @@ impl LoRaChip for Fake {
         let r = st.probe.pop_front().unwrap_or(Ok(CadProbe::Free));
         st.mode = if matches!(r, Ok(CadProbe::Busy)) {
             st.irq = Irq::empty();
+            st.rx_at = Instant::now();
             Mode::Rx
         } else {
             Mode::Standby
@@ -448,15 +461,19 @@ impl LoRaChip for Fake {
         let mut st = self.st();
         st.calls.push("rssi");
         st.rssi_reads += 1;
+        // The bus of a chip that is not itself reads zeros.
+        if st.health != ChipHealth::Good {
+            return Ok(0);
+        }
+        let rx_us = (Instant::now() - st.rx_at).as_micros();
+        if st.slow_rssi && rx_us < 8_000 {
+            let climbed = rx_us.saturating_sub(2_000) as i16 / 100 * (st.rssi + 127) / 60;
+            return Ok(-127 + climbed);
+        }
         if st.preamble_after == Some(st.rssi_reads) {
             st.polled |= Irq::PREAMBLE_DETECTED;
         }
-        // The bus of a chip that is not itself reads zeros.
-        Ok(if st.health == ChipHealth::Good {
-            st.rssi
-        } else {
-            0
-        })
+        Ok(st.rssi)
     }
     async fn agc_reset(&mut self) -> Result<(), FakeErr> {
         let mut st = self.st();
@@ -503,6 +520,7 @@ impl LoRaChip for Fake {
         ChipCaps {
             needs_agc_reset: true,
             image_cal_on_temp: st.image_cal,
+            check_reads_settings: st.reads_settings,
             cad_base_peak: st.base,
             cad_peak_min: st.pmin,
             cad_peak_max: st.pmax,
@@ -1771,7 +1789,13 @@ fn noise_floor_sample_lands() {
             Some(NOISE_FLOOR_INTERVAL_MS)
         );
     });
-    assert_eq!(fake.count("rssi"), 8);
+    // The first sample is read twice.
+    assert_eq!(fake.count("rssi"), 16);
+}
+
+/// RSSI reads the next floor sample takes: a burst, and a second one for the first sample.
+fn sample_reads(port: &RadioPort) -> usize {
+    if port.noise_floor() == 0 { 16 } else { 8 }
 }
 
 #[test]
@@ -1807,7 +1831,7 @@ async fn frozen_floor(fake: &Fake, port: &mut RadioPort) -> u32 {
     for i in 1..=9 {
         advance_ms(1);
         port.maintenance(now);
-        until_advancing("sample", || fake.count("rssi") == 8 * i).await;
+        until_advancing("sample", || fake.count("rssi") == 8 * (i + 1)).await;
         now = now.wrapping_add(NOISE_FLOOR_INTERVAL_MS);
     }
     now
@@ -1815,9 +1839,9 @@ async fn frozen_floor(fake: &Fake, port: &mut RadioPort) -> u32 {
 
 /// One maintenance pass (floor sample, then hygiene), run to the end.
 async fn maintenance_pass(fake: &Fake, port: &mut RadioPort, now: u32) {
-    let reads = fake.count("rssi");
+    let reads = fake.count("rssi") + sample_reads(port);
     port.maintenance(now);
-    until_advancing("pass", || fake.count("rssi") == reads + 8).await;
+    until_advancing("pass", || fake.count("rssi") == reads).await;
     settle().await;
 }
 
@@ -2416,8 +2440,9 @@ fn dc_floor_sample_wakes_the_chip_and_rearms() {
     });
     let calls = fake.st().calls.clone();
     let tail: Vec<_> = calls[calls.iter().position(|c| *c == "start_dc").unwrap()..].to_vec();
+    // Checked once, before the first of the two readings that a seed takes.
     let mut want = std::vec!["start_dc", "start_rx", "check"];
-    want.extend([&"rssi"; 8]);
+    want.extend([&"rssi"; 16]);
     want.push("start_dc");
     assert_eq!(tail[..want.len()], want[..]);
 }
@@ -2496,7 +2521,7 @@ fn dc_agc_reset_rearms() {
         for i in 1..=9 {
             advance_ms(1);
             port.maintenance(now);
-            until_advancing("sample", || fake.count("rssi") == 8 * i).await;
+            until_advancing("sample", || fake.count("rssi") == 8 * (i + 1)).await;
             until("dc", || port.control().rx_duty_cycle_active()).await;
             now = now.wrapping_add(NOISE_FLOOR_INTERVAL_MS);
         }
@@ -2529,10 +2554,10 @@ fn probe_rig(f: impl FnOnce(&mut State)) -> Rig {
 
 /// Run one floor sample from `now` and wait for it to land.
 async fn floor_sample(fake: &Fake, port: &mut RadioPort, now: u32) {
-    let reads = fake.count("rssi");
+    let reads = fake.count("rssi") + sample_reads(port);
     advance_ms(1);
     port.maintenance(now);
-    until_advancing("sample", || fake.count("rssi") == reads + 8).await;
+    until_advancing("sample", || fake.count("rssi") == reads).await;
 }
 
 fn level_stats(shared: &RadioShared, level: i8) -> crate::cad::LevelStats {
@@ -2850,7 +2875,7 @@ fn probe_is_skipped_while_one_is_pending() {
         advance_ms(1);
         port.maintenance(10_000);
         settle().await;
-        assert_eq!(fake.count("rssi"), 8);
+        assert_eq!(fake.count("rssi"), 16);
         assert_eq!(fake.count("cad_probe"), 1);
     });
 }
@@ -2865,7 +2890,7 @@ fn probe_is_skipped_when_a_signal_appears_after_the_burst() {
         ..
     } = probe_rig(|s| {
         s.rssi = -112;
-        s.preamble_after = Some(8);
+        s.preamble_after = Some(16);
     });
     drive(service, async {
         until("ready", || port.is_radio_ready()).await;
@@ -2979,10 +3004,11 @@ fn burst_counters_follow_the_samples() {
                 b.spread_sum,
                 b.abandoned
             ),
-            (1, 8, 1, 0, 0)
+            // The first sample is two bursts, of which the second counts.
+            (1, 16, 1, 0, 0)
         );
         // A preamble mid-burst abandons it.
-        fake.st().preamble_after = Some(11);
+        fake.st().preamble_after = Some(19);
         advance_ms(1);
         port.maintenance(NOISE_FLOOR_INTERVAL_MS);
         until_advancing("abandoned", || {
@@ -2990,7 +3016,7 @@ fn burst_counters_follow_the_samples() {
         })
         .await;
         let b = shared.cad.lock(|c| c.borrow().bursts);
-        assert_eq!((b.bursts, b.reads_ok, b.abandoned), (1, 11, 1));
+        assert_eq!((b.bursts, b.reads_ok, b.abandoned), (1, 19, 1));
     });
 }
 
@@ -3209,7 +3235,7 @@ fn dc_floor_sample_does_not_rearm_over_a_late_frame() {
     } = dc_rig(|s| {
         s.rssi = -112;
         // A preamble right after the burst's last read: no status read in between.
-        s.preamble_after = Some(8);
+        s.preamble_after = Some(16);
     });
     drive(service, async {
         until("dc", || port.control().rx_duty_cycle_active()).await;
