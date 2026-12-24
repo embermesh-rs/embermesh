@@ -111,7 +111,7 @@ and the mesh time sync cannot set an earlier time while a slew is running.
 | `neighbor.remove <pubkey hex>` | `OK`, or `ERR: bad pubkey`. A key prefix matches |
 | `discover.neighbors` | Repeater only. `OK - Discover sent`; anything after the command gives `Err - discover.neighbors has no options`. EM refusals as for `advert` |
 | `password <new>` | Set the admin password (up to 15 characters). `password now: <new>`. An empty password replies `Error: empty admin password` **(EM: so does one of only spaces)**. One equal to the guest password, or to a set read-only password, replies `Error, must differ from guest and ro passwords` |
-| `setperm <perms hex> <pubkey hex>` | Repeater, room server, sensor. App format. `OK`, `Err - bad params`, `Err - bad pubkey`, `Err - invalid params`. Saved at once **(EM)** |
+| `setperm <perms hex> <pubkey hex>` | Repeater, room server, sensor. App format. `OK`, `Err - bad params`, `Err - bad pubkey`, `Err - invalid params`. Saved at once **(EM)**; on the room server about 5 s later, or before a reboot or power-off |
 | `setperm <pubkey hex> <perms dec>` | Same, Arduino format |
 | `get acl` | **Local only.** Repeater, room server, sensor. `ACL:` then one `<perms hex> <pubkey hex>` line per entry. Guest entries (permissions 0) are skipped |
 | `room.post <message>` | Room server. Post as the server: `OK`, or `Err - empty message` |

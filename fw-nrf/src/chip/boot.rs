@@ -6,7 +6,11 @@
 //! from the previous marker) into the chip's marker register (`GPREGRET2` on the nRF52); [`mark_healthy`] clears it once the mesh has run
 //! well for a while, and our own resets ([`reboot`], DFU, power off) clear it before resetting.
 //! So a reset that leaves nothing of its own (watchdog, lockup, a hang at boot) still counts, a
-//! clean run resets the count, and a deliberate reboot is never counted. The Adafruit bootloader
+//! clean run resets the count, and a deliberate reboot is never counted. Nor is a power loss or a
+//! brown-out, which clears RESETREAS and the marker register: a marker found only in the RAM copy,
+//! which can survive a short dip, does not count then. A marker still in the register does, even
+//! with RESETREAS clear: something else, such as a bootloader, cleared that (the Adafruit
+//! bootloaders we know leave it for the app). The Adafruit bootloader
 //! uses only `GPREGRET` (DFU magic, and `GPREGRET2` is not touched by it).
 //!
 //! A panic cannot be printed (USB needs the executor), so the handler records its source and the
@@ -61,10 +65,12 @@ pub fn take_reset_info() -> ResetInfo {
     let reason = soc::take_resetreas();
 
     // A watchdog reset clears `GPREGRET2` (measured on the Heltec T1), so fall back to the copy
-    // kept in the retained RAM, which survives it.
-    let panic = PanicMark::decode(soc::marker_read())
-        .or_else(|| retained::load_mark().and_then(PanicMark::decode));
-    let carried = PanicMark::carried_for(soc::RESET_CLASSES, reason, panic);
+    // kept in the retained RAM, which survives it. It can survive a short power dip too, which
+    // clears the register: `carried_from` does not carry it across one.
+    let register = PanicMark::decode(soc::marker_read());
+    let ram = retained::load_mark().and_then(PanicMark::decode);
+    let panic = register.or(ram);
+    let carried = PanicMark::carried_from(soc::RESET_CLASSES, reason, register, ram);
     CONSECUTIVE_PANICS.store(carried, Ordering::Relaxed);
     // This boot is unclean until `mark_healthy`; a panic or fault overwrites it with its source.
     write_marker(PanicMark::boot(carried).encode());

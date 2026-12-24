@@ -246,7 +246,8 @@ cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask b
 - Example scopes: `xtask`, `fw-nrf`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `cli`,
   `prefs`, `ble`, `vendor`, `docs`, `release`.
 - A breaking change has `!` after the scope and a `BREAKING CHANGE:` footer that says what breaks and
-  what to do. Release notes are generated from commit messages.
+  what to do. Release notes are generated from commit messages: breaking commits come first, with
+  that footer's text.
 - Commits are signed. Do not use `--no-gpg-sign` or `-c commit.gpgsign=false`.
 - Do not commit unless asked. Do not push, tag or force-push.
 
@@ -255,6 +256,15 @@ cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask b
 - Work on `dev`. `main` holds releases.
 - Pre-releases run from `dev`: Actions, Prerelease, Run workflow. It tags `v<version>-rc.<n>`; the
   Release workflow then builds and publishes a GitHub pre-release. Do not create release tags by hand.
+- A final release (`v<version>`) comes from the same workflow, and only when a maintainer decides it:
+  set `kind` to `final` and type the version again in `confirm_final` (the default is a
+  pre-release). It is refused unless CI and Firmware passed on the commit, the tag is new,
+  `docs/releases/v<version>.md`, its hand-written summary, exists and `.github/ember-meshcore-ref` on
+  `dev` names a full commit (a pull request sets it first). It is published as the latest
+  release, not as a pre-release. An agent never starts one.
+- The Prerelease workflow writes the full ember-meshcore commit into the tag's
+  `.github/ember-meshcore-ref`. Every job of a release builds with that commit, and `manifest.json`
+  (`emberMeshcoreCommit`) and the notes name it. The jobs of a release use no caches.
 - A release holds the firmware images, the nRF54 tools, `SHA256SUMS`, the signed manifest and the
   tools bundle `embermesh-tools-<tag>.tar.gz`: the nRF52840 `maint` and `wipe` tools, `em-web`, and
   the bootloader updaters pinned in `.github/otafix.lock` and `.github/gdfu.lock` (with
