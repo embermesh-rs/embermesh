@@ -17,3 +17,5 @@ pub mod pure;
 
 #[cfg(test)]
 mod nrf54_conformance;
+#[cfg(test)]
+mod off_pins;

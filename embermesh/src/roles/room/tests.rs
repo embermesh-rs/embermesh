@@ -5,7 +5,9 @@ use std::boxed::Box;
 use std::vec;
 use std::vec::Vec;
 
-use meshcore::acl::{OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_WRITE};
+use meshcore::acl::{
+    ClientAcl, OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_WRITE,
+};
 use meshcore::advert::{ADV_TYPE_REPEATER, ADV_TYPE_ROOM, AdvertDataBuilder};
 use meshcore::consts::*;
 use meshcore::crypto::{encrypt_then_mac, mac_then_decrypt, sha256_into};
@@ -19,7 +21,8 @@ use meshcore::txt::{TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN};
 use super::handler::keep_alive_head;
 use super::*;
 use crate::board::{Board, TelemetryLpp};
-use crate::cli::CliCaps;
+use crate::cli::{CliCaps, OtaStart};
+use crate::datastore::ServerStore;
 use crate::prefs::{BuildDefaults, set_cstr};
 use crate::roles::server::ct_eq;
 use crate::storage::ram::{RamStorage, block_on};
@@ -55,6 +58,8 @@ fn cfg() -> BootCfg {
 struct SensorBoard {
     inner: FakeBoard,
     masks: Vec<u8>,
+    /// `start ota` reboots into the bootloader's BLE DFU mode, as on an nRF52.
+    ble_dfu: bool,
 }
 
 impl Board for SensorBoard {
@@ -76,6 +81,13 @@ impl Board for SensorBoard {
     fn query_sensors(&mut self, perm_mask: u8, out: &mut TelemetryLpp) -> bool {
         self.masks.push(perm_mask);
         out.add_temperature(2, 20.0).is_ok()
+    }
+    fn ota_start(&mut self) -> OtaStart {
+        if self.ble_dfu {
+            OtaStart::RebootToDfu
+        } else {
+            OtaStart::Unavailable
+        }
     }
 }
 
@@ -1576,6 +1588,100 @@ fn remote_setperm_defers_the_acl_write_by_five_seconds() {
     assert!(r.saves_since(t).contains(SaveMask::ACL), "after the 5 s");
 }
 
+/// The admins a boot would read from the room's flash.
+fn admins_on_flash(r: &mut Room) -> std::vec::Vec<[u8; 32]> {
+    let mut acl = ClientAcl::new();
+    let mut store = ServerStore::new(&mut r.store, cfg().build);
+    let me = LocalIdentity::from_seed(&[0xEE; 32]);
+    block_on(store.load_acl(&mut acl, &me)).expect("load");
+    acl.iter()
+        .filter(|c| c.is_admin())
+        .map(|c| c.id.pub_key)
+        .collect()
+}
+
+/// A console `setperm` that gives `c` the role `perms`.
+fn console_setperm(r: &mut Room, perms: u8, c: &Client) {
+    let hex: std::string::String = c.pubk().iter().map(|b| std::format!("{b:02x}")).collect();
+    let out = r.console(&std::format!("setperm {perms:02x} {hex}"));
+    assert!(out.contains("OK"), "{out:?}");
+}
+
+/// A `setperm` still waiting for its 5 s is saved in the step that asks for a reboot, a
+/// power-off or the bootloader. No client was active, so nothing else asks for the write.
+#[test]
+fn a_halt_saves_a_pending_setperm() {
+    for command in ["reboot", "poweroff", "start dfu", "start ota"] {
+        let mut r = Room::new(4);
+        r.board.ble_dfu = true;
+        r.run(5);
+        let newbie = Client::new(55);
+        let t = r.t;
+        console_setperm(&mut r, PERM_ACL_ADMIN, &newbie);
+        r.run(1_000);
+        assert!(!r.saves_since(t).contains(SaveMask::ACL), "deferred");
+        r.console(command);
+        let halt =
+            r.fx.iter()
+                .position(|f| f.0 >= t && (f.1.reboot.is_some() || f.1.power_off))
+                .unwrap_or_else(|| panic!("`{command}` halts"));
+        // The halt follows the saves of its own step (`perform`), and nothing after them.
+        assert!(
+            r.fx[..=halt]
+                .iter()
+                .any(|f| f.0 >= t && f.1.save.contains(SaveMask::ACL)),
+            "`{command}` lost the permission"
+        );
+        block_on(Persist::save(&mut r.role, SaveMask::ACL, &mut r.store)).expect("save");
+        assert_eq!(admins_on_flash(&mut r), [newbie.pubk()]);
+        // Nothing is left for the 5 s timer or the last flush before the halt.
+        let (t, ops) = (r.t, r.store.ops);
+        r.run(5_500);
+        assert!(
+            !r.saves_since(t + 1).contains(SaveMask::ACL),
+            "written once"
+        );
+        block_on(r.role.flush_pending(&mut r.store)).expect("nothing to flush");
+        assert_eq!(r.store.ops, ops);
+    }
+}
+
+/// A halt the platform asks for (the UI's power-off, the reboot after an update) does not pass
+/// through the role: `flush_pending` writes the pending permission and the packet log.
+#[test]
+fn the_platform_hook_flushes_a_pending_setperm_and_the_packet_log() {
+    let mut r = Room::new(4);
+    r.role.tx.mark_configured();
+    r.run(5);
+    r.console("log start");
+    r.console("advert");
+    r.run(3_000);
+    let newbie = Client::new(55);
+    console_setperm(&mut r, PERM_ACL_ADMIN, &newbie);
+    assert_eq!(admins_on_flash(&mut r), [[0; 32]; 0]);
+    // A failed write is reported and stays owed.
+    r.store.cut_at_op = Some(r.store.ops);
+    let e = block_on(r.role.flush_pending(&mut r.store)).expect_err("the volume is gone");
+    assert!(e.failed.contains(SaveMask::ACL));
+    assert!(r.handler().acl_owed());
+    r.store.cut_at_op = None;
+    // The log drops its lines on a failure: give it a new one.
+    r.console("advert");
+    r.run(3_000);
+    block_on(r.role.flush_pending(&mut r.store)).expect("flush");
+    assert_eq!(admins_on_flash(&mut r), [newbie.pubk()]);
+    let log = r.store.get("/packet_log").expect("the packet log");
+    let text = std::string::String::from_utf8_lossy(log).into_owned();
+    // The lines carry the room's clock, not the zero of a log that never got one.
+    assert!(
+        text.contains("TX, len=") && !text.contains("/1970"),
+        "{text}"
+    );
+    let ops = r.store.ops;
+    block_on(r.role.flush_pending(&mut r.store)).expect("nothing to flush");
+    assert_eq!(r.store.ops, ops);
+}
+
 #[test]
 fn console_room_post_and_repeat_and_neighbors() {
     let (mut r, a) = room_with_admin();
@@ -1723,6 +1829,27 @@ fn a_recorded_admin_request_is_refused_after_a_reboot() {
     );
     assert!(!answered(&mut r2, &a, T0_RTC - 90));
     assert!(answered(&mut r2, &a, T0_RTC - 49), "a newer command works");
+}
+
+/// An admin who is removed and then added as a member: what was recorded of the admin stays
+/// refused after a reboot, though the ACL file holds only admins (`docs/differences.md`).
+#[test]
+fn an_admin_removed_and_added_as_a_member_leaves_its_marks() {
+    let (mut r, a) = room_epoch(EPOCH_OK);
+    login(&mut r, &a, T0_RTC - 100, 0, PW);
+    let mut r = reboot(r, EPOCH_OK);
+    for perms in [PERM_ACL_GUEST, PERM_ACL_READ_WRITE] {
+        console_setperm(&mut r, perms, &a);
+    }
+    // Twice: the second save has only the marks the first boot read.
+    for _ in 0..2 {
+        r = reboot(r, EPOCH_OK);
+        assert!(r.handler().acl().is_empty(), "a member is not saved");
+        login(&mut r, &a, T0_RTC - 100, 0, PW);
+        assert!(r.handler().acl().is_empty(), "the recorded login");
+    }
+    login(&mut r, &a, T0_RTC - 99, 0, PW);
+    assert_eq!(perms_of(&mut r, &a), PERM_ACL_ADMIN, "a newer login works");
 }
 
 #[test]

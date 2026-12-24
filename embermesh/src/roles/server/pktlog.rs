@@ -279,8 +279,10 @@ impl PacketLog {
         if self.buf.is_empty() {
             return false;
         }
-        let spaced = !self.flushed_before
-            || (now_ms.wrapping_sub(self.last_flush_ms) as i32) >= PKTLOG_MIN_GAP_MS as i32;
+        // Unsigned: the last flush is always in the past, and the log can have been off for more
+        // than half of the millisecond clock's 49.7 days, which a signed gap reads as negative.
+        let spaced =
+            !self.flushed_before || now_ms.wrapping_sub(self.last_flush_ms) >= PKTLOG_MIN_GAP_MS;
         self.flush_now
             || (spaced
                 && (self.buf.len() >= PKTLOG_FLUSH_BYTES
@@ -718,6 +720,33 @@ mod tests {
         assert_eq!(l.buffered(), 0);
         // The age limit is longer than the gap, so a deadline is never already past.
         const _: () = assert!(PKTLOG_FLUSH_MS > PKTLOG_MIN_GAP_MS);
+    }
+
+    /// `log stop`, a pause, `log start`: the lines reach flash again however long the pause was,
+    /// also between half a wrap of the millisecond clock (24.9 days) and a whole one (49.7).
+    #[test]
+    fn flushes_resume_after_a_pause_of_any_length() {
+        const DAY_MS: u64 = 86_400_000;
+        let p = pkt(PAYLOAD_TYPE_ADVERT, false, &[0; 4]);
+        for days in [1, 24, 25, 30, 40, 49, 50, 60, 80] {
+            let mut l = log_on();
+            let mut s = Ram::new();
+            l.push_tx(&p, 1);
+            l.set_on(false);
+            block_on(l.save(&mut s)).expect("save");
+            let start = (1_000 + days * DAY_MS) as u32;
+            l.set_clock(T0, start);
+            l.set_on(true);
+            l.push_tx(&p, 1);
+            assert!(!l.flush_due(start), "{days} days: batched");
+            let at = l.next_deadline().expect("lines are waiting");
+            assert_eq!(at, start.wrapping_add(PKTLOG_FLUSH_MS), "{days} days");
+            assert!(l.flush_due(at), "{days} days: due at the deadline");
+            while l.buffered() < PKTLOG_FLUSH_BYTES {
+                l.push_tx(&p, 1);
+            }
+            assert!(l.flush_due(start), "{days} days: due when full");
+        }
     }
 
     #[test]

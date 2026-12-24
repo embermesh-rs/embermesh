@@ -36,7 +36,7 @@ pub fn reset_text(
 ) -> heapless::String<{ crate::pure::reset::REASON_LEN }> {
     crate::pure::reset::reset_reason_text(RESET_LABELS, reason, panic)
 }
-/// The RESETREAS classes of this chip, for `PanicMark::carried_for`.
+/// The RESETREAS classes of this chip, for `PanicMark::carried_from`.
 pub const RESET_CLASSES: crate::pure::panic_mark::ResetClasses =
     crate::pure::panic_mark::NRF52_CLASSES;
 
@@ -54,7 +54,7 @@ pub fn take_resetreas() -> u32 {
     reason
 }
 
-/// The unclean-boot marker byte (`GPREGRET2`).
+/// The unclean-boot marker byte (`GPREGRET2`). A power-on or brown-out reset clears it.
 pub fn marker_read() -> u8 {
     // The register is 8 bits wide; the upper bits read as zero.
     (pac::POWER.gpregret2().read().0 & 0xFF) as u8
