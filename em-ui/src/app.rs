@@ -213,6 +213,8 @@ pub mod fw;
 #[cfg(feature = "apps")]
 mod prompt;
 pub mod shade;
+#[cfg(any(test, feature = "shot"))]
+mod shot;
 pub mod touch;
 
 /// The user interface state.
