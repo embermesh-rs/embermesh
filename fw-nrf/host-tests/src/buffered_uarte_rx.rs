@@ -321,7 +321,8 @@ impl Sim {
         if !self.setup.watch || self.end.is_some() {
             return;
         }
-        let window = window_us(BAUDRATE);
+        // One tick (1 us here) more, as in the driver.
+        let window = window_us(BAUDRATE) + 1;
         match self
             .watch
             .step(self.transfer, self.rxdrdy, self.now, window)
