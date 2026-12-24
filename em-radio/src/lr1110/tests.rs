@@ -251,6 +251,8 @@ impl Fake {
     }
 }
 
+const SLEEP_OP: [u8; 2] = SET_SLEEP.to_be_bytes();
+
 struct Spi(Shared);
 
 impl spi::ErrorType for Spi {
@@ -268,6 +270,15 @@ impl SpiDevice for Spi {
                 Operation::Write(b) => {
                     wake = false;
                     w.extend_from_slice(b);
+                }
+                // A command that has its own window: the status comes out behind it.
+                Operation::TransferInPlace(buf) if w.is_empty() && buf.starts_with(&SLEEP_OP) => {
+                    wake = false;
+                    w.extend_from_slice(buf);
+                    let s = f.status_stream(f.last_status);
+                    for (b, s) in buf.iter_mut().zip(s.into_iter().chain([0; 8])) {
+                        *b = f.absent.unwrap_or(s);
+                    }
                 }
                 Operation::TransferInPlace(buf) => {
                     wake = false;
@@ -935,7 +946,7 @@ fn start_rx_sequence_and_boost_once() {
     block_on(d.start_rx_continuous()).unwrap();
     let mut want = std::vec![c(&CLEAR_ALL)];
     want.extend(rx_programme());
-    want.push(c(&[0x02, 0x27, 0x01]));
+    want.extend([c(&[0x02, 0x27, 0x01]), Frame::Status]);
     want.extend(rx_entry());
     assert_eq!(seq(&f), want);
     assert_eq!(d.mode, Mode::Rx);
@@ -959,7 +970,7 @@ fn rx_entry_is_retried_once_when_the_chip_is_not_in_rx() {
     block_on(d.start_rx_continuous()).unwrap();
     let mut want = std::vec![c(&CLEAR_ALL)];
     want.extend(rx_programme());
-    want.push(c(&[0x02, 0x27, 0x01]));
+    want.extend([c(&[0x02, 0x27, 0x01]), Frame::Status]);
     want.extend(rx_entry());
     want.push(c(&STANDBY));
     want.extend(rx_programme());
@@ -1025,7 +1036,8 @@ fn boost_follows_the_wanted_setting() {
     let mut d = receiving(&f);
     // In RX: applied at once, then the spurious CMD_ERROR cleared.
     block_on(d.set_rx_boosted(false)).unwrap();
-    assert_eq!(seq(&f), [c(&[0x02, 0x27, 0x00]), c(&CLEAR_ALL)]);
+    let boost_off = c(&[0x02, 0x27, 0x00]);
+    assert_eq!(seq(&f), [boost_off, Frame::Status, c(&CLEAR_ALL)]);
     assert_eq!(f.borrow().irq, 0);
     f.borrow_mut().log.clear();
     block_on(d.set_rx_boosted(false)).unwrap();
@@ -1037,6 +1049,39 @@ fn boost_follows_the_wanted_setting() {
     assert!(seq(&f).is_empty());
     block_on(d.start_rx_continuous()).unwrap();
     assert!(seq(&f).contains(&c(&[0x02, 0x27, 0x01])));
+}
+
+/// A change that no chip answered to is not taken for done, also if it only looks so.
+#[test]
+fn a_boost_the_chip_did_not_hear_is_written_again_at_the_next_rx_entry() {
+    for miso in [0x00, 0xFF] {
+        let f = Fake::lr1110();
+        let mut d = receiving(&f);
+        f.borrow_mut().absent = Some(miso);
+        assert_eq!(block_on(d.set_rx_boosted(false)), Err(Error::BusFault));
+        f.borrow_mut().absent = None;
+        f.borrow_mut().log.clear();
+        block_on(d.start_rx_continuous()).unwrap();
+        assert!(seq(&f).contains(&c(&[0x02, 0x27, 0x00])));
+        f.borrow_mut().log.clear();
+        block_on(d.start_rx_continuous()).unwrap();
+        assert_eq!(f.borrow().count(SET_RX_BOOSTED), 0);
+    }
+}
+
+#[test]
+fn a_bus_without_an_answer_counts_as_no_answer() {
+    for e in [
+        Error::BusyTimeout,
+        Error::BusFault,
+        Error::BadResponse { stat1: 0xFF },
+    ] {
+        assert_eq!(<Dut as LoRaChip>::error_health(&e), ChipHealth::NoAnswer);
+    }
+    assert_eq!(
+        <Dut as LoRaChip>::error_health(&Error::CadTimeout),
+        ChipHealth::Good
+    );
 }
 
 #[test]
@@ -1537,13 +1582,13 @@ fn recalibrate_sequence() {
     assert_eq!(
         seq(&f),
         [
-            Frame::Status,
             c(&[0x01, 0x1B, 0x01, 0x00, 0x00, 0x00, 0x00]),
             Frame::Wake,
             c(&STANDBY),
             c(&[0x01, 0x0F, 0x3F]),
             c(&[0x01, 0x11, 0xD8, 0xDB]),
             c(&[0x02, 0x27, 0x01]),
+            Frame::Status,
             c(&CLEAR_ALL),
         ]
     );
@@ -1560,7 +1605,6 @@ fn caps() {
         ChipCaps {
             needs_agc_reset: false,
             image_cal_on_temp: true,
-            check_reads_settings: false,
             cad_base_peak: 50,
             cad_peak_min: 40,
             cad_peak_max: 100,
@@ -1673,14 +1717,14 @@ fn a_reset_chip_is_never_told_to_transmit() {
     }
 }
 
-/// Its wake from sleep would name another cause.
+/// Told while it takes the sleep command, because its wake names another cause.
 #[test]
-fn a_reset_chip_is_not_put_to_sleep_for_a_recalibration() {
+fn a_recalibration_finds_a_reset_chip() {
     let f = Fake::lr1110();
     let mut d = ready(&f);
     f.borrow_mut().cause = RESET_ANALOG;
     assert_eq!(block_on(d.recalibrate()), Err(Error::SettingsLost));
-    assert_eq!(f.borrow().count(SET_SLEEP), 0);
+    assert_eq!(f.borrow().count(CALIBRATE), 0);
 }
 
 /// The driver then no longer says RX, and a chip in standby is no sound one.

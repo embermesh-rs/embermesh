@@ -129,7 +129,8 @@ pub enum Error<S> {
     FrontEndCalibration(u16),
     /// CAD_DONE did not arrive in time.
     CadTimeout,
-    /// SetRx was issued twice and the chip still reports it is not in RX.
+    /// SetRx was issued twice and the chip still reports it is not in RX, or it does so after a
+    /// change of the RX boost.
     NotReceiving,
     /// The chip was reset since [`init`](LoRaChip::init): its settings are gone.
     SettingsLost,
@@ -345,7 +346,8 @@ where
     }
 
     /// Select RX boost (mode 7) or none. Applied now while receiving, else
-    /// on the next RX entry.
+    /// on the next RX entry. An error if the chip does not answer then that it receives: it may not
+    /// have heard it, and only an RX entry writes it again.
     pub async fn set_rx_boost(&mut self, enable: bool) -> Res<(), SPI::Error> {
         if self.rx_boost == enable {
             return Ok(());
@@ -353,6 +355,9 @@ where
         self.rx_boost = enable;
         if let (Some(cfg), Mode::Rx) = (self.cfg, self.mode) {
             self.set_rx_path(cfg.freq_hz).await?;
+            if self.get_status().await?.chip_mode != CHIP_MODE_RX {
+                return Err(Error::NotReceiving);
+            }
         }
         Ok(())
     }
@@ -372,16 +377,24 @@ where
     /// Redo the temperature-dependent calibrations: retention sleep, full
     /// Calibrate, RX boost re-applied, front-end calibration at the
     /// configured frequency. Leaves the chip in standby; the caller must
-    /// restart RX. Port of `lr20xx_recalibrate_locked`.
+    /// restart RX. Port of `lr20xx_recalibrate_locked`. An error if the chip was reset since `init`:
+    /// it says so while it takes the sleep command, and the wake overwrites the cause.
     pub async fn recalibrate(&mut self) -> Res<(), SPI::Error> {
         self.ensure_init()?;
-        // The wake from sleep would hide a reset before it.
-        self.verify_not_reset().await?;
-        self.command(SET_SLEEP, &[SLEEP_RETENTION, 0, 0, 0, 0])
-            .await?;
+        self.ready().await?;
+        let [op_hi, op_lo] = SET_SLEEP.to_be_bytes();
+        // The two stat bytes come out behind it.
+        let mut w = [op_hi, op_lo, SLEEP_RETENTION, 0, 0, 0, 0];
+        self.spi
+            .transaction(&mut [Operation::TransferInPlace(&mut w)])
+            .await
+            .map_err(Error::Spi)?;
         self.sleeping = true;
         self.mode = Mode::Unknown;
         self.delay.delay_us(SLEEP_WAKE_US).await;
+        if tables::was_reset(w[1]) {
+            return Err(Error::SettingsLost);
+        }
         self.standby_rc().await?;
         self.command(CALIBRATE, &[CALIBRATE_ALL]).await?;
         if self.rx_boost {
@@ -847,6 +860,7 @@ where
     fn error_health(e: &Self::Error) -> ChipHealth {
         match e {
             Error::SettingsLost => ChipHealth::Reset,
+            Error::BusyTimeout => ChipHealth::NoAnswer,
             _ => ChipHealth::Good,
         }
     }
@@ -1168,7 +1182,21 @@ where
                 Either::First(r) => r.map_err(|_| Error::Pin)?,
                 Either::Second(()) => break,
             }
-            let irq = self.take_irq().await?;
+            // Not `take_irq`, which clears what it reads: a CAD_DONE lost to one bad answer would
+            // leave a short frame on the air to its end, unseen, and it would be sent again.
+            let raw = self.get_status().await?.irq;
+            if raw == 0 || raw == u32::MAX {
+                // The line is high, so this is no answer. Asked again at once.
+                continue;
+            }
+            let mut irq = tables::irq_from_raw(raw);
+            if irq.contains(Irq::CAD_DONE) {
+                // Only these two: the TX_DONE of a short frame may be there already.
+                self.clear_irq_raw(IRQ_CAD_DONE | IRQ_CAD_DETECTED).await?;
+            } else {
+                // Something else raised the line: cleared, with its error word.
+                irq = self.take_irq().await?;
+            }
             if irq.contains(Irq::CAD_DONE) {
                 if irq.contains(Irq::CAD_DETECTED) {
                     self.mode = Mode::Standby;

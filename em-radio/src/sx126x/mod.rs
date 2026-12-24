@@ -834,46 +834,33 @@ where
         self.wait_busy().await
     }
 
-    /// Add `addr` to the warm-start retention list unless present
-    /// (read-modify-write; a corrupt count byte is treated as empty).
-    async fn retain_register(&mut self, addr: u16) -> Res<(), SPI::Error> {
-        let mut buf = [0u8; 1 + 2 * MAX_RETENTION_REGS];
-        self.read_answered(REG_RETENTION_LIST, &mut buf).await?;
-        let mut n = usize::from(buf[0]);
-        if n > MAX_RETENTION_REGS {
-            n = 0;
-        }
-        let present = buf[1..1 + 2 * n]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .any(|c| u16::from_be_bytes(*c) == addr);
-        if present {
-            return Ok(());
-        }
-        // `install_retention_list` fills the list: a further register would not be kept.
-        debug_assert!(n < MAX_RETENTION_REGS, "retention list full");
-        if n == MAX_RETENTION_REGS {
-            return Ok(());
-        }
-        buf[1 + 2 * n..3 + 2 * n].copy_from_slice(&addr.to_be_bytes());
-        buf[0] = (n + 1) as u8;
-        self.write_registers(REG_RETENTION_LIST, &buf).await
-    }
-
+    /// Write the whole list of registers that the chip keeps across a warm sleep. Not added to what
+    /// is there: the list is empty after a reset, and one misread would put a wrong list back.
     async fn install_retention_list(&mut self) -> Res<(), SPI::Error> {
-        self.retain_register(REG_RX_GAIN).await?;
-        self.retain_register(REG_TX_MODULATION).await?;
-        if self.expected == LoraChipKind::Sx1262 {
-            // Kept across warm sleep like the gain, then set again: the retention list
-            // restores it on wake, but a fresh chip or a calibration leaves it clear.
-            self.retain_register(REG_RX_STRONG_SIGNAL).await?;
-            self.apply_rx_strong_signal_fix().await?;
+        // One SX1262 was measured to keep OCP across warm sleep by itself, in the AGC reset and in a
+        // duty cycle, as ZephCore says. On a chip where that is wrong, `check` would take every
+        // duty-cycled chip for a reset one.
+        let three = [REG_RX_GAIN, REG_TX_MODULATION, REG_OCP, 0];
+        let four = [
+            REG_RX_GAIN,
+            REG_TX_MODULATION,
+            REG_RX_STRONG_SIGNAL,
+            REG_OCP,
+        ];
+        let (count, regs) = if self.expected == LoraChipKind::Sx1262 {
+            (4, four)
+        } else {
+            (3, three)
+        };
+        let mut list = [0u8; 1 + 2 * MAX_RETENTION_REGS];
+        list[0] = count;
+        for (slot, reg) in list[1..].as_chunks_mut::<2>().0.iter_mut().zip(regs) {
+            *slot = reg.to_be_bytes();
         }
-        // The last free slot. One SX1262 was measured to keep OCP across warm sleep by itself, in the
-        // AGC reset and in a duty cycle, as ZephCore says. On a chip where that is
-        // wrong, `check` would take every duty-cycled chip for a reset one.
-        self.retain_register(REG_OCP).await
+        self.write_registers(REG_RETENTION_LIST, &list).await?;
+        // Set again after it: the list restores it on wake, but a fresh chip or a calibration
+        // leaves it clear.
+        self.apply_rx_strong_signal_fix().await
     }
 
     /// SX1262 receive fix for strong nearby signals: set bit 0 of the undocumented register
@@ -1017,13 +1004,30 @@ where
         }
     }
 
+    /// An error if the chip does not answer meanwhile, asked twice. `packet_len` is then unknown: a
+    /// length taken for set would have the receiver drop every longer frame until the next transmit.
     async fn set_packet_params(&mut self, preamble: u16, len: u8) -> Res<(), SPI::Error> {
         let [p_hi, p_lo] = preamble.to_be_bytes();
-        // Explicit header, CRC on, standard IQ.
-        self.command(SET_PACKET_PARAMS, &[p_hi, p_lo, 0x00, len, 0x01, 0x00])
-            .await?;
-        self.packet_len = Some(len);
-        Ok(())
+        self.packet_len = None;
+        let mut again = true;
+        loop {
+            // Explicit header, CRC on, standard IQ.
+            let mut w = [SET_PACKET_PARAMS, p_hi, p_lo, 0x00, len, 0x01, 0x00];
+            self.wait_busy().await?;
+            self.spi
+                .transaction(&mut [Operation::TransferInPlace(&mut w)])
+                .await
+                .map_err(Error::Spi)?;
+            // The status byte comes out behind the opcode.
+            let status = w[1];
+            if tables::is_valid_chip_mode(tables::status_chip_mode(status)) {
+                self.packet_len = Some(len);
+                return Ok(());
+            }
+            if !core::mem::take(&mut again) {
+                return Err(Error::NoAnswer(status));
+            }
+        }
     }
 }
 
@@ -1176,7 +1180,7 @@ where
 
     fn error_health(e: &Self::Error) -> ChipHealth {
         match e {
-            Error::NoAnswer(_) => ChipHealth::NoAnswer,
+            Error::NoAnswer(_) | Error::BusyTimeout => ChipHealth::NoAnswer,
             Error::SettingsLost(_) => ChipHealth::Reset,
             _ => ChipHealth::Good,
         }
@@ -1651,20 +1655,25 @@ where
     /// must be probed and initialised again before any use. NRESET is then
     /// held low (ZephCore holds the radio in reset too: nothing, not even a
     /// stray NSS edge, wakes it), so [`probe`](LoRaChip::probe) is required
-    /// before the chip is used again.
+    /// before the chip is used again. Held low as well if the chip does not take the command or was
+    /// never found (the error says so): it must not draw power while the node is off.
     async fn sleep(&mut self) -> Result<(), Self::Error> {
-        self.ensure_probed()?;
-        self.dc_wake(true).await?;
-        self.set_rf_path(RfPath::Off)?;
-        self.command(SET_SLEEP, &[SLEEP_COLD_START]).await?;
+        let path = self.set_rf_path(RfPath::Off);
+        let told = async {
+            self.ensure_probed()?;
+            self.dc_wake(true).await?;
+            self.command(SET_SLEEP, &[SLEEP_COLD_START]).await
+        }
+        .await;
         self.header_seen = false;
         self.mode = Mode::Unknown;
+        self.dc_args = None;
         self.hw = None;
         self.cfg = None;
         self.packet_len = None;
         self.info = None;
         self.reset.set_low().map_err(|_| Error::Pin)?;
-        Ok(())
+        told.and(path)
     }
 
     fn cad_base_peak(&self, symbols: u8) -> u8 {
@@ -1675,7 +1684,6 @@ where
         ChipCaps {
             needs_agc_reset: true,
             image_cal_on_temp: false,
-            check_reads_settings: true,
             cad_base_peak: self.cad_base_peak(DEFAULT_CAD_SYMBOLS),
             // SX126X_CAD_PEAK_MIN / SX126X_CAD_PEAK_MAX (ZephCore patch 0003).
             cad_peak_min: 12,

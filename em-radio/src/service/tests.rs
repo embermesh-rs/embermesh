@@ -75,6 +75,8 @@ struct State {
     /// Bits only visible to a status read (PREAMBLE_DETECTED).
     polled: Irq,
     dio1_broken: bool,
+    /// DIO1 stuck high in every mode, as long as `empty_reads` last.
+    dio1_high: bool,
     /// DIO1 stuck high while transmitting, with these IRQs to read every time.
     stuck: Irq,
     probe_ok: bool,
@@ -113,6 +115,8 @@ struct State {
     request_in_cad: Option<(crate::RadioControl, ModemConfig)>,
     cleared: Irq,
     boosts: Vec<bool>,
+    /// `set_rx_boosted` succeeds.
+    boost_ok: bool,
     /// Chip caps: CAD base peak, driver clamps, duty-cycle wake time.
     base: u8,
     pmin: u8,
@@ -134,10 +138,10 @@ struct State {
     rssi_reads: usize,
     /// `caps().image_cal_on_temp`.
     image_cal: bool,
-    /// `caps().check_reads_settings`: true as on an SX126x.
-    reads_settings: bool,
     /// `recalibrate` succeeds.
     recal_ok: bool,
+    /// It fails because the chip was reset.
+    recal_reset: bool,
     /// The queued frames are CRC-failed: `read_rx` rejects them, `read_rx_any` returns them damaged.
     damaged: bool,
     read_rx_calls: u32,
@@ -156,6 +160,7 @@ impl Default for State {
             empty_reads: 0,
             polled: Irq::empty(),
             dio1_broken: false,
+            dio1_high: false,
             stuck: Irq::empty(),
             probe_ok: true,
             probe_faults: 0,
@@ -182,6 +187,7 @@ impl Default for State {
             request_in_cad: None,
             cleared: Irq::empty(),
             boosts: Vec::new(),
+            boost_ok: true,
             base: 22,
             pmin: 12,
             pmax: 48,
@@ -196,8 +202,8 @@ impl Default for State {
             preamble_after: None,
             rssi_reads: 0,
             image_cal: false,
-            reads_settings: true,
             recal_ok: true,
+            recal_reset: false,
             damaged: false,
             read_rx_calls: 0,
             read_any_calls: 0,
@@ -344,6 +350,8 @@ impl LoRaChip for Fake {
             let st = self.st();
             if st.dio1_broken {
                 Poll::Ready(Err(FakeErr::Bus))
+            } else if st.dio1_high && st.empty_reads > 0 {
+                Poll::Ready(Ok(()))
             } else if st.irq.is_empty() && (st.stuck.is_empty() || st.mode != Mode::Tx) {
                 Poll::Pending
             } else {
@@ -487,13 +495,19 @@ impl LoRaChip for Fake {
         let mut st = self.st();
         st.calls.push("set_rx_boosted");
         st.boosts.push(on);
-        Ok(())
+        if st.boost_ok {
+            Ok(())
+        } else {
+            Err(FakeErr::Bus)
+        }
     }
     async fn recalibrate(&mut self) -> Result<(), FakeErr> {
         let mut st = self.st();
         st.calls.push("recalibrate");
         st.mode = Mode::Standby;
-        if st.recal_ok {
+        if core::mem::take(&mut st.recal_reset) {
+            Err(FakeErr::Reset)
+        } else if st.recal_ok {
             Ok(())
         } else {
             Err(FakeErr::Bus)
@@ -522,7 +536,6 @@ impl LoRaChip for Fake {
         ChipCaps {
             needs_agc_reset: true,
             image_cal_on_temp: st.image_cal,
-            check_reads_settings: st.reads_settings,
             cad_base_peak: st.base,
             cad_peak_min: st.pmin,
             cad_peak_max: st.pmax,
@@ -4954,7 +4967,8 @@ fn one_failed_check_among_empty_reads_restarts_nothing() {
                 };
                 fake.st().empty_reads = 1;
                 fake.raise(Irq::RX_DONE);
-                advance_ms(1);
+                // Apart, so that DIO1 is not taken for stuck.
+                advance_ms(60);
                 settle().await;
                 let mut buf = [0u8; MAX_TRANS_UNIT];
                 while port.recv_raw(&mut buf).is_some() {}
@@ -4965,6 +4979,162 @@ fn one_failed_check_among_empty_reads_restarts_nothing() {
             live(&fake, &mut port, 60).await;
             assert_eq!(port.control().restarts().0, 0);
         });
+    });
+}
+
+/// DIO1 stuck high on a bus that works: a sound chip, so nothing restarts it, but the receiver must
+/// not be started again without end. The pauses grow to 1 s, a request ends one early, and an event
+/// that can be read ends them.
+#[test]
+fn a_stuck_dio1_in_duty_cycle_is_waited_out() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        // Limited, so that a service that never waits ends here too.
+        fake.st().empty_reads = 1_000;
+        fake.st().dio1_high = true;
+        let start = Instant::now();
+        let mut at = Vec::new();
+        for _ in 0..4_000 {
+            advance_ms(1);
+            settle().await;
+            let n = fake.count("start_dc") - 1;
+            at.resize(n, (Instant::now() - start).as_millis());
+        }
+        assert_eq!(at.len(), 7, "{at:?}");
+        let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(gaps[1..], [250, 500, 1_000, 1_000, 1_000], "{at:?}");
+        assert_eq!(port.control().restarts().0, 0);
+        // A request does not wait for the pause to end.
+        port.control().set_rx_boosted_gain(true);
+        settle().await;
+        assert_eq!(fake.count("set_rx_boosted"), 1);
+        // DIO1 works again: the next empty read is one of its own.
+        fake.st().empty_reads = 0;
+        fake.st().dio1_high = false;
+        advance_ms(1_000);
+        settle().await;
+        fake.deliver(&[1, 2, 3], -80, 20);
+        settle().await;
+        assert!(port.recv_raw(&mut [0u8; MAX_TRANS_UNIT]).is_some());
+        let starts = fake.count("start_dc");
+        fake.st().empty_reads = 1;
+        fake.raise(Irq::RX_DONE);
+        settle().await;
+        assert_eq!(fake.count("start_dc"), starts + 1);
+    });
+}
+
+/// Empty reads that come now and then are no stuck DIO1: the receiver is back at once each time.
+#[test]
+fn empty_reads_far_apart_are_not_waited_for() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        for i in 0..10 {
+            advance_ms(100);
+            settle().await;
+            let starts = fake.count("start_dc");
+            fake.st().empty_reads = 1;
+            fake.raise(Irq::RX_DONE);
+            settle().await;
+            assert_eq!(fake.count("start_dc"), starts + 1, "read {i}");
+        }
+    });
+}
+
+/// A gain change the chip may not have taken has RX started again, which writes it.
+#[test]
+fn a_gain_change_that_fails_starts_rx_again() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("rx", || fake.mode() == Mode::Rx).await;
+        for (ok, starts) in [(true, 1), (false, 2)] {
+            fake.st().boost_ok = ok;
+            port.control().set_rx_boosted_gain(true);
+            settle().await;
+            assert_eq!(fake.count("start_rx"), starts);
+        }
+        assert!(port.is_in_recv_mode());
+    });
+}
+
+/// The sleep in a recalibration hides a reset from every check after it: what the driver saw then
+/// has the chip restarted.
+#[test]
+fn a_recalibration_that_finds_a_reset_restarts_the_chip() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig_with(|s| s.image_cal = true);
+    drive(service, async {
+        until("rx", || fake.mode() == Mode::Rx).await;
+        fake.st().recal_reset = true;
+        port.control().recalibrate();
+        settle().await;
+        assert_eq!(port.control().restarts(), (1, RadioFault::ChipReset));
+        assert!(port.is_in_recv_mode() && port.control().in_force());
+        // Any other failure only has it configured again.
+        fake.st().recal_ok = false;
+        port.control().recalibrate();
+        settle().await;
+        assert_eq!(port.control().restarts().0, 1);
+        assert!(port.is_in_recv_mode());
+    });
+}
+
+/// The receive behind a busy calibration probe ends by itself, and the chip is in standby then: a
+/// check would take a sound chip for one that was reset.
+#[test]
+fn the_end_of_a_probe_is_no_moment_for_a_check() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| s.probe.push_back(Ok(CadProbe::Busy)));
+    drive(service, async {
+        until("rx", || fake.mode() == Mode::Rx).await;
+        advance_ms(1_000);
+        port.maintenance(NOISE_FLOOR_INTERVAL_MS);
+        until_advancing("probe", || fake.count("cad_probe") == 1).await;
+        // The sample's own check has started the count again.
+        let checks = fake.count("check");
+        for _ in 1..EVENTS_PER_CHECK {
+            fake.raise(Irq::HEADER_VALID);
+            settle().await;
+        }
+        fake.st().health = ChipHealth::Reset;
+        fake.raise(Irq::TIMEOUT);
+        settle().await;
+        assert_eq!(fake.count("check"), checks);
+        // In RX again: the next event has it.
+        fake.st().health = ChipHealth::Good;
+        fake.raise(Irq::HEADER_VALID);
+        settle().await;
+        assert_eq!(fake.count("check"), checks + 1);
     });
 }
 

@@ -190,7 +190,8 @@ pub enum Error<S> {
     /// RX_DONE with a length outside 1..=255.
     InvalidFrameLength(u8),
     /// A GetStatus read came back all ones (stat1 0xFF, IRQ word
-    /// 0xFFFFFFFF): MISO floating high, not a chip. Never acted on.
+    /// 0xFFFFFFFF): MISO floating high, not a chip. Never acted on. Also when no chip answered
+    /// behind a change of the RX boost.
     BusFault,
     /// SetRx was issued twice and the chip still reports it is not in RX.
     NotReceiving,
@@ -304,8 +305,8 @@ pub struct Lr1110<SPI, BUSY, IRQ, RST, D> {
     sleeping: bool,
     /// RX boost the layer above asked for.
     boost_wanted: bool,
-    /// RX boost as last written to the chip (off after a reset).
-    boost_chip: bool,
+    /// RX boost as last written to the chip (off after a reset); `None` if it may not have heard it.
+    boost_chip: Option<bool>,
     /// The IRQs the last `take_irq` reported, for `read_rx`.
     last_irq: Irq,
     /// The raw IRQ word the last `take_irq` read, before filtering.
@@ -347,7 +348,7 @@ where
             mode: Mode::Unknown,
             sleeping: false,
             boost_wanted: board.rx_boosted,
-            boost_chip: false,
+            boost_chip: None,
             last_irq: Irq::empty(),
             last_raw: 0,
         }
@@ -516,12 +517,24 @@ where
     }
 
     /// SetSleep. The chip does not drive BUSY low in sleep: no BUSY wait, the
-    /// next command wakes it with an NSS pulse first.
+    /// next command wakes it with an NSS pulse first. An error if the chip was reset since `init`:
+    /// it says so while it takes the command, and the wake overwrites the cause.
     async fn set_sleep(&mut self, warm: bool) -> Res<(), SPI::Error> {
-        self.command(SET_SLEEP, &tables::sleep_args(warm)).await?;
+        self.ready().await?;
+        let [op_hi, op_lo] = SET_SLEEP.to_be_bytes();
+        let [a, b, c, d, e] = tables::sleep_args(warm);
+        // Stat1 and stat2 come out behind it.
+        let mut w = [op_hi, op_lo, a, b, c, d, e];
+        self.spi
+            .transaction(&mut [Operation::TransferInPlace(&mut w)])
+            .await
+            .map_err(Error::Spi)?;
         self.sleeping = true;
         self.mode = Mode::Unknown;
         self.delay.delay_us(SLEEP_WAKE_US).await;
+        if tables::was_reset(w[1]) {
+            return Err(Error::SettingsLost);
+        }
         Ok(())
     }
 
@@ -545,9 +558,15 @@ where
             .await
     }
 
+    /// Taken for set only if a chip answers right after it.
     async fn set_rx_boosted_raw(&mut self, on: bool) -> Res<(), SPI::Error> {
+        self.boost_chip = None;
         self.command(SET_RX_BOOSTED, &[u8::from(on)]).await?;
-        self.boost_chip = on;
+        if let Ok(st) = self.get_status().await
+            && (CHIP_MODE_STBY_RC..=CHIP_MODE_TX).contains(&tables::chip_mode(st.stat2))
+        {
+            self.boost_chip = Some(on);
+        }
         Ok(())
     }
 
@@ -628,7 +647,7 @@ where
         self.last_errors = self.get_errors().await?;
         self.clear_errors().await?;
         self.clear_irq_raw(IRQ_ALL).await?;
-        self.boost_chip = false;
+        self.boost_chip = Some(false);
         self.mode = Mode::Standby;
         self.last_irq = Irq::empty();
         self.last_raw = 0;
@@ -793,7 +812,9 @@ where
         match e {
             Error::SettingsLost => ChipHealth::Reset,
             // As ZephCore's `lr11xx_hardware_reset`: only a reset frees a chip whose BUSY stuck.
-            Error::BusyTimeout => ChipHealth::NoAnswer,
+            Error::BusyTimeout | Error::BusFault | Error::BadResponse { .. } => {
+                ChipHealth::NoAnswer
+            }
             _ => ChipHealth::Good,
         }
     }
@@ -880,7 +901,7 @@ where
         }
         self.clear_irq_raw(IRQ_ALL).await?;
         self.apply_modem(&cfg, false).await?;
-        if self.boost_chip != self.boost_wanted {
+        if self.boost_chip != Some(self.boost_wanted) {
             self.set_rx_boosted_raw(self.boost_wanted).await?;
         }
         self.last_irq = Irq::empty();
@@ -1079,12 +1100,16 @@ where
 
     /// While receiving, SetRxBoosted at once, then ClearIrq (the command
     /// raises a spurious CMD_ERROR); otherwise on the next RX entry, where the
-    /// frequency is set (ZephCore `lr11xx_set_rx_boost`).
+    /// frequency is set (ZephCore `lr11xx_set_rx_boost`). An error if the chip may not have heard
+    /// it: the next RX entry writes it again.
     async fn set_rx_boosted(&mut self, on: bool) -> Result<(), Self::Error> {
         self.boost_wanted = on;
-        if self.mode == Mode::Rx && self.boost_chip != on {
+        if self.mode == Mode::Rx && self.boost_chip != Some(on) {
             self.set_rx_boosted_raw(on).await?;
             self.clear_irq_raw(IRQ_ALL).await?;
+            if self.boost_chip.is_none() {
+                return Err(Error::BusFault);
+            }
         }
         Ok(())
     }
@@ -1093,7 +1118,11 @@ where
     /// unconfigured chip) leaves it. The driver forgets `init` and `configure`.
     async fn sleep(&mut self) -> Result<(), Self::Error> {
         self.ensure_probed()?;
-        self.set_sleep(false).await?;
+        match self.set_sleep(false).await {
+            // It sleeps all the same.
+            Ok(()) | Err(Error::SettingsLost) => {}
+            e => return e,
+        }
         self.hw = None;
         self.cfg = None;
         Ok(())
@@ -1105,8 +1134,6 @@ where
     /// wanted, IRQs cleared. Leaves the chip in standby.
     async fn recalibrate(&mut self) -> Result<(), Self::Error> {
         let (_, cfg) = self.ensure_configured()?;
-        // The wake from sleep would hide a reset before it.
-        self.verify_not_reset().await?;
         self.set_sleep(true).await?;
         self.delay.delay_us(RECAL_SLEEP_US).await;
         self.standby_rc().await?;
@@ -1152,7 +1179,6 @@ where
         ChipCaps {
             needs_agc_reset: false,
             image_cal_on_temp: true,
-            check_reads_settings: false,
             cad_base_peak: self.cad_base_peak(tables::DEFAULT_CAD_SYMBOLS),
             cad_peak_min: CAD_PEAK_MIN,
             cad_peak_max: CAD_PEAK_MAX,

@@ -413,7 +413,7 @@ fn a_transmit_and_a_floor_sample_right_after_a_chip_restart_wait_for_the_rssi() 
     with_threshold(async |fake, port| {
         fake.st().rssi = -60;
         let now = restart_chip(fake, port, NOISE_FLOOR_INTERVAL_MS).await;
-        // An SX126x keeps its floor: every sample in it follows a check that reads the settings.
+        // The floor stays: every sample in it follows a check that finds a reset chip.
         assert_eq!(port.noise_floor(), QUIET);
         let reads = fake.count("rssi");
         port.maintenance(now);
@@ -440,23 +440,6 @@ fn a_transmit_and_a_floor_sample_right_after_a_chip_restart_wait_for_the_rssi() 
         run_ms(15).await;
         assert_eq!(port.noise_floor(), QUIET);
         assert_eq!(fake.count("rssi"), reads + 2 + 16);
-    });
-}
-
-/// A chip whose check reads no settings may have been sampled after a reset nobody noticed: its
-/// floor starts again after the restart, with a seed that is read twice.
-#[test]
-fn a_chip_restart_starts_the_floor_again_where_the_check_reads_no_settings() {
-    with_threshold(async |fake, port| {
-        fake.st().reads_settings = false;
-        let now = restart_chip(fake, port, NOISE_FLOOR_INTERVAL_MS).await;
-        assert_eq!(port.noise_floor(), 0);
-        MockDriver::get().advance(Duration::from_micros(300));
-        port.maintenance(now);
-        run_ms(15).await;
-        assert_eq!(port.noise_floor(), QUIET);
-        fake.st().rssi = -60;
-        assert_eq!(send_for(port, 1).await, Some(TxOutcome::Gated));
     });
 }
 

@@ -667,24 +667,32 @@ fn init_sequence() {
     );
 }
 
+/// The list is written whole, whatever the chip reads as, so a misread cannot end up in it.
 #[test]
-fn init_is_idempotent_on_retention_list() {
-    let f = Fake::sx1262();
-    let mut d = dut(&f);
-    block_on(d.probe()).unwrap();
-    block_on(d.init(&HW)).unwrap();
-    block_on(d.init(&HW)).unwrap();
-    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 4);
-}
-
-#[test]
-fn retention_list_corrupt_count_is_reset() {
-    let f = Fake::sx1262();
-    f.borrow_mut().regs.insert(REG_RETENTION_LIST, 0xFF);
-    let mut d = dut(&f);
-    block_on(d.probe()).unwrap();
-    block_on(d.init(&HW)).unwrap();
-    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 4);
+fn a_wrong_retention_list_is_replaced_at_init_and_by_an_agc_reset() {
+    for count in [0, 2, 4, 5, 0xFF] {
+        let f = Fake::sx1262();
+        let mut d = dut(&f);
+        block_on(d.probe()).unwrap();
+        for agc_reset in [false, true] {
+            for i in 0..9 {
+                let v = if i == 0 { count } else { 0x55 };
+                f.borrow_mut().regs.insert(REG_RETENTION_LIST + i, v);
+            }
+            if agc_reset {
+                block_on(d.agc_reset()).unwrap();
+            } else {
+                block_on(d.init(&HW)).unwrap();
+            }
+            assert_eq!(
+                (0..9)
+                    .map(|i| f.borrow().reg(REG_RETENTION_LIST + i))
+                    .collect::<Vec<_>>(),
+                [4, 0x08, 0xAC, 0x08, 0x89, 0x08, 0xB5, 0x08, 0xE7],
+                "count {count}, AGC reset {agc_reset}"
+            );
+        }
+    }
 }
 
 /// The 0x08B5 accesses in the SPI log, in order: `true` for a write.
@@ -771,14 +779,6 @@ fn other_chips_leave_the_strong_signal_register_alone() {
             "{chip:?}"
         );
     }
-}
-
-#[test]
-#[should_panic(expected = "retention list full")]
-fn a_fifth_retained_register_is_not_dropped_silently() {
-    let f = Fake::sx1262();
-    let mut d = ready(&f);
-    let _ = block_on(d.retain_register(REG_IQ_POLARITY));
 }
 
 #[test]
@@ -1866,13 +1866,34 @@ fn sleep_is_cold_and_forgets_init() {
         block_on(d.start_rx_continuous()),
         Err(Error::NotInitialized)
     ));
-    // Not probed: refused without touching the bus.
+    // Not probed: held in reset too, without touching the bus.
     let f2 = Fake::sx1262();
     let mut d2 = dut(&f2);
     assert!(matches!(
         block_on(LoRaChip::sleep(&mut d2)),
         Err(Error::NotProbed)
     ));
+    assert!(f2.borrow().log.is_empty());
+    assert_eq!(f2.borrow().reset_log, [false]);
+}
+
+/// A chip that hangs, or that a restart did not find, draws no power while the node is off.
+#[test]
+fn sleep_holds_a_dead_chip_in_reset() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().busy_stuck = true;
+    assert_eq!(block_on(d.sleep()), Err(Error::BusyTimeout));
+    assert_eq!(f.borrow().reset_log.last(), Some(&false));
+    assert_eq!(f.borrow().rx_en_log.last(), Some(&false));
+
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    f.borrow_mut().silent = Some(0xFF);
+    assert!(block_on(d.probe()).is_err());
+    assert_eq!(f.borrow().reset_log.last(), Some(&true));
+    assert_eq!(block_on(d.sleep()), Err(Error::NotProbed));
+    assert_eq!(f.borrow().reset_log.last(), Some(&false));
 }
 
 #[test]
@@ -2932,6 +2953,44 @@ fn configure_fails_when_nothing_answers_and_writes_no_garbage() {
         // Back again.
         f.borrow_mut().silent = None;
         assert_eq!(block_on(d.configure(&modem())), Ok(()));
+    }
+}
+
+#[test]
+fn a_busy_line_that_never_falls_counts_as_no_answer() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    f.borrow_mut().busy_stuck = true;
+    let e = block_on(d.configure(&modem())).unwrap_err();
+    assert_eq!(e, Error::BusyTimeout);
+    assert_eq!(Dut::error_health(&e), ChipHealth::NoAnswer);
+}
+
+/// The length of the last transmit stays in a chip that does not hear the one for RX. It must be sent
+/// again, not taken for set: the receiver would drop every longer frame.
+#[test]
+fn a_receive_length_the_chip_did_not_hear_is_sent_again() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    let lengths = |f: &Shared| {
+        let fk = f.borrow();
+        let sent = fk.log.iter().filter(|w| w[0] == SET_PACKET_PARAMS);
+        sent.map(|w| w[4]).collect::<Vec<_>>()
+    };
+    for silent in [0x00, 0xFF] {
+        block_on(d.start_tx(&[1, 2, 3])).unwrap();
+        f.borrow_mut().log.clear();
+        f.borrow_mut().silent = Some(silent);
+        let e = Err(Error::NoAnswer(silent));
+        assert_eq!(block_on(d.start_rx_continuous()), e);
+        assert_eq!(lengths(&f), [0xFF, 0xFF], "asked twice");
+        assert!(!f.borrow().opcodes().contains(&SET_RX));
+        f.borrow_mut().silent = None;
+        block_on(d.start_rx_duty_cycle(&WIN)).unwrap();
+        assert_eq!(lengths(&f), [0xFF; 3]);
+        // Known now, so not sent again.
+        block_on(d.start_rx_continuous()).unwrap();
+        assert_eq!(lengths(&f), [0xFF; 3]);
     }
 }
 

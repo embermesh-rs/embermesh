@@ -75,6 +75,12 @@ struct Fake {
     /// the first GET_AND_CLEAR_IRQ.
     cad_stray_first: bool,
     cad_later: Option<bool>,
+    /// The first status read after SET_LORA_CAD has this in every byte.
+    bad_cad_answer: Option<u8>,
+    /// Raised together with CAD_DONE.
+    cad_extra_irq: u32,
+    /// From SET_LORA_CAD on every answer is zeros.
+    cad_goes_silent: bool,
     busy_stuck: bool,
     sleeping: bool,
     reset_log: Vec<bool>,
@@ -197,6 +203,10 @@ impl Fake {
                     self.cad_later = self.cad_result;
                 } else if let Some(det) = self.cad_result {
                     self.irq |= IRQ_CAD_DONE | if det { IRQ_CAD_DETECTED } else { 0 };
+                    self.irq |= self.cad_extra_irq;
+                }
+                if self.cad_goes_silent {
+                    self.absent = Some(0);
                 }
             }
             GET_RX_PACKET_LENGTH => read(self, self.rx_len.to_be_bytes().to_vec()),
@@ -231,6 +241,11 @@ impl Fake {
                 let mut s = self.stat(self.last_status).to_vec();
                 s.extend(self.irq.to_be_bytes());
                 self.log.push(Frame::Status);
+                if self.irq & IRQ_CAD_DONE != 0
+                    && let Some(b) = self.bad_cad_answer.take()
+                {
+                    s.fill(b);
+                }
                 s
             }
         }
@@ -263,6 +278,8 @@ impl Fake {
     }
 }
 
+const SLEEP_OP: [u8; 2] = SET_SLEEP.to_be_bytes();
+
 struct Spi(Shared);
 
 impl spi::ErrorType for Spi {
@@ -280,6 +297,15 @@ impl SpiDevice for Spi {
                 Operation::Write(b) => {
                     wake = false;
                     w.extend_from_slice(b);
+                }
+                // A command that has its own window: the status comes out behind it.
+                Operation::TransferInPlace(buf) if w.is_empty() && buf.starts_with(&SLEEP_OP) => {
+                    wake = false;
+                    w.extend_from_slice(buf);
+                    buf[..2].copy_from_slice(&f.stat(f.last_status));
+                    if let Some(v) = f.absent {
+                        buf.fill(v);
+                    }
                 }
                 Operation::TransferInPlace(buf) => {
                     wake = false;
@@ -1533,7 +1559,60 @@ fn cad_then_tx_waits_again_after_an_irq_that_is_not_cad_done() {
     }
     assert_eq!(block_on(d.cad_then_tx(&p, &[1, 2, 3])), Ok(CadTx::Started));
     assert_eq!(d.mode(), Mode::Tx);
-    assert_eq!(f.borrow().count(GET_AND_CLEAR_IRQ), 2);
+    // The first is read with its error word and cleared, the CAD's own is not read that way.
+    assert_eq!(f.borrow().count(GET_AND_CLEAR_IRQ), 1);
+}
+
+/// The chip is on the air once the CAD is over: a verdict lost to a bad answer would have the frame
+/// sent again after its end.
+#[test]
+fn cad_then_tx_asks_again_after_a_bad_answer_and_keeps_the_tx_done() {
+    for bad in [0x00, 0xFF] {
+        for heard in [false, true] {
+            let f = Fake::lr2021();
+            let mut d = ready(&f);
+            let p = cad_params_for(&modem());
+            {
+                let mut st = f.borrow_mut();
+                st.cad_result = Some(heard);
+                st.bad_cad_answer = Some(bad);
+                // A frame shorter than the time until the driver looks.
+                st.cad_extra_irq = if heard { 0 } else { IRQ_TX_DONE };
+            }
+            let want = if heard { CadTx::Busy } else { CadTx::Started };
+            assert_eq!(block_on(d.cad_then_tx(&p, &[1, 2, 3])), Ok(want));
+            assert_eq!(f.borrow().bad_cad_answer, None);
+            assert_eq!(f.borrow().irq & (IRQ_CAD_DONE | IRQ_CAD_DETECTED), 0);
+            if !heard {
+                assert_eq!(block_on(d.take_irq()), Ok(Irq::TX_DONE));
+            }
+        }
+    }
+}
+
+/// No answer at all: the chip is told to stop at once, not after the CAD's time limit.
+#[test]
+fn cad_then_tx_stops_the_chip_when_the_verdict_cannot_be_read() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    f.borrow_mut().cad_result = Some(false);
+    f.borrow_mut().cad_goes_silent = true;
+    assert_eq!(
+        block_on(d.cad_then_tx(&cad_params_for(&modem()), &[1, 2, 3])),
+        Err(Error::CadTimeout)
+    );
+    assert_eq!(f.borrow().cmds().last().unwrap(), &[0x01, 0x28, 0x00]);
+    assert_eq!(f.borrow().count(GET_AND_CLEAR_IRQ), 0);
+}
+
+#[test]
+fn a_busy_line_that_never_falls_counts_as_no_answer() {
+    let f = Fake::lr2021();
+    let mut d = initialised(&f);
+    f.borrow_mut().busy_stuck = true;
+    let e = block_on(d.configure(&modem())).unwrap_err();
+    assert_eq!(e, Error::BusyTimeout);
+    assert_eq!(<Dut as LoRaChip>::error_health(&e), ChipHealth::NoAnswer);
 }
 
 #[test]
@@ -1722,7 +1801,6 @@ fn recalibrate_sequence() {
     assert_eq!(
         f.borrow().seq(),
         [
-            Frame::Status,
             c(&[0x01, 0x27, 0x02, 0x00, 0x00, 0x00, 0x00]),
             Frame::Wake,
             c(&[0x01, 0x28, 0x00]),
@@ -1758,7 +1836,8 @@ fn rx_boost_toggle() {
     // Receiving: applied now; unchanged value sends nothing.
     f.borrow_mut().log.clear();
     block_on(d.set_rx_boost(true)).unwrap();
-    assert_eq!(f.borrow().seq(), [c(&[0x02, 0x01, 0x00, 0x07])]);
+    let boost_on = c(&[0x02, 0x01, 0x00, 0x07]);
+    assert_eq!(f.borrow().seq(), [boost_on, Frame::Status]);
     f.borrow_mut().log.clear();
     block_on(d.set_rx_boost(true)).unwrap();
     assert!(f.borrow().log.is_empty());
@@ -1772,7 +1851,26 @@ fn trait_boost_matches_inherent() {
     f.borrow_mut().log.clear();
     block_on(LoRaChip::set_rx_boosted(&mut d, false)).unwrap();
     assert!(!d.rx_boost());
-    assert_eq!(f.borrow().seq(), [c(&[0x02, 0x01, 0x00, 0x00])]);
+    let boost_off = c(&[0x02, 0x01, 0x00, 0x00]);
+    assert_eq!(f.borrow().seq(), [boost_off, Frame::Status]);
+}
+
+/// The caller then starts RX again, which writes it.
+#[test]
+fn a_boost_the_chip_did_not_hear_is_an_error() {
+    for miso in [0x00, 0xFF] {
+        let f = Fake::lr2021();
+        let mut d = ready(&f);
+        block_on(d.start_rx_continuous()).unwrap();
+        f.borrow_mut().absent = Some(miso);
+        assert_eq!(block_on(d.set_rx_boost(false)), Err(Error::NotReceiving));
+        f.borrow_mut().absent = None;
+        block_on(d.start_rx_continuous()).unwrap();
+        assert_eq!(
+            f.borrow().find(SET_RX_PATH).unwrap(),
+            [0x02, 0x01, 0x00, 0x00]
+        );
+    }
 }
 
 #[test]
@@ -1864,14 +1962,14 @@ fn a_reset_chip_is_never_told_to_transmit() {
     }
 }
 
-/// Its wake from sleep would name another cause.
+/// Told while it takes the sleep command, because its wake names another cause.
 #[test]
-fn a_reset_chip_is_not_put_to_sleep_for_a_recalibration() {
+fn a_recalibration_finds_a_reset_chip() {
     let f = Fake::lr2021();
     let mut d = ready(&f);
     f.borrow_mut().cause = RESET_POWER;
     assert_eq!(block_on(d.recalibrate()), Err(Error::SettingsLost));
-    assert_eq!(f.borrow().count(SET_SLEEP), 0);
+    assert_eq!(f.borrow().count(CALIBRATE), 0);
 }
 
 /// A chip that lost the patch differs from one that does not take it, which runs unpatched.

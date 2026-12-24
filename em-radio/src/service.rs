@@ -151,9 +151,14 @@ const TX_STRAY_EVENTS: u8 = 8;
 /// minutes apart by themselves. Other failures do not depend on the interval.
 const RELAPSE: Duration = Duration::from_secs(300);
 
-/// The longest pause for a chip that answers but was reset, as a number of doublings: 1 s. Its
-/// restarts work, so a longer pause would only keep the node deaf.
+/// The longest pause for a chip that answers, as a number of doublings: 1 s. If it was reset, its
+/// restarts work, and if DIO1 is stuck, it may come free: a longer pause would only keep the node
+/// deaf.
 const RESET_PAUSE_SHIFT: u8 = 2;
+
+/// An event without an IRQ this soon after the receiver was started comes from DIO1 stuck high. A
+/// sound chip has one now and then.
+const EMPTY_AT_ONCE: Duration = Duration::from_millis(50);
 
 /// CAD detMin used with the chip's base detPeak.
 pub const CAD_DET_MIN: u8 = 10;
@@ -275,6 +280,8 @@ struct AgcWatch {
 struct Misses {
     check: u8,
     irq: u8,
+    /// Receiver starts in duty cycle that DIO1 ended at once with nothing to read.
+    empty: u8,
     cad: u8,
     rx_start: u8,
     /// Transmits that failed for the chip, before or after their start. A passed check says nothing
@@ -495,15 +502,13 @@ impl<C: LoRaChip> RadioService<C> {
         if req.contains(Request::TX) {
             self.transmit().await;
         }
-        if req.contains(Request::RX_GAIN) {
-            self.apply_rx_gain().await;
-        }
+        let gain_lost = req.contains(Request::RX_GAIN) && !self.apply_rx_gain().await;
         if req.contains(Request::FEM_RX) {
             self.apply_fem_rx_gain();
         }
         // A changed duty-cycle wish forces a re-entry (`set_rx_duty_cycle`).
         let dc_changed = self.shared.dc_wanted.load(Ordering::Acquire) != self.dc_seen_wanted;
-        if req.contains(Request::REARM) && (!self.rx_armed || dc_changed) {
+        if gain_lost || req.contains(Request::REARM) && (!self.rx_armed || dc_changed) {
             self.enter_rx().await;
         }
         if req.contains(Request::GATE_POLL) {
@@ -547,15 +552,13 @@ impl<C: LoRaChip> RadioService<C> {
             return;
         }
         self.leave_rx();
-        let ok = self.chip.recalibrate().await.is_ok();
-        if ok {
-            self.enter_rx().await;
-            self.recal_pending = false;
-            self.recal_tries = 0;
-            self.shared.recals.fetch_add(1, Ordering::Relaxed);
-        } else {
+        // The sleep in it hides a reset from every later check: the error is the last word on it.
+        let done = self.chip.recalibrate().await;
+        let done = done.map_err(|e| chip_fault(C::error_health(&e)));
+        if let Err(lost) = done {
             // The chip may be asleep or half calibrated: configure it afresh (the next command
-            // wakes it).
+            // wakes it), after a restart if it is lost.
+            self.fault = self.fault.or(lost);
             self.pursue().await;
             self.shared.recal_failures.fetch_add(1, Ordering::Relaxed);
             // Keep the request for the next one, a bounded number of times: the driver has
@@ -565,20 +568,26 @@ impl<C: LoRaChip> RadioService<C> {
                 self.recal_pending = false;
                 self.recal_tries = 0;
             }
+        } else {
+            self.enter_rx().await;
+            self.recal_pending = false;
+            self.recal_tries = 0;
+            self.shared.recals.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Apply the pending RX gain selection. A chip that fails keeps its
-    /// previous setting; nothing else depends on it.
-    async fn apply_rx_gain(&mut self) {
+    /// Apply the pending RX gain selection. False if the chip may not have taken it: every RX entry
+    /// writes it.
+    async fn apply_rx_gain(&mut self) -> bool {
         let Some(on) = self.shared.pending_boost.lock(Cell::take) else {
-            return;
+            return true;
         };
         self.boost = Some(on);
         // A chip about to be reset gets it from the bring-up.
         if self.stage != Stage::Down && !self.reset {
-            let _ = self.chip.set_rx_boosted(on).await;
+            return self.chip.set_rx_boosted(on).await.is_ok();
         }
+        true
     }
 
     /// Apply the pending FEM RX gain. A GPIO only, so it is applied in any stage: the driver
@@ -647,20 +656,6 @@ impl<C: LoRaChip> RadioService<C> {
         s.resting.store(true, Ordering::Release);
     }
 
-    /// After a restart: drops what was measured before it and no longer holds.
-    fn forget_old_chip(&mut self) {
-        // The count of equal readings would have the AGC of the fresh chip reset at once.
-        self.agc = AgcWatch::default();
-        // Every sample follows a check. One that reads no settings relies on the chip's status to
-        // name the reset, so samples of a reset chip may be in the floor. The next one starts it again.
-        if !self.chip.caps().check_reads_settings {
-            self.floor = NoiseFloorEstimator::new();
-            self.shared
-                .noise_floor
-                .store(self.floor.floor(), Ordering::Relaxed);
-        }
-    }
-
     /// After a failure that a chip fault may be behind: counts it as a failed check and checks twice
     /// at once, which together condemn the chip. False: not to be used now.
     async fn suspect(&mut self) -> bool {
@@ -719,11 +714,13 @@ impl<C: LoRaChip> RadioService<C> {
                     return self.leave_rx();
                 }
                 self.shared.dc_empty_reads.fetch_add(1, Ordering::Relaxed);
+                self.pause_if_stuck().await;
                 self.enter_rx().await;
                 return;
             }
         };
         self.misses.irq = 0;
+        self.misses.empty = 0;
         let now = now_ms();
         self.gate.on_irq(irq, now);
         // Every end of a reception, good or bad, before the frame reaches the RX queue. A header
@@ -769,6 +766,19 @@ impl<C: LoRaChip> RadioService<C> {
         // A deferred transmit waits for any reception to end; `receive` wakes for the others.
         if rx_ended && !irq.contains(Irq::RX_DONE) {
             self.shared.mesh.wake(RadioEvent::RX);
+        }
+    }
+
+    /// After an event without an IRQ in duty cycle: with DIO1 stuck high on a bus that works, the
+    /// receiver would be started again without end. From the third time in a row on, waits first, for
+    /// 250 ms, 500 ms and then 1 s each time, or until a request comes.
+    async fn pause_if_stuck(&mut self) {
+        if Instant::now().saturating_duration_since(self.rx_entry) > EMPTY_AT_ONCE {
+            self.misses.empty = 0;
+        } else if missed(&mut self.misses.empty) && self.fault.is_none() {
+            let shift = (self.misses.empty - FAULT_MISSES).min(RESET_PAUSE_SHIFT);
+            let pause = Timer::after(Duration::from_millis(RETRY_MIN_MS << shift));
+            select(pause, self.shared.wake.wait()).await;
         }
     }
 
@@ -1421,7 +1431,10 @@ impl<C: LoRaChip> RadioService<C> {
                 self.reset = !self.bring_up().await;
                 self.misses = Misses::default();
                 if !self.reset {
-                    self.forget_old_chip();
+                    // Equal readings from before would have the AGC of the fresh chip reset at once.
+                    // The noise floor stays: every sample in it follows a check, which finds a reset
+                    // chip in any state.
+                    self.agc = AgcWatch::default();
                 }
             }
             let applied = if self.reset {
