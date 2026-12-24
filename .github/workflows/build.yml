@@ -25,6 +25,10 @@ on:
         description: How long the artifact is kept
         type: number
         default: 14
+      ember-meshcore-ref:
+        description: The ember-meshcore commit to build with (Release gives it; empty for .github/ember-meshcore-ref)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -66,7 +70,12 @@ jobs:
           path: embermesh
           persist-credentials: false
       - uses: ./embermesh/.github/actions/ember-meshcore
+        with:
+          ref: ${{ inputs.ember-meshcore-ref }}
+      # Not on a release tag: cargo does not check a crate it finds in the cache again, so an
+      # earlier run could put its own code into a release.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ github.ref_type != 'tag' }}
         with:
           path: |
             ~/.cargo/registry/index

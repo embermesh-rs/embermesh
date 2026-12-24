@@ -131,7 +131,7 @@ def release_notes(root, boards):
                  ["-C", repo, "tag", TAG]):
         subprocess.run(["git", *args], env=env, check=True)
     return subprocess.run(["bash", "--noprofile", "--norc", os.path.join(HERE, "release-notes.sh"), TAG,
-                           os.path.abspath(boards)], cwd=repo, env=env, capture_output=True, text=True, check=True).stdout
+                           os.path.abspath(boards), "e" * 40], cwd=repo, env=env, capture_output=True, text=True, check=True).stdout
 
 
 def main():
@@ -144,7 +144,7 @@ def main():
         dist = os.path.join(root, "dist")
         subprocess.run(["bash", "--noprofile", "--norc", os.path.join(HERE, "collect-assets.sh"),
                         out, tools, TAG, dist, esp, maint, emweb, otafix, LOCK, gdfu, GDFU_LOCK], check=True)
-        env = {"PATH": os.environ.get("PATH", ""), "GITHUB_SHA": "c" * 40,
+        env = {"PATH": os.environ.get("PATH", ""), "GITHUB_SHA": "c" * 40, "EMBER_MESHCORE_SHA": "e" * 40,
                "EM_OTA_PUBKEY": "d" * 64, "SOURCE_DATE_EPOCH": "0"}
         r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "release-manifest.py"), dist, TAG, LOCK, GDFU_LOCK],
                            env=env, capture_output=True, text=True, check=False)
