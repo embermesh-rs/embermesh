@@ -92,11 +92,11 @@ impl PanicSource {
     }
 }
 
-/// How a chip's RESETREAS bits count for the unclean-boot run ([`PanicMark::carried_for`]).
+/// How a chip's RESETREAS bits count for the unclean-boot run ([`PanicMark::carried_from`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResetClasses {
-    /// Bits that mean a person, a debugger or a wake source, not a fault: a stale marker is not
-    /// carried across them.
+    /// Bits that mean a person, a debugger, a wake source or the supply, not a fault: a stale
+    /// marker is not carried across them.
     pub deliberate: u32,
     /// Bits that mean the firmware wedged (watchdog, lockup): with no marker they still count as
     /// one unclean event.
@@ -110,8 +110,9 @@ pub struct ResetClasses {
 }
 
 /// The nRF52840 classes. Deliberate: pin reset, System OFF wake (`OFF`), `LPCOMP`, debugger
-/// (`DIF`), `NFC`, `VBUS` (a power cycle already clears `GPREGRET2`, but a pin reset, as after a
-/// UF2 flash, keeps it). Unclean: watchdog (`DOG`) and `LOCKUP`.
+/// (`DIF`), `NFC`, `VBUS` (a pin reset, as after a UF2 flash, keeps `GPREGRET2`). Unclean:
+/// watchdog (`DOG`) and `LOCKUP`. A power-on or brown-out reset sets no bit at all and clears
+/// `GPREGRET2`, which [`PanicMark::carried_from`] handles for both nRF chips.
 pub const NRF52_CLASSES: ResetClasses = ResetClasses {
     deliberate: 1 | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20),
     unclean: (1 << 1) | (1 << 3),
@@ -147,16 +148,40 @@ impl PanicMark {
         self.source != PanicSource::Unclean
     }
 
-    /// Unclean boots in a row carried into a boot, from the raw `RESETREAS` and the marker the
-    /// previous run left: 0 after a deliberate reset (pin, wake, debugger), after a clean run (no
-    /// marker: our own `reboot`/DFU/power-off clear it, a power cycle wipes it) or a first boot.
+    /// [`Self::carried_for`] with the nRF52840's classes.
     pub fn carried(reason: u32, previous: Option<Self>) -> u8 {
         Self::carried_for(NRF52_CLASSES, reason, previous)
     }
 
-    /// [`Self::carried`] for a chip whose RESETREAS bits are classified by `classes` (the nRF52840
-    /// and the nRF54L15 lay them out differently).
+    /// [`Self::carried_from`] for a marker found in RAM only (the ESP32-S3 has no marker register).
     pub fn carried_for(classes: ResetClasses, reason: u32, previous: Option<Self>) -> u8 {
+        Self::carried_from(classes, reason, None, previous)
+    }
+
+    /// Unclean boots in a row carried into a boot, from the raw RESETREAS (its bits classified by
+    /// `classes`: the chips lay them out differently) and the marker the previous run left, in the
+    /// chip's marker register (`register`) and in the copy in the retained RAM (`ram`, used if the
+    /// register holds none): 0 after a power loss or brown-out, after a deliberate reset (pin,
+    /// wake, debugger), after a clean run (no marker: our own `reboot`/DFU/power-off clear it) or
+    /// on a first boot.
+    pub fn carried_from(
+        classes: ResetClasses,
+        reason: u32,
+        register: Option<Self>,
+        ram: Option<Self>,
+    ) -> u8 {
+        // No reset source flagged, and no marker in the register: a power-on or brown-out reset,
+        // which clears both on the nRF52840 and the nRF54L15 (the reset tables of their
+        // datasheets), but not always the RAM: after a short dip the marker's copy there can still
+        // be intact. A dip is not a failed boot, so it neither counts nor carries a run on (a node
+        // on a weak battery would end up in the fault console, off the air).
+        // A marker that is still in the register rules a power loss out: something else, such as a
+        // bootloader, cleared RESETREAS before us. It counts, so a node that panics at every boot
+        // reaches the fault console behind such a bootloader too.
+        if reason == 0 && register.is_none() {
+            return 0;
+        }
+        let previous = register.or(ram);
         if reason & classes.deliberate != 0 {
             return 0;
         }
@@ -315,7 +340,7 @@ mod tests {
 
     /// One simulated boot: what it carries and what it leaves in `GPREGRET2`.
     fn boot(reason: u32, raw: u8) -> (u8, u8) {
-        let carried = PanicMark::carried(reason, PanicMark::decode(raw));
+        let carried = PanicMark::carried_from(NRF52_CLASSES, reason, PanicMark::decode(raw), None);
         (carried, PanicMark::boot(carried).encode())
     }
 
@@ -376,6 +401,99 @@ mod tests {
         assert_eq!(boot(PIN | SREQ, stale).0, 0);
         assert_eq!(boot(1 << 16, stale).0, 0);
         assert_eq!(boot(SREQ, stale).0, 2);
+    }
+
+    /// The marker register and its copy in the retained RAM, as `chip::boot` keeps them.
+    #[derive(Default)]
+    struct Copies {
+        gp: u8,
+        ram: u8,
+    }
+
+    impl Copies {
+        /// `take_reset_info`: reads the marker (the RAM copy if the register holds none), writes
+        /// this boot's, and returns what it carries.
+        fn boot(&mut self, reason: u32) -> u8 {
+            let (gp, ram) = (PanicMark::decode(self.gp), PanicMark::decode(self.ram));
+            let carried = PanicMark::carried_from(NRF52_CLASSES, reason, gp, ram);
+            self.write(PanicMark::boot(carried));
+            carried
+        }
+
+        /// A short supply dip: the brown-out reset clears the register and leaves the RAM.
+        fn dip(&mut self) -> u8 {
+            self.gp = 0;
+            self.boot(0)
+        }
+
+        /// A watchdog reset: it clears the register too (measured), and sets its bit.
+        fn watchdog(&mut self) -> u8 {
+            self.gp = 0;
+            self.boot(DOG)
+        }
+
+        /// A panic in a run that carried `carried`: its marker, then a software reset, which the
+        /// next boot sees as `reason`.
+        fn panic(&mut self, carried: u8, reason: u32) -> u8 {
+            self.write(PanicMark::next(PanicSource::Fault, carried));
+            self.boot(reason)
+        }
+
+        fn write(&mut self, m: PanicMark) {
+            self.gp = m.encode();
+            self.ram = self.gp;
+        }
+    }
+
+    #[test]
+    fn power_dips_never_reach_the_fault_console() {
+        // A node that ran healthy for weeks (no marker), then a weak battery at dawn.
+        let mut c = Copies::default();
+        for dip in 1..=5 {
+            assert_eq!(c.dip(), 0, "dip {dip}");
+        }
+        // Nor does a dip carry on a run of real failures, whatever marker the RAM kept.
+        for source in [PanicSource::Unclean, PanicSource::Fault, PanicSource::Rng] {
+            for consecutive in 1..=3 {
+                let stale = PanicMark {
+                    source,
+                    consecutive,
+                };
+                assert_eq!(PanicMark::carried(0, Some(stale)), 0, "{stale:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn failures_after_a_power_dip_still_reach_the_fault_console() {
+        let mut c = Copies::default();
+        c.dip();
+        assert_eq!((c.watchdog(), c.watchdog()), (1, 2), "watchdog");
+        let mut c = Copies::default();
+        c.dip();
+        assert_eq!((c.boot(LOCKUP), c.boot(LOCKUP)), (1, 2), "lockup");
+        let mut c = Copies::default();
+        let mut carried = c.dip();
+        for expected in 1..=2 {
+            carried = c.panic(carried, SREQ);
+            assert_eq!(carried, expected, "panic");
+        }
+        // The dip ends the run: the count starts again after it.
+        assert_eq!((c.dip(), c.watchdog(), c.watchdog()), (0, 1, 2));
+    }
+
+    #[test]
+    fn panics_behind_a_bootloader_that_clears_the_reason_reach_the_fault_console() {
+        // The node panics at every boot, and the bootloader clears RESETREAS before each one.
+        let mut c = Copies::default();
+        let mut carried = c.boot(0);
+        assert_eq!(carried, 0, "power on");
+        for expected in 1..=3 {
+            carried = c.panic(carried, 0);
+            assert_eq!(carried, expected);
+        }
+        // A power dip clears the register: it ends the run here too.
+        assert_eq!(c.dip(), 0);
     }
 
     #[test]

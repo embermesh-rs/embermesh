@@ -9,7 +9,8 @@
 //! survives a flash through the UF2 bootloader. It cannot sit after `.bss`: the bootloader/MBR
 //! wipes RAM from the bottom up to about 0x2000D000 on every soft reset (measured on hardware),
 //! and the linker asserts the block is above that. After a power cycle the words hold noise,
-//! which the magic word and the check word reject.
+//! which the magic word and the check word reject; after a short supply dip they can still be
+//! intact.
 //!
 //! Every accessor is a plain function: callers (the mesh hooks, the panic handler, the halts)
 //! never touch the block. The one `unsafe` block in this module is the volatile access to it.
