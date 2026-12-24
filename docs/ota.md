@@ -677,7 +677,8 @@ you unlock it.
   (as in [Revert after a bad update](#revert-after-a-bad-update)). Until it is confirmed, the
   T-Deck refuses another update.
 - **Undo "Later".** Before the restart, select **Discard staged update**. The previous image is
-  selected again. This counts as a discard and locks uploads.
+  selected again. This counts as a discard and locks uploads. The T-Deck takes no other update
+  before a restart: it answers "Restart the T-Deck first."
 - **Unlock.** Web upload and hotspot: close and reopen the window. Bluetooth: select the `locked`
   row.
 - **Stuck, or no way to update.** Flash over USB ([flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).
@@ -751,15 +752,17 @@ The Release workflow accepts pre-release tags (`v<version>-rc.<n>`) and final on
 the Prerelease workflow makes both (see
 [contributing.md](develop/contributing.md#branches-and-releases)). Jobs that run build code
 (cargo build scripts, proc-macros) have no secret and no environment. Only the two signing jobs run
-in the protected `release` environment, and they run no repository code and no cargo. Before they
-sign, they check the SHA-256 of the `xtask`, the scripts and the files to sign, and refuse a file to
-sign that is missing or extra. No job restores a cache that an earlier run saved. The jobs:
+in the protected `release` environment, and they run no cargo and no repository code but a few scripts.
+Every job checks the files it gets from another job before it uses them: their SHA-256 must be the
+ones that the other job gave as an output, which no third job can change. A file that is missing,
+extra or changed stops the release (`.github/scripts/artifact-hashes.sh`). No job restores a cache
+that an earlier run saved. The jobs:
 
 | Job | Environment | What it does |
 |---|---|---|
 | `check` | none | Checks the tag against `embermesh/src/version.rs`, and looks up the `ember-meshcore` commit that every other job builds with. For a final release, it also checks that the summary `docs/releases/<tag>.md` is there, and which commit CI tested. The Prerelease workflow tags a separate commit. Its parent must be on `dev` and have passed CI and Firmware, or an earlier commit that differs only in documentation must have. |
 | `signer` | none | Builds `xtask`, which the signing jobs run. |
-| `scripts` | none | Uploads the release scripts, `.github/otafix.lock` and `.github/gdfu.lock` for the signing jobs. |
+| `scripts` | none | Uploads the release scripts, `.github/otafix.lock` and `.github/gdfu.lock` for the signing jobs and `publish`. |
 | `build` | none | Builds the nRF images and the maint and wipe tools. |
 | `esp-build` | none | Builds the XIAO ESP32-S3 images with `EM_OTA_PUBKEY`. The `.ota` files leave it unsigned. It fails if the variable is not 64 hex digits. |
 | `esp-sign` | `release` | Signs the `.ota` files with `EM_OTA_SIGNING_KEY` (one step, on standard input) and checks that each published ESP32-S3 file carries the release key (`.github/scripts/verify-esp-key.py`). |

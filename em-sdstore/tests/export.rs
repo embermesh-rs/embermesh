@@ -168,14 +168,13 @@ fn deletions_wait_for_the_export_to_end() {
     // A new snapshot and a prune during the export: the old snapshot file stays.
     s.put_snapshot(SnapKind::Contacts, &contact(2)).unwrap();
     while s.step().unwrap() {}
-    assert_eq!(
-        s.prune(em_sdstore::Retention {
-            warn_percent: 0,
-            prune_percent: 0
-        })
-        .unwrap(),
-        0
-    );
+    // Less than the reserve is free, and the oldest segment would do.
+    let pol = em_sdstore::Retention {
+        warn_percent: 0,
+        reserve_bytes: s.usage().unwrap().free_bytes + 1,
+        reserve_percent: 100,
+    };
+    assert_eq!(s.prune(pol).unwrap(), 0);
     let snaps = emb_files(&card.image())
         .into_iter()
         .filter(|f| f.kind == 2)

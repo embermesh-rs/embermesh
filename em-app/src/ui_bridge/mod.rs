@@ -187,8 +187,15 @@ struct CChannel {
     name: Name,
     kind: ChannelKind,
     /// [`embermesh::ui_tap::channel_tag`]. Never shown or logged.
-    #[cfg(feature = "apps")]
     tag: [u8; 32],
+}
+
+impl CChannel {
+    /// The start of the tag, enough to tell the few channels of a slot apart.
+    fn short_tag(&self) -> u32 {
+        let [a, b, c, d, ..] = self.tag;
+        u32::from_le_bytes([a, b, c, d])
+    }
 }
 
 /// A queued UI command. The text stays in the history entry `id`.
@@ -203,6 +210,8 @@ enum Pending {
     Channel {
         id: MsgId,
         idx: u8,
+        /// [`CChannel::tag`] of the channel it was written to.
+        tag: [u8; 32],
     },
     Advert {
         flood: bool,
@@ -378,6 +387,14 @@ impl State {
 
     fn channel(&self, idx: u8) -> Option<&CChannel> {
         self.channels.iter().find(|c| c.idx == idx)
+    }
+
+    /// [`CChannel::short_tag`] of the channel that `conv` is now.
+    fn conv_chan(&self, conv: ConvId) -> Option<u32> {
+        match conv {
+            ConvId::Channel(i) => self.channel(i).map(CChannel::short_tag),
+            ConvId::Dm(_) => None,
+        }
     }
 
     /// Moves `conv` to the front with `last` as its newest message, counting it unread when
@@ -622,6 +639,13 @@ impl State {
                 self.set_delivery(id, Delivery::Failed);
                 continue;
             };
+            // Another channel took the slot while it waited: it was not written to that one.
+            if let Pending::Channel { idx, tag, .. } = p
+                && self.channel(idx).is_none_or(|c| c.tag != tag)
+            {
+                self.set_delivery(id, Delivery::Failed);
+                continue;
+            }
             let t = e.text().as_bytes();
             let n = t.len().min(MAX_TEXT_LEN);
             buf[..n].copy_from_slice(&t[..n]);
@@ -691,7 +715,9 @@ impl State {
             snr_x4: None,
         });
         text.zeroize();
+        let chan = self.conv_chan(conv).unwrap_or(0);
         if let Some(e) = self.hist.get_mut(id) {
+            e.chan = chan;
             e.via_app = true;
             e.ts_known = true;
             e.attempt = m.attempt;
@@ -1385,7 +1411,6 @@ impl UiBridge {
                     idx: i,
                     name: convert::name(&d.name),
                     kind: convert::channel_kind(d),
-                    #[cfg(feature = "apps")]
                     tag: embermesh::ui_tap::channel_tag(d),
                 });
             }
@@ -1604,12 +1629,11 @@ impl UiHandle {
                         }
                     }
                     ConvId::Channel(i) => {
-                        if s.channel(i).is_none() {
-                            return Err(SendError::NotFound);
-                        }
+                        let c = s.channel(i).ok_or(SendError::NotFound)?;
                         Pending::Channel {
                             id: MsgId(0),
                             idx: i,
+                            tag: c.tag,
                         }
                     }
                 };
@@ -1627,11 +1651,13 @@ impl UiHandle {
                     route: em_ui::model::Route::Unknown,
                     snr_x4: None,
                 });
-                #[cfg(feature = "apps")]
-                if let Some(b) = bind
-                    && let Some(e) = s.hist.get_mut(id)
-                {
-                    e.card_app = card_apps::CardApp::Bound(b);
+                let chan = s.conv_chan(conv).unwrap_or(0);
+                if let Some(e) = s.hist.get_mut(id) {
+                    e.chan = chan;
+                    #[cfg(feature = "apps")]
+                    if let Some(b) = bind {
+                        e.card_app = card_apps::CardApp::Bound(b);
+                    }
                 }
                 #[cfg(any(test, feature = "sd"))]
                 s.journal_msg(id);
@@ -1644,7 +1670,7 @@ impl UiHandle {
                         attempt,
                         ts,
                     },
-                    Pending::Channel { idx, .. } => Pending::Channel { id, idx },
+                    Pending::Channel { idx, tag, .. } => Pending::Channel { id, idx, tag },
                     other => other,
                 };
                 s.queue(pending)?;
@@ -1713,6 +1739,7 @@ impl UiNode for UiHandle {
                 let conv = s.convs.iter().find(|c| c.id == ConvId::Channel(ch.idx));
                 ChannelSummary {
                     idx: ch.idx,
+                    tag: ch.short_tag(),
                     name: ch.name.clone(),
                     kind: ch.kind,
                     unread: conv.map_or(0, |c| c.unread),
@@ -1762,8 +1789,9 @@ impl UiNode for UiHandle {
             let done = self
                 .0
                 .with(|s| {
+                    let chan = s.conv_chan(conv);
                     s.hist
-                        .copy_forward(conv, &mut cur, end, &mut buf, SCAN_CHUNK)
+                        .copy_forward(conv, chan, &mut cur, end, &mut buf, SCAN_CHUNK)
                 })
                 .unwrap_or(true);
             for m in buf.drain(..) {
@@ -1780,7 +1808,7 @@ impl UiNode for UiHandle {
 
     fn message(&self, id: MsgId) -> Option<Message> {
         self.0
-            .with(|s| s.hist.get(id).map(history::Entry::to_message))
+            .with(|s| s.hist.get(id).map(|e| e.to_message(s.conv_chan(e.conv))))
             .flatten()
     }
 
@@ -2997,6 +3025,75 @@ mod tests {
         t.role.replies.push_back(UiReply::Refused(UiRefusal::TxOff));
         t.x();
         assert_eq!(t.delivery(c), Some(Delivery::Failed));
+    }
+
+    /// Another channel in the freed slot: the UI can tell, and a text that waited is not sent.
+    #[test]
+    fn a_channel_that_takes_a_slot_has_another_tag_and_gets_no_text_of_the_old_one() {
+        let tag = |t: &T| {
+            let mut v = None;
+            t.ui.for_each_channel(&mut |c| v = (c.idx == 0).then_some(c.tag).or(v));
+            v
+        };
+        let mut t = T::new();
+        t.x();
+        let public = tag(&t).expect("a channel");
+        // The same channel, read again.
+        t.role.table_gen += 1;
+        t.x();
+        assert_eq!(tag(&t), Some(public));
+        let id = t.ui.send_text(ConvId::Channel(0), "y").expect("queued");
+        t.role.channels[0].1.channel.secret[0] ^= 1;
+        t.role.table_gen += 1;
+        t.x();
+        assert_ne!(tag(&t), Some(public), "the same name, another secret");
+        assert_eq!(t.delivery(id), Some(Delivery::Failed));
+        assert!(t.role.ran.is_empty(), "nothing went out");
+        // A text for the new channel does go out.
+        let id = t.ui.send_text(ConvId::Channel(0), "z").expect("queued");
+        t.role.replies.push_back(UiReply::ChannelSent {
+            ts: RTC,
+            hash: [1; 8],
+        });
+        t.x();
+        assert_eq!(t.delivery(id), Some(Delivery::Sent));
+    }
+
+    /// Our messages stay in the chat of a slot that another channel took: the UI is told which.
+    #[test]
+    fn a_message_tells_whether_its_channel_was_replaced() {
+        let mut t = T::new();
+        t.x();
+        let other = |t: &T, id| {
+            let one = t.ui.message(id).expect("held").other_channel;
+            let mut listed = None;
+            t.ui.messages(ConvId::Channel(0), None, 10, &mut |m| {
+                listed = (m.id == id).then_some(m.other_channel).or(listed);
+            });
+            assert_eq!(listed, Some(one));
+            one
+        };
+        let sent = channel_sent(&mut t, [9; 8]);
+        assert!(!other(&t, sent));
+        let waits = t.ui.send_text(ConvId::Channel(0), "y").expect("queued");
+        // The phone app puts another channel in the slot.
+        t.role.channels[0].1.channel.secret[0] ^= 1;
+        t.role.table_gen += 1;
+        t.x();
+        assert_eq!(t.delivery(waits), Some(Delivery::Failed));
+        assert!(other(&t, waits) && other(&t, sent));
+        let new = channel_sent(&mut t, [8; 8]);
+        assert!(!other(&t, new));
+        // And the first one back.
+        t.role.channels[0].1.channel.secret[0] ^= 1;
+        t.role.table_gen += 1;
+        t.x();
+        assert!(!other(&t, waits) && !other(&t, sent) && other(&t, new));
+        // An empty slot takes no text, so there is nothing to ask about.
+        t.role.channels.clear();
+        t.role.table_gen += 1;
+        t.x();
+        assert!(!other(&t, sent) && !other(&t, new));
     }
 
     #[test]
@@ -4481,6 +4578,28 @@ mod tests {
                 msg(3, JConv::Channel(0), false, b"chan"),
                 msg(4, JConv::Dm(BOB), true, b"old4"),
             ]
+        }
+
+        /// The card does not say to which channel of a slot a message went.
+        #[test]
+        fn a_channel_message_of_an_earlier_boot_may_be_of_another_channel() {
+            let mut t = T::new();
+            let s = ready(&t);
+            t.x();
+            let mut recs = old_boot();
+            for r in &mut recs {
+                r.outgoing |= r.conv == JConv::Channel(0);
+            }
+            recs.reverse();
+            assert_eq!(s.preload_older(&recs), 4);
+            for (conv, other) in [(ConvId::Channel(0), true), (ConvId::Dm(BOB), false)] {
+                let mut n = 0;
+                t.ui.messages(conv, None, 10, &mut |m| {
+                    assert_eq!(m.other_channel, other, "{conv:?}");
+                    n += 1;
+                });
+                assert!(n > 0);
+            }
         }
 
         #[test]

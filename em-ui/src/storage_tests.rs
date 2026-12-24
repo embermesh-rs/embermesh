@@ -15,6 +15,7 @@ use crate::screens::passphrase::{self, Stage};
 use crate::screens::settings;
 use crate::screens::storage::{self, RowAction};
 use crate::sim::*;
+use crate::tests::{replace_channel, typing_in_a_channel};
 
 const T: u32 = 2000;
 /// Well after the key lockout of the setup keys.
@@ -259,13 +260,18 @@ fn layouts_fit_the_content_area_and_touch_targets_are_28_px() {
         StorageState::NotWritable,
         StorageState::NotReadable(NotReadable::NotFat),
         StorageState::NotReadable(NotReadable::RolledBack),
+        StorageState::NotReadable(NotReadable::Full),
         StorageState::Working {
             what: StorageJob::Backup,
             pct: 100,
         },
     ];
     for state in states {
-        for (warn, include, other) in [(false, false, 0), (true, true, 2)] {
+        for (warn, full, include, other) in [
+            (false, false, false, 0),
+            (true, false, true, 2),
+            (true, true, true, 2),
+        ] {
             let st = StorageStatus {
                 state,
                 warn,
@@ -277,6 +283,8 @@ fn layouts_fit_the_content_area_and_touch_targets_are_28_px() {
                 backups: 65_535,
                 overflow: include,
                 damaged: warn,
+                full,
+                backup_full: full,
                 rebuilt: include,
             };
             let count = storage::layout(&st, include, 0, crate::tz::Tz::UTC)
@@ -531,6 +539,11 @@ fn problem_dialogs_say_what_is_wrong_and_open_the_storage_screen() {
             "damaged",
         ),
         (
+            StorageState::NotReadable(NotReadable::Full),
+            DialogKind::Unreadable(NotReadable::Full),
+            "The card is full",
+        ),
+        (
             StorageState::NotReadable(NotReadable::RolledBack),
             DialogKind::Rollback,
             "Card is older than expected. Use anyway?",
@@ -565,6 +578,130 @@ fn problem_dialogs_say_what_is_wrong_and_open_the_storage_screen() {
     n.set_storage(|s| s.state = StorageState::Lost);
     ui.sync(&mut n, T);
     assert!(!ui.sheet_open());
+}
+
+#[test]
+fn a_full_card_is_said_once_and_stays_in_use() {
+    let kind = DialogKind::Unreadable(NotReadable::Full);
+    let mut n = FakeNode::with_card();
+    let mut ui = booted(&mut n);
+    n.set_storage(|s| {
+        s.full = true;
+        s.free_mb = 0;
+    });
+    ui.sync(&mut n, T);
+    assert_eq!(sheet_kind(&ui), Some(kind));
+    key(&mut ui, &mut n, 13, T); // Close
+    assert!(!ui.sheet_open());
+    assert_eq!(tile_line(&ui), "Card full");
+    // Later news of a card that is still full does not ask for attention again.
+    n.set_storage(|s| s.messages += 1);
+    ui.sync(&mut n, T + 10);
+    assert!(!ui.sheet_open());
+    // Neither do states that come and go with it.
+    for state in [
+        StorageState::Working {
+            what: StorageJob::DeleteOld,
+            pct: 10,
+        },
+        StorageState::Ready,
+    ] {
+        n.set_storage(|s| s.state = state);
+        ui.sync(&mut n, T + 20);
+        assert!(!ui.sheet_open(), "{state:?}");
+    }
+    // The card is still in use: its screen has the usual rows and says what is wrong.
+    let screen = storage::layout(&n.storage(), false, 0, crate::tz::Tz::UTC);
+    assert!(!screen.rows.is_empty());
+    assert!(
+        screen
+            .blocks
+            .iter()
+            .any(|b| b.text.as_str().contains("Card full"))
+    );
+    // Room again, then full again: that is news.
+    n.set_storage(|s| s.full = false);
+    ui.sync(&mut n, T + 30);
+    assert!(!ui.sheet_open());
+    n.set_storage(|s| s.full = true);
+    ui.sync(&mut n, T + 40);
+    assert_eq!(sheet_kind(&ui), Some(kind));
+}
+
+#[test]
+fn a_card_that_is_lost_while_it_gets_full_is_lost() {
+    let mut n = FakeNode::with_card();
+    let mut ui = booted(&mut n);
+    n.set_storage(|s| {
+        s.full = true;
+        s.state = StorageState::Lost;
+    });
+    ui.sync(&mut n, T);
+    assert_eq!(sheet_kind(&ui), Some(DialogKind::Lost));
+}
+
+/// Notices wait while a chat is open. One that is still true when it closes is shown then.
+#[test]
+fn a_full_card_is_still_said_after_a_job_of_the_card() {
+    let kind = DialogKind::Unreadable(NotReadable::Full);
+    let job = StorageState::Working {
+        what: StorageJob::DeleteOld,
+        pct: 10,
+    };
+    // Full while a chat is open; then a job begins and ends.
+    let full_in_chat = |n: &mut FakeNode| {
+        let (mut ui, _) = typing_in_a_channel(n, "");
+        n.set_storage(|s| s.full = true);
+        ui.sync(n, T);
+        for state in [job, StorageState::Ready] {
+            n.set_storage(|s| s.state = state);
+            ui.sync(n, T);
+        }
+        assert!(!ui.sheet_open());
+        ui
+    };
+    let mut n = FakeNode::with_card();
+    let mut ui = full_in_chat(&mut n);
+    key(&mut ui, &mut n, 8, T);
+    assert_eq!(sheet_kind(&ui), Some(kind));
+    // Room again before the chat closes: nothing to say.
+    let mut n = FakeNode::with_card();
+    let mut ui = full_in_chat(&mut n);
+    n.set_storage(|s| s.full = false);
+    ui.sync(&mut n, T);
+    key(&mut ui, &mut n, 8, T);
+    assert!(!ui.sheet_open());
+    // A lost card matters more, and is no news once it is back.
+    let mut n = FakeNode::with_card();
+    let mut ui = full_in_chat(&mut n);
+    n.set_storage(|s| {
+        s.full = false;
+        s.state = StorageState::Lost;
+    });
+    ui.sync(&mut n, T);
+    n.set_storage(|s| s.state = StorageState::Ready);
+    ui.sync(&mut n, T);
+    key(&mut ui, &mut n, 8, T);
+    assert!(!ui.sheet_open());
+}
+
+#[test]
+fn a_replaced_channel_does_not_hide_that_the_card_is_lost() {
+    for (lost, want) in [
+        (true, DialogKind::Lost),
+        (false, DialogKind::ChannelReplaced),
+    ] {
+        let mut n = FakeNode::with_card();
+        let (mut ui, idx) = typing_in_a_channel(&mut n, "");
+        if lost {
+            n.set_storage(|s| s.state = StorageState::Lost);
+            ui.sync(&mut n, T);
+        }
+        // The phone app puts another channel in the slot: the chat closes.
+        replace_channel(&mut n, idx, "Another one", 99);
+        ui.sync(&mut n, T);
+        assert_eq!(sheet_kind(&ui), Some(want));
+    }
 }
 
 #[test]
@@ -626,6 +763,158 @@ fn backup_result_toasts_follow_the_card() {
     n.set_storage(|s| s.state = StorageState::Ready);
     ui.sync(&mut n, T + 10);
     assert!(ui.toast_open(), "Backup failed");
+}
+
+fn toast_text(ui: &Ui) -> std::string::String {
+    ui.toast
+        .as_ref()
+        .map(|t| std::format!("{} {}", t.title, t.text))
+        .unwrap_or_default()
+}
+
+/// The words are of a file that is gone: the page must not go on as if the backup were there.
+#[test]
+fn a_backup_that_fails_under_the_passphrase_page_closes_it_and_says_so() {
+    for state in [
+        StorageState::Ready,
+        StorageState::Lost,
+        StorageState::NotWritable,
+        StorageState::NoCard,
+    ] {
+        for confirming in [false, true] {
+            for question in [false, true] {
+                let (mut n, mut ui) = passphrase_page();
+                assert!(n.storage.backups > 0, "older ones are no sign of this one");
+                if confirming {
+                    key(&mut ui, &mut n, 13, T);
+                    type_str(&mut ui, &mut n, "umb", T);
+                }
+                if question {
+                    tap(&mut ui, &mut n, 20, 36, T0 + 1000);
+                    assert_eq!(sheet_kind(&ui), Some(DialogKind::AbortBackup));
+                }
+                // As the storage task reports it: a lost card has no figures.
+                n.set_storage(|s| {
+                    s.state = state;
+                    if state != StorageState::Ready {
+                        s.backups = 0;
+                    }
+                });
+                ui.sync(&mut n, T0 + 1500);
+                assert!(!ui.passphrase_open() && !ui.sheet_open(), "{state:?}");
+                assert!(ui.pass_ref().is_wiped(), "words and typed letters zeroed");
+                assert_eq!(toast_text(&ui), "Backup failed Nothing was saved.");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_backup_that_fails_while_the_screen_is_dark_lights_it() {
+    let (mut n, mut ui) = passphrase_page();
+    let dark = T0 + crate::app::SCREEN_TIMEOUT_MS + 10;
+    ui.tick(&mut n, dark);
+    assert!(!ui.screen_on() && ui.passphrase_open());
+    n.set_storage(|s| s.state = StorageState::Ready);
+    ui.sync(&mut n, dark + 10);
+    assert!(ui.screen_on() && !ui.passphrase_open());
+    assert_eq!(toast_text(&ui), "Backup failed Nothing was saved.");
+}
+
+#[test]
+fn a_backup_that_is_written_leaves_the_passphrase_page_up() {
+    let (mut n, mut ui) = passphrase_page();
+    n.set_storage(|s| {
+        s.state = StorageState::Ready;
+        s.backups += 1;
+    });
+    ui.sync(&mut n, T);
+    assert!(ui.passphrase_open() && !ui.toast_open());
+}
+
+/// The file is complete, and then the card fails: the backup is there and needs its words.
+#[test]
+fn a_backup_is_saved_also_if_the_card_is_lost_right_after_it() {
+    for state in [StorageState::Lost, StorageState::NotWritable] {
+        // The UI sees the new count before the card is lost, or only together with that.
+        for seen in [true, false] {
+            let (mut n, mut ui) = passphrase_page();
+            if seen {
+                n.set_storage(|s| s.backups += 1);
+                ui.sync(&mut n, T);
+            }
+            n.set_storage(|s| {
+                s.backups += u16::from(!seen);
+                s.state = state;
+            });
+            ui.sync(&mut n, T);
+            assert!(ui.passphrase_open(), "{state:?} {seen}");
+            assert!(!ui.pass_ref().is_wiped() && !ui.toast_open());
+            // The next one fails, and says so.
+            n.set_storage(|s| {
+                s.state = StorageState::Working {
+                    what: StorageJob::Backup,
+                    pct: 0,
+                }
+            });
+            ui.sync(&mut n, T);
+            n.set_storage(|s| s.state = state);
+            ui.sync(&mut n, T);
+            assert_eq!(toast_text(&ui), "Backup failed Nothing was saved.");
+        }
+    }
+}
+
+#[test]
+fn a_backup_that_does_not_fit_says_that_the_card_is_full() {
+    let (mut n, mut ui) = passphrase_page();
+    n.set_storage(|s| {
+        s.state = StorageState::Ready;
+        s.backup_full = true;
+    });
+    ui.sync(&mut n, T);
+    assert!(!ui.passphrase_open() && ui.pass_ref().is_wiped());
+    assert_eq!(
+        toast_text(&ui),
+        "Backup failed Card full. Nothing was saved."
+    );
+}
+
+/// The card goes on writing until it sees the command, and then ends without a new file.
+#[test]
+fn a_backup_deleted_while_it_is_written_shows_no_failure() {
+    let delete = |n: &mut FakeNode, ui: &mut Ui| {
+        key(ui, n, 8, T);
+        let y = sheet_button_y(ui, 0);
+        tap(ui, n, 160, y, T0);
+    };
+    let (mut n, mut ui) = passphrase_page();
+    n.delete_later = true;
+    delete(&mut n, &mut ui);
+    assert_eq!(n.storage_cmds.last(), Some(&StorageCommand::DeleteBackup));
+    assert_eq!(toast_text(&ui), "Backup deleted ");
+    ui.tick(&mut n, T0 + 10_000);
+    assert!(!ui.toast_open());
+    n.set_storage(|s| s.state = StorageState::Ready);
+    ui.sync(&mut n, T0 + 10_010);
+    assert_eq!(toast_text(&ui), "");
+    // The next backup that fails says so again.
+    let _ = n.storage_command(StorageCommand::Backup {
+        include_identity: false,
+    });
+    ui.sync(&mut n, T0 + 10_020);
+    assert!(ui.passphrase_open());
+    n.set_storage(|s| s.state = StorageState::Ready);
+    ui.sync(&mut n, T0 + 10_030);
+    assert_eq!(toast_text(&ui), "Backup failed Nothing was saved.");
+
+    // A deletion that is refused hides nothing.
+    let (mut n, mut ui) = passphrase_page();
+    n.storage_error = Some(StorageError::Unavailable);
+    delete(&mut n, &mut ui);
+    n.set_storage(|s| s.state = StorageState::Ready);
+    ui.sync(&mut n, T0 + 500);
+    assert_eq!(toast_text(&ui), "Backup failed Nothing was saved.");
 }
 
 // ---- the passphrase page ------------------------------------------------------------------------------

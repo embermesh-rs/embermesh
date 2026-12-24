@@ -476,6 +476,8 @@ pub struct Machine<V> {
     url_plain: bool,
     /// The URL fetch running or last run followed a redirect.
     url_redirected: bool,
+    /// An activation was tried in this run: the flash side writes no slot again before a restart.
+    activated: bool,
 }
 
 impl<V> Default for Machine<V> {
@@ -509,6 +511,7 @@ impl<V> Machine<V> {
             http_status: None,
             fetch: None,
             next_fetch: 1,
+            activated: false,
             url_plain: false,
             url_redirected: false,
         }
@@ -587,6 +590,12 @@ impl<V> Machine<V> {
             )
     }
 
+    /// Whether no update can start before a restart, although none waits: an installed one was
+    /// taken back, or its activation failed.
+    pub fn restart_first(&self) -> bool {
+        self.activated && !self.busy()
+    }
+
     /// Starts a fetch from the update URL (a check or a download): [`State::Checking`]. Returns
     /// the fetch's id, which every later call about it names (an id is never valid again once
     /// its fetch ended or was cancelled), and the header an earlier check found, if the state
@@ -594,10 +603,14 @@ impl<V> Machine<V> {
     ///
     /// # Errors
     ///
-    /// [`Reason::Busy`] while a fetch or a session runs, or an image is staged or installed.
+    /// [`Reason::Busy`] while a fetch or a session runs, or an image is staged or installed;
+    /// [`Reason::RestartFirst`] (see [`Machine::restart_first`]).
     pub fn url_start(&mut self) -> Result<(u32, Option<PackageInfo>), Reason> {
         if self.busy() || self.state == State::Checking {
             return Err(Reason::Busy);
+        }
+        if self.restart_first() {
+            return Err(Reason::RestartFirst);
         }
         let before = match &self.state {
             State::Checked(info) => Some(info.clone()),
@@ -773,7 +786,7 @@ impl<V> Machine<V> {
     ///
     /// For Bluetooth first the gate's refusal ([`Machine::ble_refusal`]); then [`Reason::Busy`],
     /// [`Reason::Cancelled`] (the web window is closed), [`Reason::Locked`] (the web window's
-    /// limits), `possible`'s error, [`Reason::Signature`] (an unsigned or foreign image from the
+    /// limits), [`Reason::RestartFirst`] (see [`Machine::restart_first`]), `possible`'s error, [`Reason::Signature`] (an unsigned or foreign image from the
     /// URL without a matching expected SHA-256).
     pub fn begin(
         &mut self,
@@ -805,6 +818,9 @@ impl<V> Machine<V> {
             if self.web.locked || self.web.failures >= MAX_FAILURES {
                 return Err(Reason::Locked);
             }
+        }
+        if self.restart_first() {
+            return Err(Reason::RestartFirst);
         }
         possible?;
         if url && !self.url_takes(&info) {
@@ -1091,6 +1107,7 @@ impl<V> Machine<V> {
             self.set(State::Failed(Reason::Flash));
             return Err(DecideError::Failed(Reason::Flash));
         };
+        self.activated = true;
         match slot.activate(v) {
             Ok(()) => {
                 self.set(State::Activated { info });
@@ -1747,6 +1764,46 @@ mod tests {
     }
 
     #[test]
+    fn after_an_installed_update_is_discarded_the_next_needs_a_restart() {
+        // Discarded before it was installed: the next one may start.
+        let (mut m, mut s) = staged(signed_newer(), OURS, 0);
+        decide(&mut m, Decision::Discard, 2000, &mut s).unwrap();
+        assert!(!m.restart_first());
+        assert!(m.url_start().is_ok());
+
+        let refused = |m: &mut Machine<Img>| {
+            assert!(m.restart_first());
+            // Also with the windows open again, and whatever the flash side says.
+            m.open_web();
+            m.ble_unlock();
+            for possible in [Ok(()), Err(Reason::Busy)] {
+                for (src, facts) in [(WEB, None), (BLE, Some(GOOD))] {
+                    assert_eq!(
+                        m.begin(src, signed_newer(), possible, facts),
+                        Err(Reason::RestartFirst),
+                        "{src:?}"
+                    );
+                }
+            }
+            assert_eq!(m.url_start(), Err(Reason::RestartFirst));
+        };
+        let (mut m, mut s) = staged(signed_newer(), OURS, 0);
+        decide(&mut m, Decision::Later, 2000, &mut s).unwrap();
+        assert!(!m.restart_first(), "one is installed: that is busy");
+        decide(&mut m, Decision::Discard, 3000, &mut s).unwrap();
+        refused(&mut m);
+        // Putting the result away changes nothing.
+        m.cancel();
+        refused(&mut m);
+
+        // The flash side takes nothing after an activation that failed either.
+        let (mut m, mut s) = staged(signed_newer(), OURS, 0);
+        s.fail_activate = true;
+        decide(&mut m, Decision::RestartNow, 2000, &mut s).unwrap_err();
+        refused(&mut m);
+    }
+
+    #[test]
     fn nothing_to_decide() {
         let mut m: Machine<Img> = Machine::new();
         let mut s = FakeSlot::default();
@@ -1876,12 +1933,13 @@ mod tests {
         m.verified(id, Img(id), OURS, 0, &mut s);
         decide(&mut m, Decision::Later, 2000, &mut s).unwrap();
         assert_eq!(m.ble_gate().failures, 2);
-        // (An installed image keeps the machine busy; take it back to try again: a discard.)
+        // Taking the installed image back is a discard.
         decide(&mut m, Decision::Discard, 3000, &mut s).unwrap();
         assert!(m.ble_gate().locked, "an uninstall locks");
         m.ble_unlock();
         assert_eq!(m.ble_gate(), BleGate::default());
-        m.cancel();
+        // No update starts before a restart then.
+        let mut m: Machine<Img> = Machine::new();
         for _ in 0..3 {
             let id = m.begin(BLE, signed_newer(), Ok(()), Some(GOOD)).unwrap();
             m.fail(id, Reason::Protocol);

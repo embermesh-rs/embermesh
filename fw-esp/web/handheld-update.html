@@ -149,7 +149,7 @@ progress{display:block;width:100%;height:10px;margin:14px 0 6px;accent-color:var
   }
   function httpMsg(s) {
     if (s === 403) return "The device refused the request. Open the address shown on the device.";
-    if (s === 409) return "Another update is in progress, or the device is locked.";
+    if (s === 409) return "Another update is in progress, the device is locked, or it must restart first.";
     if (s === 413) return "The file is too large for this device.";
     if (s === 503) return "The device is still checking the running firmware. Wait a minute and try again.";
     if (s === 400) return "This is not an EmberMesh .ota file.";

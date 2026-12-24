@@ -102,6 +102,9 @@ pub enum Reason {
     Flash,
     /// Another update is running, or an image waits for a decision.
     Busy,
+    /// An installed update was taken back, or could not be installed: no other one before a
+    /// restart.
+    RestartFirst,
     /// Cancelled by the user, or the upload window closed.
     Cancelled,
     /// Not confirmed on the device in time: discarded.
@@ -155,6 +158,7 @@ impl Reason {
             Self::Hash => "hash",
             Self::Flash => "flash",
             Self::Busy => "busy",
+            Self::RestartFirst => "restart_first",
             Self::Cancelled => "cancelled",
             Self::Timeout => "timeout",
             Self::Declined => "declined",
@@ -589,6 +593,7 @@ mod tests {
             Reason::Hash,
             Reason::Flash,
             Reason::Busy,
+            Reason::RestartFirst,
             Reason::Cancelled,
             Reason::Timeout,
             Reason::Declined,
