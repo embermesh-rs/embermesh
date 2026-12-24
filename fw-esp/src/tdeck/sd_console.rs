@@ -474,8 +474,11 @@ impl SdConsole {
                 }
             }
             b"done" => {
-                ota_shot::request(Request::Done);
-                self.reply(b"OK");
+                if ota_shot::request(Request::Done) {
+                    self.reply(b"OK");
+                } else {
+                    self.reply(b"ERR shot: busy, try again");
+                }
             }
             _ => {
                 let list = sub

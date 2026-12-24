@@ -52,6 +52,9 @@ use zeroize::Zeroize as _;
 pub const PUMP_MS: u32 = 10;
 /// Lines written in one UI turn at most.
 const LINES_PER_TURN: u16 = 12;
+/// Requests taken in one UI turn at most (a picture is rendered for each `ui shot`); the rest
+/// wait for the next turn, after the lines are pumped and the UI has run.
+const REQUESTS_PER_TURN: usize = 2;
 
 static REQUESTS: Mutex<CriticalSectionRawMutex, RefCell<heapless::Deque<Request, 4>>> =
     Mutex::new(RefCell::new(heapless::Deque::new()));
@@ -93,7 +96,10 @@ impl ShotTask {
 
     /// The UI task's turn: takes the console's requests, renders a picture, writes due lines.
     pub async fn turn(&mut self, ui: &Ui) {
-        while let Some(r) = next_request() {
+        for _ in 0..REQUESTS_PER_TURN {
+            let Some(r) = next_request() else {
+                break;
+            };
             let now = Instant::now().as_millis();
             match r {
                 Request::Done => self.hold.done(),

@@ -112,13 +112,18 @@ impl Ui {
                 .map(sheet_id)
                 .or_else(|| self.over_page_id()),
             fw: self.fw.sheet.as_ref().map(fw_id),
-            toast: self.toast.as_ref().map(|t| {
-                if t.conv.is_some() {
-                    "toast:message"
-                } else {
-                    "toast"
-                }
-            }),
+            // The painter draws the firmware sheet instead of the toast, not both.
+            toast: self
+                .toast
+                .as_ref()
+                .filter(|_| self.fw.sheet.is_none())
+                .map(|t| {
+                    if t.conv.is_some() {
+                        "toast:message"
+                    } else {
+                        "toast"
+                    }
+                }),
             shade: self.shade.is_some(),
         }
     }
@@ -126,7 +131,8 @@ impl Ui {
     /// The page the apps put over the screen, if one is up and no sheet is.
     fn over_page_id(&self) -> Option<&'static str> {
         #[cfg(any(test, feature = "apps"))]
-        if self.app_page.is_some() {
+        // The painter leaves it out while the words of a backup show.
+        if self.app_page.is_some() && !self.pass.active {
             return Some("page:app");
         }
         None
@@ -227,5 +233,25 @@ fn fw_id(s: &FwSheet) -> &'static str {
         FwSheet::Decide(_) => "fw:decide",
         FwSheet::Ask(_) => "fw:ask",
         FwSheet::Qr(_) => "fw:qr",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sim::scenarios;
+
+    #[test]
+    fn a_toast_under_the_firmware_sheet_is_not_a_layer() {
+        let (_, mut ui) = scenarios()
+            .into_iter()
+            .find(|(n, _)| *n == "fw-sheet-signed")
+            .expect("a screen with a firmware sheet");
+        ui.show_toast(None, "Title", "text", false);
+        assert!(ui.toast.is_some());
+        // The painter draws the sheet instead of the toast.
+        let l = ui.layers();
+        assert_eq!((l.fw, l.toast), (Some("fw:decide"), None));
+        ui.fw.sheet = None;
+        assert_eq!(ui.layers().toast, Some("toast"));
     }
 }
