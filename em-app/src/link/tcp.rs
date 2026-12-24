@@ -5,12 +5,16 @@
 //! feeds received bytes to a [`TcpDeframer`] and moves frames between the socket and
 //! [`TcpShared`]. [`TcpLink`] is the mesh side. There is no authentication, as upstream.
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 use core::time::Duration;
 
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use embermesh::link::{ClientId, CompanionLink, Frame, LinkBusy, LinkEvent, LinkTrust};
+use meshcore::companion::{
+    CMD_SYNC_NEXT_MESSAGE, RESP_CODE_CHANNEL_DATA_RECV, RESP_CODE_CHANNEL_MSG_RECV,
+    RESP_CODE_CHANNEL_MSG_RECV_V3, RESP_CODE_CONTACT_MSG_RECV, RESP_CODE_CONTACT_MSG_RECV_V3,
+};
 use meshcore::consts::MAX_FRAME_SIZE;
 
 use zeroize::Zeroize;
@@ -55,6 +59,21 @@ pub fn encode_header(len: usize) -> [u8; HEADER_LEN] {
     debug_assert!(len <= MAX_FRAME_SIZE);
     let [lo, hi] = (len as u16).to_le_bytes();
     [SYNC_TO_APP, lo, hi]
+}
+
+/// Whether `frame` is a stored message: the answer to `CMD_SYNC_NEXT_MESSAGE` that the client's
+/// next such command confirms.
+fn is_stored_message(frame: &[u8]) -> bool {
+    matches!(
+        frame.first(),
+        Some(
+            &(RESP_CODE_CONTACT_MSG_RECV
+                | RESP_CODE_CONTACT_MSG_RECV_V3
+                | RESP_CODE_CHANNEL_MSG_RECV
+                | RESP_CODE_CHANNEL_MSG_RECV_V3
+                | RESP_CODE_CHANNEL_DATA_RECV)
+        )
+    )
 }
 
 /// What [`TcpDeframer::push`] found.
@@ -176,6 +195,11 @@ pub struct TcpShared {
     dropped: AtomicU32,
     /// Counts the clients, so that one that replaced another is told apart (it may wrap).
     session: AtomicU16,
+    /// Frames put in [`tx`](Self::tx) after the last stored message that answered this client;
+    /// stays at `u8::MAX`, more than the queue holds. Only the mesh side uses it.
+    after_message: AtomicU8,
+    /// The socket task holds a frame that is not in the socket yet.
+    writing: AtomicBool,
 }
 
 impl Default for TcpShared {
@@ -195,6 +219,8 @@ impl TcpShared {
             released: Signal::new(),
             dropped: AtomicU32::new(0),
             session: AtomicU16::new(0),
+            after_message: AtomicU8::new(u8::MAX),
+            writing: AtomicBool::new(false),
         }
     }
 
@@ -203,8 +229,18 @@ impl TcpShared {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Mesh side: whether the last stored message that answered this client is not in the socket
+    /// yet. It would be lost with the connection.
+    fn message_unsent(&self) -> bool {
+        // The queue first: `next_tx` sets `writing` before it takes a frame out.
+        let queued = self.tx.len();
+        let unsent = queued + usize::from(self.writing.load(Ordering::Acquire));
+        unsent > usize::from(self.after_message.load(Ordering::Relaxed))
+    }
+
     /// Empties both queues, wiping every frame (they may carry messages and keys).
     fn purge(&self) {
+        self.writing.store(false, Ordering::Release);
         while let Ok(mut f) = self.rx.try_receive() {
             f.zeroize();
         }
@@ -213,9 +249,17 @@ impl TcpShared {
         }
     }
 
-    /// Socket side: the next frame for the client. Wakes the mesh loop when half of the queue is
-    /// free again, so that a waiting contact dump goes on.
+    /// Socket side: the next frame for the client. Call it again only once that frame is in the
+    /// socket: a request that waits for this (see [`TcpLink`]) is then answered. Wakes the mesh
+    /// loop for such a request, and when half of the queue is free again, so that a waiting contact
+    /// dump goes on.
     pub async fn next_tx(&self) -> Frame {
+        if self.writing.swap(false, Ordering::AcqRel) && !self.rx.is_empty() {
+            crate::MESH.raise(embermesh::role::MeshEvent::LINK_RX);
+        }
+        self.tx.ready_to_receive().await;
+        // Before the frame leaves the queue: `message_unsent` must not miss it in between.
+        self.writing.store(true, Ordering::Release);
         let f = self.tx.receive().await;
         if self.tx.len() == TX_FRAMES / 2 {
             crate::MESH.raise(embermesh::role::MeshEvent::LINK_RX);
@@ -264,12 +308,59 @@ impl TcpShared {
 /// when it is the one that asked. When [`TcpShared::tx`] is full the frame is dropped for this
 /// link only and counted; the socket task closes a client whose queue stays full. The contact
 /// dump waits for room instead ([`CompanionLink::has_dump_room`]), which holds up nothing else.
+///
+/// `CMD_SYNC_NEXT_MESSAGE` confirms the message that the last one got, which the companion then
+/// deletes. While that message is not in the socket yet, the client cannot have it, and it is lost
+/// if the connection ends. So the command, and what the client sent after it, waits in
+/// [`TcpShared::rx`] until then. A client that reads gets every answer, in order, however fast it
+/// asks. What is in the socket can still be lost with the connection.
+///
 /// It is untrusted: frames from it are [`LinkTrust::Untrusted`], and frames that carry a secret
 /// ([`CompanionLink::try_send_trusted`]) never go to it. The one exception is the private key,
 /// which the companion sends as a private reply ([`CompanionLink::try_send_private`]) when this
 /// client asks for it and the owner turned `wifi.keyexport` on.
 #[derive(Clone, Copy)]
 pub struct TcpLink(pub &'static TcpShared);
+
+impl TcpLink {
+    /// Queues `frame`, or drops and counts it when the queue is full. `answer`: it goes to this
+    /// client because it asked, not as a copy of another client's reply.
+    fn queue(&self, frame: &[u8], answer: bool) {
+        if !self.is_connected() || frame.is_empty() {
+            return;
+        }
+        let message = answer && is_stored_message(frame);
+        let Ok(frame) = Frame::from_slice(frame) else {
+            // Unreachable for a `Frame`. Dropping beats a caller retrying for ever.
+            log::warn!("tcp tx: frame of {} bytes dropped", frame.len());
+            return;
+        };
+        if let Err(embassy_sync::channel::TrySendError::Full(mut f)) = self.0.tx.try_send(frame) {
+            f.zeroize();
+            self.0.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let after = &self.0.after_message;
+        let n = if message {
+            0
+        } else {
+            after.load(Ordering::Relaxed).saturating_add(1)
+        };
+        after.store(n, Ordering::Relaxed);
+    }
+
+    /// Whether the client's next frame asks for the next message while the last one is not in the
+    /// socket yet.
+    fn must_wait(&self) -> bool {
+        self.0.message_unsent()
+            && self.0.rx.try_peek().is_ok_and(|mut f| {
+                let sync = f.first() == Some(&CMD_SYNC_NEXT_MESSAGE);
+                // A copy of any command, which may hold a password.
+                f.zeroize();
+                sync
+            })
+    }
+}
 
 impl CompanionLink for TcpLink {
     fn is_connected(&self) -> bool {
@@ -285,22 +376,22 @@ impl CompanionLink for TcpLink {
         self.0.tx.free_capacity() > DUMP_SPARE
     }
 
+    /// Queue full: [`try_send`](CompanionLink::try_send) drops the frame. Only the socket task
+    /// takes frames out, so a `false` holds until the mesh side sends the next one.
+    fn would_drop_reply(&self) -> bool {
+        self.0.tx.is_full()
+    }
+
     /// Not connected: `Ok`, the frame is dropped. Queue full: `Ok`, the frame is dropped and
     /// counted ([`TcpShared::dropped`]). Never [`LinkBusy`].
     fn try_send(&mut self, frame: &[u8]) -> Result<(), LinkBusy> {
-        if !self.is_connected() || frame.is_empty() {
-            return Ok(());
-        }
-        let Ok(frame) = Frame::from_slice(frame) else {
-            // Unreachable for a `Frame`. Dropping beats a caller retrying for ever.
-            log::warn!("tcp tx: frame of {} bytes dropped", frame.len());
-            return Ok(());
-        };
-        if let Err(embassy_sync::channel::TrySendError::Full(mut f)) = self.0.tx.try_send(frame) {
-            f.zeroize();
-            self.0.dropped.fetch_add(1, Ordering::Relaxed);
-        }
+        self.queue(frame, true);
         Ok(())
+    }
+
+    /// As [`try_send`](CompanionLink::try_send), but no request of this client waits for it.
+    fn send_copy(&mut self, frame: &[u8]) {
+        self.queue(frame, false);
     }
 
     /// A frame for trusted links only never goes to a TCP client: dropped.
@@ -313,7 +404,11 @@ impl CompanionLink for TcpLink {
         Some(ClientId::default().with_session(self.0.session.load(Ordering::Relaxed)))
     }
 
+    /// `None` too while a request for the next message waits (see [`TcpLink`]).
     fn try_recv(&mut self) -> Option<Frame> {
+        if self.must_wait() {
+            return None;
+        }
         self.0.rx.try_receive().ok()
     }
 
@@ -341,6 +436,8 @@ impl super::TaggedLink for TcpLink {
 mod tests {
     use std::boxed::Box;
     use std::vec::Vec;
+
+    use meshcore::companion::RESP_CODE_NO_MORE_MESSAGES;
 
     use super::super::MultiLink;
     use super::*;
@@ -554,6 +651,117 @@ mod tests {
             m.try_send(&[0x83]).unwrap();
         }
         assert_eq!(s.dropped(), 0);
+    }
+
+    #[test]
+    fn only_a_full_queue_of_the_asking_tcp_client_would_drop_a_reply() {
+        let (asks, other) = (shared(), shared());
+        asks.on_connect();
+        other.on_connect();
+        // Nested, as on the board.
+        let mut m = MultiLink::new(
+            MultiLink::new(TcpLink(other), TcpLink(shared())),
+            TcpLink(asks),
+        );
+        for i in 0..TX_FRAMES {
+            asks.tx.try_send(fr(i as u8)).unwrap();
+        }
+        assert!(!m.would_drop_reply(), "nobody asked");
+        other.rx.try_send(fr(10)).unwrap();
+        assert!(m.try_recv().is_some());
+        assert!(!m.would_drop_reply(), "the one that asked has room");
+        asks.rx.try_send(fr(10)).unwrap();
+        assert!(m.try_recv().is_some());
+        assert!(m.would_drop_reply());
+        // One free slot is enough, though the contact dump would wait.
+        asks.tx.try_receive().unwrap();
+        assert!(!m.would_drop_reply() && !m.has_dump_room());
+        m.try_send(&[5]).unwrap();
+        assert_eq!(asks.dropped(), 0);
+        assert!(m.would_drop_reply());
+    }
+
+    /// The socket task: takes the next frame, and with that says that the one before it is in the
+    /// socket.
+    fn take_tx(s: &TcpShared) -> Option<Frame> {
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        match core::pin::pin!(s.next_tx()).poll(&mut cx) {
+            core::task::Poll::Ready(f) => Some(f),
+            core::task::Poll::Pending => None,
+        }
+    }
+
+    #[test]
+    fn a_request_for_the_next_message_waits_until_the_last_one_is_in_the_socket() {
+        for message in [
+            RESP_CODE_CONTACT_MSG_RECV,
+            RESP_CODE_CONTACT_MSG_RECV_V3,
+            RESP_CODE_CHANNEL_MSG_RECV,
+            RESP_CODE_CHANNEL_MSG_RECV_V3,
+            RESP_CODE_CHANNEL_DATA_RECV,
+        ] {
+            let s = shared();
+            let mut l = TcpLink(s);
+            s.on_connect();
+            // The message among other frames.
+            for code in [0x83, message, 0x83] {
+                l.try_send(&[code]).unwrap();
+            }
+            for code in [5, CMD_SYNC_NEXT_MESSAGE, 6] {
+                s.rx.try_send(fr(code)).unwrap();
+            }
+            assert_eq!(l.try_recv(), Some(fr(5)), "another command goes on");
+            assert_eq!(l.try_recv(), None);
+            assert_eq!(take_tx(s), Some(fr(0x83)));
+            assert_eq!(l.try_recv(), None);
+            assert_eq!(take_tx(s), Some(fr(message)));
+            assert_eq!(l.try_recv(), None, "the socket task still holds it");
+            assert_eq!(take_tx(s), Some(fr(0x83)));
+            assert_eq!(l.try_recv(), Some(fr(CMD_SYNC_NEXT_MESSAGE)));
+            assert_eq!(l.try_recv(), Some(fr(6)), "in the order they were sent");
+        }
+    }
+
+    #[test]
+    fn a_request_waits_for_no_other_frame() {
+        let s = shared();
+        let mut l = TcpLink(s);
+        s.on_connect();
+        // Replies, pushes, and the copy of a message another app asked for.
+        for code in [5, RESP_CODE_NO_MORE_MESSAGES, 0x83] {
+            l.try_send(&[code]).unwrap();
+        }
+        l.send_copy(&[RESP_CODE_CONTACT_MSG_RECV]);
+        s.rx.try_send(fr(CMD_SYNC_NEXT_MESSAGE)).unwrap();
+        assert_eq!(l.try_recv(), Some(fr(CMD_SYNC_NEXT_MESSAGE)));
+        // A message the full queue dropped is not in it either.
+        while !s.tx.is_full() {
+            l.try_send(&[0x83]).unwrap();
+        }
+        l.try_send(&[RESP_CODE_CONTACT_MSG_RECV]).unwrap();
+        assert_eq!(s.dropped(), 1);
+        s.rx.try_send(fr(CMD_SYNC_NEXT_MESSAGE)).unwrap();
+        assert_eq!(l.try_recv(), Some(fr(CMD_SYNC_NEXT_MESSAGE)));
+    }
+
+    #[test]
+    fn a_new_client_does_not_wait_for_the_old_ones_message() {
+        for taken in [false, true] {
+            let s = shared();
+            let mut l = TcpLink(s);
+            s.on_connect();
+            l.try_send(&[RESP_CODE_CONTACT_MSG_RECV]).unwrap();
+            if taken {
+                assert!(take_tx(s).is_some());
+            }
+            s.rx.try_send(fr(CMD_SYNC_NEXT_MESSAGE)).unwrap();
+            assert_eq!(l.try_recv(), None);
+            s.on_disconnect();
+            s.on_connect();
+            assert_eq!(l.try_recv(), None, "the old client's request is gone");
+            s.rx.try_send(fr(CMD_SYNC_NEXT_MESSAGE)).unwrap();
+            assert_eq!(l.try_recv(), Some(fr(CMD_SYNC_NEXT_MESSAGE)));
+        }
     }
 
     #[test]

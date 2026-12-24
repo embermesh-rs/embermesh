@@ -6,8 +6,11 @@
 
 use std::boxed::Box;
 use std::collections::VecDeque;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 use std::vec::Vec;
 
+use em_app::MESH;
 use em_app::link::{MultiLink, TcpLink, TcpShared};
 use embermesh::cli::CliCaps;
 use embermesh::datastore::CompanionStore;
@@ -463,6 +466,11 @@ fn a_busy_usb_app_does_not_keep_the_old_clients_dump_alive() {
 
 /// A node with one message stored for the apps: the v-contact's answer to a command.
 fn with_message() -> Box<Node> {
+    with_messages(&["get name"])
+}
+
+/// A node with one message stored for each of `commands`: the v-contact's answers.
+fn with_messages(commands: &[&str]) -> Box<Node> {
     let mut n = Node::with_v_contact(1);
     n.send(App::Usb, &[CMD_GET_CONTACTS]);
     let contacts = n.got(App::Usb);
@@ -470,13 +478,15 @@ fn with_message() -> Box<Node> {
         .iter()
         .find(|f| f[0] == RESP_CODE_CONTACT)
         .expect("the v-contact is listed");
-    let mut f = vec![CMD_SEND_TXT_MSG, 0, 0];
-    f.extend_from_slice(&1_700_000_000u32.to_le_bytes());
-    f.extend_from_slice(&v[1..7]);
-    f.extend_from_slice(b"get name");
-    n.send(App::Usb, &f);
-    n.t += 1000;
-    n.step();
+    for (i, command) in (0u32..).zip(commands) {
+        let mut f = vec![CMD_SEND_TXT_MSG, 0, 0];
+        f.extend_from_slice(&(1_700_000_000 + i).to_le_bytes());
+        f.extend_from_slice(&v[1..7]);
+        f.extend_from_slice(command.as_bytes());
+        n.send(App::Usb, &f);
+        n.t += 1000;
+        n.step();
+    }
     n.clear();
     n
 }
@@ -514,6 +524,145 @@ fn usb_gets_the_message_a_bluetooth_app_left_with_unconfirmed() {
     n.link.a.b.events.push_back(LinkEvent::Disconnected);
     assert_eq!(sync_next(&mut n, App::Usb), first, "sent again");
     assert_eq!(sync_next(&mut n, App::Usb), [RESP_CODE_NO_MORE_MESSAGES]);
+}
+
+/// The stored messages in `frames`.
+fn messages(frames: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    frames
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f[0],
+                RESP_CODE_CONTACT_MSG_RECV | RESP_CODE_CONTACT_MSG_RECV_V3
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_message_the_full_tcp_queue_cannot_take_is_kept_and_reaches_every_app_once() {
+    let mut n = with_message();
+    let filler = || Frame::from_slice(&[PUSH_CODE_MSG_WAITING]).expect("fits");
+    while n.tcp.tx.try_send(filler()).is_ok() {}
+    // The TCP app does not read. It asks twice, as an app does that waited in vain.
+    for _ in 0..2 {
+        n.send(App::Tcp, &[CMD_SYNC_NEXT_MESSAGE]);
+    }
+    assert!(messages(n.got(App::Tcp)).is_empty(), "no room for it");
+    // It reads again: the message is still there.
+    n.send(App::Tcp, &[CMD_SYNC_NEXT_MESSAGE]);
+    let tcp = messages(n.got(App::Tcp));
+    assert_eq!(tcp.len(), 1, "the message was lost");
+    // USB and Bluetooth got their one copy, with that answer.
+    assert_eq!(messages(n.got(App::Usb)), tcp);
+    assert_eq!(messages(n.got(App::Ble)), tcp);
+    for app in [App::Tcp, App::Ble, App::Usb] {
+        assert_eq!(sync_next(&mut n, app), [RESP_CODE_NO_MORE_MESSAGES]);
+    }
+}
+
+/// The socket task: takes the next frame for the TCP app. Asking for one also says that the frame
+/// before it is in the socket.
+fn socket_takes(n: &Node) -> Option<Vec<u8>> {
+    let mut cx = Context::from_waker(Waker::noop());
+    match pin!(n.tcp.next_tx()).poll(&mut cx) {
+        Poll::Ready(f) => Some(f.to_vec()),
+        Poll::Pending => None,
+    }
+}
+
+/// A TCP app that stopped reading asks again and again, its queue has room, and then the node
+/// closes the connection: no message is lost, wherever the unsent answer was.
+#[test]
+fn repeated_requests_of_a_stalled_tcp_client_lose_no_message() {
+    for in_the_tasks_hands in [false, true] {
+        let mut n = with_messages(&["get name", "ver"]);
+        n.send(App::Tcp, &[CMD_SYNC_NEXT_MESSAGE]);
+        if in_the_tasks_hands {
+            assert_eq!(messages(socket_takes(&n).into_iter().collect()).len(), 1);
+        }
+        for _ in 0..3 {
+            n.send(App::Tcp, &[CMD_SYNC_NEXT_MESSAGE]);
+        }
+        // Nothing more went to anyone, and the other apps are answered meanwhile.
+        let usb = messages(n.got(App::Usb));
+        assert_eq!(usb.len(), 1);
+        assert_eq!(messages(n.got(App::Ble)), usb);
+        for app in [App::Usb, App::Ble] {
+            n.send(app, &[CMD_GET_BATT_AND_STORAGE]);
+            assert!(codes(&n.got(app)).contains(&RESP_CODE_BATT_AND_STORAGE));
+        }
+        n.tcp.on_disconnect();
+        n.t += 10_000;
+        n.step();
+        n.tcp.on_connect();
+        assert_eq!(sync_next(&mut n, App::Tcp), usb[0], "the first was lost");
+        let second = messages(vec![sync_next(&mut n, App::Tcp)]);
+        assert_eq!(second.len(), 1, "the second was lost");
+        assert_ne!(second, usb);
+        assert_eq!(sync_next(&mut n, App::Tcp), [RESP_CODE_NO_MORE_MESSAGES]);
+    }
+}
+
+/// A TCP app that reads, but sends its requests without waiting for the answers, gets every answer
+/// in order; USB and Bluetooth get one copy of each message.
+#[test]
+fn quick_requests_over_a_healthy_tcp_link_are_all_answered_in_order() {
+    let mut n = with_messages(&["get name", "ver"]);
+    for command in [
+        CMD_SYNC_NEXT_MESSAGE,
+        CMD_SYNC_NEXT_MESSAGE,
+        CMD_GET_BATT_AND_STORAGE,
+        CMD_SYNC_NEXT_MESSAGE,
+    ] {
+        let f = Frame::from_slice(&[command]).expect("fits");
+        n.tcp.rx.try_send(f).expect("tcp rx room");
+    }
+    MESH.raise(MeshEvent::LINK_RX);
+    let mut tcp = Vec::new();
+    // Only this test takes the events: the mesh side runs when it is woken, as on the board.
+    while MESH.take().contains(MeshEvent::LINK_RX) {
+        n.step();
+        tcp.extend(core::iter::from_fn(|| socket_takes(&n)).filter(|f| f[0] < 0x80));
+    }
+    assert_eq!(
+        codes(&tcp),
+        [
+            RESP_CODE_CONTACT_MSG_RECV,
+            RESP_CODE_CONTACT_MSG_RECV,
+            RESP_CODE_BATT_AND_STORAGE,
+            RESP_CODE_NO_MORE_MESSAGES
+        ]
+    );
+    let sent = messages(tcp);
+    assert_ne!(sent[0], sent[1]);
+    assert_eq!(messages(n.got(App::Usb)), sent);
+    assert_eq!(messages(n.got(App::Ble)), sent);
+}
+
+#[test]
+fn a_message_for_a_busy_usb_or_bluetooth_app_waits_and_arrives_once() {
+    for app in [App::Usb, App::Ble] {
+        let mut n = with_message();
+        let leaf = |n: &mut Node, room| match app {
+            App::Usb => n.link.a.a.room = room,
+            _ => n.link.a.b.room = room,
+        };
+        leaf(&mut n, 0);
+        n.send(app, &[CMD_SYNC_NEXT_MESSAGE]);
+        assert!(n.got(app).is_empty());
+        // The app asks again before the first answer went out.
+        n.send(app, &[CMD_SYNC_NEXT_MESSAGE]);
+        leaf(&mut n, usize::MAX);
+        n.t += 20;
+        n.step();
+        let got = n.got(app);
+        assert_eq!(
+            got.last().map(Vec::as_slice),
+            Some(&[RESP_CODE_NO_MORE_MESSAGES][..])
+        );
+        assert_eq!(messages(got).len(), 1);
+    }
 }
 
 impl Node {

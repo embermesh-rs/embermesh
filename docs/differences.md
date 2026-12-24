@@ -773,6 +773,14 @@ battery alert, the low-battery power-off notice and the restart notice) works as
   contact. ZephCore refuses it. While there is room it is stored like any contact, as in
   ZephCore. A real contact named `v...` added to a full table is therefore dropped without an
   error.
+- **Low-battery alert on two cells.** The LilyGo T-Beam 1W reports two cells in series (6000 to
+  8400 mV), so there `set v.batteryalert` takes up to 10000 mV and the default is 7000 mV. A reading
+  below 4000 mV counts as no battery, and the alert can come again once the battery has risen 300 mV
+  above the threshold. ZephCore, which has no T-Beam 1W, has 5000, 3500, 2000 and 150 mV for every
+  board, as EmberMesh has on the others.
+- **Boards that cannot see a charger** (every ESP32-S3 but the T-Deck). The low-battery alert counts
+  them as running from the battery, as ZephCore does. The automatic power-off never acts on them;
+  ZephCore counts them as running from the battery there too.
 - **Long replies** are cut into 150-byte messages as in ZephCore, but a cut never splits a UTF-8
   character: it moves back to the character's first byte. A notice held while the clock is not
   set is cut to 127 bytes the same way (ZephCore cuts at a byte); today's notices are all ASCII.
@@ -1146,6 +1154,10 @@ What differs from ZephCore:
   again and does not delete it. ZephCore does so only when the last app has left.
   A USB or Bluetooth app that left and came back counts as the same app until its `CMD_APP_START`,
   which clears the pending confirmation, as in ZephCore.
+- **An app's edit of a room server contact keeps the read position.** The node remembers up to which
+  post it has read a room. When the app saves a contact (a new name, favourite, path), ZephCore sets
+  that back to 0, and at the next login the room sends the posts it still holds again. EmberMesh
+  keeps it, as MeshCore does. A contact that is removed and added again starts from 0.
 - **A push no app can take waits.** ZephCore drops a push for every app whose link is full. EmberMesh
   sends it to every app with room, and waits only while no connected app has room, so a lone app
   loses no push. An app that is short of room while another takes the push misses it, as in
@@ -1210,6 +1222,12 @@ What differs from ZephCore:
   `erase` replies `Err - not available over WiFi`: a reset brings back the default Bluetooth PIN and
   erases the bonds. A TCP `CMD_APP_START` also leaves the shared signing state and a held
   v-contact confirmation alone.
+- **No power-off and no flashing mode over TCP.** The app CLI's `start dfu`, `poweroff` and `shutdown`
+  reply `Err - not available over WiFi, use USB or Bluetooth`, in a message to the v-contact too. After
+  them the node stays off, or in its ROM loader, until someone goes to it, and the TCP port has no
+  password. ZephCore runs them. `reboot` and `start ota` still work over TCP, because the node comes
+  back by itself. USB, Bluetooth, the device's own screen and button, and a remote contact with the
+  remote-CLI permission are not affected.
 - **No remote powers granted over TCP.** A contact added or updated over TCP never gets the
   remote-CLI permission (an existing contact keeps its stored one), and the app CLI's
   `set find.allow` replies `Err - not available over WiFi`.
@@ -1217,7 +1235,12 @@ What differs from ZephCore:
   remote contact with the remote-CLI permission may run (upstream allows it); it gets
   `Unknown command`. This holds on every companion with WiFi.
 - **A slow TCP client does not hold up Bluetooth and USB.** Replies that find the TCP queue full
-  are dropped for TCP only (the contact dump waits for room instead, so none of it is lost). A
+  are dropped for TCP only (the contact dump waits for room instead, so none of it is lost). A stored
+  message whose reply would be dropped is not sent to anyone and stays stored: the client gets it
+  when it asks again, and the other apps get their one copy then. A request for the next message
+  confirms the last one, so it waits, with everything the client sent after it, while the last one is
+  not yet in the TCP socket. ZephCore confirms it at once, and the message is lost if the connection
+  then ends. A
   queue that stays full, or a send that is stuck, for 10 seconds closes the client. ZephCore
   closes it after 2 seconds, which a few lost WiFi packets can reach.
 - **One client at a time, with a keep-alive.** As in ZephCore, a second client is refused while one
