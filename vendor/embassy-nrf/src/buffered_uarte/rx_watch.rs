@@ -1,13 +1,15 @@
 //! Decides when a receive transfer needs a software STOP (EmberMesh patch 4, PATCHES.md).
 //!
-//! The nRF54L frame timeout counter may miss a byte that is already being received when RX is
+//! The nRF54L frame timeout counter misses a byte that is already being received when RX is
 //! started by software after a transfer that ended by MAXCNT (no STOP). If that is the last byte
 //! of a burst, the transfer never ends, and the byte stays undelivered until the next one.
 //!
 //! The interrupt handler marks such a transfer as watched. The reader, when it has nothing to
 //! return, then looks at RXDRDY after two windows, each longer than the frame timeout and one
 //! byte. A byte in the first window and none in the second, with the transfer still running, is
-//! the missed timeout. Any later byte starts the counter normally.
+//! the missed timeout, or one whose STOP is still running (a second STOP then showed no effect).
+//! Any later byte starts the counter normally. An empty transfer is never stopped: a STOP takes
+//! about 0.5 ms, and bytes that arrive in that time can be lost.
 //!
 //! No hardware access here, so that the logic can be tested on a host.
 
@@ -56,7 +58,7 @@ pub(crate) enum Step {
     Wait(u64),
     /// Clear RXDRDY and look again at this time.
     ClearAndWait(u64),
-    /// Stop the transfer: it holds at least one byte and will not end by itself.
+    /// Stop the transfer: it holds at least one byte and has not ended by itself.
     Stop,
 }
 

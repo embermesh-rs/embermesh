@@ -4,16 +4,17 @@
 //!
 //! The watch logic (`rx_watch.rs`) and the ring buffer are the real code. The receive half of the
 //! interrupt handler and `fill_buf` are transcribed, because the driver builds for a chip only:
-//! keep [`Sim::interrupt`] and [`Sim::poll_reader`] in step with it. The UARTE is a model, and its
-//! frame timeout anomaly follows the description in Zephyr's `uart_nrfx_uarte.c`; whether the chip
-//! behaves like this has to be shown on a board.
+//! keep [`Sim::interrupt`] and [`Sim::poll_reader`] in step with it. The UARTE is a model. Its
+//! frame timeout anomaly follows the description in Zephyr's `uart_nrfx_uarte.c` and was confirmed
+//! on an nRF54L15, as were two more points: START resets a frame timeout that is already counting,
+//! and a transfer that a STOP ends empty reports an RX.AMOUNT of 0.
 //!
 //! Not modelled:
-//! - The time a STOP takes: DMA.RX.END follows it at once.
+//! - The time a STOP takes: DMA.RX.END follows it at once here, and after about 440 to 530 us on the
+//!   chip. Bytes that arrive in that time can be lost or changed there, which no test here shows,
+//!   and the watch can then stop a transfer that a frame timeout is already stopping.
 //! - The order of the waker registration and the look at the ring in `fill_buf`: the reader's poll
 //!   is one step, which the interrupt handler never splits.
-//! - A stale RX.AMOUNT: a transfer that a STOP ends empty is assumed to report 0. For FLUSHRX with
-//!   an empty FIFO, Zephyr documents that the register keeps its old value.
 //!
 //! One tick is one bit time. A byte takes ten.
 
@@ -42,7 +43,8 @@ struct Setup {
     latency: u64,
     /// Ticks from there to the handler's START.
     clear_to_start: u64,
-    /// A frame timeout already counting goes on across a START (else START resets it).
+    /// A frame timeout already counting goes on across a START. Not so on the nRF54L15, where START
+    /// resets it; `true` only shows what depends on that.
     counter_survives_start: bool,
     /// The reader is also polled this often, as when a select loop drops and recreates its future.
     repoll: Option<u64>,
@@ -421,8 +423,24 @@ fn bursts_around_half_the_ring_arrive() {
     }
 }
 
-/// If a counter started before START goes on, a handler up to two bytes late holds nothing back
-/// either. Later than that, the frame timeout may expire before START.
+/// The remaining hole on the nRF54L15: with a handler more than one byte late, a single last byte
+/// completes before RXDRDY is cleared, and waits for the next byte.
+#[test]
+fn a_last_byte_before_a_late_clear_is_held() {
+    for latency in BYTE + 1..=2 * BYTE {
+        let setup = Setup { latency, ..FIXED };
+        let mut sim = Sim::new(setup, RING - 14);
+        sim.send(15, 50);
+        sim.settle(100_000);
+        assert_eq!(sim.received.len(), 14, "latency {latency}");
+        sim.send(1, 50);
+        sim.settle(SETTLE);
+        sim.assert_all_received(format_args!("latency {latency}, one more byte"));
+    }
+}
+
+/// On a chip where a counter started before START goes on, a handler up to two bytes late would
+/// hold nothing back. Later than that, the frame timeout may expire before START.
 #[test]
 fn a_late_interrupt_is_covered_if_the_counter_survives_start() {
     for latency in 1..2 * BYTE {
@@ -463,8 +481,10 @@ fn a_byte_between_the_clear_and_start_is_seen() {
     }
 }
 
-/// After a STOP the next transfer is not watched. A single byte that completes between that STOP
-/// and START is then held until the next byte if START resets the frame timeout, and only then.
+/// After a STOP the next transfer is not watched. In this model, a single byte that completes
+/// between that STOP and START is then held until the next byte, because START resets the frame
+/// timeout. On the chip, where the STOP takes much longer, such bytes were lost or changed; none was
+/// seen held.
 #[test]
 fn a_byte_between_a_stop_and_start_depends_on_the_counter() {
     for counter_survives_start in [false, true] {

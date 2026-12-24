@@ -84,13 +84,13 @@ embassy-nrf 0.11.0 (crates.io), nRF54L15 (v2.rs); v1.rs by reading only.
 
 Title: embassy-nrf (nRF54L): BufferedUarte can hold back the last byte of a burst after a full DMA transfer
 
-STATUS: NOT CONFIRMED ON A CHIP. Do not send before the register-level test.
+STATUS: confirmed on an nRF54L15. Draft, not sent.
 
 Summary
 -------
 src/buffered_uarte/v2.rs starts the next RX transfer by software in the interrupt handler, after
 DMA.RX.END. If the last transfer ended by MAXCNT, without a STOP, and a byte is being received at
-that START, the RXDRDY of the byte may not start the FRAMETIMEOUT counter. If it is the last byte
+that START, the RXDRDY of the byte does not start the FRAMETIMEOUT counter. If it is the last byte
 of a burst, there is no frame timeout, no STOP and no END, and the byte is delivered only when
 another one arrives.
 
@@ -99,24 +99,44 @@ drivers/serial/uart_nrfx_uarte.c).
 
 Reproduction
 ------------
-With a 1024-byte RX ring at 115200 baud, send back-to-back lines so that the last byte of one is
-the first byte after the end of the ring. That line stays incomplete until one more byte is sent.
-Lines that end at any other position we tried arrive. The pattern was seen on an nRF54L15; the
-cause is inferred from it and from Zephyr's description, not read from the registers.
+With a 1024-byte RX ring at 115200 baud, send bytes back to back so that exactly one follows a
+full DMA transfer: the last byte of a line is the first after the end of the ring, or a burst is
+513 bytes long. The last byte stays undelivered until one more is sent.
+
+    last byte 1 after the end of the ring                           12 of 12 held
+    last byte 0, 2, 3, 4, 5, 7, 10 or 14 after it                   0 of 12 each
+    burst of 513 bytes                                              10 of 10 held
+    burst of 511, 512, 514 or 515 bytes                             0 of 10 each
+
+While the byte is held: EVENTS_RXDRDY = 1, EVENTS_FRAMETIMEOUT = 0, EVENTS_DMA.RX.END = 0. If the
+line is paused before the last byte, so that no byte is being received at START, it arrives.
+
+Two more observations on the same chip:
+- START resets a frame timeout that is already counting. After a burst that ends exactly with a
+  full transfer, the new transfer saw no frame timeout (100 of 100).
+- STOP takes about 440 to 530 us until END. Bytes that arrive in that time can be lost or changed,
+  without an OVERRUN error. This is separate from the fault above, and the fix below does not
+  change it. Pauses chosen to hit that time damaged 214 of 304 lines with the unchanged driver
+  and 213 of 304 with the fix.
 
 Proposed fix (what EmberMesh carries, see PATCHES.md)
 -----------------------------------------------------
 Mark a transfer that follows an end by MAXCNT. While the reader waits on an empty ring and the
 transfer is marked, look at RXDRDY after two windows, each longer than the frame timeout and one
 byte. A byte in the first and none in the second, with the transfer still running: trigger
-DMA.RX.STOP. The fix has been tested against a model on the host only.
+DMA.RX.STOP. With it, on the same chip: 0 of 20 held at each of the nine positions above, 0 of 10
+at each of the five lengths, and 4 MB of continuous input without a CRC error.
+
+What is left: a last byte that completes before the interrupt handler runs (more than one byte
+late) can still be held. Zephyr covers that by stopping a transfer that may be empty; we do not,
+because of the bytes a STOP can cost.
 
 Trade-off to decide upstream
 ----------------------------
 The fix needs a timer, so it depends on the feature `time`. Starting the next transfer in
 hardware (the END to START short, with the next buffer set up in advance) may avoid the fault
 without a timer, since Zephyr applies its workaround only to the software start, but it is a
-larger change to the driver.
+larger change to the driver. We have not tried it.
 
 Environment
 -----------

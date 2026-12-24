@@ -684,7 +684,8 @@ impl<'d, U: UarteInstance> BufferedUarteRx<'d, U> {
                     Some(Instant::from_ticks(at))
                 }
                 rx_watch::Step::Stop => {
-                    // As the frame timeout does: DMA.RX.END follows, with the right amount.
+                    // As the frame timeout does: DMA.RX.END follows about 0.5 ms later, with the
+                    // right amount.
                     r.tasks_dma().rx().stop().write_value(1);
                     None
                 }
