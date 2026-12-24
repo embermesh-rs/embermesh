@@ -40,11 +40,13 @@ change() { jq "$@" "$releases" > "$releases.new"; mv "$releases.new" "$releases"
 record() { printf '%q ' "$@" >> "$GH_DIR/calls"; echo >> "$GH_DIR/calls"; }
 if [ "$1" = api ]; then
   all=("$@")
-  method=GET
+  method=GET want="" page=1 per_page=30
   while [ "$#" -gt 0 ]; do
     case "$1" in
       repos/*) path="${1%%\\?*}" ;;
-      head_sha=*) sha="${1#head_sha=}" ;;
+      head_sha=*) want="${1#head_sha=}" ;;
+      per_page=*) per_page="${1#per_page=}" ;;
+      page=*) page="${1#page=}" ;;
       --method) method="$2" ;;
       --jq) filter="$2" ;;
     esac
@@ -53,8 +55,15 @@ if [ "$1" = api ]; then
   case "$method $path" in
     "GET "*/runs)
       workflow="${path%/runs}"
-      runs="$GH_DIR/${workflow##*/}-$sha.json"
-      if [ -f "$runs" ]; then jq -r "$filter" "$runs"; else jq -rn "{workflow_runs: []} | $filter"; fi ;;
+      workflow="${workflow##*/}"
+      echo "$workflow" >> "$GH_DIR/listed"
+      shopt -s nullglob
+      for runs in "$GH_DIR/$workflow"-*.json; do
+        sha="${runs##*-}"
+        [[ "${want:-${sha%.json}}" == "${sha%.json}" ]] || continue
+        jq --arg sha "${sha%.json}" '.workflow_runs[] + {head_sha: $sha}' "$runs"
+      done | jq -s "{workflow_runs: (sort_by(-.run_number) | .[($page - 1) * $per_page:$page * $per_page])}" |
+        jq -r "$filter" ;;
     "GET "*/releases) jq -r "$filter" "$releases" ;;
     "GET "*/assets)
       id="${path%/assets}"
@@ -374,6 +383,24 @@ class CiGreen(Runs):
         self.commit("docs: move")
         self.refused(self.check(), "has no run")
 
+    def listed(self):
+        """The calls that listed runs."""
+        with open(os.path.join(self.gh_dir, "listed"), encoding="utf-8") as f:
+            return f.read().split()
+
+    def test_any_number_of_documentation_commits_may_come_after_the_run(self):
+        self.both(self.code, ("push", "completed", "success"))
+        for n in range(60):
+            self.commit("docs: page", docs__page=str(n))
+        self.assertIn(self.code, self.ok(self.check()))
+        self.assertEqual(self.listed(), ["ci.yml", "firmware.yml"])
+
+    def test_a_run_beyond_the_first_page_is_found(self):
+        self.both(self.code, ("push", "completed", "success"))
+        self.both("0" * 40, *[("push", "completed", "success")] * 101)
+        self.assertIn(self.code, self.ok(self.check()))
+        self.assertEqual(self.listed(), ["ci.yml"] * 2 + ["firmware.yml"] * 2)
+
     def test_it_can_check_another_commit_than_head(self):
         self.both(self.code, ("push", "completed", "success"))
         head = self.commit("feat: more", src__b="1")
@@ -682,20 +709,26 @@ class Notes(Case):
         # No final was published: the summary stands alone.
         self.releases(("v1.19.0.3-rc.1", False, bot))
         self.assertNotIn("### Changes", self.ok(self.notes("v1.19.0.3")))
-        # GitHub cannot be asked: the tag below, with a warning, in the Release workflow too.
+        # GitHub cannot be asked: on a developer's machine the tag below, with a warning.
         os.remove(os.path.join(self.gh_dir, "releases.json"))
-        for env in ({}, {"GITHUB_ACTIONS": "true", "GH_TOKEN": "x"}):
-            r = self.script("release-notes.sh", "v1.19.0.3", self.boards, LIBRARY, **env)
-            self.assertIn("Since v1.19.0.2 (", self.ok(r))
-            self.assertIn("::warning::cannot read the releases", r.stderr)
-            self.assertIn("count from the tag before it (v1.19.0.2), published or not", r.stderr)
+        r = self.notes("v1.19.0.3")
+        self.assertIn("Since v1.19.0.2 (", self.ok(r))
+        self.assertIn("::warning::cannot read the releases", r.stderr)
+        self.assertIn("count from the tag before it (v1.19.0.2), published or not", r.stderr)
+        # In GitHub Actions a final stops, with a token or without.
+        for env in ({"GH_TOKEN": "x"}, {}):
+            r = self.script("release-notes.sh", "v1.19.0.3", self.boards, LIBRARY, GITHUB_ACTIONS="true", **env)
+            self.refused(r, "run this job again")
+            self.assertEqual(r.stdout, "")
 
     def test_a_final_without_a_summary_is_refused(self):
         self.git("tag", FINAL)
         r = self.notes(FINAL)
         self.refused(r, f"docs/releases/{FINAL}.md is missing")
         self.assertEqual(r.stdout, "")
-        for i, empty in enumerate(("", "# Title\n\n", "# Title\n\n<!-- to do -->\n## Part\n")):
+        for i, empty in enumerate(("", "# Title\n\n", "# Title\n\n<!-- to do -->\n## Part\n",
+                                   "# Title\n\n<!--\nto do\n-->\n## Part\n<!-- a\nb --> <!-- c -->\n",
+                                   "# Title\n<!--\nnever closed\n")):
             self.commit("docs: x", **{f"docs__releases__v1.19.0.{i + 2}.md": empty})
             self.git("tag", f"v1.19.0.{i + 2}")
             self.refused(self.notes(f"v1.19.0.{i + 2}"), "has no text")

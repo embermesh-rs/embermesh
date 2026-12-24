@@ -759,7 +759,7 @@ that an earlier run saved. The jobs:
 
 | Job | Environment | What it does |
 |---|---|---|
-| `check` | none | Checks the tag against `embermesh/src/version.rs`, and looks up the `ember-meshcore` commit that every other job builds with. For a final release, it also checks that the summary `docs/releases/<tag>.md` is there, and that the tag is on a commit of `dev` that passed CI. |
+| `check` | none | Checks the tag against `embermesh/src/version.rs`, and looks up the `ember-meshcore` commit that every other job builds with. For a final release, it also checks that the summary `docs/releases/<tag>.md` is there, and which commit CI tested. The Prerelease workflow tags a separate commit. Its parent must be on `dev` and have passed CI and Firmware, or an earlier commit that differs only in documentation must have. |
 | `signer` | none | Builds `xtask`, which the signing jobs run. |
 | `scripts` | none | Uploads the release scripts, `.github/otafix.lock` and `.github/gdfu.lock` for the signing jobs and `publish`. |
 | `build` | none | Builds the nRF images and the maint and wipe tools. |
