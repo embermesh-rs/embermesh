@@ -50,7 +50,8 @@ struct Fake {
     device_errors_after_cal: u16,
     rssi_raw: u8,
     busy_stuck: bool,
-    /// BUSY level: high while the chip sleeps. Cleared by a bare NSS edge or by waiting.
+    /// BUSY level: high while the chip sleeps. Cleared by a bare NSS edge, and by waiting unless
+    /// the chip sleeps in its cycle, for longer than any wait here.
     busy_high: bool,
     /// The next SPI transaction finds the chip asleep: its NSS edge aborts duty cycle (status
     /// STBY_RC) and BUSY rises for the wake.
@@ -170,7 +171,7 @@ impl Fake {
         if w == [SET_STANDBY, STANDBY_RC] {
             self.busy_high = false;
         }
-        if w == [GET_STATUS, 0x00] {
+        if w == [GET_STATUS, 0x00] && self.busy_high {
             // Bare NSS edge: wakes a sleeping chip into STBY_RC.
             self.busy_high = false;
             self.status = 0x22;
@@ -253,6 +254,7 @@ impl SpiDevice for Spi {
         if core::mem::take(&mut f.sleep_race) {
             f.status = 0x22;
             f.busy_high = true;
+            f.dc_running = false;
         }
         let mut w = Vec::new();
         for op in ops.iter_mut() {
@@ -306,7 +308,11 @@ impl Wait for Busy {
     }
     async fn wait_for_low(&mut self) -> Result<(), Infallible> {
         let stalled = core::mem::take(&mut self.0.borrow_mut().stall_next);
-        if stalled || self.0.borrow().busy_stuck {
+        let forever = {
+            let f = self.0.borrow();
+            stalled || f.busy_stuck || (f.busy_high && f.dc_running)
+        };
+        if forever {
             pending().await
         } else {
             // The chip finishes waking while we wait.
@@ -2038,6 +2044,23 @@ fn read_wake_resumes_the_cycle_right_after_the_read() {
     assert_eq!(f.borrow().opcodes(), [GET_STATUS]);
 }
 
+/// BUSY high for longer than a command takes is no proof of sleep: a chip that turns out to be in RX
+/// may be receiving.
+#[test]
+fn a_read_never_restarts_the_cycle_of_a_chip_in_rx() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID;
+    for _ in 0..2 {
+        f.borrow_mut().stall_next = true;
+        assert_eq!(block_on(d.check()), Ok(ChipHealth::Good));
+    }
+    let fk = f.borrow();
+    assert!(!fk.stall_next && fk.opcodes().contains(&GET_STATUS));
+    assert!(!fk.opcodes().contains(&SET_RX_DUTY_CYCLE));
+    assert_eq!(fk.irq, IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID);
+}
+
 #[test]
 fn take_irq_while_sleeping_is_empty_without_spi() {
     let f = Fake::sx1262();
@@ -2849,12 +2872,18 @@ fn check_passes_a_sound_chip_in_every_mode_and_writes_nothing() {
     block_on(d.start_rx_continuous()).unwrap();
     f.borrow_mut().log.clear();
     assert_eq!(block_on(d.check()), Ok(ChipHealth::Good), "continuous RX");
-    assert_eq!(f.borrow().log, [[READ_REGISTER, 0x08, 0xE7, 0x00]]);
+    assert_eq!(
+        f.borrow().log,
+        [
+            std::vec![READ_REGISTER, 0x08, 0xE7, 0x00],
+            std::vec![GET_PACKET_TYPE]
+        ]
+    );
     // Awake in a duty cycle: read, and left alone.
     let f = Fake::sx1262();
     let mut d = cycling(&f);
     assert_eq!(block_on(d.check()), Ok(ChipHealth::Good), "duty cycle");
-    assert_eq!(f.borrow().opcodes(), [READ_REGISTER]);
+    assert_eq!(f.borrow().opcodes(), [READ_REGISTER, GET_PACKET_TYPE]);
 }
 
 #[test]
@@ -2874,8 +2903,11 @@ fn check_sees_a_silent_bus_and_a_reset_chip() {
     // Put back into RX by the service, but without its settings.
     block_on(d.start_rx_continuous()).unwrap();
     assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
-    // An SX1261 keeps OCP at the reset value; it shows by not being in RX.
+    // A transmit that failed halfway has written OCP again, and an SX1261 keeps it at the reset
+    // value: the packet type shows it.
     f.borrow_mut().regs.insert(REG_OCP, OCP_SX1262);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+    f.borrow_mut().packet_type = PACKET_TYPE_LORA;
     assert_eq!(block_on(d.check()), Ok(ChipHealth::Good));
     f.borrow_mut().status = 0x22;
     assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));

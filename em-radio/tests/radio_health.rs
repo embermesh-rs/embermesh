@@ -85,6 +85,8 @@ struct Chip {
     transactions: u32,
     /// The read of a register or the packet type after this many more comes with a status byte no chip sends.
     bad_status: Option<u32>,
+    /// The chip works on the last command: BUSY is high until somebody waits for it.
+    working: bool,
     /// Duty cycle: when it began, and its RX and sleep times in us.
     cycle: Option<(u64, u64, u64)>,
     /// A header was received in this RX, which holds a duty-cycled chip awake for the payload.
@@ -163,6 +165,10 @@ impl Chip {
             self.set.insert(SET_SLEEP, vec![]);
         }
         t % (rx + sleep) >= rx
+    }
+
+    fn busy(&mut self) -> bool {
+        self.asleep() || self.working
     }
 
     /// A frame's header arrives, if the chip receives.
@@ -396,6 +402,7 @@ impl SpiDevice for Spi {
         if !c.deaf {
             c.command(&w);
         }
+        c.working = true;
         Ok(())
     }
 }
@@ -416,10 +423,10 @@ impl ErrorType for Reset {
 }
 impl InputPin for Busy {
     fn is_high(&mut self) -> Result<bool, Infallible> {
-        Ok(self.0.borrow_mut().asleep())
+        Ok(self.0.borrow_mut().busy())
     }
     fn is_low(&mut self) -> Result<bool, Infallible> {
-        Ok(!self.0.borrow_mut().asleep())
+        Ok(!self.0.borrow_mut().busy())
     }
 }
 macro_rules! no_edges {
@@ -441,7 +448,9 @@ impl Wait for Busy {
     }
     async fn wait_for_low(&mut self) -> Result<(), Infallible> {
         core::future::poll_fn(|_| {
-            if self.0.borrow_mut().asleep() {
+            let mut c = self.0.borrow_mut();
+            c.working = false;
+            if c.busy() {
                 core::task::Poll::Pending
             } else {
                 core::task::Poll::Ready(Ok(()))
@@ -729,10 +738,7 @@ fn transmit_steps(duty_cycle: bool, secs: u32, lbt: bool, busy: bool) -> (u32, u
         live(&mut port, secs, |_| false).await;
         let before = chip.borrow().transactions;
         chip.borrow_mut().busy = busy;
-        start(&mut port, lbt);
-        for _ in 0..50 {
-            yield_now().await;
-        }
+        send(&mut port, lbt, 50).await;
         let c = chip.borrow();
         let transmits = u32::from(!busy);
         let seen = (c.transmits, c.foreign, c.lbt_cads);

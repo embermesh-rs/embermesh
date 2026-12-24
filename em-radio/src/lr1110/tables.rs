@@ -255,6 +255,12 @@ pub fn runs_from_flash(stat2: u8) -> bool {
     stat2 & 0x01 != 0
 }
 
+/// Whether a stat2 byte names a reset as the last start of the chip (bits 7:4). A wake from sleep
+/// is none.
+pub fn was_reset(stat2: u8) -> bool {
+    (RESET_ANALOG..=RESET_WATCHDOG).contains(&(stat2 >> 4))
+}
+
 /// An RSSI byte (GetRssiInst, GetPacketStatus): minus half the value, dBm.
 pub fn rssi_dbm(raw: u8) -> i16 {
     -i16::from(raw >> 1)

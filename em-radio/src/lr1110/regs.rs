@@ -3,6 +3,9 @@
 //! `lr11xx_radio.c`, `lr11xx_regmem.c` and their `_types.h`).
 
 // System.
+/// Sent as a command it clears the cause of the last reset, which a bare status read does not
+/// (`lr11xx_system_clear_reset_status_info`).
+pub const GET_STATUS: u16 = 0x0100;
 pub const GET_VERSION: u16 = 0x0101;
 pub const WRITE_BUFFER8: u16 = 0x0109;
 pub const READ_BUFFER8: u16 = 0x010A;
@@ -82,6 +85,12 @@ pub const CMD_STATUS_DATA: u8 = 3;
 pub const CHIP_MODE_STBY_RC: u8 = 1;
 pub const CHIP_MODE_RX: u8 = 4;
 pub const CHIP_MODE_TX: u8 = 5;
+
+// Causes of the last reset (stat2 bits 7:4, `lr11xx_system_reset_status_t`): power-on or brown-out,
+// NRESET, system, watchdog. The others are 0, cleared, and the wake-ups from sleep: 5 by NSS, 6 by
+// the RTC.
+pub const RESET_ANALOG: u8 = 1;
+pub const RESET_WATCHDOG: u8 = 4;
 
 // IRQ bits (`lr11xx_system_irq_mask_t`).
 pub const IRQ_TX_DONE: u32 = 1 << 2;

@@ -39,6 +39,10 @@ pub use tables::{
 /// [`Error::BusyTimeout`] and is not retried.
 pub const BUSY_TIMEOUT_MS: u32 = 100;
 
+/// BUSY high for longer than this means that a duty-cycled chip sleeps. After a command it is high
+/// too, but only while the chip works on it.
+const BUSY_SETTLE_MS: u32 = 1;
+
 /// NRESET low time; the datasheet minimum is 100 µs.
 const RESET_PULSE_US: u32 = 1000;
 
@@ -387,14 +391,18 @@ where
     // --- bus primitives --------------------------------------------------
 
     async fn wait_busy(&mut self) -> Res<(), SPI::Error> {
-        match select(
-            self.busy.wait_for_low(),
-            self.delay.delay_ms(BUSY_TIMEOUT_MS),
-        )
-        .await
-        {
-            Either::First(r) => r.map_err(|_| Error::Pin),
-            Either::Second(()) => Err(Error::BusyTimeout),
+        if self.busy_falls(BUSY_TIMEOUT_MS).await? {
+            Ok(())
+        } else {
+            Err(Error::BusyTimeout)
+        }
+    }
+
+    /// Whether BUSY is low, or falls within `ms`.
+    async fn busy_falls(&mut self, ms: u32) -> Res<bool, SPI::Error> {
+        match select(self.busy.wait_for_low(), self.delay.delay_ms(ms)).await {
+            Either::First(r) => r.map(|()| true).map_err(|_| Error::Pin),
+            Either::Second(()) => Ok(false),
         }
     }
 
@@ -612,9 +620,10 @@ where
 
     // --- duty cycle ------------------------------------------------------
 
-    /// Whether the chip is in its duty-cycle sleep phase (BUSY high).
-    fn busy_high(&mut self) -> Res<bool, SPI::Error> {
-        self.busy.is_high().map_err(|_| Error::Pin)
+    /// Whether the chip is in its duty-cycle sleep phase: BUSY high, and not just because of the
+    /// command before.
+    async fn asleep(&mut self) -> Res<bool, SPI::Error> {
+        Ok(!self.busy_falls(BUSY_SETTLE_MS).await?)
     }
 
     /// Entry-point wake for duty-cycle mode.
@@ -625,10 +634,11 @@ where
     /// stall to the next RX window, and SetSleep/Calibrate are only valid from standby). BUSY is
     /// then awaited, the mode is Standby and duty cycle is no longer tracked.
     ///
-    /// Not `leave` (reads and register writes): a sleeping chip (BUSY high) is woken with a bare
-    /// NSS edge (raw GetStatus) and BUSY awaited, but duty cycle stays tracked: the chip is now
-    /// in STBY_RC, and the next duty-cycle read sees that status and restarts the cycle. An
-    /// awake chip is left alone.
+    /// Not `leave` (reads and register writes): a sleeping chip is woken with a bare NSS edge (raw
+    /// GetStatus) and BUSY awaited, but duty cycle stays tracked: the chip is now in STBY_RC, and
+    /// [`dc_resume`](Self::dc_resume) restarts the cycle. An awake chip is left alone. True only for
+    /// a chip that is in STBY_RC: in any other state it was awake after all, perhaps with a frame
+    /// that a restart of the cycle would cut off.
     async fn dc_wake(&mut self, leave: bool) -> Res<bool, SPI::Error> {
         if self.dc_args.is_none() {
             return Ok(false);
@@ -642,14 +652,16 @@ where
             // A chip that was already waking itself may have dropped the raw one.
             self.standby_rc().await?;
             self.dc_args = None;
-        } else if self.busy_high()? {
+        } else if self.asleep().await? {
             self.spi
                 .transaction(&mut [Operation::Write(&[GET_STATUS, 0x00])])
                 .await
                 .map_err(Error::Spi)?;
-            self.wait_busy().await?;
-            self.mode = Mode::Standby;
-            return Ok(true);
+            let status = self.get_status().await?;
+            if tables::status_chip_mode(status) == MODE_STBY_RC {
+                self.mode = Mode::Standby;
+                return Ok(true);
+            }
         }
         Ok(false)
     }
@@ -663,8 +675,7 @@ where
         }
     }
 
-    /// GetIrqStatus with the status byte, without waiting for BUSY first: `None` when BUSY is
-    /// high (the chip sleeps; a sleeping chip cannot be mid-packet, and talking to it would wake
+    /// GetIrqStatus with the status byte: `None` when BUSY stays high (the chip sleeps; a sleeping chip cannot be mid-packet, and talking to it would wake
     /// it). A chip that was waking answers garbage (0xFF, 0x00): the status must be RX or
     /// STBY_RC and not a command error, else BUSY is awaited and the read repeated once; a
     /// second bad answer is `None`. FS is accepted too, but only with a terminal IRQ (RX_DONE,
@@ -672,7 +683,7 @@ where
     /// duty-cycled chip sits after a packet or a timeout (status 0xC4 with RX_DONE).
     async fn dc_irq_read(&mut self) -> Res<Option<(u8, u16)>, SPI::Error> {
         for attempt in 0..2 {
-            if self.busy_high()? {
+            if self.asleep().await? {
                 return Ok(None);
             }
             let mut b = [0u8; 3];
@@ -1595,9 +1606,10 @@ where
         self.set_rx_boosted_gain(on).await
     }
 
-    /// One register read: the status byte must name a chip mode, and OCP must hold what `init`
-    /// wrote. A cold reset puts OCP back to 60 mA (0x18, ZephCore
-    /// `sx126x_hal_configure_tx_params`), which on the SX1262 and SX1268 is not our 0x38. In
+    /// Two reads: the status byte must name a chip mode, OCP must hold what `init` wrote, and the
+    /// packet type must be LoRa. A cold reset puts OCP back to 60 mA (0x18, ZephCore
+    /// `sx126x_hal_configure_tx_params`), which on the SX1262 and SX1268 is not our 0x38. A transmit
+    /// that fails halfway may have written OCP again since; the packet type stays GFSK then. In
     /// continuous RX the chip must also report RX: a reset chip sits in STBY_RC. A sleeping chip
     /// is woken and put back into its cycle, as by any other read.
     async fn check(&mut self) -> Result<ChipHealth, Self::Error> {
@@ -1605,6 +1617,7 @@ where
         let woke = self.dc_wake(false).await?;
         let mut ocp = [0u8; 1];
         let status = self.read_registers_unchecked(REG_OCP, &mut ocp).await?;
+        let lora = self.verify_packet_type().await;
         self.dc_resume(woke).await?;
         let mode = tables::status_chip_mode(status);
         // The driver uses STBY_XOSC only within a transmit; a bus stuck at the OCP value reads as it.
@@ -1613,13 +1626,16 @@ where
         } else {
             mode != MODE_STBY_XOSC
         };
-        Ok(if !tables::is_valid_chip_mode(mode) {
-            ChipHealth::NoAnswer
-        } else if expected && ocp[0] == tables::pa_setting(info.kind, 0).ocp {
-            ChipHealth::Good
-        } else {
-            ChipHealth::Reset
-        })
+        if !tables::is_valid_chip_mode(mode) {
+            return Ok(ChipHealth::NoAnswer);
+        }
+        if !expected || ocp[0] != tables::pa_setting(info.kind, 0).ocp {
+            return Ok(ChipHealth::Reset);
+        }
+        match lora {
+            Err(Error::SettingsLost(_)) => Ok(ChipHealth::Reset),
+            r => r.map(|()| ChipHealth::Good),
+        }
     }
 
     fn fem_rx_gain_supported(&self) -> bool {

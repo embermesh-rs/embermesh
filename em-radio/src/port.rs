@@ -256,6 +256,8 @@ pub enum RadioFault {
     RxStart,
     /// The chip kept failing to take its settings.
     Settings,
+    /// Transmits failed in a row, although the chip looked sound.
+    Transmit,
 }
 
 impl RadioFault {
@@ -269,6 +271,7 @@ impl RadioFault {
             Self::Cad => "cad",
             Self::RxStart => "rx start",
             Self::Settings => "settings",
+            Self::Transmit => "tx",
         }
     }
 
@@ -280,6 +283,7 @@ impl RadioFault {
             4 => Self::Cad,
             5 => Self::RxStart,
             6 => Self::Settings,
+            7 => Self::Transmit,
             _ => Self::None,
         }
     }

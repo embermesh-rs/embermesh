@@ -194,6 +194,8 @@ pub enum Error<S> {
     BusFault,
     /// SetRx was issued twice and the chip still reports it is not in RX.
     NotReceiving,
+    /// The chip was reset since [`init`](LoRaChip::init): its settings are gone.
+    SettingsLost,
     /// A read command's answer was not CMD_DATA (stat1 of the answer): the
     /// window carried the status stream, not the data. Never decoded.
     BadResponse {
@@ -479,6 +481,17 @@ where
         Ok(Status { stat2: b[1], irq })
     }
 
+    /// An error if the chip was reset since `init`. For right before it goes on air or listens to
+    /// the channel. One bad answer can be a glitch: it is asked again.
+    async fn verify_not_reset(&mut self) -> Res<(), SPI::Error> {
+        for _ in 0..2 {
+            if !tables::was_reset(self.get_status().await?.stat2) {
+                return Ok(());
+            }
+        }
+        Err(Error::SettingsLost)
+    }
+
     async fn get_errors(&mut self) -> Res<u16, SPI::Error> {
         let mut b = [0u8; 2];
         let stat1 = self.read(GET_ERRORS, &[], &mut b).await?;
@@ -584,6 +597,8 @@ where
     /// not written here: SetRxBoosted before a frequency raises CMD_ERROR.
     async fn init_chip(&mut self, hw: &LoraHwCaps) -> Res<(), SPI::Error> {
         let fw = self.ensure_probed()?.fw;
+        // First, so that a reset during the rest of `init` shows as well.
+        self.command(GET_STATUS, &[]).await?;
         // A TCXO board latches HF_XOSC_START at reset, before it knows of the
         // TCXO; cleared so the check below sees only this init's errors.
         self.get_errors().await?;
@@ -618,21 +633,6 @@ where
         self.last_irq = Irq::empty();
         self.last_raw = 0;
         Ok(())
-    }
-
-    /// Hardware restore of a chip whose BUSY stuck (ZephCore
-    /// `lr11xx_hardware_reset`): reset, identify, the init sequence.
-    async fn restore(&mut self, hw: &LoraHwCaps) -> Res<(), SPI::Error> {
-        // Forget the configuration first: a restore that fails part way leaves
-        // the driver unconfigured (no RX, TX or CAD), not half set up. The
-        // probe and init state stay, so the next `configure` (the service's
-        // recovery) tries the restore again instead of leaving the radio
-        // dead until a reboot (the service never probes again).
-        self.cfg = None;
-        self.mode = Mode::Unknown;
-        let v = self.identify().await?;
-        self.version = Some(v);
-        self.init_chip(hw).await
     }
 
     /// The modem programme ZephCore issues on every RX and TX entry
@@ -789,6 +789,15 @@ where
         matches!(e, Error::InvalidConfig(_))
     }
 
+    fn error_health(e: &Self::Error) -> ChipHealth {
+        match e {
+            Error::SettingsLost => ChipHealth::Reset,
+            // As ZephCore's `lr11xx_hardware_reset`: only a reset frees a chip whose BUSY stuck.
+            Error::BusyTimeout => ChipHealth::NoAnswer,
+            _ => ChipHealth::Good,
+        }
+    }
+
     async fn reset(&mut self) -> Result<(), Self::Error> {
         self.reset_pulse().await
     }
@@ -849,21 +858,13 @@ where
     }
 
     /// Validates, then standby, image calibration ±2 MHz and the RX modem
-    /// programme (so CAD works before the first RX). A chip whose BUSY is
-    /// stuck at the first command gets one hardware restore (reset and the
-    /// init sequence), then the configuration again. An invalid configuration
+    /// programme (so CAD works before the first RX). An invalid configuration
     /// sends nothing and keeps the previous one.
     async fn configure(&mut self, cfg: &ModemConfig) -> Result<(), Self::Error> {
         let hw = self.ensure_init()?;
         Self::validate(&hw, cfg).map_err(Error::InvalidConfig)?;
         self.cfg = None;
-        match self.standby_rc().await {
-            Err(Error::BusyTimeout) => {
-                self.restore(&hw).await?;
-                self.standby_rc().await?;
-            }
-            r => r?,
-        }
+        self.standby_rc().await?;
         self.configure_chip(cfg).await?;
         self.cfg = Some(*cfg);
         Ok(())
@@ -989,6 +990,7 @@ where
         .await?;
         self.clear_irq_raw(IRQ_ALL).await?;
         self.high_acp_workaround().await?;
+        self.verify_not_reset().await?;
         self.command(SET_CAD, &[]).await?;
         self.mode = Mode::Cad;
 
@@ -1054,6 +1056,7 @@ where
         self.last_raw = 0;
         self.high_acp_workaround().await?;
         let steps = tables::tx_timeout_steps(&cfg, data.len());
+        self.verify_not_reset().await?;
         self.command(SET_TX, &tables::be24(steps)).await?;
         self.mode = Mode::Tx;
         Ok(())
@@ -1102,6 +1105,8 @@ where
     /// wanted, IRQs cleared. Leaves the chip in standby.
     async fn recalibrate(&mut self) -> Result<(), Self::Error> {
         let (_, cfg) = self.ensure_configured()?;
+        // The wake from sleep would hide a reset before it.
+        self.verify_not_reset().await?;
         self.set_sleep(true).await?;
         self.delay.delay_us(RECAL_SLEEP_US).await;
         self.standby_rc().await?;
@@ -1121,14 +1126,17 @@ where
     }
 
     /// GetStatus, a bare read: the chip mode must be RX while the driver receives, the test
-    /// ZephCore's `lr11xx_rx_start` makes. A silent bus reads as mode 0 or 7, and a reset
-    /// chip sits in standby. The chip's settings have no readback here.
+    /// ZephCore's `lr11xx_rx_start` makes, and likewise after an RX entry that failed. The status
+    /// must not name a reset either, in any mode. A silent bus reads as mode 0 or 7. The chip's
+    /// settings have no readback here.
     async fn check(&mut self) -> Result<ChipHealth, Self::Error> {
         self.ensure_init()?;
-        let mode = tables::chip_mode(self.get_status().await?.stat2);
-        Ok(match mode {
+        let stat2 = self.get_status().await?.stat2;
+        let idle = !matches!(self.mode, Mode::Rx | Mode::Unknown);
+        Ok(match tables::chip_mode(stat2) {
+            CHIP_MODE_STBY_RC..=CHIP_MODE_TX if tables::was_reset(stat2) => ChipHealth::Reset,
             CHIP_MODE_RX => ChipHealth::Good,
-            CHIP_MODE_STBY_RC..=CHIP_MODE_TX if self.mode != Mode::Rx => ChipHealth::Good,
+            CHIP_MODE_STBY_RC..=CHIP_MODE_TX if idle => ChipHealth::Good,
             CHIP_MODE_STBY_RC..=CHIP_MODE_TX => ChipHealth::Reset,
             _ => ChipHealth::NoAnswer,
         })

@@ -11,8 +11,8 @@
 //!   without it), then SetTx and a wait for
 //!   TX_DONE bounded by [`tx_wait_budget_ms`]. Nothing on air for any reason
 //!   before SetTx is a refusal, and the dispatcher re-queues:
-//!   [`TxOutcome::Gated`] before the CAD (gate busy, radio not configured),
-//!   [`TxOutcome::LbtRefused`] from it on (CAD busy, CAD or SetTx error).
+//!   [`TxOutcome::Gated`] before the CAD (gate busy, radio not configured) and when the chip is
+//!   in doubt, [`TxOutcome::LbtRefused`] otherwise (CAD busy, CAD or SetTx error).
 //!   Only the second feeds the dispatcher's CAD relief. A lost transmit after SetTx
 //!   (chip TIMEOUT, no TX_DONE in time, bus error) is [`TxOutcome::Failed`].
 //!   The outcome is published before RX is re-entered, and `tx_active` is
@@ -33,9 +33,10 @@
 //! - **Chip health:** [`FAULT_MISSES`] failures of one kind in a row mean the chip is not usable:
 //!   [`LoRaChip::check`] at a noise-floor sample or among many events, DIO1 with no IRQ to read
 //!   (confirmed by as many checks),
-//!   a calibration CAD that does not finish, or an RX start error. A failed channel check or
-//!   transmit start counts as one and has the chip checked twice at once; if it shows that the chip
-//!   was reset, that alone is enough. The chip is then reset and
+//!   a transmit that fails for the chip, or an RX start error. A failed channel check, transmit
+//!   start or transmit counts as one failed check and has the chip checked twice at once; if the
+//!   error shows that the chip was reset, that alone is enough. Calibration CADs that do not finish
+//!   on a chip that passes its check restart it once, and then end the probing. The chip is reset and
 //!   brought up again as after a failed configuration, for as long as it takes, and nothing is
 //!   transmitted meanwhile. A chip that does not answer at boot is treated the same.
 //! - **RX lost** (an RX start, DIO1 or IRQ-read error): the service stops
@@ -150,6 +151,10 @@ const TX_STRAY_EVENTS: u8 = 8;
 /// minutes apart by themselves. Other failures do not depend on the interval.
 const RELAPSE: Duration = Duration::from_secs(300);
 
+/// The longest pause for a chip that answers but was reset, as a number of doublings: 1 s. Its
+/// restarts work, so a longer pause would only keep the node deaf.
+const RESET_PAUSE_SHIFT: u8 = 2;
+
 /// CAD detMin used with the chip's base detPeak.
 pub const CAD_DET_MIN: u8 = 10;
 
@@ -197,6 +202,7 @@ pub fn radio_split<C: LoRaChip>(
         retry_at: None,
         reset: false,
         misses: Misses::default(),
+        cad_restarted: false,
         fault: None,
         restarted_at: None,
         relapses: 0,
@@ -271,6 +277,9 @@ struct Misses {
     irq: u8,
     cad: u8,
     rx_start: u8,
+    /// Transmits that failed for the chip, before or after their start. A passed check says nothing
+    /// about them: only a TX_DONE or a received frame clears this.
+    tx: u8,
     /// Events with an IRQ since the last good check.
     events: u8,
     /// Why the last check failed; `None` after a good one.
@@ -316,6 +325,8 @@ pub struct RadioService<C: LoRaChip> {
     /// The next attempt resets the chip and brings it up first.
     reset: bool,
     misses: Misses,
+    /// The chip was restarted because calibration CADs failed, and none has worked since.
+    cad_restarted: bool,
     /// The chip was found unusable; the next [`step`](RadioService::step) restarts it. Nothing is
     /// transmitted in between.
     fault: Option<RadioFault>,
@@ -612,8 +623,14 @@ impl<C: LoRaChip> RadioService<C> {
             .replace(now)
             .is_some_and(|t| now.saturating_duration_since(t) < RELAPSE);
         let pause = if relapse {
-            self.relapses = self.relapses.saturating_add(1);
-            RETRY_MIN_MS << (self.relapses - 1).min(RETRY_MAX_SHIFT)
+            let longest = if fault == RadioFault::ChipReset {
+                RESET_PAUSE_SHIFT
+            } else {
+                RETRY_MAX_SHIFT
+            };
+            let shift = self.relapses.min(longest);
+            self.relapses = shift + 1;
+            RETRY_MIN_MS << shift
         } else {
             self.relapses = 0;
             0
@@ -634,14 +651,22 @@ impl<C: LoRaChip> RadioService<C> {
     fn forget_old_chip(&mut self) {
         // The count of equal readings would have the AGC of the fresh chip reset at once.
         self.agc = AgcWatch::default();
-        // Every sample follows a check. One that reads no settings passes a chip that was reset and
-        // put back into receive, so such samples may be in the floor. The next one starts it again.
+        // Every sample follows a check. One that reads no settings relies on the chip's status to
+        // name the reset, so samples of a reset chip may be in the floor. The next one starts it again.
         if !self.chip.caps().check_reads_settings {
             self.floor = NoiseFloorEstimator::new();
             self.shared
                 .noise_floor
                 .store(self.floor.floor(), Ordering::Relaxed);
         }
+    }
+
+    /// After a failure that a chip fault may be behind: counts it as a failed check and checks twice
+    /// at once, which together condemn the chip. False: not to be used now.
+    async fn suspect(&mut self) -> bool {
+        self.misses.check = self.misses.check.saturating_add(1);
+        self.misses.ask_twice = true;
+        self.check_chip().await
     }
 
     /// Checks the chip's health. False: not to be used now.
@@ -769,6 +794,7 @@ impl<C: LoRaChip> RadioService<C> {
         s.rssi_zero.store(zero, Ordering::Relaxed);
         match read {
             Ok(RxRead::Damaged(meta)) => {
+                self.misses.tx = 0;
                 // The frame failed its CRC: it counts as a receive error as before, never
                 // enters the RX queue, and goes to the side slot if that has room.
                 s.recv_errors.fetch_add(1, Ordering::Relaxed);
@@ -779,6 +805,7 @@ impl<C: LoRaChip> RadioService<C> {
                 }
             }
             Ok(RxRead::Clean(meta)) => {
+                self.misses.tx = 0;
                 frame.meta = meta;
                 // Bench feature `dmg-test`: with capture on, a share of clean frames is
                 // corrupted and diverted as a real CRC failure would be. Counted apart from
@@ -1094,8 +1121,13 @@ impl<C: LoRaChip> RadioService<C> {
             let outcome = match why {
                 NotStarted::Refused(outcome) => outcome,
                 NotStarted::Failed(health) => {
-                    self.start_failed(health).await;
-                    TxOutcome::LbtRefused
+                    self.lbt_error();
+                    // A chip in doubt says nothing about the channel.
+                    if self.tx_failed(health).await {
+                        TxOutcome::LbtRefused
+                    } else {
+                        TxOutcome::Gated
+                    }
                 }
             };
             return self.finish(outcome, true).await;
@@ -1125,6 +1157,7 @@ impl<C: LoRaChip> RadioService<C> {
             }
         };
         let outcome = if sent {
+            self.misses.tx = 0;
             let ms = Instant::now()
                 .saturating_duration_since(started)
                 .as_millis();
@@ -1132,7 +1165,8 @@ impl<C: LoRaChip> RadioService<C> {
                 airtime_ms: u32::try_from(ms).unwrap_or(u32::MAX),
             }
         } else {
-            let _ = self.chip.standby().await;
+            // Before RX: a chip that lost its setup on the air would not receive either.
+            self.tx_failed(ChipHealth::Good).await;
             TxOutcome::Failed
         };
         self.finish(outcome, true).await
@@ -1182,20 +1216,23 @@ impl<C: LoRaChip> RadioService<C> {
             .map_err(|e| NotStarted::Failed(C::error_health(&e)))
     }
 
-    /// A channel check or a start that failed: the chip goes to standby. A chip that was reset is
-    /// restarted, any other if two checks fail as well: one that takes no command could still be in
-    /// the start that follows a clear CAD.
-    async fn start_failed(&mut self, health: ChipHealth) {
+    /// A channel check, a start or a transmit that failed: the chip goes to standby. A chip that was
+    /// reset is restarted, any other if two checks fail as well (one that takes no command could
+    /// still be in the start that follows a clear CAD), or at the third such failure in a row.
+    /// `health` is what the error says. True if nothing speaks against the chip.
+    async fn tx_failed(&mut self, health: ChipHealth) -> bool {
         let _ = self.chip.standby().await;
-        self.lbt_error();
+        let often = missed(&mut self.misses.tx);
         if health == ChipHealth::Reset {
             // Not left to a check: the failed start may have hidden the reset from it.
             self.fault = Some(RadioFault::ChipReset);
-        } else {
-            self.misses.check = self.misses.check.saturating_add(1);
-            self.misses.ask_twice = true;
-            self.check_chip().await;
+            return false;
         }
+        let sound = self.suspect().await;
+        if often && self.fault.is_none() {
+            self.fault = Some(RadioFault::Transmit);
+        }
+        sound && health == ChipHealth::Good && self.fault.is_none()
     }
 
     fn lbt_error(&self) {
@@ -1650,8 +1687,11 @@ impl<C: LoRaChip> RadioService<C> {
                 && !c.ctl.has_pending()
                 && c.ctl.hw().base != 0
         });
+        // Neither the one restart nor the tries after it helped: no more probes until the settings
+        // change.
+        let given_up = self.cad_restarted && self.misses.cad >= FAULT_MISSES;
         // The burst is old; a probe must never cost a reception.
-        if !eligible || self.busy_now().await {
+        if !eligible || given_up || self.busy_now().await {
             return false;
         }
         let (level, params) = self.shared.cad.lock(|c| {
@@ -1668,7 +1708,7 @@ impl<C: LoRaChip> RadioService<C> {
         let timeout_ms = max_payload_ms(self.cfg.sf, self.cfg.bw_hz);
         match self.chip.cad_probe(&params, timeout_ms).await {
             Ok(CadProbe::Free) => {
-                self.misses.cad = 0;
+                self.cad_worked();
                 self.shared.cad.lock(|c| {
                     let mut c = c.borrow_mut();
                     c.ctl.record_probe(level, false);
@@ -1677,7 +1717,7 @@ impl<C: LoRaChip> RadioService<C> {
                 self.enter_rx().await;
             }
             Ok(CadProbe::Busy) => {
-                self.misses.cad = 0;
+                self.cad_worked();
                 // The chip's own RX timeout starts now; the service waits for
                 // its terminal IRQ a little longer than that.
                 let deadline = Instant::now()
@@ -1708,13 +1748,23 @@ impl<C: LoRaChip> RadioService<C> {
             Err(e) => {
                 if C::error_health(&e) == ChipHealth::Reset {
                     self.fault = Some(RadioFault::ChipReset);
-                } else if missed(&mut self.misses.cad) {
+                } else if missed(&mut self.misses.cad)
+                    && self.suspect().await
+                    && !self.cad_restarted
+                {
+                    // Sound otherwise, so it receives: worth one restart, not one after the other.
+                    self.cad_restarted = true;
                     self.fault = Some(RadioFault::Cad);
                 }
                 self.enter_rx().await;
             }
         }
         true
+    }
+
+    fn cad_worked(&mut self) {
+        self.misses.cad = 0;
+        self.cad_restarted = false;
     }
 
     /// Halve the CAD statistics every [`CAD_STATS_DECAY_MS`] (ZephCore

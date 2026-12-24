@@ -123,7 +123,8 @@ pub struct ChipCaps {
     /// Image calibration should be re-run when the temperature drifts.
     pub image_cal_on_temp: bool,
     /// [`LoRaChip::check`](crate::LoRaChip::check) reads back a setting that a chip reset loses.
-    /// Without that, a chip that was reset and then put back into receive passes.
+    /// Without that, only the chip's own word, its status, tells that it was reset and then put back
+    /// into receive.
     pub check_reads_settings: bool,
     /// Base CAD detection peak for the current modem configuration, from
     /// which adaptive CAD offsets are applied, for a 4-symbol CAD (other lengths:
