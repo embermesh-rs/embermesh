@@ -564,6 +564,57 @@ class Transfers(unittest.TestCase):
         self.assertIn("refused (passphrase)", str(e.exception))
         self.assertEqual(dev.sent, ["ui shot"])
 
+    def test_a_refusal_before_the_error_of_a_resend_is_final(self):
+        class Dev(FakeDevice):
+            def command(self, line, timeout=5.0):
+                if line.startswith("ui shot resend"):
+                    self.sent.append(line)
+                    # The page turned secret: its line comes, then the answer to the resend.
+                    self.shots.put(seal(0, "R", "passphrase the backup passphrase page"))
+                    return "ERR shot: no picture held; take one with `ui shot`"
+                return super().command(line, timeout)
+
+        class Cut(Clean):
+            def first(self, attempt, lines):
+                return lines[:20]
+
+        dev = Dev(fixture_lines(), Cut())
+        with self.assertRaises(tdeck_shot.ShotRefused) as e:
+            take(dev)
+        self.assertEqual(e.exception.reason, "passphrase")
+        self.assertEqual(dev.sent.count("ui shot"), 1)
+
+    def test_a_done_that_is_lost_is_retried_then_warned_about_and_the_picture_kept(self):
+        class Dev(FakeDevice):
+            def command(self, line, timeout=5.0):
+                if line == "ui shot done":
+                    self.sent.append(line)
+                    return "ERR shot: busy, try again"
+                return super().command(line, timeout)
+
+        said = []
+        dev = Dev(fixture_lines(), Clean())
+        raw, page = take(dev, say=said.append)
+        self.assertEqual(page, "apps")
+        self.assertEqual(dev.sent.count("ui shot done"), 3)
+        self.assertTrue(any("warning" in t for t in said))
+
+        class Once(FakeDevice):
+            n = 0
+
+            def command(self, line, timeout=5.0):
+                if line == "ui shot done":
+                    self.sent.append(line)
+                    self.n += 1
+                    return "ERR busy" if self.n == 1 else "OK"
+                return super().command(line, timeout)
+
+        said = []
+        dev = Once(fixture_lines(), Clean())
+        take(dev, say=said.append)
+        self.assertEqual(dev.sent.count("ui shot done"), 2)
+        self.assertFalse(any("warning" in t for t in said))
+
     def test_a_console_that_does_not_answer_or_says_error(self):
         class Dev(FakeDevice):
             def command(self, line, timeout=5.0):
@@ -611,9 +662,110 @@ class Files(unittest.TestCase):
         self.assertEqual(data[-12:-8], (0).to_bytes(4, "big"))
 
     def test_nothing_is_left_when_writing_fails(self):
-        with self.assertRaises(Exception):
-            tdeck_shot.write_png(os.path.join(self.tmp, "no-dir", "x.png"), b"\x00" * 10)
+        raw = b"\x00" * (320 * 240 * 2)
+        # No folder: nothing to write into.
+        with self.assertRaises(OSError):
+            tdeck_shot.write_png(os.path.join(self.tmp, "no-dir", "x.png"), raw)
         self.assertEqual(os.listdir(self.tmp), [])
+        # A whole image, and the last step (the rename) fails: no temporary file stays.
+        real = os.replace
+
+        def broken(src, dst):
+            raise OSError("no rename")
+
+        os.replace = broken
+        try:
+            with self.assertRaises(OSError):
+                tdeck_shot.write_png(os.path.join(self.tmp, "x.png"), raw)
+        finally:
+            os.replace = real
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_the_folder_is_resolved_once_and_a_final_link_is_replaced(self):
+        real = os.path.join(self.tmp, "real")
+        sub = os.path.join(real, "sub")
+        os.makedirs(sub)
+        os.symlink(sub, os.path.join(self.tmp, "link"))
+        # `link/..` is `real`, not the folder above the link's own place.
+        got = tdeck_shot.check_output(os.path.join(self.tmp, "link", "..", "p.png"), allow_git=True)
+        self.assertEqual(got, os.path.join(os.path.realpath(real), "p.png"))
+        raw = b"\x00" * (320 * 240 * 2)
+        target = os.path.join(self.tmp, "secret.txt")
+        with open(target, "w") as f:
+            f.write("keep")
+        os.symlink(target, os.path.join(real, "out.png"))
+        tdeck_shot.write_png(os.path.join(self.tmp, "link", "..", "out.png"), raw)
+        self.assertFalse(os.path.islink(os.path.join(real, "out.png")))
+        with open(target) as f:
+            self.assertEqual(f.read(), "keep")
+        self.assertEqual(sorted(os.listdir(real)), ["out.png", "sub"])
+        for bad in ("", ".", ".."):
+            with self.assertRaises(tdeck_shot.ShotError):
+                tdeck_shot.resolve_path(os.path.join(self.tmp, bad))
+
+    def test_default_names_are_reserved_and_never_meet(self):
+        old = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = self.tmp
+        try:
+            paths = [tdeck_shot.default_path() for _ in range(5)]
+        finally:
+            if old is None:
+                del os.environ["XDG_RUNTIME_DIR"]
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = old
+        self.assertEqual(len(set(paths)), 5)
+        for p in paths:
+            self.assertEqual(os.path.getsize(p), 0)
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
+
+    @unittest.skipUnless(shutil.which("git"), "git is needed")
+    def test_git_that_cannot_answer_is_not_a_no(self):
+        subprocess.run(["git", "init", "-q", self.tmp], check=True)
+        sub = os.path.join(self.tmp, "sub")
+        os.mkdir(sub)
+        # GIT_DIR must not mislead: a folder outside any tree is still outside.
+        other = tempfile.mkdtemp(prefix="test-shot-other-")
+        old = os.environ.get("GIT_DIR")
+        os.environ["GIT_DIR"] = os.path.join(self.tmp, ".git")
+        try:
+            self.assertFalse(tdeck_shot.inside_git(other))
+            self.assertTrue(tdeck_shot.inside_git(sub))
+        finally:
+            shutil.rmtree(other, ignore_errors=True)
+            if old is None:
+                del os.environ["GIT_DIR"]
+            else:
+                os.environ["GIT_DIR"] = old
+        # Git cannot run: inside a tree that is "could not check", never "outside".
+        real_run = subprocess.run
+
+        def no_git(*a, **kw):
+            raise FileNotFoundError("git")
+
+        subprocess.run = no_git
+        try:
+            with self.assertRaises(tdeck_shot.ShotError) as e:
+                tdeck_shot.inside_git(sub)
+            self.assertIn("cannot tell", str(e.exception))
+            with self.assertRaises(tdeck_shot.ShotError):
+                tdeck_shot.check_output(os.path.join(sub, "p.png"))
+            # --allow-git goes on without asking.
+            tdeck_shot.check_output(os.path.join(sub, "p.png"), allow_git=True)
+        finally:
+            subprocess.run = real_run
+
+    def test_without_a_git_folder_above_git_is_not_needed(self):
+        real_run = subprocess.run
+
+        def no_git(*a, **kw):
+            raise FileNotFoundError("git")
+
+        subprocess.run = no_git
+        try:
+            self.assertFalse(tdeck_shot.inside_git(self.tmp))
+            tdeck_shot.check_output(os.path.join(self.tmp, "p.png"))
+        finally:
+            subprocess.run = real_run
 
     def test_the_default_folder_is_private_and_outside_git(self):
         old = os.environ.get("XDG_RUNTIME_DIR")

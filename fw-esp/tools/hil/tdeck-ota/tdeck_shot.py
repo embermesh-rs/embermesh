@@ -308,12 +308,23 @@ def png_bytes(width, height, rgb):
     )
 
 
+def resolve_path(path):
+    """`path` with its folder resolved once: the folder's links are followed (a `..` after a link
+    is taken in the folder the link leads to), the file name is kept as given. A link as the
+    last component is not followed: the file replaces it. ShotError for a name that is no file."""
+    name = os.path.basename(path)
+    if name in ("", ".", ".."):
+        raise ShotError("%r is not a file name" % path)
+    return os.path.join(os.path.realpath(os.path.dirname(path) or "."), name)
+
+
 def write_png(path, raw565):
     """Writes the picture to `path` (mode 600: it may show messages and names), through a
-    temporary file next to it, so a cut run leaves no half file."""
+    temporary file in the same, once resolved, folder, so a cut run leaves no half file. A link
+    at `path` is replaced, not followed."""
     data = png_bytes(WIDTH, HEIGHT, rgb565_to_rgb8(raw565))
-    folder = os.path.dirname(os.path.abspath(path))
-    fd, tmp = tempfile.mkstemp(prefix=".shot-", suffix=".tmp", dir=folder)
+    path = resolve_path(path)
+    fd, tmp = tempfile.mkstemp(prefix=".shot-", suffix=".tmp", dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -407,6 +418,12 @@ def take_shot(con, say=None, tries=3, rounds=4, idle=1.5, first=6.0, total=45.0)
             r = con.command("ui shot resend " + arg, 5)
             if r is not None and r.startswith("ERR"):
                 # The device holds no picture (it timed out, or a refused page dropped it).
+                # Lines that came before the answer go first: a refusal among them is final.
+                for text in con.shots.take(0.3):
+                    asm.feed(text)
+                if asm.denied is not None:
+                    kind, reason, text = asm.denied
+                    raise ShotRefused(kind, reason, text)
                 break
         if not asm.complete():
             why = "lost lines: %s" % (asm.resend_arg() if asm.missing() is not None else "no header")
@@ -418,7 +435,14 @@ def take_shot(con, say=None, tries=3, rounds=4, idle=1.5, first=6.0, total=45.0)
             why = str(e)
             say("shot try %d: %s" % (attempt, why))
             continue
-        con.command("ui shot done", 5)
+        # The picture is in hand; a `done` that is lost only leaves it to the device's own timer.
+        for k in range(3):
+            r = con.command("ui shot done", 5)
+            if r is not None and r.startswith("OK"):
+                break
+            time.sleep(0.2)
+        else:
+            say("warning: `ui shot done` was not answered with OK (%r); the device drops the picture itself" % (r,))
         say("shot: %d data lines, %d damaged lines seen, page %s" % (asm.lines_expected(), asm.damaged, asm.page))
         return raw, asm.page
     raise ShotError("no picture after %d tries (%s)" % (tries, why))
@@ -454,24 +478,55 @@ def default_dir():
     return d
 
 
+def _git_env():
+    """The environment for git: the user's language and `GIT_*` variables (a `GIT_DIR` would
+    point it somewhere else) do not count."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["LC_ALL"] = "C"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
 def inside_git(path):
-    """Whether `path` is inside a git work tree (False when git is not installed)."""
+    """Whether `path` is inside a git work tree. A folder with no `.git` in it or above it is
+    not, and git is not asked (so a missing git does not matter there). Otherwise git decides;
+    ShotError when it cannot (git missing, no answer, an unreadable repository, dubious
+    ownership): the answer is not "no"."""
+    here = os.path.realpath(path)
+    while True:
+        if os.path.lexists(os.path.join(here, ".git")):
+            break
+        up = os.path.dirname(here)
+        if up == here:
+            return False
+        here = up
     try:
         r = subprocess.run(
             ["git", "-C", path, "rev-parse", "--is-inside-work-tree"],
             capture_output=True,
             text=True,
             timeout=10,
+            env=_git_env(),
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ShotError("cannot tell whether %s is inside a git work tree (git: %s)" % (path, e))
+    if r.returncode == 0:
+        # `true`: in the work tree; `false`: inside the git directory itself. Neither is a place.
+        return True
+    if "not a git repository" in r.stderr:
         return False
-    return r.returncode == 0 and r.stdout.strip() == "true"
+    raise ShotError(
+        "cannot tell whether %s is inside a git work tree (git: %s); give --allow-git to go on"
+        % (path, ascii(r.stderr.strip())[:100])
+    )
 
 
 def check_output(path, allow_git=False):
     """Checks where a picture is going before the board is asked: the folder exists, and is not
-    inside a git work tree unless `allow_git`. ShotError says what is wrong."""
-    folder = os.path.dirname(os.path.abspath(path))
+    inside a git work tree unless `allow_git`. Returns the path with its folder resolved: use
+    that one from here on. ShotError says what is wrong."""
+    path = resolve_path(path)
+    folder = os.path.dirname(path)
     if not os.path.isdir(folder):
         raise ShotError("no folder %s" % folder)
     if not allow_git and inside_git(folder):
@@ -479,10 +534,22 @@ def check_output(path, allow_git=False):
             "%s is inside a git work tree and the picture can show messages and names; "
             "give a file outside it, or --allow-git" % folder
         )
+    return path
 
 
 def default_path():
-    return os.path.join(default_dir(), time.strftime("tdeck-%Y%m%d-%H%M%S.png"))
+    """A new name in the default folder, reserved (created empty, mode 600, never an existing
+    file) so two captures in one second do not meet. The caller removes it if no picture comes."""
+    d = default_dir()
+    base = time.strftime("tdeck-%Y%m%d-%H%M%S")
+    for k in range(1000):
+        path = os.path.join(d, "%s%s.png" % (base, "" if k == 0 else "-%d" % k))
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            continue
+        return path
+    raise ShotError("no free name in %s" % d)
 
 
 def decode_transcript(text_lines, say=None):
@@ -501,17 +568,17 @@ def main(argv):
     args = [a for a in argv[1:] if a != "--allow-git"]
     if len(args) == 3 and args[0] == "decode":
         try:
-            check_output(args[2], allow_git=len(args) != len(argv) - 1)
+            out = check_output(args[2], allow_git=len(args) != len(argv) - 1)
             with open(args[1], "r", encoding="utf-8", errors="replace") as f:
                 raw, page = decode_transcript(f.read().splitlines())
-            write_png(args[2], raw)
+            write_png(out, raw)
         except ShotError as e:
             sys.stderr.write("tdeck_shot.py: %s\n" % e)
             return 3 if isinstance(e, ShotRefused) else 1
         except OSError as e:
             sys.stderr.write("tdeck_shot.py: %s\n" % e)
             return 1
-        print("wrote %s (page %s)" % (args[2], page))
+        print("wrote %s (page %s)" % (out, page))
         return 0
     sys.stderr.write(__doc__)
     return 2

@@ -1734,31 +1734,43 @@ def shot_main(args):
     mac = args[0]
     if not MAC_RE.match(mac):
         die("MAC must be AA:BB:CC:DD:EE:FF")
+    reserved = None
     try:
-        path = args[1] if len(args) == 2 else tdeck_shot.default_path()
-        tdeck_shot.check_output(path, allow_git)
-    except tdeck_shot.ShotError as e:
-        die(str(e))
-    except OSError as e:
-        die("no place for the picture: %s" % e)
-    # No console log: the board's other lines are not needed, and a log would be one more place
-    # for a picture to land in.
-    con = Console(mac, os.devnull)
-    try:
-        raw, page = tdeck_shot.take_shot(con, say=lambda t: sys.stderr.write("shot: %s\n" % t))
-    except tdeck_shot.ShotRefused as e:
-        sys.stderr.write("tdeck_ota.py: shot %s\n" % e)
-        return 3
-    except tdeck_shot.ShotError as e:
-        sys.stderr.write("tdeck_ota.py: shot failed: %s\n" % e)
-        return 1
+        try:
+            if len(args) == 2:
+                path = tdeck_shot.check_output(args[1], allow_git)
+            else:
+                reserved = tdeck_shot.default_path()
+                path = tdeck_shot.check_output(reserved, allow_git)
+        except tdeck_shot.ShotError as e:
+            die(str(e))
+        except OSError as e:
+            die("no place for the picture: %s" % e)
+        # No console log: the board's other lines are not needed, and a log would be one more
+        # place for a picture to land in.
+        con = Console(mac, os.devnull)
+        try:
+            raw, page = tdeck_shot.take_shot(con, say=lambda t: sys.stderr.write("shot: %s\n" % t))
+        except tdeck_shot.ShotRefused as e:
+            sys.stderr.write("tdeck_ota.py: shot %s\n" % e)
+            return 3
+        except tdeck_shot.ShotError as e:
+            sys.stderr.write("tdeck_ota.py: shot failed: %s\n" % e)
+            return 1
+        finally:
+            con.close()
+        try:
+            tdeck_shot.write_png(path, raw)
+        except OSError as e:
+            sys.stderr.write("tdeck_ota.py: shot: cannot write %s: %s\n" % (path, e))
+            return 1
+        reserved = None
     finally:
-        con.close()
-    try:
-        tdeck_shot.write_png(path, raw)
-    except OSError as e:
-        sys.stderr.write("tdeck_ota.py: shot: cannot write %s: %s\n" % (path, e))
-        return 1
+        if reserved is not None:
+            try:
+                os.unlink(reserved)
+            except OSError:
+                pass
     print("shot: wrote %s (page %s)" % (path, page))
     return 0
 
