@@ -260,7 +260,7 @@ def main():
     if not all(re.fullmatch(r"(tools/)?[A-Za-z0-9._-]+", p) for p in paths):
         die("a path does not match the site's rule")
 
-    manifest = {"format": 1, "tag": tag, "version": m.group(1), "prerelease": m.group(2) is not None,
+    manifest = {"format": 1, "tag": tag, "version": tag.removeprefix("v"), "prerelease": m.group(2) is not None,
                 "commit": commit, "emberMeshcoreCommit": library, "created": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "otaKey": ota_key, "files": files}
     sys.stdout.write(json.dumps(manifest, indent=1) + "\n")

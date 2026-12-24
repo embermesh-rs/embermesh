@@ -25,6 +25,7 @@ use crate::prefs::{NodePrefs, cstr_bytes, set_cstr};
 
 struct Mock {
     caps: CliCaps,
+    version: &'static str,
     prefs: NodePrefs,
     id: LocalIdentity,
     staged: Option<LocalIdentity>,
@@ -104,6 +105,7 @@ impl Mock {
         prefs.tx_power_dbm = 22;
         Self {
             caps,
+            version: "v1.17.4",
             prefs,
             id,
             staged: None,
@@ -185,7 +187,7 @@ impl CliHost for Mock {
         &mut self.prefs
     }
     fn firmware_version(&self) -> &str {
-        "v1.17.4"
+        self.version
     }
     fn build_date(&self) -> &str {
         "24 Nov 2026"
@@ -518,6 +520,30 @@ fn hex(b: &[u8]) -> Str {
 }
 
 // ---- System ----------------------------------------------------------------------------
+
+/// `ver` shows the whole number of a candidate, and a final's reply is as ever. The flasher and
+/// scripts read it.
+#[test]
+fn ver_shows_the_number_of_a_final_and_of_a_candidate() {
+    let mut m = Mock::repeater();
+    for (version, reply) in [
+        (
+            "EmberMesh v1.19.0.1",
+            "EmberMesh v1.19.0.1 (Build: 24 Nov 2026)",
+        ),
+        (
+            "EmberMesh v1.19.0.1-rc.8",
+            "EmberMesh v1.19.0.1-rc.8 (Build: 24 Nov 2026)",
+        ),
+        (
+            "EmberMesh v1.19.0.1-rc.99",
+            "EmberMesh v1.19.0.1-rc.99 (Build: 24 Nov 2026)",
+        ),
+    ] {
+        m.version = version;
+        eq(&mut m, "ver", reply);
+    }
+}
 
 #[test]
 fn system_commands() {

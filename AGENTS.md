@@ -35,7 +35,7 @@ cargo xtask list                                  # the image table
 cargo xtask build <board> <role> [--dev]          # one image; --dev is nRF54L15 only
 cargo xtask build all                             # every shipped image, with size gates
 cargo xtask build all --no-esp                    # without the ESP32-S3 images (no Espressif tools)
-cargo xtask flash <board> <role> --serial <SERIAL> # builds a missing image; --build always builds
+cargo xtask flash <board> <role> --serial <SERIAL> # builds an image that is missing or of another version; --build always builds
 cargo xtask sign <file.ota>... --key-file <path>  # ESP32-S3 OTA packages; see "OTA keys and signing"
 cargo xtask ota-keygen <dir>                      # a new OTA signing key, outside any git tree
 ```
@@ -283,7 +283,10 @@ cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask b
 - A wrong bootloader pin can leave a board that only an SWD probe
   recovers: change a lock only from the released files, and have it reviewed.
 - Firmware version: `<upstream MeshCore version>.<EmberMesh revision>`, for example `1.19.0.1`,
-  defined once in `embermesh/src/version.rs`. Bump it there only. The tag must match it.
+  defined once in `embermesh/src/version.rs`. Bump it there only. The tag must match it. The images
+  of a pre-release add its number (`1.19.0.1-rc.8`): the Release workflow gives the tag to the
+  builds as `EM_RELEASE_TAG`, and checks every image for it
+  (`.github/scripts/check-image-versions.py`).
 - The Release workflow builds the XIAO ESP32-S3 images with the repository variable
   `EM_OTA_PUBKEY`, signs the `.ota` packages in the protected `release` environment, and checks that
   every published ESP32-S3 file carries that key (`.github/scripts/verify-esp-key.py`). The release

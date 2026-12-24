@@ -93,11 +93,12 @@ pubkey_of() {
     printf '%s' "$k"
 }
 
-# Builds the T-Deck companion with the key of $1 (a key directory) and the extra flags.
+# Builds the T-Deck companion with the key of $1 (a key directory) and the extra flags. Not as a
+# release: a tag (EM_RELEASE_TAG) would not match the changed versions.
 build() {
     local key="$1"
     shift
-    (cd "$repo" && EM_OTA_PUBKEY="$(pubkey_of "$key")" cargo xtask build lilygo-tdeck companion "$@")
+    (cd "$repo" && unset EM_RELEASE_TAG && EM_OTA_PUBKEY="$(pubkey_of "$key")" cargo xtask build lilygo-tdeck companion "$@")
 }
 
 sign() {
@@ -123,8 +124,7 @@ cmd_prep() {
     outside_git "$b"
     outside_git "$pkg"
     git -C "$repo" diff --quiet -- "$version_rs" || die "$version_rs has local changes"
-    base="$(sed -n -E 's/^pub const VERSION: &str = concat!\("([0-9.]+)", "\.", "([0-9]+)"\);/\1.\2/p' "$version_rs")"
-    [ -n "$base" ] || die "cannot read the version from $version_rs"
+    base="$(bash --noprofile --norc "$repo/.github/scripts/version.sh")" || die "cannot read the version from $version_rs"
     local rev="${base##*.}"
     trap 'git -C "$repo" checkout -- "$version_rs"' EXIT
 

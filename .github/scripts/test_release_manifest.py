@@ -198,7 +198,7 @@ class Main(unittest.TestCase):
         m = json.loads(r.stdout)
         self.assertEqual(m["format"], 1)
         self.assertEqual(m["tag"], TAG)
-        self.assertEqual(m["version"], "1.19.0.1")
+        self.assertEqual(m["version"], "1.19.0.1-rc.1", "what the images report")
         self.assertTrue(m["prerelease"])
         self.assertEqual(m["commit"], COMMIT)
         self.assertEqual(m["emberMeshcoreCommit"], LIBRARY)

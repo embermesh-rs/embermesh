@@ -13,12 +13,12 @@
 #   - A pre-release (v1.19.0.1-rc.8) counts from the last published release before it, final or not: a
 #     tag whose release failed has no notes that anyone saw. GitHub says which are published (`gh`,
 #     with GH_TOKEN). Where it cannot be asked, as on a developer's machine, the notes count from the
-#     tag before, and a warning says so; the Release workflow stops instead.
+#     tag before, and a warning says so; in GitHub Actions the script stops instead.
 #   - A final release (v1.19.0.1) also starts with its hand-written summary, docs/releases/<tag>.md,
 #     and fails without it (release-summary.sh), then says how to upgrade. It counts from the last
 #     published final release below it; with none, the summary stands for the whole history and no
 #     commit is listed. Where GitHub cannot be asked, it counts from the final tag below it, with a
-#     warning, in the Release workflow too.
+#     warning; in GitHub Actions the script stops instead.
 #
 # GitHub refuses notes over 125,000 characters: the oldest commits that would not fit are cut, with a
 # line that says how many.
@@ -70,7 +70,7 @@ if [ -z "$before" ]; then
   prev=""
 elif published="$(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')"; then
   prev="$(awk 'NR == FNR { published[$0]; next } $0 in published { print; exit }' <(printf '%s\n' "$published") - <<< "$before")"
-elif [ "$prerelease" = true ] && [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "${GH_TOKEN:-}" ]; then
+elif [ "${GITHUB_ACTIONS:-}" = true ]; then
   echo "::error::cannot read the releases of $repo, so not which one the notes of $tag count from: run this job again" >&2
   exit 1
 else
@@ -114,7 +114,7 @@ NOTES
 # Everything but the list of commits.
 notes() {
   if [ "$prerelease" = true ]; then
-    printf '**This is a pre-release.** It is a test build of EmberMesh v%s: it may have bugs, and some boards have had little hardware testing. Back up a node before you flash it.\n\n' "$version"
+    printf '**This is a pre-release.** It is a test build of EmberMesh v%s: it may have bugs, and some boards have had little hardware testing. Back up a node before you flash it. A node that runs it reports version %s.\n\n' "$version" "${tag#v}"
   fi
   cat <<NOTES
 EmberMesh v$version: MeshCore $base, EmberMesh revision $revision.

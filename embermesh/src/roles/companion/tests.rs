@@ -273,6 +273,27 @@ fn device_query_reports_device_info() {
     );
 }
 
+/// The app shows a final's text as ever, and a candidate's number whole: the 20-byte field would
+/// cut `EmberMesh v1.19.0.1-rc.8` down to the final's text.
+#[test]
+fn device_info_shows_the_number_of_a_final_and_of_a_candidate() {
+    for (firmware_version, field) in [
+        ("EmberMesh v1.19.0.1", b"EmberMesh v1.19.0.1\0"),
+        ("EmberMesh v1.19.0.1-rc.8", b"v1.19.0.1-rc.8\0\0\0\0\0\0"),
+        ("EmberMesh v1.19.0.1-rc.10", b"v1.19.0.1-rc.10\0\0\0\0\0"),
+    ] {
+        let cfg = BootCfg {
+            firmware_version,
+            ..cfg()
+        };
+        let mut n = Node::boot_with(7, configured_store(), 0, &cfg).0;
+        n.rig.link.connect();
+        n.step();
+        let d = DeviceInfo::decode(&n.one(&[CMD_DEVICE_QUERY, 3])).expect("device info");
+        assert_eq!(&d.version, field, "{firmware_version}");
+    }
+}
+
 #[test]
 fn default_role_reports_zephcore_contact_count() {
     let real = DEFAULT_MAX_CONTACTS - meshcore::chat::MAX_ANON_CONTACTS;

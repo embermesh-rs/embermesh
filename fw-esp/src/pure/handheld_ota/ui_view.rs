@@ -194,7 +194,8 @@ pub struct Ctx<'a> {
 /// The waiting image as the decision sheet shows it.
 pub fn pending(info: &PackageInfo, keys: &KeyFacts, src: Source, ctx: &Ctx<'_>) -> PendingImage {
     let custom = confirm_for(info, keys) == Confirm::Typed;
-    let not_newer = info.newer != Some(Ordering::Greater);
+    // A version that does not parse could be older: it warns as a downgrade does.
+    let maybe_older = matches!(info.newer, Some(Ordering::Less) | None);
     PendingImage {
         version: text(&info.version),
         trust: trust(info.trust),
@@ -207,7 +208,8 @@ pub fn pending(info: &PackageInfo, keys: &KeyFacts, src: Source, ctx: &Ctx<'_>) 
         // none): say so for everything it downloaded, and that plain http is not encrypted.
         https_unverified: matches!(src, Source::Url { .. }) && !ctx.plain,
         plain_http: matches!(src, Source::Url { .. }) && ctx.plain,
-        downgrade_from: not_newer.then(|| text(ctx.running)),
+        downgrade_from: maybe_older.then(|| text(ctx.running)),
+        same_version: info.newer == Some(Ordering::Equal),
         source: source(src, ctx.url, ctx.redirected),
         custom,
         // The controller sets a deadline only for the typed confirmation; never shown otherwise.
@@ -729,6 +731,19 @@ mod tests {
         assert_eq!(p.source.label.as_str(), "192.168.1.23");
     }
 
+    /// The running version (`FIRMWARE_VERSION`) is shown whole, a candidate's number too.
+    #[test]
+    fn the_longest_running_version_is_not_cut() {
+        const { assert!(em_ui::update::VERSION_MAX >= embermesh::version::FIRMWARE_VERSION_MAX) }
+        let running = "EmberMesh v1.19.0.1-rc.10";
+        let ctx = Ctx {
+            running,
+            ..ctx(None)
+        };
+        let p = pending(&info(Trust::Signed, Some(Ordering::Less)), &OURS, WEB, &ctx);
+        assert_eq!(p.downgrade_from.as_deref(), Some(running));
+    }
+
     #[test]
     fn every_image_the_controller_wants_typed_is_custom_with_its_countdown() {
         let cases = [
@@ -769,10 +784,13 @@ mod tests {
             assert!(p.custom && p.needs_code(), "{i:?} {keys:?}");
             assert_eq!(p.left_s, Some(117));
             assert_eq!(p.no_key, !keys.has_key);
-            let not_newer = i.newer != Some(Ordering::Greater);
+            // The same version is no downgrade, and says so.
+            let same = i.newer == Some(Ordering::Equal);
+            let newer = i.newer == Some(Ordering::Greater);
+            assert_eq!(p.same_version, same, "{i:?}");
             assert_eq!(
                 p.downgrade_from.as_deref(),
-                not_newer.then_some(RUNNING),
+                (!same && !newer).then_some(RUNNING),
                 "{i:?}"
             );
             assert_eq!(p.trust, trust(i.trust));

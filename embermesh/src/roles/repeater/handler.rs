@@ -56,6 +56,7 @@ use crate::ext::twin_guard::TwinGuard;
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_bytes};
 use crate::role::Slot;
+use crate::roles::server::owner::owner_info_reply;
 use crate::roles::server::pktlog::PacketLog;
 use crate::roles::server::scope::send_flood_scoped;
 use crate::roles::server::telemetry;
@@ -1074,22 +1075,13 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
                 ofs
             }
             REQ_TYPE_GET_NEIGHBOURS => self.neighbours_reply(payload, rtc_now, reply),
-            REQ_TYPE_GET_OWNER_INFO => {
-                let mut n = 4;
-                for part in [
-                    self.fw_version().as_bytes(),
-                    b"\n",
-                    cstr_bytes(&self.prefs.node_name),
-                    b"\n",
-                    cstr_bytes(&self.prefs.owner_info),
-                ] {
-                    let room = MAX_PACKET_PAYLOAD - n;
-                    let k = part.len().min(room);
-                    reply[n..n + k].copy_from_slice(&part[..k]);
-                    n += k;
-                }
-                n
-            }
+            REQ_TYPE_GET_OWNER_INFO => owner_info_reply(
+                self.fw_version(),
+                &self.prefs,
+                job.is_flood,
+                job.path_len,
+                reply,
+            ),
             REQ_TYPE_SUBSCRIBE => self.subscribe(job, rtc_now, &payload[1..], reply),
             REQ_TYPE_UNSUBSCRIBE => {
                 if let Some(c) = self.acl.get_client_mut(&job.client.pub_key) {

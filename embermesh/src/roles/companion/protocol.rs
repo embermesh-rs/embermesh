@@ -608,7 +608,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             },
             build_date: fixed(cfg.build_date),
             manufacturer: fixed(cfg.manufacturer),
-            version: fixed(cfg.firmware_version),
+            version: fixed(crate::version::device_info_text(cfg.firmware_version)),
             repeat_enabled: u8::from(offgrid_active(&h.prefs)),
             path_hash_mode: h.prefs.path_hash_mode,
         };

@@ -70,6 +70,9 @@ case "$kind" in
     ;;
 esac
 
+# A tag that the Release workflow would refuse is not made (one that is too long, say).
+"$here/release-tag.sh" "$tag" > /dev/null
+
 file="$here/../ember-meshcore-ref"
 ref="${2:-$("$here/ember-meshcore-ref.sh" "$file")}"
 if [ "$kind" = final ] && ! [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then

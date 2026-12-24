@@ -72,7 +72,7 @@ the BLE PIN from the app. The `wifi.*` commands exist on companions with WiFi on
 
 | Command | Reply or effect |
 |---|---|
-| `ver` | `EmberMesh v<MeshCore base>.<revision> (Build: <date>)` **(EM: ZephCore prints `1.18.3-zephcore` style)** |
+| `ver` | `EmberMesh v<MeshCore base>.<revision> (Build: <date>)`, with `-rc.<n>` after the revision on a pre-release **(EM: ZephCore prints `1.18.3-zephcore` style)** |
 | `board` | Board name |
 | `power` | `batt:<mV> mV usb:<yes\|no\|n/a> solar_chg:<..> ext:<yes\|no> charger:<yes\|no>` |
 | `reboot` | `OK - rebooting` |

@@ -74,7 +74,9 @@ A pre-release is made from `dev` with Actions, then Prerelease, then Run workflo
 `v<version>-rc.<n>`, and the Release workflow publishes a GitHub pre-release. Do not create
 release tags by hand. The version is `<upstream MeshCore version>.<EmberMesh revision>`, for
 example `1.19.0.1`. It is defined once, in `embermesh/src/version.rs`. Cargo package versions stay
-at `0.1.0`.
+at `0.1.0`. The images of a pre-release also report its number, `1.19.0.1-rc.8`, which the Release
+workflow takes from the tag (see [building.md](../building.md#the-version)). A tag has at most 15
+characters, so after `v1.19.0.1-rc.99` raise the revision.
 
 ### Make a final release
 

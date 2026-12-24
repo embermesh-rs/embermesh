@@ -437,7 +437,7 @@ pub const STAGED: &str = "staged; decide on the device";
 /// requests back to the device; no framing. The page uses no images (its logo is inline SVG).
 /// A test recomputes the hash from the page, so the two cannot drift apart.
 pub const PAGE_CSP: &str = "default-src 'none'; \
-    script-src 'sha256-Gf83CLtB/yy6J+LbEt9F5gQGRUK8LrL+13BT3/9H2mY='; \
+    script-src 'sha256-FrULcv7IHr9lC2UJB2P/IzrllQsNw4129iibnHFyEcU='; \
     style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
 #[cfg(test)]
@@ -486,6 +486,14 @@ mod tests {
         );
         assert_eq!((crc, size as usize), (crc32(PAGE.as_bytes()), PAGE.len()));
         assert!(gz.len() < PAGE.len() / 2);
+    }
+
+    /// An image with the running version is not a downgrade, and the page does not call it one.
+    #[test]
+    fn the_page_tells_the_same_version_from_a_downgrade() {
+        assert!(PAGE.contains("var same = n === 0;"));
+        assert!(PAGE.contains(r#"$("dgs").textContent = same ? "Same version." : "DOWNGRADE.";"#));
+        assert_eq!(PAGE.matches("DOWNGRADE").count(), 1);
     }
 
     /// The code box sets its own dash from the `input` event, and leaves an IME alone while it
