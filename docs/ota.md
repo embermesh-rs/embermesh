@@ -505,7 +505,9 @@ new firmware is still being tested.").
    you typed it without one, or scanned nothing). Type the code. Choose the `.ota` file and upload.
 4. Decide on the device.
 
-The code is eight letters and digits and is good only for this window. The page removes it from
+The code is eight letters and digits and is good only for this window. The page's box puts
+the dash in by itself after the fourth symbol, and takes it with or without the dash, in any
+case, when pasted. The page removes it from
 the address bar at once, but a browser may keep it in its history, so close the window on the
 device when you are done (select **Web upload** again).
 
