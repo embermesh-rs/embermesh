@@ -122,6 +122,9 @@ and the mesh time sync cannot set an earlier time while a slew is running.
 Radio changes made with `set radio` and `set freq` are saved at once but run after a reboot. Until
 then, `get radio` shows the saved preset and `get radio.active` shows the one the radio runs.
 
+**On a companion**, `set tx` is also saved at once but used only after a reboot, and `tempradio`
+replies `OK` but changes nothing. Changing the power in the phone app works at once.
+
 | Command | Reply or effect |
 |---|---|
 | `get radio` | `> <freq>,<bw>,<sf>,<cr>` (the saved preset, in the form `set radio` takes) |
@@ -130,13 +133,13 @@ then, `get radio` shows the saved preset and `get radio.active` shows the one th
 | `tempradio <freq>,<bw>,<sf>,<cr>,<mins>` | Run a preset for `<mins>` minutes, then go back. Does not change saved prefs. Takes the same frequencies as `set radio`. `<mins>` is 1 to 35000. `OK - temp params for <mins> mins`, or `Error: freq 150-2500, bw 7-500 (a LoRa bandwidth), sf 5-12, cr 5-8, timeout 1-35000` (`7-1000` on an LR2021, `10-500` on an LR1110; the radio's own range is named as for `set radio`) |
 | `get freq`, `set freq <mhz>` | Frequency alone. `set freq` is local only, takes the same frequencies as `set radio`, reboot to apply. On error: `Error: range 150-2500 MHz, or default`, or with the radio's range for a frequency it lacks |
 | `get tx`, `set tx <dbm>` | TX power. Range -9 to the board's ceiling **(EM: the ceiling is per board: 22 dBm, except 19 on the B&Q Station G2; `set tx 30` on a 22 dBm board replies `Error: range -9 to 22 dBm, or default`)**. Replies `OK - tx power=<n> dBm` |
-| `get dutycycle`, `set dutycycle <pct>` | `> 10.0%`. 10-100. `OK - <pct>%` |
+| `get dutycycle`, `set dutycycle <pct>` | `> 10.0%`. 10-100. `OK - <pct>%`. An average: a very busy node can send about twice this in an hour (see [Send queue](differences.md#send-queue)) |
 | `get af`, `set af <0-9>` | Raw airtime factor. Default 9 (10% duty cycle) |
 | `get int.thresh`, `set int.thresh <n>` | Interference threshold. `Error: not supported on companion` there |
 | `get multi.acks`, `set multi.acks <0\|1>` | Extra ACK sends |
 | `get path.hash.mode`, `set path.hash.mode <0\|1\|2>` | Path hash size mode. Default 1 |
 | `get radio.rxgain`, `set radio.rxgain <on\|off\|0\|1>` | RX gain boost, applied live. `Error: unsupported` where the radio has none |
-| `get radio.fem.rxgain`, `set radio.fem.rxgain <..>` | External front-end LNA in the RX path: `on` (default) receives through the LNA, `off` bypasses it (about 17 dB less sensitive, less current). Applied at once and saved; transmit is unaffected. Only the Heltec T096 can switch it; every other board answers `Error: unsupported` and the setting is saved anyway |
+| `get radio.fem.rxgain`, `set radio.fem.rxgain <..>` | External front-end LNA in the RX path: `on` (default) receives through the LNA, `off` bypasses it (about 17 dB less sensitive, less current). Applied at once and saved; transmit is unaffected. Only the Heltec T096, V4.3 and V4-R8 can switch it; every other board (the V4.2 too) answers `Error: unsupported` and the setting is saved anyway |
 | `get rxduty`, `set rxduty <0\|1\|on\|off>` | RX duty cycle. `OK - rxduty=<n> (reboot to apply)`. **(EM: only the companion and sensor honour it; a repeater, room server or KISS modem always listens continuously, and `get radio.active` shows `dc:forced-off`)** |
 | `get txdelay` | `> slots (est=<n> win=<n>)`: every forward and every retry after a busy channel waits a random number of listen-before-talk slots, 1 to `win`. `est` is the contention estimate (copies heard per forward) and `win` grows with it, from 10 to 64. A companion always shows `est=-1.0 win=0` |
 | `get rxdelay`, `get direct.txdelay` | `> adaptive (...)`. Deprecated |
@@ -405,16 +408,16 @@ Repeater, room server and sensor roles with a region table.
 | `stats-packets` | **Local only.** `{"recv":..,"sent":..,"flood_tx":..,"direct_tx":..,"flood_rx":..,"direct_rx":..,"recv_errors":..}` |
 | `log start`, `log stop`, `log erase` | Repeater and room server: start or stop the packet log, or erase it. `   logging on`, `   logging off`, `   log erased`. A remote admin can run all three. Logging is off after every boot. Other roles reply the same but write nothing |
 | `log` | Repeater and room server, **local console only**: prints the packet log, then `   EOF`. A remote `log` replies `Unknown command`. On the other roles it prints only `   EOF` |
+| `get meshtimesync`, `set meshtimesync <on\|off>` | Correct the clock from signed adverts heard on the mesh. Default off. `get` prints the full evidence table on the local console only |
 
 The packet log is kept in two files of 8 KiB each, so it holds about 16 KiB; when both are full,
 the oldest is dropped. The log is written to flash in batches, never closer than 30 s apart, so a
 power cut can lose the last minute. Details: [differences.md](differences.md#cli). **(EM: ZephCore
 writes no log file)**
-| `get meshtimesync`, `set meshtimesync <on\|off>` | Correct the clock from signed adverts heard on the mesh. Default off. `get` prints the full evidence table on the local console only |
 
 ## GPS
 
-On boards with a GPS (Heltec T1, Heltec T096, LilyGo T-Echo, ThinkNode M1 V1.0, T-Echo Lite with the GPS module). Without one: `Error, gps provider not found` and
+On boards with a GPS (Heltec T1, T096 and T114, LilyGo T-Echo and T-Deck, Seeed T1000-E, SenseCAP Solar Node P1, Wio Tracker L1, WisMesh Tag, ThinkNode M3, ThinkNode M1 V1.0, T-Echo Lite with the GPS module). Without one: `Error, gps provider not found` and
 similar. The replies are MeshCore 1.19's, and the GPS guard's are ZephCore 1.18.3's. **(EM: the
 GPS guard is on by default, where ZephCore's release builds leave it out; see
 [differences.md](differences.md#gps-guard-zephcore-1183), also for what the receiver driver
@@ -882,12 +885,19 @@ replies `unknown config: bridge.delay 5` **(EM)**. `set` commands save at once.
 `flood.advert.gap` and `flood.rate`, `get flood.retry.stats` and `get flood.drop.stats`; the
 companion's [find me](#find-me) commands.
 
+**A limit of the failure budget** that `get mac.throttled` counts: on a repeater, room server or
+sensor, 4 messages that fail to decrypt within 5 minutes make the node ignore that sender until the
+5 minutes end. It knows the sender only by the first byte of its key, which anyone can copy. So
+someone in range can lock one admin or room member out, for up to 5 minutes at a time. A login still
+gets through, but the commands after it do not. Forwarding goes on. It can also happen by accident:
+avoid having two servers whose public keys start with the same byte.
+
 ## Defaults of a fresh node
 
 | Setting | Value |
 |---|---|
 | Radio preset (not applied until you set one) | 869.618 MHz, 62.5 kHz, SF 7, CR 5 |
-| TX power | 22 dBm |
+| TX power | 22 dBm. Heltec T096: 9. Heltec V4 and V4-R8, LilyGo T-Beam 1W: 10. B&Q Station G2: 7 |
 | Admin password | a known default; the console warns while it is set. Change it |
 | Guest password | empty. On a repeater, empty means open guest access; on a room server and a sensor, empty disables guests |
 | Read-only password | empty (read-only logins off) |

@@ -31,37 +31,44 @@ shows a new public key to its host after the upgrade.
 - **BLE bonds.** Your phone must pair again. See [Re-pair the phone](#re-pair-the-phone).
 - **Features EmberMesh does not have.** See [differences.md](differences.md#not-available). Check
   the list before you move a board that uses companion WiFi or OTA. A ZephCore observer can move in
-  place to the EmberMesh [observer](observer.md#move-to-or-from-an-observer). Only the XIAO ESP32-S3 is
-  supported among ZephCore's ESP32 boards.
+  place to the EmberMesh [observer](observer.md#move-to-or-from-an-observer).
+
+**ESP32-S3 boards.** EmberMesh keeps its data where ZephCore does on the XIAO ESP32-S3 (`xiaos3`),
+Heltec V3 (`hv3`), V4 (`hv4`) and V4-R8 (`hv4r8`), and B&Q Station G2 (`g2`). Only the XIAO's upgrade
+has been tested on hardware. For another ESP32-S3 board, read [flashing.md](flashing.md) first.
 
 ## Before you upgrade
 
 1. **Back up.** Nothing here is meant to lose data, but it is a firmware swap.
    - XIAO nRF54L15: run `cargo xtask backup xiao54 <dir>` (or `tools/nrf54-backup.sh`). See [flashing.md](flashing.md#1-back-up).
-   - nRF52840 boards (XIAO nRF52840, Heltec T1, Heltec T096, RAK3401, LilyGo T-Echo, ThinkNode M1): back up the
-     node while it still runs ZephCore (this builds the `maint` tool image if you have none). `<board>` is `xiao`, `t1`, `t096`, `rak`,
-     `techo` or `m1`, and `<SERIAL>` is in the board's `/dev/serial/by-id/` name (see
-     [flashing.md](flashing.md#the-quick-way-cargo-xtask-flash)):
+   - nRF52840 boards: back up the
+     node while it still runs ZephCore (this builds the `maint` tool image if you have none). `<board>` is
+     its name in `cargo xtask list`, and `<SERIAL>` is in the board's `/dev/serial/by-id/` name (see
+     [flashing.md](flashing.md#the-quick-way-cargo-xtask-flash)). **`rak` is the RAK3401. A RAK4631 is
+     `rak4631`.** Their stock bootloader looks the same, so xtask cannot catch a mix-up:
 
      ```sh
      cargo xtask backup <board> --serial <SERIAL> ~/em-backup/<board>
      ```
 
-     The backup holds the ZephCore app, the identity, settings, bonds and (XIAO, T-Echo, ThinkNode M1) the
+     The backup holds the ZephCore app, the identity, settings, bonds and
      contacts. It is bound to this node. See
      [flashing.md](flashing.md#nrf52840-backup-restore-and-recover) for the details.
      It also helps to export your contacts from the app and to save the node's private key
      (`get prv.key` on the USB console). Store the key offline and do not share it.
-   - XIAO ESP32-S3: no extra image is needed. Find the board's MAC in its
+   - ESP32-S3 boards: no extra image is needed. Find the board's MAC in its
      `/dev/serial/by-id/` name (`usb-Espressif_USB_JTAG_serial_debug_unit_<MAC>-if00`). Stock
      ZephCore on the XIAO companion uses the native USB port, so the board may not show that
-     name: hold the BOOT button while you plug it in. Then back up while it still runs ZephCore:
+     name: hold the BOOT button while you plug it in. The Heltec V3's name has no MAC, and every
+     command for it also needs `--port` (see
+     [Heltec V3](flashing.md#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port)). Then back up while the
+     board still runs ZephCore:
 
      ```sh
-     cargo xtask backup xiaos3 --serial <MAC> ~/em-backup/xiaos3
+     cargo xtask backup <board> --serial <MAC> ~/em-backup/<board>
      ```
 
-     The backup is the whole 8 MB flash and takes about a minute. It is bound to this node's MAC.
+     The backup is the whole flash. On the XIAO (8 MB) it takes about a minute. It is bound to this node's MAC.
      Details: [flashing.md](flashing.md#esp32-s3-backup-restore-and-recover).
 2. **Set a real admin password** on every repeater, room server and sensor. ZephCore accepts an
    empty password. EmberMesh refuses it, and a node with the default password prints a warning at
@@ -80,17 +87,19 @@ Follow [flashing.md](flashing.md) for your board. In short:
   enter the UF2 bootloader and copy the EmberMesh `.uf2` by hand). Do not erase the chip.
 - **XIAO nRF54L15:** back up, then run `cargo xtask flash xiao54 <role>` (or `tools/nrf54-flash.sh` on the `.elf`). EmberMesh reuses
   ZephCore's `/lfs` at the same address and leaves ZephCore's BLE settings file untouched.
-- **XIAO ESP32-S3:** back up, then build and flash in place. ZephCore's flash has no EmberMesh
-  partition table, so xtask needs the backup you just made:
+- **ESP32-S3 boards:** back up, then build and flash in place. ZephCore's flash has no EmberMesh
+  partition table, so xtask needs the backup you just made. Without `EM_OTA_PUBKEY` this makes a dev
+  build: read [Dev builds accept updates from anyone](flashing.md#dev-builds-accept-updates-from-anyone)
+  first.
 
   ```sh
-  cargo xtask build xiaos3 companion
-  cargo xtask flash xiaos3 companion --serial <MAC> --backup ~/em-backup/xiaos3
+  cargo xtask build <board> companion
+  cargo xtask flash <board> companion --serial <MAC> --backup ~/em-backup/<board>
   ```
 
-  The backup resets the board into ZephCore, so hold BOOT while you plug it in again before the
-  flash. Do not add `--erase-data`: it would erase the identity and contacts you want to keep. After the
-  flash the board uses the USB-Serial-JTAG port, with a new name; see
+  The backup resets the board into ZephCore. If you had to hold BOOT for the backup, do it again
+  before the flash. Do not add `--erase-data`: it would erase the identity and contacts you want to keep. After the
+  flash the board uses the USB-Serial-JTAG port, with a new name (the Heltec V3 keeps its port); see
   [differences.md](differences.md#boards). The identity, settings (`prefs.json`) and contacts in
   `/lfs` carry over. The BLE bonds do not, so pair the phone again.
 
@@ -113,8 +122,9 @@ EmberMesh stores bonds in its own area and does not read ZephCore's. After the u
 EmberMesh pairs with LESC only. A host that cannot do LESC, such as some Windows machines, will not
 pair. ZephCore also offers a legacy method for those.
 
-A failed pairing makes EmberMesh pause connectable advertising for 30 seconds, doubling up to 8
-minutes, so wait a moment if the phone cannot find the node after a mistyped PIN.
+After a failed pairing the phone cannot find the node for 30 seconds, and for 60 seconds after each
+further failure. You then also have 15 seconds to type the PIN instead of 60. Both go back to normal
+once a pairing succeeds.
 
 ### What else changes
 
@@ -147,7 +157,7 @@ EmberMesh keeps ZephCore's on-disk format, including the filesystem's own versio
 ZephCore can read the volume again.
 
 - **nRF52840 boards.** With a backup of stock ZephCore, one command puts back its app, identity,
-  settings, bonds and (XIAO, T-Echo, ThinkNode M1) contacts:
+  settings, bonds and contacts:
 
   ```sh
   cargo xtask restore <board> --serial <SERIAL> ~/em-backup/<board>
@@ -185,8 +195,9 @@ ZephCore can read the volume again.
   The other way back, without an erase: `cargo xtask restore xiao54 ~/em-backup/xiao54` puts the backup's raw `full.bin`
   back, which is enough when the backup was taken from stock ZephCore. It was checked on the XIAO
   nRF54L15: a backup taken after the restore matched the first one byte for byte.
-- **XIAO ESP32-S3.** With a backup of stock ZephCore, one command puts back the whole flash: its
-  bootloader, app, identity, settings, contacts and bond store.
+- **ESP32-S3 boards.** With a backup of stock ZephCore, one command puts back the whole flash: its
+  bootloader, app, identity, settings, contacts and bond store. For a board other than the XIAO, use
+  its name in place of `xiaos3`.
 
   ```sh
   cargo xtask restore xiaos3 --serial <MAC> ~/em-backup/xiaos3
@@ -200,7 +211,8 @@ ZephCore can read the volume again.
   the backup again. If the board does not answer, hold BOOT while you plug it in first.
 
   The round trip was tested on a XIAO ESP32-S3 companion: ZephCore 1.17.6, then EmberMesh, then
-  ZephCore again, with the same identity key throughout.
+  ZephCore again, with the same identity key throughout. It has not been tested on the other
+  ESP32-S3 boards.
 
 After the downgrade:
 
