@@ -677,7 +677,8 @@ you unlock it.
   (as in [Revert after a bad update](#revert-after-a-bad-update)). Until it is confirmed, the
   T-Deck refuses another update.
 - **Undo "Later".** Before the restart, select **Discard staged update**. The previous image is
-  selected again. This counts as a discard and locks uploads.
+  selected again. This counts as a discard and locks uploads. The T-Deck takes no other update
+  before a restart: it answers "Restart the T-Deck first."
 - **Unlock.** Web upload and hotspot: close and reopen the window. Bluetooth: select the `locked`
   row.
 - **Stuck, or no way to update.** Flash over USB ([flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)).

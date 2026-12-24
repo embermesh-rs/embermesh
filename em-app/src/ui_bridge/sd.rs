@@ -242,7 +242,10 @@ fn journal_on(st: StorageState) -> bool {
         st,
         StorageState::NoCard
             | StorageState::NotReadable(
-                NotReadable::NotFat | NotReadable::CardError | NotReadable::HeaderDamaged
+                NotReadable::NotFat
+                    | NotReadable::CardError
+                    | NotReadable::HeaderDamaged
+                    | NotReadable::Full
             )
     )
 }
