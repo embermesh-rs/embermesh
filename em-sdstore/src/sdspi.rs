@@ -753,6 +753,13 @@ fn block_at(start: BlockIdx, i: usize) -> Result<u32, CardError> {
         .ok_or(CardError::Rejected(R1_ADDRESS_ERROR))
 }
 
+impl<L: SdLink> crate::Clock for SdCard<L> {
+    fn now_us(&self) -> u64 {
+        // The link is only in use inside a call of the device.
+        self.link.try_borrow().map_or(0, |l| l.now_us())
+    }
+}
+
 impl<L: SdLink> BlockDevice for SdCard<L> {
     type Error = CardError;
 

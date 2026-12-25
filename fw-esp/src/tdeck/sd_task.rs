@@ -99,7 +99,7 @@ use em_app::{CryptoHwRng, MESH};
 use em_sdstore::browse::{BrowseCursor, Folder};
 use em_sdstore::{
     BackupFile, CardError, Export, ExportMeta, LogRecord, OpenError, OpenReport, RecordKind,
-    Retention, SdCard, SdError, SdStore, SnapKind,
+    Retention, RoomSearch, SdCard, SdError, SdStore, SnapKind,
 };
 use em_ui::model::{
     FolderId, NotReadable, StorageCommand, StorageJob, StorageState, StorageStatus, UiNode as _,
@@ -701,10 +701,20 @@ impl Task {
             }
             self.set_state(StorageState::Starting);
             t0 = Instant::now();
-            opened = match SdCard::init(SdPort) {
-                Ok(card) => open(card, root, true),
-                Err(_) => return End::Lost,
+            let Ok(card) = SdCard::init(SdPort) else {
+                return End::Lost;
             };
+            let mut room = RoomSearch::new(card);
+            let found = loop {
+                match room.step(FAT_STEP) {
+                    Ok(false) => embassy_futures::yield_now().await,
+                    r => break r,
+                }
+            };
+            if SD.identity_changed() {
+                return End::Again;
+            }
+            opened = found.and_then(|_| open(room.into_card(), root, true));
         }
         let (mut store, rep) = match opened {
             Ok(x) => x,

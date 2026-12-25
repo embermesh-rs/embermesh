@@ -7,7 +7,7 @@ mod common;
 use std::ops::ControlFlow;
 
 use common::*;
-use em_sdstore::{FixedTime, OpenError, SdError, SnapKind};
+use em_sdstore::{FixedTime, OpenError, RoomSearch, SdError, SnapKind};
 use embedded_sdmmc::{Mode, VolumeIdx, VolumeManager};
 
 /// A card with this node's folder and a few records.
@@ -832,6 +832,10 @@ fn the_largest_store_itself_opens_with_a_wide_margin() {
     let (listed, rebuilt) = costs(MAX_SEGMENTS);
     std::println!("{listed} blocks with its manifests, {rebuilt} without");
     assert!(listed < OPEN_BLOCKS / 8 && rebuilt < OPEN_BLOCKS * 6 / 10);
+    // The slowest cards that it opens on in time.
+    let img = large_store(MAX_SEGMENTS, 2045).0.image();
+    assert_eq!(open_at(&img, 11_000).0, Ok(false));
+    assert_eq!(open_at(&without_manifests(&img), 1_000).0, Ok(true));
 }
 
 #[test]
@@ -951,4 +955,202 @@ fn thousands_of_files_in_the_folder_do_not_make_an_open_long() {
             assert_eq!(all(&mut s).unwrap(), (0..4).collect::<Vec<_>>());
         }
     }
+}
+
+/// An open of the largest store that a card can have here, at `us` for a block.
+fn open_at(img: &Image, us: u64) -> (Result<bool, OpenError>, u64, Card) {
+    let card = Card::new(img.clone());
+    card.faults.block_us.set(us);
+    let r = open(&card, 1, 3, false, 0, 2047).map(|(_, rep)| rep.rebuilt);
+    let took = em_sdstore::Clock::now_us(&card);
+    (r, took, card)
+}
+
+#[test]
+fn an_open_of_a_slow_card_ends_in_time_and_without_a_change() {
+    let (card, _) = large_store(300, 2045);
+    let mut img = card.image();
+    // Something to write: a lost header copy.
+    let bak = in_folder(&img, "HEADER.BAK");
+    replace_file(&mut img, &bak, &[1; 96]);
+    let bare = without_manifests(&img);
+    for (img, rebuilt) in [(&img, false), (&bare, true)] {
+        let (r, _, card) = open_at(img, 1);
+        assert_eq!(r, Ok(rebuilt));
+        assert!(card.image() != *img);
+        let blocks = card.faults.reads.get() + card.faults.writes.get();
+        // Whatever the speed, it ends in time, and all of it is done or nothing.
+        let (mut whole, mut ended) = (0, 0);
+        for percent in [50, 80, 90, 95, 99, 101, 110, 400, 1000] {
+            let us = 20_000_000 * percent / 100 / blocks;
+            let (r, took, card) = open_at(img, us);
+            assert!(took < 23_000_000 + us, "{percent}: {took}");
+            if r == Err(OpenError::Fs) {
+                ended += 1;
+                assert!(percent >= 99 && card.image() == *img, "{percent}");
+            } else {
+                whole += 1;
+                assert_eq!(r, Ok(rebuilt), "{percent}");
+                assert!(percent < 400 && card.image() != *img, "{percent}");
+            }
+        }
+        assert!(whole >= 4 && ended >= 2);
+    }
+}
+
+#[test]
+fn a_slow_card_without_time_to_delete_files_opens() {
+    let mut img = store_card().image();
+    let n = fill_folder(&mut img, &|n| emb_entry(0x4000_0000 + n, 0, 0));
+    let card = Card::new(img.clone());
+    let (_, rep) = open(&card, 1, 3, false, 0, 16).unwrap();
+    assert_eq!(
+        (rep.orphans_removed, u32::from(rep.orphans_kept)),
+        (8, n - 8)
+    );
+    // The slowest card that opens has no time left after the reads, and nothing that must be written.
+    let slow = |us| {
+        let card = Card::new(img.clone());
+        card.faults.block_us.set(us);
+        open(&card, 1, 3, false, 0, 16)
+            .ok()
+            .map(|(s, r)| (s, r, card))
+    };
+    let (mut s, rep, _) = std::iter::successors(Some(40_000u64), |us| Some(us * 95 / 100))
+        .find_map(slow)
+        .unwrap();
+    assert_eq!((rep.orphans_removed, u32::from(rep.orphans_kept)), (0, n));
+    // The limits are over with the open.
+    assert_eq!(all(&mut s).unwrap(), (0..4).collect::<Vec<_>>());
+    s.append(&[rec(4)]).unwrap();
+    s.checkpoint().unwrap();
+}
+
+/// An empty card of 200 GB with clusters of 32 KiB, whose FSInfo sector names the first cluster as the
+/// next free one. The first `used` blocks of its FAT are full.
+fn huge_card(used: u32) -> Image {
+    let small = fat32_image(40);
+    let (spc, clusters) = (64u32, 6_500_000u32);
+    let fat_size = (clusters + 2).div_ceil(128);
+    let l = layout(&small);
+    let total = l.fat_start - PART_START + 2 * fat_size + clusters * spc;
+    let mut img = Image {
+        num_blocks: PART_START + total,
+        ..Image::default()
+    };
+    img.put(0, &small.get(0));
+    patch(&mut img, 0, 446 + 12, &total.to_le_bytes());
+    for blk in PART_START..l.fat_start {
+        img.put(blk, &small.get(blk));
+    }
+    patch(&mut img, PART_START, 13, &[spc as u8]);
+    patch(&mut img, PART_START, 19, &[0; 2]);
+    patch(&mut img, PART_START, 32, &total.to_le_bytes());
+    patch(&mut img, PART_START, 36, &fat_size.to_le_bytes());
+    let fsinfo = PART_START + le16(&img.get(PART_START), 48);
+    patch(&mut img, fsinfo, 492, &2u32.to_le_bytes());
+    let mut full = [0u8; 512];
+    for e in full.as_chunks_mut::<4>().0 {
+        *e = 0x0FFF_FFFFu32.to_le_bytes();
+    }
+    for copy in 0..2 {
+        for blk in 0..used {
+            img.put(l.fat_start + copy * fat_size + blk, &full);
+        }
+        for c in 0..3 {
+            patch(
+                &mut img,
+                l.fat_start + copy * fat_size,
+                c * 4,
+                &0x0FFF_FFFFu32.to_le_bytes(),
+            );
+        }
+    }
+    img
+}
+
+/// Runs the search with `n` FAT blocks a step; returns the steps.
+fn find_room(card: &Card, n: u32) -> Result<u32, OpenError> {
+    let mut search = RoomSearch::new(card.clone());
+    let mut steps = 1;
+    loop {
+        let before = card.faults.reads.get();
+        let done = search.step(n)?;
+        // The layout, the FSInfo sector twice, and the blocks of the step.
+        assert!(card.faults.reads.get() - before <= 4 + u64::from(n));
+        if done {
+            return Ok(steps);
+        }
+        steps += 1;
+    }
+}
+
+#[test]
+fn a_store_is_created_on_a_large_card_that_is_almost_full() {
+    let img = huge_card(45_000);
+    // One open cannot find the place, and ends in time.
+    let card = Card::new(img.clone());
+    assert_eq!(
+        open(&card, 1, 1, true, 0, 16).map(|_| ()),
+        Err(OpenError::Fs)
+    );
+    assert_eq!(
+        card.faults.reads.get() + card.faults.writes.get(),
+        OPEN_BLOCKS
+    );
+    let card = Card::new(img);
+    assert_eq!(find_room(&card, 4), Ok(45_001u32.div_ceil(4)));
+    assert_eq!(card.faults.writes.get(), 1, "the FSInfo sector only");
+    card.faults.reads.set(0);
+    let (mut s, rep) = open(&card, 1, 1, true, 0, 16).unwrap();
+    assert!(rep.created && card.faults.reads.get() < 200);
+    s.append(&[rec(0)]).unwrap();
+    s.checkpoint().unwrap();
+    drop(s);
+    let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+    assert_eq!(all(&mut s).unwrap(), [0]);
+    drop(s);
+    // The place is right at once the next time.
+    assert_eq!(find_room(&card, 4), Ok(1));
+}
+
+#[test]
+fn the_search_for_room_copes_with_any_card() {
+    // Full, with a few clusters far apart, and with one behind the place that FSInfo names.
+    let base = fat32_image(40);
+    let free = |keep: &[u32]| {
+        let mut img = base.clone();
+        leave_free(&mut img, 0);
+        keep.iter().for_each(|&c| set_fat(&mut img, c, 0));
+        img
+    };
+    let card = Card::new(free(&[]));
+    assert_eq!(find_room(&card, 3), Err(OpenError::Full));
+    assert_eq!(card.faults.writes.get(), 0);
+    let far: Vec<u32> = (1..=20).map(|i| i * 1000).collect();
+    for keep in [&far[..], &[50_000]] {
+        let card = Card::new(free(keep));
+        assert!(find_room(&card, 7).is_ok());
+        let r = open(&card, 1, 1, true, 0, 16).map(|_| ());
+        let full = keep.len() == 1;
+        assert_eq!(r, if full { Err(OpenError::Full) } else { Ok(()) });
+        assert_eq!(fat_check(&card.image()).crosslinked, 0);
+    }
+    // Without the sector there is nothing to do, and a card that takes no writes is no error here.
+    let mut img = base.clone();
+    patch(&mut img, PART_START, 48, &0xFFFFu16.to_le_bytes());
+    assert_eq!(find_room(&Card::new(img), 4), Ok(1));
+    assert_eq!(
+        find_room(&Card::new(fat_image(20, fatfs::FatType::Fat16, 2048)), 4),
+        Ok(1)
+    );
+    let card = Card::new(base.clone());
+    card.faults.read_only.set(true);
+    assert_eq!(find_room(&card, 4), Ok(1));
+    // Errors.
+    card.faults.dead.set(true);
+    assert_eq!(find_room(&card, 4), Err(OpenError::Card));
+    let mut img = base;
+    img.put(0, &[0; 512]);
+    assert_eq!(find_room(&Card::new(img), 4), Err(OpenError::NotFat));
 }

@@ -1328,6 +1328,8 @@ is in the slot and you allow it.
   - Messages from after the change wait (the newest 256 entries) until you allow the new folder. If
     the card is out at the change, the ones from before it that were not saved yet are lost for the
     card.
+  - If the card is out at the change, contacts that were only in memory, because they did not fit in
+    the node's own table and were not saved yet, are forgotten. They do not come back with the old key.
   - The chats on the screen stay until the next restart; the new folder does not get them.
 - **Look at the card:** Storage screen, "Browse files" lists the folders and files with their sizes.
   It only shows them: nothing can be opened, copied or deleted there. The names are the short ones

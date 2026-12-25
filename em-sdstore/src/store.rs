@@ -21,7 +21,7 @@ use crate::fat::{self, Geom, GeomError, Link};
 use crate::header::{self, HEADER_LEN};
 use crate::keys;
 use crate::manifest::{self, KIND_SEGMENT, MAX_SEGMENTS, Manifest, SegEntry, SnapEntry};
-use crate::meter::{Meter, Metered};
+use crate::meter::{Clock, Metered};
 use crate::record::{LogRecord, RecordKind};
 use crate::walk::{ChainPos, DirScan, Next, Walk};
 
@@ -35,12 +35,22 @@ pub const SEGMENT_SLOTS: u16 = 2047;
 /// journal segments a manifest lists. A longer one is damaged or crafted.
 pub(crate) const FOLDER_BLOCKS_MAX: u32 = 512;
 /// The most blocks that one [`SdStore::open`] reads and writes. It is one call, in which nothing else
-/// runs, and the node's watchdog waits 30 s, some of which may be over when it begins: at 0.4 ms for
-/// a block this is 16 s. The largest store that a node makes needs about half of it to be rebuilt
-/// without its manifests, and a tenth with them (see the test
-/// `the_largest_store_opens_with_a_wide_margin`). A card that needs more is crafted, or full of files
-/// that do not belong there.
+/// runs. The largest store that a node makes needs about half of it to be rebuilt without its
+/// manifests, and a tenth with them (see the test `the_largest_store_opens_with_a_wide_margin`). A
+/// card that needs more is crafted, or full of files that do not belong there.
 const OPEN_BLOCKS: u32 = 40_000;
+/// The longest that an open may take, as cards differ: the node's watchdog waits 30 s, some of which
+/// may be over when it begins. All but [`WRITES_US`] of it is for reading: the largest store can be
+/// rebuilt in that at up to 1.0 ms for a block, and opened with its manifests at up to 11 ms.
+const OPEN_US: u64 = 23_000_000;
+/// What must be left of both limits before an open changes the card: enough to write a header copy and
+/// a manifest, each of which looks through the folder twice and takes a cluster for each block.
+const WRITES_BLOCKS: u32 = 4 * FOLDER_BLOCKS_MAX + 16 * manifest::MAX_BLOCKS as u32;
+const WRITES_US: u64 = 3_000_000;
+/// The most blocks of the FAT that the clusters of an unlisted file may lie in to be deleted: to do it
+/// takes no more than [`WRITES_BLOCKS`] then. The largest snapshot takes 256 if it is in one piece.
+const DELETE_FAT_BLOCKS: u32 = 800;
+const _: () = assert!(delete_cost(DELETE_FAT_BLOCKS) <= WRITES_BLOCKS);
 /// Unlisted files that an open tries to delete at most. To find and delete one can read the whole
 /// folder twice: the rest goes with the next opens.
 const ORPHANS_REMOVED_MAX: usize = 8;
@@ -98,7 +108,8 @@ pub enum OpenError {
     NoFolder,
     /// The card is full, so the folder cannot be created or opened.
     Full,
-    /// Another filesystem error (too many entries, malformed directory).
+    /// Another filesystem error (too many entries, malformed directory), more to read than one open
+    /// may, or too little memory for the list of the files.
     Fs,
 }
 
@@ -154,6 +165,17 @@ fn sd_err<E: core::error::Error>(e: embedded_sdmmc::Error<E>) -> SdError {
         E::DiskFull | E::NotEnoughSpace => SdError::Full,
         _ => SdError::Fs,
     }
+}
+
+/// The blocks that it takes to delete a file whose clusters are in `fat_blocks` blocks of the FAT: its
+/// entry is searched for twice, and each FAT block is read, and written to both copies.
+const fn delete_cost(fat_blocks: u32) -> u32 {
+    2 * FOLDER_BLOCKS_MAX + 16 + 3 * fat_blocks
+}
+
+/// Room in `v` for `n` more, or an error: the card says how many files there are.
+fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), SdError> {
+    v.try_reserve(n).map_err(|_| SdError::Fs)
 }
 
 fn open_err(e: SdError) -> OpenError {
@@ -732,6 +754,7 @@ impl<D: BlockDevice> Io<D> {
                                 && name[8..] == *b"EMB"
                                 && let Some(id) = parse_hex8(&name[..8])
                             {
+                                reserve(&mut files, 1)?;
                                 files.push(EmbEntry {
                                     id,
                                     at: files.len() as u32,
@@ -995,13 +1018,19 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     /// comes from. `min_counter` maps the folder's card id to the lowest manifest counter the
     /// node has seen committed on that card (0 when unknown); a lower counter on the card is
     /// reported as `rolled_back` and holds the store read-only.
+    ///
+    /// Before `create`, use [`RoomSearch`](crate::RoomSearch): to find room on a large and almost full card can take
+    /// longer than one open may, which then ends with [`OpenError::Fs`].
     pub fn open(
         dev: D,
         root: Zeroizing<[u8; 32]>,
         rng: R,
         create: bool,
         min_counter: &mut dyn FnMut(&[u8; 16]) -> u64,
-    ) -> Result<(Self, OpenReport), OpenError> {
+    ) -> Result<(Self, OpenReport), OpenError>
+    where
+        D: Clock,
+    {
         Self::open_with(dev, root, rng, create, min_counter, StoreConfig::default())
     }
 
@@ -1013,12 +1042,13 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         create: bool,
         min_counter: &mut dyn FnMut(&[u8; 16]) -> u64,
         cfg: StoreConfig,
-    ) -> Result<(Self, OpenReport), OpenError> {
-        let meter = Meter::new(OPEN_BLOCKS);
-        let dev = Metered {
-            dev,
-            meter: meter.clone(),
-        };
+    ) -> Result<(Self, OpenReport), OpenError>
+    where
+        D: Clock,
+    {
+        let dev = Metered::new(dev);
+        dev.limit(OPEN_BLOCKS, OPEN_US);
+        let meter = dev.meter.clone();
         let r = Self::open_metered(dev, root, rng, create, min_counter, cfg);
         if r.is_err() && meter.is_spent() {
             // Not a failure of the card: the next try would end here too.
@@ -1029,8 +1059,10 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     }
 
     /// Everything is read before the first write (but for the FSInfo sector, whose free count every
-    /// open marks as unknown, and what `create` makes): an open that its limit ends has changed
-    /// nothing.
+    /// open marks as unknown, and what `create` makes), and that only begins with enough left of the
+    /// limits. So an open that they end has changed nothing, with one exception: to find a cluster for
+    /// a lost header copy or manifest can take long on a large and almost full card. No good
+    /// copy is lost by that, and the next open repairs the rest.
     fn open_metered(
         dev: Metered<D>,
         root: Zeroizing<[u8; 32]>,
@@ -1276,17 +1308,34 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         }
         self.open_last_segment(report)?;
         let (others, needless) = self.scan_orphans(files)?;
+        report.orphans_kept = others;
 
+        let commit = report.rebuilt && !self.held;
+        if !self.begin_writes() {
+            // What can wait does.
+            return if repair.is_some() || commit {
+                Err(SdError::Fs)
+            } else {
+                Ok(())
+            };
+        }
         if let Some((name, good)) = repair {
             self.io.write_file(self.io.dir, name, good)?;
         }
-        if report.rebuilt && !self.held {
+        if commit {
             self.commit(self.man.clone())?;
         }
         let removed = self.delete_needless(&needless)?;
         report.orphans_removed = removed;
         report.orphans_kept = others - removed;
         Ok(())
+    }
+
+    /// Whether enough is left of the limits of an open to change the card.
+    fn begin_writes(&self) -> bool {
+        self.io
+            .vm
+            .device(|d| d.begin_writes(WRITES_BLOCKS, WRITES_US))
     }
 
     /// Deletes files that no manifest lists. One that the card does not let go stays for the next open,
@@ -1305,8 +1354,8 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     }
 
     /// Deletes a file; `Some(false)` when the card failed, or when that would take more than what is
-    /// left of the open's limit. `None`: not this one, whose chain of clusters is longer than that of
-    /// any file of the store.
+    /// left of the open's limits. `None`: not this one, whose chain of clusters is longer than that of
+    /// any file of the store, or lies in too many blocks of the FAT.
     fn delete_one(&mut self, f: &EmbEntry) -> Result<Option<bool>, SdError> {
         let g = self.io.geom;
         let max = g.clusters_for(MAX_SNAPSHOT as u64 * 2) as u32;
@@ -1314,9 +1363,8 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             .io
             .vm
             .device(|d| {
-                d.meter
-                    .allows(g.fat_blocks().min(max))
-                    .then(|| fat::chain(d, &g, f.first, max))
+                d.allows(DELETE_FAT_BLOCKS, WRITES_US)
+                    .then(|| fat::chain(d, &g, f.first, max, DELETE_FAT_BLOCKS))
                     .transpose()
             })
             .map_err(|_| SdError::Card)?;
@@ -1325,9 +1373,8 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             Some(None) => return Ok(None),
             None => return Ok(Some(false)),
         };
-        // Its entry is searched for twice, and each FAT block is read, and written to both copies.
-        let cost = 2 * FOLDER_BLOCKS_MAX + 16 + 3 * fat_blocks;
-        if !self.io.vm.device(|d| d.meter.allows(cost)) {
+        let cost = delete_cost(fat_blocks);
+        if !self.io.vm.device(|d| d.allows(cost, WRITES_US)) {
             return Ok(Some(false));
         }
         self.io
@@ -1490,7 +1537,8 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     /// Every `.EMB` file of the folder with its class, in the order of their ids.
     fn classify_all(&mut self) -> Result<Vec<(EmbEntry, Class)>, SdError> {
         let files = self.io.list_emb()?;
-        let mut all = Vec::with_capacity(files.len());
+        let mut all = Vec::new();
+        reserve(&mut all, files.len())?;
         let mut looks = 0;
         for f in files {
             let look = looks < ORPHANS_LOOKED_AT;
@@ -1552,6 +1600,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         for (i, (f, class)) in files.iter().enumerate() {
             match class {
                 Class::Segment { seg_no } => {
+                    reserve(&mut segs, 1)?;
                     let slots = (f.size / BLOCK as u32).saturating_sub(1);
                     segs.push(SegEntry {
                         seg_no: *seg_no,
@@ -1562,7 +1611,10 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
                         msgs: None,
                     });
                 }
-                Class::Snapshot(e) => found_snaps.push((*e, i)),
+                Class::Snapshot(e) => {
+                    reserve(&mut found_snaps, 1)?;
+                    found_snaps.push((*e, i));
+                }
                 Class::Unused | Class::Foreign => {}
             }
         }
@@ -1602,25 +1654,21 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         &mut self,
         files: Option<Vec<(EmbEntry, Class)>>,
     ) -> Result<(u16, Vec<EmbEntry>), SdError> {
-        let mut listed: Vec<u32> = self
-            .man
-            .segs
-            .iter()
-            .map(|s| s.file_id)
-            .chain(self.man.snaps.iter().map(|s| s.file_id))
-            .collect();
+        let mut listed: Vec<u32> = Vec::new();
+        reserve(&mut listed, self.man.segs.len() + self.man.snaps.len())?;
+        listed.extend(self.man.segs.iter().map(|s| s.file_id));
+        listed.extend(self.man.snaps.iter().map(|s| s.file_id));
         crate::small_sort::sort_by_key(&mut listed, |&id| id);
         let mut others = 0u16;
         let mut needless = Vec::new();
         let mut looks = 0;
-        let files: Vec<(EmbEntry, Option<Class>)> = match files {
-            Some(f) => f.into_iter().map(|(f, c)| (f, Some(c))).collect(),
-            None => {
-                let f = self.io.list_emb()?;
-                f.into_iter().map(|f| (f, None)).collect()
-            }
+        // One of the two is empty. They are not made into one list, which would need its own memory.
+        let (known, new) = match files {
+            Some(f) => (f, Vec::new()),
+            None => (Vec::new(), self.io.list_emb()?),
         };
-        for (f, class) in files {
+        let known = known.into_iter().map(|(f, c)| (f, Some(c)));
+        for (f, class) in known.chain(new.into_iter().map(|f| (f, None))) {
             if listed.binary_search(&f.id).is_ok() {
                 continue;
             }
@@ -2007,9 +2055,11 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             return Ok(self.man.counter);
         }
         self.held = false;
-        // Under the limit of an open, for the same reason. What it stops is left for the next one.
-        let meter = self.io.vm.device(|d| d.meter.clone());
-        meter.limit(OPEN_BLOCKS);
+        // Under the limits of an open, for the same reason. What they stop is left for the next one.
+        let meter = self.io.vm.device(|d| {
+            d.limit(OPEN_BLOCKS, OPEN_US);
+            d.meter.clone()
+        });
         let r = match self.scan_orphans(None) {
             Ok((_, needless)) => self.delete_needless(&needless).map(|_| ()),
             Err(e) => Err(e),
