@@ -451,6 +451,10 @@ input while the user is asked.
 | `lua keys` | How many keys went to the app, to the UI and to nobody |
 | `lua stat`, `lua reset` | Memory and stack figures; starts the counts anew |
 | `lua check` | How long one look takes whether the contacts and channels still say what the page that asks shows, as they are and as for 350 contacts |
+| `lua sound play <Hz> <ms> <level> [watch or stall]` | Plays one tone at level 0 (off) to 3; the level stays set. The log says whether the hardware was idle at the end, and the free internal memory before, during and after. `watch` also says when the hardware ended the tone; so does `stall`, which holds up the main thread until then |
+| `lua sound seq <level> <Hz>:<ms> ... [watch or stall]` | Plays a sequence, and says the same of each tone; 0 Hz is a pause |
+| `lua sound cut <count>` | Plays a tone and silences it at a random point, that many times: how often the DMA channel came to rest, the longest time that took, and the free internal memory before and after (while no app is open) |
+| `lua sound stop`, `lua sound stat` | Stops it and logs how long that took (while no app is open); the state of the sound hardware |
 | `lua times` | The longest times since the last call: the main thread's turn, hashing, loading, a call, a save, a page |
 
 These apps ask to send, always to the first channel:

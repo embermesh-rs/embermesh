@@ -136,12 +136,14 @@ use crate::screens::sendpage::{DraftErr, PromptEnd, SendDraft, draft};
 
 mod location;
 mod mesh;
+mod sound;
 #[cfg(test)]
 mod tests;
 
 pub use mesh::{CONTACTS_MAX, MESSAGES_MAX};
 #[cfg(any(test, feature = "sim"))]
 pub(crate) use mesh::{chat_id, parse_chat};
+pub use sound::{NOTES_MAX, Note, Notes, SoundCmd};
 
 /// The most bytes of an asset in one answer, and as many as an app gets that names no number.
 pub const ASSET_READ_MAX: u16 = 16_384;

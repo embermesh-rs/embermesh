@@ -17,6 +17,11 @@
 //! | `lua stat` | memory, the arbiter's state and the stacks' lowest marks |
 //! | `lua check` | how long the page about a message takes to look whether the contacts and channels still say the same, as they are and as for [`FULL`] contacts |
 //! | `lua times` | logs the longest times since the last report ([`super::app_times`]); so does the end of an app |
+//! | `lua sound play <Hz> <ms> <level> [watch or stall]` | one tone at level 0 (off) to 3, which stays set. It is played as in every image; the log says whether the hardware was idle at the end, and the free internal memory before, during and after. `watch` looks every 0.5 ms and says when the hardware ended it, `stall` too, and holds up the main thread until then |
+//! | `lua sound seq <level> <Hz>:<ms> ... [watch or stall]` | a sequence, the same way, each tone by itself; 0 Hz is a pause |
+//! | `lua sound stop` | stops it, and logs how long [`super::sound::silence`] took. Done by the UI task, so only while no app is open |
+//! | `lua sound cut <count>` | plays a tone and silences it at a random point, that many times: how often the DMA channel came to rest, the longest time that took, and the free internal memory before and after. Done by the UI task, as `stop`; the screen stands still meanwhile |
+//! | `lua sound stat` | the level, whether the hardware is held, whether it was given up, and the free internal memory |
 //! | `lua reset` | forgets the lowest mark of the app's stack |
 
 extern crate alloc;
@@ -29,6 +34,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use em_app::ui_bridge::UI_BRIDGE;
 use em_lua::vm::{End, Permissions};
+use em_ui::app::app_api::{Note, Notes};
 use em_ui::model::{ConvId, UiNode as _};
 use em_ui::screens::sendpage::draft;
 use em_ui::{InputEvent, Key};
@@ -41,6 +47,8 @@ use meshcore::rng::Rng as _;
 
 use super::apps::{self, Closed, OpenRequest, Session, internal_free};
 use super::input;
+use super::sound::{self, bench::Mode};
+use crate::pure::app_tone;
 
 /// A built-in app: its name, the start of its source, and what follows how often.
 struct Script {
@@ -175,6 +183,10 @@ pub(super) fn dropped(events: impl IntoIterator<Item = InputEvent>) {
 
 /// `lua kill`: which app (`None`: all in turn) and how often.
 static KILL: Signal<CriticalSectionRawMutex, (Option<usize>, u32)> = Signal::new();
+/// `lua sound stop`.
+static HUSH: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// `lua sound cut`: how often.
+static CUT: Signal<CriticalSectionRawMutex, u32> = Signal::new();
 /// The least stack an app left since the last `lua reset`, bytes.
 static LEAST_LEFT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
@@ -204,8 +216,14 @@ pub(super) fn note(closed: &Closed, from_card: bool) {
     super::app_times::report();
 }
 
-/// The UI task's turn: does what `lua kill` asked for.
+/// The UI task's turn: does what `lua sound stop`, `lua sound cut` and `lua kill` asked for.
 pub(super) async fn turn() {
+    if HUSH.try_take().is_some() {
+        sound::bench::time_silence().await;
+    }
+    if let Some(rounds) = CUT.try_take() {
+        sound::bench::cut(rounds).await;
+    }
     let Some((which, rounds)) = KILL.try_take() else {
         return;
     };
@@ -234,6 +252,104 @@ pub(super) async fn turn() {
         "bench: KILL END {done} of {rounds} threads deleted ({ended} had ended by themselves), internal and external free before {before:?} after {:?}, lowest internal {low}, least stack left {least}",
         (internal_free(), external_free())
     );
+}
+
+/// `lua sound ...` without the `sound`.
+fn sound_command<'a>(
+    words: &mut impl Iterator<Item = &'a str>,
+    r: &mut heapless::String<240>,
+) -> core::fmt::Result {
+    const USAGE: &str = "ERR lua sound: play <Hz> <ms> <0-3> [watch|stall], seq <0-3> <Hz>:<ms> ... [watch|stall], stop, cut <1-1000>, stat";
+    let level = |w: Option<&str>| app_tone::Level::from_number(w?.parse().ok()?);
+    let note = |hz: &str, ms: &str| {
+        Some(Note {
+            hz: hz.parse().ok()?,
+            ms: ms.parse().ok()?,
+        })
+    };
+    let mut notes = Notes::new();
+    let (at, mode) = match words.next() {
+        Some("play") => {
+            let one = words.next().zip(words.next());
+            let Some(one) = one.and_then(|(hz, ms)| note(hz, ms)) else {
+                return r.write_str(USAGE);
+            };
+            // It is empty.
+            let _ = notes.push(one);
+            let at = level(words.next());
+            match words.next() {
+                None => (at, Mode::Plain),
+                Some("watch") => (at, Mode::Watch),
+                Some("stall") => (at, Mode::Stall),
+                Some(_) => return r.write_str(USAGE),
+            }
+        }
+        Some("seq") => {
+            let at = level(words.next());
+            let mut mode = Mode::Plain;
+            while let Some(w) = words.next() {
+                mode = match w {
+                    "watch" => Mode::Watch,
+                    "stall" => Mode::Stall,
+                    _ => Mode::Plain,
+                };
+                if mode != Mode::Plain {
+                    // It is the last word.
+                    if words.next().is_some() {
+                        return r.write_str(USAGE);
+                    }
+                    break;
+                }
+                let one = w.split_once(':').and_then(|(hz, ms)| note(hz, ms));
+                if one.is_none_or(|n| notes.push(n).is_err()) {
+                    return r.write_str(USAGE);
+                }
+            }
+            (at, mode)
+        }
+        Some("stop") => {
+            HUSH.signal(());
+            apps::nudge();
+            return r.write_str("OK (see the log)");
+        }
+        Some("cut") => {
+            let rounds = words.next().and_then(|w| w.parse().ok());
+            let Some(rounds) = rounds.filter(|n| (1..=sound::bench::CUTS_MAX).contains(n)) else {
+                return r.write_str(USAGE);
+            };
+            let (level, _, broken) = sound::bench::state();
+            if broken || level == app_tone::Level::Off {
+                return write!(r, "ERR level {level:?} broken {broken}");
+            }
+            CUT.signal(rounds);
+            apps::nudge();
+            return r.write_str("OK (see the log)");
+        }
+        Some("stat") => {
+            let (level, held, broken) = sound::bench::state();
+            let free = internal_free();
+            return write!(
+                r,
+                "sound: {level:?} held {held} broken {broken} internal {free}"
+            );
+        }
+        _ => return r.write_str(USAGE),
+    };
+    let Some(at) = at else {
+        return r.write_str(USAGE);
+    };
+    if let Err(e) = app_tone::check(&notes) {
+        return write!(r, "ERR {e:?}");
+    }
+    if sound::bench::state().2 {
+        return r.write_str("ERR broken: the DMA did not rest once; restart the device");
+    }
+    sound::set_level(at);
+    if at == app_tone::Level::Off {
+        return r.write_str("OK off: nothing is played");
+    }
+    sound::bench::play(notes, mode);
+    r.write_str("OK (see the log)")
 }
 
 /// The contacts of a full table, for `lua check`.
@@ -351,6 +467,7 @@ pub fn command(cmd: &str) -> heapless::String<240> {
             r.write_str("OK")
         }
         "check" => check(&mut r),
+        "sound" => sound_command(&mut cmd.split_ascii_whitespace().skip(1), &mut r),
         "times" => {
             super::app_times::report();
             r.write_str("OK (see the log)")
@@ -378,7 +495,7 @@ pub fn command(cmd: &str) -> heapless::String<240> {
             )
         }
         _ => r.write_str(
-            "ERR lua: list, open, deny, hold, kill, key, click, ball, touch, keys, stat, check, times, reset",
+            "ERR lua: list, open, deny, hold, kill, key, click, ball, touch, keys, stat, check, sound, times, reset",
         ),
     };
     r
