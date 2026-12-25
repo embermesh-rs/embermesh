@@ -44,6 +44,11 @@
 //!    once the backup ends; on failure [`SdShared::discard_passphrase`]. `DeleteBackup` is
 //!    refused ([`StorageError::Unavailable`]) unless a passphrase was handed out since the last
 //!    `DeleteBackup` or failure, so the UI never reports a deletion that cannot happen.
+//! 5. A store belongs to one identity of the node. Each session gets the root key with the number of
+//!    its identity (`UiRole::sd_identity_gen`) and tells it with [`SdShared::start_identity`]. When
+//!    the node gets another identity ([`SdShared::identity_changed`]), the task writes what it is still
+//!    given, closes the store and starts a new session. Records and the last snapshot from before the
+//!    change only go to the session before it, those from after it only to the next one.
 //!
 //! Every lock here is short: nothing allocates or frees under it (the outbox is reserved with
 //! the history, snapshots are built on the mesh task outside the lock and swapped in, a taken
@@ -105,6 +110,11 @@ pub(super) struct Journal {
     dropped: u32,
     on: bool,
     nonce: u32,
+    /// The node has another identity than the storage task's session: so many records at the front
+    /// are from before that. Only those are for the session.
+    old: Option<usize>,
+    /// Messages before this one are of another identity: nothing about them is journaled.
+    since: u32,
 }
 
 impl Journal {
@@ -117,13 +127,42 @@ impl Journal {
             dropped: 0,
             on: false,
             nonce: 0,
+            old: None,
+            since: 0,
         })
+    }
+
+    /// The records for the storage task's session.
+    fn waiting(&self) -> usize {
+        self.old.unwrap_or(self.out.len())
+    }
+
+    /// The node has another identity from here on.
+    fn identity_changed(&mut self) {
+        match self.old {
+            None => self.old = Some(self.out.len()),
+            // Once more: the one in between has never had a session.
+            Some(n) => self.out.truncate(n),
+        }
+        // Not yet known: see `State::journal_from_here`.
+        self.since = u32::MAX;
+    }
+
+    /// A new session begins, for the identity the node has now if `now`. With `same`, its store is
+    /// that of the session before, and gets the old records too. Returns how many are dropped.
+    fn start_identity(&mut self, now: bool, same: bool) -> usize {
+        let Some(old) = self.old else { return 0 };
+        let dropped = if same { 0 } else { old };
+        self.out.drain(..dropped);
+        self.old = (!now).then_some(old - dropped);
+        dropped
     }
 
     /// Queues `r`, dropping the oldest when full. Never allocates.
     fn push(&mut self, r: LogRecord) {
         if self.out.len() >= OUTBOX_CAP.min(self.out.capacity()) {
             self.out.pop_front();
+            self.old = self.old.map(|n| n.saturating_sub(1));
             self.dropped = self.dropped.saturating_add(1);
         }
         self.out.push_back(r);
@@ -140,7 +179,14 @@ pub(super) struct SdSmall {
     /// A backup's passphrase was handed out and the backup was neither deleted nor discarded
     /// since: `DeleteBackup` has something to delete.
     backup_deletable: bool,
+    /// The identity the node has (`UiRole::sd_identity_gen`), and the one of the storage task's
+    /// session.
+    identity: u32,
+    session: u32,
     restore: Option<Zeroizing<Vec<u8>>>,
+    /// The role is to turn the contact overflow off (`UiRole::ui_overflow_hold`).
+    hold_overflow: bool,
+    /// The role holds all contacts of the open store: only then may a snapshot replace them.
     restored: bool,
     snapshot: Option<Snapshot>,
     snap_gen: Option<u32>,
@@ -169,7 +215,10 @@ impl SdSmall {
             commands: heapless::Deque::new(),
             pass: None,
             backup_deletable: false,
+            identity: 0,
+            session: 0,
             restore: None,
+            hold_overflow: false,
             restored: false,
             snapshot: None,
             snap_gen: None,
@@ -182,6 +231,12 @@ impl SdSmall {
             folder: None,
             folder_req: 0,
         }
+    }
+
+    /// Whether the store that is open, or was last, belongs to another identity than the node has now:
+    /// what the user asks for is not for that one, nor for the next.
+    fn between_identities(&self) -> bool {
+        self.identity != self.session
     }
 
     fn state(&self) -> StorageState {
@@ -308,9 +363,20 @@ impl State {
             .unwrap_or((u64::from(self.journal.nonce) << 32) | u64::from(e.id.0))
     }
 
+    /// Whether what happens to message `id` is journaled.
+    fn journals(&self, id: MsgId) -> bool {
+        self.journal.on && id.0 >= self.journal.since
+    }
+
+    /// The messages from the next one on belong to the identity that the node has now. The ones that
+    /// came with the change may belong to either, so they are not journaled.
+    pub(super) fn journal_from_here(&mut self) {
+        self.journal.since = self.hist.next_id();
+    }
+
     /// Journals the message `id` (just stored).
     pub(super) fn journal_msg(&mut self, id: MsgId) {
-        if !self.journal.on {
+        if !self.journals(id) {
             return;
         }
         let Some(e) = self.hist.get(id) else { return };
@@ -335,7 +401,7 @@ impl State {
 
     /// Journals the delivery state of message `id` (just changed).
     pub(super) fn journal_delivery(&mut self, id: MsgId) {
-        if !self.journal.on {
+        if !self.journals(id) {
             return;
         }
         let Some(e) = self.hist.get(id) else { return };
@@ -355,7 +421,7 @@ impl State {
 
     /// Journals that `conv` was read up to message `last`.
     pub(super) fn journal_read(&mut self, conv: ConvId, last: MsgId) {
-        if !self.journal.on {
+        if !self.journals(last) {
             return;
         }
         let uid = match self.hist.get(last) {
@@ -371,6 +437,7 @@ impl State {
         if !on {
             // Dropping records wipes them; the reserved memory stays (no free here).
             self.journal.out.clear();
+            self.journal.old = self.journal.old.map(|_| 0);
         }
         self.journal.on = on;
         self.journal.nonce = nonce;
@@ -423,6 +490,7 @@ impl UiBridge {
         let r = self
             .with_sd(|d| match d.state() {
                 StorageState::NoCard => Err(StorageError::Unavailable),
+                _ if d.between_identities() => Err(StorageError::Busy),
                 // No backup of this boot to delete: say so instead of a deletion that never
                 // happens.
                 _ if cmd == StorageCommand::DeleteBackup && !d.backup_deletable => {
@@ -474,6 +542,7 @@ impl UiBridge {
         let (r, old) = self
             .with_sd(|d| {
                 let r = match d.state() {
+                    StorageState::Ready if d.between_identities() => Err(StorageError::Busy),
                     StorageState::Ready => {
                         let waits =
                             |c: &&mut StorageCommand| matches!(c, StorageCommand::ListFolder(_));
@@ -531,6 +600,36 @@ impl UiBridge {
         self.sd_wake.signal(());
     }
 
+    /// At the start of an exchange, on the mesh task: whether the node has got another identity since
+    /// the last one. The card's store belongs to the one before, so it is not told of anything new
+    /// from here on. What it still gets are the records that wait and a last snapshot. The contacts
+    /// that only that store and the overflow have are forgotten then, as by a restart.
+    pub(super) fn sd_identity(&self, role: &mut dyn UiRole) -> bool {
+        let identity = role.sd_identity_gen();
+        let Some((false, restored)) = self.with_sd(|d| (d.identity == identity, d.restored)) else {
+            return false;
+        };
+        let last = if restored { build_snapshot(role) } else { None };
+        role.ui_overflow_forget();
+        let old = self.with_sd(|d| {
+            d.identity = identity;
+            d.commands.clear();
+            d.backup_deletable = false;
+            d.restored = false;
+            d.snap_gen = None;
+            d.snap_due = None;
+            d.snap_requested = true;
+            d.folder_req = d.folder_req.wrapping_add(1);
+            let old = last.map(|s| d.snapshot.replace(s));
+            (d.restore.take(), d.folder.take(), old)
+        });
+        // Wiped and freed here, outside the lock.
+        drop(old);
+        self.with(|s| s.journal.identity_changed());
+        self.sd_wake.signal(());
+        true
+    }
+
     /// The card side of an exchange, on the mesh task: hands a restored contacts snapshot to
     /// the role, produces snapshots when due and wakes the storage task when records wait.
     pub(super) fn sd_exchange(&self, role: &mut dyn UiRole, now: u32) {
@@ -545,9 +644,15 @@ impl UiBridge {
                 s.set_journal(on, nonce);
             }
         });
+        if self.with_sd(|d| core::mem::take(&mut d.hold_overflow)) == Some(true) {
+            role.ui_overflow_hold();
+        }
         if let Some(bytes) = restore {
-            role.ui_overflow_restore(&bytes);
-            self.with_sd(|d| d.restored = true);
+            let whole = role.ui_overflow_restore(&bytes).is_some();
+            if !whole {
+                ::log::warn!("sd: no memory for all contacts of the card; no snapshots");
+            }
+            self.with_sd(|d| d.restored = whole);
             // The bytes are freed here, outside the lock.
             drop(bytes);
         }
@@ -899,10 +1004,11 @@ impl SdShared {
         self.0
             .with(|s| {
                 let mut n = 0;
-                while !out.is_full() {
+                while !out.is_full() && s.journal.waiting() > 0 {
                     let Some(r) = s.journal.out.pop_front() else {
                         break;
                     };
+                    s.journal.old = s.journal.old.map(|n| n - 1);
                     // Cannot fail: `out` is not full.
                     let _ = out.push(r);
                     n += 1;
@@ -912,9 +1018,43 @@ impl SdShared {
             .unwrap_or(0)
     }
 
-    /// Journal records waiting.
+    /// Journal records waiting for the storage task's session.
     pub fn records_waiting(&self) -> usize {
-        self.0.with(|s| s.journal.out.len()).unwrap_or(0)
+        self.0.with(|s| s.journal.waiting()).unwrap_or(0)
+    }
+
+    /// The storage task begins a session with the root key of `identity`
+    /// (`UiRole::sd_identity_gen`). What is left of another identity before it can go nowhere: its
+    /// folder cannot be opened any more. Returns how many records that were. With `same_key`, the key
+    /// is that of the session before (it was changed and changed back): its records stay. Commands
+    /// from before the change go in any case.
+    pub fn start_identity(&self, identity: u32, same_key: bool) -> usize {
+        let started = self.0.with_sd(|d| {
+            if d.session == identity {
+                return None;
+            }
+            d.session = identity;
+            // Without a history there are no exchanges that would tell.
+            if (identity.wrapping_sub(d.identity) as i32) > 0 {
+                d.identity = identity;
+            }
+            d.commands.clear();
+            Some((d.identity == identity, d.snapshot.take()))
+        });
+        let Some((now, old)) = started.flatten() else {
+            return 0;
+        };
+        // Wiped and freed here, outside the lock.
+        drop(old);
+        self.0
+            .with(|s| s.journal.start_identity(now, same_key))
+            .unwrap_or(0)
+    }
+
+    /// Whether the node has another identity than the one of [`start_identity`](Self::start_identity).
+    /// [`changed`](Self::changed) returns when that happens.
+    pub fn identity_changed(&self) -> bool {
+        self.0.with_sd(|d| d.between_identities()).unwrap_or(false)
     }
 
     /// Records dropped because the outbox was full, since the last call.
@@ -927,12 +1067,57 @@ impl SdShared {
     /// Hands over the card's contacts snapshot (concatenated 152-byte records; empty when the
     /// card has none). The next mesh exchange gives it to the role, which turns the contact
     /// overflow on and keeps the contacts not in its internal table; snapshots are produced
-    /// from then on. Call it once per opened store; a second call merges again. The records are
-    /// wiped when the role has taken them.
+    /// from then on, if there was memory for all contacts. Call it once per opened store; a second
+    /// call merges again. A snapshot from before it is dropped, and made again: it may lack contacts
+    /// that this card has. The records are wiped when the role has taken them.
     pub fn restore_contacts(&self, records: Zeroizing<Vec<u8>>) {
-        let old = self.0.with_sd(|d| d.restore.replace(records));
-        drop(old);
+        self.hold_snapshots(Some(records));
         self.0.mesh.raise(MeshEvent::TIMER);
+    }
+
+    /// Instead of [`restore_contacts`](Self::restore_contacts), when the card's contacts cannot be
+    /// read into memory: until the next opened store there are no snapshots, and no contact goes from
+    /// the node's table into the overflow, where nothing would save it.
+    pub fn contacts_not_restored(&self) {
+        self.hold_snapshots(None);
+        self.0
+            .with_sd(|d| d.hold_overflow = d.identity == d.session);
+        self.0.mesh.raise(MeshEvent::TIMER);
+    }
+
+    /// Instead of [`restore_contacts`](Self::restore_contacts), when the role has all contacts of
+    /// the card's snapshot already (see [`contacts_whole`](Self::contacts_whole)): snapshots go on.
+    pub fn contacts_held(&self) {
+        self.0.with_sd(|d| {
+            d.restored = d.identity == d.session;
+            d.snap_requested = true;
+        });
+        self.0.mesh.raise(MeshEvent::TIMER);
+    }
+
+    /// Whether the role has every contact that the open store had, so that the snapshots are made
+    /// from all of them.
+    pub fn contacts_whole(&self) -> bool {
+        self.0
+            .with_sd(|d| d.restored && d.identity == d.session)
+            .unwrap_or(false)
+    }
+
+    /// No snapshots until `restore` is with the role.
+    fn hold_snapshots(&self, restore: Option<Zeroizing<Vec<u8>>>) {
+        let old = self.0.with_sd(|d| {
+            if d.between_identities() {
+                // Of the identity before.
+                return (restore, None);
+            }
+            d.restored = false;
+            d.hold_overflow = false;
+            let snapshot = d.snapshot.take();
+            d.snap_requested |= snapshot.is_some();
+            (core::mem::replace(&mut d.restore, restore), snapshot)
+        });
+        // Wiped and freed here, outside the lock.
+        drop(old);
     }
 
     /// Asks for a snapshot of the current tables now, outside the 15-minute limit: before a

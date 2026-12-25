@@ -15,6 +15,9 @@
 
 use embedded_sdmmc::{Block, BlockDevice, BlockIdx};
 
+use crate::meter::{Clock, Metered};
+use crate::store::OpenError;
+
 /// The volume layout, read from the MBR and the boot sector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Geom {
@@ -217,6 +220,10 @@ pub(crate) fn read_geom<D: BlockDevice>(dev: &D) -> Result<Geom, GeomError<D::Er
         return Err(GeomError::NotFat);
     }
     let start = le32(&mbr, 446 + 8);
+    // Not an error of the card, as which a read past its end would count.
+    if start >= card_blocks {
+        return Err(GeomError::NotFat);
+    }
     let bpb = read(dev, start).map_err(GeomError::Device)?;
     let bytes_per_sector = le16(&bpb, 11);
     let spc = u32::from(bpb[13]);
@@ -303,27 +310,147 @@ pub(crate) fn read_geom<D: BlockDevice>(dev: &D) -> Result<Geom, GeomError<D::Er
     })
 }
 
+/// The FSInfo sector: its block and what it holds, if the volume has a valid one.
+fn read_fsinfo<D: BlockDevice>(dev: &D, g: &Geom) -> Result<Option<(u32, Block)>, D::Error> {
+    let Some(at) = g.fsinfo else { return Ok(None) };
+    let b = read(dev, at)?;
+    let valid = le32(&b, 0) == 0x4161_5252 && le32(&b, 484) == 0x6141_7272;
+    Ok(valid.then_some((at, b)))
+}
+
+/// The block of the FAT where an FSInfo sector says the next free cluster is, or 0.
+fn hint(g: &Geom, fsinfo: &Block) -> u32 {
+    let hint = le32(fsinfo, 492);
+    if g.valid_cluster(hint) {
+        g.locate_in_fat(hint).map_or(0, |(blk, _)| blk)
+    } else {
+        0
+    }
+}
+
 /// Sets the FSInfo free-cluster count to "unknown" (0xFFFFFFFF) if it is not already. A card that
 /// takes no writes can still be read, so that the write fails is no error: the count is only a hint,
 /// and the next open tries again. Returns the block of the FAT where the sector says the next free
 /// cluster is (0 without a usable hint): only a place to start searching from.
 pub(crate) fn invalidate_fsinfo_count<D: BlockDevice>(dev: &D, g: &Geom) -> Result<u32, D::Error> {
-    let Some(at) = g.fsinfo else { return Ok(0) };
-    let mut b = read(dev, at)?;
-    if le32(&b, 0) != 0x4161_5252 || le32(&b, 484) != 0x6141_7272 {
+    let Some((at, mut b)) = read_fsinfo(dev, g)? else {
         return Ok(0);
-    }
-    let hint = le32(&b, 492);
-    let hint = if g.valid_cluster(hint) {
-        g.locate_in_fat(hint).map_or(0, |(blk, _)| blk)
-    } else {
-        0
     };
     if le32(&b, 488) != 0xFFFF_FFFF {
         b[488..492].fill(0xFF);
         let _ = write(dev, at, &b);
     }
-    Ok(hint)
+    Ok(hint(g, &b))
+}
+
+/// Free clusters in one block of the FAT that a new folder of the store is sure to fit in: two
+/// directories, one more cluster for each that they are in, and four small files.
+const ROOM: u64 = 16;
+
+/// A search for room on a card before a store is created on it, a few blocks of the FAT at a time.
+///
+/// embedded-sdmmc looks for a free cluster from the place that the FSInfo sector names, in one call.
+/// On a large card that is almost full, or with an old value there, that can read tens of thousands
+/// of blocks. This puts a place with room there. Nothing else on the card changes.
+pub struct RoomSearch<D> {
+    /// Without a limit: only so that the code for the card is the same as that of the store.
+    dev: Metered<D>,
+    room: Option<Room>,
+}
+
+impl<D> core::fmt::Debug for RoomSearch<D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RoomSearch")
+            .field("room", &self.room)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+struct Room {
+    g: Geom,
+    /// The next FAT block to look at, and how many are left.
+    at: u32,
+    left: u32,
+    /// The first block with any free cluster.
+    any: Option<u32>,
+}
+
+impl<D: BlockDevice> RoomSearch<D> {
+    /// A search on the card `dev`.
+    pub fn new(dev: D) -> Self
+    where
+        D: Clock,
+    {
+        Self {
+            dev: Metered::new(dev),
+            room: None,
+        }
+    }
+
+    /// The card, for [`SdStore::open`](crate::SdStore::open).
+    pub fn into_card(self) -> D {
+        self.dev.dev
+    }
+
+    /// Reads up to `max_blocks` blocks of the FAT, and two more in the first call. `Ok(true)`: the
+    /// search is over. `Ok(false)`: call it again.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError::Full`] when the card has no free cluster, [`OpenError::Card`] and
+    /// [`OpenError::NotFat`] as for an open.
+    pub fn step(&mut self, max_blocks: u32) -> Result<bool, OpenError> {
+        let dev = &self.dev;
+        let r = match &mut self.room {
+            Some(r) => r,
+            None => {
+                let g = read_geom(dev).map_err(|e| match e {
+                    GeomError::Device(_) => OpenError::Card,
+                    GeomError::NotFat => OpenError::NotFat,
+                })?;
+                let Some((_, b)) = read_fsinfo(dev, &g).map_err(|_| OpenError::Card)? else {
+                    // Nowhere to put a place. A FAT16 volume has 256 blocks to search at most.
+                    return Ok(true);
+                };
+                self.room.insert(Room {
+                    at: hint(&g, &b),
+                    left: g.fat_blocks(),
+                    any: None,
+                    g,
+                })
+            }
+        };
+        for _ in 0..max_blocks.max(1) {
+            if r.left == 0 {
+                // Scattered ones may do. If there are none at all, no open has to look for them.
+                return r.found(dev, r.any.ok_or(OpenError::Full)?);
+            }
+            let (free, _) = count_free_part(dev, &r.g, r.at, 1).map_err(|_| OpenError::Card)?;
+            if free >= ROOM {
+                return r.found(dev, r.at);
+            }
+            if free > 0 {
+                r.any.get_or_insert(r.at);
+            }
+            r.at = (r.at + 1) % r.g.fat_blocks();
+            r.left -= 1;
+        }
+        Ok(false)
+    }
+}
+
+impl Room {
+    /// Lets the FSInfo sector name the first cluster of the FAT block `blk`.
+    fn found<D: BlockDevice>(&self, dev: &D, blk: u32) -> Result<bool, OpenError> {
+        if let Some((at, mut b)) = read_fsinfo(dev, &self.g).map_err(|_| OpenError::Card)? {
+            let c = (blk * self.g.per_fat_block()).max(2);
+            b[492..496].copy_from_slice(&c.to_le_bytes());
+            // As above: only a hint.
+            let _ = write(dev, at, &b);
+        }
+        Ok(true)
+    }
 }
 
 /// Counts free clusters by reading the whole first FAT.
@@ -396,7 +523,20 @@ pub(crate) fn chain_len<D: BlockDevice>(
     first: u32,
     max: u32,
 ) -> Result<Option<u32>, D::Error> {
+    Ok(chain(dev, g, first, max, u32::MAX)?.map(|(clusters, _)| clusters))
+}
+
+/// [`chain_len`], and how often the chain goes on in another FAT block: what
+/// [`free_chain`] reads and writes. Also `None` when that is more than `max_fat_blocks`.
+pub(crate) fn chain<D: BlockDevice>(
+    dev: &D,
+    g: &Geom,
+    first: u32,
+    max: u32,
+    max_fat_blocks: u32,
+) -> Result<Option<(u32, u32)>, D::Error> {
     let mut n = 0u32;
+    let mut fat_blocks = 0u32;
     let mut c = first;
     // The FAT block last read: a chain mostly stays within one.
     let mut cur: Option<(u32, Block)> = None;
@@ -409,13 +549,19 @@ pub(crate) fn chain_len<D: BlockDevice>(
         };
         let b = match cur.take() {
             Some((have, b)) if have == blk => b,
-            _ => read(dev, g.fat_start + blk)?,
+            _ => {
+                if fat_blocks == max_fat_blocks {
+                    return Ok(None);
+                }
+                fat_blocks += 1;
+                read(dev, g.fat_start + blk)?
+            }
         };
         n += 1;
         c = g.get(&b, at);
         cur = Some((blk, b));
     }
-    Ok(Some(n))
+    Ok(Some((n, fat_blocks)))
 }
 
 /// Frees the cluster chain that starts at `first` (see [`flush_fat`] for the FAT copies) and

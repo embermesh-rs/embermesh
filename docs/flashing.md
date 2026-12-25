@@ -1320,7 +1320,17 @@ is in the slot and you allow it.
 - **Key loss:** the folder is encrypted with a key that comes from the node's private key. If the
   node is reset (`erase`, `--erase-data`) or gets another identity, the folder can never be read
   again, by anyone. Make backups. A folder from another identity is left alone; the Storage screen
-  offers to delete such folders.
+  offers to delete such folders. If the key is changed while the node runs (by the app, or with
+  `set prv.key`), the device finishes the open folder, leaves it, and asks about the card for the new
+  identity, without a restart. What a key change does:
+  - **Contacts that are only on the card stay in the old folder** and are gone from the node. Make a
+    backup first. Contacts in the node's own table, and the channels, stay and go into the new folder.
+  - Messages from after the change wait (the newest 256 entries) until you allow the new folder. If
+    the card is out at the change, the ones from before it that were not saved yet are lost for the
+    card.
+  - If the card is out at the change, contacts that were only in memory, because they did not fit in
+    the node's own table and were not saved yet, are forgotten. They do not come back with the old key.
+  - The chats on the screen stay until the next restart; the new folder does not get them.
 - **Look at the card:** Storage screen, "Browse files" lists the folders and files with their sizes.
   It only shows them: nothing can be opened, copied or deleted there. The names are the short ones
   (8 characters, a dot and 3), as the device uses them: a file that shows as `UTILIT~1.LUA` has a name
