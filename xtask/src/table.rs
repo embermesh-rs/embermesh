@@ -79,7 +79,8 @@ impl Chip {
 /// How far a board has come towards a supported release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BoardStatus {
-    /// Tested on hardware and soaked: released without a caveat.
+    /// Tested on hardware, and soaked or in daily use: released without a caveat. (The T-Deck is in
+    /// daily use; no 24 h soak is on record.)
     Released,
     /// Built and released, but marked "Untested" in the release notes and the web flasher: not
     /// tested on hardware, or not soaked yet. Expect bugs.
