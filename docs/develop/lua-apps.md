@@ -102,6 +102,7 @@ answers them with the same code.
 | `messages.since([id])` | New messages, the `id` for the next call, and whether some are lost |
 | `messages.on(fn)` | Calls `fn()` when there are new messages; `messages.on(nil)` ends that |
 | `send.ask{chat=, text=, done=}` | Asks the user to send a message. `done` gets `"sent"`, `"failed"`, `"cancelled"` or `"timeout"` |
+| `location.get()` | Where the device is, from its GPS: a table with `on`, `fix`, `sats`, `lat`, `lon`, `age` (below) |
 
 - Without permission, or with a wrong argument, a call is an error. If it did not work for another
   reason it returns nil and a word: `"not found"`, `"too big"`, `"full"`, `"busy"`, `"no card"`,
@@ -109,6 +110,7 @@ answers them with the same code.
 - Arguments are nil, booleans, whole numbers, strings, and tables of these, up to 8 KiB together:
   more is `nil, "too big"`. A table is a list without holes or has only strings as keys, and a
   metatable has no effect on it.
+- `node.info()` never has the position; `location.get()` does, and only with the permission `location`.
 - `node.info()` has `name`, `battery` (percent; nil on USB), `battery_mv`, `charging`, `time` (Unix time),
   `uptime` (seconds) and `radio`, a table with `state` (`"starting"`, `"ok"`, `"tx off"`, `"fault"`),
   `freq_khz`, `bw_hz`, `sf`, `cr` and `tx_dbm`. What is not known is nil.
@@ -176,6 +178,45 @@ anything**, only ask the user to.
 - Reading does not mark anything as read.
 - `contacts.list`, `channels.list`, `messages.list`, `messages.since` and `send.ask` wait when an app calls
   them all the time: together 20 times in a second, and 4 times at once.
+
+### Where the device is
+
+`location.get()` needs the permission `location` and has no arguments. It reads the GPS receiver's
+state that the UI already has. The node rebuilds that about once a second, and at once when the GPS is
+switched on or off or its module is found or lost, so a switch-off reaches an app within the next
+exchange of the node with the UI, normally well under a second. `location.get` switches nothing on. An
+app cannot turn the GPS on or off.
+
+```lua
+local p, why = location.get()
+-- p = { on = true, fix = true, sats = 9, lat = 48117300, lon = 11516667, age = 12 }
+```
+
+| Field | Meaning |
+|---|---|
+| `on` | The receiver is switched on: by the switch in Settings or the console's `gps on`, or for one window by `gps once` |
+| `fix` | Its last solution is a satellite fix. False when it is off |
+| `sats` | Satellites used in the last solution. 0 when it is off |
+| `lat`, `lon` | The position in millionths of a degree, exact: latitude north and longitude east are positive |
+| `age` | Whole seconds since that position was measured |
+
+- `lat`, `lon` and `age` are all there or all nil. They are nil **while the GPS is off**, although the
+  receiver keeps its last position: whoever switches the GPS off does not expect an app to read the last
+  place. They are nil too before the first position since the device started.
+- With the GPS on and no fix at the moment (`fix` false) the last position is given, with its growing
+  `age`, until a new fix replaces it.
+- A device without a GPS (or an image of another board) returns `nil, "not found"`. An app that was
+  not allowed `location` gets an error, as for any other call.
+- `age` is counted on a clock of 32 bits in milliseconds, which wraps after 49.7 days. A position
+  older than that reads as a younger one. The age is 0 where the position is newer than the clock the
+  app was served with, by at most a minute; any other difference counts as an age, up to 49.7 days
+  less that minute.
+- The position is exact, and it is the device's, which is usually its user's. Any app with `location`
+  can keep a track of it with `store`, which is written to the card; the approval page has the line
+  "See exactly where you are, or were last." and no line in colour for that. An app that may also
+  `messages.send` can offer a message that contains it, which the page says in colour ("A message it
+  offers can contain where you are."), and one with `background` as well gets "It can record where you
+  go while it runs." (once `background` is served). `node.info()` never has the position.
 
 ### Asking to send a message
 
@@ -332,6 +373,7 @@ The rest is what happens, one step each, 100 ms apart:
 | `"tap X Y"` | Touches the screen |
 | `cancel`, `send` | Answers the page that asks whether to send a message, as soon as that takes it |
 | `"message CHAT TEXT"` | A message comes in. The chats are those of a made-up node: `#0` to `#3`, and `@025806112209` is one of its contacts |
+| `"gps off"`, `"gps nofix"`, `"gps cold"`, `"gps LAT LON"` | The made-up GPS is switched off; is on and searching, keeping its last position; is on and never had a position; or has a fix at that place in degrees, as `"gps 48.1173 11.5167"`. It starts with a fix at a sample place, 12 seconds old whenever the app asks |
 | `"wait MS"` | Lets time pass. A dialog ignores the first 400 ms, and after a minute the screen is dark |
 | `"shot NAME"` | Writes `NAME.png` and, three times as large, `NAME@3x.png` |
 | `"card out"`, `"card in"` | Takes the card out, puts it back |
@@ -429,11 +471,11 @@ A new test app is a file in `app_scripts` and its name in the list in `app_bench
 ## What is missing
 
 **Tests on a device.** Opening apps from the card, approving them, saving their data, and the page that
-asks before a message is sent are tested on a PC only. The permissions the firmware grants are `SERVED`
-in `fw-esp/src/tdeck/app_shelf.rs`; an app that asks for another one shows as one that needs a newer
-firmware. `APP.CFG` knows three more names, `location`, `background` and `sound`, but the firmware
-does not grant them yet, so an app that asks for one needs a newer firmware. An app that asks for
-one of them must say `api=2` or higher; with `api=1` its `APP.CFG` is broken.
+asks before a message is sent, and `location.get`, are tested on a PC only. The permissions the
+firmware grants are `SERVED` in `fw-esp/src/tdeck/app_shelf.rs`; an app that asks for another one shows
+as one that needs a newer firmware. `APP.CFG` knows two more names, `background` and `sound`, but the
+firmware does not grant them yet, so an app that asks for one needs a newer firmware. An app that asks
+for `location`, `background` or `sound` must say `api=2` or higher; with `api=1` its `APP.CFG` is broken.
 
 `em_lua::host::Host` has no function that sends, on purpose; an operation of `Host::call` may only ask.
 After a restart no message of an app can be retried or resent, because the card keeps only that an app

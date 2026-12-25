@@ -2481,6 +2481,7 @@ pub const SAMPLE_GPS_FIX: GpsStatus = GpsStatus {
     sats: 9,
     position_e6: Some((48_117_300, 11_516_667)),
     alt_m: Some(545),
+    pos_at_ms: Some(0),
 };
 
 /// A synced UI on the Settings page `page` of `n` (Advanced through the Radio page's link).
@@ -2645,6 +2646,7 @@ fn settings_scenarios(out: &mut Vec<(&'static str, Ui)>) {
                 sats: 3,
                 position_e6: Some((-33_854_667, 151_209_300)),
                 alt_m: Some(12),
+                pos_at_ms: Some(0),
             },
         ),
         (

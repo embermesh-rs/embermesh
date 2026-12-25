@@ -134,6 +134,7 @@ use crate::model::{BatterySource, ConvId, NodeStatus, RadioState, UiNode};
 use crate::screens::appui::{AppUi, Refused};
 use crate::screens::sendpage::{DraftErr, PromptEnd, SendDraft, draft};
 
+mod location;
 mod mesh;
 #[cfg(test)]
 mod tests;
@@ -744,6 +745,10 @@ impl AppApi {
             call::SEND_ASK => {
                 self.ask(request, node, now_ms)?;
                 w.value(Value::Bool(true))?;
+            }
+            call::LOCATION_GET => {
+                let [] = args(request)?;
+                location::write(w, &node.status(), now_ms)?;
             }
             _ => return Err(Status::Unsupported.into()),
         }

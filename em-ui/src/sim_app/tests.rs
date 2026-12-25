@@ -900,3 +900,98 @@ fn steps_are_read_from_words() {
     let long = format!("message #0 {}", "x".repeat(161));
     assert!(Step::parse(&long).is_err());
 }
+
+// ---- location ----
+
+/// An app that prints what `location.get` says whenever a message comes in.
+const WHERE: &str = r#"
+    messages.on(function()
+      local l, why = location.get()
+      if not l then print(why) return end
+      print(l.on, l.fix, l.sats, l.lat, l.lon, l.age)
+    end)
+"#;
+
+#[test]
+fn an_app_with_location_sees_what_the_simulated_gps_does() {
+    let dir = Dir::new("where");
+    let app = dir.app("location,messages.read", WHERE);
+    let steps = [
+        "message #0 a",
+        "gps off",
+        "message #0 b",
+        "gps nofix",
+        "message #0 c",
+        "gps cold",
+        "message #0 d",
+        "gps 48.1173 -11.5167",
+        "message #0 e",
+        "wait 5000",
+        "message #0 f",
+    ];
+    let p = dir.play(app, &steps, Play::default()).expect("it opens");
+    assert_eq!(p.end, End::Stopped);
+    let fixed = "true\ttrue\t9\t48117300\t11516667\t12";
+    let want = [
+        fixed,
+        "false\tfalse\t0\tnil\tnil\tnil",
+        "true\tfalse\t2\t48117300\t11516667\t12",
+        "true\tfalse\t0\tnil\tnil\tnil",
+        "true\ttrue\t9\t48117300\t-11516700\t12",
+        // The age of the simulated position does not depend on how long the run took.
+        "true\ttrue\t9\t48117300\t-11516700\t12",
+    ];
+    assert_eq!(p.log, want.join("\n") + "\n");
+}
+
+#[test]
+fn an_app_without_the_permission_gets_an_error_not_a_position() {
+    let dir = Dir::new("where-denied");
+    let main = "print(pcall(location.get))";
+    let p = dir.run(main, &["wait 1"]);
+    assert!(p.log.starts_with("false\t"), "{}", p.log);
+    assert!(!p.log.contains("48117300"), "{}", p.log);
+}
+
+#[test]
+fn location_needs_api_2_in_the_description() {
+    let dir = Dir::new("where-api");
+    let app = dir.app("location", "print(1)");
+    let cfg = "api=1\nid=TEST\nname=Test\nversion=1\npermissions=location\n";
+    std::fs::write(app.join("app.cfg"), cfg).expect("written");
+    let e = dir.play(app, &[], Play::default()).expect_err("api 1");
+    assert!(e.contains("BadCfg"), "{e}");
+}
+
+#[test]
+fn the_gps_step_reads_off_nofix_cold_and_a_place() {
+    use super::device::Gps;
+    let one = |s: &str| steps_of(&[s]);
+    assert_eq!(one("gps off"), [Step::Gps(Gps::Off)]);
+    assert_eq!(one("gps nofix"), [Step::Gps(Gps::NoFix)]);
+    assert_eq!(one("gps cold"), [Step::Gps(Gps::Cold)]);
+    assert_eq!(
+        one("gps 48.1173 -11.5167"),
+        [Step::Gps(Gps::At(48_117_300, -11_516_700))]
+    );
+    assert_eq!(
+        one("gps 90 180"),
+        [Step::Gps(Gps::At(90_000_000, 180_000_000))]
+    );
+    assert_eq!(one("gps -0.000001 0"), [Step::Gps(Gps::At(-1, 0))]);
+    for bad in [
+        "gps",
+        "gps on",
+        "gps 1",
+        "gps 1 2 3",
+        "gps a b",
+        "gps 90.1 0",
+        "gps 0 180.5",
+        "gps nan 0",
+        "gps 0 inf",
+        "gps OFF",
+        "gps  off",
+    ] {
+        assert!(Step::parse(bad).is_err(), "{bad:?}");
+    }
+}

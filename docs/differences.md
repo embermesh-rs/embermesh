@@ -1064,7 +1064,11 @@ from it:
   shows the recipient and the text, and sends it after the user presses Send. While an app is open the
   WiFi is off. The approvals are in 16 new files in the internal flash, `/lua_ok0` to `/lua_okf`;
   other firmware ignores them. An app takes about 25 KiB of internal memory while it is open; without
-  that much in one piece it does not open, and a page says so.
+  that much in one piece it does not open, and a page says so. An app with the permission `location`
+  can read the device's GPS position (exact, with its age) while the GPS is on (the Settings switch, `gps on`,
+  or the window of `gps once`); with the GPS off it gets none. It cannot switch the GPS on, and `node.info()` never has the position. Nothing on air, in the
+  companion protocol, in the CLI or in the stored files changes: an approval has room for the new
+  permission bits already, and approvals from before stay valid.
 
 ### The microSD card
 

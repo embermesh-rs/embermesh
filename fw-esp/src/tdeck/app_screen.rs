@@ -48,7 +48,7 @@ use esp_hal::dma::DmaTxBuf;
 use log::{info, warn};
 
 use super::app_card;
-use super::app_shelf::{SERVED, Tasks};
+use super::app_shelf::{BUILT_IN, Tasks};
 use super::app_times::{self, What};
 use super::apps::{self, Closed, OpenErr, OpenRequest, Request, Session, Why};
 use super::backlight::Backlight;
@@ -192,7 +192,9 @@ fn take_app(node: &mut Node) -> Option<Opening> {
     }
     let request = apps::take_open()?;
     let perms = if request.permissions.fullscreen {
-        SERVED
+        // Not the position: the bench image logs what its apps print, and a built-in app that
+        // read the position could print it.
+        BUILT_IN
     } else {
         Perms::NONE
     };

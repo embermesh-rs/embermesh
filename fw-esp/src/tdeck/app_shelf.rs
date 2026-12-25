@@ -59,7 +59,11 @@ use crate::pure::app_run::{Card, Running};
 use crate::pure::app_shelf::{AppShelf, CardView, Platform, StartApp};
 
 /// The permissions this firmware can serve. An app that asks for another one needs a newer firmware.
-pub const SERVED: Perms = Perms::FULLSCREEN
+pub const SERVED: Perms = BUILT_IN.with(Perms::LOCATION);
+
+/// What the apps built into the bench image get when opened with `lua open`: [`SERVED`] without the
+/// position, because that image logs what they print.
+pub const BUILT_IN: Perms = Perms::FULLSCREEN
     .with(Perms::CONTACTS)
     .with(Perms::CHANNELS)
     .with(Perms::MSG_READ)

@@ -294,6 +294,9 @@ pub struct GpsStatus {
     pub position_e6: Option<(i32, i32)>,
     /// Altitude of the last fix, metres.
     pub alt_m: Option<i32>,
+    /// When `position_e6` was measured, on the wrapping millisecond clock of the UI; `None` where
+    /// it is. An age would change every second, so the status carries the time instead.
+    pub pos_at_ms: Option<u32>,
 }
 
 // The position must not reach logs through `{:?}` (of this, or of a `NodeStatus` or the
@@ -311,6 +314,7 @@ impl core::fmt::Debug for GpsStatus {
                 &format_args!("{}", set(self.position_e6.is_some())),
             )
             .field("alt", &format_args!("{}", set(self.alt_m.is_some())))
+            .field("pos_at", &format_args!("{}", set(self.pos_at_ms.is_some())))
             .finish()
     }
 }
@@ -2383,13 +2387,23 @@ mod tests {
             sats: 9,
             position_e6: Some((-33_854_667, 151_209_300)),
             alt_m: Some(-1_234),
+            pos_at_ms: Some(987_654),
         };
         let s = format!("{g:?}");
         assert_eq!(
             s,
-            "GpsStatus { found: true, on: true, fix: true, sats: 9, position: <set>, alt: <set> }"
+            "GpsStatus { found: true, on: true, fix: true, sats: 9, position: <set>, alt: <set>, \
+             pos_at: <set> }"
         );
-        for digits in ["33854667", "33", "151209300", "151", "1234"] {
+        for digits in [
+            "33854667",
+            "33",
+            "151209300",
+            "151",
+            "1234",
+            "987654",
+            "987",
+        ] {
             assert!(!s.contains(digits), "{s}");
         }
         // Pretty-printed too.

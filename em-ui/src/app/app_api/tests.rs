@@ -13,6 +13,7 @@ use crate::input::{InputEvent, Key};
 use crate::model::Battery;
 use crate::sim::FakeNode;
 
+mod location;
 mod mesh;
 
 const T: u64 = 100_000;
@@ -22,7 +23,7 @@ const ALL: Perms = Perms::ALL;
 
 /// The operations of `api=2` that are not built yet: they answer `Unsupported` to an app that may
 /// ask for them.
-const NOT_BUILT: [u16; 3] = [call::LOCATION_GET, call::SOUND_PLAY, call::SOUND_STOP];
+const NOT_BUILT: [u16; 2] = [call::SOUND_PLAY, call::SOUND_STOP];
 
 const OPS: [u16; 18] = [
     call::UI_PAGE,

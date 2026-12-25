@@ -117,6 +117,18 @@ The approval is for the exact files. It covers `APP.CFG` and the `.LUA` files. I
 pictures and other data files in the app's folder: the page says "Its pictures and data files are
 not checked."
 
+### Where an app gets your position
+
+An app with the permission "See exactly where you are, or were last." can ask the T-Deck's GPS for
+the position. It gets it only while the GPS is on: switched on in Settings, or by `gps on` or `gps once`
+on the console (for the one search `gps once` makes). With the GPS off, it gets no position, although
+the T-Deck still remembers the last one. When you switch the GPS off, an app stops getting it within a
+moment. With the GPS on and no fix at the moment, it
+gets the last position and how old it is. An app cannot switch the GPS on. If you do not want an app to
+know where you are, do not allow it this, or turn the GPS off. The page does not warn about
+what an app can keep: an app with this permission can also save the places it has seen, in its own
+data on the card.
+
 ### Close an app
 
 Hold the trackball for 2 seconds. This closes any app, whatever it does. The app cannot stop it.

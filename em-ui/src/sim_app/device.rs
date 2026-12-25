@@ -29,11 +29,11 @@ use crate::app::app_page::{AppEnd, EndCause, NOTICE_MS, draw_app_text};
 use crate::canvas::Canvas;
 use crate::geom::Rect;
 use crate::input::{InputEvent, Key, TouchPhase};
-use crate::model::{AppCmd, ConvId, TEXT_MAX, UiNode};
+use crate::model::{AppCmd, ConvId, GpsStatus, TEXT_MAX, UiNode};
 use crate::paint::Paint;
 use crate::screens::appui::{AppUi, Outcome};
 use crate::screens::sendpage::{LIT_MS, QUIET_MS, RESULT_MS, SendDraft};
-use crate::sim::{FakeNode, SAMPLE_NOW, render_full};
+use crate::sim::{FakeNode, SAMPLE_GPS_FIX, SAMPLE_NOW, render_full};
 use crate::sim_shelf::Folder;
 
 /// When the app starts, ms.
@@ -49,7 +49,79 @@ const SERVED: Perms = Perms::FULLSCREEN
     .with(Perms::CONTACTS)
     .with(Perms::CHANNELS)
     .with(Perms::MSG_READ)
-    .with(Perms::MSG_SEND);
+    .with(Perms::MSG_SEND)
+    .with(Perms::LOCATION);
+/// How old the position of the simulated GPS is whenever an app asks, ms.
+const GPS_AGE_MS: u32 = 12_000;
+
+/// What the simulated GPS is doing; the step `gps` ([`Step::HELP`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gps {
+    /// Switched off. The receiver keeps its last position, as the real one does.
+    Off,
+    /// Switched on and searching; the last position stays.
+    NoFix,
+    /// Switched on, searching, and never had a position.
+    Cold,
+    /// A fix at this position, millionths of a degree (latitude, longitude).
+    At(i32, i32),
+}
+
+impl Gps {
+    /// Reads `off`, `nofix`, `cold` or `LAT LON` in degrees, as `48.1173 11.5167`.
+    fn parse(rest: &str) -> Option<Self> {
+        let degrees = |s: &str, most: f64| {
+            let d: f64 = s.parse().ok()?;
+            // Not NaN or infinite, and a place on the earth.
+            (d.abs() <= most).then(|| (d * 1e6).round() as i32)
+        };
+        Some(match rest {
+            "off" => Self::Off,
+            "nofix" => Self::NoFix,
+            "cold" => Self::Cold,
+            _ => {
+                let (lat, lon) = rest.split_once(' ')?;
+                Self::At(degrees(lat, 90.0)?, degrees(lon, 180.0)?)
+            }
+        })
+    }
+
+    /// The receiver after this, from what it was.
+    fn apply(self, old: GpsStatus) -> GpsStatus {
+        match self {
+            Self::Off => GpsStatus {
+                on: false,
+                fix: false,
+                sats: 0,
+                ..old
+            },
+            Self::NoFix => GpsStatus {
+                on: true,
+                fix: false,
+                sats: 2,
+                ..old
+            },
+            Self::Cold => GpsStatus {
+                on: true,
+                fix: false,
+                sats: 0,
+                position_e6: None,
+                alt_m: None,
+                pos_at_ms: None,
+                ..old
+            },
+            Self::At(lat, lon) => GpsStatus {
+                on: true,
+                fix: true,
+                sats: 9,
+                position_e6: Some((lat, lon)),
+                alt_m: old.alt_m.or(Some(0)),
+                pos_at_ms: Some(0),
+                ..old
+            },
+        }
+    }
+}
 
 /// Something the user does, or that happens.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +140,8 @@ pub enum Step {
     CardOut,
     /// Puts it back.
     CardIn,
+    /// The GPS changes: it is switched off or on, loses its fix, or gets one.
+    Gps(Gps),
 }
 
 impl Step {
@@ -138,6 +212,7 @@ impl Step {
                 "hold" => Self::Hold,
                 "card out" => Self::CardOut,
                 "card in" => Self::CardIn,
+                _ if word == "gps" => Self::Gps(Gps::parse(rest).ok_or_else(bad)?),
                 _ => return Err(bad()),
             },
         };
@@ -155,6 +230,9 @@ impl Step {
   wait MS                     lets time pass; the screen is dark after a minute
   shot NAME                   keeps a picture
   card out, card in           takes the card out, puts it back
+  gps off, gps nofix          the GPS is switched off, or on and searching (it keeps its last position)
+  gps cold                    the GPS is on and has never had a position
+  gps LAT LON                 the GPS has a fix there, in degrees, such as 48.1173 11.5167
   hold                        closes the app";
 }
 
@@ -254,6 +332,12 @@ impl Device {
     /// What the device does in every turn of its loop.
     fn turn(&mut self) {
         let now = self.ui_now();
+        // A position of the same age whenever the app asks, so a run does not depend on its timing.
+        if let Some(g) = &mut self.node.status.gps
+            && g.pos_at_ms.is_some()
+        {
+            g.pos_at_ms = Some(now.wrapping_sub(GPS_AGE_MS));
+        }
         self.node.mesh_step();
         self.ui.tick(&mut self.node, now);
         if let Some(end) = self.ui.prompt_poll(&self.node, now)
@@ -337,6 +421,10 @@ impl Device {
             Step::CardIn => {
                 self.card_in = true;
                 self.api.card_back(CARD);
+            }
+            Step::Gps(gps) => {
+                self.node.status.gps = self.node.status.gps.map(|g| gps.apply(g));
+                self.node.touch_status();
             }
         }
     }
@@ -550,6 +638,8 @@ pub fn play(card: Card, steps: Vec<Step>, how: Play) -> Result<Played, String> {
         .map_err(|e| std::format!("the saved data: {e}"))?;
     node.shelf_on = true;
     node.shelf.serve(SERVED);
+    // A receiver with a fix at the sample position; the steps `gps ...` change it.
+    node.status.gps = Some(SAMPLE_GPS_FIX);
     node.shelf.put(
         id,
         match card.files() {

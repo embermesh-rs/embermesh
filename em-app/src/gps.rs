@@ -580,7 +580,11 @@ fn ms() -> u32 {
 
 /// The snapshot for the UI. Cheap; call it as often as needed.
 pub fn state() -> GpsState {
-    with(|s| GpsState {
+    with(|s| state_of(s))
+}
+
+fn state_of(s: &Shared) -> GpsState {
+    GpsState {
         on: s.want_on && s.available,
         fix: s.fix,
         sats: s.sats,
@@ -588,6 +592,31 @@ pub fn state() -> GpsState {
         lon_e6: embermesh::gps::ndeg_to_e6(s.lon_ndeg),
         alt_cm: s.alt_cm,
         utc: s.utc,
+    }
+}
+
+/// What the UI shows of the receiver, all read under one lock so that a fix that lands meanwhile
+/// cannot pair a position with another fix's time.
+#[cfg(feature = "ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiSnapshot {
+    /// A module answered, or was not switched on yet ([`GpsLink::available`]).
+    pub available: bool,
+    /// The state, as [`state`] gives it.
+    pub state: GpsState,
+    /// When the stored position was measured, on the wrapping millisecond clock the mesh uses (the
+    /// uptime in ms, 32 bits); `None` while there is no position. It is the time of the last
+    /// trusted fix, which `last_fix_ms` is not: that one is set only by a validated fix.
+    pub pos_at_ms: Option<u32>,
+}
+
+/// The receiver as the UI shows it, in one read.
+#[cfg(feature = "ui")]
+pub fn ui_snapshot() -> UiSnapshot {
+    with(|s| UiSnapshot {
+        available: s.available,
+        state: state_of(s),
+        pos_at_ms: s.have_pos.then_some(s.pos_at_ms),
     })
 }
 
@@ -1410,6 +1439,30 @@ mod tests {
     }
 
     #[test]
+    fn the_time_of_the_position_follows_trusted_fixes_only() {
+        let mut r = Rig::new(T1);
+        r.sh.server = true;
+        r.sh.guard.set_reference(48.1173, 11.516_666_667);
+        r.on();
+        assert!(!r.sh.have_pos);
+        // A trusted fix (at the reference) is the position, and its time is when it came.
+        // Until the guard trusts the fixes (the fifth at the reference) there is no position.
+        r.feed_at(4, "4807.038", "0.9");
+        assert!(!r.sh.have_pos && r.sh.pos_at_ms == 0);
+        r.feed_at(1, "4807.038", "0.9");
+        assert!(r.sh.have_pos);
+        let (lat, trusted_at) = (r.sh.lat_ndeg, r.sh.pos_at_ms);
+        assert_eq!(trusted_at, r.now, "the time of the fifth epoch");
+        // One 2 km away is rejected by the fence: neither the position nor its time moves.
+        r.feed_at(1, "4808.120", "0.9");
+        assert!(r.now != trusted_at, "the clock went on");
+        assert_eq!((r.sh.lat_ndeg, r.sh.pos_at_ms), (lat, trusted_at));
+        // More epochs that the guard does not trust do not move it either.
+        r.feed_at(3, "4808.120", "0.9");
+        assert_eq!((r.sh.lat_ndeg, r.sh.pos_at_ms), (lat, trusted_at));
+    }
+
+    #[test]
     fn a_settling_fix_counts_but_validation_waits_for_trust() {
         let mut r = Rig::new(T1);
         r.on();
@@ -1534,6 +1587,31 @@ mod tests {
         assert_eq!(r.sh.synced_at, Some(r.now));
         note_time(&mut r.sh, false, r.now);
         assert_eq!(r.sh.synced_at, None);
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn the_snapshot_has_state_availability_and_the_time_of_the_position_together() {
+        let _statics = crate::lock_statics();
+        with(|s| *s = Shared::new());
+        let snap = ui_snapshot();
+        assert_eq!((snap.available, snap.pos_at_ms), (false, None));
+        assert_eq!(snap.state, state());
+        with(|s| {
+            s.pos_at_ms = 123;
+            s.available = true;
+            s.want_on = true;
+        });
+        let snap = ui_snapshot();
+        assert_eq!(snap.pos_at_ms, None, "a time alone is not a position");
+        assert!(snap.available && snap.state.on);
+        with(|s| s.have_pos = true);
+        assert_eq!(ui_snapshot().pos_at_ms, Some(123));
+        // Switching the receiver off leaves the position, and so its time.
+        with(|s| s.want_on = false);
+        let snap = ui_snapshot();
+        assert_eq!((snap.state.on, snap.pos_at_ms), (false, Some(123)));
+        with(|s| *s = Shared::new());
     }
 
     #[test]
