@@ -466,7 +466,7 @@ mod tests {
             build(app_with_cfg(&cfg, most + 1)).err(),
             Some(Broken::TooBigCode)
         );
-        let newer = app_with_cfg("api=2", CODE_MAX + 1);
+        let newer = app_with_cfg("api=3", CODE_MAX + 1);
         assert_eq!(build(newer).err(), Some(Broken::NeedsNewer));
     }
 

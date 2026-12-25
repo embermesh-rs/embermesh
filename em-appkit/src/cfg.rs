@@ -26,7 +26,12 @@
 //! | `memory` | decimal [`MEMORY_MIN_KIB`]`..=`[`MEMORY_MAX_KIB`], the app's whole block in KiB with its sources; the least when there is no such line. No leading zero |
 
 /// The interface for apps that this firmware has: the highest `api=` it opens.
-pub const API: u16 = 1;
+///
+/// 2 added the permissions `background`, `sound` and `location`. An app that asks for one of them
+/// must say `api=2` or higher; with a lower `api` its `APP.CFG` is refused.
+pub const API: u16 = 2;
+/// The `api` that added [`Perms::BACKGROUND`], [`Perms::SOUND`] and [`Perms::LOCATION`].
+const API_NEW_PERMS: u32 = 2;
 /// The longest `APP.CFG`, bytes.
 pub const CFG_MAX: usize = 1024;
 /// The longest name of an app, bytes.
@@ -87,7 +92,18 @@ impl Perms {
     /// `messages.send`: ask the user to send a message.
     pub const MSG_SEND: Self = Self(1 << 4);
 
-    const ALL: u16 = (1 << 5) - 1;
+    /// `background`: go on running after the user leaves the app.
+    pub const BACKGROUND: Self = Self(1 << 5);
+    /// `sound`: play tones.
+    pub const SOUND: Self = Self(1 << 6);
+    /// `location`: read the device's position.
+    pub const LOCATION: Self = Self(1 << 7);
+
+    /// Every permission there is.
+    pub const ALL: Self = Self((1 << 8) - 1);
+
+    /// The permissions that an app needs `api=2` or higher for.
+    const SINCE_API_2: Self = Self::BACKGROUND.with(Self::SOUND).with(Self::LOCATION);
 
     /// The permission `APP.CFG` calls `name`.
     fn from_name(name: &[u8]) -> Option<Self> {
@@ -97,6 +113,9 @@ impl Perms {
             b"channels" => Self::CHANNELS,
             b"messages.read" => Self::MSG_READ,
             b"messages.send" => Self::MSG_SEND,
+            b"background" => Self::BACKGROUND,
+            b"sound" => Self::SOUND,
+            b"location" => Self::LOCATION,
             _ => return None,
         })
     }
@@ -112,7 +131,7 @@ impl Perms {
 
     /// The permissions with the bits `b`; `None` when one of them has no meaning.
     pub fn from_bits(b: u16) -> Option<Self> {
-        (b & !Self::ALL == 0).then_some(Self(b))
+        (b & !Self::ALL.0 == 0).then_some(Self(b))
     }
 
     /// The bits, as an approval record holds them.
@@ -198,16 +217,16 @@ pub fn parse(text: &[u8], folder: &AppId, served: Perms) -> Result<Cfg, Broken> 
     if text.is_empty() || text.len() > CFG_MAX || !lines(text).all(well_formed) {
         return Err(Broken::BadCfg);
     }
-    match only(text, b"api").and_then(decimal) {
-        Some(api) if api <= u32::from(API) => {}
+    let api = match only(text, b"api").and_then(decimal) {
+        Some(api) if api <= u32::from(API) => api,
         Some(api) if api <= u32::from(u16::MAX) => return Err(Broken::NeedsNewer),
         _ => return Err(Broken::BadCfg),
-    }
-    read(text, folder, served).unwrap_or(Err(Broken::BadCfg))
+    };
+    read(text, api, folder, served).unwrap_or(Err(Broken::BadCfg))
 }
 
 /// The checks that come after `api`. `None` is [`Broken::BadCfg`].
-fn read(text: &[u8], folder: &AppId, served: Perms) -> Option<Result<Cfg, Broken>> {
+fn read(text: &[u8], api: u32, folder: &AppId, served: Perms) -> Option<Result<Cfg, Broken>> {
     let (mut id, mut name, mut version, mut perms, mut memory) = (None, None, None, None, None);
     for (key, value) in entries(text) {
         // Every value is `Some` once its line was read, so a second line shows.
@@ -226,6 +245,10 @@ fn read(text: &[u8], folder: &AppId, served: Perms) -> Option<Result<Cfg, Broken
     }
     let (id, name, version) = (id?, name?, version?);
     let perms = perms.unwrap_or(Perms::NONE);
+    // An older app cannot ask for what its `api` did not have, so no old app gains a permission.
+    if api < API_NEW_PERMS && perms.0 & Perms::SINCE_API_2.0 != 0 {
+        return None;
+    }
     let memory = memory.unwrap_or(u32::from(MEMORY_MIN_KIB));
     if memory < u32::from(MEMORY_MIN_KIB) {
         return None;
@@ -355,13 +378,17 @@ mod tests {
             Perms::CHANNELS,
             Perms::MSG_READ,
             Perms::MSG_SEND,
+            Perms::BACKGROUND,
+            Perms::SOUND,
+            Perms::LOCATION,
         ];
         for (i, p) in all.into_iter().enumerate() {
             assert_eq!(p.bits(), 1 << i, "the bits are stored in records");
             assert_eq!(Perms::from_bits(1 << i), Some(p));
         }
         assert_eq!(Perms::from_bits(0), Some(Perms::NONE));
-        assert_eq!(Perms::from_bits(1 << 5), None);
+        assert_eq!(Perms::from_bits(1 << 8), None);
+        assert_eq!(Perms::from_bits(0xFF), Some(Perms::ALL));
         assert_eq!(Perms::from_bits(u16::MAX), None);
     }
 
@@ -375,7 +402,7 @@ mod tests {
         assert_eq!(new.added(old), Perms::MSG_READ);
         assert_eq!(old.added(old), Perms::NONE);
     }
-    const ALL: Perms = Perms(Perms::ALL);
+    const ALL: Perms = Perms::ALL;
 
     fn snake() -> AppId {
         AppId::new(b"SNAKE").expect("an id")
@@ -385,9 +412,9 @@ mod tests {
         parse(text.as_bytes(), &snake(), ALL)
     }
 
-    /// The least file, and `more`.
+    /// The least file (`api=2`), and `more`.
     fn with(more: &str) -> String {
-        format!("api=1\nid=SNAKE\nname=Snake\nversion=1.2\n{more}")
+        format!("api=2\nid=SNAKE\nname=Snake\nversion=1.2\n{more}")
     }
 
     /// The least file with another line for `key`.
@@ -501,7 +528,7 @@ mod tests {
     #[test]
     fn a_newer_api_wins_over_everything_but_a_file_that_is_no_text() {
         for (api, want) in [
-            ("2", Broken::NeedsNewer),
+            ("3", Broken::NeedsNewer),
             ("65535", Broken::NeedsNewer),
             ("65536", Broken::BadCfg),
             ("99999999999999999999", Broken::BadCfg),
@@ -526,11 +553,11 @@ mod tests {
             "memory=9999\nname=",
             "permissions=fly",
         ] {
-            let text = format!("{rest}\napi=2\n");
+            let text = format!("{rest}\napi=3\n");
             assert_eq!(parse_all(&text), Err(Broken::NeedsNewer), "{text:?}");
         }
         for shape in ["what", "a=\u{e4}", "a=\0"] {
-            let text = format!("api=2\n{shape}");
+            let text = format!("api=3\n{shape}");
             assert_eq!(parse_all(&text), Err(Broken::BadCfg), "{text:?}");
         }
     }
@@ -597,6 +624,9 @@ mod tests {
             "channels",
             "messages.read",
             "messages.send",
+            "background",
+            "sound",
+            "location",
         ];
         for (i, name) in names.into_iter().enumerate() {
             let cfg = parse_all(&with(&format!("permissions={name}"))).expect(name);
@@ -623,11 +653,13 @@ mod tests {
 
     #[test]
     fn a_permission_that_is_not_served_needs_a_newer_firmware() {
-        for served in (0..=Perms::ALL).map(Perms) {
-            for bits in 1..=Perms::ALL {
+        let all = Perms::ALL.bits();
+        for served in (0..=all).map(Perms) {
+            for bits in 1..=all {
                 let names: Vec<&str> = ["fullscreen", "contacts", "channels"]
                     .into_iter()
                     .chain(["messages.read", "messages.send"])
+                    .chain(["background", "sound", "location"])
                     .enumerate()
                     .filter_map(|(i, n)| (bits & (1 << i) != 0).then_some(n))
                     .collect();
@@ -640,6 +672,37 @@ mod tests {
                 let got = parse(text.as_bytes(), &snake(), served);
                 assert_eq!(got.map(|c| c.perms), want);
             }
+        }
+    }
+
+    #[test]
+    fn the_new_permissions_need_api_2() {
+        for name in ["background", "sound", "location"] {
+            let text =
+                |api: u8| format!("api={api}\nid=SNAKE\nname=Snake\nversion=1\npermissions={name}");
+            assert_eq!(parse_all(&text(1)), Err(Broken::BadCfg), "{name}");
+            let cfg = parse_all(&text(2)).expect(name);
+            assert_eq!(cfg.perms.bits().count_ones(), 1);
+            assert_eq!(parse_all(&text(3)), Err(Broken::NeedsNewer), "{name}");
+        }
+        // The old permissions stay as they were with `api=1`, also next to a new one that is refused.
+        let old = "api=1\nid=SNAKE\nname=Snake\nversion=1\npermissions=fullscreen,messages.send";
+        let want = Perms::FULLSCREEN.with(Perms::MSG_SEND);
+        assert_eq!(parse_all(old).map(|c| c.perms), Ok(want));
+        assert_eq!(parse_all(&format!("{old},sound")), Err(Broken::BadCfg));
+    }
+
+    #[test]
+    fn the_new_permissions_are_not_served_unless_the_firmware_says_so() {
+        let old = Perms::FULLSCREEN
+            .with(Perms::CONTACTS)
+            .with(Perms::CHANNELS)
+            .with(Perms::MSG_READ)
+            .with(Perms::MSG_SEND);
+        for name in ["background", "sound", "location"] {
+            let text = with(&format!("permissions={name}"));
+            let got = parse(text.as_bytes(), &snake(), old);
+            assert_eq!(got, Err(Broken::NeedsNewer), "{name}");
         }
     }
 

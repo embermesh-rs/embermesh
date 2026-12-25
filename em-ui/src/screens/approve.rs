@@ -31,7 +31,7 @@ use crate::geom::Rect;
 use crate::input::{InputEvent, Key};
 use crate::model::{AskInfo, CardAppState, Perms};
 use crate::paint::Paint;
-use crate::screens::card_apps::{ALWAYS, Line, READ_AND_SEND, line_h, perm_words, reads_and_sends};
+use crate::screens::card_apps::{ALWAYS, Line, combo_lines, line_h, perm_words};
 use crate::text::{self, Face};
 use crate::theme::{self, BG, CONTACTS, CONTENT, DIM, TEXT, TEXT2};
 use crate::widgets;
@@ -496,9 +496,9 @@ fn facts(a: &Ask, name: &str, lines: &mut Vec<Line>, y: &mut i32) -> i32 {
         put(lines, y, Face::Small, TEXT2, X, "It asks to:");
         let old = info.before.as_ref().map(|(_, p)| *p);
         let is_new = |perm| changed && old.is_some_and(|o| !o.has(perm));
-        // Reading and sending messages, then what is new, then the rest.
+        // What reads, sends, locates or keeps running, then what is new, then the rest.
         let rank = |perm| match perm {
-            Perms::MSG_READ | Perms::MSG_SEND => 0,
+            Perms::MSG_READ | Perms::MSG_SEND | Perms::LOCATION | Perms::BACKGROUND => 0,
             _ if is_new(perm) => 1,
             _ => 2,
         };
@@ -512,8 +512,8 @@ fn facts(a: &Ask, name: &str, lines: &mut Vec<Line>, y: &mut i32) -> i32 {
                 item(lines, y, Face::Small, "-", &line);
             }
         }
-        if reads_and_sends(info.perms) {
-            put(lines, y, Face::Small, CONTACTS, X, READ_AND_SEND);
+        for (text, color) in combo_lines(info.perms) {
+            put(lines, y, Face::Small, color, X, text);
         }
     }
     let perms_end = *y;
@@ -577,6 +577,17 @@ fn warn(a: &Ask, name: &str, lines: &mut Vec<Line>, y: &mut i32) {
                 "Its old saved data stays, and it can read it.",
             );
         }
+    }
+    if a.info.perms.has(Perms::BACKGROUND) {
+        // Before the long text, like the line about saved data: it must be seen without scrolling.
+        put(
+            lines,
+            y,
+            Face::Small,
+            CONTACTS,
+            X,
+            "It keeps running with the screen off, until you close it.",
+        );
     }
     item(lines, y, Face::Body, "1.", "Only install apps you trust.");
     item(

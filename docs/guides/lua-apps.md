@@ -71,9 +71,12 @@ seen all of them it says "Next". The words, in the order of the page, are:
 |---|---|
 | "Read your messages, old and new." | Read the messages in all your chats, also new ones as they arrive. The device keeps the last 1,000 |
 | "Offer to send messages. You OK each one." | Ask you to send a message. Nothing goes out until you press Send |
+| "See exactly where you are, or were last." | Read the position of the T-Deck's GPS as the receiver gives it, and how old it is. It cannot turn the GPS on |
 | "Use the whole screen. It can look like a page of this device." | Draw anything on the whole screen, also the top bar. It can imitate a screen of the T-Deck |
 | "See your contacts: names, when last heard, hops." | Read your contact list. It does not get your contacts' keys, only the first 6 bytes of each public key as an id |
 | "See the names of your channels." | Read the names of your channels. It does not get their secrets |
+
+Reading messages, offering messages and seeing where you are come first, always. Then comes what is new since you last allowed it, then the rest.
 
 If the app asks for none of these, you read "It asks for nothing special." Every app can always
 read keys pressed, trackball and touch, keep its own notes, and read the node's name, battery, time
@@ -87,11 +90,19 @@ see each message before it goes. But the app chooses the words of that message, 
 something it read in them: part of a chat, a name, a time. Allow both permissions only to an app
 whose author you trust.
 
+The page adds a line in the same colour when the position can leave the device: "A message it offers
+can contain where you are." (the app can also offer messages), and "A message it offers can contain what
+it read or where you are." when it can read messages, offer them and see where you are. An app that can
+see where you are and keep notes can also record where you have been. The device cannot tell it not to.
+
 The second page has three warnings:
 
 1. "Only install apps you trust."
 2. "A full-screen app can imitate device screens."
 3. "Never type a passphrase or PIN into an app."
+
+An app that may keep running after you leave it adds a line in amber right under the heading, before
+these: "It keeps running with the screen off, until you close it."
 
 Below them: "Hold the trackball for 2 seconds to close it." and a note that the choice lasts until you
 stop it in App details. Cancel leaves without opening the app. Allow opens it.
@@ -160,8 +171,8 @@ seconds. After three such answers in a row, it cannot ask again until you open i
 If the files of an allowed app change on the card, the row says "Changed since you allowed it" and
 the app asks again when you open it. The "Allow app?" page says "Changed since you allowed it." If
 the version number is the same, it adds "Same version number, different files." A permission that is
-new is marked "NEW:" and stands before the old ones; only reading and offering messages always come
-first. If nothing was added, the page says "Permissions are the same."
+new is marked "NEW:" and stands before the old ones; only reading and offering messages and seeing
+where you are always come first. If nothing was added, the page says "Permissions are the same."
 
 Read the page as for a new app. Allow it only if you expected the change. Cancel leaves it as it is:
 the app does not open.

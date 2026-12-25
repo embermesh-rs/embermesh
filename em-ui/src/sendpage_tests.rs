@@ -1307,14 +1307,15 @@ fn look_alike_names_count_as_twins() {
 
 #[test]
 fn an_app_that_reads_and_sends_says_what_that_means() {
-    use crate::screens::card_apps::{READ_AND_SEND, reads_and_sends};
+    use crate::screens::card_apps::{READ_AND_SEND, combo_lines};
     use em_appkit::cfg::Perms;
     assert_eq!(
         READ_AND_SEND,
         "A message it offers can contain what it read."
     );
-    assert!(reads_and_sends(Perms::MSG_READ.with(Perms::MSG_SEND)));
-    assert!(!reads_and_sends(Perms::MSG_READ));
-    assert!(!reads_and_sends(Perms::MSG_SEND));
-    assert!(!reads_and_sends(Perms::CONTACTS.with(Perms::MSG_SEND)));
+    let says = |p: Perms| combo_lines(p).iter().any(|c| c.0 == READ_AND_SEND);
+    assert!(says(Perms::MSG_READ.with(Perms::MSG_SEND)));
+    assert!(!says(Perms::MSG_READ));
+    assert!(!says(Perms::MSG_SEND));
+    assert!(!says(Perms::CONTACTS.with(Perms::MSG_SEND)));
 }

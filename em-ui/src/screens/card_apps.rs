@@ -42,9 +42,41 @@ const TEXT_W: u32 = 296;
 /// Said when an app can both read messages and offer to send them.
 pub const READ_AND_SEND: &str = "A message it offers can contain what it read.";
 
-/// Whether an app with these permissions can read messages and offer to send them.
-pub fn reads_and_sends(p: Perms) -> bool {
-    p.has(Perms::MSG_READ) && p.has(Perms::MSG_SEND)
+/// Said when an app can offer to send messages and see where the device is.
+pub const LOCATION_AND_SEND: &str = "A message it offers can contain where you are.";
+/// Said when an app can read messages, see where the device is and offer to send messages: one
+/// line in place of [`READ_AND_SEND`] and [`LOCATION_AND_SEND`].
+pub const READ_LOCATION_AND_SEND: &str =
+    "A message it offers can contain what it read or where you are.";
+/// Said when an app can go on running and record the position.
+pub const BACKGROUND_AND_LOCATION: &str = "It can record where you go while it runs.";
+/// Said when an app can go on running and read messages.
+pub const BACKGROUND_AND_READ: &str = "It can read and keep every new message.";
+
+/// The lines about what permissions mean together, in the order they are shown, with their colour.
+/// All of them are warnings: a page shows them before the point that enables Allow.
+pub fn combo_lines(p: Perms) -> heapless::Vec<(&'static str, Rgb565), 3> {
+    let (read, send, loc) = (
+        p.has(Perms::MSG_READ),
+        p.has(Perms::MSG_SEND),
+        p.has(Perms::LOCATION),
+    );
+    let bg = p.has(Perms::BACKGROUND);
+    let candidates = [
+        (read && send && loc, READ_LOCATION_AND_SEND),
+        (read && send && !loc, READ_AND_SEND),
+        (loc && send && !read, LOCATION_AND_SEND),
+        (bg && loc, BACKGROUND_AND_LOCATION),
+        (bg && read, BACKGROUND_AND_READ),
+    ];
+    let mut v = heapless::Vec::new();
+    for (on, text) in candidates {
+        if on {
+            // Three at most: the first three are never true together.
+            let _ = v.push((text, CONTACTS));
+        }
+    }
+    v
 }
 
 /// What an app always may, whatever it was allowed (see the approval pages).
@@ -292,10 +324,12 @@ pub fn fail_text(f: OpenFail) -> &'static str {
 }
 
 /// What a permission lets an app do, in plain words. The messages come first: they matter most.
-pub fn perm_words(p: Perms) -> heapless::Vec<(Perms, &'static str), 5> {
+pub fn perm_words(p: Perms) -> heapless::Vec<(Perms, &'static str), 8> {
     let all = [
         (Perms::MSG_READ, "Read your messages, old and new."),
         (Perms::MSG_SEND, "Offer to send messages. You OK each one."),
+        (Perms::LOCATION, "See exactly where you are, or were last."),
+        (Perms::BACKGROUND, "Keep running after you leave it."),
         (
             Perms::FULLSCREEN,
             "Use the whole screen. It can look like a page of this device.",
@@ -305,6 +339,7 @@ pub fn perm_words(p: Perms) -> heapless::Vec<(Perms, &'static str), 5> {
             "See your contacts: names, when last heard, hops.",
         ),
         (Perms::CHANNELS, "See the names of your channels."),
+        (Perms::SOUND, "Play sounds. Volume is in Settings."),
     ];
     let mut v = heapless::Vec::new();
     for (bit, words) in all {
@@ -617,13 +652,13 @@ pub fn layout_details(card: &CardView, id: &str) -> (Vec<Line>, i32) {
         for (_, words) in perms {
             bullet(&mut lines, &mut y, words);
         }
-        if reads_and_sends(a.perms) {
+        for (text, color) in combo_lines(a.perms) {
             push_text(
                 &mut lines,
                 &mut y,
-                (Face::Small, CONTACTS),
+                (Face::Small, color),
                 (TEXT_X, TEXT_W),
-                READ_AND_SEND,
+                text,
             );
         }
         push_text(
@@ -665,7 +700,7 @@ pub fn layout_details(card: &CardView, id: &str) -> (Vec<Line>, i32) {
     (lines, y)
 }
 
-fn card_perms(p: Perms) -> heapless::Vec<(Perms, &'static str), 5> {
+fn card_perms(p: Perms) -> heapless::Vec<(Perms, &'static str), 8> {
     perm_words(p)
 }
 

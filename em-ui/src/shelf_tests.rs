@@ -1412,3 +1412,363 @@ fn reflow_always_lights_a_row_when_there_is_one() {
         assert!(d.sel.is_some(), "from {s:?}");
     }
 }
+
+// ---- the permissions of api 2: background, sound and location ----
+
+const EIGHT: &str =
+    "fullscreen,contacts,channels,messages.read,messages.send,background,sound,location";
+
+/// The approval page of an app that asks for `perms`, on a firmware that serves all of them.
+fn asked_served(perms: &str) -> (FakeNode, Ui) {
+    let mut n = sample_node();
+    n.shelf.serve(Perms::ALL);
+    n.shelf.add("ZLOG", "Log", "1.0", perms, "-- b");
+    let mut ui = on_apps(&mut n, T0);
+    focus_app(&mut ui, &mut n, "ZLOG", T0);
+    key(&mut ui, &mut n, ENTER, T0 + 10);
+    assert_eq!(ask_page(&ui), Some(AskPage::Facts));
+    (n, ui)
+}
+
+/// The lines of the Details page of an allowed app that asks for `perms`.
+fn details_lines(perms: &str) -> String {
+    let mut n = sample_node();
+    n.shelf.serve(Perms::ALL);
+    n.shelf.add("ZLOG", "Log", "1.0", perms, "-- b");
+    n.shelf.allow("ZLOG");
+    let ui = details_at(&mut n, "ZLOG", 0);
+    match &ui.apps.card.page {
+        Page::Details(d) => d
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("|"),
+        _ => panic!("not on Details"),
+    }
+}
+
+/// The first 14 characters of each permission's words, in the order the permissions have bits.
+fn starts() -> Vec<String> {
+    (0..8)
+        .map(|i| {
+            let p = Perms::from_bits(1 << i).expect("a permission");
+            let words = card_apps::perm_words(p);
+            assert_eq!(words.len(), 1, "bit {i} has words");
+            words[0].1.chars().take(14).collect()
+        })
+        .collect()
+}
+
+#[test]
+fn every_permission_has_words_on_both_pages() {
+    assert_eq!(
+        card_apps::perm_words(Perms::ALL).len(),
+        8,
+        "none is dropped"
+    );
+    let (_, ui) = asked_served(EIGHT);
+    let approval = lines_of(&ui);
+    let details = details_lines(EIGHT);
+    for (i, start) in starts().iter().enumerate() {
+        assert!(
+            approval.contains(start.as_str()),
+            "approval, bit {i}: {approval}"
+        );
+        assert!(
+            details.contains(start.as_str()),
+            "details, bit {i}: {details}"
+        );
+    }
+    for (i, start) in starts().iter().enumerate() {
+        let one = [
+            "fullscreen",
+            "contacts",
+            "channels",
+            "messages.read",
+            "messages.send",
+        ]
+        .into_iter()
+        .chain(["background", "sound", "location"])
+        .nth(i)
+        .expect("a name");
+        assert!(
+            details_lines(one).contains(start.as_str()),
+            "details alone, {one}"
+        );
+        let (_, ui) = asked_served(one);
+        assert!(
+            lines_of(&ui).contains(start.as_str()),
+            "approval alone, {one}"
+        );
+    }
+}
+
+#[test]
+fn the_new_permissions_say_what_they_mean() {
+    let (_, ui) = asked_served("location,background,sound");
+    let text = lines_of(&ui);
+    assert!(
+        text.contains("See exactly where you are, or were last."),
+        "{text}"
+    );
+    assert!(text.contains("Keep running after you leave it."), "{text}");
+    assert!(
+        text.contains("Play sounds. Volume is in Settings."),
+        "{text}"
+    );
+}
+
+#[test]
+fn what_reads_sends_locates_or_keeps_running_comes_first_then_what_is_new() {
+    let order = |ui: &Ui| {
+        let text = lines_of(ui);
+        let mut at: Vec<(usize, String)> = starts()
+            .into_iter()
+            .filter_map(|s| {
+                let i = text.find(&s)?;
+                let new = text[..i].ends_with("NEW: ");
+                Some((i, std::format!("{}{s}", if new { "NEW: " } else { "" })))
+            })
+            .collect();
+        at.sort();
+        at.into_iter().map(|(_, w)| w).collect::<Vec<_>>()
+    };
+    let s = starts();
+    let (_, ui) = asked_served(EIGHT);
+    // Bits: 0 fullscreen, 1 contacts, 2 channels, 3 read, 4 send, 5 background, 6 sound, 7 location.
+    let first = [&s[3], &s[4], &s[7], &s[5]];
+    let rest = [&s[0], &s[1], &s[2], &s[6]];
+    let want: Vec<String> = first
+        .iter()
+        .chain(rest.iter())
+        .map(|x| (*x).clone())
+        .collect();
+    assert_eq!(order(&ui), want);
+    // What is new comes after those four and before the rest.
+    let mut n = sample_node();
+    n.shelf.serve(Perms::ALL);
+    n.shelf
+        .add("ZLOG", "Log", "1.0", "fullscreen,messages.read", "-- a");
+    n.shelf.allow("ZLOG");
+    n.shelf.add("ZLOG", "Log", "1.0", EIGHT, "-- b");
+    let mut ui = on_apps(&mut n, T0);
+    focus_app(&mut ui, &mut n, "ZLOG", T0);
+    key(&mut ui, &mut n, ENTER, T0 + 10);
+    let got = order(&ui);
+    let new = |x: &String| std::format!("NEW: {x}");
+    let want = [
+        s[3].clone(),
+        new(&s[4]),
+        new(&s[7]),
+        new(&s[5]),
+        new(&s[1]),
+        new(&s[2]),
+        new(&s[6]),
+        s[0].clone(),
+    ];
+    assert_eq!(got, want);
+}
+
+/// The combination lines of a page that asks for `perms`.
+fn combos(text: &str) -> Vec<&'static str> {
+    [
+        card_apps::READ_AND_SEND,
+        card_apps::LOCATION_AND_SEND,
+        card_apps::READ_LOCATION_AND_SEND,
+        card_apps::BACKGROUND_AND_LOCATION,
+        card_apps::BACKGROUND_AND_READ,
+    ]
+    .into_iter()
+    .filter(|c| text.contains(c))
+    .collect()
+}
+
+#[test]
+fn the_combination_lines_are_those_of_the_amendments() {
+    assert_eq!(
+        card_apps::READ_AND_SEND,
+        "A message it offers can contain what it read."
+    );
+    assert_eq!(
+        card_apps::LOCATION_AND_SEND,
+        "A message it offers can contain where you are."
+    );
+    assert_eq!(
+        card_apps::READ_LOCATION_AND_SEND,
+        "A message it offers can contain what it read or where you are."
+    );
+    assert_eq!(
+        card_apps::BACKGROUND_AND_LOCATION,
+        "It can record where you go while it runs."
+    );
+    assert_eq!(
+        card_apps::BACKGROUND_AND_READ,
+        "It can read and keep every new message."
+    );
+    let p = |names: &[Perms]| names.iter().fold(Perms::NONE, |a, b| a.with(*b));
+    let (r, s, l, b) = (
+        Perms::MSG_READ,
+        Perms::MSG_SEND,
+        Perms::LOCATION,
+        Perms::BACKGROUND,
+    );
+    let lines =
+        |p: Perms| -> Vec<&'static str> { card_apps::combo_lines(p).iter().map(|c| c.0).collect() };
+    assert!(lines(p(&[r])).is_empty());
+    assert!(lines(p(&[s, Perms::SOUND, Perms::CONTACTS])).is_empty());
+    assert_eq!(lines(p(&[r, s])), [card_apps::READ_AND_SEND]);
+    assert_eq!(lines(p(&[l, s])), [card_apps::LOCATION_AND_SEND]);
+    assert_eq!(lines(p(&[l, r])), Vec::<&str>::new());
+    assert_eq!(lines(p(&[r, s, l])), [card_apps::READ_LOCATION_AND_SEND]);
+    assert_eq!(lines(p(&[b, l])), [card_apps::BACKGROUND_AND_LOCATION]);
+    assert_eq!(lines(p(&[b, r])), [card_apps::BACKGROUND_AND_READ]);
+    assert_eq!(lines(p(&[b])), Vec::<&str>::new());
+    assert_eq!(
+        lines(Perms::ALL),
+        [
+            card_apps::READ_LOCATION_AND_SEND,
+            card_apps::BACKGROUND_AND_LOCATION,
+            card_apps::BACKGROUND_AND_READ
+        ]
+    );
+    // All of them are amber on both pages.
+    for (_, color) in card_apps::combo_lines(Perms::ALL) {
+        assert_eq!(color, crate::theme::CONTACTS);
+    }
+}
+
+#[test]
+fn both_pages_show_the_combination_lines_that_fit_the_permissions() {
+    for (perms, want) in [
+        (
+            "location,messages.send",
+            std::vec![card_apps::LOCATION_AND_SEND],
+        ),
+        (
+            "messages.read,messages.send,location",
+            std::vec![card_apps::READ_LOCATION_AND_SEND],
+        ),
+        (
+            "background,location",
+            std::vec![card_apps::BACKGROUND_AND_LOCATION],
+        ),
+        (
+            "background,messages.read",
+            std::vec![card_apps::BACKGROUND_AND_READ],
+        ),
+        (
+            "messages.read,messages.send",
+            std::vec![card_apps::READ_AND_SEND],
+        ),
+        ("sound,background", std::vec![]),
+    ] {
+        let (_, ui) = asked_served(perms);
+        let approval = lines_of(&ui);
+        // Lines wrap, so the page's lines are joined with spaces to look for a sentence.
+        let flat = |t: &str| t.replace('|', " ");
+        let got: Vec<&str> = combos(&flat(&approval));
+        assert_eq!(got, want, "approval: {perms}");
+        let got: Vec<&str> = combos(&flat(&details_lines(perms)));
+        assert_eq!(got, want, "details: {perms}");
+    }
+}
+
+#[test]
+fn every_warning_of_the_first_page_is_in_view_before_next_can_be_reached() {
+    for perms in [
+        EIGHT,
+        "background,location",
+        "messages.read,messages.send,location",
+    ] {
+        for touch in [false, true] {
+            let (mut n, mut ui) = asked_served(perms);
+            let all: Vec<String> = match &ui.apps.card.page {
+                Page::Ask(a) => a.lines.iter().map(|l| l.text.clone()).collect(),
+                _ => unreachable!(),
+            };
+            let end = all
+                .iter()
+                .position(|l| l.starts_with("Always:"))
+                .expect("Always");
+            ball(&mut ui, &mut n, 1, 0, T0 + 1000);
+            let mut seen = in_view(&ui);
+            let mut t = T0 + 2000;
+            while right_label(&ui) == "More" {
+                assert!(t < T0 + 30_000, "it ends");
+                if touch {
+                    tap(&mut ui, &mut n, RIGHT.0, RIGHT.1, t);
+                } else {
+                    key(&mut ui, &mut n, ENTER, t);
+                }
+                assert_eq!(
+                    ask_page(&ui),
+                    Some(AskPage::Facts),
+                    "More only scrolls: {perms} {touch} {t}"
+                );
+                seen.extend(in_view(&ui));
+                t += 1000;
+            }
+            for l in &all[..end] {
+                assert!(seen.contains(l), "{perms}: never in view: {l}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_background_line_is_in_view_when_the_second_page_opens_also_with_saved_data() {
+    let first = |text: String| text.replace('|', " ");
+    let line = "It keeps running with the screen off, until you close it.";
+    for data in [false, true] {
+        let mut n = sample_node();
+        n.shelf.serve(Perms::ALL);
+        if data {
+            // Older data under the same id: the page about it comes before, and the saved-data
+            // line is on the second page too.
+            n.shelf.save_bytes("ZLOG", 4096);
+        }
+        n.shelf.add("ZLOG", "Log", "1.0", EIGHT, "-- b");
+        let (mut ui, mut t) = to_second(&mut n, "ZLOG");
+        let mut guard = 0;
+        while ask_page(&ui) != Some(AskPage::Warn) {
+            guard += 1;
+            assert!(guard < 10, "the second page comes");
+            t += 3000;
+            ui.tick(&mut n, t);
+            key(&mut ui, &mut n, ENTER, t);
+        }
+        let seen = first(in_view(&ui).join("|"));
+        assert!(seen.contains(line), "data {data}: {seen}");
+        if data {
+            assert!(
+                seen.contains("Its old saved data"),
+                "the saved-data line is in view as well: {seen}"
+            );
+        }
+        // It comes before the numbered warnings, not after them.
+        let all = first(lines_of(&ui));
+        let at = |w: &str| all.find(w).expect(w);
+        assert!(at(line) < at("Only install apps you trust."), "{all}");
+        // Allow is not yet lit, so it is in view before it works.
+        let Page::Ask(a) = &ui.apps.card.page else {
+            panic!("no page")
+        };
+        assert!(a.gated());
+    }
+}
+
+#[test]
+fn background_says_on_the_second_page_that_it_keeps_running() {
+    let warn = |perms: &str| {
+        let mut n = sample_node();
+        n.shelf.serve(Perms::ALL);
+        n.shelf.add("ZLOG", "Log", "1.0", perms, "-- b");
+        let (ui, _) = to_second(&mut n, "ZLOG");
+        assert_eq!(ask_page(&ui), Some(AskPage::Warn));
+        lines_of(&ui).replace('|', " ")
+    };
+    let line = "It keeps running with the screen off, until you close it.";
+    assert!(warn("background").contains(line));
+    assert!(!warn("fullscreen").contains(line));
+}

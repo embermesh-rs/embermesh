@@ -1360,7 +1360,12 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 903;
 /// Raised from 2,527 to 2,534 KiB for the radio health check: `lilygo_tdeck_companion` 2,591,840
 /// bytes keyed against 2,583,968 in CI before it (+7,872), and up to 2,593,504 with the other fixes
 /// of the 1.19.0.1 review.
-const ESP_TDECK_TARGET: u32 = 2534;
+/// Raised from 2,534 to 2,536 KiB for the Lua apps' api 2 (the permissions `background`, `sound` and
+/// `location`: their texts on the approval and details pages, three more calls, and `location.get`
+/// with the position's time in the UI status): `lilygo_tdeck_companion` 2,595,264 bytes unkeyed
+/// against 2,593,168 before (+2,096), built at the same path; 2,595,920 with the CI key (2,535
+/// KiB). The rest of the last KiB is for the spread between checkout paths.
+const ESP_TDECK_TARGET: u32 = 2536;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration

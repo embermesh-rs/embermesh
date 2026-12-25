@@ -83,7 +83,7 @@ answers them with the same code.
 
 | Function | What it does |
 |---|---|
-| `API` | A number, 1 now. It grows by one with every function or permission that is added |
+| `API` | A number, 2 now. It grows by one with every function or permission that is added |
 | `ui.page{items=, back=}` | Shows a page of items made by the four functions below. `back` is called when the user goes back |
 | `ui.label{text=, style=}` | A text; `style` is `"normal"`, `"small"` or `"bold"` |
 | `ui.field{id=, text=, max=, on_enter=}` | A line to type in |
@@ -431,7 +431,9 @@ A new test app is a file in `app_scripts` and its name in the list in `app_bench
 **Tests on a device.** Opening apps from the card, approving them, saving their data, and the page that
 asks before a message is sent are tested on a PC only. The permissions the firmware grants are `SERVED`
 in `fw-esp/src/tdeck/app_shelf.rs`; an app that asks for another one shows as one that needs a newer
-firmware.
+firmware. `APP.CFG` knows three more names, `location`, `background` and `sound`, but the firmware
+does not grant them yet, so an app that asks for one needs a newer firmware. An app that asks for
+one of them must say `api=2` or higher; with `api=1` its `APP.CFG` is broken.
 
 `em_lua::host::Host` has no function that sends, on purpose; an operation of `Host::call` may only ask.
 After a restart no message of an app can be retried or resent, because the card keeps only that an app

@@ -31,7 +31,16 @@ impl Dir {
     fn app(&self, perms: &str, main: &str) -> PathBuf {
         let app = self.0.join("TEST");
         std::fs::create_dir_all(&app).expect("a directory");
-        let mut cfg = String::from("api=1\nid=TEST\nname=Test\nversion=1\n");
+        // The permissions of `api=2` need it; the others keep what the apps of the card have.
+        let api = if perms.contains("location")
+            || perms.contains("sound")
+            || perms.contains("background")
+        {
+            2
+        } else {
+            1
+        };
+        let mut cfg = format!("api={api}\nid=TEST\nname=Test\nversion=1\n");
         if !perms.is_empty() {
             cfg.push_str(&format!("permissions={perms}\n"));
         }
@@ -831,7 +840,7 @@ fn an_app_gets_only_what_was_allowed() {
     assert_eq!(p.log, "false\nfalse\nfalse\nfalse\ntrue\ttrue\n");
     // One made for a newer firmware does not open at all.
     let app = dir.app("", main);
-    let cfg = "api=2\nid=TEST\nname=Test\nversion=1\n";
+    let cfg = "api=3\nid=TEST\nname=Test\nversion=1\n";
     std::fs::write(app.join("app.cfg"), cfg).expect("written");
     let e = dir.play(app, &[], Play::default()).expect_err("too new");
     assert!(e.contains("NeedsNewer"), "{e}");

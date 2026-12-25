@@ -83,7 +83,14 @@ pub fn app_id(s: &str) -> AppId {
 
 /// The files of a small app: `APP.CFG` with these values and a `MAIN.LUA` that says `main`.
 pub fn app_files(id: &str, name: &str, version: &str, perms: &str, main: &str) -> Vec<FileBuf> {
-    let mut cfg = std::format!("api=1\nid={id}\nname={name}\nversion={version}\n");
+    // The permissions of `api=2` need it; the others keep what the apps of the card have.
+    let new = ["background", "sound", "location"];
+    let api = if new.iter().any(|p| perms.contains(p)) {
+        2
+    } else {
+        1
+    };
+    let mut cfg = std::format!("api={api}\nid={id}\nname={name}\nversion={version}\n");
     if !perms.is_empty() {
         cfg.push_str(&std::format!("permissions={perms}\n"));
     }
@@ -658,6 +665,43 @@ pub fn captures() -> Vec<(&'static str, Vec<u8>)> {
     ball(&mut ui, &mut n, 1, 0, t);
     key(&mut ui, &mut n, enter, t);
     out.push(("shelf-ask-five-perms-more", render_full(&ui)));
+
+    // An app that asks for all eight permissions: the first page as far as it scrolls, the second
+    // page, and Details of the same app once it is allowed.
+    let eight =
+        "fullscreen,contacts,channels,messages.read,messages.send,background,sound,location";
+    let mut n = sample_node();
+    n.shelf.serve(Perms::ALL);
+    n.shelf.add("EIGHT", "Everything", "1.0", eight, "-- all");
+    let mut ui = on_apps(&mut n, t);
+    focus_app(&mut ui, &mut n, "EIGHT", t);
+    key(&mut ui, &mut n, enter, t);
+    out.push(("shelf-ask-eight-perms", render_full(&ui)));
+    ball(&mut ui, &mut n, 1, 0, t);
+    for name in ["shelf-ask-eight-perms-more", "shelf-ask-eight-perms-more2"] {
+        key(&mut ui, &mut n, enter, t);
+        out.push((name, render_full(&ui)));
+    }
+    key(&mut ui, &mut n, enter, t);
+    ui.tick(&mut n, t + 3000);
+    out.push(("shelf-ask-eight-perms-warn", render_full(&ui)));
+    if let crate::screens::card_apps::Page::Ask(a) = &mut ui.apps.card.page {
+        a.scroll(200);
+    }
+    out.push(("shelf-ask-eight-perms-warn-scrolled", render_full(&ui)));
+    let mut n = sample_node();
+    n.shelf.serve(Perms::ALL);
+    n.shelf.add("EIGHT", "Everything", "1.0", eight, "-- all");
+    n.shelf.allow("EIGHT");
+    let mut ui = on_apps(&mut n, t);
+    focus_app(&mut ui, &mut n, "EIGHT", t);
+    key(&mut ui, &mut n, b'd', t);
+    ui.sync(&mut n, t);
+    out.push(("shelf-details-eight-perms", render_full(&ui)));
+    for _ in 0..12 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
+    out.push(("shelf-details-eight-perms-scrolled", render_full(&ui)));
 
     let mut n = sample_node();
     n.shelf.add("SNAKE", "Snake", "1.2", "", "-- first");

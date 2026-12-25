@@ -18,13 +18,13 @@ mod mesh;
 const T: u64 = 100_000;
 const CARD: [u8; 16] = [7; 16];
 
-const ALL: Perms = Perms::FULLSCREEN
-    .with(Perms::CONTACTS)
-    .with(Perms::CHANNELS)
-    .with(Perms::MSG_READ)
-    .with(Perms::MSG_SEND);
+const ALL: Perms = Perms::ALL;
 
-const OPS: [u16; 15] = [
+/// The operations of `api=2` that are not built yet: they answer `Unsupported` to an app that may
+/// ask for them.
+const NOT_BUILT: [u16; 3] = [call::LOCATION_GET, call::SOUND_PLAY, call::SOUND_STOP];
+
+const OPS: [u16; 18] = [
     call::UI_PAGE,
     call::UI_DIALOG,
     call::UI_VALUE,
@@ -40,6 +40,9 @@ const OPS: [u16; 15] = [
     call::MESSAGES_SINCE,
     call::MESSAGES_ON,
     call::SEND_ASK,
+    call::LOCATION_GET,
+    call::SOUND_PLAY,
+    call::SOUND_STOP,
 ];
 
 /// An app, its pages and the node.
@@ -158,14 +161,10 @@ fn what_the_owner_did_not_allow_is_refused_before_anything_is_read() {
         assert_eq!(refused, needs != Perms::NONE, "{op:#06x}");
         // All the other permissions are no help.
         let mut others = Perms::NONE;
-        for p in [
-            Perms::FULLSCREEN,
-            Perms::CONTACTS,
-            Perms::CHANNELS,
-            Perms::MSG_READ,
-            Perms::MSG_SEND,
-        ] {
-            if p != needs {
+        for bit in 0..16 {
+            if let Some(p) = Perms::from_bits(1 << bit)
+                && p != needs
+            {
                 others = others.with(p);
             }
         }
@@ -176,14 +175,33 @@ fn what_the_owner_did_not_allow_is_refused_before_anything_is_read() {
 }
 
 #[test]
-fn only_unknown_operations_are_unsupported() {
+fn only_unknown_operations_and_those_not_built_are_unsupported() {
     let mut b = Bench::with(ALL, DataState::loaded(None));
     for op in 0..=u16::MAX {
-        let there = call::permission(op).is_some();
+        let there = call::permission(op).is_some() && !NOT_BUILT.contains(&op);
         let answer = b.raw(op, &array(&[]));
         let unsupported = answer == Served::Done(Answer::without_reply(Status::Unsupported));
         assert_eq!(unsupported, !there, "{op:#06x}");
     }
+}
+
+#[test]
+fn the_operations_of_api_2_need_their_permissions() {
+    // Without the permission it is a refusal, whether or not the operation is built.
+    for (op, needs) in [
+        (call::LOCATION_GET, Perms::LOCATION),
+        (call::SOUND_PLAY, Perms::SOUND),
+        (call::SOUND_STOP, Perms::SOUND),
+    ] {
+        assert_eq!(call::permission(op), Some(needs));
+        for given in [Perms::NONE, Perms::BACKGROUND, Perms::ALL.added(needs)] {
+            let mut b = Bench::with(given, DataState::loaded(None));
+            let denied = Served::Done(Answer::without_reply(Status::Denied));
+            assert_eq!(b.raw(op, &array(&[])), denied, "{op:#06x} with {given:?}");
+        }
+    }
+    // `background` has no call of its own.
+    assert!((0..=u16::MAX).all(|op| call::permission(op) != Some(Perms::BACKGROUND)));
 }
 
 // ---- pages ------------------------------------------------------------------------------------

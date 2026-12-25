@@ -90,7 +90,7 @@ static inline char *emlua_sp (void) {
 extern int emlua_run (struct emlua_ctx *ctx);
 
 /* What an app finds in `API`: raised by one with every new function or permission. */
-#define EMLUA_API	1
+#define EMLUA_API	2
 
 /* --- C, called from Lua ---------------------------------------------------------------------- */
 
