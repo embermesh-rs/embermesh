@@ -420,6 +420,7 @@ fn what_did_not_get_to_the_card_is_said() {
         (AppResult::ChangesLost, crate::app::cards::CHANGES_LOST),
         (AppResult::BackupFailed, "Backup failed"),
         (AppResult::NoSample, "No sample"),
+        (AppResult::SampleFailed, "No sample"),
     ] {
         let mut n = sample_node();
         let mut ui = on_apps(&mut n, T0);

@@ -25,6 +25,11 @@ pub const PIN_RULE: &str = "PIN must be 6 digits, not starting with 0, or 0";
 /// The PIN the node uses when 0 is set.
 pub const DEFAULT_PIN: u32 = 123_456;
 
+/// Why a new volume of apps was not saved, which holds all the same until the restart.
+pub const VOLUME_HELD: &str = "flash error. It holds until the restart.";
+/// Why a new volume of apps was not saved, and does not hold either.
+pub const VOLUME_LOST: &str = "flash error. Try again.";
+
 /// Row label.
 pub fn label(id: SettingId) -> &'static str {
     use SettingId::*;

@@ -139,6 +139,9 @@ impl Ui {
                 AppResult::NoSample => {
                     self.show_toast(None, "No sample", "Not enough memory now.", true);
                 }
+                AppResult::SampleFailed => {
+                    self.show_toast(None, "No sample", "It could not be played now.", true);
+                }
             }
         }
         if !self.apps.card.queue.is_empty() {

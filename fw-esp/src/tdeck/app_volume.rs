@@ -5,10 +5,12 @@
 //! files ([`take_file`], [`file_written`]). It is not in `prefs.json`, which other firmware reads too.
 
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use em_app::MESH;
 use em_app::mesh_task::PLATFORM_FILE_MAX;
 use em_ui::model::{Reason, SetError, SetOutcome, SettingId, SettingState, SettingValue};
+use em_ui::setting::{VOLUME_HELD, VOLUME_LOST};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embermesh::role::MeshEvent;
@@ -106,20 +108,25 @@ pub(super) fn set(value: &SettingValue) -> Result<(), SetError> {
     Ok(())
 }
 
-/// Whether [`take_result`] has something.
-pub(super) fn has_result() -> bool {
-    VOLUME.lock(|v| v.borrow().has_result())
+/// Whether [`take_result`] has something, or [`rev`] moved since the last call.
+pub(super) fn has_news() -> bool {
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    let rev = rev();
+    let moved = SEEN.swap(rev, Ordering::Relaxed) != rev;
+    moved || VOLUME.lock(|v| v.borrow().has_result())
 }
 
 /// Whether the level of the last [`set`] was saved, once.
 pub(super) fn take_result() -> Option<Result<SetOutcome, SetError>> {
-    let ok = VOLUME.lock(|v| v.borrow_mut().take_result())?;
-    Some(if ok {
-        Ok(SetOutcome::Applied)
-    } else {
-        Err(SetError::Refused(Reason::from_str_lossy(
-            "The flash did not take it.",
-        )))
+    let (ok, holds) = VOLUME.lock(|v| {
+        let mut v = v.borrow_mut();
+        Some((v.take_result()?, v.holds_unsaved()))
+    })?;
+    let refused = |why| Err(SetError::Refused(Reason::from_str_lossy(why)));
+    Some(match (ok, holds) {
+        (true, _) => Ok(SetOutcome::Applied),
+        (false, true) => refused(VOLUME_HELD),
+        (false, false) => refused(VOLUME_LOST),
     })
 }
 

@@ -5,8 +5,9 @@
 //! no harm.
 //!
 //! The UI task sets a level ([`Volume::set`]), which holds from then on. The mesh loop writes it
-//! ([`Volume::take_file`], [`Volume::written`]). When that fails, the level goes back to the one in the
-//! flash, and the user reads that the new one was not saved.
+//! ([`Volume::take_file`], [`Volume::written`]). When that fails, the user reads that it was not saved,
+//! and the quieter of the new level and the one before it holds until the restart or the next write that
+//! works. So Off always mutes, and a level that was not saved never makes apps louder.
 
 use super::app_tone::Level;
 
@@ -40,12 +41,16 @@ pub struct Busy;
 pub struct Volume {
     /// In the flash.
     saved: Level,
+    /// What holds in its place until the restart, because a write failed.
+    unsaved: Option<Level>,
     /// To be written there.
     wanted: Option<Level>,
     /// The mesh loop has it.
     taken: bool,
     /// How the last [`Volume::set`] went, until somebody has asked.
     result: Option<bool>,
+    /// The last level was not saved, but it is the one that holds.
+    holds: bool,
     /// Moves up with every change.
     rev: u32,
 }
@@ -55,9 +60,11 @@ impl Volume {
     pub const fn new() -> Self {
         Self {
             saved: Level::Low,
+            unsaved: None,
             wanted: None,
             taken: false,
             result: None,
+            holds: false,
             rev: 0,
         }
     }
@@ -72,7 +79,12 @@ impl Volume {
 
     /// How loud it is now.
     pub fn level(&self) -> Level {
-        self.wanted.unwrap_or(self.saved)
+        self.wanted.unwrap_or(self.settled())
+    }
+
+    /// How loud it is without the level that is being saved.
+    fn settled(&self) -> Level {
+        self.unsaved.unwrap_or(self.saved)
     }
 
     /// Moves up whenever [`Volume::level`] may have changed.
@@ -91,11 +103,13 @@ impl Volume {
         }
         if level == self.saved {
             // The flash wears.
+            self.unsaved = None;
             self.result = Some(true);
         } else {
             self.wanted = Some(level);
-            self.rev = self.rev.wrapping_add(1);
         }
+        self.holds = false;
+        self.rev = self.rev.wrapping_add(1);
         Ok(())
     }
 
@@ -116,6 +130,11 @@ impl Volume {
         };
         if ok {
             self.saved = level;
+            self.unsaved = None;
+        } else {
+            let before = self.settled();
+            self.holds = level as u8 <= before as u8;
+            self.unsaved = Some(if self.holds { level } else { before });
         }
         self.result = Some(ok);
         self.rev = self.rev.wrapping_add(1);
@@ -129,6 +148,11 @@ impl Volume {
     /// Whether [`Volume::take_result`] has something.
     pub fn has_result(&self) -> bool {
         self.result.is_some()
+    }
+
+    /// Whether the last level holds until the restart although it was not saved.
+    pub fn holds_unsaved(&self) -> bool {
+        self.holds
     }
 
     /// A factory reset: nothing is written any more, and the level is that of a new node. The answer to a
@@ -209,17 +233,58 @@ mod tests {
     }
 
     #[test]
-    fn a_level_that_was_not_written_does_not_stay() {
+    fn a_failed_write_never_makes_it_louder() {
         let mut v = Volume::load(&encode(Level::Medium));
+        fail(&mut v, Level::High);
+        assert_eq!((v.level(), v.take_file()), (Level::Medium, None));
+        assert!(!v.holds_unsaved());
+        // The user may try again.
         assert_eq!(v.set(Level::High), Ok(()));
         assert!(v.take_file().is_some());
+        v.written(true);
+        assert_eq!((v.level(), v.take_result()), (Level::High, Some(true)));
+    }
+
+    /// Sets a level that cannot be written.
+    fn fail(v: &mut Volume, level: Level) {
+        assert_eq!(v.set(level), Ok(()));
+        assert_eq!(v.take_file(), Some(encode(level)));
         let rev = v.rev();
         v.written(false);
-        assert_eq!(v.take_result(), Some(false));
-        assert_eq!((v.level(), v.take_file()), (Level::Medium, None));
         assert_ne!(v.rev(), rev);
-        assert_eq!(v.set(Level::High), Ok(()), "the user may try again");
-        assert!(v.take_file().is_some());
+        assert_eq!(v.take_result(), Some(false));
+    }
+
+    #[test]
+    fn off_mutes_also_when_it_was_not_written() {
+        let mut v = Volume::load(&encode(Level::Medium));
+        fail(&mut v, Level::Off);
+        assert_eq!(v.level(), Level::Off);
+        assert!(v.holds_unsaved());
+        fail(&mut v, Level::High);
+        assert_eq!(v.level(), Level::Off, "not the one in the flash either");
+        assert!(!v.holds_unsaved());
+        fail(&mut v, Level::Off);
+        assert!(v.holds_unsaved(), "the same one once more");
+        // The one in the flash needs no write.
+        let rev = v.rev();
+        assert_eq!(v.set(Level::Medium), Ok(()));
+        assert_ne!(v.rev(), rev);
+        assert_eq!((v.level(), v.take_file()), (Level::Medium, None));
+        assert!(!v.holds_unsaved());
+        assert_eq!(v.take_result(), Some(true));
+    }
+
+    #[test]
+    fn a_write_that_works_ends_what_held_unsaved() {
+        let mut v = Volume::load(&encode(Level::High));
+        fail(&mut v, Level::Off);
+        assert_eq!(v.set(Level::Low), Ok(()));
+        assert_eq!(v.take_file(), Some(encode(Level::Low)));
+        v.written(true);
+        assert_eq!((v.level(), v.take_result()), (Level::Low, Some(true)));
+        fail(&mut v, Level::High);
+        assert_eq!(v.level(), Level::Low);
     }
 
     #[test]
@@ -244,6 +309,10 @@ mod tests {
             assert_eq!((v.level(), v.take_file()), (Level::Low, None));
             assert_eq!(v.take_result(), None);
         }
+        let mut v = Volume::load(&encode(Level::High));
+        fail(&mut v, Level::Off);
+        v.forget();
+        assert_eq!((v.level(), v.holds_unsaved()), (Level::Low, false));
     }
 
     #[test]

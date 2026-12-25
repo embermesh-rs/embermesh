@@ -174,6 +174,8 @@ use chip::wdt::Dog;
 use chip::{ChipParts, boot, radio, retained, wdt, wired};
 use pure::esp_reset::ESP32S3_LABELS;
 use pure::panic_mark::PanicSource;
+#[cfg(feature = "handheld-ota")]
+use pure::platform_file::PlatformFile;
 use pure::reset::{REASON_LEN, reset_reason_text_por};
 
 pub use em_app::PortRadio;
@@ -927,24 +929,6 @@ struct Hooks {
     platform_file: Option<PlatformFile>,
 }
 
-/// The handheld's platform files.
-#[cfg(feature = "handheld-ota")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlatformFile {
-    /// The card rollback counters (`/sd_ctr`).
-    Counters,
-    /// The update settings (`/handheld_ota`).
-    Settings,
-    /// The bonds trusted for Bluetooth updates (`/ble_ota_trust`).
-    Trust,
-    /// An app the owner has allowed (`/lua_ok0` to `/lua_okf`).
-    #[cfg(feature = "lua-apps")]
-    Approval,
-    /// The volume of apps (`/tdeck_snd`).
-    #[cfg(feature = "lua-apps")]
-    Sound,
-}
-
 impl MeshHooks for Hooks {
     fn after_step(&mut self, prefs: &NodePrefs, now_secs: u32, slew_lead_secs: u32) {
         wdt::beat();
@@ -1029,50 +1013,52 @@ impl MeshHooks for Hooks {
         tdeck::sd_task::counters_written(ok);
     }
 
-    /// The card rollback counters (`/sd_ctr`) first, then the handheld's update settings
-    /// (`/handheld_ota`), then the bonds trusted for Bluetooth updates (`/ble_ota_trust`), when
-    /// one waits; the result goes back to the one written.
+    /// The first of the handheld's small files that waits, in the order of [`PlatformFile::next`]; the
+    /// result goes back to the one written.
     #[cfg(feature = "handheld-ota")]
     fn take_platform_file(
         &mut self,
         buf: &mut [u8; em_app::mesh_task::PLATFORM_FILE_MAX],
     ) -> Option<(&'static str, usize)> {
-        if let Some(f) = tdeck::sd_task::take_counters(buf) {
-            self.platform_file = Some(PlatformFile::Counters);
-            return Some(f);
-        }
-        if let Some(n) = handheld::ota::take_settings_file(buf) {
-            self.platform_file = Some(PlatformFile::Settings);
-            return Some((pure::handheld_ota::config_file::PATH, n));
-        }
-        #[cfg(not(feature = "lua-apps"))]
-        let n = handheld::ble_ota::take_trust_file(buf)?;
-        #[cfg(feature = "lua-apps")]
-        let Some(n) = handheld::ble_ota::take_trust_file(buf) else {
-            // The approvals of apps and their volume come last.
-            if let Some(f) = tdeck::app_shelf::take_file(buf) {
-                self.platform_file = Some(PlatformFile::Approval);
-                return Some(f);
+        let (file, taken) = PlatformFile::next(|f| match f {
+            PlatformFile::Counters => tdeck::sd_task::take_counters(buf),
+            PlatformFile::Settings => {
+                let n = handheld::ota::take_settings_file(buf)?;
+                Some((pure::handheld_ota::config_file::PATH, n))
             }
-            let f = tdeck::app_volume::take_file(buf)?;
-            self.platform_file = Some(PlatformFile::Sound);
-            return Some(f);
-        };
-        self.platform_file = Some(PlatformFile::Trust);
-        Some((pure::handheld_ota::ble::TRUST_PATH, n))
+            PlatformFile::Trust => {
+                let n = handheld::ble_ota::take_trust_file(buf)?;
+                Some((pure::handheld_ota::ble::TRUST_PATH, n))
+            }
+            #[cfg(feature = "lua-apps")]
+            PlatformFile::Approval => tdeck::app_shelf::take_file(buf),
+            #[cfg(feature = "lua-apps")]
+            PlatformFile::Sound => tdeck::app_volume::take_file(buf),
+            #[cfg(not(feature = "lua-apps"))]
+            PlatformFile::Approval | PlatformFile::Sound => None,
+        })?;
+        self.platform_file = Some(file);
+        Some(taken)
     }
 
     #[cfg(feature = "handheld-ota")]
     fn platform_file_written(&mut self, ok: bool) {
-        match self.platform_file.take() {
-            Some(PlatformFile::Settings) => handheld::ota::settings_file_written(ok),
-            Some(PlatformFile::Counters) => tdeck::sd_task::counters_written(ok),
-            Some(PlatformFile::Trust) => handheld::ble_ota::trust_file_written(ok),
+        let Some(file) = self.platform_file.take() else {
+            return;
+        };
+        match file {
+            PlatformFile::Counters => tdeck::sd_task::counters_written(ok),
+            PlatformFile::Settings => handheld::ota::settings_file_written(ok),
+            PlatformFile::Trust => handheld::ble_ota::trust_file_written(ok),
             #[cfg(feature = "lua-apps")]
-            Some(PlatformFile::Approval) => tdeck::app_shelf::file_written(ok),
+            PlatformFile::Approval => tdeck::app_shelf::file_written(ok),
             #[cfg(feature = "lua-apps")]
-            Some(PlatformFile::Sound) => tdeck::app_volume::file_written(ok),
-            None => {}
+            PlatformFile::Sound => tdeck::app_volume::file_written(ok),
+            #[cfg(not(feature = "lua-apps"))]
+            PlatformFile::Approval | PlatformFile::Sound => {}
+        }
+        if file.turn_again(ok) {
+            em_app::MESH.raise(embermesh::role::MeshEvent::TIMER);
         }
     }
 

@@ -52,7 +52,8 @@ use log::{info, warn};
 
 use super::app_card;
 use super::app_times::{self, What};
-use super::{app_volume, apps, sound};
+use super::sound::{self, NotPlayed};
+use super::{app_volume, apps};
 use crate::pure::app_gate::State;
 use crate::pure::app_jobs::{CardErr, Done, Request, Store};
 use crate::pure::app_run::{Card, Running};
@@ -507,8 +508,11 @@ impl AppPort for CardApps {
         if core::mem::take(&mut self.changes_lost) {
             return Some(AppResult::ChangesLost);
         }
-        if sound::take_no_sample() {
-            return Some(AppResult::NoSample);
+        if let Some(why) = sound::take_no_sample() {
+            return Some(match why {
+                NotPlayed::NoMemory => AppResult::NoSample,
+                NotPlayed::Hardware => AppResult::SampleFailed,
+            });
         }
         self.shelf.take_result()
     }

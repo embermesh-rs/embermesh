@@ -413,6 +413,66 @@ fn a_new_volume_is_saved_and_heard_once_it_is_confirmed() {
     assert_eq!(n.samples, [3]);
 }
 
+/// Chooses the row `steps` above the one with the focus, and has the node refuse it.
+fn refused_volume(steps: usize, why: &'static str) -> (FakeNode, Ui) {
+    let mut n = FakeNode::sample();
+    n.refuse = Some((SettingId::AppVolume, why));
+    let mut ui = open_setting(&mut n, Page::Sound, SettingId::AppVolume, T);
+    if steps == 0 {
+        down(&mut ui, &mut n);
+    }
+    for _ in 0..steps {
+        up(&mut ui, &mut n);
+    }
+    enter(&mut ui, &mut n);
+    (n, ui)
+}
+
+/// What the row on the Sound page says.
+fn volume_row(n: &mut FakeNode) -> Option<SettingValue> {
+    let ui = open_page(n, Page::Sound, T);
+    let state = settings::state(&ui.settings_states, SettingId::AppVolume);
+    state.map(|st| st.value.clone())
+}
+
+#[test]
+fn a_volume_the_flash_did_not_take_is_said_and_can_be_tried_again() {
+    use crate::setting::{VOLUME_HELD, VOLUME_LOST};
+    // A step up: nothing has changed.
+    let (mut n, mut ui) = refused_volume(0, VOLUME_LOST);
+    ui.sync(&mut n, T + 10);
+    assert_eq!(refusal(&ui).as_deref(), Some(VOLUME_LOST));
+    let said = std::format!("Not saved: {VOLUME_LOST}");
+    assert_eq!(ui.flash_ref(), Some((said.as_str(), true)));
+    assert_eq!(volume_row(&mut n), Some(SettingValue::Int(1)));
+    n.refuse = None;
+    enter(&mut ui, &mut n);
+    settle(&mut ui, &mut n, T + 20);
+    assert!(ui.editor().is_none());
+    assert_eq!(ui.flash_ref(), Some(("Saved", false)));
+    assert_eq!(volume_row(&mut n), Some(SettingValue::Int(2)));
+    // Off: it holds all the same, and the row says so.
+    let (mut n, mut ui) = refused_volume(1, VOLUME_HELD);
+    n.put(SettingId::AppVolume, SettingValue::Int(0));
+    ui.sync(&mut n, T + 10);
+    assert_eq!(refusal(&ui).as_deref(), Some(VOLUME_HELD));
+    assert_eq!(volume_row(&mut n), Some(SettingValue::Int(0)));
+    n.refuse = None;
+    enter(&mut ui, &mut n);
+    settle(&mut ui, &mut n, T + 20);
+    assert!(ui.editor().is_none());
+    assert_eq!(
+        n.set_log.last().map(|(id, _)| *id),
+        Some(SettingId::AppVolume)
+    );
+    // Both lines fit.
+    let font = crate::text::Face::Small.font();
+    for why in [VOLUME_HELD, VOLUME_LOST] {
+        let line = std::format!("Not saved: {why}");
+        assert!(crate::text::width(&font, &line) <= 304, "{line}");
+    }
+}
+
 #[cfg(feature = "apps")]
 #[test]
 fn a_sample_without_memory_is_said_and_the_level_kept() {

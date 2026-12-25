@@ -130,9 +130,14 @@ data on the card.
 ### Set how loud apps are
 
 Open Settings, Sound, "App volume", and choose Off, Low, Medium or High. It is Low until you change it.
-When you choose a new level you hear a short tone at that level; Off is silent. "No sample" and "Not
-enough memory now." mean that the tone could not be played; the level is set all the same. The level is
-for all apps, and stays after a restart. A factory reset sets it back to Low.
+When you choose a new level you hear a short tone at that level; Off is silent. "No sample" with "Not
+enough memory now." or "It could not be played now." means that you could not hear the tone; the level is
+set all the same. The level is for all apps, and stays after a restart. A factory reset sets it back to
+Low.
+
+If the T-Deck cannot save a new level, the page says "Not saved: flash error." A lower level holds all the
+same until the next restart, so Off always mutes; the old level comes back with the restart. A higher level
+does not hold. Try again.
 
 An app is not told how loud it is. A good app shows on the screen whatever it plays. The sound ends when
 the app is closed, but not when the screen goes dark. If "App volume" is grey and says "Sound is not
@@ -265,7 +270,9 @@ Limits on what this means:
 | "Could not save" and "App not opened." | Your choice could not be saved. Try again |
 | "Last changes not saved" | The app ended before its data reached the card. Some of its latest changes are lost |
 | "Data damaged" and "An older copy may be in use." | The app's data file was damaged. The app went on with an older copy |
-| "No sample" and "Not enough memory now." | The tone for a new volume could not be played. The level is set |
+| "No sample" and "Not enough memory now." or "It could not be played now." | The tone for a new volume could not be played. The level is set |
+| "Not saved: flash error. It holds until the restart." | The new, lower volume holds, but the T-Deck could not save it. Press Enter to try again |
+| "Not saved: flash error. Try again." | The T-Deck could not save the new volume, and the old one holds. Press Enter to try again |
 | "It took too long to answer." | The app did not answer in 5 seconds and was stopped |
 | "It ran out of memory." | The app used all its memory and was stopped |
 | "This device needed the screen." | The T-Deck closed the app. Open it again |

@@ -2595,7 +2595,7 @@ fn settings_scenarios(out: &mut Vec<(&'static str, Ui)>) {
         let mut n = FakeNode::sample();
         out.push((name, open_page(&mut n, page, t)));
     }
-    // The volume: its picker, and the page while there is no output.
+    // The volume: its picker, the page while there is no output, and Off that the flash did not take.
     let mut n = FakeNode::sample();
     out.push((
         "settings-sound-picker",
@@ -2605,6 +2605,14 @@ fn settings_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     n.off_now
         .push((SettingId::AppVolume, "Sound is not available now."));
     out.push(("settings-sound-not-now", open_page(&mut n, Page::Sound, t)));
+    let mut n = FakeNode::sample();
+    n.refuse = Some((SettingId::AppVolume, crate::setting::VOLUME_HELD));
+    let mut ui = open_setting(&mut n, Page::Sound, SettingId::AppVolume, t);
+    ball(&mut ui, &mut n, 0, -1, t);
+    key(&mut ui, &mut n, 13, t);
+    n.put(SettingId::AppVolume, SettingValue::Int(0));
+    ui.sync(&mut n, t + 10);
+    out.push(("settings-sound-not-saved", ui));
     // The Mesh page further down, the retry wait greyed while flood retries are Off.
     let mut n = FakeNode::sample();
     let mut ui = open_page(&mut n, Page::Mesh, t);

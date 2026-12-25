@@ -2388,9 +2388,11 @@ pub enum AppResult {
     /// A backup did not begin: the card failed while it ended an app's save before. No command asks for
     /// this.
     BackupFailed,
-    /// The sample tone of a new [`SettingId::AppVolume`] could not be played. The level is set all the
-    /// same.
+    /// There was no memory for the sample tone of a new [`SettingId::AppVolume`]. The level is set all
+    /// the same.
     NoSample,
+    /// That tone could not be played for another reason.
+    SampleFailed,
 }
 
 #[cfg(test)]

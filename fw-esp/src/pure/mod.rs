@@ -56,6 +56,9 @@ pub mod ota_path;
 #[path = "../../../fw-nrf/src/pure/panic_mark.rs"]
 pub mod panic_mark;
 pub mod partition;
+// The order of the T-Deck's small files, only in its `handheld-ota` build and the host tests.
+#[cfg(any(feature = "handheld-ota", not(target_os = "none")))]
+pub mod platform_file;
 pub mod power;
 #[path = "../../../fw-nrf/src/pure/reset.rs"]
 pub mod reset;

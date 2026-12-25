@@ -2744,7 +2744,9 @@ impl Ui {
                 v.push((id, st));
             }
         }
-        // The volume of apps does not come from the node's own settings, and says nothing of them.
+        // The volume of apps does not come from the node's own settings, and says nothing of them. Beside
+        // a node without the generic ones it is left out on purpose, with its page: such a node has no
+        // apps.
         self.legacy = v.iter().all(|(id, _)| *id == SettingId::AppVolume);
         if self.legacy {
             if let (Some(lim), Some(st)) = (node.settings_limits(), self.status.as_ref()) {
@@ -2880,21 +2882,21 @@ impl Ui {
         }
     }
 
-    /// Shows why a change was not made: in the editor of that setting, else in the hint bar.
+    /// Shows why a change was not made: in the editor of that setting, else in the hint bar. A picker has
+    /// no line for it, so there it is in the hint bar too.
     fn show_refusal(&mut self, id: SettingId, e: &SetError) {
         let why = set_error_reason(e);
-        match self.edit.as_mut() {
-            Some(ed) if ed.id == id => {
-                if let Ed::Reset(r) = &mut ed.ed {
-                    r.erasing = false;
-                }
-                ed.refusal = Some(why);
+        if let Some(ed) = self.edit.as_mut().filter(|ed| ed.id == id) {
+            if let Ed::Reset(r) = &mut ed.ed {
+                r.erasing = false;
             }
-            _ => {
-                let t = fmt!(80, "Not saved: {}", why.as_str());
-                self.flash_msg(&t, true, REFUSED_FLASH_MS);
+            ed.refusal = Some(why);
+            if !matches!(ed.ed, Ed::Choice(_)) {
+                return;
             }
         }
+        let t = fmt!(80, "Not saved: {}", why.as_str());
+        self.flash_msg(&t, true, REFUSED_FLASH_MS);
     }
 
     /// Sends a change to the node. While an earlier change still waits for the node's answer, a

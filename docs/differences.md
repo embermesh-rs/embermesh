@@ -1069,7 +1069,8 @@ from it:
   or the window of `gps once`); with the GPS off it gets none. It cannot switch the GPS on, and
   `node.info()` never has the position. An app with the permission `sound` can play tones on the loudspeaker while it is open. The user sets how loud
   in Settings, Sound; the level is in a new file of 4 bytes, `/tdeck_snd`, not in `prefs.json`, and other
-  firmware ignores it (a missing or damaged file is the level Low). Nothing on air, in the
+  firmware ignores it (a missing or damaged file is the level Low). When it cannot be written, the quieter
+  of the old and the new level holds until the restart. Nothing on air, in the
   companion protocol, in the CLI or in the files that other firmware reads
   changes: an approval has room for the new
   permission bits already, and approvals from before stay valid.

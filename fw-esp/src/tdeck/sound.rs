@@ -124,8 +124,8 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Low as u8);
 /// The task runs.
 static STARTED: AtomicBool = AtomicBool::new(false);
-/// A sample was not played.
-static NO_SAMPLE: AtomicBool = AtomicBool::new(false);
+/// Why a sample was not played: a [`NotPlayed`] as its number, or 0.
+static NO_SAMPLE: AtomicU8 = AtomicU8::new(0);
 
 /// Hands the hardware over (the board module's `take`).
 pub fn provide(hw: SoundHw) {
@@ -162,9 +162,19 @@ pub fn sample() {
     COMMAND.signal(Order::Sample);
 }
 
-/// Whether a [`sample`] could not be played, once.
-pub fn take_no_sample() -> bool {
-    NO_SAMPLE.swap(false, Ordering::Relaxed)
+/// Why a [`sample`] could not be played, once.
+pub fn take_no_sample() -> Option<NotPlayed> {
+    match NO_SAMPLE.swap(0, Ordering::Relaxed) {
+        0 => None,
+        n if n == NotPlayed::NoMemory as u8 => Some(NotPlayed::NoMemory),
+        _ => Some(NotPlayed::Hardware),
+    }
+}
+
+/// Tells the UI task that a sample was not played.
+fn no_sample(why: NotPlayed) {
+    NO_SAMPLE.store(why as u8, Ordering::Relaxed);
+    super::app_shelf::nudge();
 }
 
 /// Whether there is a loudspeaker on this board.
@@ -249,7 +259,13 @@ async fn sound_task(mut hw: SoundHw) {
             }
             continue;
         }
-        if BROKEN.load(Ordering::Relaxed) || level() == Level::Off {
+        if level() == Level::Off {
+            continue;
+        }
+        if is_broken() {
+            if is_sample {
+                no_sample(NotPlayed::Hardware);
+            }
             continue;
         }
         HELD.store(true, Ordering::Release);
@@ -258,20 +274,30 @@ async fn sound_task(mut hw: SoundHw) {
         let played = play(&mut hw, &notes).await;
         pins_low(&mut hw);
         HELD.store(false, Ordering::Release);
-        next = played.unwrap_or_else(|NotPlayed| {
+        next = played.unwrap_or_else(|why| {
             if is_sample {
-                NO_SAMPLE.store(true, Ordering::Relaxed);
-                super::app_shelf::nudge();
+                no_sample(why);
             }
             None
         });
+        if is_broken() {
+            // The setting turns grey.
+            super::app_shelf::nudge();
+        }
         #[cfg(feature = "lua-bench")]
         bench::end();
     }
 }
 
-/// There was no memory for the notes, or the hardware did not take them.
-struct NotPlayed;
+/// Why notes were not played.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NotPlayed {
+    /// There was no memory for them.
+    NoMemory = 1,
+    /// The hardware did not take them, or it takes nothing any more.
+    Hardware = 2,
+}
 
 /// Plays the notes. Returns early with a command that came meanwhile. The driver, its clock and the
 /// buffer are gone when it returns.
@@ -280,7 +306,7 @@ async fn play(hw: &mut SoundHw, notes: &[Note]) -> Result<Option<Order>, NotPlay
         if Warned::NoMemory.first() {
             warn!("sound: no memory, notes dropped");
         }
-        return Err(NotPlayed);
+        return Err(NotPlayed::NoMemory);
     };
     #[cfg(feature = "lua-bench")]
     bench::look_at_memory();
@@ -294,7 +320,7 @@ async fn play(hw: &mut SoundHw, notes: &[Note]) -> Result<Option<Order>, NotPlay
             if Warned::I2s.first() {
                 error!("sound: I2S: {e:?}");
             }
-            return Err(NotPlayed);
+            return Err(NotPlayed::Hardware);
         }
     };
     let mut tx = i2s
@@ -316,7 +342,7 @@ async fn play(hw: &mut SoundHw, notes: &[Note]) -> Result<Option<Order>, NotPlay
             continue;
         };
         if !buf.fill(&tone, level()) {
-            return Err(NotPlayed);
+            return Err(NotPlayed::Hardware);
         }
         #[cfg(feature = "lua-bench")]
         let since = embassy_time::Instant::now();
@@ -327,7 +353,7 @@ async fn play(hw: &mut SoundHw, notes: &[Note]) -> Result<Option<Order>, NotPlay
                 if Warned::Dma.first() {
                     error!("sound: DMA: {e:?}");
                 }
-                return Err(NotPlayed);
+                return Err(NotPlayed::Hardware);
             }
         };
         #[cfg(not(feature = "lua-bench"))]
