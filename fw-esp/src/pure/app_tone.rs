@@ -22,6 +22,12 @@ const _: () = assert!(
     I2S_SOURCE_HZ.is_multiple_of(MCLK_PER_FRAME * RATE),
     "the I2S clock divider must be a whole number"
 );
+/// The divider from `I2S_SOURCE_HZ` to the I2S clock.
+pub const CLOCK_DIVIDER: u8 = {
+    let n = I2S_SOURCE_HZ / (MCLK_PER_FRAME * RATE);
+    assert!(n > 2 && n <= u8::MAX as u32, "the field has 8 bits");
+    n as u8
+};
 /// The fewest frames in the block.
 pub const BLOCK_MIN: usize = 256;
 /// The most frames in the block.
@@ -45,7 +51,8 @@ pub enum Level {
     Low = 1,
     /// In between.
     Medium = 2,
-    /// Loud, with room before the samples would clip.
+    /// Loud. The samples would have room for more than twice this, but at half of full scale the
+    /// T-Deck's amplifier or loudspeaker seemed to clip.
     High = 3,
 }
 
@@ -67,7 +74,7 @@ impl Level {
             Self::Off => 0,
             Self::Low => 2_048,
             Self::Medium => 6_144,
-            Self::High => 16_384,
+            Self::High => 12_288,
         }
     }
 }
@@ -305,6 +312,7 @@ mod tests {
         assert_eq!((t.block(), t.frames, t.micros()), (375, 31_250, 2_000_000));
         assert_eq!(t.chain().count(), 84);
         assert_eq!(CHAIN_MAX, 123);
+        assert_eq!(CLOCK_DIVIDER, 40);
         // The longest there is: the last whole wave may end after the 2000 ms.
         let most = HZ.map(|hz| tone(hz, 2_000).chain().count()).max();
         assert!(most.is_some_and(|n| n <= CHAIN_MAX));
@@ -338,6 +346,7 @@ mod tests {
         }
         assert!(LEVELS.windows(2).all(|w| w[0].peak() < w[1].peak()));
         assert_eq!(Level::Off.peak(), 0);
+        assert_eq!(Level::High.peak(), 12_288);
         assert_eq!(Level::from_number(4), None);
         assert_eq!(Level::default(), Level::Low);
     }

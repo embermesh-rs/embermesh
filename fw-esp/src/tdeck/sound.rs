@@ -303,6 +303,7 @@ async fn play(hw: &mut SoundHw, notes: &[Note]) -> Result<Option<Order>, NotPlay
         .with_ws(hw.ws.reborrow())
         .with_dout(hw.data.reborrow())
         .build();
+    clock::set_divider();
     // After `tx`, so that it is dropped before it, while the driver still keeps the DMA's clock on.
     let mut buf = buf;
     for note in notes {
@@ -317,6 +318,8 @@ async fn play(hw: &mut SoundHw, notes: &[Note]) -> Result<Option<Order>, NotPlay
         if !buf.fill(&tone, level()) {
             return Err(NotPlayed);
         }
+        #[cfg(feature = "lua-bench")]
+        let since = embassy_time::Instant::now();
         let transfer = match tx.write(buf) {
             Ok(t) => t,
             // The buffer in the error looks after itself, as anywhere.
@@ -330,7 +333,7 @@ async fn play(hw: &mut SoundHw, notes: &[Note]) -> Result<Option<Order>, NotPlay
         #[cfg(not(feature = "lua-bench"))]
         let came = until_end(&transfer, tone.micros()).await;
         #[cfg(feature = "lua-bench")]
-        let came = bench::observe(&transfer, tone.micros()).await;
+        let came = bench::observe(&transfer, tone.micros(), since).await;
         // This only asks the hardware to stop.
         (tx, buf) = transfer.stop();
         #[cfg(feature = "lua-bench")]
@@ -360,7 +363,44 @@ async fn until_end(transfer: &Transfer<'_>, micros: u64) -> Option<Order> {
     }
 }
 
-/// The DMA buffer, with all the `unsafe` of this module.
+/// The clock of the transmitter, which esp-hal sets wrongly.
+mod clock {
+    #![allow(unsafe_code)] // Register fields, see the SAFETY comment.
+
+    use esp_hal::peripherals::I2S0;
+
+    use crate::pure::app_tone::CLOCK_DIVIDER;
+
+    /// Sets the divider of the I2S clock to [`CLOCK_DIVIDER`], without a fraction. To be called after
+    /// esp-hal has set the transmitter up and before the first transfer; esp-hal does not touch the
+    /// divider again after that.
+    ///
+    /// esp-hal 1.2.2 sets `yn1` for a divider without a fraction, and the chip then divides by one
+    /// more: on the device all tones were longer by 41/40. It also writes all parts of the divider at
+    /// once, while ESP-IDF (`i2s_ll_tx_set_raw_clk_div`) goes through a small divider and writes one
+    /// part at a time, as is done here. 1.2.3 is the same. esp-hal 1.3.0 does both as ESP-IDF, so this
+    /// can go with an update to it.
+    pub(super) fn set_divider() {
+        let i2s = I2S0::regs();
+        let (whole, part) = (i2s.tx_clkm_conf(), i2s.tx_clkm_div_conf());
+        // SAFETY: the fields take any number of their width, and these are dividers that ESP-IDF uses
+        // too. They concern only the clock of this transmitter, which runs already while no transfer
+        // has begun, and nobody else writes these registers: the driver that the caller holds has the
+        // peripheral.
+        unsafe {
+            whole.modify(|_, w| w.tx_clkm_div_num().bits(2));
+            part.modify(|_, w| w.tx_clkm_div_yn1().clear_bit());
+            part.modify(|_, w| w.tx_clkm_div_y().bits(1));
+            part.modify(|_, w| w.tx_clkm_div_z().bits(0));
+            part.modify(|_, w| w.tx_clkm_div_x().bits(0));
+            // The target: ESP-IDF now writes `yn1`, `z`, `y` and `x`, of which only `y` changes.
+            part.modify(|_, w| w.tx_clkm_div_y().bits(0));
+            whole.modify(|_, w| w.tx_clkm_div_num().bits(CLOCK_DIVIDER));
+        }
+    }
+}
+
+/// The DMA buffer, with the `unsafe` for it.
 mod buffer {
     #![allow(unsafe_code)] // Memory for the DMA, see the SAFETY comments.
 
@@ -498,8 +538,14 @@ mod buffer {
         ch.out_conf0().modify(|_, w| w.out_rst().set_bit());
         ch.out_conf0().modify(|_, w| w.out_rst().clear_bit());
         let since = Instant::now();
-        while ch.out_link().read().outlink_park().bit_is_clear() {
-            if since.elapsed() > REST_MAX {
+        loop {
+            // The clock is read before the bit. So the last look is one after the time was up, and an
+            // interruption of any length at any place cannot make a channel at rest look busy.
+            let last = since.elapsed() > REST_MAX;
+            if ch.out_link().read().outlink_park().bit_is_set() {
+                break;
+            }
+            if last {
                 return false;
             }
         }
@@ -569,6 +615,7 @@ mod buffer {
 /// The bench's figures (`lua sound ...`, see [`super::app_bench`]).
 #[cfg(feature = "lua-bench")]
 pub(super) mod bench {
+    use core::cell::Cell;
     use core::sync::atomic::{AtomicU32, AtomicUsize};
 
     use embassy_time::{Duration, Instant};
@@ -631,6 +678,35 @@ pub(super) mod bench {
     static RESTED: AtomicU32 = AtomicU32::new(0);
     static LONGEST_US: AtomicU32 = AtomicU32::new(0);
 
+    /// The clock registers of the transmitter.
+    #[derive(Clone, Copy)]
+    struct Clock {
+        whole: u8,
+        x: u16,
+        y: u16,
+        z: u16,
+        yn1: bool,
+        bck: u8,
+    }
+
+    /// As they were when the last tone of the sequence had just begun.
+    static CLOCK: Mutex<CriticalSectionRawMutex, Cell<Option<Clock>>> = Mutex::new(Cell::new(None));
+
+    /// Notes the clock registers.
+    fn look_at_clock() {
+        let i2s = I2S0::regs();
+        let part = i2s.tx_clkm_div_conf().read();
+        let clock = Clock {
+            whole: i2s.tx_clkm_conf().read().tx_clkm_div_num().bits(),
+            x: part.tx_clkm_div_x().bits(),
+            y: part.tx_clkm_div_y().bits(),
+            z: part.tx_clkm_div_z().bits(),
+            yn1: part.tx_clkm_div_yn1().bit(),
+            bck: i2s.tx_conf1().read().tx_bck_div_num().bits(),
+        };
+        CLOCK.lock(|c| c.set(Some(clock)));
+    }
+
     /// Plays notes and observes them in this mode.
     pub(in crate::tdeck) fn play(notes: Notes, mode: Mode) {
         new_session();
@@ -652,6 +728,7 @@ pub(super) mod bench {
         DURING.store(usize::MAX, Ordering::Relaxed);
         TONES.store(0, Ordering::Relaxed);
         ENDED.store(0, Ordering::Relaxed);
+        CLOCK.lock(|c| c.set(None));
     }
 
     /// The sequence has its buffer.
@@ -659,7 +736,8 @@ pub(super) mod bench {
         DURING.fetch_min(internal_free(), Ordering::Relaxed);
     }
 
-    /// After a tone was stopped, with how long the channel took to rest or was waited for.
+    /// After a tone was stopped, with how long the channel took to rest or was waited for. An
+    /// interruption meanwhile counts too, so this can be longer than the limit.
     pub(super) fn stopped(rests: bool, took: Duration) {
         STOPPED.fetch_add(1, Ordering::Relaxed);
         RESTED.fetch_add(u32::from(rests), Ordering::Relaxed);
@@ -674,6 +752,22 @@ pub(super) mod bench {
     pub(super) fn end() {
         if mode() == Mode::Quiet {
             return;
+        }
+        // Before the line that ends the sequence in the log.
+        if let Some(c) = CLOCK.lock(Cell::get) {
+            let Clock {
+                whole,
+                x,
+                y,
+                z,
+                yn1,
+                bck,
+            } = c;
+            // The register of the bit clock holds one less than its divider.
+            info!(
+                "sound: CLOCK while playing: integer {whole} x {x} y {y} z {z} yn1 {yn1}, bck divider {}",
+                u16::from(bck) + 1
+            );
         }
         let mut during = heapless::String::<12>::new();
         // A usize of this chip has at most ten digits.
@@ -753,9 +847,16 @@ pub(super) mod bench {
         );
     }
 
-    /// Waits for the end of a tone as [`until_end`] does, and logs what the hardware did.
-    pub(super) async fn observe(transfer: &Transfer<'_>, micros: u64) -> Option<Order> {
-        let (mode, since) = (mode(), Instant::now());
+    /// Waits for the end of a tone as [`until_end`] does, and logs what the hardware did. `since` is
+    /// from before the transfer began: taken after it, an interruption in between would make a good
+    /// tone look too short. As it is, a long one can make it look late, so repeat a single late end.
+    pub(super) async fn observe(
+        transfer: &Transfer<'_>,
+        micros: u64,
+        since: Instant,
+    ) -> Option<Order> {
+        look_at_clock();
+        let mode = mode();
         look_at_memory();
         TONES.fetch_add(1, Ordering::Relaxed);
         let came = match mode {
@@ -769,7 +870,7 @@ pub(super) mod bench {
                 }
                 came
             }
-            Mode::Watch | Mode::Stall => watch(transfer, micros, mode == Mode::Stall).await,
+            Mode::Watch | Mode::Stall => watch(transfer, micros, since, mode == Mode::Stall).await,
         };
         if came.is_some() {
             CUT_OFF.fetch_add(1, Ordering::Relaxed);
@@ -783,8 +884,12 @@ pub(super) mod bench {
 
     /// Looks at the I2S until it is idle and the time of the tone is over. Nothing here stops the
     /// transfer, so an end that is seen is the hardware's own.
-    async fn watch(transfer: &Transfer<'_>, micros: u64, stall: bool) -> Option<Order> {
-        let since = Instant::now();
+    async fn watch(
+        transfer: &Transfer<'_>,
+        micros: u64,
+        since: Instant,
+        stall: bool,
+    ) -> Option<Order> {
         // The idle bit is also set before the peripheral has begun.
         let mut seen = Seen::default();
         let mut last = 0;
@@ -804,7 +909,8 @@ pub(super) mod bench {
                 }
             }
             let more = if seen.idle.is_none() { WATCH_US } else { 0 };
-            if now >= micros + MARGIN_US + more {
+            // By the time before the look, so that there is one after the time was up.
+            if before >= micros + MARGIN_US + more {
                 break;
             }
             if stall {
