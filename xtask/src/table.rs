@@ -787,7 +787,9 @@ const ESP_BASE: u32 = 0x10000;
 /// Raised from 1,266 to 1,273 KiB for the radio health check: `rak3112_companion` 1,298,192 bytes
 /// keyed against 1,290,416 in CI before it (+7,776), and up to 1,302,608 with the other fixes of
 /// the 1.19.0.1 review.
-const ESP_COMPANION_TARGET: u32 = 1273;
+/// Raised from 1,273 to 1,274 KiB for the v1.19.0.1 release build: `rak3112_companion` 1,303,248
+/// bytes in CI, and a release build was 336 larger in v1.19.0.1-rc.8, which would be 32 over.
+const ESP_COMPANION_TARGET: u32 = 1274;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
 // larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
@@ -812,7 +814,9 @@ const ESP_COMPANION_TARGET: u32 = 1273;
 /// Raised from 1,231 to 1,238 KiB for the radio health check: `heltec_v3_companion` 1,265,440 bytes
 /// keyed against 1,257,424 in CI before it (+8,016), and up to 1,267,152 with the other fixes of
 /// the 1.19.0.1 review.
-const HELTEC_V3_COMPANION_TARGET: u32 = 1238;
+/// Raised from 1,238 to 1,239 KiB for the v1.19.0.1 release build: `heltec_v3_companion` 1,267,648
+/// bytes in CI, and a release build was 64 larger in v1.19.0.1-rc.8, which left nothing.
+const HELTEC_V3_COMPANION_TARGET: u32 = 1239;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
 /// with the transmit-start signal and the fan prefs keys every board now carries.
@@ -1390,7 +1394,9 @@ const ESP_TDECK_TARGET: u32 = 2534;
 /// Raised from 1,285 to 1,286 KiB for release builds, which were up to 400 bytes larger than CI's in
 /// v1.19.0.1-rc.8: `lilygo_tbeam_1w_companion` 1,316,144 bytes there against 1,315,744 in CI (+400),
 /// 304 over the old target, which stopped that release.
-const TBEAM_1W_COMPANION_TARGET: u32 = 1286;
+/// Raised from 1,286 to 1,287 KiB for the v1.19.0.1 release build: `lilygo_tbeam_1w_companion`
+/// 1,316,320 bytes in CI, and a release build was 400 larger in v1.19.0.1-rc.8, which left 144.
+const TBEAM_1W_COMPANION_TARGET: u32 = 1287;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.
 /// Raised from 877 to 878 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the repeater 898,112 bytes keyed against 897,920 (+192).
