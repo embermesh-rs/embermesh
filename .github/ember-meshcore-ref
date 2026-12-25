@@ -3,4 +3,5 @@
 # .github/actions/ember-meshcore). The Prerelease workflow writes the commit it stands for into the
 # tag it makes, so a release names the exact library code it was built with. Before a final release, a
 # pull request sets a full commit here, for CI to test (docs/develop/contributing.md).
-dev
+# For v1.19.0.1-rc.8: the commit of dev when it was tagged.
+6eb465151f1f8890694ee48f0c1d65b5cfe33c7a
