@@ -188,13 +188,23 @@ impl St7789 {
         Ok(())
     }
 
-    /// Writes `buf` (already rendered, RGB565 big-endian, `area.pixels() * 2` bytes) to `area` by
-    /// DMA (see [`DisplaySpi::write_window`]).
-    pub async fn write_window(
+    /// Starts sending `buf` (already rendered, RGB565 big-endian, `area.pixels() * 2` bytes) to
+    /// `area` by DMA (see [`DisplaySpi::start_window`]).
+    ///
+    /// # Errors
+    ///
+    /// The SPI error; the buffer is then still in `buf`.
+    pub async fn start_window(
         &mut self,
         area: Window,
-        buf: DmaTxBuf,
-    ) -> (DmaTxBuf, Result<(), esp_hal::spi::Error>) {
-        self.spi.write_window(area, buf).await
+        buf: &mut Option<DmaTxBuf>,
+    ) -> Result<(), esp_hal::spi::Error> {
+        self.spi.start_window(area, buf).await
+    }
+
+    /// Waits for the strip that is being sent and returns its buffer (see
+    /// [`DisplaySpi::finish_window`]).
+    pub async fn finish_window(&mut self) -> Option<DmaTxBuf> {
+        self.spi.finish_window().await
     }
 }

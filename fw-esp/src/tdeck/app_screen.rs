@@ -41,10 +41,9 @@ use em_ui::paint::{self, Cell, Paint};
 use em_ui::screens::appui::{AppUi, Outcome};
 use em_ui::screens::sendpage::SendDraft;
 use em_ui::update_node::WithUpdate;
-use em_ui::{Canvas, DirtyList, InputEvent, Key, Rect, StripPlan, Ui};
+use em_ui::{Canvas, DirtyList, InputEvent, Key, StripPlan, Ui};
 use embassy_futures::select::{Either4, select, select4};
 use embassy_time::{Instant, Timer};
-use esp_hal::dma::DmaTxBuf;
 use log::{info, warn};
 
 use super::app_card;
@@ -54,7 +53,8 @@ use super::apps::{self, Closed, OpenErr, OpenRequest, Request, Session, Why};
 use super::backlight::Backlight;
 use super::input::{INPUT, waits_since_ms};
 use super::st7789::St7789;
-use super::ui_task::{Node, now_ms, sync_or_tick, update_poll};
+use super::strips::{Pace, Strips};
+use super::ui_task::{Node, now_ms, rect, sync_or_tick, update_poll, window};
 use crate::chip::shared_spi::{STRIP_PIXELS, Window};
 use crate::pure::app_call::Call;
 use crate::pure::app_events::{Input, is_late, plain_name};
@@ -73,7 +73,7 @@ const DARK_MS: u64 = 20;
 const UPDATE_POLL_MS: u32 = 1_000;
 
 /// The app that was asked for, if any, as a future that opens it, gives it the screen until it is
-/// closed, and returns the strip buffer and what came of it. Without one the strip buffer comes back at
+/// closed, and returns the strip buffers and what came of it. Without one the strip buffers come back at
 /// once. `light` is pending while the panel is awake but does not show its memory; the UI then has to
 /// light it, before and after an app.
 ///
@@ -84,10 +84,10 @@ pub fn turn<'a>(
     lcd: &'a mut St7789,
     ui: &'a mut Ui,
     node: &'a mut Node,
-    strips: DmaTxBuf,
+    strips: Strips,
     backlight: &'a mut Backlight,
     light: &'a mut Retry,
-) -> Result<Pin<Box<impl Future<Output = (DmaTxBuf, Turned)> + use<'a>>>, DmaTxBuf> {
+) -> Result<Pin<Box<impl Future<Output = (Strips, Turned)> + use<'a>>>, Strips> {
     match take_app(node) {
         Some(app) => Ok(Box::pin(run(app, lcd, ui, node, strips, backlight, light))),
         None => Err(strips),
@@ -100,10 +100,10 @@ async fn run(
     lcd: &mut St7789,
     ui: &mut Ui,
     node: &mut Node,
-    mut strips: DmaTxBuf,
+    mut strips: Strips,
     backlight: &mut Backlight,
     light: &mut Retry,
-) -> (DmaTxBuf, Turned) {
+) -> (Strips, Turned) {
     let label = app.request.label;
     let name = shown_name(&app.request.name);
     // The PIN of a pairing is looked up in the settings.
@@ -336,16 +336,16 @@ impl Pages {
     }
 }
 
-/// Gives the app the screen until it has to be closed. Returns the strip buffer and why.
+/// Gives the app the screen until it has to be closed. Returns the strip buffers and why.
 async fn screen(
     app: &mut App,
     lcd: &mut St7789,
     ui: &mut Ui,
     node: &mut Node,
-    mut strips: DmaTxBuf,
+    mut strips: Strips,
     backlight: &mut Backlight,
     light: &mut Retry,
-) -> (DmaTxBuf, Why) {
+) -> (Strips, Why) {
     let App {
         session: app,
         pages,
@@ -519,9 +519,9 @@ async fn present(
     pages: &mut Pages,
     view: &mut View,
     lcd: &mut St7789,
-    mut strips: DmaTxBuf,
+    mut strips: Strips,
     request: &Request,
-) -> DmaTxBuf {
+) -> Strips {
     if !app.may_draw {
         // The runtime asks for nothing then. This does not rely on it.
         apps::answer(request, None);
@@ -531,8 +531,7 @@ async fn present(
         apps::answer(request, Some(0));
     } else {
         let full = request.full || view.needs_full();
-        let sent;
-        (strips, sent) = show(app, lcd, strips, request, full).await;
+        let sent = show(app, lcd, &mut strips, request, full).await;
         view.sent(sent, full, now_ms());
         if sent {
             pages.ui.clear();
@@ -586,16 +585,16 @@ fn serve(app: &mut Session, pages: &mut Pages, node: &mut Node, open: &mut Optio
     }
 }
 
-/// Does what the panel needs now. Returns the strip buffer.
+/// Does what the panel needs now. Returns the strip buffers.
 async fn follow(
     view: &mut View,
     input: &mut Input,
     lcd: &mut St7789,
     ui: &mut Ui,
     pages: &mut Pages,
-    mut strips: DmaTxBuf,
+    mut strips: Strips,
     backlight: &mut Backlight,
-) -> DmaTxBuf {
+) -> Strips {
     while let Some(step) = view.follow(ui.screen_on(), now_ms()) {
         match step {
             Step::Sleep => {
@@ -625,8 +624,7 @@ async fn follow(
                 let _ = ui.take_dirty();
                 let _ = pages.take_redraw();
                 pages.renew();
-                let failed;
-                (strips, failed) = paint_page(lcd, ui, pages, strips, &DirtyList::full()).await;
+                let failed = paint_page(lcd, ui, pages, &mut strips, &DirtyList::full()).await;
                 view.painted(true, failed == 0, now_ms());
             }
             Step::Light => {
@@ -651,8 +649,8 @@ async fn refresh(
     lcd: &mut St7789,
     ui: &mut Ui,
     pages: &mut Pages,
-    strips: DmaTxBuf,
-) -> DmaTxBuf {
+    mut strips: Strips,
+) -> Strips {
     // Under a picture or in the dark nothing of the UI is painted. Its page is painted whole, when it
     // comes.
     let mut dirty = ui.take_dirty();
@@ -675,7 +673,7 @@ async fn refresh(
     if dirty.is_empty() {
         return strips;
     }
-    let (strips, failed) = paint_page(lcd, ui, pages, strips, &dirty).await;
+    let failed = paint_page(lcd, ui, pages, &mut strips, &dirty).await;
     if view.page() {
         view.painted(false, failed == 0, now_ms());
     } else if failed > 0 {
@@ -684,43 +682,30 @@ async fn refresh(
     strips
 }
 
-/// Draws the rectangles of `dirty`, strip by strip: the firmware's page, and the app's page or dialog on
-/// it. Returns the buffer and the number of strips that failed to send.
+/// Draws the rectangles of `dirty`: the firmware's page, and the app's page or dialog on it. Returns the
+/// number of strips that failed to send. Nothing of the backup passphrase page stays in the buffers: it
+/// can open and close before the UI loop, which wipes them too, has its next turn.
 async fn paint_page(
     lcd: &mut St7789,
     ui: &Ui,
     pages: &Pages,
-    mut strips: DmaTxBuf,
+    strips: &mut Strips,
     dirty: &DirtyList,
-) -> (DmaTxBuf, u32) {
+) -> u32 {
     let began = Instant::now();
-    let mut failed = 0;
-    for r in StripPlan::new(dirty, STRIP_PIXELS) {
-        draw(ui, pages, r, &mut strips);
-        let window = Window {
-            x: r.x,
-            y: r.y,
-            w: r.w,
-            h: r.h,
-        };
-        let (buf, result) = lcd.write_window(window, strips).await;
-        strips = buf;
-        failed += u32::from(result.is_err());
-        // The bus is free here: let the other tasks run between strips.
-        embassy_futures::yield_now().await;
+    let windows = StripPlan::new(dirty, STRIP_PIXELS).map(window);
+    let sent = strips
+        .send(lcd, windows, Pace::Yield, |w, out| {
+            let mut canvas = Canvas::new(rect(w), out);
+            ui.draw(&mut canvas);
+            pages.paint(&mut Paint::Draw(&mut canvas));
+        })
+        .await;
+    if ui.passphrase_open() {
+        strips.wipe(lcd).await;
     }
     app_times::note(What::Page, began);
-    (strips, failed)
-}
-
-/// Renders a strip of the page.
-fn draw(ui: &Ui, pages: &Pages, r: Rect, buf: &mut DmaTxBuf) {
-    let len = r.area() as usize * 2;
-    if let Some(bytes) = buf.as_mut_slice().get_mut(..len) {
-        let mut canvas = Canvas::new(r, bytes);
-        ui.draw(&mut canvas);
-        pages.paint(&mut Paint::Draw(&mut canvas));
-    }
+    sent.failed
 }
 
 /// Drops what is queued.
@@ -793,36 +778,26 @@ fn take_input(
 async fn show(
     app: &Session,
     lcd: &mut St7789,
-    mut strips: DmaTxBuf,
+    strips: &mut Strips,
     request: &Request,
     full: bool,
-) -> (DmaTxBuf, bool) {
+) -> bool {
     let regions = if full {
         core::slice::from_ref(&Region::FULL)
     } else {
         request.changed.rects()
     };
-    let mut sent = Some(0);
-    for r in regions.iter().flat_map(|r| r.strips(STRIP_PIXELS)) {
-        let len = r.area() as usize * 2;
-        if let Some(out) = strips.as_mut_slice().get_mut(..len) {
-            r.read(app.picture(request), out);
-        }
-        let window = Window {
-            x: r.x,
-            y: r.y,
-            w: r.w,
-            h: r.h,
-        };
-        let (buf, result) = lcd.write_window(window, strips).await;
-        strips = buf;
-        sent = match result {
-            Ok(()) => sent.map(|n| n + r.area()),
-            Err(_) => None,
-        };
-        // The bus is free here: let the other tasks run between strips.
-        embassy_futures::yield_now().await;
-    }
-    apps::answer(request, sent);
-    (strips, sent.is_some())
+    let windows = regions
+        .iter()
+        .flat_map(|r| r.strips(STRIP_PIXELS))
+        .map(|Region { x, y, w, h }| Window { x, y, w, h });
+    let sent = strips
+        .send(lcd, windows, Pace::Yield, |Window { x, y, w, h }, out| {
+            Region { x, y, w, h }.read(app.picture(request), out);
+        })
+        .await;
+    let all = sent.failed == 0;
+    // Nothing reads the picture any more: the app may change it.
+    apps::answer(request, all.then_some(sent.pixels));
+    all
 }

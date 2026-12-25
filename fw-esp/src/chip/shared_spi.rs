@@ -7,12 +7,22 @@
 //! card through [`SdSpi`] (400 kHz while the card starts, then 20 MHz, from the thread executor).
 //! Each user owns its chip select; the bus clock is switched when another user had the bus last.
 //!
+//! The display does not hold the lock while a strip is sent. [`DisplaySpi::start_window`] sends the
+//! window commands, starts the DMA and releases the lock; the running transfer stays in the bus
+//! ([`InFlight`]) with the display's chip select, so the UI can render the next strip meanwhile.
+//! The transfer holds the SPI driver: nobody can use the bus, or switch its clock, before the strip
+//! has ended. So everybody who takes the lock first settles the bus: waits for the DMA, raises the
+//! display's chip select and gets the driver back. The display and the SD card do that as part of
+//! taking the lock ([`display_lock`], [`sd_lock`]), the radio with [`settle_radio`].
+//!
 //! The radio has priority. It raises [`RADIO_WANTS_BUS`] before it waits for the lock, and the
-//! display does not take the lock while the flag is up. The display holds the lock for one strip
-//! at most: the window commands and one DMA transfer of up to [`STRIP_BYTES`] already rendered
-//! (about 2 ms at 40 MHz; strips are rendered outside the lock), and never yields while it holds
-//! it, so the radio waits at most about one strip. The radio executor preempts the thread executor, so the radio runs as soon as the
-//! lock is released.
+//! display and the SD card do not go on with the lock while the flag is up, also when it was raised
+//! while they waited for a strip to end. So the radio waits at most for the window commands and the
+//! one DMA transfer of up to [`STRIP_BYTES`] of a display strip, or for one SD session. The radio
+//! executor preempts the thread executor, so the radio runs as soon as the lock is released. With
+//! the lock it sleeps on a timer while a strip ends: at its priority a spin would hold up all else.
+//! The display and the SD card spin instead. Both run on the thread executor, where the SD card
+//! spins for the lock too, so neither may yield while it has the lock.
 //!
 //! The blocking driver is used, as on the other boards (`chip::spi`), because esp-hal's async
 //! drivers are bound to the context that creates them, and the radio service is built on the
@@ -28,7 +38,7 @@
 //! card still in SD mode could answer the radio's or the display's traffic on its data line. The
 //! storage task (`tdeck::sd_task`) then runs em-sdstore's card driver through [`SdPort`].
 //!
-//! [`bus_stats_task`] logs the longest lock hold of each user and the radio's longest wait for
+//! [`bus_stats_task`] logs the longest time each user kept the bus and the radio's longest wait for
 //! the bus every 60 s at INFO.
 
 use core::cell::Cell;
@@ -44,7 +54,7 @@ use esp_hal::Blocking;
 use esp_hal::dma::{DmaRxBuf, DmaTxBuf};
 use esp_hal::gpio::{AnyPin, Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::peripherals::{DMA_CH0, SPI2};
-use esp_hal::spi::master::{Config as SpiConfig, Spi, SpiDma};
+use esp_hal::spi::master::{Config as SpiConfig, Spi, SpiDma, SpiDmaTransfer};
 use esp_hal::time::Rate;
 use log::{error, info};
 
@@ -63,6 +73,8 @@ pub const SD_MHZ: u32 = 20;
 pub const STRIP_PIXELS: usize = 1920;
 /// Bytes in one display strip (RGB565).
 pub const STRIP_BYTES: usize = STRIP_PIXELS * 2;
+/// How long the radio sleeps between two looks at a strip that should have ended, microseconds.
+const NAP_US: u64 = 20;
 /// The size of the bus's copy buffers for the radio's slice transfers (an SX1262 frame is at
 /// most 255 bytes plus the command).
 const CMD_BUF: usize = 512;
@@ -94,10 +106,29 @@ impl Owner {
     }
 }
 
+/// A display strip that the DMA is sending. It needs no lock and no task: the buffer is static
+/// memory, and the transfer keeps the SPI's clock on until it is taken apart.
+struct InFlight {
+    transfer: SpiDmaTransfer<'static, Blocking, DmaTxBuf>,
+    /// The display's chip select, low until the strip has ended.
+    cs: Output<'static>,
+    /// When the display got the bus for it.
+    claimed: Instant,
+    /// When the DMA started.
+    started: Instant,
+    /// How long its bytes take at the display's clock.
+    wire: Duration,
+}
+
 /// The bus: the DMA driver (out of its slot only while a display strip is in flight) and the
 /// user whose clock it runs at.
 struct Bus {
     spi: Option<SpiDma<'static, Blocking>>,
+    /// The strip being sent; it has the driver.
+    in_flight: Option<InFlight>,
+    /// The buffer of a strip that has ended and the display's chip select (high), until the display
+    /// takes them back ([`DisplaySpi::finish_window`]).
+    done: Option<(DmaTxBuf, Output<'static>)>,
     owner: Owner,
     /// The MISO pin driver that set its pull-up, kept for the whole run.
     _miso: Input<'static>,
@@ -106,12 +137,12 @@ struct Bus {
 /// The shared bus; `None` until [`init`].
 static BUS: Mutex<CriticalSectionRawMutex, Option<Bus>> = Mutex::new(None);
 
-/// When the display last sent a strip (the 64-bit ms clock since boot, which never wraps), for
+/// When the display last started a strip (the 64-bit ms clock since boot, which never wraps), for
 /// [`display_idle_ms`]. A lock, not an atomic: the chip has no 64-bit atomics.
 static DISPLAY_LAST_MS: BlockingMutex<CriticalSectionRawMutex, Cell<u64>> =
     BlockingMutex::new(Cell::new(0));
 
-/// Milliseconds since the display last sent a strip ([`DisplaySpi::write_window`]), saturating:
+/// Milliseconds since the display last started a strip ([`DisplaySpi::start_window`]), saturating:
 /// the storage task paces its background work while the display draws. A store that raced past
 /// the clock read reads as "just now".
 pub fn display_idle_ms() -> u32 {
@@ -119,13 +150,18 @@ pub fn display_idle_ms() -> u32 {
     crate::pure::sd_policy::since(last, Instant::now().as_millis())
 }
 
-/// Longest display lock hold, microseconds, since the last stats line and since boot.
+/// Longest time the display kept the bus from the others, microseconds, since the last stats line
+/// and since boot: a command's lock hold, or a strip's window commands and DMA. The lock is free
+/// during the DMA, but the bus is not.
 static DISPLAY_HOLD_US: Stat = Stat::new();
-/// Longest radio lock hold, microseconds.
+/// Longest time the radio used the bus in one transaction, microseconds, after any strip had ended
+/// (that wait counts in [`RADIO_WAIT_US`]).
 static RADIO_HOLD_US: Stat = Stat::new();
-/// Longest radio wait for the lock, microseconds.
+/// Longest radio wait for the bus, microseconds: for the lock, and then for the end of a strip.
 static RADIO_WAIT_US: Stat = Stat::new();
 /// Display hold parts: lock to DMA start (clock switch, CASET/RASET/RAMWR), and the DMA itself.
+/// The DMA's end is seen only when somebody waits for it. For a strip that had ended before anybody
+/// looked, the time its bytes take at the display's clock counts.
 static DISPLAY_HEAD_US: Stat = Stat::new();
 static DISPLAY_DMA_US: Stat = Stat::new();
 /// Longest SD lock hold (one session), microseconds.
@@ -208,6 +244,8 @@ pub fn init(
         Ok(mut g) => {
             *g = Some(Bus {
                 spi: Some(bus),
+                in_flight: None,
+                done: None,
                 owner: Owner::Radio,
                 _miso: miso,
             });
@@ -217,13 +255,68 @@ pub fn init(
     }
 }
 
-/// Switches the bus to `owner`'s clock if the other user had it last.
+/// Whether the DMA is still sending a strip.
+fn sending(bus: &Bus) -> bool {
+    bus.in_flight
+        .as_ref()
+        .is_some_and(|f| !f.transfer.is_done())
+}
+
+/// Makes the bus usable again after a display strip, under the lock and before anything else is
+/// done with it: waits for the DMA, spinning (at most one strip, about 0.8 ms), raises the display's
+/// chip select, puts the driver back and keeps the buffer and the chip select for the display. Does
+/// nothing when no strip was sent. For the thread executor; the radio has [`settle_radio`].
+fn settle(bus: &mut Bus) {
+    let waited = sending(bus);
+    while sending(bus) {
+        core::hint::spin_loop();
+    }
+    unpark(bus, waited);
+}
+
+/// [`settle`] for the radio's interrupt executor: sleeps until the strip should have ended, then in
+/// steps of [`NAP_US`]. A wait that is dropped leaves the strip in the bus for the next user.
+async fn settle_radio(bus: &mut Bus) {
+    let waited = sending(bus);
+    if waited && let Some(due) = bus.in_flight.as_ref().map(|f| f.started + f.wire) {
+        Timer::at(due).await;
+    }
+    while sending(bus) {
+        Timer::after_micros(NAP_US).await;
+    }
+    unpark(bus, waited);
+}
+
+/// Takes a strip that has ended apart. `waited`: its end was waited for, so it is now.
+fn unpark(bus: &mut Bus, waited: bool) {
+    let Some(InFlight {
+        transfer,
+        mut cs,
+        claimed,
+        started,
+        wire,
+    }) = bus.in_flight.take()
+    else {
+        return;
+    };
+    // Returns at once: the transfer is done.
+    let (spi, buf) = transfer.wait();
+    cs.set_high();
+    let dma = if waited { started.elapsed() } else { wire };
+    DISPLAY_DMA_US.record(dma.as_micros());
+    DISPLAY_HOLD_US.record((started - claimed + dma).as_micros());
+    bus.spi = Some(spi);
+    bus.done = Some((buf, cs));
+}
+
+/// Switches the bus to `owner`'s clock if the other user had it last. The bus must be settled: a
+/// strip in flight has the driver, and this then refuses.
 fn claim(
     bus: &mut Bus,
     owner: Owner,
 ) -> Result<&mut SpiDma<'static, Blocking>, esp_hal::spi::Error> {
     let Some(spi) = bus.spi.as_mut() else {
-        // Only a panic during a display strip could leave the slot empty.
+        // A strip is in flight: the caller did not settle the bus.
         return Err(esp_hal::spi::Error::Unsupported);
     };
     if bus.owner != owner {
@@ -293,6 +386,10 @@ impl SpiDevice for RadioSpi {
             let _wants = WantsBus::raise();
             BUS.lock().await
         };
+        // The lock is the radio's: nobody else can start anything while it waits for a strip.
+        if let Some(bus) = guard.as_mut() {
+            settle_radio(bus).await;
+        }
         let got = Instant::now();
         RADIO_WAIT_US.record((got - asked).as_micros());
         let result = match guard.as_mut() {
@@ -368,7 +465,8 @@ const RAMWR: u8 = 0x2C;
 
 /// The display's side of the shared bus: its chip select and data/command line.
 pub struct DisplaySpi {
-    cs: Output<'static>,
+    /// `None` from the start of a strip until [`DisplaySpi::finish_window`]: the bus has it.
+    cs: Option<Output<'static>>,
     dc: Output<'static>,
 }
 
@@ -378,15 +476,19 @@ impl core::fmt::Debug for DisplaySpi {
     }
 }
 
-/// Waits until the radio does not want the bus, then takes the lock.
+/// Waits until the radio does not want the bus, then takes the lock and settles the bus.
 async fn display_lock()
 -> embassy_sync::mutex::MutexGuard<'static, CriticalSectionRawMutex, Option<Bus>> {
     loop {
         while RADIO_WANTS_BUS.load(Ordering::Acquire) {
             embassy_futures::yield_now().await;
         }
-        let guard = BUS.lock().await;
-        // The radio may have raised the flag while this task waited for the lock: let it go first.
+        let mut guard = BUS.lock().await;
+        if let Some(bus) = guard.as_mut() {
+            settle(bus);
+        }
+        // The radio may have raised the flag while this task waited for the lock or for the end of
+        // a strip: let it go first.
         if !RADIO_WANTS_BUS.load(Ordering::Acquire) {
             return guard;
         }
@@ -414,7 +516,7 @@ impl DisplaySpi {
     /// panel ignores the radio's traffic until now) and its data/command pin (driven high here).
     pub fn new(cs: Output<'static>, dc: AnyPin<'static>) -> Self {
         Self {
-            cs,
+            cs: Some(cs),
             dc: Output::new(dc, Level::High, OutputConfig::default()),
         }
     }
@@ -428,14 +530,7 @@ impl DisplaySpi {
         let mut guard = display_lock().await;
         let start = Instant::now();
         let result = match guard.as_mut() {
-            Some(bus) => match claim(bus, Owner::Display) {
-                Ok(spi) => {
-                    self.cs.set_low();
-                    let _cs = CsGuard(&mut self.cs);
-                    send(spi, &mut self.dc, cmd, params)
-                }
-                Err(e) => Err(e),
-            },
+            Some(bus) => self.command_on(bus, cmd, params),
             None => Err(esp_hal::spi::Error::Unsupported),
         };
         drop(guard);
@@ -443,70 +538,128 @@ impl DisplaySpi {
         result
     }
 
-    /// Writes `buf` (the window's pixels, already rendered: RGB565 big-endian, `area.pixels() * 2`
-    /// bytes) into `area`: takes the lock once the radio does not want the bus, switches to the
-    /// display clock, sends CASET, RASET and RAMWR, sends `buf` by DMA, waits for its end and
-    /// releases the lock. The bus is held for the commands and the one DMA transfer (about 2 ms for
-    /// a full strip at 40 MHz), never across a yield; render the next strip after this returns.
+    /// [`DisplaySpi::command`] on the settled bus.
+    fn command_on(
+        &mut self,
+        bus: &mut Bus,
+        cmd: u8,
+        params: &[u8],
+    ) -> Result<(), esp_hal::spi::Error> {
+        // After a strip that nobody finished the chip select is still with the bus.
+        let mut done = bus.done.take();
+        let parked = done.as_mut().map(|(_, cs)| cs);
+        let result = match self.cs.as_mut().or(parked) {
+            Some(cs) => claim(bus, Owner::Display).and_then(|spi| {
+                cs.set_low();
+                let _cs = CsGuard(cs);
+                send(spi, &mut self.dc, cmd, params)
+            }),
+            None => Err(esp_hal::spi::Error::Unsupported),
+        };
+        bus.done = done;
+        result
+    }
+
+    /// Starts sending `buf` (the window's pixels, already rendered: RGB565 big-endian,
+    /// `area.pixels() * 2` bytes) into `area`: takes the lock once the radio does not want the bus,
+    /// switches to the display clock, sends CASET, RASET and RAMWR, starts the DMA and releases the
+    /// lock. The bus then has the buffer until [`DisplaySpi::finish_window`], which has to be called
+    /// before the next strip is started.
     ///
-    /// Returns the buffer; the result is `Err` when the transfer could not run (the panel then
-    /// shows stale pixels in `area`).
+    /// `buf` is taken only once the lock is held, and nothing is awaited after that: when this is
+    /// dropped the buffer is either still in `buf` or with the bus.
     ///
     /// # Errors
     ///
-    /// The SPI driver's error; a window larger than the buffer is `Unsupported`.
-    pub async fn write_window(
+    /// The SPI driver's error; `Unsupported` for a window that is empty or larger than the buffer,
+    /// without a buffer, and while an earlier strip was not finished. The buffer is then in `buf`,
+    /// the chip select is high, and the panel shows stale pixels in `area`.
+    pub async fn start_window(
         &mut self,
         area: Window,
-        mut buf: DmaTxBuf,
-    ) -> (DmaTxBuf, Result<(), esp_hal::spi::Error>) {
+        buf: &mut Option<DmaTxBuf>,
+    ) -> Result<(), esp_hal::spi::Error> {
         let len = area.pixels() * 2;
-        if len == 0 || len > buf.capacity() {
-            return (buf, Err(esp_hal::spi::Error::Unsupported));
+        if len == 0 || buf.as_ref().is_none_or(|b| len > b.capacity()) {
+            return Err(esp_hal::spi::Error::Unsupported);
         }
-        buf.set_length(len);
-        let (caset, raset) = area.caset_raset();
         let mut guard = display_lock().await;
-        let start = Instant::now();
-        let Some(bus) = guard.as_mut() else {
-            drop(guard);
-            return (buf, Err(esp_hal::spi::Error::Unsupported));
+        let claimed = Instant::now();
+        let result = match guard.as_mut() {
+            Some(bus) => self.start_on(bus, area, len, buf, claimed),
+            None => Err(esp_hal::spi::Error::Unsupported),
         };
+        drop(guard);
+        if result.is_err() {
+            // A strip that started is recorded at its end.
+            DISPLAY_HOLD_US.record(claimed.elapsed().as_micros());
+        }
+        let now = Instant::now().as_millis();
+        DISPLAY_LAST_MS.lock(|t| t.set(now));
+        result
+    }
+
+    /// [`DisplaySpi::start_window`] on the settled bus, for `len` bytes.
+    fn start_on(
+        &mut self,
+        bus: &mut Bus,
+        area: Window,
+        len: usize,
+        buf: &mut Option<DmaTxBuf>,
+        claimed: Instant,
+    ) -> Result<(), esp_hal::spi::Error> {
+        let mut cs = self.cs.take().ok_or(esp_hal::spi::Error::Unsupported)?;
+        let (caset, raset) = area.caset_raset();
         let header = claim(bus, Owner::Display).and_then(|spi| {
-            self.cs.set_low();
+            cs.set_low();
             send(spi, &mut self.dc, CASET, &caset)?;
             send(spi, &mut self.dc, RASET, &raset)?;
             send(spi, &mut self.dc, RAMWR, &[])
         });
-        let (buf, result) = match header {
-            Err(e) => (buf, Err(e)),
-            Ok(()) => match bus.spi.take() {
-                None => (buf, Err(esp_hal::spi::Error::Unsupported)),
-                Some(spi) => match spi.write_buffer(len, buf) {
-                    Ok(transfer) => {
-                        let dma_start = Instant::now();
-                        DISPLAY_HEAD_US.record((dma_start - start).as_micros());
-                        while !transfer.is_done() {
-                            core::hint::spin_loop();
-                        }
-                        DISPLAY_DMA_US.record(dma_start.elapsed().as_micros());
-                        let (spi, buf) = transfer.wait();
-                        bus.spi = Some(spi);
-                        (buf, Ok(()))
-                    }
-                    Err((e, spi, buf)) => {
-                        bus.spi = Some(spi);
-                        (buf, Err(e))
-                    }
-                },
-            },
+        let started = match (header, bus.spi.take(), buf.take()) {
+            (Ok(()), Some(spi), Some(mut full)) => {
+                full.set_length(len);
+                spi.write_buffer(len, full)
+                    .map_err(|(e, spi, full)| (e, Some(spi), Some(full)))
+            }
+            (header, spi, full) => {
+                let e = header.err().unwrap_or(esp_hal::spi::Error::Unsupported);
+                Err((e, spi, full))
+            }
         };
-        self.cs.set_high();
-        drop(guard);
-        DISPLAY_HOLD_US.record(start.elapsed().as_micros());
-        let now = Instant::now().as_millis();
-        DISPLAY_LAST_MS.lock(|t| t.set(now));
-        (buf, result)
+        match started {
+            Ok(transfer) => {
+                let started = Instant::now();
+                DISPLAY_HEAD_US.record((started - claimed).as_micros());
+                bus.in_flight = Some(InFlight {
+                    transfer,
+                    cs,
+                    claimed,
+                    started,
+                    wire: Duration::from_micros(len as u64 * 8 / u64::from(DISPLAY_MHZ)),
+                });
+                Ok(())
+            }
+            Err((e, spi, full)) => {
+                cs.set_high();
+                self.cs = Some(cs);
+                bus.spi = spi;
+                *buf = full;
+                Err(e)
+            }
+        }
+    }
+
+    /// Waits for the strip that is being sent and returns its buffer; `None` when none was started
+    /// since the last call. When this is dropped the buffer stays with the bus, for the next call.
+    pub async fn finish_window(&mut self) -> Option<DmaTxBuf> {
+        if self.cs.is_some() {
+            return None;
+        }
+        let mut guard = display_lock().await;
+        let (buf, cs) = guard.as_mut()?.done.take()?;
+        self.cs = Some(cs);
+        Some(buf)
     }
 }
 
@@ -574,15 +727,19 @@ pub fn provide_sd_cs(cs: Output<'static>) {
 }
 
 /// Takes the bus lock for the SD card, blocking: waits while the radio wants the bus, then spins
-/// on the lock. Called from the thread executor only, where the display never holds the lock
-/// across a yield; the radio's executor preempts the spin.
+/// on the lock and settles the bus. Called from the thread executor only, where the display never
+/// holds the lock across a yield; the radio's executor preempts the spin.
 fn sd_lock() -> Result<MutexGuard<'static, CriticalSectionRawMutex, Option<Bus>>, LinkError> {
     let deadline = Instant::now() + Duration::from_millis(SD_LOCK_TIMEOUT_MS);
     loop {
         if !RADIO_WANTS_BUS.load(Ordering::Acquire)
-            && let Ok(guard) = BUS.try_lock()
+            && let Ok(mut guard) = BUS.try_lock()
         {
-            // The radio may have raised the flag between the check and the lock: let it go first.
+            if let Some(bus) = guard.as_mut() {
+                settle(bus);
+            }
+            // The radio may have raised the flag since the check, also while a strip ended: let it
+            // go first.
             if !RADIO_WANTS_BUS.load(Ordering::Acquire) {
                 return Ok(guard);
             }
@@ -880,6 +1037,7 @@ const WAKE_TRIES: u32 = 3;
 /// [`sd_wake`]'s bus traffic: the power-up clocks with the card deselected, then CMD0 until the
 /// card answers "idle". Returns the last R1 (0xFF: no answer).
 fn wake_card(bus: &mut Bus, cs: &mut Output<'static>) -> u8 {
+    settle(bus);
     let Ok(spi) = claim(bus, Owner::SdInit) else {
         return 0xFF;
     };
@@ -947,11 +1105,11 @@ pub fn sd_wake() -> bool {
 /// The bus figures since boot, for a bench report: maxima in microseconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BusPeaks {
-    /// Longest display lock hold.
+    /// Longest time the display kept the bus: a command, or a strip with its DMA.
     pub display_hold_us: u32,
-    /// Longest radio lock hold.
+    /// Longest time the radio used the bus in one transaction, after any strip had ended.
     pub radio_hold_us: u32,
-    /// Longest radio wait for the lock.
+    /// Longest radio wait for the bus.
     pub radio_wait_us: u32,
     /// Longest SD lock hold (one session).
     pub sd_hold_us: u32,
@@ -982,8 +1140,8 @@ pub fn bus_peaks() -> BusPeaks {
 /// How often [`bus_stats_task`] logs.
 const STATS_PERIOD_S: u64 = 60;
 
-/// Logs the bus figures every 60 s at INFO: the longest display and radio lock holds and the
-/// radio's longest wait for the lock, over the last period and since boot, in microseconds; the
+/// Logs the bus figures every 60 s at INFO: how long the display and the radio kept the bus at most
+/// and the radio's longest wait for it, over the last period and since boot, in microseconds; the
 /// SD card's longest hold and write-busy time and how many SD sessions held the bus over 1 and
 /// 2 ms.
 #[embassy_executor::task]

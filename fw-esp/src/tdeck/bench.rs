@@ -11,10 +11,10 @@ use em_ui::theme::rgb;
 use embassy_time::{Instant, Timer};
 use embedded_graphics_core::pixelcolor::IntoStorage;
 use embedded_graphics_core::pixelcolor::Rgb565;
-use esp_hal::dma::DmaTxBuf;
 use log::info;
 
 use super::st7789::{HEIGHT, St7789, WIDTH};
+use super::strips::{Pace, Strips};
 use crate::chip::shared_spi::{STRIP_PIXELS, Window};
 
 /// The whole panel.
@@ -168,7 +168,7 @@ fn render_with(area: Window, out: &mut [u8], pat: fn(u16, u16) -> u16) {
 }
 
 /// The strips of `area`: its full width, as many rows as fit [`STRIP_PIXELS`] (at least one).
-fn strips(area: Window) -> impl Iterator<Item = Window> {
+fn windows(area: Window) -> impl Iterator<Item = Window> {
     let rows = (STRIP_PIXELS / usize::from(area.w.max(1))).max(1);
     let rows = u16::try_from(rows).unwrap_or(u16::MAX);
     (area.y..area.y + area.h)
@@ -181,73 +181,65 @@ fn strips(area: Window) -> impl Iterator<Item = Window> {
         })
 }
 
-/// Draws `area` of the picture `pat` strip by strip, each rendered with the bus free and then
-/// sent, as the UI does. Returns the buffer and the number of strips that failed to send.
+/// Draws `area` of the picture `pat` as the UI draws ([`Strips::send`]). Returns the number of strips
+/// that failed to send.
 async fn draw(
     lcd: &mut St7789,
-    mut buf: DmaTxBuf,
+    strips: &mut Strips,
     area: Window,
     pat: fn(u16, u16) -> u16,
-) -> (DmaTxBuf, u32) {
-    let mut failed = 0;
-    for s in strips(area) {
-        render_with(s, buf.as_mut_slice(), pat);
-        let (sent, result) = lcd.write_window(s, buf).await;
-        buf = sent;
-        if result.is_err() {
-            failed += 1;
-        }
-        // Let the other tasks run between strips (the bus is free here).
-        embassy_futures::yield_now().await;
-    }
-    (buf, failed)
+) -> u32 {
+    strips
+        .send(lcd, windows(area), Pace::Yield, |w, out| {
+            render_with(w, out, pat);
+        })
+        .await
+        .failed
 }
 
 /// Redraw time of `area`, `runs` times: (mean, min, max) in microseconds, and the failed strips.
 async fn time_redraw(
     lcd: &mut St7789,
-    mut buf: DmaTxBuf,
+    strips: &mut Strips,
     area: Window,
     runs: u32,
-) -> (DmaTxBuf, (u64, u64, u64), u32) {
+) -> ((u64, u64, u64), u32) {
     let (mut sum, mut min, mut max, mut failed) = (0u64, u64::MAX, 0u64, 0u32);
     for _ in 0..runs {
         let t0 = Instant::now();
-        let (b, f) = draw(lcd, buf, area, pattern).await;
+        failed += draw(lcd, strips, area, pattern).await;
         let us = t0.elapsed().as_micros();
-        buf = b;
-        failed += f;
         sum += us;
         min = min.min(us);
         max = max.max(us);
     }
-    (buf, (sum / u64::from(runs.max(1)), min, max), failed)
+    ((sum / u64::from(runs.max(1)), min, max), failed)
 }
 
 /// Draws the test picture (the backlight must already be on to see it), logs the redraw timings,
-/// holds the picture, then shows the dark check. Takes the strip buffer and hands it back.
-pub async fn run(lcd: &mut St7789, buf: DmaTxBuf) -> DmaTxBuf {
+/// holds the picture, then shows the dark check.
+pub async fn run(lcd: &mut St7789, strips: &mut Strips) {
     let t0 = Instant::now();
-    let (buf, failed) = draw(lcd, buf, SCREEN, pattern).await;
+    let failed = draw(lcd, strips, SCREEN, pattern).await;
     info!(
         "display: test picture drawn in {} us ({failed} strips failed)",
         t0.elapsed().as_micros()
     );
-    let (buf, full, f1) = time_redraw(lcd, buf, SCREEN, 5).await;
+    let (full, f1) = time_redraw(lcd, strips, SCREEN, 5).await;
     let band = Window {
         x: 0,
         y: RAMP_TOP,
         w: WIDTH,
         h: 40,
     };
-    let (buf, strip, f2) = time_redraw(lcd, buf, band, 20).await;
+    let (strip, f2) = time_redraw(lcd, strips, band, 20).await;
     let patch = Window {
         x: 140,
         y: 112,
         w: 40,
         h: 16,
     };
-    let (buf, partial, f3) = time_redraw(lcd, buf, patch, 50).await;
+    let (partial, f3) = time_redraw(lcd, strips, patch, 50).await;
     info!(
         "display: redraw at 40 MHz, mean/min/max us: full 320x240 {}/{}/{}, band 320x40 {}/{}/{}, patch 40x16 {}/{}/{} ({} strips failed)",
         full.0,
@@ -263,8 +255,7 @@ pub async fn run(lcd: &mut St7789, buf: DmaTxBuf) -> DmaTxBuf {
     );
     info!("display: holding the test picture for {HOLD_MS} ms");
     Timer::after_millis(HOLD_MS).await;
-    let (buf, _) = draw(lcd, buf, SCREEN, dark_pattern).await;
+    draw(lcd, strips, SCREEN, dark_pattern).await;
     info!("display: dark check (left black, right the UI background) for {HOLD_MS} ms");
     Timer::after_millis(HOLD_MS).await;
-    buf
 }
