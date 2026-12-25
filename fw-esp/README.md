@@ -6,7 +6,7 @@ EmberMesh firmware for the ESP32-S3 boards:
 |---|---|---|
 | Seeed XIAO ESP32-S3 with the Wio-SX1262 | 8 MB | `xiao_esp32s3_{companion,repeater,room_server,sensor,kiss}` |
 | RAK3112 | 16 MB | `rak3112_{companion,repeater,room_server,sensor,kiss}` |
-| LilyGo T-Deck (development and test only) | 16 MB | `lilygo_tdeck_companion` (feature `tdeck-ui`) |
+| LilyGo T-Deck | 16 MB | `lilygo_tdeck_companion` (feature `tdeck-ui`) |
 
 Each role behaves as the nRF build of the same role: the same CLI, prefs, on-flash files and
 companion protocol (crates `embermesh`, `em-app`, `em-radio`). What is specific to the ESP32-S3:

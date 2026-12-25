@@ -17,7 +17,7 @@ make this safe. The first half is for node owners. The second half,
 | XIAO nRF54L15 | None. Flash over SWD | [flashing.md](flashing.md#xiao-nrf54l15-swd) |
 | RAK3112, Heltec V3, V4 and V4-R8, B&Q Station G2, LilyGo T-Beam Supreme | Released, marked Untested. The same ways as the XIAO ESP32-S3, for the roles each board has | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
 | LilyGo T-Beam 1W | Released. The same ways as the XIAO ESP32-S3 | [ESP32-S3 boards](#esp32-s3-boards-wifi-hotspot) |
-| LilyGo T-Deck | Released, marked Untested. Four ways, all from the device's Firmware update app: web upload, a URL, Bluetooth, or a live hotspot | [LilyGo T-Deck](#lilygo-t-deck) |
+| LilyGo T-Deck | Released. Four ways, all from the device's Firmware update app: web upload, a URL, Bluetooth, or a live hotspot | [LilyGo T-Deck](#lilygo-t-deck) |
 
 On a node with no OTA path, `start ota` replies `Err: no OTA in this build - flash over USB`.
 
@@ -475,7 +475,7 @@ build, sign it yourself (see [Signing releases](#signing-releases)).
 
 ## LilyGo T-Deck
 
-The T-Deck image is released marked Untested. If a release has no `.ota` for it, build the package yourself (see [building.md](building.md#ota-packages)). It
+If a release has no `.ota` for it, build the package yourself (see [building.md](building.md#ota-packages)). It
 has no reboot into an OTA mode and no OTA hotspot of the ESP32-S3 boards above. Updates go through
 the **Firmware update** app on the device, in one of four ways. All four stage the image only:
 nothing boots from it until you decide on the device (see [Decide on the device](#decide-on-the-device)).

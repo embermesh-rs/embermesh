@@ -78,7 +78,7 @@ HELTEC_BOARDS = {
 }
 HELTEC_MERGED = ["companion", "repeater", "room_server", "sensor", "kiss", "observer"]
 HELTEC_OTA = ["companion", "repeater", "room_server", "observer"]
-# The LilyGo T-Deck (untested) has the companion only.
+# The LilyGo T-Deck (released) has the companion only.
 TDECK_PREFIX, TDECK_BOARD = "lilygo_tdeck", "lilygo-tdeck"
 # file-name role -> manifest role (the names `cargo xtask` uses)
 ROLE = {
