@@ -25,6 +25,8 @@ pub mod app_shelf;
 pub mod app_tone;
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_view;
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod app_volume;
 // The T-Beam Supreme's power chip, only in its build (feature `axp2101`) and the host tests.
 #[cfg(any(feature = "axp2101", not(target_os = "none")))]
 pub mod axp2101;

@@ -900,9 +900,14 @@ impl Session {
         drain(self.prints.then_some(&mut self.lines), max);
     }
 
+    /// The app does nothing more from now on. [`Session::close`] follows.
+    pub(super) fn stop(&self) {
+        STOP.flag().set();
+    }
+
     /// Stops the app and gives its memory back.
     pub async fn close(self, why: Why) -> Closed {
-        STOP.flag().set();
+        self.stop();
         // If it does not end in time it is deleted where it is.
         let _ = with_timeout(Duration::from_millis(GRACE_MS), ENDED.wait()).await;
         self.delete(why)

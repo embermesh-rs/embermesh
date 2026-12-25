@@ -5,7 +5,8 @@
 //! is a chain of reads of that same block, and the last one stops after a whole wave ([`Tone::chain`]).
 //! So a tone of any length needs one small block, begins and ends at the zero line, and has an end.
 
-use em_ui::app::app_api::{NOTES_MAX, Note};
+use em_ui::app::app_api::Note;
+pub use em_ui::app::app_api::{NOTE_HZ as HZ, NOTE_MS as MS, check_notes as check};
 
 /// Frames per second. A frame is one sample for the left and the same for the right.
 ///
@@ -25,12 +26,6 @@ const _: () = assert!(
 pub const BLOCK_MIN: usize = 256;
 /// The most frames in the block.
 pub const BLOCK_MAX: usize = 512;
-/// The lowest and the highest tone, Hz.
-pub const HZ: core::ops::RangeInclusive<u16> = 100..=4_000;
-/// The shortest and the longest note, ms.
-pub const MS: core::ops::RangeInclusive<u16> = 10..=2_000;
-/// The longest sequence, ms.
-pub const TOTAL_MS: u32 = 10_000;
 
 /// The most frames of a tone: the longest note and the half wave that rounding to whole waves can add.
 const FRAMES_MAX: usize = (RATE as usize * *MS.end() as usize).div_ceil(1_000)
@@ -75,40 +70,6 @@ impl Level {
             Self::High => 16_384,
         }
     }
-}
-
-/// Why a sequence is not played.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BadNotes {
-    /// It has no notes, or too many.
-    Count,
-    /// A tone is not in [`HZ`].
-    Hz,
-    /// A note is not in [`MS`].
-    Ms,
-    /// All of it is longer than [`TOTAL_MS`].
-    Total,
-}
-
-/// Whether the driver plays this sequence.
-pub fn check(notes: &[Note]) -> Result<(), BadNotes> {
-    if notes.is_empty() || notes.len() > NOTES_MAX {
-        return Err(BadNotes::Count);
-    }
-    let mut total = 0_u32;
-    for note in notes {
-        if note.hz != 0 && !HZ.contains(&note.hz) {
-            return Err(BadNotes::Hz);
-        }
-        if !MS.contains(&note.ms) {
-            return Err(BadNotes::Ms);
-        }
-        total = total
-            .checked_add(u32::from(note.ms))
-            .filter(|t| *t <= TOTAL_MS)
-            .ok_or(BadNotes::Total)?;
-    }
-    Ok(())
 }
 
 /// A tone, as a block of whole waves and the number of frames to play.
@@ -447,23 +408,5 @@ mod tests {
         assert_eq!(at(None, GAP_US), Ending::NeverPlayed);
         // It may have played while nobody looked.
         assert_eq!(at(None, GAP_US + 1), Ending::Unclear);
-    }
-
-    #[test]
-    fn sequences_are_checked() {
-        let n = |hz, ms| Note { hz, ms };
-        assert_eq!(check(&[]), Err(BadNotes::Count));
-        assert_eq!(check(&[n(440, 10); NOTES_MAX + 1]), Err(BadNotes::Count));
-        assert_eq!(check(&[n(440, 10); NOTES_MAX]), Ok(()));
-        assert_eq!(check(&[n(100, 10), n(0, 2_000), n(4_000, 2_000)]), Ok(()));
-        assert_eq!(check(&[n(440, 100), n(99, 100)]), Err(BadNotes::Hz));
-        assert_eq!(check(&[n(4_001, 100)]), Err(BadNotes::Hz));
-        assert_eq!(check(&[n(440, 9)]), Err(BadNotes::Ms));
-        assert_eq!(check(&[n(0, 2_001)]), Err(BadNotes::Ms));
-        assert_eq!(check(&[n(440, 2_000); 5]), Ok(()));
-        let mut long = Vec::from([n(440, 2_000); 5]);
-        long.push(n(0, 10));
-        assert_eq!(check(&long), Err(BadNotes::Total));
-        assert_eq!(check(&[n(440, u16::MAX); NOTES_MAX]), Err(BadNotes::Ms));
     }
 }

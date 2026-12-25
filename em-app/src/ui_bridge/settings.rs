@@ -64,10 +64,13 @@ pub(super) enum Job {
     List(SettingId, KeyPrefix, bool),
 }
 
-/// The role's name for a setting.
-pub(super) fn pref_of(id: SettingId) -> UiPref {
+/// The role's name for a setting; `None` for one that is not the role's. The bridge never knows such a
+/// setting, so the UI never gets it from here.
+pub(super) fn pref_of(id: SettingId) -> Option<UiPref> {
     use SettingId as S;
-    match id {
+    Some(match id {
+        // The platform keeps it, outside the prefs.
+        S::AppVolume => return None,
         S::Name => UiPref::Name,
         S::BatteryAlert => UiPref::BatteryAlert,
         S::Radio => UiPref::Radio,
@@ -117,7 +120,7 @@ pub(super) fn pref_of(id: SettingId) -> UiPref {
         S::Restart => UiPref::Restart,
         S::PowerOff => UiPref::PowerOff,
         S::FactoryReset => UiPref::FactoryReset,
-    }
+    })
 }
 
 /// The role's value as the UI's.
@@ -342,10 +345,17 @@ impl UiBridge {
             return false;
         };
         let (id, reply) = match &job {
-            Job::Set(id, v) => (*id, role.ui_pref_set(pref_of(*id), &to_role(v), sys)),
-            Job::List(id, key, add) => (*id, role.ui_pref_list(pref_of(*id), key, *add, sys)),
+            Job::Set(id, v) => (
+                *id,
+                pref_of(*id).map(|p| role.ui_pref_set(p, &to_role(v), sys)),
+            ),
+            Job::List(id, key, add) => (
+                *id,
+                pref_of(*id).map(|p| role.ui_pref_list(p, key, *add, sys)),
+            ),
         };
-        let result = outcome(&reply);
+        // The bridge offers no setting that the role does not have, so none was queued either.
+        let result = reply.map_or(Err(SetError::Unavailable), |r| outcome(&r));
         self.with(|s| {
             s.pref_result = Some(SettingResult { id, result });
             bump(&mut s.settings_rev);
@@ -358,7 +368,10 @@ impl UiBridge {
     /// Reads every setting from the role (each outside the lock, stored under a short one).
     pub(super) fn refresh_settings(&self, role: &mut dyn UiRole, sys: &mut Sys<'_>) {
         for &id in SettingId::ALL {
-            let r = role.ui_pref_get(pref_of(id), sys);
+            let Some(pref) = pref_of(id) else {
+                continue;
+            };
+            let r = role.ui_pref_get(pref, sys);
             if self.with(|s| s.store_setting(id, r.as_ref())).is_none() {
                 return;
             }

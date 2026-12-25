@@ -5070,7 +5070,10 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for (i, &id) in SettingId::ALL.iter().enumerate() {
             assert_eq!(id as usize, i, "slots are indexed by the id");
-            assert!(seen.insert(settings::pref_of(id)), "{id:?}");
+            match settings::pref_of(id) {
+                Some(pref) => assert!(seen.insert(pref), "{id:?}"),
+                None => assert_eq!(id, SettingId::AppVolume),
+            }
         }
         for v in [
             SettingValue::Action,

@@ -2,7 +2,7 @@
 //! pages themselves, built from the node's settings ([`crate::model::UiNode::setting`]).
 //!
 //! The menu: "Restart to apply (n)" while saved changes wait for a restart, then Device, Radio,
-//! Bluetooth, Mesh, Location, Display, Storage (a link to the Storage section), Keys and the
+//! Bluetooth, Mesh, Location, Display, Sound, Storage (a link to the Storage section), Keys and the
 //! Danger zone. A page the node has nothing for is left out. (A WiFi page will go right after
 //! Bluetooth once the T-Deck supports it.)
 //!
@@ -66,6 +66,8 @@ pub enum Page {
     Location,
     /// Screen timeout, brightness, wake.
     Display,
+    /// The volume of apps.
+    Sound,
     /// Opens the Storage section.
     Storage,
     /// Keyboard, trackball and touch help.
@@ -76,13 +78,14 @@ pub enum Page {
 
 impl Page {
     /// The pages of the menu, in order.
-    pub const MENU: [Page; 9] = [
+    pub const MENU: [Page; 10] = [
         Page::Device,
         Page::Radio,
         Page::Bluetooth,
         Page::Mesh,
         Page::Location,
         Page::Display,
+        Page::Sound,
         Page::Storage,
         Page::Keys,
         Page::Danger,
@@ -98,6 +101,7 @@ impl Page {
             Page::Mesh => "Mesh",
             Page::Location => "Location",
             Page::Display => "Display",
+            Page::Sound => "Sound",
             Page::Storage => "Storage",
             Page::Keys => "Keys",
             Page::Danger => "Danger zone",
@@ -380,6 +384,10 @@ pub fn entry_summary(e: Entry, s: &NodeStatus, st: &StorageStatus, states: &Stat
                     (None, None) => HString::new(),
                 }
             }
+            Page::Sound => match value_text(states, SettingId::AppVolume) {
+                Some(t) => fmt!(48, "App volume: {t}"),
+                None => HString::new(),
+            },
             Page::Storage => storage_state_text(st),
             Page::Keys => fmt!(48, "Keyboard, trackball, touch"),
             Page::Danger => fmt!(48, "Restart, power off, erase"),
@@ -722,6 +730,7 @@ pub fn build(page: Page, cx: &PageCtx<'_>) -> Vec<InfoRow> {
                 push_setting(&mut v, states, id);
             }
         }
+        Page::Sound => push_setting(&mut v, states, SettingId::AppVolume),
         Page::Storage => {}
         Page::Keys => {
             for n in KEYS {
@@ -797,7 +806,7 @@ pub fn page_empty(page: Page, cx: &PageCtx<'_>) -> bool {
 
 /// The menu entries for this node.
 pub fn menu(cx: &PageCtx<'_>, pending: u8) -> Vec<Entry> {
-    let mut v = Vec::with_capacity(10);
+    let mut v = Vec::with_capacity(Page::MENU.len() + 1);
     if cx.restart_pending {
         v.push(Entry::Restart(pending.max(1)));
     }

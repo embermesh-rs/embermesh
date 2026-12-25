@@ -769,3 +769,73 @@ fn answers_for_somebody_else_come_back() {
     let now = b.now;
     assert!(b.run().answer(done, now).is_some_and(|d| d.0 == t));
 }
+
+// ---- sound --------------------------------------------------------------------------------------
+
+/// `sound.play({{440, 100}})`.
+fn play() -> Vec<u8> {
+    let mut buf = vec![0; 64];
+    let mut w = Writer::new(&mut buf);
+    for v in [
+        Value::Array(1),
+        Value::Array(1),
+        Value::Array(2),
+        Value::Int(440),
+        Value::Int(100),
+    ] {
+        w.value(v).unwrap();
+    }
+    w.written().to_vec()
+}
+
+/// An app whose first sound was served, and is not at the driver yet.
+fn with_sound() -> Bench {
+    let mut b = Bench::new();
+    b.run = Some(Running::new(id(), Perms::SOUND, None, 0));
+    b.run().called();
+    let reply = b.serve(call::SOUND_PLAY, &play()).expect("an answer");
+    assert_eq!(reply.status, OK);
+    b
+}
+
+#[test]
+fn what_an_app_plays_gets_to_the_driver_once() {
+    let mut b = with_sound();
+    assert!(matches!(b.run().take_sound(false), Some(SoundCmd::Play(_))));
+    assert_eq!(b.run().take_sound(false), None);
+}
+
+#[test]
+fn an_app_that_is_being_closed_plays_nothing() {
+    // It is noticed after the call was served.
+    let mut b = with_sound();
+    assert_eq!(b.run().take_sound(true), None);
+    assert_eq!(b.run().take_sound(false), None, "it does not come later");
+    // To stop is no harm.
+    assert_eq!(b.call(call::SOUND_STOP, &[]), OK);
+    assert_eq!(b.run().take_sound(true), Some(SoundCmd::Stop));
+    // The app has ended before anybody asked.
+    let mut b = with_sound();
+    b.end();
+    assert_eq!(b.run().take_sound(false), None);
+}
+
+#[test]
+fn a_play_that_is_put_off_is_dropped_with_the_app() {
+    let mut b = with_sound();
+    loop {
+        b.run().called();
+        if b.serve(call::SOUND_PLAY, &play()).is_none() {
+            break;
+        }
+    }
+    let _ = b.run().take_sound(false);
+    let now = b.now;
+    let at = b.run().next_due(now).expect("it waits");
+    assert!(at > now && !b.run().due(now) && b.run().due(at));
+    b.end();
+    b.now = at;
+    assert!(!b.run().due(at));
+    assert_eq!(b.serve(call::SOUND_PLAY, &play()), None);
+    assert_eq!(b.run().take_sound(false), None);
+}

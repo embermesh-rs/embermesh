@@ -1066,8 +1066,12 @@ from it:
   other firmware ignores them. An app takes about 25 KiB of internal memory while it is open; without
   that much in one piece it does not open, and a page says so. An app with the permission `location`
   can read the device's GPS position (exact, with its age) while the GPS is on (the Settings switch, `gps on`,
-  or the window of `gps once`); with the GPS off it gets none. It cannot switch the GPS on, and `node.info()` never has the position. Nothing on air, in the
-  companion protocol, in the CLI or in the stored files changes: an approval has room for the new
+  or the window of `gps once`); with the GPS off it gets none. It cannot switch the GPS on, and
+  `node.info()` never has the position. An app with the permission `sound` can play tones on the loudspeaker while it is open. The user sets how loud
+  in Settings, Sound; the level is in a new file of 4 bytes, `/tdeck_snd`, not in `prefs.json`, and other
+  firmware ignores it (a missing or damaged file is the level Low). Nothing on air, in the
+  companion protocol, in the CLI or in the files that other firmware reads
+  changes: an approval has room for the new
   permission bits already, and approvals from before stay valid.
 
 ### The microSD card

@@ -25,7 +25,9 @@ T-Deck and for a first app, see the [user guide](../guides/lua-apps.md).
 | `fw-esp/src/tdeck/app_screen.rs` | Pictures, pages, calls and input while an app has the screen |
 | `fw-esp/src/tdeck/app_shelf.rs` | The list of apps, the approvals in the flash, and the way from "open" to a start |
 | `fw-esp/src/tdeck/app_card.rs` | What apps need from the card, one step at a time between the message history's own work |
-| `fw-esp/src/pure/app_*.rs` | The decisions of the four files above, without hardware, tested on a PC |
+| `fw-esp/src/tdeck/sound.rs` | The loudspeaker: plays one sequence of notes at a time |
+| `fw-esp/src/tdeck/app_volume.rs` | The volume the user has set, and its file in the flash |
+| `fw-esp/src/pure/app_*.rs` | The decisions of the six files above, without hardware, tested on a PC |
 
 The firmware features are `lua-apps` (in the companion image) and `lua-bench` (that, and a console with
 test apps). A build with `lua-bench` is a bench image: it cannot be signed for a release. The update bench
@@ -103,6 +105,8 @@ answers them with the same code.
 | `messages.on(fn)` | Calls `fn()` when there are new messages; `messages.on(nil)` ends that |
 | `send.ask{chat=, text=, done=}` | Asks the user to send a message. `done` gets `"sent"`, `"failed"`, `"cancelled"` or `"timeout"` |
 | `location.get()` | Where the device is, from its GPS: a table with `on`, `fix`, `sats`, `lat`, `lon`, `age` (below) |
+| `sound.play(notes)` | Plays a list of notes `{hz, ms}` in place of what plays (below) |
+| `sound.stop()` | Ends what plays |
 
 - Without permission, or with a wrong argument, a call is an error. If it did not work for another
   reason it returns nil and a word: `"not found"`, `"too big"`, `"full"`, `"busy"`, `"no card"`,
@@ -218,6 +222,38 @@ local p, why = location.get()
   offers can contain where you are."), and one with `background` as well gets "It can record where you
   go while it runs." (once `background` is served). `node.info()` never has the position.
 
+### Sounds
+
+`sound.play` and `sound.stop` need the permission `sound`. A sequence is a list of notes, each a list of
+a pitch in Hz and a length in milliseconds. The pitch 0 is a pause.
+
+```lua
+sound.play({ { 660, 120 }, { 0, 40 }, { 880, 200 } })
+```
+
+| Limit | Value |
+|---|---|
+| Notes in a sequence | 1 to 32 |
+| Pitch | 100 to 4,000 Hz, or 0 for a pause. Whole numbers |
+| Length of a note | 10 to 2,000 ms |
+| Length of a sequence | 10,000 ms |
+
+- Anything else is an error ("bad argument"), and what plays goes on. A table too large for any call is
+  `nil, "too big"`.
+- Both return true at once. `sound.play` does not wait for the end, and nothing says when that is: use a
+  timer. A new sequence takes the place of the one that plays; they are not queued.
+- **Sound must never be the only signal.** The user may have set the volume to Off or to a level that is
+  not heard, and may not hear at all. The device plays nothing either when it has no memory for it at that
+  moment. An app is told none of this: `sound.play` returns true all the same. Show on the screen
+  whatever a sound says.
+- `sound.play` waits when an app calls it all the time: it may be called 10 times in a second, and 3 times
+  at once. A call that is refused counts too. The wait counts as the app's own time. Put a melody in one
+  sequence instead. `sound.stop` never waits.
+- The sound ends with the app, however the app ends. So an app that plays a last note has to wait for it,
+  with a timer, before it calls `ui.close()` or comes to its end.
+- A dark screen does not end it, nor does the page that asks about a message.
+- The user sets the volume in Settings, Sound. An app cannot read or change it.
+
 ### Asking to send a message
 
 `send.ask{chat=, text=, done=}` needs the permission `messages.send`. It returns true when the user is
@@ -263,6 +299,14 @@ The dispatcher, `AppApi`, has no thread and no hardware. The table at the start 
 | The page has ended | `AppApi::prompt_ended` | Let the app go on, with the events `Redraw` and `Answer` with that code |
 | The node has changed | `AppApi::news` | True: the event `News` |
 | The app has ended, however that was | `AppApi::end`, `Ui::prompt_drop` | |
+
+For sound it calls `AppApi::take_sound` after each answer, asks once more whether the app has to be closed,
+and gives the command to the driver; a `Play` of an app that has to be closed is dropped. At the end of an
+app it sets the app's stop flag first, then drops what is left to play, then silences the driver, and
+then deletes the app. Closing goes on also when the driver does not say that it is silent. A loudspeaker
+that has failed once stays off until the next restart; "App volume" in Settings is grey then.
+
+More on messages:
 
 - To hold the app back: no event and no timer that is due gets to it. A finger that is down is lifted for
   it (`AppUi::let_go`, and an `Up` in its queue). Calls are still served, and `gfx.present` is answered as
@@ -379,7 +423,9 @@ The rest is what happens, one step each, 100 ms apart:
 | `"card out"`, `"card in"` | Takes the card out, puts it back |
 | `hold` | Closes the app, as holding the trackball does. So does the end of the steps |
 
-The last picture, or the page about an error, is `end.png`. The app's output and its end are printed.
+What the app plays is printed, not heard: the notes of each `sound.play`, and each `sound.stop`, with the
+time since the start. The last picture, or the page about an error, is `end.png`. The app's output and its
+end are printed.
 What it saves is in the same directory as `<ID>.DAT`, not encrypted, and the next run finds it.
 
 The folder is checked with the rules and limits of the card, goes through the same steps to its start,
@@ -475,10 +521,10 @@ A new test app is a file in `app_scripts` and its name in the list in `app_bench
 ## What is missing
 
 **Tests on a device.** Opening apps from the card, approving them, saving their data, and the page that
-asks before a message is sent, and `location.get`, are tested on a PC only. The permissions the
-firmware grants are `SERVED` in `fw-esp/src/tdeck/app_shelf.rs`; an app that asks for another one shows
-as one that needs a newer firmware. `APP.CFG` knows two more names, `background` and `sound`, but the
-firmware does not grant them yet, so an app that asks for one needs a newer firmware. An app that asks
+asks before a message is sent, `location.get`, and sounds played by an app, are tested on a PC only.
+The permissions the firmware grants are `SERVED` in `fw-esp/src/tdeck/app_shelf.rs`; an app that asks for another one shows
+as one that needs a newer firmware. `APP.CFG` knows one more name, `background`, but the firmware does not
+grant it yet, so an app that asks for it needs a newer firmware. An app that asks
 for `location`, `background` or `sound` must say `api=2` or higher; with `api=1` its `APP.CFG` is broken.
 
 `em_lua::host::Host` has no function that sends, on purpose; an operation of `Host::call` may only ask.

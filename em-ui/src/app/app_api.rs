@@ -1,6 +1,6 @@
 //! Answers what a running app asks the firmware: pages, saved data, files of its folder, what the node
-//! says of itself, contacts, channels and messages, and the request to send one. It knows neither the interpreter nor the card nor any thread: bytes come
-//! in, bytes and requests to the caller go out.
+//! says of itself, contacts, channels and messages, the request to send one, and sounds. It knows neither
+//! the interpreter nor the card nor any thread: bytes come in, bytes and requests to the caller go out.
 //!
 //! Everything in a request is the app's, and so untrusted. Whether an operation is allowed comes from
 //! [`em_appkit::call::permission`] and the permissions the owner gave ([`AppApi::new`]), and is asked
@@ -15,6 +15,7 @@
 //! | the shelf says `Start` and the saved data was loaded | [`AppApi::new`], with the `card_id` of the store it came from | start the app |
 //! | the app has made a call, also while a [prompt](#asking-to-send) is up | [`AppApi::serve`], one call in a turn | [`Served::Done`]: answer it now. [`Served::Again`]: leave it open, and serve the same call again at that time. [`Served::Read`]: leave it open, and read that from the card. [`Served::Drop`]: the app has ended; answer nothing |
 //! | a call was answered | [`AppApi::take_prompt`] | a draft: [show the prompt](#asking-to-send) |
+//! | a call was answered | [`AppApi::take_sound`] | a command for the sound driver. Do not pass on a [`SoundCmd::Play`] of an app that is being closed |
 //! | the prompt has ended ([`Ui::prompt_poll`]) | [`AppApi::prompt_ended`] | a code: go on with the app, then give it the events `Redraw` and `Answer` with this code. `None`: the app has ended |
 //! | the node has changed | [`AppApi::news`] | `true`: give the app the event `News`. The place kept for it holds one, however many come |
 //! | the card has read an asset, or failed | [`AppApi::asset_done`] | an [`Answer`]: answer the open call. `None`: it came too late, drop it |
@@ -98,6 +99,7 @@
 //! | `messages.list` | passes the whole history, 1,000 messages, copies 8 |
 //! | `messages.since` | looks up 32 messages, copies 8 |
 //! | `send.ask` | passes all contacts twice, checks a text of 160 bytes; reads 8 KiB when it is refused |
+//! | `sound.play` | reads up to 32 notes. The driver then takes memory and sets up its hardware |
 //! | others | a few KiB at most |
 //!
 //! So these have a limited rate:
@@ -114,8 +116,13 @@
 //! - `contacts.list`, `channels.list`, `messages.list`, `messages.since` and `send.ask` together: one in
 //!   [`LIST_COST_MS`] ms, and [`LIST_BURST_MS`] ms of that at once. One that is refused counts too.
 //!
+//! - `sound.play`: one in [`PLAY_COST_MS`] ms, and [`PLAY_BURST_MS`] ms of that at once. One that is refused
+//!   counts too. Each one that plays makes the driver take its buffer and set up the hardware anew, and
+//!   more than ten beginnings in a second are no melody: that is one sequence. `sound.stop` is free: it only
+//!   takes something away, and any number of them between two turns of the driver are one.
+//!
 //! Beyond that `serve` says [`Served::Again`], for at most [`SET_WAIT_MAX_MS`], [`PAGE_COST_MS`],
-//! [`ASSET_WAIT_MAX_MS`] and [`LIST_COST_MS`] ms.
+//! [`ASSET_WAIT_MAX_MS`], [`LIST_COST_MS`] and [`PLAY_COST_MS`] ms.
 //! The app does not notice; it waits, and the wait is to count as its own time.
 //! [`AppApi::take_save`] copies the table, at most once in 2 seconds.
 
@@ -143,7 +150,9 @@ mod tests;
 pub use mesh::{CONTACTS_MAX, MESSAGES_MAX};
 #[cfg(any(test, feature = "sim"))]
 pub(crate) use mesh::{chat_id, parse_chat};
-pub use sound::{NOTES_MAX, Note, Notes, SoundCmd};
+pub use sound::{
+    BadNotes, NOTE_HZ, NOTE_MS, NOTES_MAX, NOTES_TOTAL_MS, Note, Notes, SoundCmd, check_notes,
+};
 
 /// The most bytes of an asset in one answer, and as many as an app gets that names no number.
 pub const ASSET_READ_MAX: u16 = 16_384;
@@ -170,6 +179,10 @@ pub const PAGE_BURST_MS: u64 = 300;
 pub const LIST_COST_MS: u64 = 50;
 /// So much of that may be used at once, ms.
 pub const LIST_BURST_MS: u64 = 200;
+/// What a `sound.play` counts, ms.
+pub const PLAY_COST_MS: u64 = 100;
+/// So much of that may be used at once, ms.
+pub const PLAY_BURST_MS: u64 = 300;
 /// What an `assets.read` counts at least, ms.
 const ASSET_COST_MIN_MS: u64 = 20;
 /// So much of that may be used at once, ms.
@@ -392,6 +405,9 @@ pub struct AppApi {
     pages: Share,
     assets: Share,
     lists: Share,
+    plays: Share,
+    /// What the driver was not given yet. The newest takes the place of one before it.
+    sound: Option<SoundCmd>,
     /// The app has a function for new messages, and this was the newest one's id when it was last
     /// called, or set.
     news: Option<u32>,
@@ -576,6 +592,8 @@ impl AppApi {
             pages: Share::default(),
             assets: Share::default(),
             lists: Share::default(),
+            plays: Share::default(),
+            sound: None,
             news: None,
             gate: SendGate::new(),
             asking: false,
@@ -642,6 +660,11 @@ impl AppApi {
             | call::MESSAGES_SINCE
             | call::SEND_ASK
                 if let Some(at) = self.lists.take(LIST_COST_MS, LIST_BURST_MS, now_ms) =>
+            {
+                return Ok(Did::Again(at));
+            }
+            call::SOUND_PLAY
+                if let Some(at) = self.plays.take(PLAY_COST_MS, PLAY_BURST_MS, now_ms) =>
             {
                 return Ok(Did::Again(at));
             }
@@ -752,6 +775,17 @@ impl AppApi {
                 let [] = args(request)?;
                 location::write(w, &node.status(), now_ms)?;
             }
+            // Whether the user hears it is not said: the volume may be off. Whoever must not play now, though
+            // it runs and has the permission, is to be told `Busy` here.
+            call::SOUND_PLAY => {
+                self.sound = Some(SoundCmd::Play(sound::notes(request)?));
+                w.value(Value::Bool(true))?;
+            }
+            call::SOUND_STOP => {
+                let [] = args(request)?;
+                self.sound = Some(SoundCmd::Stop);
+                w.value(Value::Bool(true))?;
+            }
             _ => return Err(Status::Unsupported.into()),
         }
         Ok(Did::Reply)
@@ -830,6 +864,14 @@ impl AppApi {
             PromptEnd::Cancelled => 2,
             PromptEnd::TimedOut => 3,
         })
+    }
+
+    // ---- sound -----------------------------------------------------------------------------------
+
+    /// What the sound driver is to do, once, after the call that asked for it was answered. Only the
+    /// last of several is left, and none after the end of the app.
+    pub fn take_sound(&mut self) -> Option<SoundCmd> {
+        self.sound.take()
     }
 
     // ---- assets ----------------------------------------------------------------------------------
@@ -991,6 +1033,7 @@ impl AppApi {
         self.news = None;
         self.asking = false;
         self.draft = None;
+        self.sound = None;
     }
 
     fn is_unsaved(&self) -> bool {

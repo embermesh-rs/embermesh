@@ -24,11 +24,14 @@
 //! the device after 30 s ([`crate::chip::wdt`]).
 //!
 //! The pins are low whenever nothing plays.
+//!
+//! **The log.** What an app can bring about by playing is logged once for each app at the most
+//! ([`Warned`], [`new_session`]).
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use em_ui::app::app_api::{Note, SoundCmd};
+use em_ui::app::app_api::{Note, Notes, SoundCmd};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::Mutex;
@@ -72,17 +75,57 @@ impl core::fmt::Debug for SoundHw {
     }
 }
 
+/// What the task is to do.
+#[derive(Debug)]
+enum Order {
+    /// For an app.
+    App(SoundCmd),
+    /// The [`SAMPLE`], for the user who has set a level.
+    Sample,
+}
+
+/// What the user hears of a new level.
+const SAMPLE: Note = Note { hz: 660, ms: 150 };
+
+/// Something that is logged once in a session.
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+enum Warned {
+    Notes = 1 << 0,
+    NoMemory = 1 << 1,
+    WrongMemory = 1 << 2,
+    I2s = 1 << 3,
+    Dma = 1 << 4,
+    NoEnd = 1 << 5,
+    NoSilence = 1 << 6,
+}
+
+impl Warned {
+    /// Whether this is the first time since [`new_session`].
+    fn first(self) -> bool {
+        let bit = self as u8;
+        WARNED.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    }
+}
+
+/// The [`Warned`] of this session, a bit for each.
+static WARNED: AtomicU8 = AtomicU8::new(0);
+
 /// The hardware from the board module, until [`start`] gives it to the task.
 static HW: Mutex<CriticalSectionRawMutex, RefCell<Option<SoundHw>>> =
     Mutex::new(RefCell::new(None));
 /// The next thing to do. A newer command replaces one the task has not seen.
-static COMMAND: Signal<CriticalSectionRawMutex, SoundCmd> = Signal::new();
+static COMMAND: Signal<CriticalSectionRawMutex, Order> = Signal::new();
 /// The task has the buffer, the driver or the clock.
 static HELD: AtomicBool = AtomicBool::new(false);
 /// The DMA channel did not come to rest once, and a buffer was given up for it.
 static BROKEN: AtomicBool = AtomicBool::new(false);
 /// The [`Level`], as its number.
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Low as u8);
+/// The task runs.
+static STARTED: AtomicBool = AtomicBool::new(false);
+/// A sample was not played.
+static NO_SAMPLE: AtomicBool = AtomicBool::new(false);
 
 /// Hands the hardware over (the board module's `take`).
 pub fn provide(hw: SoundHw) {
@@ -95,7 +138,10 @@ pub fn start(spawner: Spawner) {
         return;
     };
     match sound_task(hw) {
-        Ok(t) => spawner.spawn(t),
+        Ok(t) => {
+            spawner.spawn(t);
+            STARTED.store(true, Ordering::Relaxed);
+        }
         Err(e) => error!("cannot spawn the sound task: {e:?}"),
     }
 }
@@ -103,7 +149,32 @@ pub fn start(spawner: Spawner) {
 /// Plays notes in place of what plays now, or stops. Returns at once. A sequence that
 /// [`app_tone::check`] refuses is not played, and neither is one while the level is [`Level::Off`].
 pub fn command(c: SoundCmd) {
-    COMMAND.signal(c);
+    COMMAND.signal(Order::App(c));
+}
+
+/// An app begins: what was logged once may be logged again.
+pub fn new_session() {
+    WARNED.store(0, Ordering::Relaxed);
+}
+
+/// Lets the user hear the level that was just set. [`take_no_sample`] tells if that did not work.
+pub fn sample() {
+    COMMAND.signal(Order::Sample);
+}
+
+/// Whether a [`sample`] could not be played, once.
+pub fn take_no_sample() -> bool {
+    NO_SAMPLE.swap(false, Ordering::Relaxed)
+}
+
+/// Whether there is a loudspeaker on this board.
+pub fn is_there() -> bool {
+    STARTED.load(Ordering::Relaxed)
+}
+
+/// Whether nothing can be played any more until the next restart.
+pub fn is_broken() -> bool {
+    BROKEN.load(Ordering::Relaxed)
 }
 
 /// Stops what plays, and says whether everything was given back: I2S, its clock and the memory. It
@@ -130,7 +201,9 @@ pub async fn silence() -> bool {
         }
         Timer::after_millis(1).await;
     }
-    warn!("sound: no silence in time");
+    if Warned::NoSilence.first() {
+        warn!("sound: no silence in time");
+    }
     false
 }
 
@@ -165,11 +238,15 @@ async fn sound_task(mut hw: SoundHw) {
             Some(c) => c,
             None => COMMAND.wait().await,
         };
-        let SoundCmd::Play(notes) = c else {
-            continue;
+        let (notes, is_sample) = match c {
+            Order::App(SoundCmd::Stop) => continue,
+            Order::App(SoundCmd::Play(notes)) => (notes, false),
+            Order::Sample => (Notes::from_iter([SAMPLE]), true),
         };
         if let Err(e) = app_tone::check(&notes) {
-            warn!("sound: notes refused: {e:?}");
+            if Warned::Notes.first() {
+                warn!("sound: notes refused: {e:?}");
+            }
             continue;
         }
         if BROKEN.load(Ordering::Relaxed) || level() == Level::Off {
@@ -178,20 +255,32 @@ async fn sound_task(mut hw: SoundHw) {
         HELD.store(true, Ordering::Release);
         #[cfg(feature = "lua-bench")]
         bench::begin();
-        next = play(&mut hw, &notes).await;
+        let played = play(&mut hw, &notes).await;
         pins_low(&mut hw);
         HELD.store(false, Ordering::Release);
+        next = played.unwrap_or_else(|NotPlayed| {
+            if is_sample {
+                NO_SAMPLE.store(true, Ordering::Relaxed);
+                super::app_shelf::nudge();
+            }
+            None
+        });
         #[cfg(feature = "lua-bench")]
         bench::end();
     }
 }
 
+/// There was no memory for the notes, or the hardware did not take them.
+struct NotPlayed;
+
 /// Plays the notes. Returns early with a command that came meanwhile. The driver, its clock and the
 /// buffer are gone when it returns.
-async fn play(hw: &mut SoundHw, notes: &[Note]) -> Option<SoundCmd> {
+async fn play(hw: &mut SoundHw, notes: &[Note]) -> Result<Option<Order>, NotPlayed> {
     let Some(buf) = ToneBuf::new() else {
-        warn!("sound: no memory, notes dropped");
-        return None;
+        if Warned::NoMemory.first() {
+            warn!("sound: no memory, notes dropped");
+        }
+        return Err(NotPlayed);
     };
     #[cfg(feature = "lua-bench")]
     bench::look_at_memory();
@@ -202,8 +291,10 @@ async fn play(hw: &mut SoundHw, notes: &[Note]) -> Option<SoundCmd> {
     let i2s = match I2s::new(hw.i2s.reborrow(), hw.dma.reborrow(), config) {
         Ok(i2s) => i2s,
         Err(e) => {
-            error!("sound: I2S: {e:?}");
-            return None;
+            if Warned::I2s.first() {
+                error!("sound: I2S: {e:?}");
+            }
+            return Err(NotPlayed);
         }
     };
     let mut tx = i2s
@@ -219,19 +310,21 @@ async fn play(hw: &mut SoundHw, notes: &[Note]) -> Option<SoundCmd> {
             // A pause: `check` let nothing else through.
             let pause = Timer::after_millis(u64::from(note.ms));
             if let Either::First(c) = select(COMMAND.wait(), pause).await {
-                return Some(c);
+                return Ok(Some(c));
             }
             continue;
         };
         if !buf.fill(&tone, level()) {
-            return None;
+            return Err(NotPlayed);
         }
         let transfer = match tx.write(buf) {
             Ok(t) => t,
             // The buffer in the error looks after itself, as anywhere.
             Err((e, _, _)) => {
-                error!("sound: DMA: {e:?}");
-                return None;
+                if Warned::Dma.first() {
+                    error!("sound: DMA: {e:?}");
+                }
+                return Err(NotPlayed);
             }
         };
         #[cfg(not(feature = "lua-bench"))]
@@ -246,20 +339,20 @@ async fn play(hw: &mut SoundHw, notes: &[Note]) -> Option<SoundCmd> {
         #[cfg(feature = "lua-bench")]
         bench::stopped(rests, since.elapsed());
         if came.is_some() || !rests {
-            return came;
+            return Ok(came);
         }
     }
-    None
+    Ok(None)
 }
 
 type Transfer<'d> = I2sTxDmaTransfer<'d, Blocking, ToneBuf>;
 
 /// Waits for the end of a tone of `micros` by the clock, or for a command, which it returns.
-async fn until_end(transfer: &Transfer<'_>, micros: u64) -> Option<SoundCmd> {
+async fn until_end(transfer: &Transfer<'_>, micros: u64) -> Option<Order> {
     match select(COMMAND.wait(), Timer::after_micros(micros + MARGIN_US)).await {
         Either::First(c) => Some(c),
         Either::Second(()) => {
-            if !transfer.is_done() {
+            if !transfer.is_done() && Warned::NoEnd.first() {
                 warn!("sound: a tone had not ended by itself");
             }
             None
@@ -282,7 +375,7 @@ mod buffer {
     use esp_hal::time::{Duration, Instant};
     use log::error;
 
-    use super::{BROKEN, Level};
+    use super::{BROKEN, Level, Warned};
     use crate::pure::app_tone::{BLOCK_MAX, CHAIN_MAX, Tone};
     use crate::pure::memmap::is_internal_dram;
 
@@ -329,7 +422,9 @@ mod buffer {
             let memory = NonNull::new(p.cast::<Memory>())?;
             let (first, last) = (p as usize, p as usize + layout.size() - 1);
             if !memory.is_aligned() || !is_internal_dram(first) || !is_internal_dram(last) {
-                error!("sound: the buffer is not in internal memory");
+                if Warned::WrongMemory.first() {
+                    error!("sound: the buffer is not in internal memory");
+                }
                 // SAFETY: allocated just above with this layout, and nobody else has it.
                 unsafe { esp_alloc::HEAP.dealloc(p, layout) };
                 return None;
@@ -476,7 +571,6 @@ mod buffer {
 pub(super) mod bench {
     use core::sync::atomic::{AtomicU32, AtomicUsize};
 
-    use em_ui::app::app_api::Notes;
     use embassy_time::{Duration, Instant};
     use log::info;
     use meshcore::rng::Rng as _;
@@ -539,6 +633,7 @@ pub(super) mod bench {
 
     /// Plays notes and observes them in this mode.
     pub(in crate::tdeck) fn play(notes: Notes, mode: Mode) {
+        new_session();
         NEXT_MODE.store(mode as u8, Ordering::Relaxed);
         command(SoundCmd::Play(notes));
     }
@@ -659,7 +754,7 @@ pub(super) mod bench {
     }
 
     /// Waits for the end of a tone as [`until_end`] does, and logs what the hardware did.
-    pub(super) async fn observe(transfer: &Transfer<'_>, micros: u64) -> Option<SoundCmd> {
+    pub(super) async fn observe(transfer: &Transfer<'_>, micros: u64) -> Option<Order> {
         let (mode, since) = (mode(), Instant::now());
         look_at_memory();
         TONES.fetch_add(1, Ordering::Relaxed);
@@ -688,7 +783,7 @@ pub(super) mod bench {
 
     /// Looks at the I2S until it is idle and the time of the tone is over. Nothing here stops the
     /// transfer, so an end that is seen is the hardware's own.
-    async fn watch(transfer: &Transfer<'_>, micros: u64, stall: bool) -> Option<SoundCmd> {
+    async fn watch(transfer: &Transfer<'_>, micros: u64, stall: bool) -> Option<Order> {
         let since = Instant::now();
         // The idle bit is also set before the peripheral has begun.
         let mut seen = Seen::default();

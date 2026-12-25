@@ -74,6 +74,7 @@ pub fn label(id: SettingId) -> &'static str {
         ScreenTimeout => "Screen timeout",
         Brightness => "Brightness",
         WakeOnMessage => "Wake on message",
+        AppVolume => "App volume",
         ContactOverflow => "Keep extra contacts",
         Restart => "Restart",
         PowerOff => "Power off",
@@ -144,6 +145,7 @@ pub fn help(id: SettingId) -> Option<&'static str> {
         ScreenTimeout => "How long the screen stays lit with no input.",
         Brightness => "Dimmer saves battery. Lowest is 10 %.",
         WakeOnMessage => "Light the screen when a message arrives and no phone is connected.",
+        AppVolume => "How loud apps play sounds. Off mutes them.",
         ContactOverflow | Restart | PowerOff | FactoryReset => return None,
     })
 }

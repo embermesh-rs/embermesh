@@ -1056,6 +1056,9 @@ pub enum SettingId {
     Brightness,
     /// Wake the screen when a message arrives (while no phone app is connected).
     WakeOnMessage,
+    // Sound
+    /// How loud apps play sounds: 0 off, 1 low, 2 medium, 3 high.
+    AppVolume,
     // Storage
     /// Keep extra contacts on the card (`set contacts.overflow`).
     ContactOverflow,
@@ -1085,6 +1088,8 @@ pub enum SettingsPage {
     Location,
     /// Display.
     Display,
+    /// Sound.
+    Sound,
     /// Storage.
     Storage,
     /// Danger zone.
@@ -1523,6 +1528,29 @@ const ADVERT_LOC: &[EnumOption] = &[
     },
 ];
 
+const VOLUME: &[EnumOption] = &[
+    EnumOption {
+        value: 0,
+        label: "Off",
+        desc: "Apps make no sound.",
+    },
+    EnumOption {
+        value: 1,
+        label: "Low",
+        desc: "The default.",
+    },
+    EnumOption {
+        value: 2,
+        label: "Medium",
+        desc: "Louder.",
+    },
+    EnumOption {
+        value: 3,
+        label: "High",
+        desc: "The loudest.",
+    },
+];
+
 const AUTO_ADD_BITS: &[(u8, &str)] = &[
     (AUTO_ADD_CHAT, "Chat"),
     (AUTO_ADD_REPEATER, "Repeater"),
@@ -1578,6 +1606,7 @@ impl SettingId {
         SettingId::ScreenTimeout,
         SettingId::Brightness,
         SettingId::WakeOnMessage,
+        SettingId::AppVolume,
         SettingId::ContactOverflow,
         SettingId::Restart,
         SettingId::PowerOff,
@@ -1602,6 +1631,7 @@ impl SettingId {
             | TelemetryLocation | TelemetryEnvironment | Gps | GpsInterval | GpsFirstFix
             | GpsStandby => SettingsPage::Location,
             ScreenTimeout | Brightness | WakeOnMessage => SettingsPage::Display,
+            AppVolume => SettingsPage::Sound,
             ContactOverflow => SettingsPage::Storage,
             Restart | PowerOff | FactoryReset => SettingsPage::Danger,
         }
@@ -1748,6 +1778,7 @@ impl SettingId {
             ),
             ScreenTimeout => (int(5, 300, 5, 30, "s"), false, ConfirmClass::None),
             Brightness => (int(10, 100, 10, 0, "%"), false, ConfirmClass::None),
+            AppVolume => (SettingKind::Enum(VOLUME), false, ConfirmClass::None),
             Restart => (SettingKind::Action, false, ConfirmClass::Restart),
             PowerOff => (SettingKind::Action, false, ConfirmClass::PowerOff),
             FactoryReset => (SettingKind::Action, false, ConfirmClass::Erase),
@@ -2357,6 +2388,9 @@ pub enum AppResult {
     /// A backup did not begin: the card failed while it ended an app's save before. No command asks for
     /// this.
     BackupFailed,
+    /// The sample tone of a new [`SettingId::AppVolume`] could not be played. The level is set all the
+    /// same.
+    NoSample,
 }
 
 #[cfg(test)]

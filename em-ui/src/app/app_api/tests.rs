@@ -15,15 +15,12 @@ use crate::sim::FakeNode;
 
 mod location;
 mod mesh;
+mod sound;
 
 const T: u64 = 100_000;
 const CARD: [u8; 16] = [7; 16];
 
 const ALL: Perms = Perms::ALL;
-
-/// The operations of `api=2` that are not built yet: they answer `Unsupported` to an app that may
-/// ask for them.
-const NOT_BUILT: [u16; 2] = [call::SOUND_PLAY, call::SOUND_STOP];
 
 const OPS: [u16; 18] = [
     call::UI_PAGE,
@@ -176,10 +173,10 @@ fn what_the_owner_did_not_allow_is_refused_before_anything_is_read() {
 }
 
 #[test]
-fn only_unknown_operations_and_those_not_built_are_unsupported() {
+fn only_unknown_operations_are_unsupported() {
     let mut b = Bench::with(ALL, DataState::loaded(None));
     for op in 0..=u16::MAX {
-        let there = call::permission(op).is_some() && !NOT_BUILT.contains(&op);
+        let there = call::permission(op).is_some();
         let answer = b.raw(op, &array(&[]));
         let unsupported = answer == Served::Done(Answer::without_reply(Status::Unsupported));
         assert_eq!(unsupported, !there, "{op:#06x}");
@@ -188,7 +185,6 @@ fn only_unknown_operations_and_those_not_built_are_unsupported() {
 
 #[test]
 fn the_operations_of_api_2_need_their_permissions() {
-    // Without the permission it is a refusal, whether or not the operation is built.
     for (op, needs) in [
         (call::LOCATION_GET, Perms::LOCATION),
         (call::SOUND_PLAY, Perms::SOUND),

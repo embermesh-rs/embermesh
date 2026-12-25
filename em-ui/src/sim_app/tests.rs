@@ -12,6 +12,7 @@ use em_lua::vm::End;
 
 use super::card::Card;
 use super::device::{Play, Played, Step, play};
+use crate::app::app_api::{Note, SoundCmd};
 use crate::geom::WIDTH;
 use crate::model::ConvId;
 use crate::theme::HEADER;
@@ -961,6 +962,89 @@ fn location_needs_api_2_in_the_description() {
     std::fs::write(app.join("app.cfg"), cfg).expect("written");
     let e = dir.play(app, &[], Play::default()).expect_err("api 1");
     assert!(e.contains("BadCfg"), "{e}");
+}
+
+// ---- sound ----
+
+#[test]
+fn what_an_app_plays_is_there_to_see() {
+    let dir = Dir::new("sound");
+    let main = r#"
+        print(sound.play({ { 440, 200 }, { 0, 50 }, { 880, 200 } }))
+        timer.after(1000, function() print(sound.stop()) end)
+        input.on(function() end)
+    "#;
+    let p = dir
+        .play(
+            dir.app("fullscreen,sound", main),
+            &["wait 2000"],
+            Play::default(),
+        )
+        .expect("it opens");
+    assert_eq!(p.log, "true\ntrue\n");
+    let note = |hz, ms| Note { hz, ms };
+    let notes = [note(440, 200), note(0, 50), note(880, 200)];
+    let play = SoundCmd::Play(notes.into_iter().collect());
+    assert_eq!(p.sounds, [(0, play), (1000, SoundCmd::Stop)]);
+}
+
+#[test]
+fn what_cannot_be_played_is_an_error() {
+    let dir = Dir::new("sound-bad");
+    // Each of them as an app might write it.
+    let main = r#"
+        local big, long = {}, {}
+        for i = 1, 33 do big[i] = { 440, 10 } end
+        for i = 1, 6 do long[i] = { 440, 2000 } end
+        local bad = {
+          {}, { 440, 200 }, { {} }, { { 440 } }, { { 440, 200, 1 } }, { { hz = 440, ms = 200 } },
+          { { "440", 200 } }, { { 99, 200 } }, { { 4001, 200 } }, { { 440, 9 } }, { { 440, 2001 } },
+          { { -1, 200 } }, { { 440.5, 200 } }, "440", 440, true, big, long,
+        }
+        local n = 0
+        for _, notes in ipairs(bad) do
+          local ok = pcall(sound.play, notes)
+          if not ok then n = n + 1 end
+        end
+        print(n == #bad, pcall(sound.play), pcall(sound.play, nil))
+        local huge = {}
+        for i = 1, 1000 do huge[i] = { 440, 10 } end
+        print(sound.play(huge))
+    "#;
+    let app = dir.app("fullscreen,sound", main);
+    let p = dir
+        .play(app, &["wait 5000"], Play::default())
+        .expect("it opens");
+    assert_eq!(p.end, End::Finished, "{}", p.log);
+    let mut lines = p.log.lines();
+    let first = lines.next().unwrap_or_default();
+    assert!(first.starts_with("true\tfalse\t"), "{first}");
+    assert_eq!(lines.next(), Some("nil\ttoo big"));
+    assert_eq!(p.sounds, []);
+}
+
+#[test]
+fn an_app_without_the_permission_plays_nothing() {
+    let dir = Dir::new("sound-denied");
+    let main = "print(pcall(sound.play, {{440, 100}})) print(pcall(sound.stop))";
+    let p = dir.run(main, &["wait 1"]);
+    assert_eq!(p.log.matches("false\t").count(), 2, "{}", p.log);
+    assert_eq!(p.sounds, []);
+}
+
+#[test]
+fn an_app_that_plays_in_a_loop_is_slowed_down() {
+    let dir = Dir::new("sound-loop");
+    let main = "for i = 1, 23 do sound.play({{440, 10}}) end print(timer.now())";
+    let app = dir.app("fullscreen,sound", main);
+    let p = dir
+        .play(app, &["wait 9000"], Play::default())
+        .expect("it opens");
+    assert_eq!(p.end, End::Finished);
+    // Three at once, then one in 100 ms.
+    let at: Vec<u64> = p.sounds.iter().map(|(at, _)| *at).collect();
+    assert_eq!(at[..5], [0, 0, 0, 100, 200]);
+    assert_eq!((at.len(), at[22]), (23, 2_000));
 }
 
 #[test]

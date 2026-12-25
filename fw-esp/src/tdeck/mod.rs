@@ -26,6 +26,8 @@ pub mod app_shelf;
 #[cfg(feature = "lua-apps")]
 pub mod app_times;
 #[cfg(feature = "lua-apps")]
+pub mod app_volume;
+#[cfg(feature = "lua-apps")]
 pub mod apps;
 pub mod backlight;
 pub mod battery;
@@ -46,7 +48,7 @@ pub mod ota_shot;
 #[cfg(any(feature = "verbose-logs", feature = "sd-bench"))]
 pub mod sd_console;
 pub mod sd_task;
-// The loudspeaker, which only apps use (`lua-apps`).
+// The loudspeaker, for apps and the sample of their volume (`lua-apps`).
 #[cfg(feature = "lua-apps")]
 pub mod sound;
 pub mod st7789;

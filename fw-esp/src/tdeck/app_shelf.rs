@@ -37,8 +37,8 @@ use em_appkit::approval::{Approvals, Check, RECORD, SLOTS, Written};
 use em_appkit::cfg::Perms;
 use em_appkit::shelf::OpenFail;
 use em_ui::model::{
-    AllowedApp, AppCmd, AppCmdErr, AppResult, CardApp, CardState, Opening, StorageState,
-    UiNode as _,
+    AllowedApp, AppCmd, AppCmdErr, AppResult, CardApp, CardState, Opening, SetError, SetOutcome,
+    SettingState, SettingValue, StorageState, UiNode as _,
 };
 use em_ui::update_node::AppPort;
 use embassy_sync::blocking_mutex::Mutex;
@@ -52,7 +52,7 @@ use log::{info, warn};
 
 use super::app_card;
 use super::app_times::{self, What};
-use super::apps;
+use super::{app_volume, apps, sound};
 use crate::pure::app_gate::State;
 use crate::pure::app_jobs::{CardErr, Done, Request, Store};
 use crate::pure::app_run::{Card, Running};
@@ -67,7 +67,8 @@ pub const BUILT_IN: Perms = Perms::FULLSCREEN
     .with(Perms::CONTACTS)
     .with(Perms::CHANNELS)
     .with(Perms::MSG_READ)
-    .with(Perms::MSG_SEND);
+    .with(Perms::MSG_SEND)
+    .with(Perms::SOUND);
 
 /// The files of the approvals, by slot.
 const FILES: [&str; SLOTS] = [
@@ -167,7 +168,12 @@ pub async fn load<S: Storage>(s: &mut S) {
     shared(|s| s.approvals = Some(a));
 }
 
-async fn read<S: Storage>(s: &mut S, path: &str, buf: &mut [u8]) -> Result<usize, StoreError> {
+/// Reads as much of a small file as `buf` has room for.
+pub(super) async fn read<S: Storage>(
+    s: &mut S,
+    path: &str,
+    buf: &mut [u8],
+) -> Result<usize, StoreError> {
     let mut got = 0;
     while got < buf.len() {
         match s.read(path, got as u32, &mut buf[got..]).await? {
@@ -501,6 +507,25 @@ impl AppPort for CardApps {
         if core::mem::take(&mut self.changes_lost) {
             return Some(AppResult::ChangesLost);
         }
+        if sound::take_no_sample() {
+            return Some(AppResult::NoSample);
+        }
         self.shelf.take_result()
+    }
+
+    fn volume(&self) -> Option<SettingState> {
+        app_volume::setting()
+    }
+
+    fn set_volume(&mut self, value: &SettingValue) -> Result<(), SetError> {
+        app_volume::set(value)
+    }
+
+    fn take_volume_result(&mut self) -> Option<Result<SetOutcome, SetError>> {
+        app_volume::take_result()
+    }
+
+    fn volume_rev(&self) -> u32 {
+        app_volume::rev()
     }
 }

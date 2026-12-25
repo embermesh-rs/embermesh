@@ -23,7 +23,7 @@ use em_lua::vm::{End, Permissions, Source, StopFlag};
 use super::card::Card;
 use crate::app::Ui;
 use crate::app::app_api::{
-    ASSET_WAIT_MS, Answer, AppApi, AssetErr, DataState, Served, chat_id, parse_chat,
+    ASSET_WAIT_MS, Answer, AppApi, AssetErr, DataState, Served, SoundCmd, chat_id, parse_chat,
 };
 use crate::app::app_page::{AppEnd, EndCause, NOTICE_MS, draw_app_text};
 use crate::canvas::Canvas;
@@ -50,6 +50,7 @@ const SERVED: Perms = Perms::FULLSCREEN
     .with(Perms::CHANNELS)
     .with(Perms::MSG_READ)
     .with(Perms::MSG_SEND)
+    .with(Perms::SOUND)
     .with(Perms::LOCATION);
 /// How old the position of the simulated GPS is whenever an app asks, ms.
 const GPS_AGE_MS: u32 = 12_000;
@@ -251,6 +252,8 @@ pub struct Played {
     pub saves: u32,
     /// What went on air: the chat, as apps know it, and the text.
     pub sent: Vec<(String, String)>,
+    /// What the sound driver was given, and when, in ms from the start of the app.
+    pub sounds: Vec<(u64, SoundCmd)>,
 }
 
 /// The device, on the app's thread.
@@ -280,6 +283,7 @@ struct Device {
     shots: Vec<(String, Vec<u8>)>,
     log: LogRing<LOG>,
     saves: u32,
+    sounds: Vec<(u64, SoundCmd)>,
     stop: Arc<StopFlag>,
 }
 
@@ -599,6 +603,11 @@ impl Serve for Device {
         if let Some(draft) = self.api.take_prompt() {
             self.ask(draft);
         }
+        if let Some(c) = self.api.take_sound()
+            && !(self.stop.is_set() && matches!(c, SoundCmd::Play(_)))
+        {
+            self.sounds.push((self.now - START_MS, c));
+        }
         Reply {
             status: answer.status.code(),
             len: answer.len,
@@ -695,6 +704,7 @@ pub fn play(card: Card, steps: Vec<Step>, how: Play) -> Result<Played, String> {
         shots: Vec::new(),
         log: LogRing::new(),
         saves: 0,
+        sounds: Vec::new(),
         stop: Arc::clone(&stop),
     };
     let sources = package.into_sources();
@@ -746,5 +756,6 @@ pub fn play(card: Card, steps: Vec<Step>, how: Play) -> Result<Played, String> {
         sent: (d.node.on_air.iter())
             .map(|(to, text)| (chat_id(to.conv).to_string(), text.clone()))
             .collect(),
+        sounds: d.sounds,
     })
 }

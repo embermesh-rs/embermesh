@@ -136,6 +136,9 @@ impl Ui {
                 AppResult::BackupFailed => {
                     self.show_toast(None, "Backup failed", "Nothing was saved.", true);
                 }
+                AppResult::NoSample => {
+                    self.show_toast(None, "No sample", "Not enough memory now.", true);
+                }
             }
         }
         if !self.apps.card.queue.is_empty() {

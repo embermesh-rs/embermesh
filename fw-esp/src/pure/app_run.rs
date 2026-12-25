@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 
 use em_appkit::cfg::{AppId, Perms};
 use em_lua::host::Reply;
-use em_ui::app::app_api::{self, AppApi, AssetErr, AssetRead, DataState, Served, Ticket};
+use em_ui::app::app_api::{self, AppApi, AssetErr, AssetRead, DataState, Served, SoundCmd, Ticket};
 use em_ui::model::UiNode;
 use em_ui::screens::appui::AppUi;
 use em_ui::screens::sendpage::{PromptEnd, SendDraft};
@@ -257,6 +257,14 @@ impl Running {
     /// The page about that message has ended: the code the app gets. `None` when the app has ended.
     pub fn prompt_ended(&mut self, end: PromptEnd, now_ms: u64) -> Option<u8> {
         self.api.prompt_ended(end, now_ms)
+    }
+
+    /// What the sound driver is to do for the app, once, after its call was answered. From an app that is
+    /// `closing` nothing is played any more, and what it asked for is forgotten.
+    pub fn take_sound(&mut self, closing: bool) -> Option<SoundCmd> {
+        self.api
+            .take_sound()
+            .filter(|c| !closing || *c == SoundCmd::Stop)
     }
 
     /// Whether the app is to be told about new messages. For each change of the node.

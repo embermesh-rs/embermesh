@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use em_ui::app::app_api::SoundCmd;
 use em_ui::sim::to_png;
 use em_ui::sim_app::card::Card;
 use em_ui::sim_app::device::{Play, Step, play};
@@ -34,6 +35,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
     for (chat, _) in &played.sent {
         println!("a message went to {chat}");
     }
+    for (at, sound) in &played.sounds {
+        println!("sound at {at} ms: {}", words(sound));
+    }
     println!("the end: {:?}; saved {} times", played.end, played.saves);
     for (name, picture) in &played.shots {
         for (at, scale) in [("", 1), ("@3x", 3)] {
@@ -43,4 +47,19 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     println!("wrote {} pictures to {}", played.shots.len(), out.display());
     Ok(())
+}
+
+/// What the loudspeaker would do.
+fn words(sound: &SoundCmd) -> String {
+    let SoundCmd::Play(notes) = sound else {
+        return "stop".into();
+    };
+    let notes: Vec<String> = notes
+        .iter()
+        .map(|n| match n.hz {
+            0 => format!("pause {} ms", n.ms),
+            hz => format!("{hz} Hz {} ms", n.ms),
+        })
+        .collect();
+    notes.join(", ")
 }

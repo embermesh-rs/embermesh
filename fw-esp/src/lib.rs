@@ -940,6 +940,9 @@ enum PlatformFile {
     /// An app the owner has allowed (`/lua_ok0` to `/lua_okf`).
     #[cfg(feature = "lua-apps")]
     Approval,
+    /// The volume of apps (`/tdeck_snd`).
+    #[cfg(feature = "lua-apps")]
+    Sound,
 }
 
 impl MeshHooks for Hooks {
@@ -1046,9 +1049,13 @@ impl MeshHooks for Hooks {
         let n = handheld::ble_ota::take_trust_file(buf)?;
         #[cfg(feature = "lua-apps")]
         let Some(n) = handheld::ble_ota::take_trust_file(buf) else {
-            // The approvals of apps come last.
-            let f = tdeck::app_shelf::take_file(buf)?;
-            self.platform_file = Some(PlatformFile::Approval);
+            // The approvals of apps and their volume come last.
+            if let Some(f) = tdeck::app_shelf::take_file(buf) {
+                self.platform_file = Some(PlatformFile::Approval);
+                return Some(f);
+            }
+            let f = tdeck::app_volume::take_file(buf)?;
+            self.platform_file = Some(PlatformFile::Sound);
             return Some(f);
         };
         self.platform_file = Some(PlatformFile::Trust);
@@ -1063,6 +1070,8 @@ impl MeshHooks for Hooks {
             Some(PlatformFile::Trust) => handheld::ble_ota::trust_file_written(ok),
             #[cfg(feature = "lua-apps")]
             Some(PlatformFile::Approval) => tdeck::app_shelf::file_written(ok),
+            #[cfg(feature = "lua-apps")]
+            Some(PlatformFile::Sound) => tdeck::app_volume::file_written(ok),
             None => {}
         }
     }
@@ -1107,9 +1116,12 @@ impl MeshHooks for Hooks {
     }
 
     fn on_factory_reset(&mut self) {
-        // Before anything is erased. This task writes the approvals too, so none is on its way.
+        // Before anything is erased. This task writes their files too, so none is on its way.
         #[cfg(feature = "lua-apps")]
-        tdeck::app_shelf::forget();
+        {
+            tdeck::app_shelf::forget();
+            tdeck::app_volume::forget();
+        }
         // The bonds go before the halt/reboot, with or without a BLE task.
         match chip::flash::erase_bond_region() {
             Ok(()) => info!("factory reset: bond region erased"),
@@ -1411,9 +1423,12 @@ where
     // The T-Deck's card rollback counters, for the storage task.
     #[cfg(feature = "tdeck-ui")]
     tdeck::sd_task::load_counters(&mut store).await;
-    // The apps the owner has allowed, for the UI task.
+    // The apps the owner has allowed, for the UI task, and how loud they are.
     #[cfg(feature = "lua-apps")]
-    tdeck::app_shelf::load(&mut store).await;
+    {
+        tdeck::app_shelf::load(&mut store).await;
+        tdeck::app_volume::load(&mut store).await;
+    }
     // The Bluetooth update gate from its retained word (first: nothing may run on the update
     // controller before it), the handheld's update URL and expected hash (`/handheld_ota`), and
     // the Bluetooth upload's port with the bonds trusted for updates (`/ble_ota_trust`), before

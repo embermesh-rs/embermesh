@@ -1365,7 +1365,11 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 903;
 /// with the position's time in the UI status): `lilygo_tdeck_companion` 2,595,264 bytes unkeyed
 /// against 2,593,168 before (+2,096), built at the same path; 2,595,920 with the CI key (2,535
 /// KiB). The rest of the last KiB is for the spread between checkout paths.
-const ESP_TDECK_TARGET: u32 = 2536;
+/// Raised from 2,536 to 2,551 KiB for the sounds of the Lua apps: the tone driver over I2S and DMA
+/// (`lilygo_tdeck_companion` 2,606,320 bytes keyed with it, against 2,595,920 before, +10,400), and
+/// `sound.play`, `sound.stop`, the volume with its file and the Settings page "Sound" (2,610,672 bytes
+/// keyed, +4,352; 2,610,048 unkeyed). The last KiB is for the spread between checkout paths.
+const ESP_TDECK_TARGET: u32 = 2551;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration

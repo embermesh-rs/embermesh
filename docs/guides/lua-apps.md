@@ -75,6 +75,7 @@ seen all of them it says "Next". The words, in the order of the page, are:
 | "Use the whole screen. It can look like a page of this device." | Draw anything on the whole screen, also the top bar. It can imitate a screen of the T-Deck |
 | "See your contacts: names, when last heard, hops." | Read your contact list. It does not get your contacts' keys, only the first 6 bytes of each public key as an id |
 | "See the names of your channels." | Read the names of your channels. It does not get their secrets |
+| "Play sounds. Volume is in Settings." | Play short tones on the loudspeaker while it is open. You set how loud, or turn them off ([below](#set-how-loud-apps-are)) |
 
 Reading messages, offering messages and seeing where you are come first, always. Then comes what is new since you last allowed it, then the rest.
 
@@ -101,9 +102,6 @@ The second page has three warnings:
 2. "A full-screen app can imitate device screens."
 3. "Never type a passphrase or PIN into an app."
 
-An app that may keep running after you leave it adds a line in amber right under the heading, before
-these: "It keeps running with the screen off, until you close it."
-
 Below them: "Hold the trackball for 2 seconds to close it." and a note that the choice lasts until you
 stop it in App details. Cancel leaves without opening the app. Allow opens it.
 
@@ -128,6 +126,17 @@ gets the last position and how old it is. An app cannot switch the GPS on. If yo
 know where you are, do not allow it this, or turn the GPS off. The page does not warn about
 what an app can keep: an app with this permission can also save the places it has seen, in its own
 data on the card.
+
+### Set how loud apps are
+
+Open Settings, Sound, "App volume", and choose Off, Low, Medium or High. It is Low until you change it.
+When you choose a new level you hear a short tone at that level; Off is silent. "No sample" and "Not
+enough memory now." mean that the tone could not be played; the level is set all the same. The level is
+for all apps, and stays after a restart. A factory reset sets it back to Low.
+
+An app is not told how loud it is. A good app shows on the screen whatever it plays. The sound ends when
+the app is closed, but not when the screen goes dark. If "App volume" is grey and says "Sound is not
+available now.", restart the T-Deck.
 
 ### Close an app
 
@@ -223,7 +232,7 @@ Whatever you allow, an app cannot:
 - press Send for you, or change the text after you see it: while the page is up it gets no input
   and cannot draw;
 - read your private key, your PIN, your WiFi settings, or a channel's secret;
-- change the node's settings, or use the radio, Bluetooth or WiFi;
+- change the node's settings or the volume, or use the radio, Bluetooth or WiFi;
 - read files on the card outside its own folder, or the saved data of another app (an app with the
   same id counts as the same app);
 - keep running after you close it, or run in the background. One app runs at a time;
@@ -256,6 +265,7 @@ Limits on what this means:
 | "Could not save" and "App not opened." | Your choice could not be saved. Try again |
 | "Last changes not saved" | The app ended before its data reached the card. Some of its latest changes are lost |
 | "Data damaged" and "An older copy may be in use." | The app's data file was damaged. The app went on with an older copy |
+| "No sample" and "Not enough memory now." | The tone for a new volume could not be played. The level is set |
 | "It took too long to answer." | The app did not answer in 5 seconds and was stopped |
 | "It ran out of memory." | The app used all its memory and was stopped |
 | "This device needed the screen." | The T-Deck closed the app. Open it again |

@@ -2744,7 +2744,8 @@ impl Ui {
                 v.push((id, st));
             }
         }
-        self.legacy = v.is_empty();
+        // The volume of apps does not come from the node's own settings, and says nothing of them.
+        self.legacy = v.iter().all(|(id, _)| *id == SettingId::AppVolume);
         if self.legacy {
             if let (Some(lim), Some(st)) = (node.settings_limits(), self.status.as_ref()) {
                 v = legacy_states(st, lim);

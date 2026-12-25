@@ -420,6 +420,9 @@ mod normal {
                         #[cfg(feature = "lua-apps")]
                         node.port.apps.poll();
                         ui.tick(node, now_ms());
+                        // The bridge does not say that the volume of apps was saved.
+                        #[cfg(feature = "lua-apps")]
+                        let polling = polling || super::super::app_volume::has_result();
                         // Reads the update view (and so runs the controller's timeout).
                         if polling {
                             sync_or_tick(ui, node, &UI_BRIDGE, now_ms());

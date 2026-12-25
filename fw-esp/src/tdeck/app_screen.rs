@@ -22,6 +22,12 @@
 //! the app and has all input but the hold of the trackball. Before each input it is asked again
 //! whether the app has to be closed, so nothing can be confirmed for an app that is over. When the app
 //! is closed the page goes, and nothing is sent that the user has not confirmed.
+//!
+//! # Sound
+//!
+//! What an app plays goes to [`super::sound`] right after its call was served, unless the app has to be
+//! closed by then. A dark screen changes nothing about it. Whoever takes the screen from an app silences
+//! it first ([`quiet`]).
 
 extern crate alloc;
 
@@ -53,6 +59,7 @@ use super::app_times::{self, What};
 use super::apps::{self, Closed, OpenErr, OpenRequest, Request, Session, Why};
 use super::backlight::Backlight;
 use super::input::{INPUT, waits_since_ms};
+use super::sound;
 use super::st7789::St7789;
 use super::ui_task::{Node, now_ms, sync_or_tick, update_poll};
 use crate::chip::shared_spi::{STRIP_PIXELS, Window};
@@ -127,6 +134,7 @@ async fn run(
     };
     info!("apps: \"{label}\" opened");
     node.port.apps.began(app.run);
+    sound::new_session();
     #[cfg(feature = "lua-bench")]
     app_times::reset();
     ui.app_started_with(&name, fullscreen, now_ms());
@@ -140,10 +148,12 @@ async fn run(
     };
     let why;
     (strips, why) = screen(&mut app, lcd, ui, node, strips, backlight, light).await;
-    // Before anything waits: the last changes are saved, no call is answered any more, and nothing can
-    // be confirmed for the app.
+    // Before anything waits: the app does nothing more, the last changes are saved, no call is answered
+    // any more, what it still wanted to play is dropped, and nothing can be confirmed for it.
+    app.session.stop();
     node.port.apps.ended();
     ui.prompt_drop();
+    quiet().await;
     let closed = app.session.close(why).await;
     #[cfg(feature = "lua-bench")]
     super::app_bench::note(&closed, from_card);
@@ -155,6 +165,13 @@ async fn run(
         warn!("apps: one app at a time; the request is dropped");
     }
     (strips, Turned::Closed)
+}
+
+/// Ends what the app plays, within about 50 ms.
+async fn quiet() {
+    // Without silence it goes on all the same. After a lost buffer the answer is `false` for good, though
+    // nothing plays; else the tone has its own end, and nothing of the app is in the driver.
+    let _ = sound::silence().await;
 }
 
 /// The app's name on the firmware's pages. In an image that cannot transmit it says that too, so that
@@ -381,7 +398,7 @@ async fn screen(
         if let Some(request) = pages.open.then(apps::take_request).flatten() {
             strips = present(app, pages, &mut view, lcd, strips, &request).await;
         } else {
-            serve(app, pages, node, &mut call);
+            serve(app, pages, ui, node, &mut call);
         }
         ask_user(name, pages, &mut view, ui, node);
         if (pages.ui.grabs_input() || apps::paused())
@@ -548,7 +565,7 @@ async fn present(
 }
 
 /// Goes on with the call that is open, or takes the next one.
-fn serve(app: &mut Session, pages: &mut Pages, node: &mut Node, open: &mut Option<Call>) {
+fn serve(app: &mut Session, pages: &mut Pages, ui: &Ui, node: &mut Node, open: &mut Option<Call>) {
     let WithUpdate { node, port } = node;
     // After a factory reset nobody answers; the app is closed in the next turn.
     let Some(run) = port.apps.running() else {
@@ -580,6 +597,10 @@ fn serve(app: &mut Session, pages: &mut Pages, node: &mut Node, open: &mut Optio
         apps::pause(true);
         pages.ui.let_go();
         pages.draft = Some(draft);
+    }
+    // It may have to be closed only since this turn began.
+    if let Some(c) = run.take_sound(must_close(app, ui).is_some()) {
+        sound::command(c);
     }
     if let Some(reply) = reply
         && let Some(call) = open.take()
