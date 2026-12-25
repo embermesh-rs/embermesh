@@ -771,11 +771,8 @@ fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
         ..CliCaps::repeater()
     };
     // The panel and the buzzer: without them `get buzzer` is `??: buzzer`.
-    let panel = spec.display.as_ref().map(|d| pure::cli_caps::PanelFacts {
-        buzzer: d.buzzer.is_some(),
-        manual_light: d.manual_light,
-    });
-    let mut caps = pure::cli_caps::with_display(caps, panel);
+    let mut caps =
+        pure::cli_caps::with_display(caps, spec.display.as_ref().map(|d| d.buzzer.is_some()));
     // Only the UI task turns the screen on.
     caps.screen_wake &= cfg!(feature = "display");
     caps

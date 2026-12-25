@@ -44,9 +44,9 @@ pub const EV_MSG_LIGHT_ON: MeshEvent = MeshEvent::role(16);
 pub const EV_MSG_LIGHT_OFF: MeshEvent = MeshEvent::role(17);
 /// Stop the find-me alert (any press on the device).
 pub const EV_FIND_STOP: MeshEvent = MeshEvent::role(18);
-/// Turn the screen on for an incoming message (a TFT board; persisted as `wake`).
+/// Let an incoming message turn the screen on, or redraw an e-paper (persisted as `wake`).
 pub const EV_MSG_WAKE_ON: MeshEvent = MeshEvent::role(19);
-/// Leave the screen dark for an incoming message.
+/// Leave a dark screen as it is for an incoming message.
 pub const EV_MSG_WAKE_OFF: MeshEvent = MeshEvent::role(20);
 
 /// How long a time source tag stays shown after the sync (ZephCore

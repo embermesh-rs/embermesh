@@ -3,9 +3,10 @@
 //! On a TFT the light is the screen: anything that wakes the UI (boot, a button, a message)
 //! lights it, and it goes dark a timeout after the last activity. A bistable (e-paper) board
 //! keeps its picture, so its light is manual: only the touch pad (the "light key") turns it on, an
-//! incoming message lights it only if the user enabled "light on message", and boot never does. On
-//! a TFT the user can stop messages from lighting it (`screen.wake`, "Msg wake"). In
-//! both modes the light, once on, stays on for the timeout after any activity.
+//! incoming message lights it only if the user enabled "light on message", and boot never does.
+//! On both the user can stop messages from lighting it (`screen.wake`, "Msg wake"), which
+//! overrides "light on message". In both modes the light, once on, stays on for the timeout after
+//! any activity.
 //!
 //! Times are milliseconds on a wrapping `u32` clock.
 
@@ -18,7 +19,7 @@ pub enum Cause {
     Key,
     /// An incoming message.
     Message {
-        /// The user's `wake_on_msg`. A manual light ignores it (it has "light on message").
+        /// The user's `wake_on_msg`. Off keeps any dark light off.
         wake: bool,
     },
 }
@@ -66,13 +67,7 @@ impl Light {
         match cause {
             Cause::Key => true,
             Cause::Button => !self.manual,
-            Cause::Message { wake } => {
-                if self.manual {
-                    self.msg_light
-                } else {
-                    wake
-                }
-            }
+            Cause::Message { wake } => wake && (!self.manual || self.msg_light),
         }
     }
 
@@ -155,12 +150,21 @@ mod tests {
     }
 
     #[test]
-    fn a_manual_light_ignores_the_wake_setting() {
-        for wake in [false, true] {
-            let cause = Cause::Message { wake };
-            assert!(!Light::boot(true, false, 0, 0).lights(cause), "{wake}");
-            assert!(Light::boot(true, true, 0, 0).lights(cause), "{wake}");
+    fn with_wake_off_a_message_never_lights_a_manual_light() {
+        for msg_light in [false, true] {
+            let mut l = Light::boot(true, msg_light, 0, 0);
+            assert!(!l.event(QUIET_MSG, 1_000, T), "{msg_light}");
+            assert!(!l.lit());
         }
+    }
+
+    #[test]
+    fn with_wake_off_a_message_still_keeps_a_lit_manual_light_on() {
+        let mut l = Light::boot(true, false, 0, 0);
+        assert!(l.event(Cause::Key, 0, T));
+        assert!(!l.event(QUIET_MSG, 5_000, T), "already lit");
+        assert!(!l.tick(T), "extended");
+        assert!(l.tick(5_000 + T));
     }
 
     #[test]

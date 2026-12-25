@@ -3,7 +3,7 @@
 //! Layout and wording follow ZephCore's mono UI (`helpers/ui-button/ui_pages.c`): a top bar (node
 //! name left, clock and battery percent right), a row of page dots, a separator line, then the
 //! page's rows centred in what is left. Companion pages: Messages, Recent, Radio, Traffic,
-//! Bluetooth, Advert, GPS, Buzzer, LEDs, Msg wake (TFT only), Sensors, Offgrid, DFU, Shutdown
+//! Bluetooth, Advert, GPS, Buzzer, LEDs, Msg wake, Sensors, Offgrid, DFU, Shutdown
 //! (ZephCore's list without the WiFi page, with Msg wake added); every other role: Status, Radio, Shutdown.
 
 use core::fmt::Write as _;
@@ -52,7 +52,7 @@ pub enum Page {
     Buzzer,
     /// LEDs on or off.
     Leds,
-    /// Whether a message turns the screen on (a TFT build only).
+    /// Whether a message turns the screen on; on e-paper also whether it redraws.
     MsgWake,
     /// Environment sensors (none yet) and the battery.
     Sensors,
@@ -76,7 +76,6 @@ const COMPANION: &[Page] = &[
     Page::Gps,
     Page::Buzzer,
     Page::Leds,
-    #[cfg(not(feature = "epd"))]
     Page::MsgWake,
     Page::Sensors,
     Page::Offgrid,
@@ -92,7 +91,6 @@ const COMPANION_QUIET: &[Page] = &[
     Page::Advert,
     Page::Gps,
     Page::Leds,
-    #[cfg(not(feature = "epd"))]
     Page::MsgWake,
     Page::Sensors,
     Page::Offgrid,
@@ -1083,8 +1081,7 @@ mod tests {
         assert_eq!(next(9, 10), 0);
         assert_eq!(prev(0, 10), 9);
         assert_eq!((next(0, 0), prev(0, 0)), (0, 0));
-        // The e-paper build has no Msg wake page.
-        let n = if EPD { 13 } else { 14 };
+        let n = 14;
         assert_eq!(pages(true, true).len(), n);
         assert_eq!(next(n - 1, n), 0);
         assert_eq!(
@@ -2018,17 +2015,16 @@ mod tests {
         let at = |x: Page| p.iter().position(|&q| q == x).unwrap();
         assert_eq!(at(Page::Traffic), at(Page::Radio) + 1);
         assert_eq!(at(Page::Bluetooth), at(Page::Traffic) + 1);
-        // Msg wake, this port's page, follows the LEDs on a TFT.
-        assert_eq!(at(Page::Sensors), at(Page::Leds) + if EPD { 1 } else { 2 });
+        // Msg wake, this port's page, follows the LEDs.
+        assert_eq!(at(Page::Sensors), at(Page::Leds) + 2);
         assert_eq!(at(Page::Offgrid), at(Page::Sensors) + 1);
         assert_eq!(at(Page::Dfu), at(Page::Offgrid) + 1);
         // Servers keep their three pages.
         assert!(!pages(false, true).contains(&Page::Offgrid));
     }
 
-    #[cfg(not(feature = "epd"))]
     #[test]
-    fn msg_wake_page_is_on_tft_companions_only_and_shows_both_states() {
+    fn msg_wake_page_is_on_companions_only_and_shows_both_states() {
         for buzzer in [false, true] {
             let p = pages(true, buzzer);
             let at = |x: Page| p.iter().position(|&q| q == x).unwrap();
@@ -2041,16 +2037,8 @@ mod tests {
             ..live()
         };
         assert!(draw(&on, Page::MsgWake) != draw(&off, Page::MsgWake));
-        // The longest row fits the screen.
-        assert!("Press to Disable".len() <= COLS);
-    }
-
-    #[cfg(feature = "epd")]
-    #[test]
-    fn the_e_paper_has_no_msg_wake_page() {
-        for (companion, buzzer) in [(true, true), (true, false), (false, false)] {
-            assert!(!pages(companion, buzzer).contains(&Page::MsgWake));
-        }
+        // The longest row fits the screen, at double size on the e-paper.
+        assert!("Press to Disable".len() * CELL_W * if EPD { 2 } else { 1 } <= WIDTH);
     }
 
     // Colour: the attribute tiles exist on the TFT build only.

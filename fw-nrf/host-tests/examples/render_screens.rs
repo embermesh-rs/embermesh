@@ -268,10 +268,7 @@ fn screens() -> Vec<(String, Screen)> {
     });
     state("buzzer-silent", Page::Buzzer, &|l| l.buzzer_on = false);
     state("leds-off", Page::Leds, &|l| l.leds_off = true);
-    // The e-paper has no Msg wake page.
-    if !EPD {
-        state("msg-wake-off", Page::MsgWake, &|l| l.msg_wake_off = true);
-    }
+    state("msg-wake-off", Page::MsgWake, &|l| l.msg_wake_off = true);
     state("radio-tx-off", Page::Radio, &|l| l.tx_off = true);
     state("radio-errors", Page::Radio, &|l| l.rx_err = 14);
     state("traffic-errors", Page::Traffic, &|l| l.rx_err = 14);

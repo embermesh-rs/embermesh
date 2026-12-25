@@ -1712,7 +1712,9 @@ differences:
   - **GPS off.** Off and between fixes the receiver gets its standby line (P1.02). ZephCore also
     holds it in reset (P1.05 low) then, because the receiver may ignore standby. EmberMesh leaves
     P1.05 high, so the GPS may keep drawing current while it is off, and in power-off.
-  - **Buzzer.** The T1's melodies and find-me alarm on P0.06. The Buzzer page is there.
+  - **Buzzer.** The T1's melodies and find-me alarm on P0.06. The Buzzer page is there, so the
+    companion UI has 14 pages.
+  - **Msg wake.** As on the T-Echo, with the function button as the light key.
   - **TCXO 1.8 V**, as in ZephCore and MeshCore; Meshtastic uses 3.3 V.
   - **Clock chip and sensors.** The PCF8563 is not read, and no I2C sensors are probed.
 - **LilyGo T-Echo Lite** (nRF52840, SX1262, 192x176 e-paper, optional GPS module): untested on
@@ -1725,6 +1727,9 @@ differences:
   - **One button.** One tap is the next page, two the previous one, three toggle the LEDs, as on
     the Heltec T096. There is no front light: a press only keeps the screen's controller awake for
     10 s, so page turns stay partial refreshes.
+  - **Msg wake.** With `screen.wake` off, a message does not redraw the screen, except in the 10 s
+    after a press. It shows at the next redraw, for example after a button press. There is no
+    light, so "Msg light" has no use here.
   - **GPS.** For the plug-in L76K module. Off and between fixes its supply is cut.
   - **Flash not used.** Contacts and channels are in the chip's own flash.
   - **Power-off** cuts the 3.3 V supply of the radio, the screen and the flash, as MeshCore does,
@@ -1745,8 +1750,16 @@ differences:
   16 partial refreshes have piled up and the buttons have been quiet for 5 s. While the front light is off, the e-paper controller is in deep sleep (as in ZephCore; the picture stays). The first redraw after it is a full refresh (a flash of about 1.5 s) instead of a partial one, because the controller is reset and its base image is not trusted; redraws while the light is on stay partial. The front light is
   manual: touching the pad lights it for 10 s; boot and incoming messages do not. A long press
   (1 s) on the pad toggles "light on incoming message" (off by default, shown as "Msg light:
-  on/off", kept across reboots; while on, `prefs.json` has `zc.msg_lt:1`, which stock ZephCore ignores (it keeps your other settings, and the toggle is off after a downgrade). Messages still redraw the screen either way. Wake from power-off by touching the pad,
-  pressing reset or plugging in USB. No buzzer page. GPS standby is a full power-off.
+  on/off", kept across reboots; while on, `prefs.json` has `zc.msg_lt:1`, which stock ZephCore ignores (it keeps your other settings, and the toggle is off after a downgrade). This toggle does
+  not change the redraw: a message redraws the screen with it on or off.
+
+  The Msg wake page or `set screen.wake off` stops that (the stored `zc.wake` pref, on by
+  default). Then, while the front light is off, a message does not redraw the screen and does not
+  light it, even with "Msg light" on. The screen shows the new unread count at its next redraw, for
+  example after a button press or a touch of the pad. While the light is on, a message redraws the
+  screen and keeps the light on, as before. The buzzer and the LED act as before. The companion UI
+  has 13 pages, with Msg wake and no buzzer page. Wake from power-off by touching the pad, pressing
+  reset or plugging in USB. GPS standby is a full power-off.
 - **Battery readout on USB (T1, T-Echo, ThinkNode M1, T-Echo Lite)**: while USB power is present the screen shows "USB" in place of the battery percentage and voltage, because the battery sense then reads the charger rail. The CLI and the companion protocol report the measured value as before. No board exposes a charge-status pin, so there is no "Charging".
 - **XIAO nRF54L15**: flashed over SWD, no UF2. Uses all 256 KiB of RAM. The bond store is a raw
   area at `0x14A000`; ZephCore's `/lfs/settings` is left alone. Boot after `reboot`, a panic or a
