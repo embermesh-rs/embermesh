@@ -17,12 +17,13 @@ use crate::crypto::{self, BLOCK, Key, Opened, PAYLOAD, file_ad};
 use crate::export::{
     self, CARRY_CAP, CHANNEL_ENTRY_LEN, CONTACT_RECORD_LEN, Export, ExportMeta, Phase, SegPlan,
 };
-use crate::fat::{self, Geom, GeomError};
+use crate::fat::{self, Geom, GeomError, Link};
 use crate::header::{self, HEADER_LEN};
 use crate::keys;
 use crate::manifest::{self, KIND_SEGMENT, MAX_SEGMENTS, Manifest, SegEntry, SnapEntry};
+use crate::meter::{Meter, Metered};
 use crate::record::{LogRecord, RecordKind};
-use crate::walk::Walk;
+use crate::walk::{ChainPos, DirScan, Next, Walk};
 
 const MAX_DIRS: usize = 4;
 const MAX_FILES: usize = 8;
@@ -33,6 +34,18 @@ pub const SEGMENT_SLOTS: u16 = 2047;
 /// The most blocks of the identity folder or of `BACKUPS`: room for 8192 files, twice the most
 /// journal segments a manifest lists. A longer one is damaged or crafted.
 pub(crate) const FOLDER_BLOCKS_MAX: u32 = 512;
+/// The most blocks that one [`SdStore::open`] reads and writes. It is one call, in which nothing else
+/// runs, and the node's watchdog waits 30 s, some of which may be over when it begins: at 0.4 ms for
+/// a block this is 16 s. The largest store that a node makes needs about half of it to be rebuilt
+/// without its manifests, and a tenth with them (see the test
+/// `the_largest_store_opens_with_a_wide_margin`). A card that needs more is crafted, or full of files
+/// that do not belong there.
+const OPEN_BLOCKS: u32 = 40_000;
+/// Unlisted files that an open tries to delete at most. To find and delete one can read the whole
+/// folder twice: the rest goes with the next opens.
+const ORPHANS_REMOVED_MAX: usize = 8;
+/// Unlisted files without a header of this store that an open looks into, to delete the empty ones.
+const ORPHANS_LOOKED_AT: u16 = 64;
 /// Blocks written per [`SdStore::step`] unit (preallocation, snapshot chunks).
 const UNIT: u32 = 8;
 /// Largest snapshot, in bytes.
@@ -693,22 +706,121 @@ impl<D: BlockDevice> Io<D> {
         }
     }
 
-    /// The `.EMB` file ids in the folder.
-    fn list_emb(&self) -> Result<Vec<u32>, SdError> {
-        let mut ids = Vec::new();
-        self.vm
-            .iterate_dir(self.dir, |e| {
-                if !e.attributes.is_directory()
-                    && e.name.extension() == b"EMB"
-                    && let Some(id) = parse_hex8(e.name.base_name())
-                {
-                    ids.push(id);
+    /// The `.EMB` files in the folder, by its entries, in the order of their ids: to open one by its
+    /// name would look through the folder again, which takes minutes with thousands of files. Of
+    /// entries with the same name only the first one, which is the one that the name stands for.
+    fn list_emb(&mut self) -> Result<Vec<EmbEntry>, SdError> {
+        let mut files = Vec::new();
+        // A folder whose creation a power cut has ended has no cluster, which embedded-sdmmc takes
+        // for the root directory.
+        let mut scan = match self.dir_first {
+            0 => DirScan::root(&self.geom, FOLDER_BLOCKS_MAX),
+            first => DirScan::dir(first, FOLDER_BLOCKS_MAX),
+        };
+        loop {
+            let more = self.walk(|w| {
+                loop {
+                    let next = match scan.next(w) {
+                        // A power cut while the folder grew: its last cluster has no end mark yet.
+                        Err(SdError::Fs) if w.link(scan.cluster())? == Link::Free => Next::End,
+                        r => r?,
+                    };
+                    match next {
+                        Next::Entry(e) => {
+                            let name = e.name();
+                            if e.is_file()
+                                && name[8..] == *b"EMB"
+                                && let Some(id) = parse_hex8(&name[..8])
+                            {
+                                files.push(EmbEntry {
+                                    id,
+                                    at: files.len() as u32,
+                                    first: e.cluster(w.geom()),
+                                    size: e.size(),
+                                });
+                            }
+                        }
+                        Next::Pause => return Ok(true),
+                        Next::End => return Ok(false),
+                        // As for `dir_len`: damaged or crafted.
+                        Next::Limit => return Err(SdError::Fs),
+                    }
                 }
-                ControlFlow::Continue(())
-            })
-            .map_err(sd_err)?;
-        Ok(ids)
+            })?;
+            if !more {
+                break;
+            }
+        }
+        crate::small_sort::sort_by_key(&mut files, |f| (f.id, f.at));
+        files.dedup_by_key(|f| f.id);
+        Ok(files)
     }
+
+    /// Hands the blocks of the file `f` from `idx` on to `each`, until that returns `false` or the
+    /// file ends, also where its clusters do.
+    fn read_run(
+        &mut self,
+        f: &EmbEntry,
+        mut idx: u32,
+        each: &mut dyn FnMut(u32, &[u8; BLOCK]) -> bool,
+    ) -> Result<(), SdError> {
+        let mut at = ChainPos::new(f.first);
+        let end = f.size / BLOCK as u32;
+        loop {
+            let done = self.walk(|w| {
+                while idx < end {
+                    match at.seek(w, idx) {
+                        Ok(Some(block)) => {
+                            if !each(idx, &w.read(block)?.contents) {
+                                break;
+                            }
+                            idx += 1;
+                        }
+                        Ok(None) => return Ok(false),
+                        Err(SdError::Fs) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(true)
+            })?;
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Block `idx` of the file `f`, or `None` past its end. `at` is where the last read of it was.
+    fn read_emb(
+        &mut self,
+        f: &EmbEntry,
+        at: &mut ChainPos,
+        idx: u32,
+    ) -> Result<Option<[u8; BLOCK]>, SdError> {
+        if idx >= f.size / BLOCK as u32 {
+            return Ok(None);
+        }
+        loop {
+            let b = self.walk(|w| match at.seek(w, idx)? {
+                Some(block) => w.read(block).map(Some),
+                None => Ok(None),
+            })?;
+            if let Some(b) = b {
+                return Ok(Some(b.contents));
+            }
+        }
+    }
+}
+
+/// An `.EMB` file as its directory entry tells of it.
+#[derive(Clone, Copy)]
+struct EmbEntry {
+    id: u32,
+    /// Its place among the entries.
+    at: u32,
+    /// The first cluster, unchecked; 0 for none.
+    first: u32,
+    /// The size in bytes.
+    size: u32,
 }
 
 /// An open journal segment file.
@@ -736,6 +848,25 @@ impl SegFile {
     }
 }
 
+/// Authenticates chunk `i` of a snapshot, read as `b`.
+fn open_chunk(
+    e: &SnapEntry,
+    key: &Key,
+    i: u32,
+    b: &[u8; BLOCK],
+) -> Result<Zeroizing<[u8; PAYLOAD]>, SdError> {
+    let idx = i + 1;
+    let last = idx == chunks_for(e.len);
+    let ad = file_ad(e.kind, e.file_id, e.generation, idx, last);
+    let Opened::Ok(p) = crypto::open(key, &ad, b) else {
+        return Err(SdError::Corrupt);
+    };
+    if i == 0 && u32::from_le_bytes([p[0], p[1], p[2], p[3]]) != e.len {
+        return Err(SdError::Corrupt);
+    }
+    Ok(p)
+}
+
 /// A snapshot being written by [`SdStore::step`].
 struct Staging {
     kind: u8,
@@ -757,14 +888,10 @@ enum Class {
     /// Holds data that does not authenticate under the key its header names (an altered
     /// header, another folder's file, or damage). Kept: it may be ours under another name.
     Foreign,
-    /// A journal segment whose first slot authenticates, with its leading valid slots.
-    Segment { seg_no: u32, slots: u16 },
-    /// A snapshot whose first chunk authenticates; `len` when every chunk does.
-    Snapshot {
-        kind: u8,
-        generation: u32,
-        len: Option<u32>,
-    },
+    /// A journal segment whose first slot authenticates.
+    Segment { seg_no: u32 },
+    /// A snapshot whose first chunk authenticates. The others were not looked at.
+    Snapshot(SnapEntry),
 }
 
 /// A walk over the journal, newest first ([`SdStore::newest_begin`]).
@@ -820,7 +947,7 @@ impl SnapCursor {
 /// Created by [`SdStore::open`]. Card errors leave it in an unknown state: drop it (or
 /// [`close`](SdStore::close) it), re-probe the card and open again.
 pub struct SdStore<D: BlockDevice, R: CryptoRng> {
-    pub(crate) io: Io<D>,
+    pub(crate) io: Io<Metered<D>>,
     pub(crate) rng: R,
     pub(crate) dek: Key,
     man_key: Key,
@@ -882,6 +1009,31 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     pub fn open_with(
         dev: D,
         root: Zeroizing<[u8; 32]>,
+        rng: R,
+        create: bool,
+        min_counter: &mut dyn FnMut(&[u8; 16]) -> u64,
+        cfg: StoreConfig,
+    ) -> Result<(Self, OpenReport), OpenError> {
+        let meter = Meter::new(OPEN_BLOCKS);
+        let dev = Metered {
+            dev,
+            meter: meter.clone(),
+        };
+        let r = Self::open_metered(dev, root, rng, create, min_counter, cfg);
+        if r.is_err() && meter.is_spent() {
+            // Not a failure of the card: the next try would end here too.
+            return Err(OpenError::Fs);
+        }
+        meter.lift();
+        r
+    }
+
+    /// Everything is read before the first write (but for the FSInfo sector, whose free count every
+    /// open marks as unknown, and what `create` makes): an open that its limit ends has changed
+    /// nothing.
+    fn open_metered(
+        dev: Metered<D>,
+        root: Zeroizing<[u8; 32]>,
         mut rng: R,
         create: bool,
         min_counter: &mut dyn FnMut(&[u8; 16]) -> u64,
@@ -896,7 +1048,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             Err(GeomError::NotFat) => return Err(OpenError::NotFat),
         };
         let alloc_at = fat::invalidate_fsinfo_count(&dev, &geom).map_err(|_| OpenError::Card)?;
-        let vm: Vm<D> = VolumeManager::new_with_limits(dev, FixedTime, 5000);
+        let vm: Vm<Metered<D>> = VolumeManager::new_with_limits(dev, FixedTime, 5000);
         let vol = vm.open_raw_volume(VolumeIdx(0)).map_err(|e| match e {
             embedded_sdmmc::Error::DeviceError(_) => OpenError::Card,
             _ => OpenError::NotFat,
@@ -970,7 +1122,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
 
         // HEADER / HEADER.BAK
         let read_header =
-            |io: &Io<D>, name: &[u8]| -> Result<Option<Zeroizing<Vec<u8>>>, SdError> {
+            |io: &Io<Metered<D>>, name: &[u8]| -> Result<Option<Zeroizing<Vec<u8>>>, SdError> {
                 match io.open(io.dir, name, Mode::ReadOnly) {
                     Ok(raw) => {
                         let r = io.read_all(raw, HEADER_LEN + 1);
@@ -985,18 +1137,19 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         let h1 = read_header(&io, b"HEADER.BAK").map_err(open_err)?;
         let u0 = h0.as_ref().and_then(|h| header::unwrap(&root, h));
         let u1 = h1.as_ref().and_then(|h| header::unwrap(&root, h));
+        // The copy to write again, and from what.
+        let mut repair: Option<(&[u8], &[u8])> = None;
         let unwrapped = match (u0, u1) {
             (Some(u), other) => {
                 if other.is_none() {
                     let good = h0.as_ref().expect("u0 came from h0");
-                    io.write_file(io.dir, b"HEADER.BAK", good)
-                        .map_err(open_err)?;
+                    repair = Some((b"HEADER.BAK", good));
                 }
                 u
             }
             (None, Some(u)) => {
                 let good = h1.as_ref().expect("u1 came from h1");
-                io.write_file(io.dir, b"HEADER", good).map_err(open_err)?;
+                repair = Some((b"HEADER", good));
                 u
             }
             (None, None) => {
@@ -1054,12 +1207,18 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             export_active: false,
             recount: None,
         };
-        store.recover(&mut report).map_err(open_err)?;
+        store.recover(repair, &mut report).map_err(open_err)?;
         report.counter = store.man.counter;
         Ok((store, report))
     }
 
-    fn recover(&mut self, report: &mut OpenReport) -> Result<(), SdError> {
+    /// Finds the store's data, then writes: `repair` (a header file and its content), a rebuilt
+    /// manifest, and the deletion of files that are not needed.
+    fn recover(
+        &mut self,
+        repair: Option<(&[u8], &[u8])>,
+        report: &mut OpenReport,
+    ) -> Result<(), SdError> {
         let mut found = 0u64;
         let mut best: Option<(u8, Manifest)> = None;
         for (i, name) in MAN_NAMES.iter().enumerate() {
@@ -1081,6 +1240,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
                 Err(None) => {}
             }
         }
+        let mut files: Option<Vec<(EmbEntry, Class)>> = None;
         match best {
             Some((i, m)) => {
                 self.active = Some(i);
@@ -1099,7 +1259,9 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
                 // from an old copy with its manifests removed): with a counter on record, hold it
                 // until the user accepts it, as a rollback.
                 let hold = self.min_counter > 0;
-                self.rebuild(found, hold)?;
+                let all = self.classify_all()?;
+                self.rebuild(found, &all)?;
+                files = Some(all);
                 report.rebuilt = true;
                 if hold {
                     self.held = true;
@@ -1113,10 +1275,64 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             self.max_gen[k] = self.max_gen[k].max(s.generation);
         }
         self.open_last_segment(report)?;
-        let (removed, kept) = self.scan_orphans(!self.held)?;
+        let (others, needless) = self.scan_orphans(files)?;
+
+        if let Some((name, good)) = repair {
+            self.io.write_file(self.io.dir, name, good)?;
+        }
+        if report.rebuilt && !self.held {
+            self.commit(self.man.clone())?;
+        }
+        let removed = self.delete_needless(&needless)?;
         report.orphans_removed = removed;
-        report.orphans_kept = kept;
+        report.orphans_kept = others - removed;
         Ok(())
+    }
+
+    /// Deletes files that no manifest lists. One that the card does not let go stays for the next open,
+    /// and so do those after it: a card that takes no writes can still be read, and each try costs two
+    /// searches of the folder. Returns how many are gone.
+    fn delete_needless(&mut self, files: &[EmbEntry]) -> Result<u16, SdError> {
+        let mut removed = 0;
+        for f in files {
+            match self.delete_one(f)? {
+                Some(true) => removed += 1,
+                Some(false) => break,
+                None => {}
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Deletes a file; `Some(false)` when the card failed, or when that would take more than what is
+    /// left of the open's limit. `None`: not this one, whose chain of clusters is longer than that of
+    /// any file of the store.
+    fn delete_one(&mut self, f: &EmbEntry) -> Result<Option<bool>, SdError> {
+        let g = self.io.geom;
+        let max = g.clusters_for(MAX_SNAPSHOT as u64 * 2) as u32;
+        let chain = self
+            .io
+            .vm
+            .device(|d| {
+                d.meter
+                    .allows(g.fat_blocks().min(max))
+                    .then(|| fat::chain(d, &g, f.first, max))
+                    .transpose()
+            })
+            .map_err(|_| SdError::Card)?;
+        let fat_blocks = match chain {
+            Some(Some((_, n))) => n,
+            Some(None) => return Ok(None),
+            None => return Ok(Some(false)),
+        };
+        // Its entry is searched for twice, and each FAT block is read, and written to both copies.
+        let cost = 2 * FOLDER_BLOCKS_MAX + 16 + 3 * fat_blocks;
+        if !self.io.vm.device(|d| d.meter.allows(cost)) {
+            return Ok(Some(false));
+        }
+        self.io
+            .delete_if_writable(self.io.dir, &emb_name(f.id))
+            .map(Some)
     }
 
     /// Opens the last listed segment and finds its append point: the first slot at or after
@@ -1199,93 +1415,117 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     }
 
     /// Looks at an unlisted file. Block 0 is plaintext and only names the key to try; nothing
-    /// in it counts unless the first data block authenticates under that key.
-    fn classify(&mut self, file_id: u32) -> Result<Class, SdError> {
-        let raw = match self
-            .io
-            .open(self.io.dir, &emb_name(file_id), Mode::ReadOnly)
-        {
-            Ok(r) => r,
-            Err(SdError::Fs) => return Ok(Class::Unused),
-            Err(e) => return Err(e),
-        };
-        let r = self.classify_raw(raw, file_id);
-        self.io.close(raw)?;
-        r
+    /// in it counts unless the first data block authenticates under that key. A file without a header
+    /// of this store is [`Class::Unused`] only if `look` allows the read that tells; if not, it is
+    /// [`Class::Foreign`], as is one whose clusters end before its data.
+    /// Only the first data block is read.
+    fn classify(&mut self, f: &EmbEntry, look: bool, looks: &mut u16) -> Result<Class, SdError> {
+        match self.classify_data(f, look, looks) {
+            Err(SdError::Fs) => Ok(Class::Foreign),
+            r => r,
+        }
     }
 
-    fn classify_raw(&self, raw: RawFile, file_id: u32) -> Result<Class, SdError> {
-        // Never written: no first data block, or an empty one.
-        let first_block = self.io.read_block(raw, 1)?;
-        let other = if first_block.is_none_or(|b| b[..crypto::NONCE].iter().all(|&x| x == 0)) {
+    fn classify_data(
+        &mut self,
+        f: &EmbEntry,
+        look: bool,
+        looks: &mut u16,
+    ) -> Result<Class, SdError> {
+        let mut at = ChainPos::new(f.first);
+        let empty =
+            |b: Option<[u8; BLOCK]>| b.is_none_or(|b| b[..crypto::NONCE].iter().all(|&x| x == 0));
+        let header = self.io.read_emb(f, &mut at, 0)?.filter(|h| {
+            &h[..4] == FILE_MAGIC
+                && h[4] == FILE_VERSION
+                && h[6..10] == f.id.to_le_bytes()
+                && matches!(h[5], KIND_SEGMENT | 2 | 3)
+        });
+        let Some(h) = header else {
+            // Never written: no first data block, or an empty one.
+            if f.size < 2 * BLOCK as u32 {
+                return Ok(Class::Unused);
+            }
+            if !look {
+                return Ok(Class::Foreign);
+            }
+            *looks += 1;
+            return Ok(if empty(self.io.read_emb(f, &mut at, 1)?) {
+                Class::Unused
+            } else {
+                Class::Foreign
+            });
+        };
+        let kind = h[5];
+        let generation = u32::from_le_bytes([h[10], h[11], h[12], h[13]]);
+        let Some(b) = self.io.read_emb(f, &mut at, 1)? else {
+            return Ok(Class::Unused);
+        };
+        let other = if empty(Some(b)) {
             Class::Unused
         } else {
             Class::Foreign
         };
-        let Some(h) = self.io.read_block(raw, 0)? else {
+        let key = keys::file_key(&self.dek, f.id, generation);
+        if kind == KIND_SEGMENT {
+            let ad = file_ad(kind, f.id, generation, 1, false);
+            return Ok(match crypto::open(&key, &ad, &b) {
+                Opened::Ok(_) => Class::Segment { seg_no: generation },
+                _ => other,
+            });
+        }
+        let open = |last| crypto::open(&key, &file_ad(kind, f.id, generation, 1, last), &b);
+        let ((Opened::Ok(first), _) | (_, Opened::Ok(first))) = (open(false), open(true)) else {
             return Ok(other);
         };
-        let kind = h[5];
-        let fid = u32::from_le_bytes([h[6], h[7], h[8], h[9]]);
-        let generation = u32::from_le_bytes([h[10], h[11], h[12], h[13]]);
-        if &h[..4] != FILE_MAGIC || h[4] != FILE_VERSION || fid != file_id {
-            return Ok(other);
+        let len = u32::from_le_bytes([first[0], first[1], first[2], first[3]]);
+        Ok(Class::Snapshot(SnapEntry {
+            kind,
+            file_id: f.id,
+            generation,
+            len,
+        }))
+    }
+
+    /// Every `.EMB` file of the folder with its class, in the order of their ids.
+    fn classify_all(&mut self) -> Result<Vec<(EmbEntry, Class)>, SdError> {
+        let files = self.io.list_emb()?;
+        let mut all = Vec::with_capacity(files.len());
+        let mut looks = 0;
+        for f in files {
+            let look = looks < ORPHANS_LOOKED_AT;
+            all.push((f, self.classify(&f, look, &mut looks)?));
         }
-        let Some(b) = first_block else {
-            return Ok(other);
-        };
-        let key = keys::file_key(&self.dek, fid, generation);
-        match kind {
-            KIND_SEGMENT => {
-                let mut slots = 0u16;
-                while slots < SEGMENT_SLOTS {
-                    let idx = u32::from(slots) + 1;
-                    let Some(b) = self.io.read_block(raw, idx)? else {
-                        break;
-                    };
-                    if !matches!(
-                        crypto::open(&key, &file_ad(kind, fid, generation, idx, false), &b),
-                        Opened::Ok(_)
-                    ) {
-                        break;
-                    }
-                    slots += 1;
-                }
-                Ok(if slots == 0 {
-                    other
-                } else {
-                    Class::Segment {
-                        seg_no: generation,
-                        slots,
-                    }
-                })
-            }
-            2 | 3 => {
-                let first = match crypto::open(&key, &file_ad(kind, fid, generation, 1, false), &b)
-                {
-                    Opened::Ok(p) => p,
-                    _ => match crypto::open(&key, &file_ad(kind, fid, generation, 1, true), &b) {
-                        Opened::Ok(p) => p,
-                        _ => return Ok(other),
-                    },
-                };
-                let len = u32::from_le_bytes([first[0], first[1], first[2], first[3]]);
-                let entry = SnapEntry {
-                    kind,
-                    file_id: fid,
-                    generation,
-                    len,
-                };
-                let complete =
-                    len as usize <= MAX_SNAPSHOT && self.verify_snapshot(raw, &entry).is_ok();
-                Ok(Class::Snapshot {
-                    kind,
-                    generation,
-                    len: complete.then_some(len),
-                })
-            }
-            _ => Ok(other),
+        Ok(all)
+    }
+
+    /// Whether every chunk of the snapshot `e` in `f` authenticates.
+    fn is_complete(&mut self, f: &EmbEntry, e: &SnapEntry) -> Result<bool, SdError> {
+        if e.len as usize > MAX_SNAPSHOT {
+            return Ok(false);
         }
+        let key = keys::file_key(&self.dek, e.file_id, e.generation);
+        let mut left = chunks_for(e.len);
+        self.io.read_run(f, 1, &mut |idx, b| {
+            let ok = open_chunk(e, &key, idx - 1, b).is_ok();
+            left -= u32::from(ok);
+            ok && left > 0
+        })?;
+        Ok(left == 0)
+    }
+
+    /// The slots in use of the segment in `f`, whose first one is.
+    fn used_slots(&mut self, f: &EmbEntry, seg_no: u32) -> Result<u16, SdError> {
+        let key = keys::file_key(&self.dek, f.id, seg_no);
+        let mut slots = 1;
+        let most = self.cfg.segment_slots;
+        self.io.read_run(f, 2, &mut |idx, b| {
+            let ad = file_ad(KIND_SEGMENT, f.id, seg_no, idx, false);
+            let used = slots < most && matches!(crypto::open(&key, &ad, b), Opened::Ok(_));
+            slots += u16::from(used);
+            used
+        })?;
+        Ok(slots)
     }
 
     /// Reads and authenticates chunk `i` of a snapshot.
@@ -1296,63 +1536,34 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         key: &Key,
         i: u32,
     ) -> Result<Zeroizing<[u8; PAYLOAD]>, SdError> {
-        let n = chunks_for(e.len);
-        let idx = i + 1;
-        let b = self.io.read_block(raw, idx)?.ok_or(SdError::Corrupt)?;
-        let Opened::Ok(p) = crypto::open(
-            key,
-            &file_ad(e.kind, e.file_id, e.generation, idx, idx == n),
-            &b,
-        ) else {
-            return Err(SdError::Corrupt);
-        };
-        if i == 0 && u32::from_le_bytes([p[0], p[1], p[2], p[3]]) != e.len {
-            return Err(SdError::Corrupt);
-        }
-        Ok(p)
+        let b = self.io.read_block(raw, i + 1)?.ok_or(SdError::Corrupt)?;
+        open_chunk(e, key, i, &b)
     }
 
-    fn verify_snapshot(&self, raw: RawFile, e: &SnapEntry) -> Result<(), SdError> {
-        let key = keys::file_key(&self.dek, e.file_id, e.generation);
-        for i in 0..chunks_for(e.len) {
-            self.snap_chunk(raw, e, &key, i)?;
-        }
-        Ok(())
-    }
-
-    /// Both manifests failed: list the segments whose first slot authenticates (in seg_no
-    /// order) and the newest fully authentic snapshot of each kind, and commit that (with
-    /// `hold`, only keep it in memory: [`accept_rollback`](Self::accept_rollback) commits it).
-    fn rebuild(&mut self, found: u64, hold: bool) -> Result<(), SdError> {
+    /// Both manifests failed: puts the segments among `files` whose first slot authenticates (in
+    /// seg_no order) and the newest fully authentic snapshot of each kind into the manifest. The
+    /// caller commits it, or holds it: [`accept_rollback`](Self::accept_rollback) commits it then.
+    ///
+    /// A new segment is only begun when the one before it is full, so just the last one is read slot by
+    /// slot. If another one lacks records at its end, the card is damaged, and the reader says so.
+    fn rebuild(&mut self, found: u64, files: &[(EmbEntry, Class)]) -> Result<(), SdError> {
         let mut segs: Vec<SegEntry> = Vec::new();
-        let mut snaps: Vec<SnapEntry> = Vec::new();
-        for id in self.io.list_emb()? {
-            match self.classify(id)? {
-                Class::Segment { seg_no, slots } => segs.push(SegEntry {
-                    seg_no,
-                    file_id: id,
-                    committed: slots.min(self.cfg.segment_slots),
-                    // Counted again by `recount_step`.
-                    msgs: None,
-                }),
-                Class::Snapshot {
-                    kind,
-                    generation,
-                    len: Some(len),
-                } => {
-                    let e = SnapEntry {
-                        kind,
-                        file_id: id,
-                        generation,
-                        len,
-                    };
-                    match snaps.iter_mut().find(|s| s.kind == kind) {
-                        Some(s) if s.generation < generation => *s = e,
-                        Some(_) => {}
-                        None => snaps.push(e),
-                    }
+        let mut found_snaps: Vec<(SnapEntry, usize)> = Vec::new();
+        for (i, (f, class)) in files.iter().enumerate() {
+            match class {
+                Class::Segment { seg_no } => {
+                    let slots = (f.size / BLOCK as u32).saturating_sub(1);
+                    segs.push(SegEntry {
+                        seg_no: *seg_no,
+                        file_id: f.id,
+                        // At most `u16::MAX`, as the number of slots is.
+                        committed: slots.min(u32::from(self.cfg.segment_slots)) as u16,
+                        // Counted again by `recount_step`.
+                        msgs: None,
+                    });
                 }
-                _ => {}
+                Class::Snapshot(e) => found_snaps.push((*e, i)),
+                Class::Unused | Class::Foreign => {}
             }
         }
         crate::small_sort::sort_by_key(&mut segs, |s| (s.seg_no, s.file_id));
@@ -1360,66 +1571,88 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         if segs.len() > MAX_SEGMENTS {
             segs.drain(..segs.len() - MAX_SEGMENTS);
         }
-        self.man.counter = found;
-        let m = Manifest {
+        if let Some(last) = segs.last_mut()
+            && let Ok(i) = files.binary_search_by_key(&last.file_id, |(f, _)| f.id)
+        {
+            last.committed = self.used_slots(&files[i].0, last.seg_no)?;
+        }
+        crate::small_sort::sort_by_key(&mut found_snaps, |(e, _)| core::cmp::Reverse(e.generation));
+        let mut snaps: Vec<SnapEntry> = Vec::new();
+        for (e, i) in found_snaps {
+            if snaps.iter().all(|s| s.kind != e.kind) && self.is_complete(&files[i].0, &e)? {
+                snaps.push(e);
+            }
+        }
+        self.man = Manifest {
             counter: found,
             segs,
             snaps,
             // The backup time was in the lost manifests.
             last_backup: None,
         };
-        if hold {
-            self.man = m;
-            return Ok(());
-        }
-        self.commit(m)
+        Ok(())
     }
 
-    /// Handles files no manifest lists. With `delete`, removes the ones never written past
-    /// their header and the authentic ones the manifest supersedes (older segments, older
-    /// snapshot generations). Authentic newer ones, and ones holding data that does not
-    /// authenticate, are kept; so is one the card does not let go, for the next open: a card that
-    /// takes no writes can still be read.
-    fn scan_orphans(&mut self, delete: bool) -> Result<(u16, u16), SdError> {
-        let mut removed = 0u16;
-        let mut kept = 0u16;
-        let listed: Vec<u32> = self
+    /// Looks at the files no manifest lists: `files` if they were looked at already. Returns how many
+    /// there are, and the first [`ORPHANS_REMOVED_MAX`] that can go: ones never written past their
+    /// header, and authentic ones the manifest supersedes (older segments, older snapshot
+    /// generations). Authentic newer ones, and ones holding data that does not authenticate, are
+    /// kept. With a held manifest none can go.
+    fn scan_orphans(
+        &mut self,
+        files: Option<Vec<(EmbEntry, Class)>>,
+    ) -> Result<(u16, Vec<EmbEntry>), SdError> {
+        let mut listed: Vec<u32> = self
             .man
             .segs
             .iter()
             .map(|s| s.file_id)
             .chain(self.man.snaps.iter().map(|s| s.file_id))
             .collect();
-        for id in self.io.list_emb()? {
-            if listed.contains(&id) {
+        crate::small_sort::sort_by_key(&mut listed, |&id| id);
+        let mut others = 0u16;
+        let mut needless = Vec::new();
+        let mut looks = 0;
+        let files: Vec<(EmbEntry, Option<Class>)> = match files {
+            Some(f) => f.into_iter().map(|(f, c)| (f, Some(c))).collect(),
+            None => {
+                let f = self.io.list_emb()?;
+                f.into_iter().map(|f| (f, None)).collect()
+            }
+        };
+        for (f, class) in files {
+            if listed.binary_search(&f.id).is_ok() {
                 continue;
             }
-            let superseded = match self.classify(id)? {
+            others = others.saturating_add(1);
+            let more = !self.held && needless.len() < ORPHANS_REMOVED_MAX;
+            let class = match class {
+                Some(c) => c,
+                None => {
+                    let look = more && looks < ORPHANS_LOOKED_AT;
+                    self.classify(&f, look, &mut looks)?
+                }
+            };
+            let superseded = match class {
                 Class::Unused => true,
                 Class::Foreign => false,
-                Class::Segment { seg_no, .. } => {
+                Class::Segment { seg_no } => {
                     self.max_seg_no = self.max_seg_no.max(seg_no);
                     self.man.segs.first().is_some_and(|f| seg_no < f.seg_no)
                 }
-                Class::Snapshot {
-                    kind, generation, ..
-                } => {
-                    let k = usize::from(kind - 2);
-                    self.max_gen[k] = self.max_gen[k].max(generation);
+                Class::Snapshot(e) => {
+                    let k = usize::from(e.kind - 2);
+                    self.max_gen[k] = self.max_gen[k].max(e.generation);
                     self.man
-                        .snap(kind)
-                        .is_some_and(|e| generation < e.generation)
+                        .snap(e.kind)
+                        .is_some_and(|l| e.generation < l.generation)
                 }
             };
-            let gone =
-                delete && superseded && self.io.delete_if_writable(self.io.dir, &emb_name(id))?;
-            if gone {
-                removed = removed.saturating_add(1);
-            } else {
-                kept = kept.saturating_add(1);
+            if more && superseded {
+                needless.push(f);
             }
         }
-        Ok((removed, kept))
+        Ok((others, needless))
     }
 
     /// Writes `m` (with the next counter) to the manifest file not holding the current one.
@@ -1774,7 +2007,18 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             return Ok(self.man.counter);
         }
         self.held = false;
-        self.scan_orphans(true)?;
+        // Under the limit of an open, for the same reason. What it stops is left for the next one.
+        let meter = self.io.vm.device(|d| d.meter.clone());
+        meter.limit(OPEN_BLOCKS);
+        let r = match self.scan_orphans(None) {
+            Ok((_, needless)) => self.delete_needless(&needless).map(|_| ()),
+            Err(e) => Err(e),
+        };
+        let spent = meter.is_spent();
+        meter.lift();
+        if !spent {
+            r?;
+        }
         let mut m = self.man.clone();
         self.sync_last(&mut m);
         self.commit(m)?;
@@ -1882,7 +2126,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     /// The card's own error: a card that is still busy with a write is not one that is gone.
     pub fn probe(&self) -> Result<(), D::Error> {
         self.io.vm.device(|d| {
-            d.read(
+            d.dev.read(
                 &mut [embedded_sdmmc::Block::new()],
                 embedded_sdmmc::BlockIdx(0),
             )
@@ -2863,6 +3107,6 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         keep(self.io.vm.close_dir(self.io.root).map_err(sd_err));
         keep(self.io.vm.close_volume(self.io.vol).map_err(sd_err));
         let (dev, _) = self.io.vm.free();
-        (dev, r)
+        (dev.dev, r)
     }
 }

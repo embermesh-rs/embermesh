@@ -383,10 +383,16 @@ impl<'a, D: BlockDevice> Walk<'a, D> {
             return Ok(None);
         }
         self.links_left -= 1;
+        self.link(cluster).map(Some)
+    }
+
+    /// The link of `cluster`, whatever is left of the step's budget: for one that was just followed,
+    /// whose FAT block is still here.
+    pub(crate) fn link(&mut self, cluster: u32) -> Result<Link, SdError> {
         let (blk, at) = self.locate(cluster).ok_or(SdError::Fs)?;
         let g = self.g;
         let v = g.get(self.load_fat(blk)?, at);
-        Ok(Some(g.link(v)))
+        Ok(g.link(v))
     }
 
     /// Takes up to `want` free clusters from the next FAT block that has any, linked into a chain

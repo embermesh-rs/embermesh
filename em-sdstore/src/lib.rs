@@ -50,6 +50,7 @@ mod fat;
 mod header;
 mod keys;
 mod manifest;
+mod meter;
 mod passphrase;
 mod record;
 pub mod sdspi;

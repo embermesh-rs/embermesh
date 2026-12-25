@@ -400,7 +400,19 @@ pub(crate) fn chain_len<D: BlockDevice>(
     first: u32,
     max: u32,
 ) -> Result<Option<u32>, D::Error> {
+    Ok(chain(dev, g, first, max)?.map(|(clusters, _)| clusters))
+}
+
+/// [`chain_len`], and how often the chain goes on in another FAT block: what
+/// [`free_chain`] reads and writes.
+pub(crate) fn chain<D: BlockDevice>(
+    dev: &D,
+    g: &Geom,
+    first: u32,
+    max: u32,
+) -> Result<Option<(u32, u32)>, D::Error> {
     let mut n = 0u32;
+    let mut fat_blocks = 0u32;
     let mut c = first;
     // The FAT block last read: a chain mostly stays within one.
     let mut cur: Option<(u32, Block)> = None;
@@ -413,13 +425,16 @@ pub(crate) fn chain_len<D: BlockDevice>(
         };
         let b = match cur.take() {
             Some((have, b)) if have == blk => b,
-            _ => read(dev, g.fat_start + blk)?,
+            _ => {
+                fat_blocks += 1;
+                read(dev, g.fat_start + blk)?
+            }
         };
         n += 1;
         c = g.get(&b, at);
         cur = Some((blk, b));
     }
-    Ok(Some(n))
+    Ok(Some((n, fat_blocks)))
 }
 
 /// Frees the cluster chain that starts at `first` (see [`flush_fat`] for the FAT copies) and
