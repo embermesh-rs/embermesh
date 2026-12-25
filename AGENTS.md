@@ -96,7 +96,7 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   There is no OTAFIX build for the Lite: never install the T-Echo's on it. Leave P0.18 (reset) alone.
   Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
   `cargo xtask list --json`): `released`, `untested` or `unreleased`. The RAK3112 (the
-  module on the RAK3312 core), the T-Deck, the three Heltec WiFi LoRa 32 boards, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag, the ThinkNode M3 and M1, the T-Echo Lite, the B&Q Station G2 and the LilyGo T-Beam Supreme are `untested`: they are released and the web flasher offers them (not yet the Heltec V3, V4 and V4-R8, the Station G2 or the T-Beam Supreme: it lacks their ESP32-S3 board checks, so use `cargo xtask` for those until then; the same goes for the T-Beam 1W, which is `released`),
+  module on the RAK3312 core), the three Heltec WiFi LoRa 32 boards, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag, the ThinkNode M3 and M1, the T-Echo Lite, the B&Q Station G2 and the LilyGo T-Beam Supreme are `untested`: they are released and the web flasher offers them (not yet the Heltec V3, V4 and V4-R8, the Station G2 or the T-Beam Supreme: it lacks their ESP32-S3 board checks, so use `cargo xtask` for those until then; the same goes for the T-Beam 1W, which is `released`),
   but the release notes and the flasher mark them "Untested" (not tested on hardware, or not soaked
   yet; expect bugs), to attract testers. The AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
@@ -412,7 +412,7 @@ A mistake here can brick a board or flash someone else's.
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112, LilyGo T-Deck, Heltec V3, V4 and V4-R8, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3 and M1, LilyGo T-Echo Lite, B&Q Station G2 and LilyGo T-Beam Supreme images are released, marked Untested (`Board::status`). Only
+- RAK3112, Heltec V3, V4 and V4-R8, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3 and M1, LilyGo T-Echo Lite, B&Q Station G2 and LilyGo T-Beam Supreme images are released, marked Untested (`Board::status`). Only
   the AB Labs LR2021 carrier is unreleased: do not publish its images. The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
   feature `ui-stress`) never goes on a node the user uses. The T1000-E's `bringup_t1000e` image is
   dev only and never shipped. The T1000-E bootloader may not read its button (it expects the

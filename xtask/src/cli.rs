@@ -56,7 +56,7 @@ roles:  companion repeater room-server repeater-uplink room-server-uplink repeat
 build writes fw-nrf/out/<bin>.{elf,bin,uf2} (nRF52840) or <bin>.{elf,hex} (nRF54L15), and
 fw-esp/out/<bin>.{elf,bin} and <bin>-merged.bin (ESP32-S3; needs the Espressif toolchain, see
 docs/building.md). The xiao54lr images are for development and test, not released; the rak3112,
-lilygo-tdeck, heltec-v3, heltec-v4, heltec-v4r8, seeed-sensecap-solar, heltec-t114,
+heltec-v3, heltec-v4, heltec-v4r8, seeed-sensecap-solar, heltec-t114,
 seeed-wio-tracker-l1, rak-wismesh-tag, station-g2, lilygo-tbeam-supreme, elecrow-thinknode-m3,
 elecrow-thinknode-m1 and lilygo-techo-lite images are released, marked untested.
 ESP32-S3 companion, repeater, room-server, their -uplink images and observer builds also write fw-esp/out/<bin>.ota,

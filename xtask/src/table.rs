@@ -128,7 +128,7 @@ pub enum Board {
     /// board identity as the RAK3401's, so a bootloader cannot tell the two apart.
     Rak4631,
     /// LilyGo T-Deck (ESP32-S3, SX1262, ST7789 display, keyboard and trackball; 16 MB flash).
-    /// Released, marked untested (the companion only, with the display).
+    /// Released (the companion only, with the display).
     LilygoTdeck,
     /// Heltec Mesh Node T096 (nRF52840, SX1262 behind a KCT8103L PA/LNA). Released, as the T1.
     HeltecT096,
@@ -269,9 +269,9 @@ impl Board {
             | Board::HeltecT096
             | Board::Rak4631
             | Board::SeeedT1000e
-            | Board::LilygoTbeam1w => BoardStatus::Released,
+            | Board::LilygoTbeam1w
+            | Board::LilygoTdeck => BoardStatus::Released,
             Board::Rak3112
-            | Board::LilygoTdeck
             | Board::HeltecV3
             | Board::HeltecV4
             | Board::HeltecV4R8
@@ -2809,7 +2809,7 @@ pub const IMAGES: [Image; 172] = [
         ESP_BASE,
         TBEAM_SUPREME_OBSERVER_TARGET,
     ),
-    // The T-Deck: the companion only, with the display; released, marked untested.
+    // The T-Deck: the companion only, with the display; released.
     img(
         LilygoTdeck,
         Companion,
@@ -3721,10 +3721,10 @@ mod tests {
         }
     }
 
-    /// The T-Deck has one image, the companion with the display UI: built by `build all`, released
-    /// (marked untested), and the only image with `tdeck-ui`.
+    /// The T-Deck has one image, the companion with the display UI: built by `build all`, released,
+    /// and the only image with `tdeck-ui`.
     #[test]
-    fn the_tdeck_companion_is_released_as_untested() {
+    fn the_tdeck_companion_is_released() {
         let rows: Vec<_> = IMAGES
             .iter()
             .filter(|i| i.board == Board::LilygoTdeck && i.shipped)
@@ -3750,6 +3750,7 @@ mod tests {
         for i in IMAGES.iter().filter(|i| i.board != Board::LilygoTdeck) {
             assert!(!i.features.contains(&Feature::TdeckUi), "{}", i.bin);
         }
+        assert_eq!(Board::LilygoTdeck.status(), BoardStatus::Released);
         assert_eq!(Board::parse("tdeck"), Some(Board::LilygoTdeck));
         assert_eq!(Board::LilygoTdeck.sd_fwid(), None);
     }

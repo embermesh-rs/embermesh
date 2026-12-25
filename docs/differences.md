@@ -848,7 +848,7 @@ Worth knowing, the same as in ZephCore:
 
 ## T-Deck on-device UI
 
-The LilyGo T-Deck companion has its own chat screens (an untested image: released, marked Untested). ZephCore
+The LilyGo T-Deck companion has its own chat screens. ZephCore
 and upstream MeshCore have no such UI for this board in their companion firmware, so these follow
 from it:
 
@@ -2204,7 +2204,7 @@ you move a node.
 
 | Feature | Status |
 |---|---|
-| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 and LilyGo T-Beam 1W (released) and the RAK3112, T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, B&Q Station G2 and LilyGo T-Beam Supreme (untested) have images |
+| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3, LilyGo T-Beam 1W and LilyGo T-Deck (released) and the RAK3112, Heltec WiFi LoRa 32 V3, V4 and V4-R8, B&Q Station G2 and LilyGo T-Beam Supreme (untested) have images |
 | ESP32-S3: battery reading | Only on the Heltec V3, V4 and V4-R8, the T-Deck, the T-Beam 1W and the T-Beam Supreme. Not on the XIAO ESP32-S3 (no divider), the RAK3112 or the Station G2 |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |

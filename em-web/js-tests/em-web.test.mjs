@@ -161,9 +161,10 @@ test("boards: the twenty-five boards with their windows and backup files", () =>
   assert.equal(s3.chip, "ESP32-S3");
   assert.equal(s3.backupFiles.find((f) => f.name === "full.bin").space, "esp-flash");
   assert.equal(list.find((b) => b.name === "xiao-nrf54l15").backupFiles[0].space, "rram");
-  // The LilyGo T-Deck (development and test only): an ESP32-S3 with 16 MB flash and the
+  // The LilyGo T-Deck (released): an ESP32-S3 with 16 MB flash and the
   // RAK3112's data windows (the app descriptor tells the two apart, not the layout).
   const tdeck = list.find((b) => b.name === "lilygo-tdeck");
+  assert.equal(tdeck.status, "released");
   assert.equal(tdeck.alias, "tdeck");
   assert.equal(tdeck.chip, "ESP32-S3");
   assert.equal(tdeck.flashSize, 16 * 1024 * 1024);

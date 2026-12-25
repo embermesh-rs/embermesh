@@ -719,7 +719,7 @@ coex-spike-tls-min = ["coex-spike", "tls-min"]
 # coex-spike: no OTA hotspot (access point and DHCP server). `start ota` on the companion opens
 # the upload page on the WiFi station's address instead, as on the observer.
 coex-spike-sta-ota = ["coex-spike"]
-# The LilyGo T-Deck companion (`lilygo_tdeck_companion`, development and test only): SPI2 shared
+# The LilyGo T-Deck companion (`lilygo_tdeck_companion`, released): SPI2 shared
 # between the radio and the ST7789 display (the radio has priority), the display with a boot-time
 # test picture and redraw timings, the keyboard and trackball, and the microSD card store (an
 # encrypted message journal, contact and channel snapshots and age backups: `tdeck::sd_task`,

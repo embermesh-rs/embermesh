@@ -23,7 +23,7 @@ EmberMesh without a cable, see [ota.md](ota.md).
 | Seeed XIAO nRF54L15 | nRF54L15 | SWD with the tools in `fw-nrf/tools/` | [nRF54L15](#xiao-nrf54l15-swd) |
 | Seeed XIAO ESP32-S3 + Wio-SX1262 | ESP32-S3 | `cargo xtask flash` over USB (`espflash`) | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | RAK3112 (the ESP32-S3 module on the RAK3312 core) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
-| LilyGo T-Deck | ESP32-S3 | `cargo xtask flash` over USB, or the signed `.ota` from the device's Firmware update app. Released, marked Untested | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
+| LilyGo T-Deck | ESP32-S3 | `cargo xtask flash` over USB, or the signed `.ota` from the device's Firmware update app. Released | [ESP32-S3](#esp32-s3-xiao-esp32-s3-and-rak3112) |
 | Heltec WiFi LoRa 32 V3 | ESP32-S3 | `cargo xtask flash` over USB with `--serial` and `--port` (its USB port is a CP2102 bridge). Released, marked Untested | [Heltec V3](#heltec-wifi-lora-32-v3-heltec-v3-cp2102-port) |
 | Heltec WiFi LoRa 32 V4 (V4.2 and V4.3) | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
 | Heltec WiFi LoRa 32 V4-R8 | ESP32-S3 | `cargo xtask flash` over USB. Released, marked Untested | [Heltec V4 and V4-R8](#heltec-wifi-lora-32-v4-and-v4-r8) |
@@ -200,7 +200,7 @@ as the release or the DEV variant (flagged). An ESP32-S3 build is signed or not 
 without it the summary says `DEV, UNSIGNED` and warns that it accepts unsigned updates; with it, it
 says the image is signed with that key, and a stand-in or throwaway key is not for a node in use. The
 summary also reminds you that an ESP32-S3 node running another image needs `cargo xtask backup`
-and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, T-Deck, the Heltec WiFi LoRa 32 boards, SenseCAP Solar Node P1, T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3 and M1, T-Echo Lite) say so, and the LR2021 carrier's, which
+and then `flash --backup <dir>`, which the menu does not do. Images of an untested board (RAK3112, the Heltec WiFi LoRa 32 boards, SenseCAP Solar Node P1, T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3 and M1, T-Echo Lite) say so, and the LR2021 carrier's, which
 are built but not released, say that.
 
 ```
@@ -993,8 +993,8 @@ Nothing needs a debug probe or a bootloader drive.
   `sensor`, `kiss`, the two uplink images, the two bridge images, `observer` and `companion` (BLE,
   with the companion's WiFi as on the XIAO; untested on hardware). Its images are released, marked Untested: not soaked yet, so do not put one on a node you rely on.
 - **LilyGo T-Deck** (`lilygo-tdeck`, alias `tdeck`; 16 MB flash, the RAK3112's partition table)
-  has one image, `companion` (`lilygo_tdeck_companion`), with the on-device UI. It is released,
-  marked Untested. Flash it over USB with `cargo xtask`. A release also publishes a signed
+  has one image, `companion` (`lilygo_tdeck_companion`), with the on-device UI. It is released.
+  Flash it over USB with `cargo xtask`. A release also publishes a signed
   `lilygo_tdeck_companion.ota`, which the device's own Firmware update app installs (web upload, a URL,
   Bluetooth or its live hotspot; see [ota.md](ota.md#lilygo-t-deck)).
 - **Heltec WiFi LoRa 32 V3, V4 and V4-R8** (`heltec-v3`, `heltec-v4`, `heltec-v4r8`; aliases `hv3`,
@@ -1023,7 +1023,7 @@ A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` f
 whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
 room server, their `_uplink` images and the observer (for [OTA updates](ota.md)). The bridge images
 are not in the releases: build them locally. The other ESP32-S3 boards' images are released too,
-all but the LilyGo T-Beam 1W's marked Untested. To flash with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
+all but the LilyGo T-Beam 1W's and the T-Deck's marked Untested. To flash with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land
 in `fw-esp/out/`.
 
 ### What you need

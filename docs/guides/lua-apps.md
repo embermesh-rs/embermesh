@@ -7,7 +7,7 @@ This page has two parts. [Using apps](#using-apps) is for the owner of a T-Deck.
 [Write your first app](#write-your-first-app) is for someone who wants to make one. The full
 description of what an app can call is in [Lua apps on the T-Deck](../develop/lua-apps.md).
 
-The T-Deck image is marked Untested, and apps are new in it. Expect bugs.
+Apps are new on the T-Deck. Expect bugs.
 
 ## Using apps
 
