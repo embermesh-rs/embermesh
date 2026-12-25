@@ -38,6 +38,10 @@
 //! | `bench panic` | panics (a new image that fails its boots rolls back) |
 //! | `bench wrong <n>` | counts `n` wrong web codes from `n` made-up addresses (the window's total limit on a one-host bench) |
 //!
+//! With `ota-bench` or `lua-bench`, `ui strips 1` and `ui strips 2` draw with one or two strip
+//! buffers and log the times of every full frame, and `ui strips off` ends the log
+//! (`super::strips::bench`).
+//!
 //! With `lua-bench` (bench only), `lua ...` lines drive the test apps (`super::app_bench`).
 //!
 //! The passphrase of a backup is shown on the screen only (and logged in the `sd-bench` build).
@@ -174,6 +178,11 @@ impl SdConsole {
             return;
         }
         let line = core::mem::take(&mut self.line);
+        #[cfg(any(feature = "ota-bench", feature = "lua-bench"))]
+        if let Some(arg) = line.strip_prefix(b"ui strips") {
+            self.reply(super::strips::bench::command(arg));
+            return;
+        }
         #[cfg(feature = "ota-bench")]
         if let Some(cmd) = line.strip_prefix(b"ui ") {
             self.ui_command(cmd);
@@ -541,7 +550,7 @@ impl SdConsole {
             self.shot_command(sub);
             return;
         }
-        self.reply(b"ERR ui: key <name>, type <text>, state, shot");
+        self.reply(b"ERR ui: key <name>, type <text>, state, shot, strips");
     }
 }
 

@@ -63,6 +63,9 @@ pub mod sntp_retry;
 // The bus of `axp2101`, with it.
 #[cfg(any(feature = "axp2101", not(target_os = "none")))]
 pub mod soft_i2c;
+// The order of the T-Deck's strips, like `sd_policy`.
+#[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
+pub mod strip_order;
 // The T-Deck's System info (image length, stack high-water mark), only in the T-Deck build and
 // the host tests, like `sd_policy`.
 #[cfg(any(feature = "tdeck-ui", not(target_os = "none")))]
