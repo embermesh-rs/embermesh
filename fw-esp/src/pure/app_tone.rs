@@ -8,7 +8,19 @@
 use em_ui::app::app_api::{NOTES_MAX, Note};
 
 /// Frames per second. A frame is one sample for the left and the same for the right.
-pub const RATE: u32 = 16_000;
+///
+/// The I2S clock of `MCLK_PER_FRAME` times this comes from `I2S_SOURCE_HZ` through a divider of
+/// exactly 40. At 16,000 it would be 39.0625, and on the device the fraction was lost after the first
+/// tone, so that all later ones were too short and too high.
+pub const RATE: u32 = 15_625;
+/// The source of the I2S clock on the ESP32-S3 in esp-hal, Hz.
+const I2S_SOURCE_HZ: u32 = 160_000_000;
+/// The I2S clocks in a frame of two 16-bit samples in esp-hal.
+const MCLK_PER_FRAME: u32 = 256;
+const _: () = assert!(
+    I2S_SOURCE_HZ.is_multiple_of(MCLK_PER_FRAME * RATE),
+    "the I2S clock divider must be a whole number"
+);
 /// The fewest frames in the block.
 pub const BLOCK_MIN: usize = 256;
 /// The most frames in the block.
@@ -21,8 +33,9 @@ pub const MS: core::ops::RangeInclusive<u16> = 10..=2_000;
 pub const TOTAL_MS: u32 = 10_000;
 
 /// The most frames of a tone: the longest note and the half wave that rounding to whole waves can add.
-const FRAMES_MAX: usize =
-    (RATE as usize / 1_000) * *MS.end() as usize + RATE as usize / *HZ.start() as usize / 2 + 1;
+const FRAMES_MAX: usize = (RATE as usize * *MS.end() as usize).div_ceil(1_000)
+    + RATE as usize / *HZ.start() as usize / 2
+    + 1;
 /// The most reads of the block in one tone.
 pub const CHAIN_MAX: usize = FRAMES_MAX.div_ceil(BLOCK_MIN);
 
@@ -137,7 +150,7 @@ impl Tone {
             }
         }
         let (block, waves, _) = best?;
-        let want = (RATE / 1_000).checked_mul(u32::from(note.ms))?;
+        let want = rounded(RATE.checked_mul(u32::from(note.ms))?, 1_000)?;
         let all_waves = rounded(want.checked_mul(waves)?, block)?.max(1);
         let frames = rounded(all_waves.checked_mul(block)?, waves)?;
         Some(Self {
@@ -170,7 +183,7 @@ impl Tone {
     pub fn samples(&self, level: Level) -> impl Iterator<Item = i16> + use<> {
         let (block, waves) = (self.block, self.waves);
         (0..block).map(move |i| {
-            // `i * waves` is below 512 * 129, and the remainder below 512: no overflow.
+            // `i * waves` is below 512 * 132, and the remainder below 512: no overflow.
             let phase = ((i * waves) % block) * 0x1_0000 / block;
             let at_peak = i32::from(sine(phase as u16)) * i32::from(level.peak());
             (at_peak / i32::from(i16::MAX)) as i16
@@ -310,7 +323,7 @@ mod tests {
                 let frames: usize = chain.iter().sum();
                 assert_eq!(frames, t.frames as usize);
                 let half = f64::from(RATE) / f64::from(hz) / 2.0;
-                let off = (frames as f64 - f64::from(ms) * 16.0).abs();
+                let off = (frames as f64 - f64::from(ms) * f64::from(RATE) / 1_000.0).abs();
                 // The pitch may be off by up to 0.5 %, and the frames are whole.
                 assert!(off <= half * 1.005 + 1.0, "{hz} Hz {ms} ms: {frames}");
                 assert!(!chain.is_empty() && chain.len() <= CHAIN_MAX, "{hz} {ms}");
@@ -323,14 +336,14 @@ mod tests {
 
     #[test]
     fn known_lengths() {
-        // 100 Hz has 160 frames in a wave.
+        // 100 Hz has 156.25 frames in a wave, and a frame takes 64 us.
         let t = tone(100, 10);
-        assert_eq!(t.chain().collect::<Vec<_>>(), [160]);
-        assert_eq!(t.micros(), 10_000);
+        assert_eq!(t.chain().collect::<Vec<_>>(), [156]);
+        assert_eq!(t.micros(), 9_984);
         let t = tone(1_000, 2_000);
-        assert_eq!((t.block(), t.frames, t.micros()), (256, 32_000, 2_000_000));
-        assert_eq!(t.chain().count(), 125);
-        assert_eq!(CHAIN_MAX, 126);
+        assert_eq!((t.block(), t.frames, t.micros()), (375, 31_250, 2_000_000));
+        assert_eq!(t.chain().count(), 84);
+        assert_eq!(CHAIN_MAX, 123);
         // The longest there is: the last whole wave may end after the 2000 ms.
         let most = HZ.map(|hz| tone(hz, 2_000).chain().count()).max();
         assert!(most.is_some_and(|n| n <= CHAIN_MAX));
@@ -357,7 +370,9 @@ mod tests {
     fn the_levels_differ_and_off_is_silent() {
         let peak = |l| tone(1_000, 100).samples(l).map(|s| s.unsigned_abs()).max();
         for l in LEVELS {
-            assert_eq!(peak(l), Some(l.peak().unsigned_abs()));
+            // No sample need fall on the very top of a wave.
+            let (is, top) = (peak(l).expect("not empty"), l.peak().unsigned_abs());
+            assert!(is <= top && is >= top - top / 100, "{l:?}: {is}");
             assert_eq!(Level::from_number(l as u8), Some(l));
         }
         assert!(LEVELS.windows(2).all(|w| w[0].peak() < w[1].peak()));
