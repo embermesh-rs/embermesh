@@ -82,6 +82,23 @@ fn blocks_per_cluster_zero_and_a_volume_past_the_card_are_refused() {
 }
 
 #[test]
+fn a_partition_that_starts_past_the_card_is_no_fat_and_no_card_error() {
+    let base = store_card().image();
+    for start in [base.num_blocks, base.num_blocks + 1, u32::MAX] {
+        let mut img = base.clone();
+        patch(&mut img, 0, 446 + 8, &start.to_le_bytes());
+        let card = Card::new(img);
+        assert_eq!(
+            open(&card, 1, 2, false, 0, 16).err(),
+            Some(OpenError::NotFat),
+            "{start}"
+        );
+        assert_eq!(card.faults.reads.get(), 1, "only the partition table");
+        assert_eq!(card.faults.writes.get(), 0);
+    }
+}
+
+#[test]
 fn more_clusters_than_fat32_can_number_are_refused() {
     // A sparse "card" of almost 2 TB with a boot sector for 297 M one-block clusters.
     let mut img = fat32_image(40);

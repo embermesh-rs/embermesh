@@ -217,6 +217,10 @@ pub(crate) fn read_geom<D: BlockDevice>(dev: &D) -> Result<Geom, GeomError<D::Er
         return Err(GeomError::NotFat);
     }
     let start = le32(&mbr, 446 + 8);
+    // Not an error of the card, as which a read past its end would count.
+    if start >= card_blocks {
+        return Err(GeomError::NotFat);
+    }
     let bpb = read(dev, start).map_err(GeomError::Device)?;
     let bytes_per_sector = le16(&bpb, 11);
     let spc = u32::from(bpb[13]);
