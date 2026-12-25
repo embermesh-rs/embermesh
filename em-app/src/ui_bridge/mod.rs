@@ -2101,6 +2101,10 @@ mod tests {
         name: &'static [u8],
         /// Contacts snapshots handed to `ui_overflow_restore`.
         restored: Vec<Vec<u8>>,
+        /// How often the overflow was turned off.
+        held: u32,
+        /// The contacts that there is memory for.
+        overflow_room: usize,
         /// The overflow setting.
         overflow_on: bool,
         /// The role takes settings from the screen.
@@ -2141,6 +2145,8 @@ mod tests {
                 copies: 0,
                 name: b"Node",
                 restored: Vec::new(),
+                held: 0,
+                overflow_room: usize::MAX,
                 overflow_on: false,
                 settings_on: false,
                 setting_reply: UiSettingReply::Saved,
@@ -2232,10 +2238,14 @@ mod tests {
         fn sd_root_key(&self) -> zeroize::Zeroizing<[u8; 32]> {
             zeroize::Zeroizing::new([0x5D; 32])
         }
-        fn ui_overflow_restore(&mut self, records: &[u8]) -> usize {
+        fn ui_overflow_hold(&mut self) {
+            self.held += 1;
+        }
+        fn ui_overflow_restore(&mut self, records: &[u8]) -> Option<usize> {
             self.restored.push(records.to_vec());
             self.table_gen += 1;
-            records.len() / embermesh::ui_tap::CONTACT_RECORD_SIZE
+            let n = records.len() / embermesh::ui_tap::CONTACT_RECORD_SIZE;
+            (n <= self.overflow_room).then_some(n)
         }
         fn ui_overflow_active(&self) -> bool {
             !self.restored.is_empty() && self.overflow_on
@@ -4550,6 +4560,66 @@ mod tests {
             t.t = at + SNAPSHOT_MIN_INTERVAL_MS;
             t.x();
             assert!(s.take_snapshot().is_some());
+        }
+
+        #[test]
+        fn no_snapshot_replaces_contacts_that_were_not_taken_over() {
+            let mut t = T::new();
+            let s = ready(&t);
+            let one = embermesh::ui_tap::CONTACT_RECORD_SIZE;
+            let card = |n: usize| zeroize::Zeroizing::new(vec![0u8; n * one]);
+            s.restore_contacts(card(3));
+            s.request_snapshot();
+            t.x();
+            assert!(s.take_snapshot().is_some());
+
+            // One made while the card was away lacks what only the next card has.
+            s.request_snapshot();
+            t.x();
+            s.restore_contacts(card(4));
+            assert!(s.take_snapshot().is_none());
+            t.x();
+            assert!(s.take_snapshot().is_some(), "made again with its contacts");
+
+            // No memory for all contacts of the card, in the role or before.
+            let long = |t: &mut T| {
+                s.request_snapshot();
+                for _ in 0..3 {
+                    t.role.table_gen += 1;
+                    t.t += SNAPSHOT_MIN_INTERVAL_MS;
+                    t.x();
+                    assert!(s.take_snapshot().is_none());
+                }
+            };
+            t.role.overflow_room = 4;
+            s.restore_contacts(card(5));
+            long(&mut t);
+            s.restore_contacts(card(4));
+            t.x();
+            assert!(s.take_snapshot().is_some(), "all of them again");
+            s.contacts_not_restored();
+            long(&mut t);
+        }
+
+        #[test]
+        fn without_the_cards_contacts_the_overflow_is_off_until_the_next_opening() {
+            let mut t = T::new();
+            let s = ready(&t);
+            s.contacts_not_restored();
+            s.request_snapshot();
+            t.x();
+            assert_eq!(t.role.held, 1);
+            assert!(!s.contacts_whole() && s.take_snapshot().is_none());
+            t.x();
+            assert_eq!(t.role.held, 1);
+            // The next opening has memory, or the role has them all.
+            s.restore_contacts(zeroize::Zeroizing::new(Vec::new()));
+            t.x();
+            assert!(s.contacts_whole() && s.take_snapshot().is_some());
+            s.contacts_held();
+            t.x();
+            assert_eq!(t.role.held, 1);
+            assert!(s.contacts_whole() && s.take_snapshot().is_some());
         }
 
         /// Journal records of an earlier boot, oldest first.

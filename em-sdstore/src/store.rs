@@ -804,6 +804,11 @@ impl SnapCursor {
         self.e.map_or(0, |e| e.len as usize)
     }
 
+    /// The snapshot's generation: each one that is written to a card gets a higher one.
+    pub fn generation(&self) -> Option<u32> {
+        self.e.map(|e| e.generation)
+    }
+
     /// Whether the snapshot is empty (or there is none).
     pub fn is_empty(&self) -> bool {
         self.len() == 0

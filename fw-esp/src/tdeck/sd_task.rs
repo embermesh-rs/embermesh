@@ -511,6 +511,9 @@ fn fatal(e: SdError) -> bool {
 struct Task {
     rng: SdRng,
     root: Option<Zeroizing<[u8; 32]>>,
+    /// The last contacts snapshot of a card (by its id and the snapshot's generation) that was made of
+    /// the role's contacts, or that the role has taken: it holds all of them.
+    contacts: Option<([u8; 16], u32)>,
     status: StorageStatus,
     /// Records taken from the bridge, not yet on the card.
     pending: heapless::Vec<LogRecord, 8>,
@@ -571,6 +574,7 @@ async fn sd_task() {
     let mut t = Task {
         rng,
         root: None,
+        contacts: None,
         status: StorageStatus::default(),
         pending: heapless::Vec::new(),
         waiting_since: None,
@@ -861,10 +865,18 @@ impl Task {
         let mut cur = store.snapshot_begin(SnapKind::Contacts);
         // Reserved once for the whole snapshot: no reallocation leaves copies behind.
         let mut contacts: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+        // Another card, or too little memory, may cost the role some of them: `refresh` sets it again.
+        let held = self.contacts.take();
         if contacts.try_reserve_exact(cur.len()).is_err() {
             // Without the card's list the bridge must not produce snapshots (they would replace
             // the card's full list with the internal table): it is not handed anything.
-            warn!("sd: no memory for the contacts snapshot; contacts stay as they are");
+            if held.is_some() && held == cur.generation().map(|g| (rep.card_id, g)) {
+                SD.contacts_held();
+                info!("sd: no memory for the contacts snapshot, and no need: they are all here");
+            } else {
+                SD.contacts_not_restored();
+                warn!("sd: no memory for the contacts snapshot; contacts stay as they are");
+            }
         } else {
             loop {
                 let t = Instant::now();
@@ -975,6 +987,10 @@ impl Task {
             StorageState::Ready | StorageState::NotWritable
         ) {
             self.status.state = self.open_state();
+        }
+        if SD.contacts_whole() {
+            let snap = store.snapshot_begin(SnapKind::Contacts);
+            self.contacts = snap.generation().map(|g| (self.card_id, g));
         }
         if self.counted {
             let u = store.usage()?;

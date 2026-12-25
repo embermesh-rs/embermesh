@@ -67,6 +67,38 @@ fn prefix(key: &[u8; 32]) -> u32 {
     u32::from_le_bytes([key[0], key[1], key[2], key[3]])
 }
 
+/// Sorts the numbers of records by `order` (a heapsort: equal ones in any order). Small on purpose:
+/// the standard library's sort costs about 3.5 KiB of flash for each order. The steps grow with
+/// `n * log n` in any case, also for a card's 20,000 records.
+#[inline(never)]
+fn sort_index(index: &mut [u32], order: &dyn Fn(u32, u32) -> core::cmp::Ordering) {
+    // The first half of the steps makes the heap, the others take its largest one out.
+    let n = index.len();
+    for step in (0..n + n / 2).rev() {
+        let (mut at, end) = if step >= n {
+            (step - n, n)
+        } else {
+            index.swap(0, step);
+            (0, step)
+        };
+        // Down with it, until no child is larger.
+        loop {
+            let mut child = 2 * at + 1;
+            if child >= end {
+                break;
+            }
+            if child + 1 < end && order(index[child], index[child + 1]).is_lt() {
+                child += 1;
+            }
+            if order(index[at], index[child]).is_ge() {
+                break;
+            }
+            index.swap(at, child);
+            at = child;
+        }
+    }
+}
+
 /// The records, allocated on first use.
 struct Store {
     cap: usize,
@@ -74,6 +106,9 @@ struct Store {
     keys: Vec<u32>,
     recs: Vec<ContactRec>,
     lost: u32,
+    /// The records that the heap has room for.
+    #[cfg(test)]
+    heap: usize,
 }
 
 impl Store {
@@ -83,6 +118,8 @@ impl Store {
             keys: Vec::new(),
             recs: Vec::new(),
             lost: 0,
+            #[cfg(test)]
+            heap: usize::MAX,
         }
     }
 
@@ -120,7 +157,16 @@ impl Store {
         } else {
             GROW
         };
-        self.recs.try_reserve_exact(step).is_ok() && self.keys.try_reserve_exact(step).is_ok()
+        self.reserve(step)
+    }
+
+    /// Room for `n` more entries in both arrays; false when the heap refused it.
+    fn reserve(&mut self, n: usize) -> bool {
+        #[cfg(test)]
+        if self.recs.len() + n > self.heap {
+            return false;
+        }
+        self.recs.try_reserve_exact(n).is_ok() && self.keys.try_reserve_exact(n).is_ok()
     }
 
     /// Index of the least recently heard record.
@@ -172,33 +218,70 @@ impl Store {
         before - self.recs.len()
     }
 
-    /// See [`Overflow::restore`].
-    fn restore(&mut self, bytes: &[u8], in_table: impl Fn(&[u8; 32]) -> bool) -> usize {
-        let (records, _partial) = bytes.as_chunks::<CONTACT_RECORD_SIZE>();
-        // Room for the whole snapshot (up to twice the cap) at once; without that much memory,
-        // the arrays grow in steps below.
-        let want = records
-            .len()
-            .min(self.cap.saturating_mul(2))
-            .saturating_sub(self.recs.len());
-        if self.recs.try_reserve_exact(want).is_ok() {
-            let _ = self.keys.try_reserve_exact(want);
+    /// The held record of `key`, by `index`: the numbers of the records in the order of their keys.
+    /// Without one it is searched for.
+    fn held(&self, index: Option<&[u32]>, key: &[u8; 32]) -> Option<usize> {
+        match index {
+            Some(ix) => ix
+                .binary_search_by(|&i| key_of(&self.recs[i as usize]).cmp(key))
+                .ok()
+                .map(|at| ix[at] as usize),
+            None => self.pos(key),
         }
-        for r in records {
+    }
+
+    /// See [`Overflow::restore`].
+    fn restore(&mut self, bytes: &[u8], in_table: impl Fn(&[u8; 32]) -> bool) -> Option<usize> {
+        let (records, _partial) = bytes.as_chunks::<CONTACT_RECORD_SIZE>();
+        let usable = |r: &ContactRec| {
             let key = key_of(r);
-            if r[rec::KIND] == 0 || key.iter().all(|&b| b == 0) || in_table(key) {
+            r[rec::KIND] != 0 && key.iter().any(|&b| b != 0) && !in_table(key)
+        };
+        // Held already, if the card was away for a moment: most records are then. Records are only
+        // added behind these below, so the numbers stay right.
+        let held = self.recs.len();
+        let mut index: Vec<u32> = Vec::new();
+        let index = index.try_reserve_exact(held).is_ok().then(|| {
+            index.extend(0..held as u32);
+            sort_index(&mut index, &|a, b| {
+                key_of(&self.recs[a as usize]).cmp(key_of(&self.recs[b as usize]))
+            });
+            index
+        });
+        let index = index.as_deref();
+        // Room for the new ones (up to twice the cap) at once; without that much memory, the arrays
+        // grow in steps below.
+        let most = self.cap.saturating_mul(2);
+        let new = records
+            .iter()
+            .filter(|r| usable(r) && self.held(index, key_of(r)).is_none())
+            .count()
+            .min(most.saturating_sub(held));
+        let _ = self.reserve(new);
+        let mut whole = true;
+        for r in records.iter().filter(|r| usable(r)) {
+            let key = key_of(r);
+            if let Some(i) = self.held(index, key) {
+                if u32_at(r, rec::LASTMOD) > u32_at(&self.recs[i], rec::LASTMOD) {
+                    self.recs[i] = *r;
+                }
                 continue;
             }
-            if self.recs.len() >= self.cap.saturating_mul(2) || !self.reserve_one() {
-                // Far past the cap (or no memory): the rest is not looked at.
+            if self.recs.len() >= most {
+                // Far past the cap: the rest is not looked at.
                 self.lost = self.lost.saturating_add(1);
+                break;
+            }
+            if !self.reserve_one() {
+                self.lost = self.lost.saturating_add(1);
+                whole = false;
                 break;
             }
             self.keys.push(prefix(key));
             self.recs.push(*r);
         }
         self.dedup_and_trim();
-        self.recs.len()
+        whole.then_some(self.recs.len())
     }
 
     /// [`dedup_and_trim`](Self::dedup_and_trim) without extra memory: one pass per record
@@ -246,7 +329,7 @@ impl Store {
         let recs = &self.recs;
         let lastmod = |i: u32| u32_at(&recs[i as usize], rec::LASTMOD);
         // By key, the newest first within a key.
-        idx.sort_unstable_by(|&a, &b| {
+        sort_index(&mut idx, &|a, b| {
             key_of(&recs[a as usize])
                 .cmp(key_of(&recs[b as usize]))
                 .then(lastmod(b).cmp(&lastmod(a)))
@@ -264,7 +347,7 @@ impl Store {
         if kept > self.cap {
             // Drop the least recently heard of the kept ones.
             idx.retain(|&i| keep[i as usize]);
-            idx.sort_unstable_by_key(|&i| lastmod(i));
+            sort_index(&mut idx, &|a, b| lastmod(a).cmp(&lastmod(b)));
             for &i in &idx[..kept - self.cap] {
                 keep[i as usize] = false;
             }
@@ -376,17 +459,26 @@ impl Overflow {
         self.store.as_mut().map_or(0, |s| s.remove_where(drop))
     }
 
+    /// Turns the overflow off until the next [`restore`](Self::restore), and keeps the records: there
+    /// is no snapshot meanwhile, so a contact that went into it would not get onto the card.
+    pub fn hold(&mut self) {
+        self.active = false;
+    }
+
     /// Loads the records of a contacts snapshot (concatenated 152-byte records; a trailing
     /// partial record is ignored) and turns the overflow on. Records of `ADV_TYPE_NONE`, with an
     /// all-zero key, or for which `in_table` holds are skipped; of duplicates the most recently
     /// heard one is kept; past the cap the least recently heard ones go. Returns the contacts
-    /// held afterwards.
+    /// held afterwards, or `None` when there was no memory for all of them: those that had room are
+    /// held then, and the overflow is off (see [`hold`](Self::hold)). Contacts that are held already
+    /// take no more memory.
     ///
     /// The snapshot comes from the card: it authenticated, but it is parsed as untrusted bytes
     /// (every bit pattern is a valid record, nothing here can panic on it).
-    pub fn restore(&mut self, bytes: &[u8], in_table: impl Fn(&[u8; 32]) -> bool) -> usize {
-        self.active = true;
-        self.store_mut().restore(bytes, in_table)
+    pub fn restore(&mut self, bytes: &[u8], in_table: impl Fn(&[u8; 32]) -> bool) -> Option<usize> {
+        let held = self.store_mut().restore(bytes, in_table);
+        self.active = held.is_some();
+        held
     }
 }
 
@@ -402,6 +494,22 @@ mod tests {
         r[rec::KIND] = 1;
         r[rec::LASTMOD..rec::LASTMOD + 4].copy_from_slice(&lastmod.to_le_bytes());
         r
+    }
+
+    #[test]
+    fn the_index_sort_orders_any_length() {
+        for n in [0usize, 1, 2, 3, 4, 7, 8, 33, 1000, 20_000] {
+            let value = |i: u32| i.wrapping_mul(2_654_435_761) % 997;
+            let by = |a: u32, b: u32| value(a).cmp(&value(b)).then(b.cmp(&a));
+            let mut v: Vec<u32> = (0..n as u32).collect();
+            let mut want = v.clone();
+            want.sort_unstable_by(|&a, &b| by(a, b));
+            for _ in 0..2 {
+                // The second time it is in order already.
+                sort_index(&mut v, &by);
+                assert_eq!(v, want, "{n}");
+            }
+        }
     }
 
     #[test]
@@ -469,7 +577,7 @@ mod tests {
         bytes.extend_from_slice(&[7; 100]); // trailing partial record
         let table = *key_of(&r(4, 0));
         let mut o = Overflow::new(3);
-        assert_eq!(o.restore(&bytes, |k| *k == table), 3);
+        assert_eq!(o.restore(&bytes, |k| *k == table), Some(3));
         assert!(o.is_active());
         assert_eq!(
             o.get(key_of(&r(1, 0))).map(|x| u32_at(x, rec::LASTMOD)),
@@ -483,7 +591,7 @@ mod tests {
         assert_eq!(o.len(), 2);
         // Empty input activates and holds nothing.
         let mut e = Overflow::new(3);
-        assert_eq!(e.restore(&[], |_| false), 0);
+        assert_eq!(e.restore(&[], |_| false), Some(0));
         assert!(e.is_active());
     }
 
@@ -534,7 +642,7 @@ mod tests {
             .collect();
         let mut st = Store::new(cap);
         let n = st.restore(&bytes, |_| false);
-        assert_eq!(n, cap);
+        assert_eq!(n, Some(cap));
         assert_eq!(
             st.lost, 1,
             "the records past twice the cap are not looked at"
@@ -551,6 +659,75 @@ mod tests {
         g.keys.shrink_to_fit();
         assert!(g.reserve_one());
         assert!(g.recs.capacity() >= g.recs.len() + GROW);
+    }
+
+    fn numbered(ids: core::ops::Range<u32>, lastmod: u32) -> Vec<u8> {
+        ids.flat_map(|i| {
+            let mut x = r(0, lastmod);
+            x[..4].copy_from_slice(&i.to_be_bytes());
+            x
+        })
+        .collect()
+    }
+
+    #[test]
+    fn restoring_what_is_held_takes_no_memory() {
+        let mut st = Store::new(1000);
+        assert_eq!(st.restore(&numbered(0..400, 5), |_| false), Some(400));
+        let room = (st.recs.capacity(), st.keys.capacity());
+        assert_eq!(room, (400, 400), "no more than needed");
+        // The same card again: with no memory to be had, and the newer record of each contact stays.
+        st.heap = 400;
+        for (lastmod, stays) in [(4, 5), (5, 5), (6, 6)] {
+            assert_eq!(st.restore(&numbered(0..400, lastmod), |_| false), Some(400));
+            assert!(st.recs.iter().all(|r| u32_at(r, rec::LASTMOD) == stays));
+            assert_eq!((st.recs.capacity(), st.keys.capacity()), room);
+        }
+        assert_eq!(st.lost, 0);
+        // Some more on it: room for just those.
+        st.heap = 450;
+        assert_eq!(st.restore(&numbered(350..450, 6), |_| false), Some(450));
+        assert_eq!(st.recs.capacity(), 450);
+        for id in [0u32, 349, 350, 399, 400, 449] {
+            let mut x = r(0, 0);
+            x[..4].copy_from_slice(&id.to_be_bytes());
+            assert!(st.get(key_of(&x)).is_some(), "{id}");
+        }
+        // Without memory for the index it is the same.
+        for (i, x) in numbered(0..450, 0).as_chunks().0.iter().enumerate() {
+            let mut index: Vec<u32> = (0..450).collect();
+            index.sort_unstable_by_key(|&i| *key_of(&st.recs[i as usize]));
+            assert_eq!(st.held(Some(&index), key_of(x)), st.held(None, key_of(x)));
+            assert!(st.held(None, key_of(x)).is_some(), "{i}");
+        }
+    }
+
+    #[test]
+    fn a_restore_without_memory_for_all_says_so() {
+        let mut st = Store::new(1000);
+        st.heap = 300;
+        assert_eq!(st.restore(&numbered(0..301, 5), |_| false), None);
+        assert_eq!(st.lost, 1);
+        assert_eq!(st.recs.len(), GROW, "what had room is held");
+        // With memory again, the next one is whole.
+        st.heap = 301;
+        assert_eq!(st.restore(&numbered(0..301, 5), |_| false), Some(301));
+    }
+
+    #[test]
+    fn an_incomplete_restore_turns_the_overflow_off_and_a_whole_one_on() {
+        let mut o = Overflow::new(1000);
+        o.store_mut().heap = 300;
+        assert_eq!(o.restore(&numbered(0..301, 5), |_| false), None);
+        assert!(!o.is_active());
+        assert_eq!(o.len(), GROW, "what had room is kept");
+        // Everything on the card is held: that is whole, however little memory there is.
+        o.store_mut().heap = 0;
+        let held = numbered(0..GROW as u32, 5);
+        assert_eq!(o.restore(&held, |_| false), Some(GROW));
+        assert!(o.is_active());
+        o.hold();
+        assert!(!o.is_active() && o.len() == GROW);
     }
 
     #[test]

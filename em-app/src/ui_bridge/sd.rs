@@ -141,6 +141,9 @@ pub(super) struct SdSmall {
     /// since: `DeleteBackup` has something to delete.
     backup_deletable: bool,
     restore: Option<Zeroizing<Vec<u8>>>,
+    /// The role is to turn the contact overflow off (`UiRole::ui_overflow_hold`).
+    hold_overflow: bool,
+    /// The role holds all contacts of the open store: only then may a snapshot replace them.
     restored: bool,
     snapshot: Option<Snapshot>,
     snap_gen: Option<u32>,
@@ -170,6 +173,7 @@ impl SdSmall {
             pass: None,
             backup_deletable: false,
             restore: None,
+            hold_overflow: false,
             restored: false,
             snapshot: None,
             snap_gen: None,
@@ -545,9 +549,15 @@ impl UiBridge {
                 s.set_journal(on, nonce);
             }
         });
+        if self.with_sd(|d| core::mem::take(&mut d.hold_overflow)) == Some(true) {
+            role.ui_overflow_hold();
+        }
         if let Some(bytes) = restore {
-            role.ui_overflow_restore(&bytes);
-            self.with_sd(|d| d.restored = true);
+            let whole = role.ui_overflow_restore(&bytes).is_some();
+            if !whole {
+                ::log::warn!("sd: no memory for all contacts of the card; no snapshots");
+            }
+            self.with_sd(|d| d.restored = whole);
             // The bytes are freed here, outside the lock.
             drop(bytes);
         }
@@ -927,12 +937,50 @@ impl SdShared {
     /// Hands over the card's contacts snapshot (concatenated 152-byte records; empty when the
     /// card has none). The next mesh exchange gives it to the role, which turns the contact
     /// overflow on and keeps the contacts not in its internal table; snapshots are produced
-    /// from then on. Call it once per opened store; a second call merges again. The records are
-    /// wiped when the role has taken them.
+    /// from then on, if there was memory for all contacts. Call it once per opened store; a second
+    /// call merges again. A snapshot from before it is dropped, and made again: it may lack contacts
+    /// that this card has. The records are wiped when the role has taken them.
     pub fn restore_contacts(&self, records: Zeroizing<Vec<u8>>) {
-        let old = self.0.with_sd(|d| d.restore.replace(records));
-        drop(old);
+        self.hold_snapshots(Some(records));
         self.0.mesh.raise(MeshEvent::TIMER);
+    }
+
+    /// Instead of [`restore_contacts`](Self::restore_contacts), when the card's contacts cannot be
+    /// read into memory: until the next opened store there are no snapshots, and no contact goes from
+    /// the node's table into the overflow, where nothing would save it.
+    pub fn contacts_not_restored(&self) {
+        self.hold_snapshots(None);
+        self.0.with_sd(|d| d.hold_overflow = true);
+        self.0.mesh.raise(MeshEvent::TIMER);
+    }
+
+    /// Instead of [`restore_contacts`](Self::restore_contacts), when the role has all contacts of
+    /// the card's snapshot already (see [`contacts_whole`](Self::contacts_whole)): snapshots go on.
+    pub fn contacts_held(&self) {
+        self.0.with_sd(|d| {
+            d.restored = true;
+            d.snap_requested = true;
+        });
+        self.0.mesh.raise(MeshEvent::TIMER);
+    }
+
+    /// Whether the role has every contact that the open store had, so that the snapshots are made
+    /// from all of them.
+    pub fn contacts_whole(&self) -> bool {
+        self.0.with_sd(|d| d.restored).unwrap_or(false)
+    }
+
+    /// No snapshots until `restore` is with the role.
+    fn hold_snapshots(&self, restore: Option<Zeroizing<Vec<u8>>>) {
+        let old = self.0.with_sd(|d| {
+            d.restored = false;
+            d.hold_overflow = false;
+            let snapshot = d.snapshot.take();
+            d.snap_requested |= snapshot.is_some();
+            (core::mem::replace(&mut d.restore, restore), snapshot)
+        });
+        // Wiped and freed here, outside the lock.
+        drop(old);
     }
 
     /// Asks for a snapshot of the current tables now, outside the 15-minute limit: before a

@@ -1228,12 +1228,18 @@ pub trait UiRole {
     /// Turns the contact overflow on and loads the contacts of `records` (a card contacts
     /// snapshot: concatenated [`CONTACT_RECORD_SIZE`]-byte `contacts3` records; empty for a card
     /// without one) that are not in the internal table. Moves [`ui_tables_gen`](Self::ui_tables_gen).
-    /// Returns the contacts the overflow holds. The default (a role without an overflow) ignores
-    /// it and returns 0.
-    fn ui_overflow_restore(&mut self, records: &[u8]) -> usize {
+    /// Returns the contacts the overflow holds, or `None` when there was no memory for all of
+    /// `records`: a snapshot of the tables would then lack contacts that the card has, and must not
+    /// replace the card's. The default (a role without an overflow) ignores it and returns `Some(0)`.
+    fn ui_overflow_restore(&mut self, records: &[u8]) -> Option<usize> {
         let _ = records;
-        0
+        Some(0)
     }
+
+    /// Turns the overflow off until the next [`ui_overflow_restore`](Self::ui_overflow_restore) and
+    /// keeps what it has: the card's contacts could not be read, so there is no snapshot to save a
+    /// contact that would go into it.
+    fn ui_overflow_hold(&mut self) {}
 
     /// Whether the overflow works now: the setting is on and the card's contacts were loaded.
     fn ui_overflow_active(&self) -> bool {
