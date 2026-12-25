@@ -28,7 +28,7 @@ pub const fn poll_ms(screen_on: bool) -> u64 {
     if screen_on { POLL_ON_MS } else { POLL_OFF_MS }
 }
 
-/// So many polls in a row that ran into the time limit mean that somebody holds the bus.
+/// So many polls in a row that failed on the bus itself mean that somebody holds it.
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 const STUCK_POLLS: u8 = 5;
 
@@ -36,20 +36,22 @@ const STUCK_POLLS: u8 = 5;
 /// time limit, and the thread with it, so while it is the bus is polled every [`POLL_OFF_MS`] and the touch
 /// controller is left out.
 ///
-/// Only polls of the keyboard that ran into the limit count. Any other answer shows that the bus works, also
-/// the missing acknowledgement of a keyboard that is not there: the touch controller may be.
+/// Every error of a poll of the keyboard counts, except a missing acknowledgement: a line that is held does
+/// not always end in the time limit, but may also look like another master that has won the bus. Only an
+/// answer shows that the bus works, or the missing acknowledgement of a keyboard that is not there: the
+/// touch controller may be.
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BusWatch {
-    timeouts: u8,
+    failures: u8,
 }
 
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 impl BusWatch {
-    /// The keyboard was polled, and that ran into the time limit or did not.
-    pub fn polled(&mut self, timed_out: bool) {
-        self.timeouts = if timed_out {
-            self.timeouts.saturating_add(1)
+    /// The keyboard was polled. `failed`: with an error that is not a missing acknowledgement.
+    pub fn polled(&mut self, failed: bool) {
+        self.failures = if failed {
+            self.failures.saturating_add(1)
         } else {
             0
         };
@@ -57,7 +59,7 @@ impl BusWatch {
 
     /// Whether the bus is taken for stuck.
     pub fn is_stuck(self) -> bool {
-        self.timeouts >= STUCK_POLLS
+        self.failures >= STUCK_POLLS
     }
 }
 
@@ -559,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bus_is_stuck_after_some_timeouts_in_a_row_until_it_works() {
+    fn a_bus_is_stuck_after_some_failures_in_a_row_until_it_works() {
         let mut bus = BusWatch::default();
         assert!(!bus.is_stuck());
         for _ in 0..3 {

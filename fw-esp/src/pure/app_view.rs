@@ -376,8 +376,8 @@ impl View {
         self.idle() && !self.stray(true, now_ms)
     }
 
-    /// The user sees the firmware's page, whatever is on it.
-    fn firmware(&self) -> bool {
+    /// The user sees the firmware's page as it is now, whatever is on it.
+    pub fn firmware(&self) -> bool {
         self.shown == Shown::Page && !self.page.pending() && self.lit
     }
 

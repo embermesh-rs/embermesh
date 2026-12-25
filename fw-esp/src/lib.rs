@@ -1075,9 +1075,12 @@ impl MeshHooks for Hooks {
     }
 
     /// The T-Deck: the storage task stops a backup, writes its waiting journal records, commits,
-    /// and writes the last snapshot before the halt (at most `HALT_HOLD_MS`).
+    /// and writes the last snapshot before the halt (at most `HALT_HOLD_MS`). An app that runs is closed,
+    /// and what it has changed is saved in that time.
     #[cfg(feature = "tdeck-ui")]
     fn announce_halt(&mut self, _h: Halt) -> u32 {
+        #[cfg(feature = "lua-apps")]
+        tdeck::app_shelf::halt();
         tdeck::sd_task::prepare_halt()
     }
 

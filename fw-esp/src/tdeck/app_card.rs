@@ -30,7 +30,7 @@ use em_sdstore::apps::{AppCursor, AppReadErr, AppsCursor, AssetCursor};
 use em_ui::app::app_api::ASSET_READ_MAX;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_time::Instant;
+use embassy_time::{Instant, Timer};
 use log::warn;
 
 use super::sd_task::Store;
@@ -38,6 +38,9 @@ use crate::pure::app_jobs::{
     self, Answer, CardErr, CardId, Done, Folder, Jobs, Listed, Loaded, Request, SaveTo,
     SecretBytes, Slots,
 };
+
+/// How often a halt looks for the last save of an app that is being closed, ms.
+const HALT_LOOK_MS: u64 = 5;
 
 /// On the heap, whose first region is the PSRAM, from the first use on. Only tasks use it, never an
 /// interrupt.
@@ -261,8 +264,9 @@ impl Runner {
         super::app_shelf::nudge();
     }
 
-    /// The node halts: ends the write that runs and the saves that wait, until `deadline`. A save cut
-    /// off there leaves what was saved before.
+    /// The node halts: ends the write that runs and the saves that wait, and waits for those of an app that the
+    /// UI task closes meanwhile ([`super::app_shelf::halt`]), until `deadline`. A save cut off there leaves what
+    /// was saved before.
     pub(super) async fn halt(mut self, store: &mut Store, deadline: Instant) {
         // Nobody is left to use what is read.
         if matches!(self.job, Some(Job::Save(..) | Job::Delete(_))) {
@@ -270,10 +274,28 @@ impl Runner {
         } else if self.job.take().is_some() {
             with(|j| j.finish(Err(CardErr::NoCard)));
         }
-        // Of what waits, only the saves stay.
-        drop(with(|j| j.set_working(true)));
-        drop(with(|j| j.set_working(false)));
-        while self.has_work(true) && self.halt_step(store, deadline).await {}
+        loop {
+            // First: when it is so, the last save has been asked for and answered.
+            let saved = super::app_shelf::is_saved();
+            // Of what waits, only the saves stay.
+            drop(with(|j| j.set_working(true)));
+            drop(with(|j| j.set_working(false)));
+            while self.has_work(true) {
+                if !self.halt_step(store, deadline).await {
+                    return;
+                }
+            }
+            if saved {
+                return;
+            }
+            // The UI task has to see what was dropped.
+            super::app_shelf::nudge();
+            if Instant::now() >= deadline {
+                warn!("sd: an app was not closed in time for the halt");
+                return;
+            }
+            Timer::after_millis(HALT_LOOK_MS).await;
+        }
     }
 
     /// Runs one request to its end; whether that worked out in time.

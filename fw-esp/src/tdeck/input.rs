@@ -9,9 +9,14 @@
 //! direction and every [`BALL_EDGES_PER_STEP`] of them make one step. The click (GPIO0) is
 //! debounced for [`CLICK_DEBOUNCE_MS`].
 //!
-//! While an app is open, two keys do what holding the trackball for [`APP_HOLD`] does: Shift+$, and
+//! With Lua apps a press of the trackball has more meanings, by its length and by where the app is: a click,
+//! leaving the app, closing it ([`crate::pure::app_back::Press`]). [`press_task`] follows it, and the UI task
+//! does what comes of it.
+//!
+//! While an app has the screen, two keys do what holding the trackball for two seconds does: Shift+$, and
 //! Alt+Backspace on newer keyboards ([`crate::pure::close_keys`]). Shift+$ then goes neither to the app
-//! nor to the UI. Like the hold, both light a dark screen.
+//! nor to the UI. Like the hold, both light a dark screen. With the app in the background both are
+//! ordinary keys of the UI.
 //!
 //! The touch controller on the same bus is read on the same tick ([`super::touch`]).
 //!
@@ -37,9 +42,9 @@ use log::{debug, error, info, warn};
 
 use super::touch::{self, Touch};
 #[cfg(feature = "lua-apps")]
-use crate::pure::app_events::waits_since;
+use crate::pure::app_back::{Held, Place, Press};
 #[cfg(feature = "lua-apps")]
-use crate::pure::app_gate::State;
+use crate::pure::app_events::waits_since;
 #[cfg(feature = "lua-apps")]
 use crate::pure::close_keys::{CloseKeys, Keyboard};
 #[cfg(feature = "lua-apps")]
@@ -56,10 +61,6 @@ pub const POLL_MS: u64 = crate::pure::tdeck_power::POLL_ON_MS;
 pub const BALL_EDGES_PER_STEP: u32 = 3;
 /// How long the click must stay low to count.
 pub const CLICK_DEBOUNCE_MS: u64 = 8;
-
-/// Holding the trackball for this long closes a running app.
-#[cfg(feature = "lua-apps")]
-const APP_HOLD: embassy_time::Duration = embassy_time::Duration::from_secs(2);
 
 /// The longest a transfer on the bus may take. The longest one there is needs less than 1 ms, but a
 /// keyboard that is asked for more bytes than it has may hold the clock, and this thread with it.
@@ -190,7 +191,11 @@ pub fn start(spawner: Spawner, parts: InputParts) {
             Err(e) => error!("cannot spawn a trackball task: {e:?}"),
         }
     }
-    match click_task(up(click)) {
+    #[cfg(feature = "lua-apps")]
+    let click = press_task(up(click));
+    #[cfg(not(feature = "lua-apps"))]
+    let click = click_task(up(click));
+    match click {
         Ok(t) => spawner.spawn(t),
         Err(e) => error!("cannot spawn the click task: {e:?}"),
     }
@@ -216,34 +221,92 @@ async fn ball_edge_task(mut pin: Input<'static>, dir: usize) -> ! {
 }
 
 /// Watches the click: low for [`CLICK_DEBOUNCE_MS`] is one click; then waits for the release.
+#[cfg(not(feature = "lua-apps"))]
 #[embassy_executor::task]
 async fn click_task(mut pin: Input<'static>) -> ! {
     loop {
         pin.wait_for_falling_edge().await;
         Timer::after_millis(CLICK_DEBOUNCE_MS).await;
         if pin.is_low() {
-            // While the user is asked about a message of an app, a click counts when it ends: holding
-            // the trackball closes the app, and must not press "Send" before that.
-            #[cfg(feature = "lua-apps")]
-            let asked = super::apps::paused();
-            #[cfg(not(feature = "lua-apps"))]
-            let asked = false;
-            if !asked {
-                emit(InputEvent::Click);
-            }
-            // Holding it closes the app that runs, whatever the app does: this task runs above it.
-            #[cfg(feature = "lua-apps")]
-            if embassy_time::with_timeout(APP_HOLD, pin.wait_for_high())
-                .await
-                .is_err()
-            {
-                super::apps::hold();
-            } else if asked && super::apps::paused() {
-                emit(InputEvent::Click);
-            }
+            emit(InputEvent::Click);
             pin.wait_for_high().await;
             Timer::after_millis(CLICK_DEBOUNCE_MS).await;
         }
+    }
+}
+
+/// Watches the trackball's click in an image with apps: low for [`CLICK_DEBOUNCE_MS`] is a press, high for as
+/// long its end. This task runs above an app, whatever that does. It only says what the press means; the
+/// UI task leaves or closes the app between two of its turns.
+#[cfg(feature = "lua-apps")]
+#[embassy_executor::task]
+async fn press_task(mut pin: Input<'static>) -> ! {
+    use super::apps;
+    use super::ui_task::now_ms;
+    loop {
+        pin.wait_for_falling_edge().await;
+        Timer::after_millis(CLICK_DEBOUNCE_MS).await;
+        if pin.is_high() {
+            continue;
+        }
+        let began = apps::sight();
+        let (mut press, click) = Press::begin(began, now_ms());
+        held(click, began.place);
+        let up_ms = loop {
+            if let Some(at) = press.next_ms() {
+                let left = at.wrapping_sub(now_ms());
+                // One that has passed is now.
+                let left = if left > u32::MAX / 2 { 0 } else { left };
+                let wait = embassy_time::Duration::from_millis(left.into());
+                if embassy_time::with_timeout(wait, pin.wait_for_high())
+                    .await
+                    .is_err()
+                {
+                    held(press.held(apps::sight(), now_ms()), began.place);
+                    continue;
+                }
+            } else {
+                pin.wait_for_high().await;
+            }
+            let up = now_ms();
+            // A contact that bounces has not let go: that would leave the app.
+            Timer::after_millis(CLICK_DEBOUNCE_MS).await;
+            if pin.is_high() {
+                break up;
+            }
+        };
+        let what = press.release(apps::sight(), up_ms);
+        // The page about the held trackball goes with this, or the app does.
+        let run = run_of(began.place).filter(|_| what == Some(Held::Leave));
+        apps::ball(|b| b.up(run));
+        apps::nudge();
+        held(what, began.place);
+    }
+}
+
+/// The app that is there, wherever it is.
+#[cfg(feature = "lua-apps")]
+fn run_of(place: Place) -> Option<em_ui::model::AppRun> {
+    match place {
+        Place::None => None,
+        Place::Front { run, .. } | Place::Behind(run) => Some(run),
+    }
+}
+
+/// Passes on what a press means that began with the app in `place`. Leaving goes with the release.
+#[cfg(feature = "lua-apps")]
+fn held(what: Option<Held>, place: Place) {
+    use super::apps;
+    match what {
+        Some(Held::Click) => emit(InputEvent::Click),
+        Some(Held::Notice { leaves }) => {
+            if let Some(run) = run_of(place) {
+                apps::ball(|b| b.notice(run, leaves));
+                apps::nudge();
+            }
+        }
+        Some(Held::Close) => apps::hold(),
+        Some(Held::Leave) | None => {}
     }
 }
 
@@ -271,8 +334,8 @@ fn read_keys(
     keys: &mut CloseKeys,
     bytes: &mut [u8; 2],
 ) -> Result<(), I2cError> {
-    // From the start of its opening until its memory is given back.
-    let open = matches!(super::apps::state(), State::App | State::Closing);
+    // Not while the app is in the background: what is typed then is the UI's.
+    let open = matches!(super::apps::sight().place, Place::Front { .. });
     let pressed = keys.poll(&mut OnBus(bus), open)?;
     #[cfg(feature = "lua-bench")]
     log_raw_mode(keys);
@@ -356,7 +419,7 @@ async fn keyboard_task(mut bus: I2c<'static, Blocking>, touch_int: Input<'static
         #[cfg(feature = "lua-apps")]
         let read = read_keys(&mut bus, &mut keys, &mut byte);
         #[cfg(feature = "lua-apps")]
-        watch.polled(matches!(read, Err(I2cError::Timeout)));
+        watch.polled(matches!(read, Err(e) if !matches!(e, I2cError::AcknowledgeCheckFailed(_))));
         // Again, and not kept over the wait: images without apps stay as they were.
         #[cfg(not(feature = "lua-apps"))]
         let stuck = false;

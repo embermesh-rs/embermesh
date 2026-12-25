@@ -1377,7 +1377,11 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 903;
 /// the held trackball, the row, the mark and the texts about it, the rules for saving and for a second
 /// app): `lilygo_tdeck_companion` 2,622,512 bytes keyed against 2,612,704 before (+9,808), built at the same
 /// path. The rest of the last KiB is for the spread between checkout paths.
-const ESP_TDECK_TARGET: u32 = 2562;
+/// Raised from 2,562 to 2,570 KiB for apps that go on in the background (the second place of the running app
+/// in the UI task, the app thread's pace there, the trackball's long press, and saving an app's data before a
+/// restart): `lilygo_tdeck_companion` 2,630,352 bytes keyed against 2,622,512 before (+7,840), built at the
+/// same path. The last KiB is for the spread between checkout paths.
+const ESP_TDECK_TARGET: u32 = 2570;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration

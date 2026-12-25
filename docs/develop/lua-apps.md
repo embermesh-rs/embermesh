@@ -221,7 +221,7 @@ local p, why = location.get()
   "See exactly where you are, or were last." and no line in colour for that. An app that may also
   `messages.send` can offer a message that contains it, which the page says in colour ("A message it
   offers can contain where you are."), and one with `background` as well gets "It can record where you
-  go while it runs." (once `background` is served). `node.info()` never has the position.
+  go while it runs." `node.info()` never has the position.
 
 ### Sounds
 
@@ -320,9 +320,6 @@ More on messages:
 
 ### An app in the background
 
-**No image grants the permission `background` yet**, so on a T-Deck an app always ends when the user
-leaves it. The UI, the rules and the simulator have it, and the rest of this section is what they do.
-
 An app with `background` goes on after the user left it, one app at a time, until it is closed, it ends,
 or the device needs its memory. The same thread goes on with the same memory; it loses the screen, the
 input, the loudspeaker and most of its time.
@@ -334,8 +331,8 @@ input, the loudspeaker and most of its time.
 | `send.ask`, `sound.play` | `nil, "busy"`. Leaving ends what plays |
 | `store`, `node`, `contacts`, `channels`, `messages`, `location` | Work, `messages.on` too |
 | `assets.read` | Works, and counts 10 times as much against its rate |
-| Timers and functions | One begins at most every second, after a rest of 9 times what the last one took. The limit of 5 seconds stays |
-| Each call and each picture | Takes 100 ms |
+| Timers and functions | One begins at most every second, after a rest of 9 times what the last one took, with its calls. The limit of 5 seconds stays |
+| Each call and each picture | Takes 100 ms. That does not count towards the 5 seconds, but towards the 60 seconds in all: a function with some 600 calls ends the app |
 | Input | None, and nothing the user did right before leaving |
 | Saving `store` | At most every 5 minutes; also when the user leaves, comes back, at the end and before a restart. A power cut can lose the last 5 minutes |
 
@@ -362,7 +359,7 @@ While an app is in the background the status bar has the mark `APP`; a tap on it
 app is the first row of the Apps list. Its approval and its data cannot be changed until it is closed.
 Opening it brings it back, whatever the card has by now. Opening another app asks first; the first app is
 closed, and has saved, right before the other one starts. It also ends when the WiFi is turned on, or when
-the device needs a decision about an update. A line at the top says so, on a dark screen as soon as it is
+the device needs a decision about an update, or when a phone is being paired. A line at the top says so, on a dark screen as soon as it is
 lit, and the row of the app keeps the reason until it is opened again.
 
 For the firmware, in this order:
@@ -374,15 +371,26 @@ For the firmware, in this order:
 | The user leaves: `Held::Leave`, or `Outcome::Leave` of `AppUi` | `Ui::app_leave`, which does all of it in the one right order, with what the device adds (`LeftApp`) |
 | `AppCmd::Show` | Refused for an app that is to end. `AppUi::returned`, `Ui::app_returned`; once that page is on the panel `AppApi::set_background(false)`, and the event `Redraw` |
 | The app ends, wherever it is | `AppApi::end`, save, `Ui::app_ended` with its run; only then may another app load its data |
-| A restart comes | `AppApi::save_now`, and wait for `AppApi::is_saved` for as long as that is possible |
+| A restart comes | `AppApi::save_now` and wait for `AppApi::is_saved` for as long as that is possible, or end the app and wait until it is over. The T-Deck does the second, for an app in front too |
 
 `Show` and `Close` name one run of an app (`AppRun`). What was meant for another run is refused.
+
+On the T-Deck the UI task does all of that (`fw-esp/src/tdeck/app_screen.rs`): `turn` for an app that has the
+screen, `look_after` for one in the background, which it calls in every turn of its loop and at least once a
+second, also with a dark screen. The tasks that watch the trackball and the keyboard only say what has
+happened, and go by what the UI task has last said is before the user (`apps::see`). The app's own thread
+keeps the times in the table above, in sleeps of at most 100 ms, so the UI task has at most ten calls a
+second to answer. The rules without hardware are in `fw-esp/src/pure/app_back.rs`.
+
+Before any restart or power-off that the node does in an orderly way (from the UI, the CLI, a phone or an
+update, or because the battery is low) the app is closed and its data saved. That shares the 4 seconds that
+the card has then with the message history and the contacts, which come first. Nothing starts the app again.
 
 ## Limits
 
 | Limit | Value |
 |---|---|
-| Apps at a time | One, and none in the background. A request while one runs is dropped |
+| Apps at a time | One, in front or in the background |
 | Memory | One block of PSRAM per app for its sources and data: 256 KiB, or what the app asks for up to 1 MiB. The sources must leave 48 KiB. The picture is extra |
 | Time | `main.lua` or a handler must come back within 5 seconds. Time the firmware's main thread takes does not count, up to 60 seconds in all |
 | C stack | 24 KiB of internal memory, taken when the app opens and given back when it ends. If there is no such piece the app does not open, and a page says so. Nesting too deep is the error "C stack overflow" |
@@ -409,7 +417,8 @@ error instead.
 Holding the trackball for 2 seconds closes any app, whatever it does. So do Shift+$, and Alt+Backspace on
 newer keyboards (firmware of June 2025 or later). The firmware takes these keys before the app: Shift+$, the
 byte 4, never comes as an event, and Alt+Backspace comes as nothing. An older keyboard sends a plain
-Backspace for Alt+Backspace, and the app gets that. Bksp also closes one that shows
+Backspace for Alt+Backspace, and the app gets that. An app with `background` can also be left
+([above](#an-app-in-the-background)). Bksp closes one without it that shows
 nothing and may not use the whole screen, such as one that only waits for messages. For 0.7 seconds after
 the page that asks about a message, Bksp does nothing in any app: a second press there is not meant for
 the app. The device also closes one when
@@ -501,7 +510,7 @@ end are printed.
 What it saves is in the same directory as `<ID>.DAT`, not encrypted, and the next run finds it.
 
 The folder is checked with the rules and limits of the card, goes through the same steps to its start,
-and gets the permissions it asks for, `background` too, which no image grants yet. The interpreter, the dispatcher, the pages and the font are those
+and gets the permissions it asks for. The interpreter, the dispatcher, the pages and the font are those
 of the device. These things are different:
 
 - The clock moves only while the app waits. An app that would be too slow for the device is not
@@ -563,7 +572,7 @@ input while the user is asked.
 | `lua list` | Lists the test apps (`fw-esp/src/tdeck/app_scripts`) |
 | `lua open <app> [KiB]` | Opens one, with everything allowed |
 | `lua deny <app>` | Opens one with nothing allowed |
-| `lua hold` | Closes the app, as holding the trackball does. The keys that close an app cannot be sent from here. Once Backspace was pressed in an app, the log says whether the keyboard has the mode that Alt+Backspace needs (`keyboard raw mode`) |
+| `lua hold` | Closes the app, in the background too, as holding the trackball does. The keys that close an app cannot be sent from here. Once Backspace was pressed in an app, the log says whether the keyboard has the mode that Alt+Backspace needs (`keyboard raw mode`) |
 | `lua key <c>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | An input |
 | `lua kill <app or all> <n>` | Opens an app and deletes its thread at a random moment, `n` times |
 | `lua keys` | How many keys went to the app, to the UI and to nobody |
@@ -588,17 +597,18 @@ To press "Send": `lua ball 1 0` two seconds after the page came, and `lua click`
 `lua touch 240 208`, which taps the button as a finger does. `news` shows nothing and prints how
 many new messages there are.
 
+The built-in apps do not get `background`: they have no row in the list of apps. Test it with an app from the
+card.
+
 A new test app is a file in `app_scripts` and its name in the list in `app_bench.rs`.
 
 ## What is missing
 
 **Tests on a device.** Opening apps from the card, approving them, saving their data, and the page that
-asks before a message is sent, `location.get`, sounds played by an app, and the two keys that close an
-app, are tested on a PC only.
+asks before a message is sent, `location.get`, sounds played by an app, the two keys that close an
+app, and apps in the background, are tested on a PC only.
 The permissions the firmware grants are `SERVED` in `fw-esp/src/tdeck/app_shelf.rs`; an app that asks for another one shows
-as one that needs a newer firmware. `APP.CFG` knows one more name, `background`, but the firmware does not
-grant it yet, so an app that asks for it needs a newer firmware. The simulator does grant it
-([above](#an-app-in-the-background)). An app that asks
+as one that needs a newer firmware. An app that asks
 for `location`, `background` or `sound` must say `api=2` or higher; with `api=1` its `APP.CFG` is broken.
 
 `em_lua::host::Host` has no function that sends, on purpose; an operation of `Host::call` may only ask.

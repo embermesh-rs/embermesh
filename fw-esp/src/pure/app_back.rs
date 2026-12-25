@@ -19,9 +19,12 @@
 //! - **Its data.** `AppApi` too: at most every [`BACK_SAVE_MS`], and when the user leaves, comes back, when
 //!   it ends, and before a restart.
 //! - **Its end.** [`ends`] says why, and [`room`] when another app may load its data.
+//! - **Between the tasks.** [`Ball`] is what the task that watches the trackball asks of the UI's, and
+//!   [`Slot`] what the UI asks for the app in the background. Both go by the run of the app, so nothing that
+//!   was meant for one app reaches the next.
 
 use em_ui::app::app_page::{AppEnd, EndCause};
-use em_ui::model::AppRun;
+use em_ui::model::{AppCmdErr, AppRun};
 
 pub use em_ui::app::app_api::BACK_SAVE_MS;
 pub use em_ui::app::back_rules::{
@@ -108,6 +111,190 @@ pub fn rest_ms(now_ms: u64, until_ms: u64) -> Option<u64> {
     (left > 0).then(|| left.min(WAIT_STEP_MS))
 }
 
+/// When the callbacks and calls of an app take place. The app's thread keeps it, in front too: so the first
+/// callback after the user has left is as far from the last one as any other.
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    /// When the app's last stretch of work began.
+    began: u64,
+    /// When it ended; `None` while the app works.
+    ended: Option<u64>,
+    /// The app has just come back from waiting: the callback it does now belongs to the same work.
+    fresh: bool,
+    share: Share,
+}
+
+impl Pace {
+    /// The app starts.
+    pub fn new(now_ms: u64) -> Self {
+        Self {
+            began: now_ms,
+            ended: None,
+            fresh: false,
+            share: Share::default(),
+        }
+    }
+
+    /// The app has nothing to do, at `now_ms`.
+    pub fn waits(&mut self, now_ms: u64) {
+        self.ended.get_or_insert(now_ms);
+    }
+
+    /// Until when an app in the background rests before it works again.
+    pub fn next_ms(&self) -> u64 {
+        self.ended.map_or(0, |ended| next_start(self.began, ended))
+    }
+
+    /// It has something to do after a wait, and has rested. A callback follows.
+    pub fn works(&mut self, now_ms: u64) {
+        self.begins(now_ms);
+        self.fresh = true;
+    }
+
+    /// The callback for which [`Pace::another`] was true begins, after its rest.
+    pub fn begins(&mut self, now_ms: u64) {
+        self.began = now_ms;
+        self.ended = None;
+    }
+
+    /// A callback is about to begin. Whether it is another one without a wait since the last, which has ended
+    /// then: the app rests until [`Pace::next_ms`], and [`Pace::begins`] follows.
+    pub fn another(&mut self, now_ms: u64) -> bool {
+        let another = !core::mem::take(&mut self.fresh);
+        if another {
+            self.waits(now_ms);
+        }
+        another
+    }
+
+    /// When the call or the picture that comes now is served, in the background.
+    pub fn serve(&mut self, now_ms: u64) -> u64 {
+        self.share.take(now_ms)
+    }
+}
+
+/// What the held trackball asks of the task that has the screen. It is kept until that looks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ball {
+    /// The page about it is to come over this run.
+    page: Option<(AppRun, bool)>,
+    /// It is held long enough for that page, and still down.
+    held: bool,
+    /// It was let go to leave this run.
+    leave: Option<AppRun>,
+}
+
+impl Ball {
+    /// Nothing is asked.
+    pub const fn new() -> Self {
+        Self {
+            page: None,
+            held: false,
+            leave: None,
+        }
+    }
+
+    /// It is held in `run`: the page is to say what letting go does.
+    pub fn notice(&mut self, run: AppRun, leaves: bool) {
+        self.page = Some((run, leaves));
+        self.held = true;
+    }
+
+    /// It is up again. `leave`: the user leaves this run with that.
+    pub fn up(&mut self, leave: Option<AppRun>) {
+        *self = Self {
+            leave,
+            ..Self::new()
+        };
+    }
+
+    /// Whether the page is to come over `run`, once for each press, and whether it says that letting go
+    /// leaves the app.
+    pub fn take_page(&mut self, run: AppRun) -> Option<bool> {
+        self.page.take().filter(|p| p.0 == run).map(|p| p.1)
+    }
+
+    /// Whether the page may stay.
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
+    /// Whether the user leaves `run`, once.
+    pub fn take_leave(&mut self, run: AppRun) -> bool {
+        self.leave.take() == Some(run)
+    }
+}
+
+/// The app in the background, as the UI's commands see it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Slot {
+    run: Option<AppRun>,
+    show: bool,
+    close: bool,
+}
+
+impl Slot {
+    /// The user has left this run.
+    pub fn left(&mut self, run: AppRun) {
+        *self = Self {
+            run: Some(run),
+            ..Self::default()
+        };
+    }
+
+    /// It is in front again, or has ended.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The run in the background, until it has ended.
+    pub fn run(&self) -> Option<AppRun> {
+        self.run
+    }
+
+    /// It is to end now: it cannot come back any more.
+    pub fn closing(&mut self) {
+        self.close = true;
+        self.show = false;
+    }
+
+    /// The user wants this run in front.
+    ///
+    /// # Errors
+    ///
+    /// [`AppCmdErr::NotFound`] when it is not in the background, or is to end already.
+    pub fn show(&mut self, run: AppRun) -> Result<(), AppCmdErr> {
+        if self.run != Some(run) || self.close {
+            return Err(AppCmdErr::NotFound);
+        }
+        self.show = true;
+        Ok(())
+    }
+
+    /// The user wants this run closed.
+    ///
+    /// # Errors
+    ///
+    /// [`AppCmdErr::NotFound`] when it is not in the background.
+    pub fn close(&mut self, run: AppRun) -> Result<(), AppCmdErr> {
+        if self.run != Some(run) {
+            return Err(AppCmdErr::NotFound);
+        }
+        self.closing();
+        Ok(())
+    }
+
+    /// Whether the user wants it in front, once.
+    pub fn take_show(&mut self) -> bool {
+        core::mem::take(&mut self.show)
+    }
+
+    /// Whether the user wants it closed.
+    pub fn wants_close(&self) -> bool {
+        self.close
+    }
+}
+
 /// Lets a line into the log at most every [`LOG_GAP_MS`]: an app that runs for days must not fill it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LogGap {
@@ -164,6 +351,84 @@ mod tests {
         assert_eq!(room(run, false), Room::CloseFirst);
         assert_eq!(room(None, true), Room::Wait);
         assert_eq!(room(None, false), Room::Free);
+    }
+
+    fn run(number: u32) -> AppRun {
+        let id = AppId::new(b"TRACK").unwrap();
+        AppRun { id, number }
+    }
+
+    #[test]
+    fn what_the_trackball_asks_is_for_one_run_and_once() {
+        let mut b = Ball::new();
+        assert!(!b.is_held() && b.take_page(run(1)).is_none() && !b.take_leave(run(1)));
+        b.notice(run(1), true);
+        assert!(b.is_held());
+        assert_eq!(
+            (b.take_page(run(1)), b.take_page(run(1))),
+            (Some(true), None)
+        );
+        assert!(b.is_held(), "until it is let go");
+        b.up(Some(run(1)));
+        assert!(!b.is_held() && b.take_leave(run(1)) && !b.take_leave(run(1)));
+        // The app has gone meanwhile, and another one runs.
+        b.notice(run(1), false);
+        assert_eq!(b.take_page(run(2)), None);
+        b.up(Some(run(1)));
+        assert!(!b.take_leave(run(2)));
+        // Let go before anybody looked: no page comes.
+        b.notice(run(3), false);
+        b.up(None);
+        assert_eq!((b.take_page(run(3)), b.is_held()), (None, false));
+    }
+
+    #[test]
+    fn the_user_can_have_only_the_run_that_is_there() {
+        let gone = Err(AppCmdErr::NotFound);
+        let mut s = Slot::default();
+        assert_eq!((s.show(run(1)), s.close(run(1))), (gone, gone));
+        s.left(run(1));
+        assert_eq!(s.run(), Some(run(1)));
+        assert_eq!((s.show(run(2)), s.close(run(2))), (gone, gone));
+        assert!(!s.take_show() && !s.wants_close());
+        assert_eq!(s.show(run(1)), Ok(()));
+        assert!(s.take_show() && !s.take_show());
+        // To close wins, and there is no way back from it.
+        assert_eq!((s.show(run(1)), s.close(run(1))), (Ok(()), Ok(())));
+        assert!(!s.take_show() && s.wants_close());
+        assert_eq!((s.show(run(1)), s.close(run(1))), (gone, Ok(())));
+        assert_eq!(s.run(), Some(run(1)), "until it has ended");
+        s.clear();
+        assert_eq!((s.run(), s.wants_close()), (None, false));
+        s.left(run(2));
+        s.closing();
+        assert_eq!(s.show(run(2)), gone);
+        s.left(run(3));
+        assert_eq!(s.show(run(3)), Ok(()), "nothing is left of the last one");
+    }
+
+    #[test]
+    fn callbacks_without_a_wait_between_them_are_as_far_apart_as_others() {
+        let mut p = Pace::new(4_000);
+        assert_eq!(p.next_ms(), 0);
+        // main.lua begins without a wait, and works for 50 ms.
+        assert!(p.another(4_000));
+        assert_eq!(p.next_ms(), 5_000);
+        p.begins(5_000);
+        p.waits(5_050);
+        p.waits(5_400);
+        assert_eq!(p.next_ms(), 6_000);
+        // A handler; tidying up before it counts as its time.
+        p.works(6_000);
+        assert!(!p.another(6_150));
+        // The next one follows at once.
+        assert!(p.another(6_200));
+        assert_eq!(p.next_ms(), 6_200 + 9 * 200);
+        p.begins(8_000);
+        assert_eq!(p.next_ms(), 0, "it works");
+        assert!(p.another(8_100), "and one more");
+        assert_eq!(p.next_ms(), 9_000);
+        assert_eq!((p.serve(8_010), p.serve(8_010)), (8_110, 8_210));
     }
 
     #[test]

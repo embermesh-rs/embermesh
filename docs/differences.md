@@ -1070,9 +1070,14 @@ from it:
   `node.info()` never has the position. An app with the permission `sound` can play tones on the loudspeaker while it is open. The user sets how loud
   in Settings, Sound; the level is in a new file of 4 bytes, `/tdeck_snd`, not in `prefs.json`, and other
   firmware ignores it (a missing or damaged file is the level Low). When it cannot be written, the quieter
-  of the old and the new level holds until the restart. While an app is open,
+  of the old and the new level holds until the restart. An app with the permission `background` goes on when
+  the user leaves it, also with a dark screen, until it is closed, another app is opened, the WiFi is turned
+  on, a phone is being paired, an update needs a decision or the node restarts. It keeps its internal memory,
+  gets at most a tenth of the processor, and can neither show anything, play a tone nor ask to send. The
+  status bar then has the mark `APP`. While an app has the screen,
   Shift+$ closes it, and so does Alt+Backspace on a keyboard whose firmware can say which keys are down
-  (June 2025 or later): after a Backspace in an app the T-Deck asks it. Nothing on air, in the
+  (June 2025 or later): after a Backspace in an app the T-Deck asks it. Before a restart or
+  a power-off the T-Deck closes the app and saves its data, in the time the card has for that. Nothing on air, in the
   companion protocol, in the CLI or in the files that other firmware reads
   changes: an approval has room for the new
   permission bits already, and approvals from before stay valid.

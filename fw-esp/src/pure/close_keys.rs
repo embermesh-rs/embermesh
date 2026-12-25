@@ -7,7 +7,7 @@
 //! keyboards (since June 2025) have a **raw mode**, in which a read gives five bytes, one for each column
 //! of keys, with a bit for each key that is down.
 //!
-//! So after a Backspace, and only while an app is open, [`CloseKeys::poll`] switches to raw mode, reads the
+//! So after a Backspace, and only while an app has the screen, [`CloseKeys::poll`] switches to raw mode, reads the
 //! five bytes and switches back:
 //!
 //! - Only [`ALT_BACKSPACE`] exactly closes the app. Everything else, and any error on the bus, is a plain
@@ -113,7 +113,7 @@ impl CloseKeys {
         self.raw_mode
     }
 
-    /// Reads the keyboard once. `open`: an app is open, so the two keys close it.
+    /// Reads the keyboard once. `open`: an app has the screen, so the two keys close it.
     ///
     /// # Errors
     ///

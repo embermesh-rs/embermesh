@@ -54,7 +54,8 @@ Copy a folder from `apps` into `APPS` on the card, for example `apps/SNAKE` to `
 To read about an app before you open it, press D on its row, or tap the "i" on the row. That is the
 details page.
 
-The T-Deck runs one app at a time. If you are typing a message or a sheet is open, the app does not
+The T-Deck runs one app at a time. If you left one that still runs, opening another asks "Another app is
+running": "Close and open" closes the first and saves its data. If you are typing a message or a sheet is open, the app does not
 open and you read "App not opened" and "Finish or close this first."
 
 ### The permission question
@@ -75,9 +76,10 @@ seen all of them it says "Next". The words, in the order of the page, are:
 | "Use the whole screen. It can look like a page of this device." | Draw anything on the whole screen, also the top bar. It can imitate a screen of the T-Deck |
 | "See your contacts: names, when last heard, hops." | Read your contact list. It does not get your contacts' keys, only the first 6 bytes of each public key as an id |
 | "See the names of your channels." | Read the names of your channels. It does not get their secrets |
+| "Keep running after you leave it." | Go on when you leave it, also with the screen off, until you close it ([below](#leave-an-app-and-come-back)) |
 | "Play sounds. Volume is in Settings." | Play short tones on the loudspeaker while it is open. You set how loud, or turn them off ([below](#set-how-loud-apps-are)) |
 
-Reading messages, offering messages and seeing where you are come first, always. Then comes what is new since you last allowed it, then the rest.
+Reading messages, offering messages, seeing where you are and running on come first, always. Then comes what is new since you last allowed it, then the rest.
 
 If the app asks for none of these, you read "It asks for nothing special." Every app can always
 read keys pressed, trackball and touch, keep its own notes, and read the node's name, battery, time
@@ -94,7 +96,8 @@ whose author you trust.
 The page adds a line in the same colour when the position can leave the device: "A message it offers
 can contain where you are." (the app can also offer messages), and "A message it offers can contain what
 it read or where you are." when it can read messages, offer them and see where you are. An app that can
-see where you are and keep notes can also record where you have been. The device cannot tell it not to.
+see where you are and keep notes can also record where you have been. The device cannot tell it not to. For
+one that may also keep running, the page says "It can record where you go while it runs."
 
 The second page has three warnings:
 
@@ -105,7 +108,8 @@ The second page has three warnings:
 Below them: "Hold the trackball for 2 s or press Shift+$ to close.", "On newer keyboards also
 Alt+Backspace." and a note that the choice lasts until you stop it in App details. Cancel leaves without opening the app. Allow opens it.
 If the three warnings do not fit on the page, the right button says "More" first. It scrolls down, and
-becomes "Allow" once you have seen all three.
+becomes "Allow" once you have seen all three. For an app that may keep running, the page begins with "It keeps
+running with the screen off, until you close it." and says how to leave it and how to close it.
 
 On this page the buttons look grey and do nothing for a moment: for 1.5 seconds after the page
 appears, and until 0.7 seconds pass without any key. This stops a held key from allowing an app by
@@ -145,16 +149,55 @@ An app is not told how loud it is. A good app shows on the screen whatever it pl
 the app is closed, but not when the screen goes dark. If "App volume" is grey and says "Sound is not
 available now.", restart the T-Deck.
 
+### Leave an app and come back
+
+An app with the permission "Keep running after you leave it." goes on when you leave it. Any other app closes instead. To leave:
+
+- Hold the trackball. After about 1 second you read "Let go to leave". Let go. If you hold on, the app closes
+  after 2 seconds.
+- Or press Bksp when the app shows a page of the T-Deck's own style, or nothing yet. If the bottom line says
+  that Bksp does something else there, it goes back or deletes a letter.
+- Or tap "Leave" at the top of such a page.
+
+You are back in the Apps list and read "Still running. Return from Apps." While the app runs, the top bar shows
+`APP`, on every page. To come back, tap `APP`, or open the app's row, which is the first in Apps and says "Running.
+Enter to return".
+
+If you hold the trackball in an app that cannot go on, you read "Keep holding to close". Let go, and the app stays
+open. In an app that you can leave, a click counts when you let the trackball go.
+
+What an app can do while you do not see it:
+
+- count time, follow new messages, read what you allowed it, and see where you are if you allowed that and the
+  GPS is on;
+- keep notes. The T-Deck saves them at most every 5 minutes, and when you leave, come back or close the app. If the
+  power is cut, up to 5 minutes can be lost.
+
+What it cannot do then: show anything, light the screen, play a sound, or ask to send a message. It gets none of
+your keys, clicks or touches. It also runs much slower, with at most a tenth of the processor, so that messages and
+the T-Deck's own pages go first.
+
+An app that runs uses some battery, also with the screen off. How much depends on the app. Close the ones you do
+not need.
+
+The T-Deck closes the app in the background when WiFi is turned on, when a phone is pairing, when an update needs
+your decision, and when it restarts or switches off. It does not open it again by itself. A line at the top says why,
+and the app's row says it too, for example "Closed: WiFi was turned on.", until you open the app again.
+
 ### Close an app
 
-There are three ways. Each closes any app, whatever it does, and the app cannot stop it:
+There are three ways to close the app you are in. Each closes any app, whatever it does, and the app cannot stop it:
 
 - Hold the trackball for 2 seconds.
 - Press Shift+$.
 - Press Alt+Backspace, on newer keyboards. This needs keyboard firmware of June 2025 or later. On an older
   keyboard it is a plain Backspace. Keep both keys down for a moment, and press no other key with them.
 
-You return to the list without a message.
+You return to the list. For an app that could have gone on, a line says that you closed it.
+
+An app in the background closes when you hold the trackball for 2 seconds, on any page. You can also tap "Close" on
+its row in Apps, press X there, or choose "Close it" in its details. Shift+$ and Alt+Backspace do nothing to it: they
+are only for the app you are in.
 
 An app may also close itself. The device closes an app when it needs the screen (for example for a
 firmware update you must decide on), when a phone is pairing, and when WiFi is wanted. A page then
@@ -248,7 +291,8 @@ Whatever you allow, an app cannot:
 - change the node's settings or the volume, or use the radio, Bluetooth or WiFi;
 - read files on the card outside its own folder, or the saved data of another app (an app with the
   same id counts as the same app);
-- keep running after you close it, or run in the background. One app runs at a time;
+- keep running after you close it, or go on after you leave it unless you allowed that. One app runs at a time;
+- start by itself, also after a restart;
 - stop you from closing it. The 2 second hold always works; Shift+$ needs a working keyboard.
 
 Limits on what this means:
@@ -283,7 +327,8 @@ Limits on what this means:
 | "Not saved: flash error. Try again." | The T-Deck could not save the new volume, and the old one holds. Press Enter to try again |
 | "It took too long to answer." | The app did not answer in 5 seconds and was stopped |
 | "It ran out of memory." | The app used all its memory and was stopped |
-| "This device needed the screen." | The T-Deck closed the app. Open it again |
+| "The device needed the screen." | The T-Deck closed the app. Open it again |
+| "Not on the card" in the row of an app that runs | The app goes on without the card. What it saves is kept until the card is back; if you close it before that, it is lost |
 | "A phone is pairing." | The T-Deck closed the app so you can read the PIN. Open it again when done |
 | `"Name" stopped` with "The app's message:" | The app has an error. The text under it is the app's own. Ask its author |
 
