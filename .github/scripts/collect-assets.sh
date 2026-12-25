@@ -17,8 +17,9 @@
 # go into the same bundle (tools/<file>), exactly the ones the lock names. So do the GDFU updater
 # packages gdfu.sh made from <gdfu.lock> in <gdfu dir>, with GDFU's licence
 # (.github/gdfu-LICENSE.txt) as tools/gdfu-LICENSE.txt: the licence of the binaries they hold.
-# Lua's licence (vendor/lua/LICENSE) is published as LICENSE-lua.txt, next to the images and in the
-# same bundle: Lua is part of the T-Deck companion.
+# The licences are published next to the images and in the same bundle: ours (LICENSE), those of the
+# third-party code in the images (THIRD_PARTY_NOTICES.txt) and Lua's on its own (vendor/lua/LICENSE,
+# as LICENSE-lua.txt: Lua is part of the T-Deck companion).
 # <em-web dir> holds em-web.tar.gz (the web flasher's wasm package, built by the release workflow's
 # em-web job); it goes into the same bundle as tools/em-web.tar.gz.
 set -euo pipefail
@@ -75,7 +76,11 @@ for board in heltec_v3 heltec_v4 heltec_v4r8 lilygo_tbeam_supreme; do
   done
 done
 install -m 644 "$esp/lilygo_tdeck_companion-merged.bin" "$esp/lilygo_tdeck_companion.ota" "$dist/"
-install -m 644 "$here/../../vendor/lua/LICENSE" "$dist/LICENSE-lua.txt"
+add_licences() { # <dir>
+  install -m 644 "$here/../../LICENSE" "$here/../../THIRD_PARTY_NOTICES.txt" "$1/"
+  install -m 644 "$here/../../vendor/lua/LICENSE" "$1/LICENSE-lua.txt"
+}
+add_licences "$dist"
 
 # Only what flashing needs; the paths inside are tools/<file>, as docs/flashing.md runs them.
 tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 \
@@ -122,8 +127,8 @@ add_updaters OTAFIX "$otafix" "$lock" otafix_lock.py
 add_updaters GDFU "$gdfu" "$gdfu_lock" gdfu_lock.py
 install -m 644 "$here/../gdfu-LICENSE.txt" "$stage/tools/gdfu-LICENSE.txt"
 maint_files+=("tools/gdfu-LICENSE.txt")
-install -m 644 "$here/../../vendor/lua/LICENSE" "$stage/tools/LICENSE-lua.txt"
-maint_files+=("tools/LICENSE-lua.txt")
+add_licences "$stage/tools"
+maint_files+=("tools/LICENSE" "tools/THIRD_PARTY_NOTICES.txt" "tools/LICENSE-lua.txt")
 # The web flasher's wasm package (em-web/pkg, packed by the em-web job).
 install -m 644 "$emweb/em-web.tar.gz" "$stage/tools/"
 maint_files+=("tools/em-web.tar.gz")

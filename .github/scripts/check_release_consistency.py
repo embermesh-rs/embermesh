@@ -13,8 +13,9 @@ release-manifest.py over what it collected, and checks that
   - the manifest and SHA256SUMS cover the same files;
   - with --boards (the output of `cargo xtask list --json`), check-release-boards.py accepts the
     collected files, as the release workflow runs it: only released and untested boards; and
-    release-notes.sh names Lua's licence file.
-  - Lua's licence is published unchanged, on its own and in the tools bundle.
+    release-notes.sh names the licence files.
+  - LICENSE, THIRD_PARTY_NOTICES.txt and Lua's licence are published unchanged, on their own and in
+    the tools bundle.
 A file that collect-assets.sh starts to publish, or that the manifest table starts to list, without
 the other side changing makes this fail. Standard library only; no key, no network.
 """
@@ -38,7 +39,10 @@ NOT_LISTED = ["*.elf", "embermesh-nrf54-tools-*.tar.gz", f"embermesh-tools-{TAG}
 ROLES = ["repeater", "companion", "room_server", "sensor", "kiss"]
 LOCK = os.path.join(HERE, "..", "otafix.lock")
 GDFU_LOCK = os.path.join(HERE, "..", "gdfu.lock")
-LUA_LICENSE = os.path.join(HERE, "..", "..", "vendor", "lua", "LICENSE")
+# Published name -> the file in the repository.
+LICENSES = {name: os.path.join(HERE, "..", "..", path) for name, path in (
+    ("LICENSE", "LICENSE"), ("THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.txt"),
+    ("LICENSE-lua.txt", "vendor/lua/LICENSE"))}
 SD_REQ = {"S140 6.1.1": 0x00B6, "S140 7.3.0": 0x0123}
 
 
@@ -156,10 +160,11 @@ def main():
                            for d, _, names in os.walk(dist) for n in names)
         with tarfile.open(os.path.join(dist, f"embermesh-tools-{TAG}.tar.gz")) as t:
             members = {m.name for m in t.getmembers()}
-            bundled = t.extractfile("tools/LICENSE-lua.txt").read()
-        with open(LUA_LICENSE, "rb") as f, open(os.path.join(dist, "LICENSE-lua.txt"), "rb") as g:
-            if not f.read() == g.read() == bundled:
-                failures.append("LICENSE-lua.txt is not vendor/lua/LICENSE")
+            bundled = {name: t.extractfile(f"tools/{name}").read() for name in LICENSES}
+        for name, source in LICENSES.items():
+            with open(source, "rb") as f, open(os.path.join(dist, name), "rb") as g:
+                if not f.read() == g.read() == bundled[name]:
+                    failures.append(f"{name} is not {os.path.normpath(source)}")
 
         for c in collected:
             if c not in listed and not any(fnmatch.fnmatchcase(c, p) for p in NOT_LISTED):
@@ -187,8 +192,8 @@ def main():
                                 args.boards, dist, TAG], capture_output=True, text=True, check=False)
             if r.returncode != 0:
                 failures.append(f"check-release-boards.py refused the collected files:\n{r.stdout}{r.stderr}")
-            if "`LICENSE-lua.txt`" not in release_notes(root, args.boards):
-                failures.append("release-notes.sh does not name LICENSE-lua.txt")
+            notes = release_notes(root, args.boards)
+            failures += [f"release-notes.sh does not name {n}" for n in LICENSES if f"`{n}`" not in notes]
         else:
             print("no --boards: check-release-boards.py was not run over the collected files")
 

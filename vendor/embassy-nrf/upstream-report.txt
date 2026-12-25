@@ -38,3 +38,106 @@ Environment
 embassy-nrf 0.11.0 (crates.io), nRF54L15 (XIAO nRF54L15), nrf-mpsl 0.4.0, nrf-sdc 0.4.0.
 The fix is a one-line constant change. The nRF54L build and runtime check are pending
 (nRF54L15 bring-up).
+
+================================================================================
+
+Title: embassy-nrf 0.11.0: BufferedUarte registers its waker after it looked at the ring, so a wake can be lost
+
+Summary
+-------
+In src/buffered_uarte/v2.rs (nRF54L), BufferedUarteRx::fill_buf does
+
+    let (ptr, n) = rx.pop_buf();
+    if n == 0 {
+        ss.rx_waker.register(cx.waker());
+        Poll::Pending
+    }
+
+If the UARTE interrupt runs between pop_buf and register, it pushes the received bytes and
+wakes the waker registered before, or none. The task then registers its waker and sleeps with
+bytes in the ring, until the next interrupt that wakes it. If those were the last bytes of a
+message, the reader waits for input that is already there.
+
+The same order (look, then register) is in fill_buf of src/buffered_uarte/v1.rs, and in write
+and flush of both files with tx_waker. This does not depend on any chip fault.
+
+Reproduction
+------------
+Not reproduced; found by reading the code. The window is a few instructions long.
+
+Proposed fix (what EmberMesh carries for the nRF54L fill_buf, see PATCHES.md)
+-----------------------------------------------------------------------------
+Register first, then look at the ring:
+
+    ss.rx_waker.register(cx.waker());
+    let (ptr, n) = rx.pop_buf();
+
+An interrupt after the registration wakes the task, and one before it is seen by pop_buf. The
+cost is one registration on polls that return data. The other places need the same change; we
+have not made it there.
+
+Environment
+-----------
+embassy-nrf 0.11.0 (crates.io), nRF54L15 (v2.rs); v1.rs by reading only.
+
+================================================================================
+
+Title: embassy-nrf (nRF54L): BufferedUarte can hold back the last byte of a burst after a full DMA transfer
+
+STATUS: confirmed on an nRF54L15. Draft, not sent.
+
+Summary
+-------
+src/buffered_uarte/v2.rs starts the next RX transfer by software in the interrupt handler, after
+DMA.RX.END. If the last transfer ended by MAXCNT, without a STOP, and a byte is being received at
+that START, the RXDRDY of the byte does not start the FRAMETIMEOUT counter. If it is the last byte
+of a burst, there is no frame timeout, no STOP and no END, and the byte is delivered only when
+another one arrives.
+
+Zephyr describes this fault and works around it (RX_FRAMETIMEOUT_WORKAROUND in
+drivers/serial/uart_nrfx_uarte.c).
+
+Reproduction
+------------
+With a 1024-byte RX ring at 115200 baud, send bytes back to back so that exactly one follows a
+full DMA transfer: the last byte of a line is the first after the end of the ring, or a burst is
+513 bytes long. The last byte stays undelivered until one more is sent.
+
+    last byte 1 after the end of the ring                           12 of 12 held
+    last byte 0, 2, 3, 4, 5, 7, 10 or 14 after it                   0 of 12 each
+    burst of 513 bytes                                              10 of 10 held
+    burst of 511, 512, 514 or 515 bytes                             0 of 10 each
+
+While the byte is held: EVENTS_RXDRDY = 1, EVENTS_FRAMETIMEOUT = 0, EVENTS_DMA.RX.END = 0. If the
+line is paused before the last byte, so that no byte is being received at START, it arrives.
+
+Two more observations on the same chip:
+- START resets a frame timeout that is already counting. After a burst that ends exactly with a
+  full transfer, the new transfer saw no frame timeout (100 of 100).
+- STOP takes about 440 to 530 us until END. Bytes that arrive in that time can be lost or changed,
+  without an OVERRUN error. This is separate from the fault above, and the fix below does not
+  change it. Pauses chosen to hit that time damaged 214 of 304 lines with the unchanged driver
+  and 213 of 304 with the fix.
+
+Proposed fix (what EmberMesh carries, see PATCHES.md)
+-----------------------------------------------------
+Mark a transfer that follows an end by MAXCNT. While the reader waits on an empty ring and the
+transfer is marked, look at RXDRDY after two windows, each longer than the frame timeout and one
+byte. A byte in the first and none in the second, with the transfer still running: trigger
+DMA.RX.STOP. With it, on the same chip: 0 of 20 held at each of the nine positions above, 0 of 10
+at each of the five lengths, and 4 MB of continuous input without a CRC error.
+
+What is left: a last byte that completes before the interrupt handler runs (more than one byte
+late) can still be held. Zephyr covers that by stopping a transfer that may be empty; we do not,
+because of the bytes a STOP can cost.
+
+Trade-off to decide upstream
+----------------------------
+The fix needs a timer, so it depends on the feature `time`. Starting the next transfer in
+hardware (the END to START short, with the next buffer set up in advance) may avoid the fault
+without a timer, since Zephyr applies its workaround only to the software start, but it is a
+larger change to the driver. We have not tried it.
+
+Environment
+-----------
+embassy-nrf 0.11.0 (crates.io), nRF54L15 (XIAO nRF54L15).
