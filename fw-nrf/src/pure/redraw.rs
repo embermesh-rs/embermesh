@@ -40,10 +40,16 @@ impl Watch {
         }
     }
 
-    /// The panel was redrawn showing `pct` (`None`: no battery reading).
-    pub fn drawn(&mut self, pct: Option<u8>) {
+    /// The panel was redrawn showing `pct` (`None`: no battery reading). `ok`: the refresh
+    /// succeeded; a held message stays held until one does.
+    pub fn drawn(&mut self, pct: Option<u8>, ok: bool) {
         self.drawn_pct = pct;
-        self.held = false;
+        self.held &= !ok;
+    }
+
+    /// A message arrived that the panel does not show yet.
+    pub const fn held(&self) -> bool {
+        self.held
     }
 
     /// An incoming message, with the user's "Msg wake" (`wake`) and whether the light is on
@@ -93,14 +99,14 @@ mod tests {
     #[test]
     fn small_battery_moves_wait_for_another_redraw() {
         let mut w = Watch::new();
-        w.drawn(Some(87));
+        w.drawn(Some(87), true);
         for pct in [87, 86, 80, 78, 96] {
             assert!(!w.observe(Some(pct), false, false), "{pct}");
         }
         assert!(w.observe(Some(77), false, false));
         assert!(w.observe(Some(97), false, false));
         // The redraw records the new level: the same reading is quiet again.
-        w.drawn(Some(77));
+        w.drawn(Some(77), true);
         assert!(!w.observe(Some(77), false, false));
         assert!(!w.observe(Some(70), false, false));
         assert!(w.observe(Some(67), false, false));
@@ -113,9 +119,9 @@ mod tests {
             !w.observe(Some(5), false, false),
             "nothing on the glass yet"
         );
-        w.drawn(None);
+        w.drawn(None, true);
         assert!(!w.observe(Some(5), false, false));
-        w.drawn(Some(50));
+        w.drawn(Some(50), true);
         assert!(!w.observe(None, false, false));
     }
 
@@ -161,14 +167,16 @@ mod tests {
         assert!(!w.observe(None, false, false), "not a reason by itself");
         assert!(w.message(false, true), "a later lit one is");
         assert!(w.buttons(false), "still held until a redraw");
-        w.drawn(None);
-        assert!(!w.buttons(false));
+        w.drawn(None, false);
+        assert!(w.held() && w.buttons(false), "a failed refresh keeps it");
+        w.drawn(None, true);
+        assert!(!w.held() && !w.buttons(false));
     }
 
     #[test]
     fn several_reasons_at_once_are_one_redraw() {
         let mut w = Watch::new();
-        w.drawn(Some(90));
+        w.drawn(Some(90), true);
         assert!(w.observe(Some(50), true, true));
         assert!(!w.observe(Some(90), true, true), "edges are consumed");
     }

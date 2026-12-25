@@ -6,7 +6,7 @@
 //! incoming message lights it only if the user enabled "light on message", and boot never does.
 //! On both the user can stop messages from lighting it (`screen.wake`, "Msg wake"), which
 //! overrides "light on message". In both modes the light, once on, stays on for the timeout after
-//! any activity.
+//! any activity; a message counts as activity unless the user stopped it.
 //!
 //! Times are milliseconds on a wrapping `u32` clock.
 
@@ -19,7 +19,7 @@ pub enum Cause {
     Key,
     /// An incoming message.
     Message {
-        /// The user's `wake_on_msg`. Off keeps any dark light off.
+        /// The user's `wake_on_msg`. Off: the message neither lights the light nor keeps it on.
         wake: bool,
     },
 }
@@ -72,9 +72,12 @@ impl Light {
     }
 
     /// Applies `cause` at `now`, with the light staying on for `timeout_ms` after it. A lit light
-    /// is kept on by any cause. True if the light was off and has just been turned on (the caller
+    /// is kept on by any cause but a message with `wake` off. True if the light was off and has just been turned on (the caller
     /// switches the hardware).
     pub fn event(&mut self, cause: Cause, now: u32, timeout_ms: u32) -> bool {
+        if matches!(cause, Cause::Message { wake: false }) {
+            return false;
+        }
         if self.lit() {
             self.off_at = Some(now.wrapping_add(timeout_ms));
             false
@@ -142,11 +145,11 @@ mod tests {
     }
 
     #[test]
-    fn with_wake_off_a_message_still_keeps_a_lit_tft_on() {
+    fn with_wake_off_a_message_leaves_a_lit_tft_to_its_timeout() {
         let mut l = Light::boot(false, false, 0, T);
         assert!(!l.event(QUIET_MSG, 5_000, T), "already lit");
-        assert!(!l.tick(T), "extended");
-        assert!(l.tick(5_000 + T));
+        assert!(l.lit(), "not switched off either");
+        assert!(l.tick(T), "not extended");
     }
 
     #[test]
@@ -159,12 +162,12 @@ mod tests {
     }
 
     #[test]
-    fn with_wake_off_a_message_still_keeps_a_lit_manual_light_on() {
+    fn with_wake_off_a_message_leaves_a_lit_manual_light_to_its_timeout() {
         let mut l = Light::boot(true, false, 0, 0);
         assert!(l.event(Cause::Key, 0, T));
         assert!(!l.event(QUIET_MSG, 5_000, T), "already lit");
-        assert!(!l.tick(T), "extended");
-        assert!(l.tick(5_000 + T));
+        assert!(l.lit(), "not switched off either");
+        assert!(l.tick(T), "not extended");
     }
 
     #[test]

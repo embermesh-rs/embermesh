@@ -707,6 +707,12 @@ fn usb_present() -> bool {
 }
 
 impl Ui {
+    /// The Msg wake state to show: the one just asked for, else the published one.
+    fn msg_wake_off(&self, prefs: &PrefsView) -> bool {
+        self.msg_wake_asked
+            .map_or(prefs.msg_wake_off, |(off, _)| off)
+    }
+
     fn live(&self, now: Instant) -> Live {
         let (snap, rtc, prefs) = shared();
         let mv = crate::board::battery_mv_cached();
@@ -748,9 +754,7 @@ impl Ui {
             pairing_pin: pairing.then_some(prefs.pin),
             buzzer_on: self.buzzer_on,
             leds_off: self.leds_off,
-            msg_wake_off: self
-                .msg_wake_asked
-                .map_or(prefs.msg_wake_off, |(off, _)| off),
+            msg_wake_off: self.msg_wake_off(&prefs),
             advert_sent: self.advert_sent.map(|(flood, _)| flood),
             msg_light: self.msg_light_notice.map(|(on, _)| on),
             confirm: if self.confirm.0 != Confirm::None {
@@ -965,12 +969,17 @@ pub async fn display_task(
             u.msg_light_notice = None;
             forced = true;
         }
-        // The published pref has normally caught up by now. If it differs, the glass is wrong.
-        if let Some((off, t)) = u.msg_wake_asked
-            && now >= t
-        {
+        if u.msg_wake_asked.is_some_and(|(_, t)| now >= t) {
             u.msg_wake_asked = None;
-            forced |= shared().2.msg_wake_off != off;
+        }
+        // The Msg wake page is redrawn when the state on the glass is not the one to show: the
+        // command changed it, or a press did not take.
+        if pages.get(u.idx) == Some(&Page::MsgWake)
+            && drawn
+                .as_ref()
+                .is_some_and(|f| f.live.msg_wake_off != u.msg_wake_off(&shared().2))
+        {
+            forced = true;
         }
         if u.advert_flood_until.is_some_and(|t| now >= t) {
             u.advert_flood_until = None;
@@ -1023,7 +1032,10 @@ pub async fn display_task(
                     log::warn!("display: bus error");
                 }
                 crate::btrace!("FLUSH end {} ms", t0.elapsed().as_millis());
-                watch.drawn((frame.live.battery_mv != 0).then_some(frame.live.battery_pct));
+                watch.drawn(
+                    (frame.live.battery_mv != 0).then_some(frame.live.battery_pct),
+                    shown.is_ok(),
+                );
                 drawn = Some(frame);
             }
             forced = false;
@@ -1119,6 +1131,10 @@ pub async fn display_task(
             .any(|e| !(spec.manual_light && matches!(e, BtnEvent::Press(Btn::Prev))));
         if !batch.is_empty() && watch.buttons(acts) {
             forced = true;
+            if watch.held() {
+                // Draw even if the frame is the same: the last refresh may have failed.
+                drawn = None;
+            }
             sched.activity(ms());
         }
 

@@ -1741,8 +1741,8 @@ differences:
   shows the BLE PIN full-screen only while pairing, wakes the screen on a new message, shows UTC,
   and has no vibrate mode. The Msg wake page or `set screen.wake off` stops a message from turning
   the screen on (the stored `zc.wake` pref, on by default; the same on the T096). A screen that is
-  already lit stays lit for a message, and the buzzer and the LED act as before. A first long press
-  on the Advert page sends zero-hop, and a second within 3 s also floods.
+  already lit goes dark at its normal time (a message does not extend it), and the buzzer and the
+  LED act as before. A first long press on the Advert page sends zero-hop, and a second within 3 s also floods.
 - **LilyGo T-Echo**: the e-paper redraws only for a reason, never on a timer: an incoming message,
   a button press, a page change, a GPS fix, a BLE pairing PIN, or a battery change of 10
   percentage points or more since the last redraw. The clock and uptime show the time of the last
@@ -1757,7 +1757,7 @@ differences:
   default). Then, while the front light is off, a message does not redraw the screen and does not
   light it, even with "Msg light" on. The screen shows the new unread count at its next redraw, for
   example after a button press or a touch of the pad. While the light is on, a message redraws the
-  screen and keeps the light on, as before. The buzzer and the LED act as before. The companion UI
+  screen but does not extend the light's time. The buzzer and the LED act as before. The companion UI
   has 13 pages, with Msg wake and no buzzer page. Wake from power-off by touching the pad, pressing
   reset or plugging in USB. GPS standby is a full power-off.
 - **Battery readout on USB (T1, T-Echo, ThinkNode M1, T-Echo Lite)**: while USB power is present the screen shows "USB" in place of the battery percentage and voltage, because the battery sense then reads the charger rail. The CLI and the companion protocol report the measured value as before. No board exposes a charge-status pin, so there is no "Charging".
