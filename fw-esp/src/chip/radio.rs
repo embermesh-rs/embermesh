@@ -133,7 +133,7 @@ pub fn build_chip(pins: LoraPins) -> BoardChip {
 
 /// Builds the driver from the board's pins without touching the chip, after setting up the shared
 /// SPI2 (`chip::shared_spi::init`) on `dma`. A failure there is logged and leaves the radio
-/// without a bus: its probe then fails, and the node runs without a radio.
+/// without a bus: its probe then fails, and the radio service keeps retrying it while the node runs.
 #[cfg(feature = "tdeck-ui")]
 pub fn build_chip(pins: LoraPins, dma: esp_hal::peripherals::DMA_CH0<'static>) -> BoardChip {
     let nss = Output::new(pins.nss, Level::High, OutputConfig::default());

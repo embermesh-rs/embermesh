@@ -33,7 +33,11 @@ struct Fake {
     events: Vec<Ev>,
     regs: HashMap<u16, u8>,
     status: u8,
+    /// MISO held at this byte, whatever is asked: the chip still takes commands and raises DIO1.
+    silent: Option<u8>,
     irq: u16,
+    /// What GetPacketType reads: GFSK after a reset.
+    packet_type: u8,
     rx_len: u8,
     rx_offset: u8,
     pkt: [u8; 3],
@@ -46,7 +50,8 @@ struct Fake {
     device_errors_after_cal: u16,
     rssi_raw: u8,
     busy_stuck: bool,
-    /// BUSY level: high while the chip sleeps. Cleared by a bare NSS edge or by waiting.
+    /// BUSY level: high while the chip sleeps. Cleared by a bare NSS edge, and by waiting unless
+    /// the chip sleeps in its cycle, for longer than any wait here.
     busy_high: bool,
     /// The next SPI transaction finds the chip asleep: its NSS edge aborts duty cycle (status
     /// STBY_RC) and BUSY rises for the wake.
@@ -75,7 +80,7 @@ struct Fake {
 }
 
 /// Opcodes that only read: the set allowed before identification.
-const READ_ONLY_OPCODES: [u8; 8] = [
+const READ_ONLY_OPCODES: [u8; 9] = [
     READ_REGISTER,
     READ_BUFFER,
     GET_STATUS,
@@ -84,6 +89,7 @@ const READ_ONLY_OPCODES: [u8; 8] = [
     GET_RX_BUFFER_STATUS,
     GET_PACKET_STATUS,
     GET_DEVICE_ERRORS,
+    GET_PACKET_TYPE,
 ];
 
 /// STBY_RC (2) with "data available" (2).
@@ -119,6 +125,7 @@ impl Fake {
     fn respond(&mut self, w: &[u8], buf: &mut [u8]) {
         match w[0] {
             GET_STATUS => buf[0] = self.status,
+            GET_PACKET_TYPE => buf.copy_from_slice(&[self.status, self.packet_type]),
             READ_REGISTER => {
                 let addr = u16::from_be_bytes([w[1], w[2]]);
                 for (i, b) in buf.iter_mut().enumerate() {
@@ -164,7 +171,7 @@ impl Fake {
         if w == [SET_STANDBY, STANDBY_RC] {
             self.busy_high = false;
         }
-        if w == [GET_STATUS, 0x00] {
+        if w == [GET_STATUS, 0x00] && self.busy_high {
             // Bare NSS edge: wakes a sleeping chip into STBY_RC.
             self.busy_high = false;
             self.status = 0x22;
@@ -172,7 +179,14 @@ impl Fake {
         match w[0] {
             SET_STANDBY if w[1] == STANDBY_XOSC => self.status = 0x32,
             SET_STANDBY => self.status = 0x22,
+            SET_RX => self.status = 0x52,
             SET_CAD_PARAMS => self.cad_exit = w[4],
+            SET_PACKET_TYPE => self.packet_type = w[1],
+            // As measured on an SX1262 (0x38) and as the datasheet has it for the SX1261.
+            SET_PA_CONFIG => {
+                let ocp = if w[3] == 0x01 { OCP_SX1261 } else { OCP_SX1262 };
+                self.regs.insert(REG_OCP, ocp);
+            }
             SET_TX => self.status = STATUS_TX,
             SET_RX_TX_FALLBACK_MODE => self.fallback = w[1],
             SET_RX_DUTY_CYCLE => {
@@ -240,12 +254,24 @@ impl SpiDevice for Spi {
         if core::mem::take(&mut f.sleep_race) {
             f.status = 0x22;
             f.busy_high = true;
+            f.dc_running = false;
         }
         let mut w = Vec::new();
         for op in ops.iter_mut() {
             match op {
                 Operation::Write(b) => w.extend_from_slice(b),
-                Operation::Read(buf) => f.respond(&w, buf),
+                Operation::Read(buf) => {
+                    f.respond(&w, buf);
+                    if let Some(b) = f.silent {
+                        buf.fill(b);
+                    }
+                }
+                Operation::TransferInPlace(b) => {
+                    w.extend_from_slice(b);
+                    // The status byte comes out behind the opcode.
+                    let status = f.silent.unwrap_or(f.status);
+                    b.fill(status);
+                }
                 Operation::DelayNs(_) => {}
                 _ => panic!("unexpected SPI operation"),
             }
@@ -282,7 +308,11 @@ impl Wait for Busy {
     }
     async fn wait_for_low(&mut self) -> Result<(), Infallible> {
         let stalled = core::mem::take(&mut self.0.borrow_mut().stall_next);
-        if stalled || self.0.borrow().busy_stuck {
+        let forever = {
+            let f = self.0.borrow();
+            stalled || f.busy_stuck || (f.busy_high && f.dc_running)
+        };
+        if forever {
             pending().await
         } else {
             // The chip finishes waking while we wait.
@@ -627,34 +657,42 @@ fn init_sequence() {
     assert_eq!(u16::from_be_bytes([irq[3], irq[4]]), DIO1_MASK);
     assert_eq!(DIO1_MASK & (IRQ_PREAMBLE_DETECTED | IRQ_HEADER_ERR), 0);
     assert_eq!(fk.reg(REG_OCP), OCP_SX1262);
-    // Retention list: three entries, 0x08AC, 0x0889 then 0x08B5 (SX1262 only).
-    assert_eq!(fk.reg(REG_RETENTION_LIST), 3);
+    // Retention list, full: 0x08AC, 0x0889, 0x08B5 (SX1262 only) and OCP.
+    assert_eq!(fk.reg(REG_RETENTION_LIST), 4);
     assert_eq!(
-        (1..=6)
+        (1..=8)
             .map(|i| fk.reg(REG_RETENTION_LIST + i))
             .collect::<Vec<_>>(),
-        [0x08, 0xAC, 0x08, 0x89, 0x08, 0xB5]
+        [0x08, 0xAC, 0x08, 0x89, 0x08, 0xB5, 0x08, 0xE7]
     );
 }
 
+/// The list is written whole, whatever the chip reads as, so a misread cannot end up in it.
 #[test]
-fn init_is_idempotent_on_retention_list() {
-    let f = Fake::sx1262();
-    let mut d = dut(&f);
-    block_on(d.probe()).unwrap();
-    block_on(d.init(&HW)).unwrap();
-    block_on(d.init(&HW)).unwrap();
-    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 3);
-}
-
-#[test]
-fn retention_list_corrupt_count_is_reset() {
-    let f = Fake::sx1262();
-    f.borrow_mut().regs.insert(REG_RETENTION_LIST, 0xFF);
-    let mut d = dut(&f);
-    block_on(d.probe()).unwrap();
-    block_on(d.init(&HW)).unwrap();
-    assert_eq!(f.borrow().reg(REG_RETENTION_LIST), 3);
+fn a_wrong_retention_list_is_replaced_at_init_and_by_an_agc_reset() {
+    for count in [0, 2, 4, 5, 0xFF] {
+        let f = Fake::sx1262();
+        let mut d = dut(&f);
+        block_on(d.probe()).unwrap();
+        for agc_reset in [false, true] {
+            for i in 0..9 {
+                let v = if i == 0 { count } else { 0x55 };
+                f.borrow_mut().regs.insert(REG_RETENTION_LIST + i, v);
+            }
+            if agc_reset {
+                block_on(d.agc_reset()).unwrap();
+            } else {
+                block_on(d.init(&HW)).unwrap();
+            }
+            assert_eq!(
+                (0..9)
+                    .map(|i| f.borrow().reg(REG_RETENTION_LIST + i))
+                    .collect::<Vec<_>>(),
+                [4, 0x08, 0xAC, 0x08, 0x89, 0x08, 0xB5, 0x08, 0xE7],
+                "count {count}, AGC reset {agc_reset}"
+            );
+        }
+    }
 }
 
 /// The 0x08B5 accesses in the SPI log, in order: `true` for a write.
@@ -722,19 +760,25 @@ fn agc_reset_reapplies_the_strong_signal_bit_after_calibration() {
 
 #[test]
 fn other_chips_leave_the_strong_signal_register_alone() {
-    let f = Fake::sx1262();
-    f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0x20);
-    let mut d = dut_for(&f, LoraChipKind::Sx1261);
-    let hw = LoraHwCaps {
-        chip: LoraChipKind::Sx1261,
-        ..HW
-    };
-    block_on(d.probe()).unwrap();
-    block_on(d.init(&hw)).unwrap();
-    block_on(d.agc_reset()).unwrap();
-    let fk = f.borrow();
-    assert!(strong_signal_accesses(&fk).is_empty());
-    assert_eq!(fk.reg(REG_RETENTION_LIST), 2);
+    for chip in [LoraChipKind::Sx1261, LoraChipKind::Sx1268] {
+        let f = Fake::sx1262();
+        f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0x20);
+        let mut d = dut_for(&f, chip);
+        let hw = LoraHwCaps { chip, ..HW };
+        block_on(d.probe()).unwrap();
+        block_on(d.init(&hw)).unwrap();
+        block_on(d.agc_reset()).unwrap();
+        let fk = f.borrow();
+        assert!(strong_signal_accesses(&fk).is_empty());
+        // 0x08AC, 0x0889 and OCP.
+        assert_eq!(
+            (0..7)
+                .map(|i| fk.reg(REG_RETENTION_LIST + i))
+                .collect::<Vec<_>>(),
+            [3, 0x08, 0xAC, 0x08, 0x89, 0x08, 0xE7],
+            "{chip:?}"
+        );
+    }
 }
 
 #[test]
@@ -1416,6 +1460,7 @@ fn cad_then_tx_clear_keeps_the_oscillator_until_the_full_power_tx() {
                 SET_STANDBY,
                 SET_TX_PARAMS,
                 CLEAR_IRQ_STATUS,
+                GET_PACKET_TYPE,
                 SET_TX
             ]
         );
@@ -1659,6 +1704,7 @@ fn cad_then_tx_stops_the_low_power_start_before_any_rf_line_moves() {
             lna,
             Ev::Spi(std::vec![SET_TX_PARAMS, 22, RAMP_800_US]),
             Ev::Spi(std::vec![CLEAR_IRQ_STATUS, 0x03, 0xFF]),
+            Ev::Spi(std::vec![GET_PACKET_TYPE]),
             Ev::Spi(std::vec![SET_TX, 0x09, 0xC4, 0x00]),
         ]
     );
@@ -1683,10 +1729,11 @@ fn start_tx_sets_the_rf_lines_before_the_irq_clear() {
     let mut want = lines(false, true).to_vec();
     want.extend([
         Ev::Spi(std::vec![CLEAR_IRQ_STATUS, 0x03, 0xFF]),
+        Ev::Spi(std::vec![GET_PACKET_TYPE]),
         Ev::Spi(std::vec![SET_TX, 0x09, 0xC4, 0x00]),
     ]);
     let fk = f.borrow();
-    assert_eq!(fk.events[fk.events.len() - 5..], want);
+    assert_eq!(fk.events[fk.events.len() - 6..], want);
 }
 
 /// BUSY times out after a clear verdict and again in the caller's standby: the chip may still be
@@ -1742,7 +1789,7 @@ fn standby_rssi_and_status() {
     block_on(d.start_rx_continuous()).unwrap();
     f.borrow_mut().rssi_raw = 0xF0;
     assert_eq!(block_on(d.rssi_inst()), Ok(-120));
-    assert_eq!(block_on(d.status()), Ok(0x22));
+    assert_eq!(block_on(d.status()), Ok(0x52));
     block_on(d.standby()).unwrap();
     assert_eq!(d.mode(), Mode::Standby);
     assert_eq!(f.borrow().rx_en_log.last(), Some(&false));
@@ -1819,13 +1866,34 @@ fn sleep_is_cold_and_forgets_init() {
         block_on(d.start_rx_continuous()),
         Err(Error::NotInitialized)
     ));
-    // Not probed: refused without touching the bus.
+    // Not probed: held in reset too, without touching the bus.
     let f2 = Fake::sx1262();
     let mut d2 = dut(&f2);
     assert!(matches!(
         block_on(LoRaChip::sleep(&mut d2)),
         Err(Error::NotProbed)
     ));
+    assert!(f2.borrow().log.is_empty());
+    assert_eq!(f2.borrow().reset_log, [false]);
+}
+
+/// A chip that hangs, or that a restart did not find, draws no power while the node is off.
+#[test]
+fn sleep_holds_a_dead_chip_in_reset() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().busy_stuck = true;
+    assert_eq!(block_on(d.sleep()), Err(Error::BusyTimeout));
+    assert_eq!(f.borrow().reset_log.last(), Some(&false));
+    assert_eq!(f.borrow().rx_en_log.last(), Some(&false));
+
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    f.borrow_mut().silent = Some(0xFF);
+    assert!(block_on(d.probe()).is_err());
+    assert_eq!(f.borrow().reset_log.last(), Some(&true));
+    assert_eq!(block_on(d.sleep()), Err(Error::NotProbed));
+    assert_eq!(f.borrow().reset_log.last(), Some(&false));
 }
 
 #[test]
@@ -1892,7 +1960,7 @@ fn dc_start_sequence() {
     assert!(!ops.contains(&SET_RX), "no continuous SetRx");
     assert_eq!(d.mode(), Mode::Rx);
     // The retention list installed by init keeps the RX gain across the cycle's sleeps.
-    assert_eq!(fk.reg(REG_RETENTION_LIST), 3);
+    assert_eq!(fk.reg(REG_RETENTION_LIST), 4);
     assert_eq!(
         [
             fk.reg(REG_RETENTION_LIST + 1),
@@ -1995,6 +2063,23 @@ fn read_wake_resumes_the_cycle_right_after_the_read() {
     f.borrow_mut().log.clear();
     block_on(d.status()).unwrap();
     assert_eq!(f.borrow().opcodes(), [GET_STATUS]);
+}
+
+/// BUSY high for longer than a command takes is no proof of sleep: a chip that turns out to be in RX
+/// may be receiving.
+#[test]
+fn a_read_never_restarts_the_cycle_of_a_chip_in_rx() {
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    f.borrow_mut().irq = IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID;
+    for _ in 0..2 {
+        f.borrow_mut().stall_next = true;
+        assert_eq!(block_on(d.check()), Ok(ChipHealth::Good));
+    }
+    let fk = f.borrow();
+    assert!(!fk.stall_next && fk.opcodes().contains(&GET_STATUS));
+    assert!(!fk.opcodes().contains(&SET_RX_DUTY_CYCLE));
+    assert_eq!(fk.irq, IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID);
 }
 
 #[test]
@@ -2683,6 +2768,277 @@ fn release_returns_the_fem_line() {
     let d = fem_ready(&f);
     let (_, pins, _) = d.release();
     assert!(pins.lna_bypass.is_some() && pins.tx_en.is_none());
+}
+
+// --- chip health ------------------------------------------------------------
+
+/// What a cold reset leaves behind.
+fn cold_reset(f: &Shared) {
+    let mut fk = f.borrow_mut();
+    fk.status = 0x22;
+    fk.dc_running = false;
+    fk.regs.insert(REG_OCP, 0x18);
+    fk.packet_type = PACKET_TYPE_GFSK;
+}
+
+/// OCP cannot tell: the transmit itself has set it by the time the chip would go on air.
+#[test]
+fn a_reset_chip_is_never_told_to_transmit() {
+    let p = cad_params_for(&modem());
+    for cad in [false, true] {
+        let f = Fake::sx1262();
+        let mut d = ready(&f);
+        cold_reset(&f);
+        f.borrow_mut().cad_result = Some(false);
+        f.borrow_mut().log.clear();
+        let e = if cad {
+            block_on(d.cad_then_tx(&p, &[1])).unwrap_err()
+        } else {
+            block_on(d.start_tx(&[1])).unwrap_err()
+        };
+        assert_eq!(e, Error::SettingsLost(PACKET_TYPE_GFSK));
+        assert_eq!(Dut::error_health(&e), ChipHealth::Reset);
+        assert_eq!(f.borrow().reg(REG_OCP), OCP_SX1262);
+        let ops = f.borrow().opcodes();
+        assert!(!ops.contains(&SET_CAD) && !ops.contains(&SET_TX), "{cad}");
+    }
+}
+
+/// No byte a bus sticks at lets a transmit begin.
+#[test]
+fn nothing_is_sent_over_a_bus_stuck_at_any_byte() {
+    let p = cad_params_for(&modem());
+    for byte in 0..=0xFF {
+        for cad in [false, true] {
+            let f = Fake::sx1262();
+            let mut d = ready(&f);
+            f.borrow_mut().cad_result = Some(false);
+            f.borrow_mut().silent = Some(byte);
+            f.borrow_mut().log.clear();
+            let e = if cad {
+                block_on(d.cad_then_tx(&p, &[1])).unwrap_err()
+            } else {
+                block_on(d.start_tx(&[1])).unwrap_err()
+            };
+            assert_eq!(e, Error::NoAnswer(byte));
+            let ops = f.borrow().opcodes();
+            assert!(!ops.contains(&SET_CAD) && !ops.contains(&SET_TX), "{byte}");
+        }
+    }
+}
+
+/// Its OCP is the same after a reset, so only the packet type can tell, before `configure` sets it.
+#[test]
+fn a_reset_sx1261_fails_the_next_configuration() {
+    let f = Fake::sx1262();
+    let mut d = dut_for(&f, LoraChipKind::Sx1261);
+    let hw = LoraHwCaps {
+        chip: LoraChipKind::Sx1261,
+        max_power_dbm: 14,
+        ..HW
+    };
+    let cfg = ModemConfig {
+        tx_power_dbm: 14,
+        ..modem()
+    };
+    block_on(async {
+        d.probe().await.unwrap();
+        d.init(&hw).await.unwrap();
+        d.configure(&cfg).await.unwrap();
+        cold_reset(&f);
+        assert_eq!(f.borrow().reg(REG_OCP), OCP_SX1261);
+        let e = d.configure(&cfg).await.unwrap_err();
+        assert_eq!(e, Error::SettingsLost(PACKET_TYPE_GFSK));
+        assert_eq!(d.config(), None);
+    });
+}
+
+#[test]
+fn reset_pulses_the_line_then_turns_the_rf_path_off_without_spi() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_tx(&[1])).unwrap();
+    f.borrow_mut().log.clear();
+    f.borrow_mut().reset_log.clear();
+    block_on(d.reset()).unwrap();
+    assert_eq!(f.borrow().reset_log, [false, true]);
+    assert!(f.borrow().log.is_empty());
+    assert_eq!(d.mode(), Mode::Unknown);
+}
+
+/// `init` sets OCP before anything else, so that a reset in the middle of it shows afterwards.
+#[test]
+fn a_reset_during_init_fails_the_configuration() {
+    let f = Fake::sx1262();
+    let mut d = dut(&f);
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    let ops = f.borrow().opcodes();
+    let at = |op| ops.iter().position(|o| *o == op).unwrap();
+    assert!(at(WRITE_REGISTER) < at(SET_REGULATOR_MODE));
+    cold_reset(&f);
+    // The rest of `init` set the type after the reset, so that only OCP can tell.
+    f.borrow_mut().packet_type = PACKET_TYPE_LORA;
+    assert_eq!(
+        block_on(d.configure(&modem())),
+        Err(Error::SettingsLost(0x18))
+    );
+}
+
+#[test]
+fn check_passes_a_sound_chip_in_every_mode_and_writes_nothing() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good), "standby");
+    block_on(d.start_rx_continuous()).unwrap();
+    f.borrow_mut().log.clear();
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good), "continuous RX");
+    assert_eq!(
+        f.borrow().log,
+        [
+            std::vec![READ_REGISTER, 0x08, 0xE7, 0x00],
+            std::vec![GET_PACKET_TYPE]
+        ]
+    );
+    // Awake in a duty cycle: read, and left alone.
+    let f = Fake::sx1262();
+    let mut d = cycling(&f);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good), "duty cycle");
+    assert_eq!(f.borrow().opcodes(), [READ_REGISTER, GET_PACKET_TYPE]);
+}
+
+#[test]
+fn check_sees_a_silent_bus_and_a_reset_chip() {
+    for silent in [0x00, 0xFF] {
+        let f = Fake::sx1262();
+        let mut d = ready(&f);
+        block_on(d.start_rx_continuous()).unwrap();
+        f.borrow_mut().silent = Some(silent);
+        assert_eq!(block_on(d.check()), Ok(ChipHealth::NoAnswer));
+    }
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    cold_reset(&f);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+    // Put back into RX by the service, but without its settings.
+    block_on(d.start_rx_continuous()).unwrap();
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+    // A transmit that failed halfway has written OCP again, and an SX1261 keeps it at the reset
+    // value: the packet type shows it.
+    f.borrow_mut().regs.insert(REG_OCP, OCP_SX1262);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+    f.borrow_mut().packet_type = PACKET_TYPE_LORA;
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good));
+    f.borrow_mut().status = 0x22;
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+}
+
+#[test]
+fn configure_fails_when_nothing_answers_and_writes_no_garbage() {
+    for silent in [0x00, 0xFF] {
+        let f = Fake::sx1262();
+        let mut d = ready(&f);
+        f.borrow_mut().regs.insert(REG_TX_MODULATION, 0xA5);
+        f.borrow_mut().silent = Some(silent);
+        assert_eq!(
+            block_on(d.configure(&modem())),
+            Err(Error::NoAnswer(silent))
+        );
+        assert_eq!(d.config(), None);
+        assert_eq!(f.borrow().reg(REG_TX_MODULATION), 0xA5);
+        let list = f.borrow().reg(REG_RETENTION_LIST);
+        assert!(block_on(d.agc_reset()).is_err());
+        assert_eq!(f.borrow().reg(REG_RETENTION_LIST), list);
+        // Back again.
+        f.borrow_mut().silent = None;
+        assert_eq!(block_on(d.configure(&modem())), Ok(()));
+    }
+}
+
+#[test]
+fn a_busy_line_that_never_falls_counts_as_no_answer() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    f.borrow_mut().busy_stuck = true;
+    let e = block_on(d.configure(&modem())).unwrap_err();
+    assert_eq!(e, Error::BusyTimeout);
+    assert_eq!(Dut::error_health(&e), ChipHealth::NoAnswer);
+}
+
+/// The length of the last transmit stays in a chip that does not hear the one for RX. It must be sent
+/// again, not taken for set: the receiver would drop every longer frame.
+#[test]
+fn a_receive_length_the_chip_did_not_hear_is_sent_again() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    let lengths = |f: &Shared| {
+        let fk = f.borrow();
+        let sent = fk.log.iter().filter(|w| w[0] == SET_PACKET_PARAMS);
+        sent.map(|w| w[4]).collect::<Vec<_>>()
+    };
+    for silent in [0x00, 0xFF] {
+        block_on(d.start_tx(&[1, 2, 3])).unwrap();
+        f.borrow_mut().log.clear();
+        f.borrow_mut().silent = Some(silent);
+        let e = Err(Error::NoAnswer(silent));
+        assert_eq!(block_on(d.start_rx_continuous()), e);
+        assert_eq!(lengths(&f), [0xFF, 0xFF], "asked twice");
+        assert!(!f.borrow().opcodes().contains(&SET_RX));
+        f.borrow_mut().silent = None;
+        block_on(d.start_rx_duty_cycle(&WIN)).unwrap();
+        assert_eq!(lengths(&f), [0xFF; 3]);
+        // Known now, so not sent again.
+        block_on(d.start_rx_continuous()).unwrap();
+        assert_eq!(lengths(&f), [0xFF; 3]);
+    }
+}
+
+/// A bus stuck at 0x38 reads as the right OCP and as STBY_XOSC, a mode the driver never uses.
+#[test]
+fn configure_does_not_take_a_stuck_bus_for_the_right_ocp() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    f.borrow_mut().silent = Some(OCP_SX1262);
+    let e = block_on(d.configure(&modem())).unwrap_err();
+    assert_eq!(e, Error::NoAnswer(OCP_SX1262));
+    assert_eq!(Dut::error_health(&e), ChipHealth::NoAnswer);
+    assert_eq!(d.config(), None);
+    f.borrow_mut().silent = None;
+    assert_eq!(block_on(d.configure(&modem())), Ok(()));
+}
+
+#[test]
+fn a_silent_chip_reports_no_irq_and_no_cad_result() {
+    for silent in [0x00, 0xFF] {
+        let f = Fake::sx1262();
+        let mut d = ready(&f);
+        block_on(d.start_rx_continuous()).unwrap();
+        f.borrow_mut().irq = IRQ_RX_DONE;
+        f.borrow_mut().silent = Some(silent);
+        assert_eq!(block_on(d.take_irq()), Err(Error::NoAnswer(silent)));
+        // Nor does the channel pass for idle.
+        assert_eq!(block_on(d.irq_status()), Err(Error::NoAnswer(silent)));
+        f.borrow_mut().cad_result = Some(false);
+        assert_eq!(
+            block_on(d.cad(&cad_params_for(&modem()))),
+            Err(Error::NoAnswer(silent))
+        );
+    }
+}
+
+#[test]
+fn an_irq_is_taken_whatever_the_status_byte_says() {
+    let f = Fake::sx1262();
+    let mut d = ready(&f);
+    block_on(d.start_tx(&[1])).unwrap();
+    f.borrow_mut().status = 0xFF;
+    f.borrow_mut().irq = IRQ_TX_DONE;
+    assert_eq!(block_on(d.take_irq()), Ok(Irq::TX_DONE));
+    assert_eq!(block_on(d.take_irq()), Err(Error::NoAnswer(0xFF)));
+    // The status byte of a chip in RX, as read on hardware.
+    f.borrow_mut().status = 0xD2;
+    assert_eq!(block_on(d.take_irq()), Ok(Irq::empty()));
 }
 
 /// A reset loses everything the chip was told. The service's recovery (probe, init, configure)

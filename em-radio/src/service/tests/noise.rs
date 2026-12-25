@@ -390,6 +390,107 @@ fn the_rssi_start_up_lets_no_transmit_past_the_interference_check() {
     });
 }
 
+/// Three failed checks at samples taken from the mesh clock `now` on, up to the receive start of the
+/// restart they lead to, with no time passed since. Returns the clock for the next sample.
+async fn restart_chip(fake: &Fake, port: &mut RadioPort, mut now: u32) -> u32 {
+    let (restarts, starts) = (port.control().restarts().0, fake.count("start_rx"));
+    fake.st().health = ChipHealth::Reset;
+    while port.control().restarts().0 == restarts {
+        port.maintenance(now);
+        settle().await;
+        now += NOISE_FLOOR_INTERVAL_MS;
+    }
+    until("rx", || fake.count("start_rx") > starts).await;
+    assert!(port.is_radio_ready());
+    now
+}
+
+/// A chip restart starts the receiver, whose RSSI then climbs from the bottom of the scale. The
+/// transmit that is due at once waits for it and is held by the noise, and the sample that is due
+/// with it takes no low reading into the floor.
+#[test]
+fn a_transmit_and_a_floor_sample_right_after_a_chip_restart_wait_for_the_rssi() {
+    with_threshold(async |fake, port| {
+        fake.st().rssi = -60;
+        let now = restart_chip(fake, port, NOISE_FLOOR_INTERVAL_MS).await;
+        // The floor stays: every sample in it follows a check that finds a reset chip.
+        assert_eq!(port.noise_floor(), QUIET);
+        let reads = fake.count("rssi");
+        port.maintenance(now);
+        assert_eq!(send_for(port, 9).await, None);
+        assert_eq!(
+            fake.count("rssi"),
+            reads,
+            "nothing is read during the climb"
+        );
+        run_ms(5).await;
+        assert_eq!(port.take_send_outcome(), Some(TxOutcome::Gated));
+        assert_eq!(fake.count("start_tx"), 0);
+        // One burst of the noise: the second sample weighs as much as the first. The transmit, the
+        // sample and the maintenance look at the threshold once each.
+        assert_eq!(port.noise_floor(), -85);
+        assert_eq!(fake.count("rssi"), reads + 3 + 8);
+    });
+    // The sample alone, during the climb: read again, and not taken for a quieter channel.
+    with_threshold(async |fake, port| {
+        let now = restart_chip(fake, port, NOISE_FLOOR_INTERVAL_MS).await;
+        let reads = fake.count("rssi");
+        MockDriver::get().advance(Duration::from_micros(300));
+        port.maintenance(now);
+        run_ms(15).await;
+        assert_eq!(port.noise_floor(), QUIET);
+        assert_eq!(fake.count("rssi"), reads + 2 + 16);
+    });
+}
+
+/// Equal readings counted before a restart say nothing about the fresh chip.
+#[test]
+fn a_chip_restart_clears_the_evidence_for_a_jammed_agc() {
+    let _c = clock();
+    let Rig {
+        fake, mut service, ..
+    } = rig();
+    block_on(async {
+        assert!(service.bring_up().await);
+        service.stage = Stage::Initialised;
+        service.reconfigure(false).await;
+        advance_ms(AGC_IDLE_RESET_MS);
+        service.agc = AgcWatch {
+            last_activity: Some(Instant::from_ticks(0)),
+            frozen: AGC_STUCK_RSSI_SAMPLES,
+            ..AgcWatch::default()
+        };
+        service.restart(RadioFault::ChipReset).await;
+        service.pursue().await;
+        assert!(service.rx_armed);
+        assert_eq!(service.rx_entry, Instant::now());
+        service.maintenance().await;
+        assert_eq!(fake.count("agc_reset"), 0);
+    });
+}
+
+/// From duty cycle, a chip that fails its check is asked twice and not read, although a first sample
+/// would be read twice.
+#[test]
+fn a_failed_check_from_duty_cycle_ends_the_sample() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        fake.st().health = ChipHealth::NoAnswer;
+        port.maintenance(0);
+        run_ms(30).await;
+        assert!(port.control().rx_duty_cycle_active());
+        assert_eq!(port.control().restarts().0, 0);
+    });
+    assert_eq!((fake.count("check"), fake.count("rssi")), (2, 0));
+}
+
 /// The receive that a busy CAD probe goes on to is one the chip starts, with the same climb.
 #[test]
 fn the_receive_after_a_cad_probe_is_waited_for_too() {

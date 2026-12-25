@@ -63,6 +63,55 @@ illegal where you are, so it listens but does not transmit.
   `tx_enabled=0 (settings not applied)`, and after 8 s the node sets the error flag for a radio that
   is not receiving. ZephCore logs a failed setting, goes on with whatever the radio holds, and tries
   again only at the next change or receive recovery.
+- **Restart of the radio chip.** The node notices when its radio chip stops answering or loses its
+  settings (a supply dip can do both). It then resets the chip and sets it up again. ZephCore does
+  not check its radio chip this way.
+  - *What it checks.* An SX126x must answer with a valid status, hold a register that a reset
+    changes, and be set to LoRa. An LR1110 or LR2021 must answer with a valid status, and that
+    status must not name a reset since the last setup. While the node listens without a pause
+    (`rxduty` off), the chip must also say that it receives. If an LR1110 or LR2021 goes on naming a
+    reset right after its setup, the node logs that and ignores it. It then finds a reset only while
+    the chip should receive but does not say so, or when three transmits in a row fail.
+  - *When.* At each noise-floor sample, and after every eighth radio event. Three failed checks in a
+    row mean that the chip is not usable. The samples come once per `probe.interval`, so that takes
+    up to about 40 s at the default of 15 s, and up to about 520 s at 255 s.
+  - *Faster ways.* The node asks the chip once more right before a channel check and right before a
+    packet goes out. A chip that was reset is then restarted at once, and the packet stays in the
+    queue. An LR1110 or LR2021 also shows a reset when it is recalibrated, when it takes new
+    settings and when its receiver is started. If a channel check or a transmit fails in any other
+    way, the chip is checked twice right away, and restarted if both checks fail. Three radio events
+    in a row without a cause to read have the chip checked at each further one. Three failed starts
+    of receive in a row restart it. New settings begin with a reset if the last check failed and a
+    second one fails too.
+  - *Failed transmits.* Three transmits that fail in a row restart the chip, even if it passes its
+    checks. Only a packet that was sent, or the restart, starts this count again.
+  - *Channel probes.* If three probes in a row do not finish on a chip that passes its check, the
+    chip is restarted once. If three more fail after that, the probes stop until the radio settings
+    change or the chip is restarted for another reason. The log says so once. The node goes on
+    receiving and sending.
+  - *What it does not find.* A chip that answers correctly but hears nothing.
+  - *What costs a packet.* A reset while a packet is on the air is found only when the end of the
+    packet does not come, after at least 5 s, and that packet is lost. The same goes for a chip that
+    is reset in the instant between the last check and the start of the packet.
+  - *Pauses.* The first restart comes at once. If the chip fails again within 5 minutes, the node
+    waits 250 ms before the next one, and the pause doubles each time, up to 32 s. If the chip
+    answers, and was reset or failed only at transmits or channel probes, the pause stays at 1 s or
+    less for the first 5 restarts. It grows past that only if no packet was sent or received since
+    the first of them. A supply that is too weak to transmit would otherwise restart the chip about
+    once a second for ever. The node keeps trying for as long as it takes. A chip that does not
+    answer at boot is retried the same way.
+  - *Meanwhile* nothing is sent, and `get radio.active` shows `settings not applied`. Afterwards it
+    shows `restarts=<n> (<reason>)`. The repeater, room server, sensor and companion set the error
+    flag for a radio that is not receiving. A packet that a chip in doubt refuses does not count as
+    a busy channel.
+  - *A reset does not cure every chip.* One that the supply dip left locked up needs its power
+    removed. Until then the node keeps trying.
+  - With `rxduty` on, an event line that is stuck high would have the node start its receiver again
+    and again. From the third time in a row it waits 250 ms, then 500 ms, then 1 s each time.
+  - When settings are applied to an SX126x, the register and the packet type are read back, so a
+    silent chip does not count as configured. The register (the current limit of the PA) is also on
+    the list of those the chip keeps while it sleeps, which ZephCore's is not. EmberMesh writes that
+    list whole; ZephCore adds to what it reads.
 - A KISS modem has no stored preset. The host must send `SET_RADIO` after every boot, or `DATA`
   frames get `TX_DONE 0`.
 
@@ -304,7 +353,8 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
 - `get mac.throttled` is new (repeater, room server, sensor): datagrams not decrypted because
   their source hash spent its failure budget, since boot.
 - `get radio.active` is new. It also shows the RX duty-cycle state (`dc:on`, `dc:off`,
-  `dc:fallback` or `dc:forced-off`).
+  `dc:fallback` or `dc:forced-off`) and, once the radio chip had to be restarted, how often and why
+  (`restarts=<n> (<reason>)`).
 - `advert`, `advert.zerohop` and `discover.neighbors` refuse while transmit is off.
 - `set tx` refuses a value above the board's ceiling (22 dBm on most boards, 19 on the B&Q Station G2, 17 on the AB Labs LR2021 carrier).
 - `erase` and `region save` always reply `OK`, even if the write fails.
@@ -2002,7 +2052,8 @@ that comes in needs a free place in the same pool.
     chip reads too low just after the start. ZephCore reads when the chip happens to be awake.
   - The first 8 samples after the start move the floor faster than later ones. ZephCore repeats this
     every 256 samples (about once an hour), so one sample of interference can then move its floor by
-    half the difference. EmberMesh does it only after the start.
+    half the difference. EmberMesh does it only after the start. A restart of the radio chip keeps
+    the floor.
   - A dropped reading still counts for the check that finds a jammed receiver. Otherwise a receiver
     that reads nothing but the bottom of the scale would never be reset.
 - **LR2021 image recalibration** (LR2021 radios only). The baseline temperature is set when the

@@ -238,6 +238,7 @@ impl<R: Radio> CliHost for Host<'_, '_, R> {
             gate,
             blocked: self.sys.radio.tx_blocked(),
             diag: self.sys.radio.rx_diag(),
+            restarts: self.sys.radio.restarts(),
             dc: dc_state(&self.inner().prefs, RoleKind::Sensor, &*self.sys.radio),
         })
     }

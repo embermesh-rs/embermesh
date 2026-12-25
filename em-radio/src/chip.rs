@@ -1,8 +1,8 @@
 //! The async LoRa chip interface every driver implements.
 
 use crate::types::{
-    CadParams, CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, Irq, LoraHwCaps, ModemConfig, RxMeta,
-    RxRead,
+    CadParams, CadProbe, CadTx, ChipCaps, ChipHealth, ChipInfo, DcWindow, Irq, LoraHwCaps,
+    ModemConfig, RxMeta, RxRead,
 };
 
 /// Async LoRa transceiver.
@@ -33,6 +33,12 @@ pub trait LoRaChip {
     /// sent before this returns `Ok`.
     async fn probe(&mut self) -> Result<ChipInfo, Self::Error>;
 
+    /// Pulse the chip's reset line, which ends whatever it does even if it takes no command. The
+    /// chip needs [`probe`](Self::probe) and [`init`](Self::init) afterwards. Default: nothing.
+    async fn reset(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// One-time chip setup for the board wiring: TCXO, RF switch, regulator,
     /// IRQ routing. Requires a successful probe. Leaves the chip in standby.
     async fn init(&mut self, hw: &LoraHwCaps) -> Result<(), Self::Error>;
@@ -45,6 +51,13 @@ pub trait LoRaChip {
     /// then blocks transmit until a configuration asked for is applied.
     fn is_config_refused(_e: &Self::Error) -> bool {
         false
+    }
+
+    /// What a [`configure`](Self::configure) error says about the chip itself: other than `Good`,
+    /// it did not answer, or lost what [`init`](Self::init) set, so that only a reset and a new
+    /// `init` can help.
+    fn error_health(_e: &Self::Error) -> ChipHealth {
+        ChipHealth::Good
     }
 
     /// Enter continuous receive.
@@ -115,6 +128,13 @@ pub trait LoRaChip {
     /// Default: nothing, `false`.
     fn set_fem_rx_gain(&mut self, _on: bool) -> bool {
         false
+    }
+
+    /// Health check of a chip in RX, a few bytes of SPI: does it answer, and does it still hold
+    /// what `init` and `configure` gave it? The service asks at each noise-floor sample, when the
+    /// chip is awake anyway. A failed read counts as [`ChipHealth::NoAnswer`]. Default: no check.
+    async fn check(&mut self) -> Result<ChipHealth, Self::Error> {
+        Ok(ChipHealth::Unsupported)
     }
 
     /// Enter the lowest-power sleep for power-off: no retention, no wake

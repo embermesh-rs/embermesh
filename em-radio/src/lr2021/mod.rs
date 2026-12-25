@@ -34,8 +34,8 @@ use embedded_hal_async::spi::{Operation, SpiDevice};
 use crate::chip::LoRaChip;
 use crate::timing::cad_timeout_ms;
 use crate::types::{
-    CadParams, CadTx, ChipCaps, ChipInfo, Irq, LoraChipKind, LoraHwCaps, ModemConfig, RxMeta,
-    RxRead,
+    CadParams, CadTx, ChipCaps, ChipHealth, ChipInfo, Irq, LoraChipKind, LoraHwCaps, ModemConfig,
+    RxMeta, RxRead,
 };
 use regs::*;
 pub use tables::{
@@ -129,6 +129,11 @@ pub enum Error<S> {
     FrontEndCalibration(u16),
     /// CAD_DONE did not arrive in time.
     CadTimeout,
+    /// SetRx was issued twice and the chip still reports it is not in RX, or it does so after a
+    /// change of the RX boost.
+    NotReceiving,
+    /// The chip was reset since [`init`](LoRaChip::init): its settings are gone.
+    SettingsLost,
     /// [`read_rx`](LoRaChip::read_rx) without a preceding RX_DONE.
     NoFrame,
     /// Payload CRC error.
@@ -217,6 +222,8 @@ pub struct Status {
     pub cmd_status: u8,
     /// Chip mode (1 STBY_RC .. 5 TX).
     pub chip_mode: u8,
+    /// The chip was reset since [`init`](LoRaChip::init).
+    pub was_reset: bool,
     /// Raw IRQ word.
     pub irq: u32,
 }
@@ -250,6 +257,8 @@ pub struct Lr2021<SPI, BUSY, IRQ, RST, D> {
     last_irq: Irq,
     last_errors: u16,
     freq_offset_hz: Option<i32>,
+    /// This chip did not clear the cause of its last reset at `init`: it says nothing until the next.
+    cause_stuck: bool,
 }
 
 type Res<T, S> = Result<T, Error<S>>;
@@ -293,6 +302,7 @@ where
             last_irq: Irq::empty(),
             last_errors: 0,
             freq_offset_hz: None,
+            cause_stuck: false,
         }
     }
 
@@ -339,7 +349,8 @@ where
     }
 
     /// Select RX boost (mode 7) or none. Applied now while receiving, else
-    /// on the next RX entry.
+    /// on the next RX entry. An error if the chip does not answer then that it receives: it may not
+    /// have heard it, and only an RX entry writes it again.
     pub async fn set_rx_boost(&mut self, enable: bool) -> Res<(), SPI::Error> {
         if self.rx_boost == enable {
             return Ok(());
@@ -347,6 +358,9 @@ where
         self.rx_boost = enable;
         if let (Some(cfg), Mode::Rx) = (self.cfg, self.mode) {
             self.set_rx_path(cfg.freq_hz).await?;
+            if self.get_status().await?.chip_mode != CHIP_MODE_RX {
+                return Err(Error::NotReceiving);
+            }
         }
         Ok(())
     }
@@ -366,14 +380,24 @@ where
     /// Redo the temperature-dependent calibrations: retention sleep, full
     /// Calibrate, RX boost re-applied, front-end calibration at the
     /// configured frequency. Leaves the chip in standby; the caller must
-    /// restart RX. Port of `lr20xx_recalibrate_locked`.
+    /// restart RX. Port of `lr20xx_recalibrate_locked`. An error if the chip was reset since `init`:
+    /// it says so while it takes the sleep command, and the wake overwrites the cause.
     pub async fn recalibrate(&mut self) -> Res<(), SPI::Error> {
         self.ensure_init()?;
-        self.command(SET_SLEEP, &[SLEEP_RETENTION, 0, 0, 0, 0])
-            .await?;
+        self.ready().await?;
+        let [op_hi, op_lo] = SET_SLEEP.to_be_bytes();
+        // The two stat bytes come out behind it.
+        let mut w = [op_hi, op_lo, SLEEP_RETENTION, 0, 0, 0, 0];
+        self.spi
+            .transaction(&mut [Operation::TransferInPlace(&mut w)])
+            .await
+            .map_err(Error::Spi)?;
         self.sleeping = true;
         self.mode = Mode::Unknown;
         self.delay.delay_us(SLEEP_WAKE_US).await;
+        if self.was_reset(w[1]) {
+            return Err(Error::SettingsLost);
+        }
         self.standby_rc().await?;
         self.command(CALIBRATE, &[CALIBRATE_ALL]).await?;
         if self.rx_boost {
@@ -496,8 +520,43 @@ where
         Ok(Status {
             cmd_status: tables::cmd_status(b[0]),
             chip_mode: tables::chip_mode(b[1]),
+            was_reset: self.was_reset(b[1]),
             irq: u32::from_be_bytes([b[2], b[3], b[4], b[5]]),
         })
+    }
+
+    /// Whether a stat2 byte says that the chip was reset since `init`.
+    fn was_reset(&self, stat2: u8) -> bool {
+        !self.cause_stuck && tables::was_reset(stat2)
+    }
+
+    /// Clears the cause of the last reset, so that the next one shows. On a chip where that does not
+    /// work (tried twice) the cause is ignored: the node would restart its radio for ever.
+    async fn clear_reset_cause(&mut self) -> Res<(), SPI::Error> {
+        let known = core::mem::take(&mut self.cause_stuck);
+        for _ in 0..2 {
+            self.command(GET_STATUS, &[]).await?;
+            match self.verify_not_reset().await {
+                Err(Error::SettingsLost) => {}
+                told => return told,
+            }
+        }
+        self.cause_stuck = true;
+        if !known {
+            log::warn!("radio chip: the cause of its last reset does not clear, ignored");
+        }
+        Ok(())
+    }
+
+    /// An error if the chip was reset since `init`. For right before it may go on air by itself.
+    /// One bad answer can be a glitch: it is asked again.
+    async fn verify_not_reset(&mut self) -> Res<(), SPI::Error> {
+        for _ in 0..2 {
+            if !self.get_status().await?.was_reset {
+                return Ok(());
+            }
+        }
+        Err(Error::SettingsLost)
     }
 
     async fn get_errors(&mut self) -> Res<u16, SPI::Error> {
@@ -598,8 +657,9 @@ where
             addr += 4 * words.len() as u32;
         }
         self.command(ENABLE_PRAM, &[0]).await?;
+        // The magic word last: it shows that the chip still has the patch.
+        let tv = self.read_regmem32(PRAM_TYPE_VERSION_ADDR).await?;
         if self.read_regmem32(PRAM_MAGIC_ADDR).await? == PRAM_MAGIC {
-            let tv = self.read_regmem32(PRAM_TYPE_VERSION_ADDR).await?;
             let [_, pram_type, version, _] = tv.to_be_bytes();
             self.pram = Some(PramVersion { pram_type, version });
         }
@@ -636,7 +696,8 @@ where
     /// from a signal on the air during the calibration, and pass once it is
     /// over. A refused try lasts about as long as that signal, so there are few
     /// tries here; the radio service repeats the whole configuration, and can
-    /// serve its requests in between. Needs standby.
+    /// serve its requests in between. Needs standby. An error at once if the chip was reset since
+    /// `init`.
     async fn calibrate_front_end(&mut self, freq_hz: u32) -> Res<(), SPI::Error> {
         let args = tables::front_end_cal_args(freq_hz);
         let mut failure = Error::FrontEndCalibration(0);
@@ -648,6 +709,10 @@ where
             self.command(CALIBRATE_FRONT_END, &args).await?;
             // Status first: it reports the previous command, CalibFE.
             let st = self.get_status().await?;
+            if st.was_reset {
+                // Its TCXO is off with the rest of its settings: no matter of a signal on the air.
+                self.verify_not_reset().await?;
+            }
             let errors = self.get_errors().await?;
             failure = if st.cmd_status != CMD_STATUS_OK && st.cmd_status != CMD_STATUS_DATA {
                 Error::FrontEndCalibrationRejected(st.cmd_status)
@@ -823,6 +888,19 @@ where
         matches!(e, Error::InvalidConfig(_))
     }
 
+    fn error_health(e: &Self::Error) -> ChipHealth {
+        match e {
+            Error::SettingsLost => ChipHealth::Reset,
+            Error::BusyTimeout => ChipHealth::NoAnswer,
+            _ => ChipHealth::Good,
+        }
+    }
+
+    async fn reset(&mut self) -> Result<(), Self::Error> {
+        self.mode = Mode::Unknown;
+        self.reset_pulse().await
+    }
+
     /// Reset pulse (a GPIO, not a bus write), then GetVersion only. Fails
     /// with [`Error::NotFound`] unless the answer window reports CMD_DATA
     /// and a defined, awake chip mode. Any firmware version is accepted
@@ -879,8 +957,16 @@ where
         let errors = loop {
             self.mode = Mode::Unknown;
             self.reset_pulse().await?;
+            // First, so that a reset during `init` shows as well.
+            self.clear_reset_cause().await?;
             let fw = self.read_u16(GET_VERSION).await?;
             self.load_pram(fw).await?;
+            if self.pram.is_none() {
+                // Not refused by the chip, but lost.
+                self.verify_not_reset().await?;
+            }
+            // Again, in case starting the patch counts as a reset.
+            self.clear_reset_cause().await?;
             let tcxo = hw.tcxo.filter(|_| !self.tcxo_fallback);
             if let Some(t) = tcxo {
                 let [p3, p2, p1, p0] = tables::tcxo_start_periods(t.startup_us).to_be_bytes();
@@ -920,7 +1006,8 @@ where
 
     /// Standby and front-end calibration at the new frequency (as
     /// `lr20xx_lora_config`), then the RX modem programme so CAD works
-    /// before the first RX entry.
+    /// before the first RX entry. An error if the chip was reset since `init`: it takes all this, but
+    /// runs without what `init` set.
     async fn configure(&mut self, cfg: &ModemConfig) -> Result<(), Self::Error> {
         let hw = self.ensure_init()?;
         self.validate(&hw, cfg).map_err(Error::InvalidConfig)?;
@@ -928,25 +1015,38 @@ where
         self.standby_rc().await?;
         self.calibrate_front_end(cfg.freq_hz).await?;
         self.apply_modem(cfg, false).await?;
+        self.verify_not_reset().await?;
         self.cfg = Some(*cfg);
         Ok(())
     }
 
     /// Port of `lr20xx_start_rx`: standby, clear IRQs and the RX FIFO, the
     /// modem programme (payload length back to 255: in explicit-header RX it
-    /// is a filter), SetRx 0xFFFFFF, clear IRQs.
+    /// is a filter), SetRx 0xFFFFFF, clear IRQs. A chip that is then not in RX gets all of it once
+    /// more, unless it was reset since `init`.
     async fn start_rx_continuous(&mut self) -> Result<(), Self::Error> {
         let (_, cfg) = self.ensure_configured()?;
-        self.standby_rc().await?;
-        self.clear_irq_raw(IRQ_ALL).await?;
-        self.command(CLEAR_RX_FIFO, &[]).await?;
-        self.apply_modem(&cfg, false).await?;
-        let [_, t2, t1, t0] = RX_CONTINUOUS.to_be_bytes();
-        self.command(SET_RX, &[t2, t1, t0]).await?;
-        self.clear_irq_raw(IRQ_ALL).await?;
-        self.mode = Mode::Rx;
-        self.last_irq = Irq::empty();
-        Ok(())
+        for _ in 0..2 {
+            self.standby_rc().await?;
+            self.clear_irq_raw(IRQ_ALL).await?;
+            self.command(CLEAR_RX_FIFO, &[]).await?;
+            self.apply_modem(&cfg, false).await?;
+            let [_, t2, t1, t0] = RX_CONTINUOUS.to_be_bytes();
+            self.command(SET_RX, &[t2, t1, t0]).await?;
+            self.clear_irq_raw(IRQ_ALL).await?;
+            self.mode = Mode::Rx;
+            self.last_irq = Irq::empty();
+            let st = self.get_status().await?;
+            if st.was_reset {
+                self.verify_not_reset().await?;
+            }
+            if st.chip_mode == CHIP_MODE_RX {
+                return Ok(());
+            }
+        }
+        // Not receiving: do not leave the driver claiming RX.
+        self.mode = Mode::Unknown;
+        Err(Error::NotReceiving)
     }
 
     async fn wait_dio1(&mut self) -> Result<(), Self::Error> {
@@ -961,7 +1061,11 @@ where
         self.ensure_probed()?;
         let mut b = [0u8; 4];
         self.read(GET_AND_CLEAR_IRQ, &[], &mut b).await?;
-        let raw = u32::from_be_bytes(b);
+        let raw = match u32::from_be_bytes(b) {
+            // No chip has every IRQ at once: a floating bus, not a frame or a TX_DONE.
+            u32::MAX => 0,
+            raw => raw,
+        };
         if raw & (IRQ_ERROR | IRQ_CMD_ERROR) != 0 {
             self.last_errors = self.get_errors().await?;
             self.clear_errors().await?;
@@ -1040,6 +1144,7 @@ where
         )
         .await?;
         self.clear_irq_raw(IRQ_ALL).await?;
+        self.verify_not_reset().await?;
         self.command(SET_LORA_CAD, &[]).await?;
         self.mode = Mode::Cad;
 
@@ -1069,6 +1174,7 @@ where
         self.clear_irq_raw(IRQ_ALL).await?;
         self.last_irq = Irq::empty();
         let [_, t2, t1, t0] = tables::tx_timeout_steps(&cfg, data.len()).to_be_bytes();
+        self.verify_not_reset().await?;
         self.command(SET_TX, &[t2, t1, t0]).await?;
         self.mode = Mode::Tx;
         Ok(())
@@ -1104,6 +1210,7 @@ where
         )
         .await?;
         self.clear_irq_raw(IRQ_ALL).await?;
+        self.verify_not_reset().await?;
         self.command(SET_LORA_CAD, &[]).await?;
         self.mode = Mode::Cad;
 
@@ -1112,7 +1219,23 @@ where
                 Either::First(r) => r.map_err(|_| Error::Pin)?,
                 Either::Second(()) => break,
             }
-            let irq = self.take_irq().await?;
+            // Not `take_irq`, which clears what it reads: a CAD_DONE lost to one bad answer would
+            // leave a short frame on the air to its end, unseen, and it would be sent again.
+            let raw = self.get_status().await?.irq;
+            if raw == 0 || raw == u32::MAX {
+                // The line is high, so this is no answer. Asked again at once.
+                continue;
+            }
+            let mut irq = tables::irq_from_raw(raw);
+            if irq.contains(Irq::CAD_DONE) {
+                // All but the end of the transmission, which a short frame may have reached already.
+                // An error left behind would hold the line high while the frame is on the air.
+                self.clear_irq_raw(raw & IRQ_ALL & !(IRQ_TX_DONE | IRQ_TIMEOUT))
+                    .await?;
+            } else {
+                // Something else raised the line: cleared, with its error word.
+                irq = self.take_irq().await?;
+            }
             if irq.contains(Irq::CAD_DONE) {
                 if irq.contains(Irq::CAD_DETECTED) {
                     self.mode = Mode::Standby;
@@ -1143,22 +1266,43 @@ where
         self.set_rx_boost(on).await
     }
 
-    /// SetSleep with no retention and no 32 kHz clock: only a reset or an NSS
-    /// wake (which finds an unconfigured chip) leaves it. The driver forgets
-    /// `init` and `configure`, so the chip must be initialised again.
+    /// SetSleep with no retention and no 32 kHz clock. NRESET is then held low (ZephCore holds every
+    /// radio in reset at power-off), so [`probe`](LoRaChip::probe) is required before the chip is
+    /// used again. Held low as well if the chip does not take the command or was never found (the
+    /// error says so): it must not draw power while the node is off.
     async fn sleep(&mut self) -> Result<(), Self::Error> {
-        self.ensure_probed()?;
-        self.command(SET_SLEEP, &[SLEEP_NONE, 0, 0, 0, 0]).await?;
-        self.sleeping = true;
+        let told = match self.ensure_probed() {
+            Ok(_) => self.command(SET_SLEEP, &[SLEEP_NONE, 0, 0, 0, 0]).await,
+            Err(e) => Err(e),
+        };
         self.mode = Mode::Unknown;
         self.hw = None;
         self.cfg = None;
-        Ok(())
+        self.info = None;
+        self.reset.set_low().map_err(|_| Error::Pin)?;
+        told
     }
 
     /// Forwards to the inherent [`recalibrate`](Lr2021::recalibrate).
     async fn recalibrate(&mut self) -> Result<(), Self::Error> {
         Lr2021::recalibrate(self).await
+    }
+
+    /// GetStatus, a bare read: the chip mode must be RX while the driver receives, the test
+    /// ZephCore's `lr20xx_rx_confirmed_live` makes, and likewise after an RX entry that failed. The
+    /// status must not name a reset either, in any mode. A silent bus reads as mode 0 or 7. The
+    /// chip's settings have no readback here.
+    async fn check(&mut self) -> Result<ChipHealth, Self::Error> {
+        self.ensure_init()?;
+        let st = self.get_status().await?;
+        let idle = !matches!(self.mode, Mode::Rx | Mode::Unknown);
+        Ok(match st.chip_mode {
+            CHIP_MODE_STBY_RC..=CHIP_MODE_TX if st.was_reset => ChipHealth::Reset,
+            CHIP_MODE_RX => ChipHealth::Good,
+            CHIP_MODE_STBY_RC..=CHIP_MODE_TX if idle => ChipHealth::Good,
+            CHIP_MODE_STBY_RC..=CHIP_MODE_TX => ChipHealth::Reset,
+            _ => ChipHealth::NoAnswer,
+        })
     }
 
     /// No jammed-AGC fault on this part; drift is handled by

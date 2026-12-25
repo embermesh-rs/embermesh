@@ -188,6 +188,8 @@ pub struct RadioActive {
     pub diag: (u32, u32),
     /// The RX duty-cycle state (EmberMesh-only `dc:` field).
     pub dc: DcState,
+    /// Restarts of a radio chip that did not work, since boot, and the reason for the last.
+    pub restarts: (u32, &'static str),
 }
 
 /// The RX duty-cycle state shown by `get radio.active`.

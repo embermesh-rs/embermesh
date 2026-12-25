@@ -29,7 +29,7 @@ use crate::cad::CadConfig;
 use crate::port::{DamagedSlot, NOISE_FLOOR_INTERVAL_MS, RadioWake};
 use crate::timing::preamble_len_for_sf;
 use crate::timing::{dc_window, max_payload_ms};
-use crate::types::{CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, LoraChipKind};
+use crate::types::{CadProbe, CadTx, ChipCaps, ChipHealth, ChipInfo, DcWindow, LoraChipKind};
 
 mod noise;
 
@@ -59,6 +59,10 @@ enum FakeErr {
     Bus,
     /// The configuration itself was refused.
     Refused,
+    /// The chip was reset.
+    Reset,
+    /// Nothing answered.
+    NoAnswer,
 }
 
 #[derive(Debug)]
@@ -71,7 +75,21 @@ struct State {
     /// Bits only visible to a status read (PREAMBLE_DETECTED).
     polled: Irq,
     dio1_broken: bool,
+    /// DIO1 stuck high in every mode, as long as `empty_reads` last.
+    dio1_high: bool,
+    /// DIO1 stuck high while transmitting, with these IRQs to read every time.
+    stuck: Irq,
     probe_ok: bool,
+    /// The next N probes fail; the one after them finds a sound chip.
+    probe_faults: u32,
+    /// Millisecond stamp of every probe.
+    probed_at: Vec<u64>,
+    /// What `check` answers; a successful probe makes it `Good` unless `incurable`.
+    health: ChipHealth,
+    incurable: bool,
+    /// Reset behind the driver's back, but its settings read right: `check` finds out only by the
+    /// mode, so not in duty cycle. A successful probe cures it.
+    left_rx: bool,
     configure_ok: bool,
     /// The next N configures fail like a chip fault.
     configure_faults: u32,
@@ -80,6 +98,8 @@ struct State {
     /// `configure` refuses this spreading factor as a bad parameter.
     refused_sf: Option<u8>,
     start_rx_ok: bool,
+    /// The next RX start fails because the chip was reset.
+    start_rx_reset: bool,
     start_tx_ok: bool,
     frames: VecDeque<Result<(Vec<u8>, RxMeta), FakeErr>>,
     cad: VecDeque<Result<bool, FakeErr>>,
@@ -97,6 +117,8 @@ struct State {
     request_in_cad: Option<(crate::RadioControl, ModemConfig)>,
     cleared: Irq,
     boosts: Vec<bool>,
+    /// `set_rx_boosted` succeeds.
+    boost_ok: bool,
     /// Chip caps: CAD base peak, driver clamps, duty-cycle wake time.
     base: u8,
     pmin: u8,
@@ -120,6 +142,8 @@ struct State {
     image_cal: bool,
     /// `recalibrate` succeeds.
     recal_ok: bool,
+    /// It fails because the chip was reset.
+    recal_reset: bool,
     /// The queued frames are CRC-failed: `read_rx` rejects them, `read_rx_any` returns them damaged.
     damaged: bool,
     read_rx_calls: u32,
@@ -138,12 +162,20 @@ impl Default for State {
             empty_reads: 0,
             polled: Irq::empty(),
             dio1_broken: false,
+            dio1_high: false,
+            stuck: Irq::empty(),
             probe_ok: true,
+            probe_faults: 0,
+            probed_at: Vec::new(),
+            health: ChipHealth::Good,
+            incurable: false,
+            left_rx: false,
             configure_ok: true,
             configure_faults: 0,
             agc_ok: true,
             refused_sf: None,
             start_rx_ok: true,
+            start_rx_reset: false,
             start_tx_ok: true,
             frames: VecDeque::new(),
             cad: VecDeque::new(),
@@ -158,6 +190,7 @@ impl Default for State {
             request_in_cad: None,
             cleared: Irq::empty(),
             boosts: Vec::new(),
+            boost_ok: true,
             base: 22,
             pmin: 12,
             pmax: 48,
@@ -173,6 +206,7 @@ impl Default for State {
             rssi_reads: 0,
             image_cal: false,
             recal_ok: true,
+            recal_reset: false,
             damaged: false,
             read_rx_calls: 0,
             read_any_calls: 0,
@@ -217,8 +251,14 @@ impl LoRaChip for Fake {
     async fn probe(&mut self) -> Result<ChipInfo, FakeErr> {
         let mut st = self.st();
         st.calls.push("probe");
-        if !st.probe_ok {
+        st.probed_at.push(Instant::now().as_millis());
+        if !st.probe_ok || st.probe_faults > 0 {
+            st.probe_faults = st.probe_faults.saturating_sub(1);
             return Err(FakeErr::Bus);
+        }
+        st.left_rx = false;
+        if !st.incurable {
+            st.health = ChipHealth::Good;
         }
         st.mode = Mode::Standby;
         st.configured = None;
@@ -250,9 +290,19 @@ impl LoRaChip for Fake {
     fn is_config_refused(e: &FakeErr) -> bool {
         *e == FakeErr::Refused
     }
+    fn error_health(e: &FakeErr) -> ChipHealth {
+        match e {
+            FakeErr::Reset => ChipHealth::Reset,
+            FakeErr::NoAnswer => ChipHealth::NoAnswer,
+            FakeErr::Bus | FakeErr::Refused => ChipHealth::Good,
+        }
+    }
     async fn start_rx_continuous(&mut self) -> Result<(), FakeErr> {
         let mut st = self.st();
         st.calls.push("start_rx");
+        if core::mem::take(&mut st.start_rx_reset) {
+            return Err(FakeErr::Reset);
+        }
         if !st.start_rx_ok || st.configured.is_none() {
             return Err(FakeErr::Bus);
         }
@@ -306,7 +356,9 @@ impl LoRaChip for Fake {
             let st = self.st();
             if st.dio1_broken {
                 Poll::Ready(Err(FakeErr::Bus))
-            } else if st.irq.is_empty() {
+            } else if st.dio1_high && st.empty_reads > 0 {
+                Poll::Ready(Ok(()))
+            } else if st.irq.is_empty() && (st.stuck.is_empty() || st.mode != Mode::Tx) {
                 Poll::Pending
             } else {
                 Poll::Ready(Ok(()))
@@ -316,7 +368,10 @@ impl LoRaChip for Fake {
     }
     async fn take_irq(&mut self) -> Result<Irq, FakeErr> {
         let mut st = self.st();
-        let irq = st.irq | st.polled;
+        let mut irq = st.irq | st.polled;
+        if st.mode == Mode::Tx {
+            irq |= st.stuck;
+        }
         st.irq = Irq::empty();
         if st.empty_reads > 0 {
             // A chip whose answer the driver could not trust: DIO1 was high, the read is empty.
@@ -422,6 +477,10 @@ impl LoRaChip for Fake {
         let mut st = self.st();
         st.calls.push("rssi");
         st.rssi_reads += 1;
+        // The bus of a chip that is not itself reads zeros.
+        if st.health != ChipHealth::Good {
+            return Ok(0);
+        }
         let rx_us = (Instant::now() - st.rx_at).as_micros();
         if st.slow_rssi && rx_us < 8_000 {
             let climbed = rx_us.saturating_sub(2_000) as i16 / 100 * (st.rssi + 127) / 60;
@@ -442,17 +501,31 @@ impl LoRaChip for Fake {
         let mut st = self.st();
         st.calls.push("set_rx_boosted");
         st.boosts.push(on);
-        Ok(())
+        if st.boost_ok {
+            Ok(())
+        } else {
+            Err(FakeErr::Bus)
+        }
     }
     async fn recalibrate(&mut self) -> Result<(), FakeErr> {
         let mut st = self.st();
         st.calls.push("recalibrate");
         st.mode = Mode::Standby;
-        if st.recal_ok {
+        if core::mem::take(&mut st.recal_reset) {
+            Err(FakeErr::Reset)
+        } else if st.recal_ok {
             Ok(())
         } else {
             Err(FakeErr::Bus)
         }
+    }
+    async fn check(&mut self) -> Result<ChipHealth, FakeErr> {
+        let mut st = self.st();
+        st.calls.push("check");
+        if st.left_rx && !st.dc {
+            return Ok(ChipHealth::Reset);
+        }
+        Ok(st.health)
     }
     async fn sleep(&mut self) -> Result<(), FakeErr> {
         let mut st = self.st();
@@ -615,28 +688,6 @@ fn bring_up_enters_rx() {
         ["probe", "init", "configure", "start_rx"]
     );
     assert_eq!(port.control().modem_config(), Some(modem(8)));
-}
-
-#[test]
-fn probe_failure_leaves_radio_down_and_untouched() {
-    let _c = clock();
-    let Rig {
-        fake,
-        service,
-        mut port,
-        ..
-    } = rig_with(|s| s.probe_ok = false);
-    drive(service, async {
-        settle().await;
-        assert!(!port.is_radio_ready());
-        assert_eq!(port.start_send_raw(&[1]), Err(TxStartError::NotReady));
-        // Neither recovery nor reconfiguration may touch the chip.
-        port.recover_rx_state();
-        port.control().set_modem_config(modem(9));
-        settle().await;
-        assert!(!port.is_radio_ready());
-    });
-    assert_eq!(fake.st().calls, ["probe"]);
 }
 
 #[test]
@@ -1977,8 +2028,9 @@ fn sleep_powers_the_chip_down_for_good() {
     assert_eq!(fake.mode(), Mode::Off);
 }
 
+/// Power-off with a chip that never answered: done at once, and no retry follows.
 #[test]
-fn sleep_with_chip_down_does_not_touch_it() {
+fn sleep_with_a_dead_chip_ends_the_retries() {
     let _c = clock();
     let Rig {
         fake,
@@ -1988,9 +2040,14 @@ fn sleep_with_chip_down_does_not_touch_it() {
     } = rig_with(|st| st.probe_ok = false);
     drive(service, async {
         port.control().sleep();
-        settle().await;
+        until("asleep", || port.control().is_slept()).await;
+        let probes = fake.count("probe");
+        for _ in 0..1_000 {
+            advance_ms(100);
+            yield_now().await;
+        }
+        assert_eq!(fake.count("probe"), probes);
     });
-    assert_eq!(fake.count("sleep"), 0);
 }
 
 // --- RX duty cycle --------------------------------------------------
@@ -2404,7 +2461,8 @@ fn dc_floor_sample_wakes_the_chip_and_rearms() {
     });
     let calls = fake.st().calls.clone();
     let tail: Vec<_> = calls[calls.iter().position(|c| *c == "start_dc").unwrap()..].to_vec();
-    let mut want = std::vec!["start_dc", "start_rx"];
+    // Checked once, before the first of the two readings that a seed takes.
+    let mut want = std::vec!["start_dc", "start_rx", "check"];
     want.extend([&"rssi"; 16]);
     want.push("start_dc");
     assert_eq!(tail[..want.len()], want[..]);
@@ -4449,6 +4507,909 @@ fn a_request_during_the_cad_stops_the_transmit() {
         until("tx", || fake.mode() == Mode::Tx).await;
     });
     assert_eq!(fake.st().tx_cfgs, [modem(9)]);
+}
+
+// --- chip health ------------------------------------------------------------
+
+/// `secs` seconds of a mesh task that drains, maintains and wants to send now and then.
+async fn live(fake: &Fake, port: &mut RadioPort, secs: u32) {
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    for i in 0..secs * 100 {
+        advance_ms(10);
+        for _ in 0..4 {
+            yield_now().await;
+        }
+        while port.recv_raw(&mut buf).is_some() {}
+        port.maintenance(now_ms());
+        if i % 700 == 0 {
+            let _ = port.start_send_raw(&[1, 2, 3]);
+        }
+        if fake.mode() == Mode::Tx {
+            fake.raise(Irq::TX_DONE);
+        }
+        let _ = port.take_send_outcome();
+    }
+}
+
+/// Continuous and duty-cycled RX.
+fn each_mode(test: impl Fn(Rig)) {
+    for dc in [false, true] {
+        let _c = clock();
+        let r = if dc { dc_rig(|_| {}) } else { rig() };
+        r.port.control().set_cad_config(probe_cfg(10));
+        test(r);
+    }
+}
+
+#[test]
+fn a_chip_that_stops_answering_or_loses_its_settings_is_restarted() {
+    for (health, why) in [
+        (ChipHealth::NoAnswer, RadioFault::NoAnswer),
+        (ChipHealth::Reset, RadioFault::ChipReset),
+    ] {
+        each_mode(|r| {
+            let (fake, mut port) = (r.fake, r.port);
+            port.control().set_rx_boosted_gain(false);
+            drive(r.service, async {
+                live(&fake, &mut port, 60).await;
+                assert_eq!(port.control().restarts(), (0, RadioFault::None));
+                let floor = port.noise_floor();
+                fake.st().health = health;
+                // A sample is due within 15 s; the next two follow 5 s and 25 s after it.
+                live(&fake, &mut port, 41).await;
+                assert_eq!(port.control().restarts(), (1, why));
+                assert!(port.control().in_force() && port.is_in_recv_mode());
+                assert!(port.noise_floor() <= floor, "no garbage in the floor");
+                live(&fake, &mut port, 120).await;
+                assert_eq!(port.control().restarts(), (1, why));
+            });
+            assert_eq!(fake.st().boosts, [false, false], "the RX gain is kept");
+            assert!(fake.st().rx_cfgs.iter().all(|c| *c == modem(8)));
+        });
+    }
+}
+
+#[test]
+fn one_or_two_bad_checks_are_forgiven() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            for _ in 0..20 {
+                live(&fake, &mut port, 20).await;
+                let checks = fake.count("check");
+                fake.st().health = ChipHealth::NoAnswer;
+                while fake.count("check") < checks + 2 {
+                    live(&fake, &mut port, 1).await;
+                }
+                fake.st().health = ChipHealth::Good;
+            }
+            live(&fake, &mut port, 20).await;
+            assert_eq!(port.control().restarts().0, 0);
+        });
+        assert_eq!(fake.count("probe"), 1);
+    });
+}
+
+/// The check in continuous RX during a floor sample sees more than one in duty cycle: what it found
+/// must outlast the return to duty cycle, however few samples there were before a settings change.
+#[test]
+fn a_doubt_from_a_floor_sample_survives_the_return_to_duty_cycle() {
+    for samples in [1, 2] {
+        let _c = clock();
+        let r = dc_rig(|_| {});
+        r.port.control().set_cad_config(probe_cfg(0));
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            live(&fake, &mut port, 20).await;
+            fake.st().left_rx = true;
+            for _ in 0..samples {
+                let checks = fake.count("check");
+                while fake.count("check") == checks {
+                    live(&fake, &mut port, 1).await;
+                }
+            }
+            port.control().set_modem_config(modem(9));
+            live(&fake, &mut port, 1).await;
+            assert_eq!(port.control().restarts(), (1, RadioFault::ChipReset));
+            assert!(port.control().in_force() && port.is_in_recv_mode());
+        });
+        assert!(!fake.st().left_rx, "brought up again");
+    }
+}
+
+#[test]
+fn a_chip_may_need_several_restarts() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            live(&fake, &mut port, 20).await;
+            fake.st().health = ChipHealth::NoAnswer;
+            fake.st().probe_faults = 4;
+            live(&fake, &mut port, 60).await;
+            assert_eq!(port.control().restarts(), (5, RadioFault::NoAnswer));
+            assert!(port.control().in_force() && port.is_in_recv_mode());
+            let sent = fake.st().tx_cfgs.len();
+            live(&fake, &mut port, 20).await;
+            assert!(fake.st().tx_cfgs.len() > sent, "sends again");
+        });
+    });
+}
+
+#[test]
+fn a_dead_chip_is_retried_for_ever_at_growing_pauses_without_transmitting() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            live(&fake, &mut port, 20).await;
+            fake.st().health = ChipHealth::NoAnswer;
+            fake.st().probe_ok = false;
+            live(&fake, &mut port, 40).await;
+            let sent = fake.st().tx_cfgs.len();
+            let calls = fake.st().calls.len();
+            live(&fake, &mut port, 600).await;
+            assert_eq!(fake.st().tx_cfgs.len(), sent, "nothing sent");
+            assert_eq!(port.start_send_raw(&[1]), Err(TxStartError::NotReady));
+            assert!(!port.control().in_force());
+            assert_eq!(port.control().running_config(), None);
+            assert!(!port.is_in_recv_mode());
+            assert!(!port.control().is_busy(), "the CPU may sleep");
+            // One probe per 32 s and nothing else.
+            let n = fake.st().calls.len() - calls;
+            assert!((15..=22).contains(&n), "{n} calls");
+        });
+        let st = fake.st();
+        let gaps: Vec<u64> = st.probed_at[1..]
+            .windows(2)
+            .map(|w| (w[1] - w[0]) / 10 * 10)
+            .collect();
+        assert_eq!(
+            gaps[..9],
+            [250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 32000]
+        );
+    });
+}
+
+#[test]
+fn a_dead_chip_at_boot_is_retried_until_it_answers() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| s.probe_ok = false);
+    drive(service, async {
+        live(&fake, &mut port, 120).await;
+        assert!(!port.is_radio_ready());
+        assert!(!port.control().is_busy(), "the CPU may sleep");
+        assert_eq!(port.control().restarts().1, RadioFault::NoAnswer);
+        assert_eq!(fake.count("configure"), 0);
+        fake.st().probe_ok = true;
+        live(&fake, &mut port, 33).await;
+        assert!(port.control().in_force() && port.is_in_recv_mode());
+    });
+    assert_eq!(fake.st().configured, Some(modem(8)));
+}
+
+/// Passes every bring-up and fails every check: the restarts must not follow each other as fast as
+/// the checks allow.
+#[test]
+fn a_chip_that_relapses_is_restarted_at_growing_pauses() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| {
+        s.incurable = true;
+        s.health = ChipHealth::NoAnswer;
+    });
+    drive(service, live(&fake, &mut port, 900));
+    let st = fake.st();
+    let gaps: Vec<u64> = st.probed_at[2..].windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.len() > 10);
+    assert!(gaps.iter().all(|g| *g >= 10_000), "{gaps:?}");
+    assert!(gaps[gaps.len() - 1] >= gaps[0] + 25_000, "{gaps:?}");
+}
+
+/// Its restarts work: a node that keeps it waiting only stays deaf for longer.
+#[test]
+fn a_chip_that_keeps_resetting_itself_is_back_within_a_second() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        live(&fake, &mut port, 5).await;
+        let mut pauses = Vec::new();
+        for i in 0..12 {
+            fake.st().health = ChipHealth::Reset;
+            let failed = Instant::now().as_millis();
+            port.start_send_raw(&[1, 2, 3]).unwrap();
+            // The first check after the failed channel check finds it.
+            fake.st().cad.push_back(Err(FakeErr::Reset));
+            until_advancing("restart", || port.control().restarts().0 == i + 1).await;
+            until_advancing("receive", || port.is_in_recv_mode()).await;
+            pauses.push((Instant::now().as_millis() - failed) / 50 * 50);
+            let _ = port.take_send_outcome();
+            live(&fake, &mut port, 3).await;
+        }
+        assert_eq!(port.control().restarts().1, RadioFault::ChipReset);
+        // It sends in between, so its restarts are worth it.
+        assert_eq!(pauses[..4], [0, 250, 500, 1000]);
+        assert!(pauses[4..].iter().all(|p| *p == 1000), "{pauses:?}");
+        // One that then no longer answers waits longer from there on.
+        fake.st().incurable = true;
+        fake.st().health = ChipHealth::NoAnswer;
+        live(&fake, &mut port, 300).await;
+        let st = fake.st();
+        let last: Vec<u64> = st.probed_at[st.probed_at.len() - 3..]
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .collect();
+        assert!(last.iter().all(|g| *g > 20_000), "{last:?}");
+    });
+}
+
+/// How long the radio is off the air when it is restarted next, ms. `each` runs every 10 ms until
+/// then. Nothing is sent or received.
+async fn outage(port: &mut RadioPort, mut each: impl FnMut(&mut RadioPort)) -> u64 {
+    let restarts = port.control().restarts().0;
+    for _ in 0..12_000 {
+        // The first one is over at once.
+        if !port.is_radio_ready() || port.control().restarts().0 != restarts {
+            break;
+        }
+        advance_ms(10);
+        settle().await;
+        each(port);
+        settle().await;
+    }
+    let down = Instant::now();
+    while !port.is_in_recv_mode() || !port.is_radio_ready() {
+        advance_ms(10);
+        settle().await;
+    }
+    assert_eq!(port.control().restarts().0, restarts + 1);
+    down.elapsed().as_millis() / 50 * 50
+}
+
+/// A supply that breaks down at every transmit, or a chip that cannot send: the restarts must not go
+/// on once a second for ever. A frame sent or received makes them worth it again.
+#[test]
+fn restarts_without_a_frame_in_between_become_rare() {
+    for (error, fault) in [
+        (FakeErr::Reset, RadioFault::ChipReset),
+        (FakeErr::Bus, RadioFault::Transmit),
+    ] {
+        for received in [false, true] {
+            let _c = clock();
+            let r = rig();
+            let (fake, mut port) = (r.fake, r.port);
+            drive(r.service, async {
+                until("rx", || port.is_in_recv_mode()).await;
+                let send = |port: &mut RadioPort| {
+                    if port.take_send_outcome().is_some() || !port.is_tx_active() {
+                        fake.st().cad = [Err(error)].into();
+                        let _ = port.start_send_raw(&[1, 2, 3]);
+                    }
+                };
+                let mut pauses = Vec::new();
+                for _ in 0..11 {
+                    pauses.push(outage(&mut port, send).await);
+                }
+                assert_eq!(port.control().restarts().1, fault);
+                assert_eq!(
+                    pauses,
+                    [
+                        0, 250, 500, 1000, 1000, 2000, 4000, 8000, 16_000, 32_000, 32_000
+                    ],
+                    "{fault:?}"
+                );
+                let _ = port.take_send_outcome();
+                if received {
+                    fake.deliver(&[1, 2, 3], -90, 20);
+                    settle().await;
+                } else {
+                    fake.st().cad.clear();
+                    port.start_send_raw(&[1, 2, 3]).unwrap();
+                    until("tx", || fake.mode() == Mode::Tx).await;
+                    fake.raise(Irq::TX_DONE);
+                    until("tx end", || !port.is_tx_active()).await;
+                }
+                assert_eq!(outage(&mut port, send).await, 1000);
+            });
+        }
+    }
+}
+
+/// Its receiver works, so it must not be kept waiting longer than a chip that was reset.
+#[test]
+fn a_restart_for_failed_probes_comes_within_a_second() {
+    let _c = clock();
+    let r = rig();
+    r.port.control().set_cad_config(probe_cfg(10));
+    let (fake, mut port) = (r.fake, r.port);
+    drive(r.service, async {
+        until("rx", || port.is_in_recv_mode()).await;
+        for _ in 0..4 {
+            outage(&mut port, |port| {
+                fake.st().cad = [Err(FakeErr::Reset)].into();
+                let _ = port.start_send_raw(&[1, 2, 3]);
+            })
+            .await;
+        }
+        let _ = port.take_send_outcome();
+        fake.st().probe = std::iter::repeat_n(Err(FakeErr::Bus), 3).collect();
+        let pause = outage(&mut port, |port| port.maintenance(now_ms())).await;
+        assert_eq!(port.control().restarts().1, RadioFault::Cad);
+        assert_eq!(pause, 1000);
+    });
+}
+
+/// It says so itself, so nothing has to fail twice more first.
+#[test]
+fn one_receiver_start_that_finds_the_chip_reset_restarts_it() {
+    let _c = clock();
+    let r = rig();
+    let (fake, mut port) = (r.fake, r.port);
+    drive(r.service, async {
+        until("rx", || port.is_in_recv_mode()).await;
+        fake.st().start_rx_reset = true;
+        port.recover_rx_state();
+        settle().await;
+        assert_eq!(port.control().restarts(), (1, RadioFault::ChipReset));
+        assert!(port.is_in_recv_mode());
+    });
+}
+
+/// TX_DONE never comes, and the chip lost its settings on the air. It would take the RX entry behind
+/// a failed transmit, but hear nothing.
+#[test]
+fn a_transmit_lost_on_the_air_has_the_chip_checked_before_rx() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            until("ready", || port.is_radio_ready()).await;
+            port.start_send_raw_no_lbt(&[1, 2, 3]).unwrap();
+            until("tx", || fake.mode() == Mode::Tx).await;
+            let entries = || {
+                let st = fake.st();
+                st.rx_cfgs.len() + st.dc_windows.len()
+            };
+            let before = entries();
+            fake.st().health = ChipHealth::Reset;
+            advance_ms(u64::from(tx_wait_budget_ms(&modem(8), 3)));
+            until("tx end", || !port.is_tx_active()).await;
+            assert_eq!(port.take_send_outcome(), Some(TxOutcome::Failed));
+            assert_eq!(entries(), before);
+            until_advancing("restart", || port.is_in_recv_mode()).await;
+            assert_eq!(port.control().restarts(), (1, RadioFault::ChipReset));
+        });
+    });
+}
+
+/// Every check passes. Failures before and after the start of the transmit count alike, and only a
+/// frame that was sent clears them: one received or new settings say nothing about them.
+#[test]
+fn three_failed_transmits_in_a_row_restart_a_chip_that_looks_sound() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        // With passed checks at the samples in between.
+        async fn fail(fake: &Fake, port: &mut RadioPort, on_air: bool) {
+            until_advancing("ready", || port.is_radio_ready() && port.is_in_recv_mode()).await;
+            fake.st().start_tx_ok = on_air;
+            port.start_send_raw_no_lbt(&[1, 2, 3]).unwrap();
+            if on_air {
+                until_advancing("tx", || fake.mode() == Mode::Tx).await;
+                fake.raise(Irq::TIMEOUT);
+            }
+            until_advancing("tx end", || !port.is_tx_active()).await;
+            fake.st().start_tx_ok = true;
+            let _ = port.take_send_outcome();
+            for _ in 0..200 {
+                advance_ms(100);
+                settle().await;
+                port.maintenance(now_ms());
+            }
+        }
+        drive(r.service, async {
+            fail(&fake, &mut port, true).await;
+            fail(&fake, &mut port, false).await;
+            port.start_send_raw_no_lbt(&[1, 2, 3]).unwrap();
+            until_advancing("tx", || fake.mode() == Mode::Tx).await;
+            fake.raise(Irq::TX_DONE);
+            until_advancing("tx end", || !port.is_tx_active()).await;
+            let _ = port.take_send_outcome();
+            // The restart starts the count again too.
+            for restarts in 1..=2 {
+                for on_air in [false, true, false] {
+                    assert_eq!(port.control().restarts().0, restarts - 1);
+                    fake.deliver(&[1, 2, 3], -90, 20);
+                    settle().await;
+                    port.recover_rx_state();
+                    settle().await;
+                    fail(&fake, &mut port, on_air).await;
+                }
+                assert_eq!(port.control().restarts(), (restarts, RadioFault::Transmit));
+            }
+            assert!(port.control().in_force() && port.is_in_recv_mode());
+        });
+    });
+}
+
+/// Each start fails without an answer, each check right behind it passes, and the frame goes back to
+/// the queue. On a busy channel frames come in all the time.
+#[test]
+fn a_frame_that_never_starts_is_not_held_for_ever() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            until("rx", || port.is_in_recv_mode()).await;
+            let mut buf = [0u8; MAX_TRANS_UNIT];
+            for _ in 0..3 {
+                assert_eq!(port.control().restarts().0, 0);
+                fake.st().cad = [Err(FakeErr::NoAnswer)].into();
+                port.start_send_raw(&[1, 2, 3]).unwrap();
+                until_advancing("tx end", || !port.is_tx_active()).await;
+                assert_eq!(port.take_send_outcome(), Some(TxOutcome::Gated));
+                fake.deliver(&[4, 5, 6], -90, 20);
+                settle().await;
+                assert!(port.control().restarts().0 > 0 || port.recv_raw(&mut buf).is_some());
+            }
+            until_advancing("restart", || port.is_in_recv_mode()).await;
+            assert_eq!(port.control().restarts(), (1, RadioFault::Transmit));
+            port.start_send_raw(&[1, 2, 3]).unwrap();
+            until_advancing("tx", || fake.mode() == Mode::Tx).await;
+        });
+    });
+}
+
+/// A chip that does not answer or was reset says nothing about the channel, so the dispatcher must
+/// not make the channel check less sensitive for it.
+#[test]
+fn a_failed_channel_check_of_a_chip_in_doubt_is_no_busy_channel() {
+    for (error, health, want) in [
+        (FakeErr::Bus, ChipHealth::Good, TxOutcome::LbtRefused),
+        (FakeErr::Bus, ChipHealth::NoAnswer, TxOutcome::Gated),
+        (FakeErr::Bus, ChipHealth::Reset, TxOutcome::Gated),
+        (FakeErr::NoAnswer, ChipHealth::Good, TxOutcome::Gated),
+        (FakeErr::Reset, ChipHealth::Good, TxOutcome::Gated),
+    ] {
+        let _c = clock();
+        let Rig {
+            fake,
+            service,
+            mut port,
+            ..
+        } = rig();
+        drive(service, async {
+            until("ready", || port.is_radio_ready()).await;
+            fake.st().cad.push_back(Err(error));
+            fake.st().health = health;
+            port.start_send_raw(&[1, 2, 3]).unwrap();
+            until("tx end", || !port.is_tx_active()).await;
+            assert_eq!(
+                port.take_send_outcome(),
+                Some(want),
+                "{error:?}, {health:?}"
+            );
+            assert_eq!(port.control().cad_status().errors, 1);
+        });
+    }
+}
+
+/// The receiver works: more restarts would only cost frames. New settings are worth a new try, but
+/// no restart; a probe that works makes everything as before.
+#[test]
+fn probes_that_keep_failing_on_a_sound_chip_restart_it_once_and_then_end() {
+    let failing_probes = |r: Rig| {
+        let (fake, mut port) = (r.fake, r.port);
+        let bad = |n| fake.st().probe = std::iter::repeat_n(Err(FakeErr::Bus), n).collect();
+        drive(r.service, async {
+            bad(1000);
+            live(&fake, &mut port, 1800).await;
+            assert_eq!(port.control().restarts(), (1, RadioFault::Cad));
+            assert_eq!(fake.count("cad_probe"), 6);
+            assert!(port.is_in_recv_mode());
+            port.control().set_modem_config(modem(9));
+            live(&fake, &mut port, 600).await;
+            assert_eq!(port.control().restarts().0, 1);
+            assert_eq!(fake.count("cad_probe"), 9);
+            bad(0);
+            port.control().set_modem_config(modem(8));
+            live(&fake, &mut port, 60).await;
+            assert!(fake.count("cad_probe") > 10);
+            bad(3);
+            live(&fake, &mut port, 120).await;
+            assert_eq!(port.control().restarts().0, 2);
+        });
+    };
+    each_mode(|r| {
+        // The probes end twice: after the restart, and after the new settings.
+        let lines = crate::test_log::count("probes keep failing", || failing_probes(r));
+        assert_eq!(lines, 2);
+    });
+}
+
+#[test]
+fn three_failed_probes_in_a_row_restart_the_chip() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            let bad = || Err(FakeErr::Bus);
+            fake.st().probe.extend([
+                bad(),
+                bad(),
+                Ok(CadProbe::Free),
+                bad(),
+                bad(),
+                Ok(CadProbe::Free),
+            ]);
+            live(&fake, &mut port, 120).await;
+            assert!(fake.st().probe.is_empty());
+            assert_eq!(port.control().restarts().0, 0);
+            fake.st().probe.extend([bad(), bad(), bad()]);
+            live(&fake, &mut port, 60).await;
+            assert_eq!(port.control().restarts(), (1, RadioFault::Cad));
+            assert!(port.control().in_force());
+        });
+    });
+}
+
+#[test]
+fn one_probe_that_finds_the_chip_reset_restarts_it() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            live(&fake, &mut port, 20).await;
+            fake.st().probe.push_back(Err(FakeErr::Reset));
+            live(&fake, &mut port, 40).await;
+            assert!(fake.st().probe.is_empty());
+            assert_eq!(port.control().restarts(), (1, RadioFault::ChipReset));
+            assert!(port.control().in_force() && port.is_in_recv_mode());
+        });
+    });
+}
+
+#[test]
+fn events_without_an_irq_restart_only_a_chip_that_fails_its_check() {
+    for (health, restarts) in [(ChipHealth::Good, 0), (ChipHealth::NoAnswer, 1)] {
+        each_mode(|r| {
+            let (fake, mut port) = (r.fake, r.port);
+            drive(r.service, async {
+                live(&fake, &mut port, 2).await;
+                // Three to doubt the chip, and three failed checks from the third on.
+                for i in 0..5 {
+                    // A sample adds its own failed check before the last one.
+                    assert!(i == 4 || port.control().restarts().0 == 0, "event {i}");
+                    if i == 2 {
+                        fake.st().health = health;
+                    }
+                    fake.st().empty_reads = 1;
+                    fake.raise(Irq::RX_DONE);
+                    live(&fake, &mut port, 1).await;
+                }
+                assert_eq!(port.control().restarts().0, restarts);
+                assert!(port.is_in_recv_mode());
+            });
+        });
+    }
+}
+
+/// A glitch while the check after three empty reads runs.
+#[test]
+fn one_failed_check_among_empty_reads_restarts_nothing() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            live(&fake, &mut port, 2).await;
+            for i in 0..9 {
+                let bad = i % 3 == 2;
+                fake.st().health = if bad {
+                    ChipHealth::NoAnswer
+                } else {
+                    ChipHealth::Good
+                };
+                fake.st().empty_reads = 1;
+                fake.raise(Irq::RX_DONE);
+                // Apart, so that DIO1 is not taken for stuck.
+                advance_ms(60);
+                settle().await;
+                let mut buf = [0u8; MAX_TRANS_UNIT];
+                while port.recv_raw(&mut buf).is_some() {}
+                settle().await;
+            }
+            assert!(fake.count("check") >= 4);
+            fake.st().health = ChipHealth::Good;
+            live(&fake, &mut port, 60).await;
+            assert_eq!(port.control().restarts().0, 0);
+        });
+    });
+}
+
+/// DIO1 stuck high on a bus that works: a sound chip, so nothing restarts it, but the receiver must
+/// not be started again without end. The pauses grow to 1 s, a request ends one early, and an event
+/// that can be read ends them.
+#[test]
+fn a_stuck_dio1_in_duty_cycle_is_waited_out() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        // Limited, so that a service that never waits ends here too.
+        fake.st().empty_reads = 1_000;
+        fake.st().dio1_high = true;
+        let start = Instant::now();
+        let mut at = Vec::new();
+        for _ in 0..4_000 {
+            advance_ms(1);
+            settle().await;
+            let n = fake.count("start_dc") - 1;
+            at.resize(n, (Instant::now() - start).as_millis());
+        }
+        assert_eq!(at.len(), 7, "{at:?}");
+        let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(gaps[1..], [250, 500, 1_000, 1_000, 1_000], "{at:?}");
+        assert_eq!(port.control().restarts().0, 0);
+        // A request does not wait for the pause to end.
+        port.control().set_rx_boosted_gain(true);
+        settle().await;
+        assert_eq!(fake.count("set_rx_boosted"), 1);
+        // DIO1 works again: the next empty read is one of its own.
+        fake.st().empty_reads = 0;
+        fake.st().dio1_high = false;
+        advance_ms(1_000);
+        settle().await;
+        fake.deliver(&[1, 2, 3], -80, 20);
+        settle().await;
+        assert!(port.recv_raw(&mut [0u8; MAX_TRANS_UNIT]).is_some());
+        let starts = fake.count("start_dc");
+        fake.st().empty_reads = 1;
+        fake.raise(Irq::RX_DONE);
+        settle().await;
+        assert_eq!(fake.count("start_dc"), starts + 1);
+    });
+}
+
+/// Empty reads that come now and then are no stuck DIO1: the receiver is back at once each time.
+#[test]
+fn empty_reads_far_apart_are_not_waited_for() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = dc_rig(|_| {});
+    drive(service, async {
+        until("dc", || port.control().rx_duty_cycle_active()).await;
+        for i in 0..10 {
+            advance_ms(100);
+            settle().await;
+            let starts = fake.count("start_dc");
+            fake.st().empty_reads = 1;
+            fake.raise(Irq::RX_DONE);
+            settle().await;
+            assert_eq!(fake.count("start_dc"), starts + 1, "read {i}");
+        }
+    });
+}
+
+/// A gain change the chip may not have taken has RX started again, which writes it.
+#[test]
+fn a_gain_change_that_fails_starts_rx_again() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("rx", || fake.mode() == Mode::Rx).await;
+        for (ok, starts) in [(true, 1), (false, 2)] {
+            fake.st().boost_ok = ok;
+            port.control().set_rx_boosted_gain(true);
+            settle().await;
+            assert_eq!(fake.count("start_rx"), starts);
+        }
+        assert!(port.is_in_recv_mode());
+    });
+}
+
+/// The sleep in a recalibration hides a reset from every check after it: what the driver saw then
+/// has the chip restarted.
+#[test]
+fn a_recalibration_that_finds_a_reset_restarts_the_chip() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        port,
+        ..
+    } = rig_with(|s| s.image_cal = true);
+    drive(service, async {
+        until("rx", || fake.mode() == Mode::Rx).await;
+        fake.st().recal_reset = true;
+        port.control().recalibrate();
+        settle().await;
+        assert_eq!(port.control().restarts(), (1, RadioFault::ChipReset));
+        assert!(port.is_in_recv_mode() && port.control().in_force());
+        // Any other failure only has it configured again.
+        fake.st().recal_ok = false;
+        port.control().recalibrate();
+        settle().await;
+        assert_eq!(port.control().restarts().0, 1);
+        assert!(port.is_in_recv_mode());
+    });
+}
+
+/// The receive behind a busy calibration probe ends by itself, and the chip is in standby then: a
+/// check would take a sound chip for one that was reset.
+#[test]
+fn the_end_of_a_probe_is_no_moment_for_a_check() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| s.probe.push_back(Ok(CadProbe::Busy)));
+    drive(service, async {
+        until("rx", || fake.mode() == Mode::Rx).await;
+        advance_ms(1_000);
+        port.maintenance(NOISE_FLOOR_INTERVAL_MS);
+        until_advancing("probe", || fake.count("cad_probe") == 1).await;
+        // The sample's own check has started the count again.
+        let checks = fake.count("check");
+        for _ in 1..EVENTS_PER_CHECK {
+            fake.raise(Irq::HEADER_VALID);
+            settle().await;
+        }
+        fake.st().health = ChipHealth::Reset;
+        fake.raise(Irq::TIMEOUT);
+        settle().await;
+        assert_eq!(fake.count("check"), checks);
+        // In RX again: the next event has it.
+        fake.st().health = ChipHealth::Good;
+        fake.raise(Irq::HEADER_VALID);
+        settle().await;
+        assert_eq!(fake.count("check"), checks + 1);
+    });
+}
+
+/// The samples space the restarts by themselves, whether or not each counts as a relapse.
+#[test]
+fn a_relapsing_chip_is_not_restarted_in_quick_succession_at_the_longest_interval() {
+    let _c = clock();
+    let Rig {
+        fake,
+        service,
+        mut port,
+        ..
+    } = rig_with(|s| {
+        s.incurable = true;
+        s.health = ChipHealth::Reset;
+    });
+    port.control().set_cad_config(probe_cfg(255));
+    drive(service, live(&fake, &mut port, 8_000));
+    let st = fake.st();
+    let gaps: Vec<u64> = st.probed_at[2..].windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.len() > 10);
+    assert!(gaps.iter().all(|g| *g >= 255_000), "{gaps:?}");
+}
+
+#[test]
+fn a_chip_that_cannot_start_rx_is_restarted() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            live(&fake, &mut port, 2).await;
+            fake.st().start_rx_ok = false;
+            port.recover_rx_state();
+            live(&fake, &mut port, 300).await;
+            let (n, why) = port.control().restarts();
+            assert_eq!(why, RadioFault::RxStart);
+            // Paced, although every restart fails within milliseconds.
+            assert!((8..=20).contains(&n), "{n}");
+            fake.st().start_rx_ok = true;
+            live(&fake, &mut port, 33).await;
+            assert!(port.is_in_recv_mode());
+        });
+    });
+}
+
+/// Two hours of ordinary life: frames, bad frames, signals during the samples, CAD errors now and
+/// then, empty reads, transmits, settings changes. No restart.
+#[test]
+fn a_healthy_chip_is_never_restarted() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            for i in 0..720u32 {
+                live(&fake, &mut port, 10).await;
+                match i % 9 {
+                    0 | 4 => fake.deliver(&[7; 12], -80, 20),
+                    1 => fake.raise(Irq::CRC_ERR),
+                    2 => fake.st().polled |= Irq::PREAMBLE_DETECTED,
+                    3 => fake.st().probe.push_back(Err(FakeErr::Bus)),
+                    5 => {
+                        fake.st().empty_reads = 1;
+                        fake.raise(Irq::RX_DONE);
+                    }
+                    6 => port.recover_rx_state(),
+                    7 => fake.st().probe.push_back(Ok(CadProbe::Busy)),
+                    _ => port.control().set_modem_config(modem(7 + (i % 5) as u8)),
+                }
+            }
+            live(&fake, &mut port, 10).await;
+            assert_eq!(port.control().restarts(), (0, RadioFault::None));
+            assert!(port.control().in_force());
+        });
+        assert_eq!(fake.count("probe"), 1);
+        assert!(fake.count("check") > 200);
+    });
+}
+
+/// DIO1 stuck high while a frame goes out, with an IRQ to read or without: the wait for its end is
+/// over at once, not at the deadline, which a transmit that always has an event to serve would never
+/// look at.
+#[test]
+fn events_without_end_do_not_hold_a_transmit() {
+    for dead in [false, true] {
+        each_mode(|r| {
+            let (fake, mut port) = (r.fake, r.port);
+            drive(r.service, async {
+                until("rx", || port.is_in_recv_mode()).await;
+                port.start_send_raw(&[1, 2, 3]).unwrap();
+                until("tx", || fake.mode() == Mode::Tx).await;
+                if dead {
+                    fake.st().empty_reads = u32::MAX;
+                    fake.st().dio1_high = true;
+                } else {
+                    fake.st().stuck = Irq::HEADER_ERR;
+                }
+                until("the end", || fake.mode() != Mode::Tx).await;
+                settle().await;
+                assert_eq!(port.take_send_outcome(), Some(TxOutcome::Failed));
+            });
+        });
+    }
+}
+
+/// DIO1 has not fallen yet when the wait for the end of a frame begins, so there is nothing to read:
+/// a standby now would cut the frame off.
+#[test]
+fn an_empty_read_does_not_end_a_transmit() {
+    each_mode(|r| {
+        let (fake, mut port) = (r.fake, r.port);
+        drive(r.service, async {
+            until("rx", || port.is_in_recv_mode()).await;
+            port.start_send_raw(&[1, 2, 3]).unwrap();
+            until("tx", || fake.mode() == Mode::Tx).await;
+            fake.st().empty_reads = TX_STRAY_EVENTS.into();
+            fake.st().dio1_high = true;
+            until("the reads", || fake.st().empty_reads == 0).await;
+            settle().await;
+            assert_eq!(fake.mode(), Mode::Tx);
+            fake.raise(Irq::TX_DONE);
+            until("tx end", || !port.is_tx_active()).await;
+            assert!(matches!(
+                port.take_send_outcome(),
+                Some(TxOutcome::Sent { .. })
+            ));
+        });
+    });
 }
 
 // --- the dispatcher over a radio that is off its settings -------------------
