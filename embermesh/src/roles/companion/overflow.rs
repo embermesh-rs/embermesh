@@ -465,6 +465,12 @@ impl Overflow {
         self.active = false;
     }
 
+    /// Drops every record and turns the overflow off, as after a start.
+    pub fn forget(&mut self) {
+        self.active = false;
+        self.store = None;
+    }
+
     /// Loads the records of a contacts snapshot (concatenated 152-byte records; a trailing
     /// partial record is ignored) and turns the overflow on. Records of `ADV_TYPE_NONE`, with an
     /// all-zero key, or for which `in_table` holds are skipped; of duplicates the most recently

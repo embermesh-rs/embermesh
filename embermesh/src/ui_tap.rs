@@ -1208,6 +1208,12 @@ pub trait UiRole {
     /// Takes `&self`: it only reads the identity.
     fn sd_root_key(&self) -> zeroize::Zeroizing<[u8; 32]>;
 
+    /// Moves when the node gets another identity while it runs (a key import, `set prv.key`):
+    /// [`sd_root_key`](Self::sd_root_key) is another one then.
+    fn sd_identity_gen(&self) -> u32 {
+        0
+    }
+
     /// The 64-byte stored private key, for a card backup the user asked to include the node
     /// key in (and only then). Wiped on drop; never log it. The default (a role without an
     /// identity to export) is `None`.
@@ -1240,6 +1246,11 @@ pub trait UiRole {
     /// keeps what it has: the card's contacts could not be read, so there is no snapshot to save a
     /// contact that would go into it.
     fn ui_overflow_hold(&mut self) {}
+
+    /// Forgets the contacts in the overflow and turns it off, as after a start: they belong to the
+    /// store of an identity that the node no longer has. Moves
+    /// [`ui_tables_gen`](Self::ui_tables_gen).
+    fn ui_overflow_forget(&mut self) {}
 
     /// Whether the overflow works now: the setting is on and the card's contacts were loaded.
     fn ui_overflow_active(&self) -> bool {

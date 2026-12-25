@@ -218,7 +218,8 @@ struct Keys {
     want_root: bool,
     want_identity: bool,
     root: [u8; 32],
-    root_ready: bool,
+    /// The number of the identity that `root` is of (`UiRole::sd_identity_gen`), once it is there.
+    root_ready: Option<u32>,
     identity: [u8; 64],
     /// `Some(false)`: the role has no key to give.
     identity_ready: Option<bool>,
@@ -228,7 +229,7 @@ static KEYS: Mutex<CriticalSectionRawMutex, RefCell<Keys>> = Mutex::new(RefCell:
     want_root: false,
     want_identity: false,
     root: [0; 32],
-    root_ready: false,
+    root_ready: None,
     identity: [0; 64],
     identity_ready: None,
 }));
@@ -249,7 +250,7 @@ pub fn serve_keys(role: &mut dyn UiRole) {
         if k.want_root {
             let r = role.sd_root_key();
             k.root.copy_from_slice(&r[..]);
-            k.root_ready = true;
+            k.root_ready = Some(role.sd_identity_gen());
             k.want_root = false;
         }
         if k.want_identity {
@@ -274,15 +275,15 @@ fn withdraw_keys() {
         k.want_root = false;
         k.want_identity = false;
         k.root.zeroize();
-        k.root_ready = false;
+        k.root_ready = None;
         k.identity.zeroize();
         k.identity_ready = None;
     });
     KEYS_WANTED.store(false, Ordering::Release);
 }
 
-/// Asks the mesh task for the root key and waits for it.
-async fn fetch_root() -> Option<Zeroizing<[u8; 32]>> {
+/// Asks the mesh task for the root key and waits for it. Also the number of its identity.
+async fn fetch_root() -> Option<(Zeroizing<[u8; 32]>, u32)> {
     KEYS.lock(|k| k.borrow_mut().want_root = true);
     KEYS_WANTED.store(true, Ordering::Release);
     MESH.raise(MeshEvent::TIMER);
@@ -292,16 +293,13 @@ async fn fetch_root() -> Option<Zeroizing<[u8; 32]>> {
             let mut out = Zeroizing::new([0u8; 32]);
             let ready = KEYS.lock(|k| {
                 let mut k = k.borrow_mut();
-                if !k.root_ready {
-                    return false;
-                }
+                let identity = k.root_ready.take()?;
                 out.copy_from_slice(&k.root);
                 k.root.zeroize();
-                k.root_ready = false;
-                true
+                Some(identity)
             });
-            if ready {
-                return out;
+            if let Some(identity) = ready {
+                return (out, identity);
             }
         }
     })
@@ -499,6 +497,8 @@ pub(super) fn nudge() {
 enum End {
     /// A card error: probe again soon.
     Lost,
+    /// The node has another identity: its own store is to be opened.
+    Again,
     /// The card cannot be used as it is.
     Unusable,
 }
@@ -510,7 +510,12 @@ fn fatal(e: SdError) -> bool {
 
 struct Task {
     rng: SdRng,
-    root: Option<Zeroizing<[u8; 32]>>,
+    /// The identity whose store the last session was for, and the root key of that.
+    identity: u32,
+    root: Zeroizing<[u8; 32]>,
+    /// The last session ended because the node has another identity, and the card has not started
+    /// since.
+    again: bool,
     /// The last contacts snapshot of a card (by its id and the snapshot's generation) that was made of
     /// the role's contacts, or that the role has taken: it holds all of them.
     contacts: Option<([u8; 16], u32)>,
@@ -573,7 +578,9 @@ async fn sd_task() {
     SD.set_boot_nonce(nonce);
     let mut t = Task {
         rng,
-        root: None,
+        identity: 0,
+        root: Zeroizing::new([0; 32]),
+        again: false,
         contacts: None,
         status: StorageStatus::default(),
         pending: heapless::Vec::new(),
@@ -622,18 +629,24 @@ impl Task {
                             SD.set_status(self.status);
                             LOST_PROBE
                         }
+                        End::Again => {
+                            self.again = true;
+                            continue;
+                        }
                         End::Unusable => UNUSABLE_PROBE,
                     }
                 }
                 Err((_, e)) => {
                     self.retry.card_failed(e == CardError::NoCard);
+                    if core::mem::take(&mut self.again) {
+                        // The messages of the new identity wait.
+                        self.status = sd_policy::lost_status(&self.status, self.retry.is_failing());
+                        SD.set_status(self.status);
+                    }
                     if self.status.state == StorageState::NotWritable && !self.retry.is_failing() {
                         self.set_state(StorageState::Lost);
                     }
-                    if matches!(
-                        self.status.state,
-                        StorageState::Lost | StorageState::NotWritable
-                    ) {
+                    if sd_policy::card_may_return(self.status.state, false) {
                         LOST_PROBE
                     } else {
                         if self.status.state != StorageState::NoCard {
@@ -657,19 +670,18 @@ impl Task {
 
     /// Opens the store on `card`, then runs it until it fails.
     async fn session(&mut self, card: Card) -> End {
+        self.again = false;
         if !self.retry.is_failing() {
             self.set_state(StorageState::Starting);
         }
-        if self.root.is_none() {
-            self.root = fetch_root().await;
-        }
-        let Some(root) = self.root.clone() else {
-            error!("sd: no key from the role");
-            self.set_state(StorageState::NotReadable(NotReadable::CardError));
-            return End::Unusable;
+        // Each time: the node may have another identity since the last session.
+        let Some((root, identity)) = fetch_root().await else {
+            error!("sd: no key from the role; tried again");
+            return End::Lost;
         };
+        self.use_identity(identity, &root);
         let mut t0 = Instant::now();
-        let mut opened = open(card, root, false);
+        let mut opened = open(card, root.clone(), false);
         if matches!(opened, Err(OpenError::NoFolder)) {
             self.set_state(StorageState::NeedsConsent);
             info!("sd: no folder for this node on the card; waiting for the user");
@@ -679,14 +691,15 @@ impl Task {
                 while let Some(c) = SD.take_command() {
                     go |= c == StorageCommand::UseCard;
                 }
+                if SD.identity_changed() {
+                    // Its folder may be there.
+                    return End::Again;
+                }
                 if go {
                     break;
                 }
             }
             self.set_state(StorageState::Starting);
-            let Some(root) = self.root.clone() else {
-                return End::Unusable;
-            };
             t0 = Instant::now();
             opened = match SdCard::init(SdPort) {
                 Ok(card) => open(card, root, true),
@@ -746,6 +759,36 @@ impl Task {
         }
     }
 
+    /// The next session is for the store of `identity`, with the key `root`. The folder of another one
+    /// before it cannot be opened any more: what still waited for that goes, as nothing of it may get
+    /// into this one. If the key was changed and changed back meanwhile, it is the same folder.
+    fn use_identity(&mut self, identity: u32, root: &Zeroizing<[u8; 32]>) {
+        let same = self.root == *root;
+        let lost = SD.start_identity(identity, same);
+        self.root.copy_from_slice(&root[..]);
+        if identity == self.identity {
+            return;
+        }
+        self.identity = identity;
+        // The role has forgotten the contacts that only the card had.
+        self.contacts = None;
+        if same {
+            info!("sd: the node has its identity of before again");
+            return;
+        }
+        let lost = lost + self.pending.len();
+        info!("sd: the node has another identity; {lost} records of the one before not written");
+        self.pending.clear();
+        self.waiting_since = None;
+        self.appended = false;
+        self.channels = None;
+        self.last_backup_no = None;
+        self.status = StorageStatus {
+            state: self.status.state,
+            ..StorageStatus::default()
+        };
+    }
+
     /// The state of an open store.
     fn open_state(&self) -> StorageState {
         if self.retry.is_failing() {
@@ -776,6 +819,10 @@ impl Task {
     }
 
     fn fail(&mut self, store: &Store, e: SdError) -> End {
+        if SD.identity_changed() {
+            info!("sd: the store of the identity before is closed ({e})");
+            return End::Again;
+        }
         warn!("sd: store error: {e}");
         if fatal(e) {
             // A write also fails on a card that was put in again.
@@ -834,6 +881,10 @@ impl Task {
             let mut go = false;
             while let Some(c) = SD.take_command() {
                 go |= c == StorageCommand::AcceptRollback;
+            }
+            if SD.identity_changed() {
+                // Nothing may be written to it.
+                return Err(SdError::RollbackPending);
             }
             if go {
                 break;
@@ -1179,6 +1230,14 @@ impl Task {
         #[cfg(feature = "lua-apps")]
         let mut apps = super::app_card::Runner::new(self.card_id);
         loop {
+            if SD.identity_changed() && !HALT.signaled() {
+                #[cfg(feature = "lua-apps")]
+                apps.begin_work(store).await?;
+                // The bridge hands over only what belongs to this store.
+                self.last_writes(store, Instant::now()).await?;
+                // The session ends as with an error: see `fail`.
+                return Err(SdError::Fs);
+            }
             // A halt beats everything, checked at the top of every pass (busy or not).
             if HALT.try_take().is_some() {
                 #[cfg(not(feature = "lua-apps"))]
@@ -1251,7 +1310,9 @@ impl Task {
             if HALT.signaled() {
                 continue;
             }
-            while let Some(c) = SD.take_command() {
+            while !SD.identity_changed()
+                && let Some(c) = SD.take_command()
+            {
                 if let StorageCommand::ListFolder(id) = c {
                     let folder = id.0.map_or(Folder::Root, Folder::At);
                     // The request number is the newest one: a request taken here is always the
@@ -1273,7 +1334,16 @@ impl Task {
                     }
                     return Err(e);
                 }
-                self.command(store, c).await?;
+                // An app's save may have taken a while.
+                if SD.identity_changed() {
+                    info!("sd: command {c:?} not begun: the node has another identity");
+                    #[cfg(feature = "lua-apps")]
+                    if matches!(c, StorageCommand::Backup { .. }) {
+                        super::app_shelf::backup_failed();
+                    }
+                } else {
+                    self.command(store, c).await?;
+                }
                 #[cfg(feature = "lua-apps")]
                 if long {
                     apps.end_work();
@@ -1356,7 +1426,7 @@ impl Task {
         #[cfg(feature = "lua-apps")] apps: super::app_card::Runner,
     ) -> Result<core::convert::Infallible, SdError> {
         let t0 = Instant::now();
-        match self.halt_writes(store, t0).await {
+        match self.last_writes(store, t0).await {
             Ok(()) => info!("sd: halt work done in {} ms", t0.elapsed().as_millis()),
             Err(e) => warn!("sd: halt work failed: {e}"),
         }
@@ -1371,7 +1441,8 @@ impl Task {
         }
     }
 
-    async fn halt_writes(&mut self, store: &mut Store, t0: Instant) -> Result<(), SdError> {
+    /// What belongs on the card before the store is left: records, a commit, the last snapshot.
+    async fn last_writes(&mut self, store: &mut Store, t0: Instant) -> Result<(), SdError> {
         while self.flush(store, true)? {}
         match self.checkpoint(store) {
             Ok(()) => {}
@@ -1379,7 +1450,7 @@ impl Task {
             Err(SdError::RollbackPending) => return Ok(()),
             Err(e) => return Err(e),
         }
-        info!("sd: written and committed before the halt");
+        info!("sd: written and committed");
         let Some(snap) = SD.take_snapshot() else {
             info!("sd: no final snapshot to write");
             return Ok(());
@@ -1483,6 +1554,10 @@ impl Task {
                 let total = self.status.other_ids.max(1);
                 let mut steps = 0u32;
                 loop {
+                    if SD.identity_changed() {
+                        // One of them may be its folder.
+                        break;
+                    }
                     let left = store.delete_other_step()?;
                     self.status.other_ids = left;
                     if left == 0 {
@@ -1571,6 +1646,11 @@ impl Task {
         } else {
             None
         };
+        if SD.identity_changed() {
+            // This store and the node's key and name do not belong together.
+            info!("sd: backup not made: the node has another identity");
+            return Ok(());
+        }
         let st = UI_BRIDGE.handle().status();
         let meta = ExportMeta {
             node_name: st.name.as_str().into(),

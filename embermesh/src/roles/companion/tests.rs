@@ -1222,6 +1222,35 @@ fn private_key_export_import() {
     assert_eq!(a.pub_key(), other.identity().pub_key);
 }
 
+/// The card's store belongs to one identity, so its task has to hear of another one.
+#[test]
+fn another_identity_is_noticed_and_the_same_one_again_is_not() {
+    use crate::ui_tap::UiRole;
+    let mut n = Node::new(13);
+    let own = n.one(&[CMD_EXPORT_PRIVATE_KEY])[1..].to_vec();
+    let root = n.role.sd_root_key();
+    assert_eq!(n.role.sd_identity_gen(), 0);
+    let import = |n: &mut Node, key: &[u8]| {
+        let mut f = vec![CMD_IMPORT_PRIVATE_KEY];
+        f.extend_from_slice(key);
+        assert_eq!(n.cmd(&f), [vec![RESP_CODE_OK]]);
+    };
+    import(&mut n, &own);
+    assert_eq!(n.role.sd_identity_gen(), 0, "the same key");
+    let other = LocalIdentity::generate(&mut TestCrypto(XorShiftRng(77)));
+    import(&mut n, &other.export()[..64]);
+    assert_eq!(n.role.sd_identity_gen(), 1);
+    assert_ne!(n.role.sd_root_key()[..], root[..]);
+    // And in the CLI.
+    let mut f = b"\x42set prv.key ".to_vec();
+    for b in &own {
+        f.extend_from_slice(std::format!("{b:02x}").as_bytes());
+    }
+    n.one(&f);
+    assert_eq!(n.role.sd_identity_gen(), 2);
+    assert_eq!(n.role.sd_root_key()[..], root[..]);
+}
+
 // ---- sign --------------------------------------------------------------------------------------
 
 #[test]

@@ -234,6 +234,12 @@ impl History {
         }
     }
 
+    /// The id of the next message.
+    #[cfg(any(test, feature = "sd"))]
+    pub(crate) fn next_id(&self) -> u32 {
+        self.next_id
+    }
+
     /// The id of the oldest message held.
     pub(crate) fn first_id(&self) -> u32 {
         self.next_id.wrapping_sub(self.entries.len() as u32)

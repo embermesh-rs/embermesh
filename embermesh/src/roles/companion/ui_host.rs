@@ -511,6 +511,16 @@ impl<R: Radio, const C: usize, const CH: usize> UiRole for CompanionRole<R, C, C
         Some(out)
     }
 
+    fn sd_identity_gen(&self) -> u32 {
+        self.handler().identity_gen
+    }
+
+    fn ui_overflow_forget(&mut self) {
+        let h = self.h();
+        h.ov.forget();
+        h.ui_gen = h.ui_gen.wrapping_add(1);
+    }
+
     fn ui_overflow_hold(&mut self) {
         self.h().ov.hold();
     }
@@ -1278,6 +1288,22 @@ mod tests {
         n.hear(&peer(101), T0_RTC, T0_RTC + 200);
         assert!(n.in_table(&peer(101)));
         assert_eq!(n.role.ui_overflow_len(), 1);
+    }
+
+    #[test]
+    fn the_overflow_is_forgotten_as_after_a_start() {
+        let mut n = Node::new(3);
+        n.role.ui_set_overflow(true);
+        let rec = ContactInfo::new(*peer(1).identity());
+        let mut rec = rec.to_record();
+        rec[crate::roles::companion::overflow::rec::KIND] = 1;
+        assert_eq!(n.role.ui_overflow_restore(&rec), Some(1));
+        assert!(n.role.ui_overflow_active());
+        let tables = n.role.ui_tables_gen();
+        n.role.ui_overflow_forget();
+        assert!(!n.role.ui_overflow_active() && n.role.ui_overflow_enabled());
+        assert_eq!(n.role.ui_overflow_len(), 0);
+        assert_ne!(n.role.ui_tables_gen(), tables);
     }
 
     // ---- contact overflow ------------------------------------------------------------------

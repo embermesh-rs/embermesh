@@ -357,6 +357,13 @@ pub fn lost_status(st: &StorageStatus, failing: bool) -> StorageStatus {
     }
 }
 
+/// What a card that does not start is, if the state before was `was`: `true` for one that may come
+/// back, which is looked for often and for which messages wait. A session that ended because the
+/// node has another identity (`again`) has had a card, whatever its state said last.
+pub fn card_may_return(was: StorageState, again: bool) -> bool {
+    again || matches!(was, StorageState::Lost | StorageState::NotWritable)
+}
+
 /// Whether `/sd_ctr` may be written: the table changed since the last write, and the last write
 /// (if any this boot) is [`CTR_WRITE_MS`] ago.
 pub fn ctr_write_due(changed: bool, last_write_ms: Option<u64>, now_ms: u64) -> bool {
@@ -975,6 +982,29 @@ mod tests {
         assert!(!flush_due(7, 1_999, 299));
         assert!(flush_due(1, 2_000, 0), "the oldest waited 2 s");
         assert!(flush_due(1, 0, 300), "the UI is idle");
+    }
+
+    #[test]
+    fn messages_for_a_new_identity_wait_for_a_card_that_is_out() {
+        for was in [
+            StorageState::Ready,
+            StorageState::NeedsConsent,
+            StorageState::Starting,
+            StorageState::Lost,
+        ] {
+            assert!(card_may_return(was, true), "{was:?}");
+        }
+        for was in [StorageState::Lost, StorageState::NotWritable] {
+            assert!(card_may_return(was, false), "{was:?}");
+        }
+        for was in [StorageState::NoCard, StorageState::Starting] {
+            assert!(!card_may_return(was, false), "{was:?}");
+        }
+        // Both states that such a card gets keep them.
+        for failing in [false, true] {
+            let st = lost_status(&StorageStatus::default(), failing);
+            assert!(card_may_return(st.state, false));
+        }
     }
 
     #[test]

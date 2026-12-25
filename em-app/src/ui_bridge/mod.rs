@@ -1253,7 +1253,15 @@ impl UiBridge {
             self.copy_tables(role, table_gen);
         }
 
+        #[cfg(any(test, feature = "sd"))]
+        let new_identity = self.sd_identity(role);
+
         role.ui_drain(&mut Sink(self));
+
+        #[cfg(any(test, feature = "sd"))]
+        if new_identity {
+            self.with(State::journal_from_here);
+        }
 
         let mut ran = false;
         let mut buf = [0u8; MAX_TEXT_LEN];
@@ -2101,7 +2109,11 @@ mod tests {
         name: &'static [u8],
         /// Contacts snapshots handed to `ui_overflow_restore`.
         restored: Vec<Vec<u8>>,
-        /// How often the overflow was turned off.
+        /// Moves with the identity.
+        identity: u32,
+        /// How often the overflow was forgotten.
+        forgot: u32,
+        /// How often it was turned off.
         held: u32,
         /// The contacts that there is memory for.
         overflow_room: usize,
@@ -2145,6 +2157,8 @@ mod tests {
                 copies: 0,
                 name: b"Node",
                 restored: Vec::new(),
+                identity: 0,
+                forgot: 0,
                 held: 0,
                 overflow_room: usize::MAX,
                 overflow_on: false,
@@ -2238,8 +2252,15 @@ mod tests {
         fn sd_root_key(&self) -> zeroize::Zeroizing<[u8; 32]> {
             zeroize::Zeroizing::new([0x5D; 32])
         }
+        fn sd_identity_gen(&self) -> u32 {
+            self.identity
+        }
         fn ui_overflow_hold(&mut self) {
             self.held += 1;
+        }
+        fn ui_overflow_forget(&mut self) {
+            self.forgot += 1;
+            self.table_gen += 1;
         }
         fn ui_overflow_restore(&mut self, records: &[u8]) -> Option<usize> {
             self.restored.push(records.to_vec());
@@ -4601,6 +4622,148 @@ mod tests {
             long(&mut t);
         }
 
+        fn texts(s: &SdShared) -> Vec<String> {
+            take_all(s)
+                .iter()
+                .map(|r| std::format!("{:?} {}", r.kind, String::from_utf8_lossy(r.text())))
+                .collect()
+        }
+
+        /// The card's folder belongs to one identity.
+        #[test]
+        fn nothing_crosses_from_one_identity_to_the_next() {
+            let mut t = T::new();
+            let s = ready(&t);
+            s.restore_contacts(zeroize::Zeroizing::new(Vec::new()));
+            t.x();
+            t.rx_dm(b"old");
+            t.x();
+            // Asked for with the old folder in mind.
+            assert_eq!(t.ui.storage_command(StorageCommand::DeleteOtherIds), Ok(()));
+            assert!(!s.identity_changed());
+
+            // The change, and a message that may be from either side of it.
+            t.role.identity = 1;
+            t.rx_dm(b"with the change");
+            t.x();
+            assert!(s.identity_changed());
+            assert_eq!(t.role.forgot, 1, "the contacts of the old folder");
+            assert_eq!(s.take_command(), None);
+            assert!(
+                s.take_snapshot().is_some(),
+                "the last one for the old folder"
+            );
+            t.rx_dm(b"new");
+            t.x();
+            // An old conversation is read, which is not for the new folder either.
+            let conv = ConvId::Dm(BOB);
+            t.ui.mark_read(conv);
+            assert_eq!(s.records_waiting(), 1);
+            assert_eq!(texts(&s), ["Msg old"]);
+            // The session that ends hands over contacts it has just read.
+            let merged = t.role.restored.len();
+            s.restore_contacts(zeroize::Zeroizing::new(Vec::new()));
+            s.request_snapshot();
+            t.t += SNAPSHOT_MIN_INTERVAL_MS;
+            t.x();
+            assert_eq!(t.role.restored.len(), merged);
+            assert!(s.take_snapshot().is_none());
+
+            assert_eq!(
+                s.start_identity(1, false),
+                0,
+                "all of the old ones were written"
+            );
+            assert!(!s.identity_changed());
+            let new = texts(&s);
+            assert_eq!(new[0], "Msg new");
+            assert!(
+                new[1..].iter().all(|r| r.starts_with("MarkRead")),
+                "{new:?}"
+            );
+            // A snapshot only after the contacts of the new folder.
+            t.x();
+            assert!(s.take_snapshot().is_none());
+            s.restore_contacts(zeroize::Zeroizing::new(Vec::new()));
+            t.x();
+            assert_eq!(t.role.restored.len(), merged + 1);
+            assert!(s.take_snapshot().is_some());
+            // The same session's identity again, as after a card that was away.
+            t.rx_dm(b"more");
+            t.x();
+            assert_eq!(s.start_identity(1, false), 0);
+            assert_eq!(texts(&s), ["Msg more"]);
+        }
+
+        /// "Delete folders of other identities" was meant for the ones of before the change: after it
+        /// that would be the folder just left.
+        #[test]
+        fn no_command_waits_from_one_identity_to_the_next() {
+            let mut t = T::new();
+            let s = ready(&t);
+            t.x();
+            t.role.identity = 1;
+            t.x();
+            for c in [
+                StorageCommand::DeleteOtherIds,
+                StorageCommand::UseCard,
+                StorageCommand::AcceptRollback,
+                StorageCommand::Backup {
+                    include_identity: true,
+                },
+                StorageCommand::ListFolder(FolderId(None)),
+            ] {
+                assert_eq!(t.ui.storage_command(c), Err(StorageError::Busy), "{c:?}");
+            }
+            // It is no command for the card.
+            assert_eq!(
+                t.ui.storage_command(StorageCommand::SetOverflow(true)),
+                Ok(())
+            );
+            assert_eq!(s.take_command(), None);
+            s.start_identity(1, false);
+            assert_eq!(s.take_command(), None);
+            assert_eq!(t.ui.storage_command(StorageCommand::DeleteOtherIds), Ok(()));
+            // The change comes with the key, before an exchange has told of it.
+            s.start_identity(2, false);
+            assert_eq!(s.take_command(), None);
+            // Without a card it is still that which is missing.
+            t.role.identity = 3;
+            t.x();
+            s.set_status(status(StorageState::NoCard));
+            assert_eq!(
+                t.ui.storage_command(StorageCommand::DeleteOtherIds),
+                Err(StorageError::Unavailable)
+            );
+        }
+
+        #[test]
+        fn a_key_that_is_changed_back_gets_its_records() {
+            let mut t = T::new();
+            let s = ready(&t);
+            s.set_status(status(StorageState::Lost));
+            t.rx_dm(b"a");
+            t.x();
+            t.role.identity = 1;
+            t.x();
+            t.rx_dm(b"between");
+            t.x();
+            t.role.identity = 2;
+            t.x();
+            t.rx_dm(b"c");
+            t.x();
+            assert_eq!(s.start_identity(2, true), 0);
+            assert_eq!(texts(&s), ["Msg a", "Msg c"]);
+            // And if it has changed again before the session.
+            t.rx_dm(b"d");
+            t.x();
+            t.role.identity = 4;
+            t.x();
+            assert_eq!(s.start_identity(3, true), 0);
+            assert!(s.identity_changed());
+            assert_eq!(texts(&s), ["Msg d"]);
+        }
+
         #[test]
         fn without_the_cards_contacts_the_overflow_is_off_until_the_next_opening() {
             let mut t = T::new();
@@ -4620,6 +4783,71 @@ mod tests {
             t.x();
             assert_eq!(t.role.held, 1);
             assert!(s.contacts_whole() && s.take_snapshot().is_some());
+            // Not of another identity.
+            t.role.identity = 1;
+            t.x();
+            s.contacts_held();
+            s.contacts_not_restored();
+            t.x();
+            assert_eq!(t.role.held, 1);
+            assert!(!s.contacts_whole());
+        }
+
+        #[test]
+        fn what_the_old_folder_did_not_get_is_dropped() {
+            let mut t = T::new();
+            let s = ready(&t);
+            s.set_status(status(StorageState::Lost));
+            t.rx_dm(b"a");
+            t.x();
+            t.role.identity = 1;
+            t.x();
+            t.rx_dm(b"b");
+            t.x();
+            // Once more, before the card is back.
+            t.role.identity = 2;
+            t.x();
+            t.rx_dm(b"c");
+            t.x();
+            assert_eq!(s.records_waiting(), 1, "for the first identity only");
+            assert_eq!(s.start_identity(2, false), 1);
+            assert_eq!(texts(&s), ["Msg c"]);
+
+            // Another change between the key and the start of the session.
+            t.role.identity = 3;
+            t.x();
+            t.role.identity = 4;
+            t.x();
+            t.rx_dm(b"d");
+            t.x();
+            s.start_identity(3, false);
+            assert!(s.identity_changed());
+            assert_eq!(s.records_waiting(), 0);
+            assert!(texts(&s).is_empty());
+            s.start_identity(4, false);
+            assert!(!s.identity_changed());
+            assert_eq!(texts(&s), ["Msg d"]);
+        }
+
+        #[test]
+        fn a_full_outbox_drops_the_records_of_the_old_identity_first() {
+            let mut t = T::new();
+            let s = ready(&t);
+            s.set_status(status(StorageState::Lost));
+            for i in 0..4 {
+                t.rx_dm(&[b'a' + i]);
+                t.x();
+            }
+            t.role.identity = 1;
+            t.x();
+            for i in 0..OUTBOX_CAP - 2 {
+                t.rx_dm(std::format!("{i}").as_bytes());
+                t.x();
+            }
+            assert_eq!(s.records_waiting(), 2);
+            assert_eq!(s.start_identity(1, false), 2);
+            assert_eq!(s.records_waiting(), OUTBOX_CAP - 2);
+            assert_eq!(texts(&s)[0], "Msg 0");
         }
 
         /// Journal records of an earlier boot, oldest first.

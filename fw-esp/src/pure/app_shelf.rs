@@ -774,13 +774,23 @@ impl AppShelf {
     }
 }
 
-/// By name, and then by id. The UI shows the first [`CARD_APPS_MAX`] in this order.
+/// By name, and then by id. The UI shows the first [`CARD_APPS_MAX`] in this order. An insertion sort:
+/// the list is short, and the standard library's sort costs about 2 KiB of flash more.
 fn sort(apps: &mut [Listed]) {
-    apps.sort_unstable_by(|x, y| {
+    let after = |x: &Listed, y: &Listed| {
         key(x)
             .cmp(key(y))
             .then_with(|| x.id.as_str().cmp(y.id.as_str()))
-    });
+            .is_gt()
+    };
+    for i in 1..apps.len() {
+        for j in (1..=i).rev() {
+            if !after(&apps[j - 1], &apps[j]) {
+                break;
+            }
+            apps.swap(j - 1, j);
+        }
+    }
 }
 
 /// What the list is sorted by.

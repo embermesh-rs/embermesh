@@ -102,6 +102,11 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     /// ZephCore's companion adopts the new identity at once and saves it.
     fn stage_identity(&mut self, id: LocalIdentity) {
         *self.staged = Some(duplicate_identity(&id));
+        #[cfg(any(test, feature = "ui-tap"))]
+        self.zc
+            .inner_mut()
+            .handler_mut()
+            .note_identity(self.mesh.self_id(), &id);
         self.mesh.set_self_id(id);
     }
     /// `set v.contact on|off` changed the setting: the app gets the contact, or drops it.
