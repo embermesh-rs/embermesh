@@ -29,7 +29,10 @@ impl Ui {
         self.gesture = None;
         self.hold = None;
         self.shade = None;
+        // The page takes the place of the one about the held trackball too.
+        self.app_hold_over();
         self.prompt = Some(Box::new(Prompt::new(app, d, now_ms)));
+        self.press_changes();
         self.repaint_prompt();
     }
 
@@ -110,6 +113,7 @@ impl Ui {
         let end = self.prompt.as_mut()?.poll(node, now_ms, &mut changed);
         if end.is_some() {
             self.prompt = None;
+            self.press_changes();
             changed = true;
         }
         if changed {
@@ -121,6 +125,7 @@ impl Ui {
     /// Takes the page away, sending nothing more.
     pub fn prompt_drop(&mut self) {
         if self.prompt.take().is_some() {
+            self.press_changes();
             self.repaint_prompt();
         }
     }

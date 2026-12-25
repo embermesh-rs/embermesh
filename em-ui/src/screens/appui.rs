@@ -21,12 +21,15 @@
 //! | `app_screen` | [`AppUi::input`] | each key, trackball or touch event, with the time |
 //! | `app_screen` | [`AppUi::take_event`] | after `input` and each turn, until `None`: hand each [`UiEvent`] to the app |
 //! | `app_screen` | [`AppUi::let_go`] | the device asks the user something over the app |
+//! | `app_screen` | [`AppUi::set_leaves`] | once, for an app that may run in the background |
+//! | `app_screen` | [`AppUi::left`], [`AppUi::returned`] | the user has left the app, or is back |
 //! | `app_screen` | [`AppUi::paint`] | to collect cells and to draw them (see [`crate::paint`]) |
 //! | `app_screen` | [`AppUi::take_redraw`] | whether anything shown changed since it last said `true` |
 //!
 //! `input` returns [`Outcome::Close`] when the user asked to end the app quietly (Bksp with no field
 //! focused and no `back` function): the firmware then closes it as it does for the 2 s trackball
-//! hold.
+//! hold. For an app that may run in the background it is [`Outcome::Leave`] instead, which the `Leave`
+//! box of the bar gives too: the app goes on without the screen.
 //!
 //! What is painted: with a page, or with a dialog and no full-screen permission, the whole screen
 //! below the status bar: the bar ([`HEADER`]), the page or an empty body ([`CONTENT`]), the dialog
@@ -46,15 +49,17 @@
 //!   `on_pick(row)`.
 //! - Typing goes to the focused field at its end (printable ASCII; the keyboard has no more), up to
 //!   `max`. Bksp erases in a field. With no field focused it runs the page's `back` (item 254), or,
-//!   when there is none, closes the app ([`Outcome::Close`]). With a dialog open it does nothing.
+//!   when there is none, closes the app ([`Outcome::Close`]) or leaves it ([`Outcome::Leave`]). With a
+//!   dialog open it does nothing.
 //! - Touch: a tap on an item acts, a vertical drag scrolls, and a tap that began on one item and
 //!   ended on another does nothing. Touches in the bar, on the hint line and on the scrollbar do
-//!   nothing.
+//!   nothing, except that a tap on the bar's `Leave` box leaves the app, also with a dialog open. The
+//!   box is there for apps that may run in the background only.
 //! - A dialog is modal. Its first button has the focus. Up, Down, Left and Right move it, Enter
 //!   picks. It ignores Enter and touch for [`DIALOG_GUARD_MS`] after it appears (design addition):
 //!   a key held down by the user while the app opens it would else pick the default button. The
 //!   panel starts with the line `From "Name"` and the `App` tag, and the app cannot change either.
-//! - Hint line: "Hold the trackball for 2 s or press Shift+$ to close"; while a field has the focus:
+//! - Hint line: "Hold the trackball for 2 s or press Shift+$ to close", or how to leave and to close; while a field has the focus:
 //!   "Typing goes to the app. Never type a PIN."
 //!
 //! # Replacing a page
@@ -139,14 +144,14 @@ use em_appkit::call::Status;
 use em_appkit::value::{BadValue, Reader, Value};
 use embedded_graphics_core::pixelcolor::Rgb565;
 
-use crate::app::app_page::HINT_HOLD;
+use crate::app::app_page::{HINT_HOLD, HINT_LEAVE, HINT_LEAVE_BALL};
 use crate::app::touch::{TAP_MAX_MS, TAP_SLOP_PX};
 use crate::canvas::Canvas;
 use crate::geom::Rect;
 use crate::input::{InputEvent, Key, TouchPhase};
 use crate::paint::Paint;
 use crate::text::{self, Face};
-use crate::theme::{self, BG, CONTENT, FOCUS, HEADER, HINT, SURFACE, TEXT, TEXT2};
+use crate::theme::{self, BG, CONTENT, FOCUS, HEADER, HEADER_HIT_GROW, HINT, SURFACE, TEXT, TEXT2};
 use crate::widgets::{self, rect};
 
 #[cfg(test)]
@@ -225,6 +230,16 @@ const DLG_BELOW: i32 = 8;
 /// The hint line while a field has the focus: the one place the warning is repeated.
 const HINT_TYPING: &str = "Typing goes to the app. Never type a PIN.";
 
+/// The `Leave` box of the bar, left of the `App` tag.
+const LEAVE_BOX: Rect = Rect::new(206, HEADER.y + 1, 64, HEADER.h - 4);
+/// Where a touch means it: the box grown to the edges of the bar and up into the status bar.
+const LEAVE_HIT: Rect = Rect::new(
+    LEAVE_BOX.x - 4,
+    HEADER.y - HEADER_HIT_GROW,
+    LEAVE_BOX.w + 8,
+    HEADER.h + HEADER_HIT_GROW,
+);
+
 /// The accent of everything an app draws, as the Apps section has it.
 const ACCENT: Rgb565 = theme::APPS;
 
@@ -281,6 +296,8 @@ pub enum Outcome {
     Used,
     /// The user asked to end the app, quietly.
     Close,
+    /// The user leaves the app, which goes on. Only after [`AppUi::set_leaves`].
+    Leave,
 }
 
 // ---- the page ---------------------------------------------------------------------------------
@@ -990,6 +1007,8 @@ enum Target {
     None,
     Unit(Unit),
     Button(usize),
+    /// The `Leave` box of the bar.
+    Leave,
 }
 
 /// The page and the dialog of one running app, with what the user does to them.
@@ -1005,6 +1024,8 @@ pub struct AppUi {
     events: VecDeque<UiEvent>,
     gesture: Option<Gesture>,
     redraw: bool,
+    /// The app goes on when the user leaves it.
+    leaves: bool,
 }
 
 impl fmt::Debug for AppUi {
@@ -1045,7 +1066,32 @@ impl AppUi {
             events: VecDeque::new(),
             gesture: None,
             redraw: false,
+            leaves: false,
         }
+    }
+
+    /// Says whether the app goes on when the user leaves it, which the owner must have allowed. Then there
+    /// is a `Leave` box in the bar, and Bksp leaves the app where it would close it.
+    pub fn set_leaves(&mut self, leaves: bool) {
+        self.redraw |= self.leaves != leaves;
+        self.leaves = leaves;
+    }
+
+    /// The user has left the app: what they did last is not acted on any more, wherever it is. Only the
+    /// answer to a dialog stays, for which the app waits.
+    pub fn left(&mut self) {
+        self.gesture = None;
+        self.events.retain(|e| e.item == ITEM_DIALOG);
+    }
+
+    /// The user is back, and sees all of it anew. A dialog that came meanwhile ignores Enter and touch for
+    /// [`DIALOG_GUARD_MS`] from now on.
+    pub fn returned(&mut self, now_ms: u32) {
+        self.gesture = None;
+        if let Some(d) = &mut self.dialog {
+            d.since = now_ms;
+        }
+        self.redraw = true;
     }
 
     /// The name the bar shows, without quotes.
@@ -1158,10 +1204,7 @@ impl AppUi {
             return Outcome::Used;
         }
         match ev {
-            InputEvent::Touch { x, y, phase } => {
-                self.touch(x, y, phase, now_ms);
-                Outcome::Used
-            }
+            InputEvent::Touch { x, y, phase } => self.touch(x, y, phase, now_ms),
             _ => {
                 // Any other input ends a touch.
                 self.gesture = None;
@@ -1242,6 +1285,8 @@ impl AppUi {
                         arg: 0,
                     };
                     self.push(e);
+                } else if self.leaves {
+                    return Outcome::Leave;
                 } else {
                     return Outcome::Close;
                 }
@@ -1269,16 +1314,28 @@ impl AppUi {
         }
     }
 
-    fn touch(&mut self, x: u16, y: u16, phase: TouchPhase, now_ms: u32) {
+    fn touch(&mut self, x: u16, y: u16, phase: TouchPhase, now_ms: u32) -> Outcome {
         match phase {
             TouchPhase::Down => self.touch_down(x, y, now_ms),
             TouchPhase::Move => self.touch_move(x, y, now_ms),
-            TouchPhase::Up => self.touch_up(x, y, now_ms),
+            TouchPhase::Up => return self.touch_up(x, y, now_ms),
         }
+        Outcome::Used
+    }
+
+    /// Whether the bar is there, with the page, or with a dialog of an app that has no picture.
+    fn has_bar(&self) -> bool {
+        self.page.is_some() || (self.dialog.is_some() && !self.fullscreen)
+    }
+
+    fn leave_hit(&self, x: u16, y: u16) -> bool {
+        self.leaves && self.has_bar() && LEAVE_HIT.contains(x.into(), y.into())
     }
 
     fn touch_down(&mut self, x: u16, y: u16, now_ms: u32) {
-        let (target, scroll0) = if let Some(d) = &mut self.dialog {
+        let (target, scroll0) = if self.leave_hit(x, y) {
+            (Target::Leave, 0)
+        } else if let Some(d) = &mut self.dialog {
             let t = d.hit(x, y).map_or(Target::None, Target::Button);
             if let Target::Button(i) = t
                 && d.sel != i
@@ -1321,6 +1378,7 @@ impl AppUi {
         }
         // A vertical move of the page that is taller than the screen is a drag.
         if g.spoiled
+            && g.target != Target::Leave
             && dy.abs() > dx.abs()
             && self.dialog.is_none()
             && let Some(p) = &mut self.page
@@ -1332,13 +1390,19 @@ impl AppUi {
         }
     }
 
-    fn touch_up(&mut self, x: u16, y: u16, now_ms: u32) {
-        let Some(g) = self.gesture.take() else { return };
+    fn touch_up(&mut self, x: u16, y: u16, now_ms: u32) -> Outcome {
+        let Some(g) = self.gesture.take() else {
+            return Outcome::Used;
+        };
         let tap = !g.spoiled && !g.drag && now_ms.wrapping_sub(g.t0) <= TAP_MAX_MS;
         if !tap {
-            return;
+            return Outcome::Used;
         }
-        if let Some(d) = &self.dialog {
+        if g.target == Target::Leave {
+            if self.leave_hit(x, y) {
+                return Outcome::Leave;
+            }
+        } else if let Some(d) = &self.dialog {
             // It ends where it began.
             if g.target != Target::None && d.hit(x, y).map(Target::Button) == Some(g.target) {
                 self.pick(now_ms);
@@ -1352,6 +1416,7 @@ impl AppUi {
                 self.push(e);
             }
         }
+        Outcome::Used
     }
 }
 
@@ -1404,12 +1469,13 @@ fn draw_tag(c: &mut Canvas<'_>, right: i32, y: i32, h: i32) -> i32 {
 }
 
 /// Paints the bar: the app's quoted name in bold at the left and the `App` tag at the right, at the
-/// place of a section header, with no back chevron. `name` is [`clean_name`]'s.
-pub fn paint_bar(p: &mut Paint<'_, '_>, name: &str) {
+/// place of a section header, with no back chevron. `name` is [`clean_name`]'s. `leaves`: with the
+/// `Leave` box, and less room for the name.
+fn paint_bar(p: &mut Paint<'_, '_>, name: &str, leaves: bool) {
     p.cell(
         HEADER,
         |h| {
-            h.str("app-bar").str(name);
+            h.str("app-bar").str(name).bool(leaves);
         },
         |c| {
             c.fill_rect(HEADER, SURFACE);
@@ -1417,16 +1483,14 @@ pub fn paint_bar(p: &mut Paint<'_, '_>, name: &str) {
             let tag = draw_tag(c, 312, y, h);
             let f = Face::BodyBold.font();
             let base = text::baseline_in(&f, y, h);
-            draw_quoted(
-                c,
-                Face::BodyBold,
-                8,
-                base,
-                312 - tag - 8 - 8,
-                "",
-                name,
-                TEXT,
-            );
+            let end = if leaves {
+                widgets::outline(c, LEAVE_BOX, ACCENT);
+                widgets::label_center(c, Face::Small, LEAVE_BOX, "Leave", TEXT);
+                i32::from(LEAVE_BOX.x)
+            } else {
+                312 - tag
+            };
+            draw_quoted(c, Face::BodyBold, 8, base, end - 8 - 8, "", name, TEXT);
             c.fill_rect(rect(0, y + h, 320, 2), ACCENT);
         },
     );
@@ -1692,9 +1756,9 @@ impl AppUi {
     /// Paints what the app has on the screen, in the two modes of [`Paint`]. See the module
     /// documentation for what that is.
     pub fn paint(&self, p: &mut Paint<'_, '_>) {
-        let chrome = self.page.is_some() || (self.dialog.is_some() && !self.fullscreen);
+        let chrome = self.has_bar();
         if chrome {
-            paint_bar(p, &self.name);
+            paint_bar(p, &self.name, self.leaves);
             match &self.page {
                 Some(page) => page.paint(p, self.dialog.is_none()),
                 None => p.cell(
@@ -1712,7 +1776,15 @@ impl AppUi {
         if chrome {
             let typing =
                 self.dialog.is_none() && self.page.as_ref().is_some_and(Page::field_has_focus);
-            paint_hint(p, if typing { HINT_TYPING } else { HINT_HOLD });
+            // Bksp does nothing with a dialog open, and goes back on a page that has somewhere to go.
+            let bksp = self.dialog.is_none() && self.page.as_ref().is_some_and(|page| !page.back);
+            let hint = match (typing, self.leaves) {
+                (true, _) => HINT_TYPING,
+                (false, false) => HINT_HOLD,
+                (false, true) if bksp => HINT_LEAVE,
+                (false, true) => HINT_LEAVE_BALL,
+            };
+            paint_hint(p, hint);
         }
     }
 }

@@ -2328,13 +2328,26 @@ pub enum Opening {
     Failed(OpenFail),
 }
 
+/// One run of an app. The next run of the same app has another number, so that what was meant for one
+/// never reaches the other.
+#[cfg(feature = "apps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppRun {
+    /// The app.
+    pub id: AppId,
+    /// Of this run only.
+    pub number: u32,
+}
+
 /// A request about apps.
 #[cfg(feature = "apps")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppCmd {
     /// Read the list again.
     Rescan,
-    /// Open an app of the card.
+    /// Open an app of the card. Another one that runs in the background goes on until this one is about to
+    /// start; it is closed and has saved before the data of this one is read. [`AppCmdErr::Busy`] for the
+    /// app that runs itself: that is for [`AppCmd::Show`].
     Open(AppId),
     /// Allow the app of [`Opening::Ask`] and open it. Refused in any other state.
     Allow {
@@ -2344,12 +2357,19 @@ pub enum AppCmd {
     },
     /// Do not open the app, or forget why it did not open.
     Cancel,
-    /// Stop allowing an app. Ends in [`AppResult::Revoked`].
+    /// Stop allowing an app. Ends in [`AppResult::Revoked`]. [`AppCmdErr::Busy`] while it runs in the
+    /// background.
     Revoke(AppId),
-    /// Delete what an app has saved. Ends in [`AppResult::DataDeleted`].
+    /// Delete what an app has saved. Ends in [`AppResult::DataDeleted`]. [`AppCmdErr::Busy`] while it runs
+    /// in the background: it would save it again.
     DeleteData(AppId),
     /// Find out [`AllowedApp::data_bytes`].
     DataSize(AppId),
+    /// Bring the app that runs in the background back to the front. [`AppCmdErr::NotFound`] when this run
+    /// is over.
+    Show(AppRun),
+    /// Close the app that runs in the background. [`AppCmdErr::NotFound`] when this run is over.
+    Close(AppRun),
 }
 
 /// Why a command about apps was refused.

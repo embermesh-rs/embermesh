@@ -9,7 +9,7 @@ use em_lua::host::Event;
 use em_lua::std_run::{Options, Script, run};
 use em_lua::vm::{End, Permissions, Source, StopFlag};
 
-use crate::app::app_page::{AFTER_APP_MS, AppEnd, draw_app_text};
+use crate::app::app_page::{AFTER_APP_MS, AppEnd, EndCause, Shown, draw_app_text};
 use crate::app::{SCREEN_TIMEOUT_MS, Screen, Section, Ui};
 use crate::geom::{HEIGHT, Rect, WIDTH};
 use crate::input::{InputEvent, Key, TouchPhase};
@@ -41,7 +41,7 @@ fn a_quiet_end_repaints_everything_and_shows_no_page() {
     let mut n = FakeNode::sample();
     let mut ui = on_apps(&mut n);
     let before = render_full(&ui);
-    ui.app_ended("Game", AppEnd::Quiet, T);
+    ui.app_front_ended("Game", AppEnd::Quiet, T);
     assert!(!ui.app_page_open());
     assert_eq!(ui.take_dirty().pixels(), Rect::SCREEN.area());
     assert!(render_full(&ui) == before);
@@ -59,7 +59,7 @@ fn any_input_closes_the_page_and_does_nothing_else() {
     ] {
         let mut ui = on_apps(&mut n);
         let before = render_full(&ui);
-        ui.app_ended("Game", AppEnd::Error("main.lua:3: no"), T);
+        ui.app_front_ended("Game", AppEnd::Error("main.lua:3: no"), T);
         assert!(ui.app_page_open());
         assert!(render_full(&ui) != before);
         ui.input(ev, &mut n, T + 500);
@@ -73,7 +73,7 @@ fn any_input_closes_the_page_and_does_nothing_else() {
 fn a_touch_closes_the_page_and_its_lift_does_nothing() {
     let mut n = FakeNode::sample();
     let mut ui = on_apps(&mut n);
-    ui.app_ended("Game", AppEnd::Error("x"), T);
+    ui.app_front_ended("Game", AppEnd::Error("x"), T);
     // A finger that was down when the app ended: its lift is not for the page.
     touch(&mut ui, &mut n, 20, 30, TouchPhase::Move, T + 400);
     touch(&mut ui, &mut n, 20, 30, TouchPhase::Up, T + 500);
@@ -91,13 +91,13 @@ fn the_page_marks_the_apps_own_words() {
     // An app cannot make its error look like the device's word: the same text is not the same page.
     let mut n = FakeNode::sample();
     let mut ui = on_apps(&mut n);
-    let text = "It was busy for too long.";
-    ui.app_ended("Game", AppEnd::Error(text), T);
+    let text = EndCause::TooLong.text();
+    ui.app_front_ended("Game", AppEnd::Error(text), T);
     let own = render_full(&ui);
-    ui.app_ended("Game", AppEnd::Ended(text), T);
+    ui.app_front_ended("Game", AppEnd::Cause(EndCause::TooLong), T);
     let device = render_full(&ui);
     assert!(own != device);
-    ui.app_ended("Game", AppEnd::NotOpened(text), T);
+    ui.app_not_opened("Game", text, T);
     assert!(render_full(&ui) != device);
 }
 
@@ -123,11 +123,11 @@ fn the_page_takes_any_text() {
         &place,
     ] {
         for name in ["", "Game", &long] {
-            ui.app_ended(name, AppEnd::Error(text), T);
+            ui.app_front_ended(name, AppEnd::Error(text), T);
             let full = render_full(&ui);
             assert!(full == render_via_strips(&ui, crate::STRIP_PIXELS));
             // The hint under it is never drawn over.
-            ui.app_ended(name, AppEnd::Error("short"), T);
+            ui.app_front_ended(name, AppEnd::Error("short"), T);
             let hint = usize::from(crate::theme::HINT.y) * usize::from(WIDTH) * 2;
             assert!(full[hint..] == render_full(&ui)[hint..], "{text:?}");
         }
@@ -144,7 +144,7 @@ fn the_line_of_an_error_is_shown() {
     let mut n = FakeNode::sample();
     let mut ui = on_apps(&mut n);
     let mut page = |text: &str| {
-        ui.app_ended("Game", AppEnd::Error(text), T);
+        ui.app_front_ended("Game", AppEnd::Error(text), T);
         render_full(&ui)
     };
     assert!(page("main.lua:25: x") != page("main.lua:26: x"));
@@ -178,13 +178,13 @@ fn the_end_of_an_app_restarts_the_timeout_but_lights_no_dark_screen() {
     let mut n = FakeNode::sample();
     let mut ui = on_apps(&mut n);
     let end = T + SCREEN_TIMEOUT_MS - 1;
-    ui.app_ended("Game", AppEnd::Error("x"), end);
+    ui.app_front_ended("Game", AppEnd::Error("x"), end);
     ui.tick(&mut n, end + SCREEN_TIMEOUT_MS - 1);
     assert!(ui.screen_on());
     let dark = end + SCREEN_TIMEOUT_MS + 1;
     ui.tick(&mut n, dark);
     assert!(!ui.screen_on());
-    ui.app_ended("Game", AppEnd::Error("y"), dark + 5000);
+    ui.app_front_ended("Game", AppEnd::Error("y"), dark + 5000);
     assert!(!ui.screen_on());
     // The key that wakes the screen shows the page; the next one closes it.
     ui.input(InputEvent::Click, &mut n, dark + 6000);
@@ -260,7 +260,7 @@ fn app_over_a_chat(n: &mut FakeNode) -> (Ui, ConvId) {
     open_bjorn(&mut ui, n, T);
     let conv = ui.open_conversation().expect("a chat");
     assert!(ui.app_may_open(), "reading is not entering");
-    ui.app_started("Game", T);
+    ui.app_started("Game", Shown::plain(), T);
     (ui, conv)
 }
 
@@ -285,7 +285,7 @@ fn a_message_under_an_app_stays_unread_until_the_chat_is_seen() {
     assert!(!ui.app_input(&mut n, dark + 1));
     assert_eq!(unread(&n, conv), before + 1);
     // The page about the app's end lies over the chat too.
-    ui.app_ended("Game", AppEnd::Error("x"), dark + 100);
+    ui.app_front_ended("Game", AppEnd::Error("x"), dark + 100);
     n.arrive(conv, "Bjorn", "still there?", 2);
     ui.sync(&mut n, dark + 110);
     assert_eq!(unread(&n, conv), before + 2);
@@ -308,7 +308,7 @@ fn a_key_that_closes_an_app_on_a_dark_screen_only_lights_it() {
     assert!(!ui.screen_on());
     // As the device does it: the key is an input of the user's, and then the app has ended.
     assert!(!ui.app_input(&mut n, dark + 1), "not for the app");
-    ui.app_ended("Game", AppEnd::Quiet, dark + 2);
+    ui.app_front_ended("Game", AppEnd::Quiet, dark + 2);
     assert!(ui.screen_on());
     assert_eq!(unread(&n, conv), before, "nobody has seen the chat yet");
     // What is typed on is ignored for a moment, as after any app.
@@ -324,7 +324,7 @@ fn after_a_quiet_end_the_chat_is_read_at_the_next_tick() {
     let (mut ui, conv) = app_over_a_chat(&mut n);
     n.arrive(conv, "Bjorn", "hello", 1);
     ui.sync(&mut n, T + 10);
-    ui.app_ended("Game", AppEnd::Quiet, T + 20);
+    ui.app_front_ended("Game", AppEnd::Quiet, T + 20);
     assert!(unread(&n, conv) > 0);
     ui.tick(&mut n, T + 30);
     assert_eq!(unread(&n, conv), 0);
@@ -334,7 +334,7 @@ fn after_a_quiet_end_the_chat_is_read_at_the_next_tick() {
 fn a_toast_waits_until_the_app_is_gone() {
     let mut n = FakeNode::sample();
     let mut ui = on_apps(&mut n);
-    ui.app_started("Game", T);
+    ui.app_started("Game", Shown::plain(), T);
     let page = render_full(&ui);
     n.arrive(ConvId::Channel(0), "Bjorn", "hello", 1);
     ui.sync(&mut n, T + 10);
@@ -350,7 +350,7 @@ fn a_toast_waits_until_the_app_is_gone() {
     }
     assert!(ui.toast_open());
     let end = T + 50_000;
-    ui.app_ended("Game", AppEnd::Quiet, end);
+    ui.app_front_ended("Game", AppEnd::Quiet, end);
     ui.tick(&mut n, end + 1000);
     assert!(ui.toast_open(), "its time starts now");
     ui.tick(&mut n, end + crate::screens::overlay::TOAST_MS + 1);
@@ -371,9 +371,9 @@ fn a_held_button_is_let_go() {
         .expect("a button that repeats");
     touch(&mut ui, &mut n, x, y, TouchPhase::Down, T + 6000);
     assert!(ui.hold_ref().is_some());
-    ui.app_started("Game", T + 6100);
+    ui.app_started("Game", Shown::plain(), T + 6100);
     assert!(ui.hold_ref().is_none());
-    ui.app_ended("Game", AppEnd::Quiet, T + 7000);
+    ui.app_front_ended("Game", AppEnd::Quiet, T + 7000);
     let before = render_full(&ui);
     ui.tick(&mut n, T + 9000);
     // The finger that was down all the time moves and lifts: not a tap.
@@ -420,7 +420,7 @@ fn no_app_opens_while_the_user_enters_something() {
     assert!(ui.passphrase_open() && !ui.app_may_open());
     assert!(!Ui::new().app_may_open());
     let mut ui = on_apps(&mut n);
-    ui.app_started("Game", T);
+    ui.app_started("Game", Shown::plain(), T);
     assert!(!ui.app_may_open());
 }
 
@@ -428,12 +428,12 @@ fn no_app_opens_while_the_user_enters_something() {
 fn the_user_reads_about_damaged_data_after_the_app() {
     let mut n = FakeNode::sample();
     let mut ui = booted(&mut n);
-    ui.app_started("Game", T);
+    ui.app_started("Game", Shown::plain(), T);
     let running = render_full(&ui);
     ui.app_data_damaged(T);
     assert!(render_full(&ui) == running, "not over the app's page");
     ui.tick(&mut n, T + 50_000);
-    ui.app_ended("Game", AppEnd::Quiet, T + 60_000);
+    ui.app_front_ended("Game", AppEnd::Quiet, T + 60_000);
     ui.sync(&mut n, T + 60_000);
     assert!(ui.toast_open());
     // As wide as a toast without a button: nothing of it is cut off.
@@ -461,7 +461,7 @@ fn being_put_off_does_not_get_in_the_way() {
 fn the_ui_asks_an_app_to_go_only_for_what_cannot_wait() {
     let mut n = FakeNode::with_update();
     let mut ui = booted(&mut n);
-    ui.app_started("Game", T);
+    ui.app_started("Game", Shown::plain(), T);
     n.arrive(ConvId::Channel(0), "Bjorn", "hello", 1);
     ui.sync(&mut n, T + 1);
     assert!(!ui.app_must_yield());
@@ -470,7 +470,7 @@ fn the_ui_asks_an_app_to_go_only_for_what_cannot_wait() {
     });
     ui.sync(&mut n, T + 2);
     assert!(ui.app_must_yield());
-    ui.app_ended("Game", AppEnd::Ended("x"), T + 3);
+    ui.app_front_ended("Game", AppEnd::Cause(EndCause::TooLong), T + 3);
     assert!(ui.fw_sheet_open(), "the decision is over the page");
     // The words of a backup, which the node hands over once.
     let (_, ui) = passphrase_page();
@@ -483,8 +483,8 @@ fn the_apps_page_shows_nothing_of_what_was_open() {
     let mut a = on_apps(&mut n);
     let mut b = booted(&mut n);
     open_bjorn(&mut b, &mut n, T);
-    a.app_started("Game", T);
-    b.app_started("Game", T);
+    a.app_started("Game", Shown::plain(), T);
+    b.app_started("Game", Shown::plain(), T);
     assert!(render_full(&a) == render_full(&b));
     assert!(render_full(&a) == render_via_strips(&a, crate::STRIP_PIXELS));
 }
@@ -494,7 +494,7 @@ fn a_name_cannot_end_its_quotes() {
     let mut n = FakeNode::sample();
     let mut ui = on_apps(&mut n);
     let mut page = |name: &str| {
-        ui.app_started(name, T);
+        ui.app_started(name, Shown::plain(), T);
         render_full(&ui)
     };
     assert!(page("a\" is safe") == page("a' is safe"));
@@ -540,11 +540,11 @@ fn what_is_typed_into_an_app_that_ends_does_nothing() {
     for end in [AppEnd::Quiet, AppEnd::Error("x")] {
         let mut n = FakeNode::sample();
         let mut ui = on_apps(&mut n);
-        ui.app_started("Game", T);
+        ui.app_started("Game", Shown::plain(), T);
         n.arrive(ConvId::Channel(0), "Bjorn", "hello", 1);
         ui.sync(&mut n, T + 10);
         let at = T + 1000;
-        ui.app_ended("Game", end, at);
+        ui.app_front_ended("Game", end, at);
         ui.tick(&mut n, at);
         let page = render_full(&ui);
         let every = [
@@ -582,10 +582,10 @@ fn what_is_typed_into_an_app_that_ends_does_nothing() {
 fn what_is_held_when_the_time_ends_does_not_act() {
     let mut n = FakeNode::sample();
     let mut ui = on_apps(&mut n);
-    ui.app_started("Game", T);
+    ui.app_started("Game", Shown::plain(), T);
     n.arrive(ConvId::Channel(0), "Bjorn", "hello", 1);
     ui.sync(&mut n, T + 10);
-    ui.app_ended("Game", AppEnd::Quiet, T + 1000);
+    ui.app_front_ended("Game", AppEnd::Quiet, T + 1000);
     ui.seen_after_app(T + 1000);
     let end = T + 1000 + AFTER_APP_MS;
     // A finger on the toast, from within the time until after it.
@@ -607,11 +607,11 @@ fn what_is_held_when_the_time_ends_does_not_act() {
 fn the_time_after_an_app_begins_when_the_user_sees_the_ui() {
     let mut n = FakeNode::sample();
     let mut ui = on_apps(&mut n);
-    ui.app_started("Game", T);
+    ui.app_started("Game", Shown::plain(), T);
     let dark = T + SCREEN_TIMEOUT_MS + 1;
     ui.tick(&mut n, dark);
     assert!(!ui.screen_on());
-    ui.app_ended("Game", AppEnd::Error("x"), dark + 10);
+    ui.app_front_ended("Game", AppEnd::Error("x"), dark + 10);
     // The first key lights the screen, however late; the next ones come too early.
     let lit = dark + 60_000;
     key(&mut ui, &mut n, b'a', lit);
@@ -627,14 +627,14 @@ fn the_time_after_an_app_begins_when_the_user_sees_the_ui() {
 fn an_app_that_did_not_open_takes_no_input_from_the_ui() {
     let mut n = FakeNode::sample();
     let mut ui = on_apps(&mut n);
-    ui.app_ended("Game", AppEnd::NotOpened("no"), T + 10);
+    ui.app_not_opened("Game", "no", T + 10);
     key(&mut ui, &mut n, b'x', T + 20);
     assert!(!ui.app_page_open());
     assert_eq!(ui.ignored_after_app(), 0);
     // The next app gets its input at once, also right after another one.
-    ui.app_started("Game", T + 30);
-    ui.app_ended("Game", AppEnd::Quiet, T + 40);
-    ui.app_started("Game", T + 50);
+    ui.app_started("Game", Shown::plain(), T + 30);
+    ui.app_front_ended("Game", AppEnd::Quiet, T + 40);
+    ui.app_started("Game", Shown::plain(), T + 50);
     assert!(ui.app_input(&mut n, T + 60));
     assert_eq!(ui.ignored_after_app(), 0);
 }
@@ -645,7 +645,7 @@ fn a_chat_that_another_ones_message_lights_is_not_read() {
         let mut n = FakeNode::sample();
         let (mut ui, conv) = app_over_a_chat(&mut n);
         if !with_app {
-            ui.app_ended("Game", AppEnd::Quiet, T);
+            ui.app_front_ended("Game", AppEnd::Quiet, T);
             ui.tick(&mut n, T);
         }
         let before = unread(&n, conv);
@@ -656,7 +656,7 @@ fn a_chat_that_another_ones_message_lights_is_not_read() {
         ui.sync(&mut n, dark + 10);
         assert!(!ui.screen_on());
         if with_app {
-            ui.app_ended("Game", AppEnd::Quiet, dark + 20);
+            ui.app_front_ended("Game", AppEnd::Quiet, dark + 20);
             ui.sync(&mut n, dark + 20);
         }
         // The phone is gone: from now on a message lights the screen.

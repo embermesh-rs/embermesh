@@ -1131,6 +1131,13 @@ pub struct Toast {
     pub shown_ms: u32,
 }
 
+/// The room for the words of a toast that opens no chat, its title and text.
+pub const TOAST_W: u32 = 320 - 12 - 8;
+/// The most of it that the title gets.
+pub const TOAST_TITLE_W: u32 = TOAST_W * 2 / 3;
+/// Between the two.
+pub const TOAST_GAP: u32 = 8;
+
 /// Paints the toast.
 pub fn paint_toast(p: &mut Paint<'_, '_>, t: &Toast) {
     let r = TOAST;
@@ -1164,7 +1171,7 @@ pub fn paint_toast(p: &mut Paint<'_, '_>, t: &Toast) {
             } else {
                 0
             };
-            let avail = 320 - 12 - 8 - hint_w;
+            let avail = TOAST_W as i32 - hint_w;
             let bold = Face::BodyBold.font();
             let tw = (text::width(&bold, &t.title) as i32).min(avail * 2 / 3);
             let end = widgets::label(

@@ -318,6 +318,66 @@ More on messages:
 - The permissions are those of the user's approval. `AppApi` checks them before it looks at the request
   or at the node.
 
+### An app in the background
+
+**No image grants the permission `background` yet**, so on a T-Deck an app always ends when the user
+leaves it. The UI, the rules and the simulator have it, and the rest of this section is what they do.
+
+An app with `background` goes on after the user left it, one app at a time, until it is closed, it ends,
+or the device needs its memory. The same thread goes on with the same memory; it loses the screen, the
+input, the loudspeaker and most of its time.
+
+| What | In the background |
+|---|---|
+| `gfx.present` | Shows nothing and returns 0. When the user is back the picture is sent again |
+| `ui.page`, `ui.dialog`, `ui.value` | Work, and are on the screen when the user is back |
+| `send.ask`, `sound.play` | `nil, "busy"`. Leaving ends what plays |
+| `store`, `node`, `contacts`, `channels`, `messages`, `location` | Work, `messages.on` too |
+| `assets.read` | Works, and counts 10 times as much against its rate |
+| Timers and functions | One begins at most every second, after a rest of 9 times what the last one took. The limit of 5 seconds stays |
+| Each call and each picture | Takes 100 ms |
+| Input | None, and nothing the user did right before leaving |
+| Saving `store` | At most every 5 minutes; also when the user leaves, comes back, at the end and before a restart. A power cut can lose the last 5 minutes |
+
+The user leaves an app
+
+- with a press of the trackball that lasts 0.8 to 2 seconds;
+- with Bksp on a page without `back`, or when the app shows nothing, where it closes another app;
+- with the box "Leave" at the top of a page.
+
+For every app a page of the device comes up once the trackball is held for 0.8 seconds: "Let go to leave",
+or "Keep holding to close" for an app that would not go on. It also comes over the notice before a
+full-screen app, which goes on after it. Letting go returns to such an app. Letting go leaves an app only
+while the page that says so is up, and not when the screen has gone dark under the press. In an app that can
+be left, a click counts when the trackball is let go, and not after 0.8 seconds. So it does in every app on
+the page about a message, and only when that page was up during the whole press: there no page about the
+trackball comes and the app cannot be left. Holding for 2 seconds closes the app there too, and sends
+nothing.
+
+Shift+$ and Alt+Backspace close an app and never leave it. They act only while an app has the screen: in the
+background these keys belong to the UI, and a Backspace in a text field is never looked at. There the
+trackball, held for 2 seconds on any screen, closes the app, and so do the box "Close" and X on its row.
+
+While an app is in the background the status bar has the mark `APP`; a tap on it brings the app back. The
+app is the first row of the Apps list. Its approval and its data cannot be changed until it is closed.
+Opening it brings it back, whatever the card has by now. Opening another app asks first; the first app is
+closed, and has saved, right before the other one starts. It also ends when the WiFi is turned on, or when
+the device needs a decision about an update. A line at the top says so, on a dark screen as soon as it is
+lit, and the row of the app keeps the reason until it is opened again.
+
+For the firmware, in this order:
+
+| When | Do |
+|---|---|
+| The trackball goes down, is still down, is let go | `Press::begin`, `held` (by `next_ms`), `release` in `em-ui/src/app/back_rules.rs`, each with `Ui::app_sight` |
+| They say `Held::Notice` | `Ui::app_held`; `Ui::app_hold_over` when the trackball is let go, and then the event `Redraw` |
+| The user leaves: `Held::Leave`, or `Outcome::Leave` of `AppUi` | `Ui::app_leave`, which does all of it in the one right order, with what the device adds (`LeftApp`) |
+| `AppCmd::Show` | Refused for an app that is to end. `AppUi::returned`, `Ui::app_returned`; once that page is on the panel `AppApi::set_background(false)`, and the event `Redraw` |
+| The app ends, wherever it is | `AppApi::end`, save, `Ui::app_ended` with its run; only then may another app load its data |
+| A restart comes | `AppApi::save_now`, and wait for `AppApi::is_saved` for as long as that is possible |
+
+`Show` and `Close` name one run of an app (`AppRun`). What was meant for another run is refused.
+
 ## Limits
 
 | Limit | Value |
@@ -425,7 +485,15 @@ The rest is what happens, one step each, 100 ms apart:
 | `"wait MS"` | Lets time pass. A dialog ignores the first 400 ms, and after a minute the screen is dark |
 | `"shot NAME"` | Writes `NAME.png` and, three times as large, `NAME@3x.png` |
 | `"card out"`, `"card in"` | Takes the card out, puts it back |
-| `hold`, `shift+$`, `alt+bksp` | Closes the app, as holding the trackball or one of the two keys does. So does the end of the steps |
+| `hold` | Holds the trackball for 2 seconds, which closes the app. So does the end of the steps |
+| `shift+$`, `alt+bksp` | One of the two keys that close the app that has the screen |
+| `"press MS"`, or `press` and later `release` | Holds the trackball for so long, from 200 ms |
+| `leave`, `return` | Leaves an app that may run in the background, as `"press 1000"`; taps on the mark `APP`, 1.5 seconds later |
+| `"wifi on"` | Switches the WiFi on, which ends the app |
+
+An app in the background goes on while the steps act on the UI. Further apps are put on the card with
+`+<folder>` before or between the steps; the user has allowed them already, and opens them from the Apps
+list.
 
 What the app plays is printed, not heard: the notes of each `sound.play`, and each `sound.stop`, with the
 time since the start. The last picture, or the page about an error, is `end.png`. The app's output and its
@@ -433,7 +501,7 @@ end are printed.
 What it saves is in the same directory as `<ID>.DAT`, not encrypted, and the next run finds it.
 
 The folder is checked with the rules and limits of the card, goes through the same steps to its start,
-and gets the permissions it asks for. The interpreter, the dispatcher, the pages and the font are those
+and gets the permissions it asks for, `background` too, which no image grants yet. The interpreter, the dispatcher, the pages and the font are those
 of the device. These things are different:
 
 - The clock moves only while the app waits. An app that would be too slow for the device is not
@@ -529,7 +597,8 @@ asks before a message is sent, `location.get`, sounds played by an app, and the 
 app, are tested on a PC only.
 The permissions the firmware grants are `SERVED` in `fw-esp/src/tdeck/app_shelf.rs`; an app that asks for another one shows
 as one that needs a newer firmware. `APP.CFG` knows one more name, `background`, but the firmware does not
-grant it yet, so an app that asks for it needs a newer firmware. An app that asks
+grant it yet, so an app that asks for it needs a newer firmware. The simulator does grant it
+([above](#an-app-in-the-background)). An app that asks
 for `location`, `background` or `sound` must say `api=2` or higher; with `api=1` its `APP.CFG` is broken.
 
 `em_lua::host::Host` has no function that sends, on purpose; an operation of `Host::call` may only ask.

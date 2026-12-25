@@ -104,6 +104,8 @@ The second page has three warnings:
 
 Below them: "Hold the trackball for 2 s or press Shift+$ to close.", "On newer keyboards also
 Alt+Backspace." and a note that the choice lasts until you stop it in App details. Cancel leaves without opening the app. Allow opens it.
+If the three warnings do not fit on the page, the right button says "More" first. It scrolls down, and
+becomes "Allow" once you have seen all three.
 
 On this page the buttons look grey and do nothing for a moment: for 1.5 seconds after the page
 appears, and until 0.7 seconds pass without any key. This stops a held key from allowing an app by

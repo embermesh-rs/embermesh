@@ -839,3 +839,79 @@ fn a_play_that_is_put_off_is_dropped_with_the_app() {
     assert_eq!(b.serve(call::SOUND_PLAY, &play()), None);
     assert_eq!(b.run().take_sound(false), None);
 }
+
+/// An app that may run in the background, with sound, and was left.
+fn left() -> Bench {
+    let mut b = Bench::new();
+    let store = b.card.jobs.store().unwrap().0;
+    let saved = Saved {
+        data: DataState::loaded(None),
+        store,
+    };
+    let perms = Perms::BACKGROUND.with(Perms::SOUND);
+    b.run = Some(Running::new(id(), perms, Some(saved), 0));
+    assert!(b.run().set_background(true));
+    b
+}
+
+#[test]
+fn an_app_in_the_background_is_served_and_saved_but_not_heard() {
+    let mut b = left();
+    assert!(b.run().in_background());
+    assert_eq!(b.run().take_sound(false), Some(SoundCmd::Stop));
+    b.run().called();
+    let reply = b.serve(call::SOUND_PLAY, &play()).expect("an answer");
+    assert_eq!(reply.status, BUSY);
+    assert_eq!(b.run().take_sound(false), None);
+    // For an hour it changes its data every second.
+    for i in 0..3600u32 {
+        b.set(&i.to_be_bytes());
+        b.turn(1000);
+        b.work();
+        b.turn(0);
+    }
+    assert!((11..=13).contains(&b.saves.len()), "{}", b.saves.len());
+    // Before a restart, and when the user is back: at once.
+    for back in [false, true] {
+        let n = b.saves.len();
+        b.set(&[1, u8::from(back)]);
+        assert!(!b.run().is_saved());
+        if back {
+            assert!(b.run().set_background(false));
+        } else {
+            b.run().save_now();
+        }
+        b.settle();
+        assert!(b.run().is_saved());
+        assert_eq!(b.saves.len(), n + 1);
+    }
+}
+
+#[test]
+fn an_app_without_the_permission_is_not_left() {
+    let mut b = with_sound();
+    assert!(!b.run().set_background(true) && !b.run().in_background());
+    assert!(matches!(b.run().take_sound(false), Some(SoundCmd::Play(_))));
+}
+
+#[test]
+fn an_app_that_ends_in_the_background_saves_what_is_left() {
+    let mut b = left();
+    b.set(b"1");
+    b.settle();
+    let n = b.saves.len();
+    b.set(b"2");
+    b.end();
+    assert!(b.run.is_some());
+    b.settle();
+    assert!(b.run.is_none() && !b.told);
+    assert_eq!((b.saves.len(), b.card.closed), (n + 1, 1));
+}
+
+#[test]
+fn runs_are_told_apart() {
+    let (mut a, mut b) = (left(), left());
+    let (a, b) = (a.run().run(), b.run().run());
+    assert_eq!(a.id, b.id);
+    assert_ne!(a.number, b.number);
+}

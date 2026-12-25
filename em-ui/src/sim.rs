@@ -6,7 +6,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use crate::app::Ui;
-use crate::app::app_page::AppEnd;
+use crate::app::app_page::{AppEnd, EndCause, Shown};
 use crate::canvas::Canvas;
 use crate::dirty::{DirtyList, StripPlan};
 use crate::geom::{HEIGHT, Rect, WIDTH};
@@ -3493,14 +3493,14 @@ fn shade_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     let mut n = FakeNode::sample();
     let mut ui = booted(&mut n);
     let error = crate::sim_app::sample_error();
-    ui.app_ended("Bouncer", AppEnd::Error(&error), t);
+    ui.app_front_ended("Bouncer", AppEnd::Error(&error), t);
     out.push(("app-error", ui));
     let mut ui = booted(&mut n);
-    ui.app_ended("Bouncer", AppEnd::Ended("It was busy for too long."), t);
+    ui.app_front_ended("Bouncer", AppEnd::Cause(EndCause::TooLong), t);
     out.push(("app-closed", ui));
     // One that has the screen and has not drawn yet.
     let mut ui = booted(&mut n);
-    ui.app_started("Bouncer", t);
+    ui.app_started("Bouncer", Shown::plain(), t);
     out.push(("app-waiting", ui));
 
     // No battery reading or clock yet, the radio in TX-off (no advert tile).

@@ -1013,7 +1013,7 @@ fn a_tap_on_the_info_box_opens_details_and_a_tap_on_the_row_opens_the_app() {
 fn a_full_screen_app_waits_for_its_notice() {
     let mut n = sample_node();
     let mut ui = on_apps(&mut n, T0);
-    ui.app_started_with("Snake", true, 10_000);
+    ui.app_started("Snake", shown("SNAKE", Perms::FULLSCREEN), 10_000);
     assert!(!ui.app_notice_over(10_000));
     assert!(!ui.app_notice_over(11_199));
     assert!(ui.app_notice_over(11_200));
@@ -1022,7 +1022,7 @@ fn a_full_screen_app_waits_for_its_notice() {
     ui.tick(&mut n, 11_300);
     assert_eq!(ui.app_notice_deadline(), None);
     // An app that does not take the screen is not held.
-    ui.app_started_with("Dice", false, 20_000);
+    ui.app_started("Dice", shown("DICE", Perms::NONE), 20_000);
     assert!(ui.app_notice_over(20_000));
     assert_eq!(ui.app_notice_deadline(), None);
     render_full(&ui);
@@ -1039,8 +1039,8 @@ fn every_end_cause_has_a_page() {
     ] {
         let mut n = sample_node();
         let mut ui = on_apps(&mut n, T0);
-        ui.app_started_with("Snake", true, T0 + 10);
-        ui.app_ended("Snake", AppEnd::Cause(c), T0 + 5000);
+        ui.app_started("Snake", shown("SNAKE", Perms::FULLSCREEN), T0 + 10);
+        ui.app_ended(app_run("SNAKE"), AppEnd::Cause(c), T0 + 5000);
         let (title, text) = ui.app_page_text().expect("a page");
         assert!(title.contains("Snake"), "{title}");
         assert_eq!(text, c.text());
@@ -1758,6 +1758,130 @@ fn the_background_line_is_in_view_when_the_second_page_opens_also_with_saved_dat
         };
         assert!(a.gated());
     }
+}
+
+/// How the user gets to what is below the edge.
+#[derive(Clone, Copy, Debug)]
+enum Reads {
+    Key,
+    Tap,
+    Drag,
+}
+
+/// Every set of permissions an app can ask for.
+fn every_combination() -> Vec<String> {
+    let all: Vec<&str> = EIGHT.split(',').collect();
+    assert_eq!(all.len(), 8);
+    let some = |set: usize| {
+        let asked = all.iter().enumerate().filter(|(i, _)| set & (1 << i) != 0);
+        asked.map(|(_, p)| *p).collect::<Vec<_>>().join(",")
+    };
+    (0..256).map(some).collect()
+}
+
+/// The node says something new about the app while its page is up.
+#[test]
+fn a_page_that_changes_under_the_user_starts_anew_where_allow_appears() {
+    let mut n = sample_node();
+    n.shelf.serve(Perms::ALL);
+    n.shelf
+        .add("ZLOG", "WWWWWWWWWWWWWWWWWWWWWWWW", "1.0", EIGHT, "-- b");
+    let (mut ui, t) = to_second(&mut n, "ZLOG");
+    let Page::Ask(a) = &mut ui.apps.card.page else {
+        panic!("no page")
+    };
+    // Shorter text: all of it fits now.
+    let mut short = a.info.clone();
+    short.app.name = "Log".try_into().expect("a name");
+    short.perms = Perms::NONE;
+    let late = t + 10_000;
+    if !a.more() {
+        a.scroll(-1000, late);
+    }
+    assert!(a.more(), "it does not fit");
+    a.sel = 1;
+    a.refresh(short.clone(), late);
+    assert_eq!((a.labels()[1], a.sel), ("Allow", 0));
+    assert!(!a.gate.ready(late + 1499) && a.gate.ready(late + 1500));
+    // The same again changes nothing.
+    a.sel = 1;
+    a.refresh(short, late + 5000);
+    assert!(a.sel == 1 && a.gate.ready(late + 5000));
+}
+
+#[test]
+fn allow_comes_only_after_every_warning_was_in_view() {
+    let mut scrolled = 0;
+    for name in ["Log", "WWWWWWWWWWWWWWWWWWWWWWWW"] {
+        for perms in &every_combination() {
+            for (data, how) in [
+                (false, Reads::Key),
+                (true, Reads::Key),
+                (true, Reads::Tap),
+                (false, Reads::Drag),
+                (true, Reads::Drag),
+            ] {
+                let mut n = sample_node();
+                n.shelf.serve(Perms::ALL);
+                if data {
+                    n.shelf.save_bytes("ZLOG", 4096);
+                }
+                n.shelf.add("ZLOG", name, "1.0", perms, "-- b");
+                let (mut ui, mut t) = to_second(&mut n, "ZLOG");
+                if data {
+                    t += 3000;
+                    key(&mut ui, &mut n, ENTER, t);
+                }
+                assert_eq!(ask_page(&ui), Some(AskPage::Warn));
+                let Page::Ask(a) = &ui.apps.card.page else {
+                    panic!("no page")
+                };
+                // Up to the end of the last warning, the one about the passphrase.
+                let end = a.lines.iter().position(|l| l.text.starts_with("Hold the"));
+                let end = end.expect("how to close it");
+                let must: Vec<String> = a.lines[..end].iter().map(|l| l.text.clone()).collect();
+                let text = must.join(" ");
+                assert!(text.contains("Never type a passphrase or PIN"), "{text}");
+                let mut seen = in_view(&ui);
+                assert_eq!(ask_sel(&ui), 0, "Cancel is lit");
+                let mut presses = 0;
+                loop {
+                    let all = must.iter().all(|l| seen.contains(l));
+                    // The label says what the button does.
+                    assert_eq!(right_label(&ui) == "Allow", all, "{perms} {data}: {seen:?}");
+                    if all {
+                        break;
+                    }
+                    presses += 1;
+                    assert!(presses < 12, "it ends");
+                    t += 3000;
+                    ball(&mut ui, &mut n, 1, 0, t);
+                    t += 1000;
+                    match how {
+                        Reads::Key => key(&mut ui, &mut n, ENTER, t),
+                        Reads::Tap => tap(&mut ui, &mut n, RIGHT.0, RIGHT.1, t),
+                        Reads::Drag => drag(&mut ui, &mut n, (100, 150), (100, 110), t, 100),
+                    }
+                    assert_eq!(ask_page(&ui), Some(AskPage::Warn), "More only scrolls");
+                    seen.extend(in_view(&ui));
+                }
+                assert_eq!(started(&n), 0);
+                if presses == 0 {
+                    continue;
+                }
+                scrolled += 1;
+                // Cancel is lit again, and a press that comes too early does nothing.
+                assert_eq!(ask_sel(&ui), 0);
+                tap(&mut ui, &mut n, RIGHT.0, RIGHT.1, t + 800);
+                assert_eq!(started(&n), 0, "too early");
+                assert_eq!(ask_page(&ui), Some(AskPage::Warn));
+                t += 4000;
+                tap(&mut ui, &mut n, RIGHT.0, RIGHT.1, t);
+                assert_eq!(started(&n), 1);
+            }
+        }
+    }
+    assert!(scrolled > 0, "there is a page that does not fit");
 }
 
 #[test]

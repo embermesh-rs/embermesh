@@ -120,7 +120,7 @@ async fn run(
         ui.app_put_off(now_ms());
         return (strips, Turned::NotOpened);
     }
-    let fullscreen = app.request.permissions.fullscreen;
+    let shown = app.run.shown();
     #[cfg(feature = "lua-bench")]
     let from_card = app.request.from_card;
     let session = match Session::open(app.request).await {
@@ -128,7 +128,7 @@ async fn run(
         Err(e) => {
             info!("apps: \"{label}\" did not open: {e:?}");
             node.port.apps.not_begun();
-            ui.app_ended(&name, AppEnd::NotOpened(refusal(e)), now_ms());
+            ui.app_not_opened(&name, refusal(e), now_ms());
             return (strips, Turned::NotOpened);
         }
     };
@@ -137,13 +137,13 @@ async fn run(
     sound::new_session();
     #[cfg(feature = "lua-bench")]
     app_times::reset();
-    ui.app_started_with(&name, fullscreen, now_ms());
+    ui.app_started(&name, shown, now_ms());
     if app.older_data {
         ui.app_data_damaged(now_ms());
     }
     let mut app = App {
         session,
-        pages: Pages::new(&name, fullscreen),
+        pages: Pages::new(&name, shown.fullscreen),
         name: name.clone(),
     };
     let why;
@@ -162,7 +162,7 @@ async fn run(
         super::note_input();
         ui.app_input(node, now_ms());
     }
-    ui.app_ended(&name, end_page(why, &closed), now_ms());
+    ui.app_ended(shown.run, end_page(why, &closed), now_ms());
     node.port.apps.poll();
     sync_or_tick(ui, node, &UI_BRIDGE, now_ms());
     // One that came while this app had the screen must not open now, unexpectedly.
@@ -287,8 +287,8 @@ fn end_page(why: Why, closed: &Closed) -> AppEnd<'_> {
         (Why::Wifi, _) => EndCause::WifiOn,
         (Why::Ui, _) => EndCause::NeededScreen,
         (Why::Pairing, _) => EndCause::Pairing,
-        // Its own end, or the user's wish.
-        (Why::Ended | Why::Held, _) => return AppEnd::Quiet,
+        (Why::Held, _) => return AppEnd::User,
+        (Why::Ended, _) => return AppEnd::Finished,
     })
 }
 

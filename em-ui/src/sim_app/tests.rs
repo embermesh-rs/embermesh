@@ -17,6 +17,9 @@ use crate::geom::WIDTH;
 use crate::model::ConvId;
 use crate::theme::HEADER;
 
+#[path = "back_tests.rs"]
+mod back;
+
 /// A directory of its own that is removed at the end of the test.
 struct Dir(PathBuf);
 
@@ -654,9 +657,9 @@ fn an_app_that_ends_while_the_user_is_asked_sends_nothing() {
     }
     // The user closes it. Once the user has pressed "Send" the message goes out all the same.
     let press = ["click", "wait 1500", "right", "wait 700"];
-    let p = dir.run_all(ASKS, &[&press[..], &["hold"]].concat());
+    let p = dir.run_all(ASKS, &[&press[..], &["shift+$"]].concat());
     assert_eq!((p.end, p.sent.len()), (End::Stopped, 0));
-    let p = dir.run_all(ASKS, &[&press[..], &["enter", "hold"]].concat());
+    let p = dir.run_all(ASKS, &[&press[..], &["enter", "shift+$"]].concat());
     assert_eq!((p.end, p.sent.len()), (End::Stopped, 1));
     assert!(!p.log.contains("sent"), "nobody is there to be told");
     // Without the card it is the same as with it.
@@ -771,7 +774,7 @@ fn a_slow_card_does_not_hold_an_app() {
             .expect("it opens");
         assert_eq!((p.end, p.log.as_str()), (End::Stopped, want));
         // Closed while it waits for the card: it never hears of it.
-        let p = dir.play(app.clone(), &["hold"], how).expect("it opens");
+        let p = dir.play(app.clone(), &["shift+$"], how).expect("it opens");
         assert_eq!((p.end, p.log.as_str()), (End::Stopped, ""));
     }
 }

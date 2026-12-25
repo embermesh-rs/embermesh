@@ -15,6 +15,9 @@
 //! - While the card fails in a request of an app, the message history cannot be written. After
 //!   [`LOSSES_MAX`] such failures in a run the app gets nothing more from the card, and nothing is saved.
 //!   A success in between changes nothing about that: the app would go on to the same bad place.
+//! - An app that the user has left goes on being served and saved here, by the rules of
+//!   [`super::app_back`]. While one is kept, [`Running::is_over`] is as far away as in front, so no other
+//!   app starts.
 //! - Every answer of the storage task is known by its ticket ([`Running::answer`]). One that nobody
 //!   waits for any more changes nothing.
 
@@ -25,7 +28,8 @@ use alloc::vec::Vec;
 use em_appkit::cfg::{AppId, Perms};
 use em_lua::host::Reply;
 use em_ui::app::app_api::{self, AppApi, AssetErr, AssetRead, DataState, Served, SoundCmd, Ticket};
-use em_ui::model::UiNode;
+use em_ui::app::app_page::Shown;
+use em_ui::model::{AppRun, UiNode};
 use em_ui::screens::appui::AppUi;
 use em_ui::screens::sendpage::{PromptEnd, SendDraft};
 
@@ -189,6 +193,40 @@ impl Running {
     /// The card has failed too often in this run.
     fn gave_up(&self, card: &dyn Card) -> bool {
         card.losses().wrapping_sub(self.losses) >= LOSSES_MAX
+    }
+
+    // ---- in the background -----------------------------------------------------------------------
+
+    /// Which run this is, as the UI knows it.
+    pub fn run(&self) -> AppRun {
+        self.shown().run
+    }
+
+    /// What the UI, the keys and the trackball go by ([`AppApi::shown`]).
+    pub fn shown(&self) -> Shown {
+        self.api.shown()
+    }
+
+    /// The user leaves the app, or is back. Whether it is so now: `false` when it has to stay in front
+    /// ([`AppApi::set_background`]). Then [`Running::take_sound`] has the end of what it plays.
+    #[must_use = "the app may have to stay in front"]
+    pub fn set_background(&mut self, on: bool) -> bool {
+        self.api.set_background(on)
+    }
+
+    /// Whether the user has left the app.
+    pub fn in_background(&self) -> bool {
+        self.api.in_background()
+    }
+
+    /// The device is about to restart: what is unsaved is saved with the next [`Running::keep`].
+    pub fn save_now(&mut self) {
+        self.api.save_now();
+    }
+
+    /// Whether everything the app has changed is on the card, or there is none to wait for.
+    pub fn is_saved(&self) -> bool {
+        self.api.is_saved()
     }
 
     // ---- calls -----------------------------------------------------------------------------------

@@ -207,6 +207,10 @@ pub mod app_api;
 #[cfg(any(test, feature = "apps"))]
 pub mod app_page;
 #[cfg(feature = "apps")]
+pub mod back;
+#[cfg(feature = "apps")]
+pub mod back_rules;
+#[cfg(feature = "apps")]
 pub(crate) mod cards;
 mod files;
 pub mod fw;
@@ -323,6 +327,9 @@ pub struct Ui {
     /// The page about an app that ended, while it is up.
     #[cfg(any(test, feature = "apps"))]
     app_page: Option<app_page::AppPage>,
+    /// See [`back_rules::Sight::changes`].
+    #[cfg(feature = "apps")]
+    changes: u32,
     /// The page that asks the owner to confirm a message an app wants to send.
     #[cfg(feature = "apps")]
     prompt: Option<alloc::boxed::Box<crate::screens::sendpage::Prompt>>,
@@ -495,6 +502,21 @@ fn set_error_reason(e: &SetError) -> Reason {
     }
 }
 
+/// Where a tap on the mark of an app in the background is one on it: from the left edge to here, the
+/// name included.
+#[cfg(feature = "apps")]
+const APP_MARK_END: u16 = 128;
+
+/// Draws the name in the status bar with the mark of an app in the background beside it: letters in a
+/// frame, not a colour alone.
+#[cfg(feature = "apps")]
+fn draw_app_mark(c: &mut Canvas<'_>, name: &str) {
+    widgets::label(c, Face::BodyBold, 8, 0, 20, 84, name, TEXT);
+    let r = Rect::new(97, 3, 30, 14);
+    widgets::outline(c, r, theme::APPS);
+    widgets::label_center(c, Face::Small, r, back::MARK, TEXT);
+}
+
 impl Ui {
     /// A UI that has read nothing yet: it shows the boot splash, then loading placeholders until
     /// the first [`Ui::sync`].
@@ -563,6 +585,8 @@ impl Ui {
             backup_saved: false,
             #[cfg(any(test, feature = "apps"))]
             app_page: None,
+            #[cfg(feature = "apps")]
+            changes: 0,
             #[cfg(feature = "apps")]
             prompt: None,
             #[cfg(any(test, feature = "apps"))]
@@ -1052,6 +1076,11 @@ impl Ui {
             #[cfg(feature = "apps")]
             if let Some(p) = self.prompt.as_mut() {
                 p.dark();
+            }
+            #[cfg(feature = "apps")]
+            {
+                self.app_hold_over();
+                self.press_changes();
             }
             // A brightness preview ends with the screen: the editor closes unsaved, as Cancel
             // does, and the next preview sync goes back to the saved brightness.
@@ -2458,8 +2487,11 @@ impl Ui {
             }
         }
         #[cfg(feature = "apps")]
-        if self.loaded {
-            self.card_service(node);
+        {
+            if self.loaded {
+                self.card_service(node);
+            }
+            self.back_notice();
         }
         if !self.apps_visible() {
             return;
@@ -3667,15 +3699,25 @@ impl Ui {
         let s = self.status.as_ref();
         let name = s.map(|s| s.name.as_str()).unwrap_or("");
         let r = Rect::new(0, 0, 128, 20);
-        // While an update runs the name gives up its right end to the "FW" mark.
+        // While an update runs the name gives up its right end to the "FW" mark. The "APP" mark of an app
+        // in the background stands before that one: the Apps list says that an update runs, too.
         let mark = self.fw_mark();
+        #[cfg(feature = "apps")]
+        let app = self.apps.card.kept.is_some();
         p.cell(
             r,
             |h| {
                 h.str(name).str(&mark);
+                #[cfg(feature = "apps")]
+                h.bool(app);
             },
             |c| {
                 c.fill_rect(r, SURFACE);
+                #[cfg(feature = "apps")]
+                if app {
+                    draw_app_mark(c, name);
+                    return;
+                }
                 let name_w = if mark.is_empty() { 112 } else { 68 };
                 widgets::label(c, Face::BodyBold, 8, 0, 20, name_w, name, TEXT);
                 if !mark.is_empty() {

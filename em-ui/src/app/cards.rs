@@ -9,7 +9,6 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::app_page::AppEnd;
 use super::{Screen, Section, Ui};
 use crate::input::{InputEvent, Key, TouchPhase};
 use crate::model::{
@@ -37,6 +36,8 @@ pub(crate) enum Hit {
     Allowed(usize),
     /// Button `i` of an approval page.
     Button(usize),
+    /// The "Close" box of the app that runs in the background.
+    Close,
 }
 
 impl Ui {
@@ -94,6 +95,10 @@ impl Ui {
             AppCmdErr::NotFound => "It is gone. Try again.",
             AppCmdErr::Unsupported => "Needs a newer EmberMesh.",
         };
+        if let (AppCmd::Show(run) | AppCmd::Close(run), AppCmdErr::NotFound) = (c, e) {
+            // The word that it is over did not come.
+            self.back_gone(run);
+        }
         match c {
             AppCmd::Open(_) | AppCmd::Allow { .. } => {
                 self.apps.card.trying = None;
@@ -104,6 +109,18 @@ impl Ui {
             }
             AppCmd::Revoke(_) => self.show_toast(None, "Could not stop it", why, true),
             AppCmd::DeleteData(_) => self.show_toast(None, "Could not delete", why, true),
+            AppCmd::Show(_) => {
+                let why = match e {
+                    AppCmdErr::NotFound => "It does not run any more.",
+                    _ => why,
+                };
+                self.show_toast(None, "App not opened", why, true);
+            }
+            AppCmd::Close(_) if e == AppCmdErr::Busy => {
+                self.show_toast(None, "Could not close it", why, true);
+            }
+            // It is closed already.
+            AppCmd::Close(_) => {}
             AppCmd::Rescan | AppCmd::Cancel | AppCmd::DataSize(_) => {}
         }
     }
@@ -195,7 +212,7 @@ impl Ui {
     }
 
     /// Keeps the page over the list right for what the node says now.
-    fn card_page_follow(&mut self) {
+    pub(super) fn card_page_follow(&mut self) {
         let c = &mut self.apps.card;
         let page = core::mem::take(&mut c.page);
         c.page = match page {
@@ -244,6 +261,13 @@ impl Ui {
                     .app(&id)
                     .is_some_and(|a| a.state == CardAppState::Allowed);
                 self.apps.card.trying = None;
+                if allowed {
+                    // It has started: why it ended the last time is no news.
+                    self.apps
+                        .card
+                        .ends
+                        .retain(|(i, _)| i.as_str() != id.as_str());
+                }
                 if saving && !allowed {
                     self.show_toast(
                         None,
@@ -274,7 +298,7 @@ impl Ui {
                         && a.info.fingerprint == info.fingerprint
                         && a.info.saved_data == info.saved_data =>
                 {
-                    a.refresh(info);
+                    a.refresh(info, now);
                 }
                 page => {
                     // After Allow the node asks again: it found saved data it did not expect.
@@ -314,7 +338,7 @@ impl Ui {
             f => {
                 // The page stays until a key; then the node is told.
                 self.apps.card.cancel_on_close = true;
-                self.app_ended(name, AppEnd::NotOpened(card_apps::fail_text(f)), now);
+                self.app_not_opened(name, card_apps::fail_text(f), now);
             }
         }
     }
@@ -333,10 +357,26 @@ impl Ui {
         }
     }
 
+    /// Drops the app that is being opened, if one is.
+    pub(super) fn card_give_up(&mut self) {
+        let c = &mut self.apps.card;
+        if matches!(c.page, Page::Checking { .. } | Page::Ask(_)) {
+            c.page = Page::None;
+            c.trying = None;
+            c.queue.push(AppCmd::Cancel);
+        }
+    }
+
     // ---- opening ------------------------------------------------------------------------------------
 
-    /// Opens a card app by its id: the sheet that says why not, or the node's flow.
+    /// Opens a card app by its id: the sheet that says why not, or the node's flow. The app that runs in
+    /// the background comes back instead, whatever the card holds now. While another one does, the user is
+    /// asked first.
     fn card_open(&mut self, id: &str) {
+        if self.apps.card.is_kept(id) {
+            self.back_show();
+            return;
+        }
         let Some(app) = self.apps.card.app(id).cloned() else {
             return;
         };
@@ -352,10 +392,25 @@ impl Ui {
             self.show_toast(None, "App not opened", "Finish or close this first.", true);
             return;
         }
+        if let Some(kept) = &self.apps.card.kept {
+            let d = CardDialog::Replace {
+                id: app.id.clone(),
+                first: kept.name.clone(),
+                name: heapless::String::try_from(display_name(&app)).unwrap_or_default(),
+            };
+            self.open_card_dialog(d);
+            return;
+        }
+        self.card_open_now(&app);
+    }
+
+    /// Asks the node to open `app`, whatever runs in the background: that one is closed when this one
+    /// is about to start.
+    fn card_open_now(&mut self, app: &CardApp) {
         let Some(app_id) = crate::model::AppId::new(app.id.as_bytes()) else {
             return;
         };
-        let name = display_name(&app);
+        let name = display_name(app);
         let c = &mut self.apps.card;
         c.trying = Some((app.id.clone(), app.name.clone()));
         c.page = Page::Checking {
@@ -380,6 +435,14 @@ impl Ui {
             (CardAct::Close, _) => {}
             (CardAct::OpenAllowed, _) => {
                 self.apps.card.page = Page::Allowed(AllowedList::default());
+            }
+            (CardAct::Replace, CardDialog::Replace { id, .. }) => {
+                // The app may have come to the front or gone since.
+                if self.apps.card.is_kept(&id) {
+                    self.back_show();
+                } else if let Some(app) = self.apps.card.app(&id).cloned() {
+                    self.card_open_now(&app);
+                }
             }
             (CardAct::Stop, CardDialog::Stop { id, .. }) => {
                 if let Some(a) = crate::model::AppId::new(id.as_bytes()) {
@@ -455,8 +518,21 @@ impl Ui {
             InputEvent::Click | InputEvent::Key(Key::Enter) | InputEvent::Ball { dx: 1.., .. }
         );
         let details = matches!(ev, InputEvent::Key(Key::Char(b'd' | b'D')));
+        let close = matches!(ev, InputEvent::Key(Key::Char(b'x' | b'X')));
         match row {
             Row::Built(_) => false,
+            Row::Kept if go => {
+                self.back_show();
+                true
+            }
+            Row::Kept if close => {
+                self.back_close();
+                true
+            }
+            Row::Kept if details => {
+                self.back_details();
+                true
+            }
             Row::Allowed if go => {
                 self.apps.card.page = Page::Allowed(AllowedList::default());
                 true
@@ -477,7 +553,14 @@ impl Ui {
                 self.open_storage();
                 true
             }
-            Row::Allowed | Row::Card(_) | Row::Status(_) => false,
+            Row::Kept | Row::Allowed | Row::Card(_) | Row::Status(_) => false,
+        }
+    }
+
+    /// Opens the details page of the app that runs in the background.
+    fn back_details(&mut self) {
+        if let Some(id) = self.apps.card.kept.as_ref().map(|k| k.run().id) {
+            self.card_details(id.as_str(), false);
         }
     }
 
@@ -528,6 +611,8 @@ impl Ui {
         }
         match act {
             Act::Open { .. } => self.card_open(&id),
+            Act::Return => self.back_show(),
+            Act::Shut => self.back_close(),
             Act::Stop => self.open_card_dialog(CardDialog::Stop { id, name }),
             Act::Delete => self.open_card_dialog(CardDialog::Delete { id, name, bytes }),
         }
@@ -647,6 +732,12 @@ impl Ui {
                     .min(crate::theme::ROWS);
                 let i = (0..shown).find(|&n| crate::screens::apps::row_rect(n).contains(xi, yi))?;
                 let row = top + i;
+                let r = crate::screens::apps::row_rect(i);
+                if self.apps.row(row) == Some(Row::Kept) {
+                    return card_apps::close_rect(r)
+                        .contains(xi, yi)
+                        .then_some(Hit::Close);
+                }
                 let Some(Row::Card(n)) = self.apps.row(row) else {
                     return None;
                 };
@@ -690,6 +781,7 @@ impl Ui {
             Hit::Act(i) => self.card_details_act(Some(i)),
             Hit::Allowed(i) => self.card_allowed_open(Some(i)),
             Hit::Button(i) => self.card_ask_press(i),
+            Hit::Close => self.back_close(),
         }
     }
 
@@ -701,6 +793,7 @@ impl Ui {
                 self.apps.sel = row;
                 self.apps.follow();
                 match r {
+                    Row::Kept => self.back_show(),
                     Row::Allowed => {
                         self.apps.card.page = Page::Allowed(AllowedList::default());
                     }
@@ -737,9 +830,10 @@ impl Ui {
 
     /// A drag on a page that scrolls by lines.
     pub(super) fn card_drag_page(&mut self, px: i32) {
+        let now = self.now_ms;
         match &mut self.apps.card.page {
             Page::Details(d) => d.scroll(px),
-            Page::Ask(a) => a.scroll(px),
+            Page::Ask(a) => a.scroll(px, now),
             _ => {}
         }
     }

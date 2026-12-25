@@ -111,6 +111,10 @@ pub(crate) enum Target {
     Toast,
     /// The status bar: a swipe down from it opens the shade.
     Pull,
+    /// The mark of the app that runs in the background: a tap brings it back, and a swipe down opens the
+    /// shade, as from the rest of the status bar.
+    #[cfg(feature = "apps")]
+    AppMark,
     /// Tile `i` of the open shade.
     ShadeTile(usize),
     /// The brightness row of the open shade.
@@ -412,6 +416,11 @@ impl Ui {
     /// brightness row sets the level. Returns whether the sample is dealt with.
     #[inline(never)]
     fn shade_swipe(&mut self, g: &mut Gesture, dx: i32, dy: i32) -> bool {
+        // The mark lies in the status bar: a finger that moves from it does what it does from there.
+        #[cfg(feature = "apps")]
+        if g.target == Target::AppMark && dist2(dx, dy) > i64::from(TAP_SLOP_PX).pow(2) {
+            g.target = Target::Pull;
+        }
         match g.target {
             Target::Pull => {
                 if dy >= SWIPE_PX && dy > dx.abs() {
@@ -632,6 +641,8 @@ impl Ui {
             Target::ShadeOutside => self.close_shade(),
             Target::ShadeFw => self.shade_fw(),
             Target::Pull | Target::ShadeSlider => {}
+            #[cfg(feature = "apps")]
+            Target::AppMark => self.back_show(),
             Target::Toast => {
                 // With text in the open chat the tap only dismisses it.
                 if let Some(t) = self.toast.take()
@@ -677,6 +688,10 @@ impl Ui {
             );
         }
         if y < HEADER_HIT.y && !self.pass.active && self.edit.is_none() {
+            #[cfg(feature = "apps")]
+            if self.apps.card.kept.is_some() && x < super::APP_MARK_END {
+                return Target::AppMark;
+            }
             return Target::Pull;
         }
         if self.pass.active {

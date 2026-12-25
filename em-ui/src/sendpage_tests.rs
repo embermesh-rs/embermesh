@@ -42,7 +42,7 @@ fn rig() -> (FakeNode, Ui) {
     let mut ui = booted(&mut n);
     ui.sync(&mut n, 2000);
     assert_eq!(ui.screen_timeout_ms(), 10_000);
-    ui.app_started("Snake", T0);
+    ui.app_started("Snake", crate::app::app_page::Shown::plain(), T0);
     (n, ui)
 }
 

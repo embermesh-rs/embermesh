@@ -13,6 +13,7 @@ use crate::input::{InputEvent, Key};
 use crate::model::Battery;
 use crate::sim::FakeNode;
 
+mod background;
 mod location;
 mod mesh;
 mod sound;
@@ -99,7 +100,12 @@ impl Bench {
             match self.raw(call::ASSETS_READ, &array(values)) {
                 Served::Read(r) => return r,
                 Served::Again { at_ms } => {
-                    assert!(at_ms > self.now && at_ms - self.now <= ASSET_WAIT_MAX_MS);
+                    let most = if self.api.in_background() {
+                        ASSET_WAIT_MAX_MS * BACK_ASSET_FACTOR
+                    } else {
+                        ASSET_WAIT_MAX_MS
+                    };
+                    assert!(at_ms > self.now && at_ms - self.now <= most);
                     self.now = at_ms;
                 }
                 other => panic!("no read: {other:?}"),
