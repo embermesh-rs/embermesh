@@ -583,6 +583,7 @@ impl MeshHooks for Hooks {
                     preamble: em_radio::timing::preamble_len_for_sf(prefs.sf),
                     tz_min: embermesh::prefs::tz_offset_minutes(prefs.tz_offset),
                     leds_hb: prefs.leds_hb_mode,
+                    msg_wake_off: prefs.wake_on_msg == 0,
                 };
                 self.ui.ready = true;
             }
@@ -770,7 +771,11 @@ fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
         ..CliCaps::repeater()
     };
     // The panel and the buzzer: without them `get buzzer` is `??: buzzer`.
-    pure::cli_caps::with_display(caps, spec.display.as_ref().map(|d| d.buzzer.is_some()))
+    let mut caps =
+        pure::cli_caps::with_display(caps, spec.display.as_ref().map(|d| d.buzzer.is_some()));
+    // Only the UI task turns the screen on.
+    caps.screen_wake &= cfg!(feature = "display");
+    caps
 }
 
 /// Runs the firmware from step 5 of the boot on: never returns. `link` is the companion link

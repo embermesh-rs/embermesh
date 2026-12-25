@@ -848,7 +848,7 @@ Worth knowing, the same as in ZephCore:
 
 ## T-Deck on-device UI
 
-The LilyGo T-Deck companion has its own chat screens (an untested image: released, marked Untested). ZephCore
+The LilyGo T-Deck companion has its own chat screens. ZephCore
 and upstream MeshCore have no such UI for this board in their companion firmware, so these follow
 from it:
 
@@ -906,9 +906,10 @@ from it:
   saved brightness back. There is no mute tile (the node has no such setting) and no WiFi tile.
 - The display prefs `scr_off` (screen timeout, 5-300 s, 60 s when unset), `bright` (10-100 %,
   full when unset) and `wake` (wake the screen on a message while no app is connected) are
-  ZephCore's keys; the T-Deck edits and uses them. The backlight has 16 steps, so the brightness
-  goes in steps of about 6 %, and the lowest setting is still lit. `msg_lt` (the message light)
-  is not offered: the T-Deck has no LED.
+  ZephCore's keys; the T-Deck edits and uses them. The Heltec T1 and T096 use `wake` too (below),
+  also while an app is connected. The backlight has 16 steps, so the brightness goes in steps of
+  about 6 %, and the lowest setting is still lit. `msg_lt` (the message light) is not offered: the
+  T-Deck has no LED.
 - **A channel that changes under an open chat.** When the phone app puts another channel in the slot
   of the open chat (or gives the channel another name or secret), the screen closes the chat, drops
   the unsent text and says "Channel changed". A text that still waited to go out fails instead. The
@@ -1711,7 +1712,9 @@ differences:
   - **GPS off.** Off and between fixes the receiver gets its standby line (P1.02). ZephCore also
     holds it in reset (P1.05 low) then, because the receiver may ignore standby. EmberMesh leaves
     P1.05 high, so the GPS may keep drawing current while it is off, and in power-off.
-  - **Buzzer.** The T1's melodies and find-me alarm on P0.06. The Buzzer page is there.
+  - **Buzzer.** The T1's melodies and find-me alarm on P0.06. The Buzzer page is there, so the
+    companion UI has 14 pages.
+  - **Msg wake.** As on the T-Echo, with the function button as the light key.
   - **TCXO 1.8 V**, as in ZephCore and MeshCore; Meshtastic uses 3.3 V.
   - **Clock chip and sensors.** The PCF8563 is not read, and no I2C sensors are probed.
 - **LilyGo T-Echo Lite** (nRF52840, SX1262, 192x176 e-paper, optional GPS module): untested on
@@ -1724,6 +1727,9 @@ differences:
   - **One button.** One tap is the next page, two the previous one, three toggle the LEDs, as on
     the Heltec T096. There is no front light: a press only keeps the screen's controller awake for
     10 s, so page turns stay partial refreshes.
+  - **Msg wake.** With `screen.wake` off, a message does not redraw the screen, except in the 10 s
+    after a press. It shows at the next redraw, for example after a button press. There is no
+    light, so "Msg light" has no use here.
   - **GPS.** For the plug-in L76K module. Off and between fixes its supply is cut.
   - **Flash not used.** Contacts and channels are in the chip's own flash.
   - **Power-off** cuts the 3.3 V supply of the radio, the screen and the flash, as MeshCore does,
@@ -1731,9 +1737,12 @@ differences:
   - **TCXO 3.0 V**, as in MeshCore and LilyGo's examples; Meshtastic uses 1.8 V.
   - **I2C** is not used.
 - **Heltec T1**: wake from power-off with the bottom button (ZephCore's top button is read by the
-  bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen
-  only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode. A first long press on the Advert page sends zero-hop, and a second
-  within 3 s also floods.
+  bootloader as "enter DFU"). The companion UI has 14 pages (no WiFi page; one more, Msg wake),
+  shows the BLE PIN full-screen only while pairing, wakes the screen on a new message, shows UTC,
+  and has no vibrate mode. The Msg wake page or `set screen.wake off` stops a message from turning
+  the screen on (the stored `zc.wake` pref, on by default; the same on the T096). A screen that is
+  already lit goes dark at its normal time (a message does not extend it), and the buzzer and the
+  LED act as before. A first long press on the Advert page sends zero-hop, and a second within 3 s also floods.
 - **LilyGo T-Echo**: the e-paper redraws only for a reason, never on a timer: an incoming message,
   a button press, a page change, a GPS fix, a BLE pairing PIN, or a battery change of 10
   percentage points or more since the last redraw. The clock and uptime show the time of the last
@@ -1741,8 +1750,16 @@ differences:
   16 partial refreshes have piled up and the buttons have been quiet for 5 s. While the front light is off, the e-paper controller is in deep sleep (as in ZephCore; the picture stays). The first redraw after it is a full refresh (a flash of about 1.5 s) instead of a partial one, because the controller is reset and its base image is not trusted; redraws while the light is on stay partial. The front light is
   manual: touching the pad lights it for 10 s; boot and incoming messages do not. A long press
   (1 s) on the pad toggles "light on incoming message" (off by default, shown as "Msg light:
-  on/off", kept across reboots; while on, `prefs.json` has `zc.msg_lt:1`, which stock ZephCore ignores (it keeps your other settings, and the toggle is off after a downgrade). Messages still redraw the screen either way. Wake from power-off by touching the pad,
-  pressing reset or plugging in USB. No buzzer page. GPS standby is a full power-off.
+  on/off", kept across reboots; while on, `prefs.json` has `zc.msg_lt:1`, which stock ZephCore ignores (it keeps your other settings, and the toggle is off after a downgrade). This toggle does
+  not change the redraw: a message redraws the screen with it on or off.
+
+  The Msg wake page or `set screen.wake off` stops that (the stored `zc.wake` pref, on by
+  default). Then, while the front light is off, a message does not redraw the screen and does not
+  light it, even with "Msg light" on. The screen shows the new unread count at its next redraw, for
+  example after a button press or a touch of the pad. While the light is on, a message redraws the
+  screen but does not extend the light's time. The buzzer and the LED act as before. The companion UI
+  has 13 pages, with Msg wake and no buzzer page. Wake from power-off by touching the pad, pressing
+  reset or plugging in USB. GPS standby is a full power-off.
 - **Battery readout on USB (T1, T-Echo, ThinkNode M1, T-Echo Lite)**: while USB power is present the screen shows "USB" in place of the battery percentage and voltage, because the battery sense then reads the charger rail. The CLI and the companion protocol report the measured value as before. No board exposes a charge-status pin, so there is no "Charging".
 - **XIAO nRF54L15**: flashed over SWD, no UF2. Uses all 256 KiB of RAM. The bond store is a raw
   area at `0x14A000`; ZephCore's `/lfs/settings` is left alone. Boot after `reboot`, a panic or a
@@ -2204,7 +2221,7 @@ you move a node.
 
 | Feature | Status |
 |---|---|
-| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3 and LilyGo T-Beam 1W (released) and the RAK3112, T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, B&Q Station G2 and LilyGo T-Beam Supreme (untested) have images |
+| Other ESP32-S3 boards | Not supported. Only the XIAO ESP32-S3, LilyGo T-Beam 1W and LilyGo T-Deck (released) and the RAK3112, Heltec WiFi LoRa 32 V3, V4 and V4-R8, B&Q Station G2 and LilyGo T-Beam Supreme (untested) have images |
 | ESP32-S3: battery reading | Only on the Heltec V3, V4 and V4-R8, the T-Deck, the T-Beam 1W and the T-Beam Supreme. Not on the XIAO ESP32-S3 (no divider), the RAK3112 or the Station G2 |
 | Observer role (WiFi, MQTT) | ESP32-S3 only; released for the XIAO ESP32-S3 (RAK3112 test only). See [Observer](#observer). `uplink.*` commands: not available |
 | Over-the-air updates | See [Over-the-air updates](#over-the-air-updates). Not on the ESP32-S3 sensor and KISS modem or the nRF54L15: `start ota` replies `Err: no OTA in this build - flash over USB` |

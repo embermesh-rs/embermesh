@@ -103,6 +103,9 @@ pub struct CliCaps {
     pub display: bool,
     /// Repeater build (`ZEPHCORE_REPEATER`): `get buzzer` / `set buzzer` are compiled out.
     pub buzzer: bool,
+    /// An incoming message turns the screen on unless `wake_on_msg` is off, so the companion's
+    /// `screen.wake` exists.
+    pub screen_wake: bool,
 }
 
 impl CliCaps {
@@ -132,6 +135,7 @@ impl CliCaps {
             display_rotate: false,
             display: false,
             buzzer: false,
+            screen_wake: false,
         }
     }
 }

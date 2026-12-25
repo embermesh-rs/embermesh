@@ -1261,6 +1261,8 @@ fn cli_caps(kind: RoleKind, spec: &BoardSpec) -> CliCaps {
         build: build_defaults(spec, kind),
         // `wifi.*` on the companion of an image with its WiFi.
         companion_wifi: cfg!(feature = "companion-wifi") && kind == RoleKind::Companion,
+        // The T-Deck's UI wakes its screen for a message and reads the pref again while it runs.
+        screen_wake: cfg!(feature = "tdeck-ui") && kind == RoleKind::Companion,
         ..CliCaps::repeater()
     }
 }

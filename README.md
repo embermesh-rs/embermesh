@@ -52,7 +52,7 @@ a serial cable (RS232) or ESP-NOW. They are not in the releases yet: build them 
 | LilyGo T-Beam 1W | ESP32-S3 | SX1262 + 1 W PA, PA fan | companion, repeater, room server, sensor, KISS, observer, and repeater and room server with the MQTT uplink | `cargo xtask flash` over USB |
 | B&Q Station G2 | ESP32-S3 | SX1262 + PA | companion, repeater, room server, sensor, KISS, observer, and repeater and room server with the MQTT uplink | Released, marked Untested (not tested on hardware yet; expect bugs) |
 | LilyGo T-Beam Supreme (SX1262 only) | ESP32-S3 | SX1262 | companion, repeater, room server, sensor, KISS, observer | Released, marked Untested (not tested on hardware yet; expect bugs) |
-| LilyGo T-Deck | ESP32-S3 | SX1262 | companion, used on its own screen and keyboard, with Lua apps | Released, marked Untested (expect bugs) |
+| LilyGo T-Deck | ESP32-S3 | SX1262 | companion, used on its own screen and keyboard, with Lua apps | Released |
 
 The RAK4631 images read WisBlock environment sensors: a RAK1901 (SHTC3: temperature, humidity) and
 a RAK1906 (BME680: temperature, humidity, pressure, altitude, gas resistance), as telemetry for

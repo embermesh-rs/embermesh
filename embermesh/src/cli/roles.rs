@@ -322,7 +322,10 @@ pub(crate) fn companion(cx: &mut Cx<'_>, command: &[u8]) {
 /// `handle_vcontact_cli`, `PowerPolicy::handleCommand` and `companion_wifi_cli`, in that order.
 /// True if the line was one of them.
 fn companion_extras(cx: &mut Cx<'_>, line: &[u8]) -> bool {
-    vcontact_cli(cx, line) || power_policy_cli(cx, line) || wifi_cli(cx, line)
+    vcontact_cli(cx, line)
+        || power_policy_cli(cx, line)
+        || wifi_cli(cx, line)
+        || screen_wake_cli(cx, line)
 }
 
 const HELP_HEAD: &str = "Companion extras (get|set):\r\n";
@@ -336,6 +339,9 @@ fn vcontact_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
             cx.r.push_str(" autoshutdown <mV>, 0 = off\r\n");
         }
         cx.r.push_str(" v.contact on|off\r\n v.batteryalert <mV>|0|default");
+        if cx.host.caps().screen_wake {
+            cx.r.push_str("\r\n screen.wake on|off");
+        }
         return true;
     }
     if line == b"get v.contact" {
@@ -518,6 +524,48 @@ fn power_policy_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
                 }
             }
         }
+        return true;
+    }
+    false
+}
+
+/// `get`/`set screen.wake`: whether an incoming message turns the screen on (`wake_on_msg`). Only
+/// where the screen obeys it. Returns whether `line` was one.
+fn screen_wake_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
+    if !cx.host.caps().screen_wake {
+        return false;
+    }
+    if line == b"get screen.wake" {
+        let on = cx.host.prefs().wake_on_msg != 0;
+        say!(
+            cx,
+            if on {
+                "screen.wake: on"
+            } else {
+                "screen.wake: off"
+            }
+        );
+        return true;
+    }
+    if let Some(arg) = line.strip_prefix(b"set screen.wake ") {
+        let en = match skip_space(arg) {
+            b"on" | b"1" => true,
+            b"off" | b"0" => false,
+            _ => {
+                say!(cx, "ERROR: use on|off|1|0");
+                return true;
+            }
+        };
+        cx.host.prefs_mut().wake_on_msg = u8::from(en);
+        cx.fx.save |= SaveMask::PREFS;
+        say!(
+            cx,
+            if en {
+                "OK - screen.wake on"
+            } else {
+                "OK - screen.wake off"
+            }
+        );
         return true;
     }
     false

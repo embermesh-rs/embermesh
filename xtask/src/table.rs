@@ -79,7 +79,8 @@ impl Chip {
 /// How far a board has come towards a supported release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BoardStatus {
-    /// Tested on hardware and soaked: released without a caveat.
+    /// Tested on hardware, and soaked or in daily use: released without a caveat. (The T-Deck is in
+    /// daily use; no 24 h soak is on record.)
     Released,
     /// Built and released, but marked "Untested" in the release notes and the web flasher: not
     /// tested on hardware, or not soaked yet. Expect bugs.
@@ -128,7 +129,7 @@ pub enum Board {
     /// board identity as the RAK3401's, so a bootloader cannot tell the two apart.
     Rak4631,
     /// LilyGo T-Deck (ESP32-S3, SX1262, ST7789 display, keyboard and trackball; 16 MB flash).
-    /// Released, marked untested (the companion only, with the display).
+    /// Released (the companion only, with the display).
     LilygoTdeck,
     /// Heltec Mesh Node T096 (nRF52840, SX1262 behind a KCT8103L PA/LNA). Released, as the T1.
     HeltecT096,
@@ -269,9 +270,9 @@ impl Board {
             | Board::HeltecT096
             | Board::Rak4631
             | Board::SeeedT1000e
-            | Board::LilygoTbeam1w => BoardStatus::Released,
+            | Board::LilygoTbeam1w
+            | Board::LilygoTdeck => BoardStatus::Released,
             Board::Rak3112
-            | Board::LilygoTdeck
             | Board::HeltecV3
             | Board::HeltecV4
             | Board::HeltecV4R8
@@ -786,7 +787,9 @@ const ESP_BASE: u32 = 0x10000;
 /// Raised from 1,266 to 1,273 KiB for the radio health check: `rak3112_companion` 1,298,192 bytes
 /// keyed against 1,290,416 in CI before it (+7,776), and up to 1,302,608 with the other fixes of
 /// the 1.19.0.1 review.
-const ESP_COMPANION_TARGET: u32 = 1273;
+/// Raised from 1,273 to 1,274 KiB for the v1.19.0.1 release build: `rak3112_companion` 1,303,248
+/// bytes in CI, and a release build was 336 larger in v1.19.0.1-rc.8, which would be 32 over.
+const ESP_COMPANION_TARGET: u32 = 1274;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
 // larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
@@ -811,7 +814,9 @@ const ESP_COMPANION_TARGET: u32 = 1273;
 /// Raised from 1,231 to 1,238 KiB for the radio health check: `heltec_v3_companion` 1,265,440 bytes
 /// keyed against 1,257,424 in CI before it (+8,016), and up to 1,267,152 with the other fixes of
 /// the 1.19.0.1 review.
-const HELTEC_V3_COMPANION_TARGET: u32 = 1238;
+/// Raised from 1,238 to 1,239 KiB for the v1.19.0.1 release build: `heltec_v3_companion` 1,267,648
+/// bytes in CI, and a release build was 64 larger in v1.19.0.1-rc.8, which left nothing.
+const HELTEC_V3_COMPANION_TARGET: u32 = 1239;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
 /// with the transmit-start signal and the fan prefs keys every board now carries.
@@ -1389,7 +1394,9 @@ const ESP_TDECK_TARGET: u32 = 2534;
 /// Raised from 1,285 to 1,286 KiB for release builds, which were up to 400 bytes larger than CI's in
 /// v1.19.0.1-rc.8: `lilygo_tbeam_1w_companion` 1,316,144 bytes there against 1,315,744 in CI (+400),
 /// 304 over the old target, which stopped that release.
-const TBEAM_1W_COMPANION_TARGET: u32 = 1286;
+/// Raised from 1,286 to 1,287 KiB for the v1.19.0.1 release build: `lilygo_tbeam_1w_companion`
+/// 1,316,320 bytes in CI, and a release build was 400 larger in v1.19.0.1-rc.8, which left 144.
+const TBEAM_1W_COMPANION_TARGET: u32 = 1287;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.
 /// Raised from 877 to 878 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the repeater 898,112 bytes keyed against 897,920 (+192).
@@ -2809,7 +2816,7 @@ pub const IMAGES: [Image; 172] = [
         ESP_BASE,
         TBEAM_SUPREME_OBSERVER_TARGET,
     ),
-    // The T-Deck: the companion only, with the display; released, marked untested.
+    // The T-Deck: the companion only, with the display; released.
     img(
         LilygoTdeck,
         Companion,
@@ -3721,10 +3728,10 @@ mod tests {
         }
     }
 
-    /// The T-Deck has one image, the companion with the display UI: built by `build all`, released
-    /// (marked untested), and the only image with `tdeck-ui`.
+    /// The T-Deck has one image, the companion with the display UI: built by `build all`, released,
+    /// and the only image with `tdeck-ui`.
     #[test]
-    fn the_tdeck_companion_is_released_as_untested() {
+    fn the_tdeck_companion_is_released() {
         let rows: Vec<_> = IMAGES
             .iter()
             .filter(|i| i.board == Board::LilygoTdeck && i.shipped)
@@ -3750,6 +3757,7 @@ mod tests {
         for i in IMAGES.iter().filter(|i| i.board != Board::LilygoTdeck) {
             assert!(!i.features.contains(&Feature::TdeckUi), "{}", i.bin);
         }
+        assert_eq!(Board::LilygoTdeck.status(), BoardStatus::Released);
         assert_eq!(Board::parse("tdeck"), Some(Board::LilygoTdeck));
         assert_eq!(Board::LilygoTdeck.sd_fwid(), None);
     }
