@@ -54,8 +54,8 @@
 //!   picks. It ignores Enter and touch for [`DIALOG_GUARD_MS`] after it appears (design addition):
 //!   a key held down by the user while the app opens it would else pick the default button. The
 //!   panel starts with the line `From "Name"` and the `App` tag, and the app cannot change either.
-//! - Hint line: "Hold the trackball for 2 seconds to close"; while a field has the focus: "Typing
-//!   goes to the app. Never type a PIN."
+//! - Hint line: "Hold the trackball for 2 s or press Shift+$ to close"; while a field has the focus:
+//!   "Typing goes to the app. Never type a PIN."
 //!
 //! # Replacing a page
 //!
@@ -139,6 +139,7 @@ use em_appkit::call::Status;
 use em_appkit::value::{BadValue, Reader, Value};
 use embedded_graphics_core::pixelcolor::Rgb565;
 
+use crate::app::app_page::HINT_HOLD;
 use crate::app::touch::{TAP_MAX_MS, TAP_SLOP_PX};
 use crate::canvas::Canvas;
 use crate::geom::Rect;
@@ -221,8 +222,6 @@ const DLG_BTN_H: i32 = 28;
 const DLG_BTN_GAP: i32 = 4;
 const DLG_BELOW: i32 = 8;
 
-/// The hint line of a page and a dialog.
-const HINT_HOLD: &str = "Hold the trackball for 2 seconds to close";
 /// The hint line while a field has the focus: the one place the warning is repeated.
 const HINT_TYPING: &str = "Typing goes to the app. Never type a PIN.";
 

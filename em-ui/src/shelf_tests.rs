@@ -1774,3 +1774,19 @@ fn background_says_on_the_second_page_that_it_keeps_running() {
     assert!(warn("background").contains(line));
     assert!(!warn("fullscreen").contains(line));
 }
+
+#[test]
+fn the_approval_names_the_ways_to_close_an_app() {
+    let (mut n, mut ui) = asked_served("fullscreen");
+    ball(&mut ui, &mut n, 1, 0, T0 + 20);
+    key(&mut ui, &mut n, ENTER, T0 + 30);
+    assert_eq!(ask_page(&ui), Some(AskPage::Warn));
+    let text = lines_of(&ui);
+    for line in [
+        "Hold the trackball for 2 s or press Shift+$ to close.",
+        "On newer keyboards also Alt+Backspace.",
+    ] {
+        // Not broken into two.
+        assert!(text.contains(line), "{text}");
+    }
+}

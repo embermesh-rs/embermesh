@@ -1070,7 +1070,9 @@ from it:
   `node.info()` never has the position. An app with the permission `sound` can play tones on the loudspeaker while it is open. The user sets how loud
   in Settings, Sound; the level is in a new file of 4 bytes, `/tdeck_snd`, not in `prefs.json`, and other
   firmware ignores it (a missing or damaged file is the level Low). When it cannot be written, the quieter
-  of the old and the new level holds until the restart. Nothing on air, in the
+  of the old and the new level holds until the restart. While an app is open,
+  Shift+$ closes it, and so does Alt+Backspace on a keyboard whose firmware can say which keys are down
+  (June 2025 or later): after a Backspace in an app the T-Deck asks it. Nothing on air, in the
   companion protocol, in the CLI or in the files that other firmware reads
   changes: an approval has room for the new
   permission bits already, and approvals from before stay valid.

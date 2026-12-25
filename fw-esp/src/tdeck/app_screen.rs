@@ -157,6 +157,11 @@ async fn run(
     let closed = app.session.close(why).await;
     #[cfg(feature = "lua-bench")]
     super::app_bench::note(&closed, from_card);
+    if apps::take_keyed() {
+        // The user's doing, as the press of the trackball is: it lights a dark screen, and nothing more.
+        super::note_input();
+        ui.app_input(node, now_ms());
+    }
     ui.app_ended(&name, end_page(why, &closed), now_ms());
     node.port.apps.poll();
     sync_or_tick(ui, node, &UI_BRIDGE, now_ms());

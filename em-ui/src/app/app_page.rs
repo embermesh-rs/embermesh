@@ -256,7 +256,7 @@ impl Running {
                 }
             },
         );
-        paint_hint(p, "Hold the trackball for 2 seconds to close");
+        paint_hint(p, HINT_HOLD);
     }
 }
 
@@ -266,8 +266,12 @@ const WAITING: &str = "Waiting for the app to draw.";
 /// What the user reads about saved data that was damaged. It fits a toast.
 pub(crate) const DAMAGED: (&str, &str) = ("Data damaged", "An older copy may be in use.");
 
+/// How the user closes an app: the hint line of its pages. Alt+Backspace has no room.
+pub(crate) const HINT_HOLD: &str = "Hold the trackball for 2 s or press Shift+$ to close";
+
 /// What the page says before a full-screen app takes the screen.
-const NOTICE: &str = "Hold the trackball for 2 seconds to close.";
+const NOTICE: &str = "Hold the trackball for 2 seconds to close, or press Shift+$. On newer keyboards \
+     also Alt+Backspace.";
 
 fn paint_title(p: &mut Paint<'_, '_>, title: &str) {
     p.cell(

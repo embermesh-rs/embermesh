@@ -37,6 +37,9 @@ pub mod board_hw;
 #[path = "../../../fw-nrf/src/pure/bond_erase.rs"]
 pub mod bond_erase;
 pub mod build_num;
+// The keys that close an app, as `app_call`.
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod close_keys;
 pub mod dhcp;
 pub mod esp_reset;
 pub mod fan;

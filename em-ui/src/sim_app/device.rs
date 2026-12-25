@@ -135,7 +135,8 @@ pub enum Step {
     Shot(String),
     /// A message comes in.
     Message(ConvId, String),
-    /// Holds the trackball for 2 seconds, which closes the app.
+    /// Holds the trackball for 2 seconds, or presses one of the keys that do the same, which closes the
+    /// app.
     Hold,
     /// Takes the card out.
     CardOut,
@@ -210,7 +211,7 @@ impl Step {
                     let shown = Self::Wait(RESULT_MS.into());
                     return Ok([answer(1), std::vec![shown]].concat());
                 }
-                "hold" => Self::Hold,
+                "hold" | "shift+$" | "alt+bksp" => Self::Hold,
                 "card out" => Self::CardOut,
                 "card in" => Self::CardIn,
                 _ if word == "gps" => Self::Gps(Gps::parse(rest).ok_or_else(bad)?),
@@ -234,7 +235,7 @@ impl Step {
   gps off, gps nofix          the GPS is switched off, or on and searching (it keeps its last position)
   gps cold                    the GPS is on and has never had a position
   gps LAT LON                 the GPS has a fix there, in degrees, such as 48.1173 11.5167
-  hold                        closes the app";
+  hold, shift+$, alt+bksp     closes the app";
 }
 
 /// How a run went.

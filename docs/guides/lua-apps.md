@@ -102,8 +102,8 @@ The second page has three warnings:
 2. "A full-screen app can imitate device screens."
 3. "Never type a passphrase or PIN into an app."
 
-Below them: "Hold the trackball for 2 seconds to close it." and a note that the choice lasts until you
-stop it in App details. Cancel leaves without opening the app. Allow opens it.
+Below them: "Hold the trackball for 2 s or press Shift+$ to close.", "On newer keyboards also
+Alt+Backspace." and a note that the choice lasts until you stop it in App details. Cancel leaves without opening the app. Allow opens it.
 
 On this page the buttons look grey and do nothing for a moment: for 1.5 seconds after the page
 appears, and until 0.7 seconds pass without any key. This stops a held key from allowing an app by
@@ -145,7 +145,13 @@ available now.", restart the T-Deck.
 
 ### Close an app
 
-Hold the trackball for 2 seconds. This closes any app, whatever it does. The app cannot stop it.
+There are three ways. Each closes any app, whatever it does, and the app cannot stop it:
+
+- Hold the trackball for 2 seconds.
+- Press Shift+$.
+- Press Alt+Backspace, on newer keyboards. This needs keyboard firmware of June 2025 or later. On an older
+  keyboard it is a plain Backspace. Keep both keys down for a moment, and press no other key with them.
+
 You return to the list without a message.
 
 An app may also close itself. The device closes an app when it needs the screen (for example for a
@@ -241,7 +247,7 @@ Whatever you allow, an app cannot:
 - read files on the card outside its own folder, or the saved data of another app (an app with the
   same id counts as the same app);
 - keep running after you close it, or run in the background. One app runs at a time;
-- stop you from closing it. The 2 second hold always works.
+- stop you from closing it. The 2 second hold always works; Shift+$ needs a working keyboard.
 
 Limits on what this means:
 

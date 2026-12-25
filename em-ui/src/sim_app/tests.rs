@@ -171,7 +171,7 @@ fn snake_is_played_and_its_best_score_is_there_the_next_time() {
 #[test]
 fn snake_closed_in_the_middle_of_a_game_keeps_its_best_score() {
     let dir = Dir::new("snake-hold");
-    let p = dir.sample("SNAKE", &[&EATS[..], &["hold"]].concat());
+    let p = dir.sample("SNAKE", &[&EATS[..], &["shift+$"]].concat());
     assert_eq!(p.end, End::Stopped);
     assert_eq!(dir.saved("SNAKE"), [pair("best", "3")]);
 }

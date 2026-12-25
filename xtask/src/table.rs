@@ -1369,7 +1369,11 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 903;
 /// (`lilygo_tdeck_companion` 2,606,320 bytes keyed with it, against 2,595,920 before, +10,400), and
 /// `sound.play`, `sound.stop`, the volume with its file and the Settings page "Sound" (2,610,672 bytes
 /// keyed, +4,352; 2,610,048 unkeyed). The last KiB is for the spread between checkout paths.
-const ESP_TDECK_TARGET: u32 = 2551;
+/// Raised from 2,551 to 2,552 KiB for the keys that close an app, Shift+$ and Alt+Backspace (the look at
+/// the keyboard's keys after a Backspace, and the texts that name them): `lilygo_tdeck_companion`
+/// 2,612,704 bytes keyed against 2,611,120 before (+1,584), built at the same path. The rest of the last
+/// KiB is for the spread between checkout paths.
+const ESP_TDECK_TARGET: u32 = 2552;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration

@@ -194,7 +194,7 @@ pub enum OpenErr {
 pub enum Why {
     /// It has ended.
     Ended,
-    /// The user held the trackball.
+    /// The user held the trackball, or pressed one of the keys that do the same.
     Held,
     /// `main.lua` or a handler ran for too long ([`crate::pure::app_limit`]).
     TimeLimit,
@@ -221,8 +221,12 @@ pub struct Closed {
 static OPEN: Signal<CriticalSectionRawMutex, OpenRequest> = Signal::new();
 /// Something happened that the UI task has to look at. Raised on both threads.
 static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-/// The trackball was held.
+/// The trackball was held, or a key that does the same was pressed.
 static HELD: AtomicBool = AtomicBool::new(false);
+
+/// It was a key that did it. The press of the trackball is an input of its own, which lights a dark screen; a
+/// key that closes an app goes no further than here.
+static KEYED: AtomicBool = AtomicBool::new(false);
 
 /// Asks the UI task to open an app. A request it has not seen yet is replaced; one that comes while
 /// an app runs is dropped.
@@ -236,10 +240,21 @@ pub(super) fn take_open() -> Option<OpenRequest> {
     OPEN.try_take()
 }
 
-/// The user held the trackball: closes the app that runs, if any.
+/// The user held the trackball, or pressed a key that does the same: closes the app that runs, if any.
 pub fn hold() {
     HELD.store(true, Ordering::Release);
     WAKE.signal(());
+}
+
+/// [`hold`], for a key that does the same.
+pub(super) fn hold_by_key() {
+    KEYED.store(true, Ordering::Release);
+    hold();
+}
+
+/// Whether [`hold_by_key`] was called for this app, once.
+pub(super) fn take_keyed() -> bool {
+    KEYED.swap(false, Ordering::AcqRel)
 }
 
 /// Closes the app that runs, if any, and has it do nothing more until then. On the main thread.
@@ -791,6 +806,7 @@ impl Session {
         unsafe { STOP.renew() };
         // From here on whatever ends an app ends this one, also before it runs.
         HELD.store(false, Ordering::Release);
+        KEYED.store(false, Ordering::Release);
         let size = match usize::from(request.block_kib) * 1024 {
             0 => DEFAULT_BLOCK,
             n => n.min(MAX_BLOCK),

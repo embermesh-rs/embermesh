@@ -25,6 +25,7 @@ T-Deck and for a first app, see the [user guide](../guides/lua-apps.md).
 | `fw-esp/src/tdeck/app_screen.rs` | Pictures, pages, calls and input while an app has the screen |
 | `fw-esp/src/tdeck/app_shelf.rs` | The list of apps, the approvals in the flash, and the way from "open" to a start |
 | `fw-esp/src/tdeck/app_card.rs` | What apps need from the card, one step at a time between the message history's own work |
+| `fw-esp/src/tdeck/input.rs`, `fw-esp/src/pure/close_keys.rs` | The keyboard, and the two keys that close an app |
 | `fw-esp/src/tdeck/sound.rs` | The loudspeaker: plays one sequence of notes at a time |
 | `fw-esp/src/tdeck/app_volume.rs` | The volume the user has set, and its file in the flash |
 | `fw-esp/src/pure/app_*.rs` | The decisions of the six files above, without hardware, tested on a PC |
@@ -345,7 +346,10 @@ error instead.
 | Dialog text | 200 characters |
 | Dialog buttons | 1 to 3, each 1 to 16 characters |
 
-Holding the trackball for 2 seconds closes any app, whatever it does. Bksp also closes one that shows
+Holding the trackball for 2 seconds closes any app, whatever it does. So do Shift+$, and Alt+Backspace on
+newer keyboards (firmware of June 2025 or later). The firmware takes these keys before the app: Shift+$, the
+byte 4, never comes as an event, and Alt+Backspace comes as nothing. An older keyboard sends a plain
+Backspace for Alt+Backspace, and the app gets that. Bksp also closes one that shows
 nothing and may not use the whole screen, such as one that only waits for messages. For 0.7 seconds after
 the page that asks about a message, Bksp does nothing in any app: a second press there is not meant for
 the app. The device also closes one when
@@ -421,7 +425,7 @@ The rest is what happens, one step each, 100 ms apart:
 | `"wait MS"` | Lets time pass. A dialog ignores the first 400 ms, and after a minute the screen is dark |
 | `"shot NAME"` | Writes `NAME.png` and, three times as large, `NAME@3x.png` |
 | `"card out"`, `"card in"` | Takes the card out, puts it back |
-| `hold` | Closes the app, as holding the trackball does. So does the end of the steps |
+| `hold`, `shift+$`, `alt+bksp` | Closes the app, as holding the trackball or one of the two keys does. So does the end of the steps |
 
 What the app plays is printed, not heard: the notes of each `sound.play`, and each `sound.stop`, with the
 time since the start. The last picture, or the page about an error, is `end.png`. The app's output and its
@@ -491,7 +495,7 @@ input while the user is asked.
 | `lua list` | Lists the test apps (`fw-esp/src/tdeck/app_scripts`) |
 | `lua open <app> [KiB]` | Opens one, with everything allowed |
 | `lua deny <app>` | Opens one with nothing allowed |
-| `lua hold` | Closes the app, as holding the trackball does |
+| `lua hold` | Closes the app, as holding the trackball does. The keys that close an app cannot be sent from here. Once Backspace was pressed in an app, the log says whether the keyboard has the mode that Alt+Backspace needs (`keyboard raw mode`) |
 | `lua key <c>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | An input |
 | `lua kill <app or all> <n>` | Opens an app and deletes its thread at a random moment, `n` times |
 | `lua keys` | How many keys went to the app, to the UI and to nobody |
@@ -521,7 +525,8 @@ A new test app is a file in `app_scripts` and its name in the list in `app_bench
 ## What is missing
 
 **Tests on a device.** Opening apps from the card, approving them, saving their data, and the page that
-asks before a message is sent, `location.get`, and sounds played by an app, are tested on a PC only.
+asks before a message is sent, `location.get`, sounds played by an app, and the two keys that close an
+app, are tested on a PC only.
 The permissions the firmware grants are `SERVED` in `fw-esp/src/tdeck/app_shelf.rs`; an app that asks for another one shows
 as one that needs a newer firmware. `APP.CFG` knows one more name, `background`, but the firmware does not
 grant it yet, so an app that asks for it needs a newer firmware. An app that asks

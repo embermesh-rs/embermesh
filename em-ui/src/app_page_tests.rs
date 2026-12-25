@@ -29,6 +29,14 @@ fn on_apps(n: &mut FakeNode) -> Ui {
 }
 
 #[test]
+fn how_to_close_an_app_fits_its_line() {
+    let font = crate::text::Face::Small.font();
+    let hint = crate::app::app_page::HINT_HOLD;
+    assert!(hint.contains("trackball") && hint.contains("Shift+$"));
+    assert!(crate::text::width(&font, hint) <= 304, "it is cut off");
+}
+
+#[test]
 fn a_quiet_end_repaints_everything_and_shows_no_page() {
     let mut n = FakeNode::sample();
     let mut ui = on_apps(&mut n);
@@ -286,6 +294,28 @@ fn a_message_under_an_app_stays_unread_until_the_chat_is_seen() {
     assert_eq!(unread(&n, conv), before + 2, "too early to close the page");
     ui.input(InputEvent::Click, &mut n, dark + 120 + AFTER_APP_MS);
     assert_eq!(unread(&n, conv), 0, "now it is seen");
+}
+
+#[test]
+fn a_key_that_closes_an_app_on_a_dark_screen_only_lights_it() {
+    let mut n = FakeNode::sample();
+    let (mut ui, conv) = app_over_a_chat(&mut n);
+    n.arrive(conv, "Bjorn", "hello", 1);
+    ui.sync(&mut n, T + 10);
+    let before = unread(&n, conv);
+    let dark = T + SCREEN_TIMEOUT_MS + 1000;
+    ui.tick(&mut n, dark);
+    assert!(!ui.screen_on());
+    // As the device does it: the key is an input of the user's, and then the app has ended.
+    assert!(!ui.app_input(&mut n, dark + 1), "not for the app");
+    ui.app_ended("Game", AppEnd::Quiet, dark + 2);
+    assert!(ui.screen_on());
+    assert_eq!(unread(&n, conv), before, "nobody has seen the chat yet");
+    // What is typed on is ignored for a moment, as after any app.
+    let shown = ui.screen();
+    ui.seen_after_app(dark + 100);
+    ui.input(InputEvent::Click, &mut n, dark + 200);
+    assert_eq!(ui.screen(), shown);
 }
 
 #[test]

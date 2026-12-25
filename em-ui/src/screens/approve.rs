@@ -605,13 +605,14 @@ fn warn(a: &Ask, name: &str, lines: &mut Vec<Line>, y: &mut i32) {
         "Never type a passphrase or PIN into an app.",
     );
     *y += 3;
+    put(lines, y, Face::Small, TEXT2, X, CLOSE_IT);
     put(
         lines,
         y,
         Face::Small,
         TEXT2,
         X,
-        "Hold the trackball for 2 seconds to close it.",
+        "On newer keyboards also Alt+Backspace.",
     );
     put(
         lines,
@@ -623,6 +624,9 @@ fn warn(a: &Ask, name: &str, lines: &mut Vec<Line>, y: &mut i32) {
          Its pictures and data files are not checked.",
     );
 }
+
+/// How the user closes an app: a line of its own, which shows without scrolling.
+const CLOSE_IT: &str = "Hold the trackball for 2 s or press Shift+$ to close.";
 
 // ---- painting --------------------------------------------------------------------------------------------
 
