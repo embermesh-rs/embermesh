@@ -330,11 +330,22 @@ input, the loudspeaker and most of its time.
 | `ui.page`, `ui.dialog`, `ui.value` | Work, and are on the screen when the user is back |
 | `send.ask`, `sound.play` | `nil, "busy"`. Leaving ends what plays |
 | `store`, `node`, `contacts`, `channels`, `messages`, `location` | Work, `messages.on` too |
-| `assets.read` | Works, and counts 10 times as much against its rate |
-| Timers and functions | One begins at most every second, after a rest of 9 times what the last one took, with its calls. The limit of 5 seconds stays |
+| `assets.read` | Works, and counts 10 times as much against its rate: 4 KiB every 0.28 seconds. That wait is a rest, as the one before each call |
+| Timers and functions | One begins at most every second, after a rest of 9 times what the last one worked. The limit of 5 seconds stays |
 | Each call and each picture | Takes 100 ms. That does not count towards the 5 seconds, but towards the 60 seconds in all: a function with some 600 calls ends the app |
 | Input | None, and nothing the user did right before leaving |
 | Saving `store` | At most every 5 minutes; also when the user leaves, comes back, at the end and before a restart. A power cut can lose the last 5 minutes |
+
+So the app has at most a tenth of the time, and at most 10 calls and pictures a second. The rests that the
+device puts before its calls are not part of what a function worked; what the device then does for the call
+is. Functions of an app that always has something to do begin:
+
+| One function | The next begins after |
+|---|---|
+| Works 20 ms, 1 call | 1 second |
+| Works 20 ms, 10 calls | 1.2 seconds |
+| Works 20 ms, 100 calls | 10.2 seconds |
+| Works 500 ms, no call | 5 seconds |
 
 The user leaves an app
 
@@ -384,7 +395,7 @@ second to answer. The rules without hardware are in `fw-esp/src/pure/app_back.rs
 
 Before any restart or power-off that the node does in an orderly way (from the UI, the CLI, a phone or an
 update, or because the battery is low) the app is closed and its data saved. That shares the 4 seconds that
-the card has then with the message history and the contacts, which come first. Nothing starts the app again.
+the card has then with the message history and the contacts, which come first. No app opens any more from then on, and nothing starts the app again.
 
 ## Limits
 

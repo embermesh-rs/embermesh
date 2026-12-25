@@ -183,9 +183,11 @@ impl Press {
 
 /// The earliest time an app in the background may begin its next callback, from when its last one began
 /// and ended: [`CALLBACK_GAP_MS`] after the beginning, and after a rest [`REST_FACTOR`] times as long as
-/// the callback. So it has at most a tenth of the processor.
-pub fn next_start(began_ms: u64, ended_ms: u64) -> u64 {
+/// the callback worked. So it has at most a tenth of the processor. `rested_ms` of the callback it did not
+/// work, because the device made it wait before its calls and pictures.
+pub fn next_start(began_ms: u64, ended_ms: u64, rested_ms: u64) -> u64 {
     let took = ended_ms.saturating_sub(began_ms);
+    let took = took.saturating_sub(rested_ms);
     let rested = ended_ms.saturating_add(took.saturating_mul(REST_FACTOR));
     rested.max(began_ms.saturating_add(CALLBACK_GAP_MS))
 }
@@ -448,11 +450,19 @@ mod tests {
 
     #[test]
     fn callbacks_are_a_second_apart_and_take_a_tenth_of_the_time() {
-        assert_eq!(next_start(5_000, 5_000), 6_000);
-        assert_eq!(next_start(5_000, 5_100), 6_000);
-        assert_eq!(next_start(5_000, 5_101), 5_101 + 909);
-        assert_eq!(next_start(5_000, 9_000), 45_000);
-        assert_eq!(next_start(5_000, 4_000), 6_000, "a clock that went back");
-        assert_eq!(next_start(0, u64::MAX), u64::MAX);
+        assert_eq!(next_start(5_000, 5_000, 0), 6_000);
+        assert_eq!(next_start(5_000, 5_100, 0), 6_000);
+        assert_eq!(next_start(5_000, 5_101, 0), 5_101 + 909);
+        assert_eq!(next_start(5_000, 9_000, 0), 45_000);
+        assert_eq!(next_start(5_000, 4_000, 0), 6_000, "a clock that went back");
+        assert_eq!(next_start(0, u64::MAX, 0), u64::MAX);
+        // Thirty calls of 100 ms, and 200 ms of work.
+        assert_eq!(next_start(5_000, 8_200, 3_000), 8_200 + 1_800);
+        assert_eq!(next_start(5_000, 5_300, 300), 6_000);
+        assert_eq!(
+            next_start(5_000, 9_000, 9_000),
+            9_000,
+            "more than all of it"
+        );
     }
 }

@@ -72,6 +72,12 @@ pub fn cancel(ticket: u32) {
     super::app_shelf::nudge();
 }
 
+/// The node halts: from now on only saves are taken, and the load that one of them may need
+/// ([`Jobs::halt`]).
+pub(super) fn halt() {
+    drop(with(Jobs::halt));
+}
+
 /// The next answer.
 pub fn take_done() -> Option<Done> {
     with(Jobs::take_done)
@@ -268,18 +274,23 @@ impl Runner {
     /// UI task closes meanwhile ([`super::app_shelf::halt`]), until `deadline`. A save cut off there leaves what
     /// was saved before.
     pub(super) async fn halt(mut self, store: &mut Store, deadline: Instant) {
-        // Nobody is left to use what is read.
-        if matches!(self.job, Some(Job::Save(..) | Job::Delete(_))) {
-            self.halt_step(store, deadline).await;
-        } else if self.job.take().is_some() {
-            with(|j| j.finish(Err(CardErr::NoCard)));
+        // The long job that may have been under way is over. What waited and is of no use now is dropped
+        // already ([`halt`]).
+        drop(with(|j| j.set_working(false)));
+        if self.job.is_some() {
+            if with(|j| j.halt_goes_on()) {
+                if !self.halt_step(store, deadline).await {
+                    return;
+                }
+            } else {
+                // Nobody is left to use what is read.
+                self.job = None;
+                with(|j| j.finish(Err(CardErr::NoCard)));
+            }
         }
         loop {
             // First: when it is so, the last save has been asked for and answered.
             let saved = super::app_shelf::is_saved();
-            // Of what waits, only the saves stay.
-            drop(with(|j| j.set_working(true)));
-            drop(with(|j| j.set_working(false)));
             while self.has_work(true) {
                 if !self.halt_step(store, deadline).await {
                     return;
@@ -288,7 +299,7 @@ impl Runner {
             if saved {
                 return;
             }
-            // The UI task has to see what was dropped.
+            // The UI task closes the app, and asks for what its last save needs.
             super::app_shelf::nudge();
             if Instant::now() >= deadline {
                 warn!("sd: an app was not closed in time for the halt");

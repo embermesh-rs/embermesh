@@ -24,7 +24,7 @@ fn play(b: &mut Bench) -> Status {
     loop {
         match b.raw(call::SOUND_PLAY, &notes()) {
             Served::Done(a) => return a.status,
-            Served::Again { at_ms } => b.now = at_ms,
+            Served::Again { at_ms, .. } => b.now = at_ms,
             other => panic!("not answered: {other:?}"),
         }
     }

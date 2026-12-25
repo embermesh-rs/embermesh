@@ -51,7 +51,7 @@ use em_app::ui_bridge::UI_BRIDGE;
 use em_appkit::cfg::{AppId, Perms};
 use em_lua::gfx::Region;
 use em_lua::host::Event;
-use em_lua::vm::{End, LoadErr, Permissions};
+use em_lua::vm::{LoadErr, Permissions};
 use em_ui::app::app_api::DataState;
 use em_ui::app::app_page::{AppEnd, EndCause, Shown};
 use em_ui::app::back::LeftApp;
@@ -68,14 +68,14 @@ use log::{info, warn};
 use super::app_card;
 use super::app_shelf::{BUILT_IN, CardApps, Tasks};
 use super::app_times::{self, What};
-use super::apps::{self, Closed, OpenErr, OpenRequest, Request, Session, Why};
+use super::apps::{self, OpenErr, OpenRequest, Request, Session, Why};
 use super::backlight::Backlight;
 use super::input::{INPUT, waits_since_ms};
 use super::sound;
 use super::st7789::St7789;
 use super::ui_task::{Node, now_ms, sync_or_tick, update_poll};
 use crate::chip::shared_spi::{STRIP_PIXELS, Window};
-use crate::pure::app_back::{Around, Sight, ends};
+use crate::pure::app_back::{Around, Sight, end_page, ends};
 use crate::pure::app_call::Call;
 use crate::pure::app_events::{Input, is_late, plain_name};
 use crate::pure::app_run::{Mail, Running, Saved};
@@ -249,6 +249,9 @@ async fn open(app: Opening, ui: &mut Ui, node: &mut Node) -> Option<App> {
 /// Ends an app, in front or in the background, and tells the user why.
 async fn end(app: App, why: Why, front: bool, ui: &mut Ui, node: &mut Node) {
     let run = app.shown.run;
+    // After a factory reset nothing is said, also about an app in front.
+    let forgotten = app.shown.background && !CardApps::may_stay(run.id);
+    let why = if forgotten { Why::Replaced } else { why };
     // It cannot be brought back any more, but is still there until all of it is gone.
     node.port.apps.back().closing();
     // Before anything waits: the app does nothing more, the last changes are saved, no call is answered
@@ -268,7 +271,7 @@ async fn end(app: App, why: Why, front: bool, ui: &mut Ui, node: &mut Node) {
         super::note_input();
         ui.app_input(node, now_ms());
     }
-    ui.app_ended(run, end_page(why, &closed), now_ms());
+    ui.app_ended(run, end_page(why, closed.end.as_ref()), now_ms());
     apps::see(ui.app_sight());
     // Now another one may load its data, once this one's is saved.
     node.port.apps.back().clear();
@@ -364,21 +367,18 @@ pub fn look_after<'a>(
 /// Why the app in the background has to end now, if it has to.
 fn must_end(app: &App, ui: &Ui, node: &mut Node) -> Option<Why> {
     let over = app.session.over();
-    if over == Some(Why::Ended) {
-        return over;
-    }
     let apps = &mut node.port.apps;
-    // After a factory reset nothing is said.
-    let allowed = CardApps::may_stay(app.shown.run.id);
     let around = Around {
-        user: allowed && (over == Some(Why::Held) || apps.back().wants_close()),
+        user: over == Some(Why::Held) || apps.back().wants_close(),
+        ended: over == Some(Why::Ended),
         wifi: over == Some(Why::Wifi),
         update: ui.fw_sheet_open(),
-        not_allowed: !allowed,
+        not_allowed: !CardApps::may_stay(app.shown.run.id),
         replaced: apps.wants_room(),
     };
     match ends(around) {
         Some(AppEnd::User) => Some(Why::Held),
+        Some(AppEnd::Finished) => Some(Why::Ended),
         Some(AppEnd::Cause(EndCause::WifiOn)) => Some(Why::Wifi),
         Some(AppEnd::Cause(_)) => Some(Why::Ui),
         Some(_) => Some(Why::Replaced),
@@ -487,25 +487,11 @@ fn refusal(e: OpenErr) -> &'static str {
         OpenErr::NoMemory => {
             "There is not enough free memory now. Restart the T-Deck and try again."
         }
+        OpenErr::Halting => "The T-Deck is about to restart or to switch off.",
         OpenErr::Load(LoadErr::NoMain) => "It has no main.lua.",
         OpenErr::Load(LoadErr::TooBig) => "It is too big.",
         OpenErr::Load(LoadErr::BadName) => "One of its files has a name that cannot be used.",
     }
-}
-
-/// What the user reads about an app that is closed.
-fn end_page(why: Why, closed: &Closed) -> AppEnd<'_> {
-    AppEnd::Cause(match (why, &closed.end) {
-        (Why::Ended, Some(End::Error(text))) => return AppEnd::Error(text),
-        (Why::Ended, Some(End::NoMemory)) => EndCause::NoMemory,
-        (Why::TimeLimit, _) => EndCause::TooLong,
-        (Why::Wifi, _) => EndCause::WifiOn,
-        (Why::Ui, _) => EndCause::NeededScreen,
-        (Why::Pairing, _) => EndCause::Pairing,
-        (Why::Held, _) => return AppEnd::User,
-        (Why::Replaced, _) => return AppEnd::Quiet,
-        (Why::Ended, _) => return AppEnd::Finished,
-    })
 }
 
 /// The app that runs, in front or in the background. It ends only with [`end`]: lost otherwise, its memory
@@ -903,6 +889,8 @@ fn serve(app: &mut App, ui: &Ui, node: &mut Node) {
     let Some(call) = open.as_ref().filter(|_| run.due(now)) else {
         return;
     };
+    // What it has rested for this call is over, until the call is put off again.
+    apps::turn_rests(false);
     let (request, reply) = app.mailbox(call);
     let mail = Mail {
         op: call.op,
@@ -911,6 +899,9 @@ fn serve(app: &mut App, ui: &Ui, node: &mut Node) {
     };
     let reply = run.serve(mail, node, &mut pages.ui, &mut Tasks, now);
     app_times::note(What::Call, began);
+    if run.rests() {
+        apps::turn_rests(true);
+    }
     if reply.is_some()
         && let Some(draft) = run.take_prompt()
     {

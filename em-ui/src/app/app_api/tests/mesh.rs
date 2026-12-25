@@ -679,7 +679,7 @@ fn lists_and_requests_share_one_limit_and_refused_ones_pay() {
             break;
         }
         match b.raw(*op, &[0xFF]) {
-            Served::Again { at_ms } => {
+            Served::Again { at_ms, .. } => {
                 assert!(at_ms > b.now && at_ms - b.now <= LIST_COST_MS);
                 b.now = at_ms;
                 assert!(matches!(b.raw(*op, &[0xFF]), Served::Done(_)));

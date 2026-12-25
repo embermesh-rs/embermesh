@@ -14,7 +14,8 @@
 //! - **What it gets.** `AppApi` decides that, by the same flag. A picture is not sent anywhere, and the app
 //!   is told 0 pixels.
 //! - **Its time.** A callback begins at [`next_start`] at the earliest, and each call and each picture takes
-//!   [`SERVE_MS`] ([`Share`]). The app's thread waits in pieces of [`WAIT_STEP_MS`] ([`rest_ms`]), so that it
+//!   [`SERVE_MS`] ([`Share`]). What the firmware makes it wait for that is a rest, not work of the callback
+//!   ([`Pace::rested`]). The app's thread waits in pieces of [`WAIT_STEP_MS`] ([`rest_ms`]), so that it
 //!   ends at once when it has to. The limit on one callback is the same as in front.
 //! - **Its data.** `AppApi` too: at most every [`BACK_SAVE_MS`], and when the user leaves, comes back, when
 //!   it ends, and before a restart.
@@ -23,6 +24,7 @@
 //!   [`Slot`] what the UI asks for the app in the background. Both go by the run of the app, so nothing that
 //!   was meant for one app reaches the next.
 
+use em_lua::vm::End;
 use em_ui::app::app_page::{AppEnd, EndCause};
 use em_ui::model::{AppCmdErr, AppRun};
 
@@ -37,11 +39,50 @@ pub const WAIT_STEP_MS: u64 = 100;
 /// The least time between two lines in the log about the app in the background, ms.
 pub const LOG_GAP_MS: u64 = 60_000;
 
+/// Why an app is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// It has ended.
+    Ended,
+    /// The user held the trackball, or pressed one of the keys that do the same.
+    Held,
+    /// `main.lua` or a handler ran for too long ([`crate::pure::app_limit`]).
+    TimeLimit,
+    /// The WiFi needs the memory.
+    Wifi,
+    /// The UI has something to ask that cannot wait.
+    Ui,
+    /// A phone is being paired.
+    Pairing,
+    /// Another app takes its place in the background, or the owner does not allow it any more.
+    Replaced,
+}
+
+/// What the user is told about an app that was closed for `why`. `end` is how it ended; `None` when its
+/// thread was deleted before it did.
+pub fn end_page(why: Why, end: Option<&End>) -> AppEnd<'_> {
+    AppEnd::Cause(match (why, end) {
+        (Why::Ended, Some(End::Error(text))) => return AppEnd::Error(text),
+        (Why::Ended, Some(End::NoMemory)) => EndCause::NoMemory,
+        (Why::Ended, Some(End::Finished)) => return AppEnd::Finished,
+        // It did not end by itself, and nobody has said why it was stopped.
+        (Why::Ended, Some(End::Stopped) | None) => return AppEnd::Quiet,
+        (Why::TimeLimit, _) => EndCause::TooLong,
+        (Why::Wifi, _) => EndCause::WifiOn,
+        (Why::Ui, _) => EndCause::NeededScreen,
+        (Why::Pairing, _) => EndCause::Pairing,
+        (Why::Held, _) => return AppEnd::User,
+        (Why::Replaced, _) => return AppEnd::Quiet,
+    })
+}
+
 /// What goes on around the app in the background.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Around {
     /// The user wants it closed: the trackball, or `AppCmd::Close` for this run.
     pub user: bool,
+    /// It has ended.
+    pub ended: bool,
     /// The WiFi wants the memory.
     pub wifi: bool,
     /// The device asks for a decision about an update, which needs the memory too.
@@ -52,16 +93,22 @@ pub struct Around {
     pub replaced: bool,
 }
 
-/// Whether the app in the background is to end, and what the user is told then. What the user has asked
-/// for comes first, and then what they would wonder about.
+/// Whether the app in the background is to end, and what the user is told then. Without the approval, as
+/// after a factory reset, nothing is said, whatever else has happened. Then comes what the user has asked for:
+/// an app that was stopped for that has ended too. `Finished` stands for every end of its own
+/// ([`end_page`]).
 pub fn ends(a: Around) -> Option<AppEnd<'static>> {
-    if a.user {
+    if a.not_allowed {
+        Some(AppEnd::Quiet)
+    } else if a.user {
         Some(AppEnd::User)
+    } else if a.ended {
+        Some(AppEnd::Finished)
     } else if a.wifi {
         Some(AppEnd::Cause(EndCause::WifiOn))
     } else if a.update {
         Some(AppEnd::Cause(EndCause::NeededScreen))
-    } else if a.not_allowed || a.replaced {
+    } else if a.replaced {
         Some(AppEnd::Quiet)
     } else {
         None
@@ -119,6 +166,8 @@ pub struct Pace {
     began: u64,
     /// When it ended; `None` while the app works.
     ended: Option<u64>,
+    /// So much of the time since `began` the firmware has made it rest.
+    rested: u64,
     /// The app has just come back from waiting: the callback it does now belongs to the same work.
     fresh: bool,
     share: Share,
@@ -130,6 +179,7 @@ impl Pace {
         Self {
             began: now_ms,
             ended: None,
+            rested: 0,
             fresh: false,
             share: Share::default(),
         }
@@ -142,7 +192,14 @@ impl Pace {
 
     /// Until when an app in the background rests before it works again.
     pub fn next_ms(&self) -> u64 {
-        self.ended.map_or(0, |ended| next_start(self.began, ended))
+        self.ended
+            .map_or(0, |ended| next_start(self.began, ended, self.rested))
+    }
+
+    /// The firmware has made it rest for so long since the work began, ms: for calls and pictures, which have
+    /// paid with that already.
+    pub fn rested(&mut self, ms: u64) {
+        self.rested = self.rested.saturating_add(ms);
     }
 
     /// It has something to do after a wait, and has rested. A callback follows.
@@ -155,6 +212,7 @@ impl Pace {
     pub fn begins(&mut self, now_ms: u64) {
         self.began = now_ms;
         self.ended = None;
+        self.rested = 0;
     }
 
     /// A callback is about to begin. Whether it is another one without a wait since the last, which has ended
@@ -325,22 +383,46 @@ mod tests {
         assert_eq!(ends(Around::default()), None);
         let mut a = Around {
             user: true,
+            ended: true,
             wifi: true,
             update: true,
             not_allowed: true,
             replaced: true,
         };
+        assert_eq!(ends(a), Some(AppEnd::Quiet), "after a factory reset");
+        a.not_allowed = false;
         assert_eq!(ends(a), Some(AppEnd::User));
         a.user = false;
+        assert_eq!(ends(a), Some(AppEnd::Finished));
+        a.ended = false;
         assert_eq!(ends(a), Some(AppEnd::Cause(EndCause::WifiOn)));
         a.wifi = false;
         assert_eq!(ends(a), Some(AppEnd::Cause(EndCause::NeededScreen)));
         a.update = false;
         assert_eq!(ends(a), Some(AppEnd::Quiet));
-        a.not_allowed = false;
-        assert_eq!(ends(a), Some(AppEnd::Quiet));
         a.replaced = false;
         assert_eq!(ends(a), None);
+    }
+
+    #[test]
+    fn an_app_that_was_stopped_has_not_ended_by_itself() {
+        assert_eq!(end_page(Why::Ended, Some(&End::Finished)), AppEnd::Finished);
+        let error = End::Error(heapless::String::try_from("no").unwrap());
+        assert_eq!(end_page(Why::Ended, Some(&error)), AppEnd::Error("no"));
+        assert_eq!(
+            end_page(Why::Ended, Some(&End::NoMemory)),
+            AppEnd::Cause(EndCause::NoMemory)
+        );
+        for end in [Some(&End::Stopped), None] {
+            assert_eq!(end_page(Why::Ended, end), AppEnd::Quiet);
+        }
+        // Whatever it did in the end, the reason to close it is what is said.
+        for end in [Some(&End::Finished), Some(&error), None] {
+            assert_eq!(end_page(Why::Held, end), AppEnd::User);
+            assert_eq!(end_page(Why::Replaced, end), AppEnd::Quiet);
+            let long = AppEnd::Cause(EndCause::TooLong);
+            assert_eq!(end_page(Why::TimeLimit, end), long);
+        }
     }
 
     #[test]
@@ -447,6 +529,46 @@ mod tests {
         assert_eq!(n, 600);
     }
 
+    /// A callback with `calls` calls and `own` ms of work, again and again for an hour, with a timer that is
+    /// always due: callbacks, calls and work.
+    fn an_hour(calls: u64, own: u64) -> (u64, u64, u64) {
+        let mut p = Pace::new(0);
+        let (mut now, mut n) = (0, 0);
+        p.works(now);
+        while now < 3_600_000 {
+            assert!(!p.another(now));
+            for _ in 0..calls {
+                let at = p.serve(now);
+                p.rested(at - now);
+                now = at;
+            }
+            now += own;
+            n += 1;
+            p.waits(now);
+            now = p.next_ms();
+            p.works(now);
+        }
+        (n, n * calls, n * own)
+    }
+
+    #[test]
+    fn calls_are_not_paid_for_twice() {
+        // The figures in docs/develop/lua-apps.md.
+        assert_eq!(an_hour(1, 20).0, 3600, "every second");
+        assert_eq!(an_hour(10, 20).0, 3000, "every 1.2 seconds");
+        assert_eq!(an_hour(100, 20).0, 353, "every 10.2 seconds");
+        assert_eq!(an_hour(0, 500).0, 720, "every 5 seconds");
+        for calls in [0, 1, 5, 9, 10, 11, 100, 500] {
+            for own in [0, 1, 20, 100, 1_000, 4_000] {
+                let (n, calls, own) = an_hour(calls, own);
+                // The last one may end after the hour.
+                let most = 3_600_000 + 3_600_000 / n;
+                assert!(own * 10 <= most, "{n} {calls} {own}");
+                assert!(calls * 100 <= most, "{n} {calls} {own}");
+            }
+        }
+    }
+
     #[test]
     fn a_rest_is_slept_in_short_pieces() {
         let (mut now, mut n) = (1_000, 0);
@@ -467,7 +589,7 @@ mod tests {
             while now < 1_000_000 {
                 let end = now + took;
                 ran += took;
-                now = next_start(now, end);
+                now = next_start(now, end, 0);
             }
             assert!(ran * 10 <= now + took * 10, "{took}: {ran} of {now}");
         }

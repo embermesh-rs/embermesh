@@ -86,8 +86,8 @@ impl Bench {
         loop {
             match self.raw(op, &request) {
                 Served::Done(a) => return (a.status, self.reply[..a.len].to_vec()),
-                Served::Again { at_ms } => {
-                    assert!(at_ms > self.now && at_ms - self.now <= SET_WAIT_MAX_MS);
+                Served::Again { at_ms, rest } => {
+                    assert!(!rest && at_ms > self.now && at_ms - self.now <= SET_WAIT_MAX_MS);
                     self.now = at_ms;
                 }
                 other => panic!("not answered: {other:?}"),
@@ -99,7 +99,8 @@ impl Bench {
         loop {
             match self.raw(call::ASSETS_READ, &array(values)) {
                 Served::Read(r) => return r,
-                Served::Again { at_ms } => {
+                Served::Again { at_ms, rest } => {
+                    assert_eq!(rest, self.api.in_background());
                     let most = if self.api.in_background() {
                         ASSET_WAIT_MAX_MS * BACK_ASSET_FACTOR
                     } else {
@@ -396,7 +397,7 @@ fn a_call_that_was_put_off_has_changed_nothing_yet() {
     let other = array(&[S(b"other"), S(&[2; VALUE_MAX])]);
     while matches!(b.raw(call::STORE_SET, &other), Served::Done(_)) {}
     let request = array(&[S(b"k"), S(&[1; VALUE_MAX])]);
-    let Served::Again { at_ms: again } = b.raw(call::STORE_SET, &request) else {
+    let Served::Again { at_ms: again, .. } = b.raw(call::STORE_SET, &request) else {
         panic!("there is nothing left of the share");
     };
     assert_eq!(b.get(b"k"), ok(Value::Nil));
@@ -1023,7 +1024,7 @@ fn pages_and_dialogs_share_one_limit_and_refused_ones_pay() {
             break;
         }
         match b.raw(*op, request) {
-            Served::Again { at_ms } => {
+            Served::Again { at_ms, .. } => {
                 assert!(at_ms > b.now && at_ms - b.now <= PAGE_COST_MS);
                 b.now = at_ms;
                 assert!(matches!(b.raw(*op, request), Served::Done(_)), "it is time");

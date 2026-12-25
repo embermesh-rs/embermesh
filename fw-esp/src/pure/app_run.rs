@@ -74,6 +74,8 @@ enum Open {
     None,
     /// To be served at this time.
     At(u64),
+    /// The same, and only the background is why it waits.
+    Rest(u64),
     /// An asset is being read for it.
     Asset,
 }
@@ -236,11 +238,17 @@ impl Running {
         self.open = Open::At(0);
     }
 
+    /// Whether the open call is put off only because the app is in the background. That is a rest, not the
+    /// app's own time.
+    pub fn rests(&self) -> bool {
+        matches!(self.open, Open::Rest(_))
+    }
+
     /// Whether [`Running::serve`] has something to do for the open call.
     pub fn due(&self, now_ms: u64) -> bool {
         match self.open {
             Open::None => false,
-            Open::At(at) => now_ms >= at,
+            Open::At(at) | Open::Rest(at) => now_ms >= at,
             Open::Asset => {
                 self.asset.as_ref().is_some_and(|a| a.got.is_some())
                     || self.api.next_due(now_ms).is_some_and(|at| now_ms >= at)
@@ -263,11 +271,15 @@ impl Running {
             reply: out,
         } = mail;
         let done = match self.open {
-            Open::At(at) if now_ms >= at => {
+            Open::At(at) | Open::Rest(at) if now_ms >= at => {
                 match self.api.serve(op, request, out, node, ui, now_ms) {
                     Served::Done(a) => Some(a),
-                    Served::Again { at_ms } => {
-                        self.open = Open::At(at_ms);
+                    Served::Again { at_ms, rest } => {
+                        self.open = if rest {
+                            Open::Rest(at_ms)
+                        } else {
+                            Open::At(at_ms)
+                        };
                         None
                     }
                     Served::Read(r) => self.read(r, out, card),
@@ -278,7 +290,7 @@ impl Running {
                 }
             }
             Open::Asset => self.asset_answer(out, card, now_ms),
-            Open::None | Open::At(_) => None,
+            Open::None | Open::At(_) | Open::Rest(_) => None,
         }?;
         self.open = Open::None;
         Some(Reply {
@@ -500,7 +512,7 @@ impl Running {
     /// When to call [`Running::serve`] and [`Running::keep`] at the latest, if nothing comes.
     pub fn next_due(&self, now_ms: u64) -> Option<u64> {
         let call = match self.open {
-            Open::At(at) => Some(at),
+            Open::At(at) | Open::Rest(at) => Some(at),
             Open::None | Open::Asset => None,
         };
         call.into_iter().chain(self.api.next_due(now_ms)).min()

@@ -102,9 +102,11 @@ use esp_alloc::MemoryCapability;
 use log::{debug, error, info};
 use meshcore::rng::Rng as _;
 
+use super::app_shelf::is_halting;
 use super::app_times::{self, What};
 use super::main_load;
 use crate::handheld::wifi::GUARD_OFFSET;
+pub use crate::pure::app_back::Why;
 use crate::pure::app_back::{Ball, LogGap, Pace, Sight, rest_ms};
 use crate::pure::app_call::{Call, Line};
 use crate::pure::app_events::{Events, Lines};
@@ -204,25 +206,8 @@ pub enum OpenErr {
     NoMemory,
     /// Its sources cannot be loaded.
     Load(LoadErr),
-}
-
-/// Why an app is closed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Why {
-    /// It has ended.
-    Ended,
-    /// The user held the trackball, or pressed one of the keys that do the same.
-    Held,
-    /// `main.lua` or a handler ran for too long ([`crate::pure::app_limit`]).
-    TimeLimit,
-    /// The WiFi needs the memory.
-    Wifi,
-    /// The UI has something to ask that cannot wait.
-    Ui,
-    /// A phone is being paired.
-    Pairing,
-    /// It was in the background, and another app takes its place or the owner does not allow it any more.
-    Replaced,
+    /// The device is about to restart or to switch off.
+    Halting,
 }
 
 /// How an app's closing went.
@@ -525,13 +510,14 @@ fn turn_starts() {
     TURN.lock(|t| t.set(Some(turn)));
 }
 
-/// The app waits, or has ended.
-fn turn_ends() {
-    TURN.lock(|t| t.set(None));
+/// The app waits, or has ended. What the firmware has made it rest since [`turn_starts`], ms.
+fn turn_ends() -> u64 {
+    TURN.lock(Cell::take).map_or(0, |t| t.rested_ms())
 }
 
-/// The firmware makes the app rest, or lets it go on: that is not the app's own time.
-fn turn_rests(on: bool) {
+/// The firmware makes the app rest, or lets it go on: that is not the app's own time. On either thread: the
+/// UI task says it of a call that is open.
+pub(super) fn turn_rests(on: bool) {
     main_load::with(|meter, now| {
         TURN.lock(|t| {
             let mut turn = t.get();
@@ -616,6 +602,11 @@ struct Device {
 }
 
 impl Device {
+    /// The app's function has ended, or another one begins: what it rested was no work of its own.
+    fn turn_over(&mut self) {
+        self.pace.rested(turn_ends());
+    }
+
     /// In the background, lets time pass until `until_ms`. Ends early when the app has to stop, or is in
     /// front again. In front it does nothing.
     fn rest(&mut self, until_ms: u64) {
@@ -672,8 +663,8 @@ impl Host for Device {
 
     /// `main.lua` or a handler begins.
     fn callback_start(&mut self) {
+        self.turn_over();
         if self.pace.another(self.now_ms()) {
-            turn_ends();
             self.rest(self.pace.next_ms());
             self.pace.begins(self.now_ms());
         }
@@ -685,7 +676,7 @@ impl Host for Device {
     }
 
     fn wait(&mut self, until_ms: Option<u64>) -> Wait {
-        turn_ends();
+        self.turn_over();
         self.pace.waits(self.now_ms());
         let what = self.next(until_ms);
         self.pace.works(self.now_ms());
@@ -815,7 +806,7 @@ fn run_job(low: usize) {
         STOP.flag(),
         None,
     );
-    turn_ends();
+    let _ = turn_ends();
     exchange(|x| x.end = Some(end));
     ENDED.signal(());
     WAKE.signal(());
@@ -920,6 +911,10 @@ impl Session {
     ///
     /// See [`OpenErr`]. Everything is given back then.
     pub async fn open(request: OpenRequest) -> Result<Self, OpenErr> {
+        // Nothing may wait between this and the new stop flag in `make`: a halt sets the old one.
+        if is_halting() {
+            return Err(OpenErr::Halting);
+        }
         if !gate(Gate::app_open) {
             return Err(OpenErr::WifiOn);
         }
@@ -975,6 +970,10 @@ impl Session {
         // app only `Session::mailbox` gives access to them, while a call waits for its answer.
         let mailbox_ptr = unsafe { Mailbox::new(mailbox.ptr) };
 
+        // From here on nothing waits until the UI task has the session. The halt does not know of this app.
+        if is_halting() {
+            return Err(OpenErr::Halting);
+        }
         forget_queues();
         EXCHANGE.lock(|x| *x.borrow_mut() = Some(handed));
         STACK_LOW.store(0, Ordering::Release);
@@ -1012,12 +1011,12 @@ impl Session {
     }
 
     /// Why the app has to be closed, if it has to. The UI task asks before it does anything else for
-    /// the app.
+    /// the app. An app that was stopped has ended too, so the stop comes first.
     pub(super) fn over(&self) -> Option<Why> {
-        if ENDED.signaled() {
-            Some(Why::Ended)
-        } else if HELD.load(Ordering::Acquire) {
+        if HELD.load(Ordering::Acquire) {
             Some(Why::Held)
+        } else if ENDED.signaled() {
+            Some(Why::Ended)
         } else if state() == State::Closing {
             Some(Why::Wifi)
         } else if overdue() {

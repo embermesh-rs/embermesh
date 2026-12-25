@@ -45,6 +45,18 @@ fn an_app_goes_on_once_a_second_after_the_user_left_it() {
 }
 
 #[test]
+fn calls_in_the_background_are_not_paid_for_twice() {
+    let dir = Dir::new("back-calls");
+    let calls = "for _ = 1, 9 do store.get('n') end";
+    let main = COUNTS.replace("n = n + 1", &format!("n = n + 1 {calls}"));
+    let p = back(&dir, "background", &main, &["leave", "wait 60000"]);
+    assert_eq!(p.end, End::Stopped);
+    // Ten calls take a second, and then the next ten come. With a rest for them it would be six a minute.
+    let n = number(&dir);
+    assert!((60..=95).contains(&n), "{n}");
+}
+
+#[test]
 fn the_card_is_written_every_five_minutes_and_at_the_end() {
     let dir = Dir::new("back-saves");
     let hour = back(&dir, "background", COUNTS, &["leave", "wait 3600000"]);

@@ -139,7 +139,9 @@
 //!
 //! Beyond that `serve` says [`Served::Again`], for at most [`SET_WAIT_MAX_MS`], [`PAGE_COST_MS`],
 //! [`ASSET_WAIT_MAX_MS`], [`LIST_COST_MS`] and [`PLAY_COST_MS`] ms.
-//! The app does not notice; it waits, and the wait is to count as its own time.
+//! The app does not notice; it waits, and the wait is to count as its own time. In the background an
+//! `assets.read` counts [`BACK_ASSET_FACTOR`] times as much and waits as much longer. That is the device's
+//! doing: `rest` in [`Served::Again`] says so, and that wait is a rest, not the app's own time.
 //! [`AppApi::take_save`] copies the table, at most once in 2 seconds.
 
 use alloc::vec::Vec;
@@ -282,6 +284,8 @@ pub enum Served {
     Again {
         /// The time.
         at_ms: u64,
+        /// The app waits so long because it is in the background: not its own time.
+        rest: bool,
     },
     /// The app has ended: forget the call, and answer nothing.
     Drop,
@@ -621,6 +625,8 @@ enum Did {
     Reply,
     Read(AssetRead),
     Again(u64),
+    /// The same, for being in the background.
+    Rest(u64),
 }
 
 impl AppApi {
@@ -718,7 +724,8 @@ impl AppApi {
                 len: w.written().len(),
             }),
             Ok(Did::Read(read)) => Served::Read(read),
-            Ok(Did::Again(at_ms)) => Served::Again { at_ms },
+            Ok(Did::Again(at_ms)) => Served::Again { at_ms, rest: false },
+            Ok(Did::Rest(at_ms)) => Served::Again { at_ms, rest: true },
             Err(No(status)) => Served::Done(Answer::without_reply(status)),
         }
     }
@@ -1000,7 +1007,11 @@ impl AppApi {
         };
         let cost = asset_cost_ms(len) * factor;
         if let Some(at) = self.assets.take(cost, ASSET_BURST_MS, now_ms) {
-            return Ok(Did::Again(at));
+            return Ok(if self.background {
+                Did::Rest(at)
+            } else {
+                Did::Again(at)
+            });
         }
         let ticket = self.ticket();
         self.read = Some(OpenRead {

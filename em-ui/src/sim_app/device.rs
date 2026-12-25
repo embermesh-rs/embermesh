@@ -328,6 +328,8 @@ struct Device {
     /// When the last callback of the app began, and ended.
     began: u64,
     ended: Option<u64>,
+    /// So much of the time since then the device has made it rest.
+    rested: u64,
     /// All apps on the card.
     cards: Vec<Card>,
     steps: VecDeque<(u64, Step)>,
@@ -542,10 +544,12 @@ impl Device {
 
     /// Lets time pass for an app in the background; less when the user comes back to it.
     fn rest_until(&mut self, at: u64) {
+        let from = self.now;
         while self.back && self.now < at && !self.stop.is_set() {
             let step = self.steps.front().map_or(at, |s| s.0);
             self.pass_until(step.clamp(self.now, at));
         }
+        self.rested += self.now - from;
     }
 
     /// Keeps what the sound driver is given.
@@ -804,8 +808,9 @@ impl Host for Device {
     fn callback_start(&mut self) {
         // Two can follow each other without a wait between them.
         let ended = self.ended.take().unwrap_or(self.now);
-        self.rest_until(next_start(self.began, ended));
+        self.rest_until(next_start(self.began, ended, self.rested));
         self.began = self.now;
+        self.rested = 0;
     }
 
     fn wait(&mut self, until_ms: Option<u64>) -> Wait {
@@ -886,7 +891,12 @@ impl Serve for Device {
             let now = self.now;
             match (self.api).serve(op, request, reply, &self.node, &mut self.app_ui, now) {
                 Served::Done(a) => break a,
-                Served::Again { at_ms } => self.pass_until(at_ms),
+                Served::Again { at_ms, rest } => {
+                    self.pass_until(at_ms);
+                    if rest {
+                        self.rested += self.now - now;
+                    }
+                }
                 Served::Drop => self.stop.set(),
                 Served::Read(r) => {
                     // The card is slow, or too slow.
@@ -1026,6 +1036,7 @@ pub fn play_all(cards: Vec<Card>, steps: Vec<Step>, how: Play) -> Result<Played,
         press: None,
         began: START_MS,
         ended: None,
+        rested: 0,
         cards,
         steps: steps.collect(),
         events: VecDeque::new(),
@@ -1129,6 +1140,7 @@ impl Device {
         self.why = None;
         self.began = self.now;
         self.ended = None;
+        self.rested = 0;
         self.events.clear();
         self.redraw = false;
         self.answer = None;

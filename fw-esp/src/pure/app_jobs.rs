@@ -271,6 +271,16 @@ impl Kind {
         matches!(self, Self::Save(_) | Self::Delete(_))
     }
 
+    /// Whether it is done all the same when the node halts. `bound`: the app whose data was loaded last.
+    fn outlasts_halt(self, bound: Option<Bound>) -> bool {
+        match self {
+            Self::Save(_) | Self::Delete(_) => true,
+            // Not that of an app that is about to start.
+            Self::Load(id) => bound.is_some_and(|b| b.id == id && b.app_open),
+            Self::Scan | Self::Read(_) | Self::Asset | Self::Size(_) => false,
+        }
+    }
+
     /// The app whose saved data it reads or writes.
     fn data_of(self) -> Option<AppId> {
         match self {
@@ -315,6 +325,8 @@ pub struct Jobs {
     epoch: u32,
     /// A long job runs.
     working: bool,
+    /// The node halts.
+    halting: bool,
     last_ticket: u32,
     waiting: heapless::Vec<Waiting, WAITING>,
     running: Option<Running>,
@@ -342,6 +354,7 @@ impl Jobs {
             card: None,
             epoch: 0,
             working: false,
+            halting: false,
             last_ticket: 0,
             waiting: heapless::Vec::new(),
             running: None,
@@ -363,6 +376,9 @@ impl Jobs {
         let refused = match kind {
             Kind::Save(id) => (!self.may_save(id)).then_some(CardErr::NotLoaded),
             _ if self.card.is_none() => Some(CardErr::NoCard),
+            // One that waits already is still done.
+            Kind::Delete(_) if self.halting => Some(CardErr::Busy),
+            _ if self.halting && !self.halt_keeps(kind) => Some(CardErr::Busy),
             _ if self.working => Some(CardErr::Busy),
             _ => None,
         };
@@ -464,6 +480,24 @@ impl Jobs {
             return Dropped::new();
         }
         self.give_up_all(CardErr::Busy, |k| !matches!(k, Kind::Save(_)))
+    }
+
+    /// The node halts, and does not come back from that: nothing new is begun any more. What waits is answered,
+    /// except the writes, and the load of the app that runs or is being closed: its last save needs the place
+    /// that gives. From now on only such a load and saves are taken.
+    pub fn halt(&mut self) -> Dropped {
+        self.halting = true;
+        let bound = self.bound;
+        self.give_up_all(CardErr::Busy, |k| !k.outlasts_halt(bound))
+    }
+
+    /// Whether the request that runs is carried to its end in a halt.
+    pub fn halt_goes_on(&self) -> bool {
+        self.running.is_some_and(|r| self.halt_keeps(r.kind))
+    }
+
+    fn halt_keeps(&self, k: Kind) -> bool {
+        k.outlasts_halt(self.bound)
     }
 
     /// The next request to run; answer it with [`Jobs::finish`]. `counted`: the free space is known,
@@ -969,6 +1003,65 @@ mod tests {
         j.closed();
         j.opened(A);
         assert!(j.ask(Request::Scan).is_ok());
+    }
+
+    #[test]
+    fn a_halt_keeps_the_writes_and_the_load_of_the_app_that_runs() {
+        let mut j = loaded("DICE");
+        let load = j.ask(Request::Load(id("DICE"))).unwrap();
+        let read = j.ask(Request::Read(id("A"))).unwrap();
+        let other = j.ask(Request::Load(id("A"))).unwrap();
+        let s = j.ask(save("DICE", 1)).unwrap();
+        assert_eq!(j.halt().len(), 2);
+        assert_eq!(
+            errors(&mut j),
+            [(read, CardErr::Busy), (other, CardErr::Busy)]
+        );
+        for r in [
+            Request::Scan,
+            Request::Read(id("DICE")),
+            Request::Size(id("DICE")),
+            Request::Load(id("A")),
+            Request::Delete(id("DICE")),
+        ] {
+            assert_eq!(j.ask(r).unwrap_err().0, CardErr::Busy);
+        }
+        // The load first: the save needs what it finds.
+        assert!(matches!(j.next(true), Some(Request::Load(_))));
+        assert!(j.halt_goes_on());
+        j.finish(Ok(Answer::Loaded(Loaded::Nothing, STORE)));
+        assert!(matches!(j.next(true), Some(Request::Save(..))));
+        assert!(j.halt_goes_on());
+        j.finish(Ok(Answer::Saved));
+        let done = [j.take_done().unwrap().0, j.take_done().unwrap().0];
+        assert_eq!(done, [load, s]);
+        // Another opening changes nothing about it.
+        j.closed();
+        j.opened(A);
+        assert_eq!(j.ask(Request::Scan).unwrap_err().0, CardErr::Busy);
+        // The app is closed: loading its data now would be for a new start.
+        j.app_closed();
+        let again = j.ask(Request::Load(id("DICE")));
+        assert_eq!(again.unwrap_err().0, CardErr::Busy);
+    }
+
+    #[test]
+    fn a_halt_ends_what_nobody_needs_any_more() {
+        for (r, goes_on) in [
+            (Request::Scan, false),
+            (Request::Read(id("DICE")), false),
+            (Request::Size(id("DICE")), false),
+            (Request::Load(id("A")), false),
+            (Request::Load(id("DICE")), true),
+            (Request::Delete(id("A")), true),
+        ] {
+            let mut j = loaded("DICE");
+            assert!(!j.halt_goes_on(), "nothing runs");
+            j.ask(r).unwrap();
+            let kind = Kind::of(&j.next(true).unwrap());
+            assert!(j.halt().is_empty());
+            assert_eq!(j.halt_goes_on(), goes_on, "{kind:?}");
+        }
     }
 
     /// Every ticket is answered exactly once, whatever comes in whatever order.

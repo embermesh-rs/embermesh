@@ -64,8 +64,18 @@ pub struct Turn {
     busy: u64,
     /// The time the firmware has made it rest.
     rested: u64,
-    /// It rests, and had so much time of its own before, with what it has rested.
-    rests: Option<u64>,
+    /// It rests.
+    rests: Option<Rest>,
+    /// What it has rested by the clock.
+    slept: u64,
+}
+
+/// A rest that is not over.
+#[derive(Clone, Copy, Debug)]
+struct Rest {
+    /// The time of its own before, with what it had rested.
+    own: u64,
+    since: u64,
 }
 
 impl Turn {
@@ -76,6 +86,7 @@ impl Turn {
             busy: meter.busy(now),
             rested: 0,
             rests: None,
+            slept: 0,
         }
     }
 
@@ -89,21 +100,28 @@ impl Turn {
     /// The firmware makes it rest from now on. Within a rest this changes nothing.
     pub fn rest(&mut self, meter: &Meter, now: u64) {
         let own = self.own(meter, now);
-        self.rests.get_or_insert(own);
+        self.rests.get_or_insert(Rest { own, since: now });
     }
 
     /// It goes on after a rest.
     pub fn go_on(&mut self, meter: &Meter, now: u64) {
-        if let Some(before) = self.rests.take() {
-            let rested = self.own(meter, now).saturating_sub(before);
+        if let Some(rest) = self.rests.take() {
+            let rested = self.own(meter, now).saturating_sub(rest.own);
             self.rested = self.rested.saturating_add(rested);
+            let slept = now.saturating_sub(rest.since);
+            self.slept = self.slept.saturating_add(slept);
         }
+    }
+
+    /// How long it has rested by the clock, in the rests that are over, ms.
+    pub fn rested_ms(&self) -> u64 {
+        self.slept / 1000
     }
 
     /// Whether it has run for too long.
     pub fn overdue(&self, meter: &Meter, now: u64) -> bool {
         let clock = now.saturating_sub(self.began);
-        let own = self.rests.unwrap_or_else(|| self.own(meter, now));
+        let own = self.rests.map_or_else(|| self.own(meter, now), |r| r.own);
         own.saturating_sub(self.rested) > OWN_MS * 1000 || clock > CLOCK_MS * 1000
     }
 }
@@ -182,8 +200,10 @@ mod tests {
         assert!(!t.overdue(&m, 9 * S));
         m.end(10 * S);
         assert!(!t.overdue(&m, 24 * S));
+        assert_eq!(t.rested_ms(), 0, "it is not over");
         t.go_on(&m, 24 * S);
         t.go_on(&m, 24 * S);
+        assert_eq!(t.rested_ms(), 20_000, "by the clock");
         // One second is left.
         assert!(!t.overdue(&m, 25 * S));
         assert!(t.overdue(&m, 25 * S + 1));

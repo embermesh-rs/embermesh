@@ -240,11 +240,22 @@ pub fn forget() {
 /// An app runs, or what it has changed last is not on the card yet.
 static UNSAVED: AtomicBool = AtomicBool::new(false);
 
+/// The node is about to restart or to switch off. Never cleared: there is no way back from that.
+static HALTING: AtomicBool = AtomicBool::new(false);
+
 /// The node is about to restart or to switch off: the app that runs does nothing more, and the UI task closes
-/// it and has its last changes saved. Call it on the mesh loop's task.
+/// it and has its last changes saved. No app opens any more. Call it on the mesh loop's task.
 pub fn halt() {
+    // First: an app that opens gets a new stop flag, and would not hear of the stop.
+    HALTING.store(true, Ordering::Release);
+    app_card::halt();
     apps::stop();
     nudge();
+}
+
+/// Whether [`halt`] was called: no app may start.
+pub(super) fn is_halting() -> bool {
+    HALTING.load(Ordering::Acquire)
 }
 
 /// Whether no app runs any more, and what the last one has changed is on the card or cannot get there.
@@ -487,6 +498,11 @@ impl CardApps {
     /// [`CardApps::not_begun`].
     pub(super) fn take_start(&mut self) -> Option<StartApp> {
         let app = self.start.take()?;
+        if is_halting() {
+            info!("apps: no app opens any more before the restart");
+            self.not_begun();
+            return None;
+        }
         let allowed = with_approvals(|a| a.check(&app.package) == Check::Allowed(app.perms));
         if allowed != Some(true) {
             info!("apps: the app that was to open is not allowed any more");

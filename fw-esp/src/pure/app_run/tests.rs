@@ -464,6 +464,51 @@ fn the_card_comes_back_while_the_app_ends() {
 }
 
 #[test]
+fn a_halt_while_the_data_is_loaded_again_loses_nothing() {
+    // The load waits, or runs already.
+    for runs in [false, true] {
+        let mut b = Bench::new();
+        b.set(b"one");
+        b.eject();
+        b.turn(0);
+        b.card.jobs.opened(CARD);
+        b.turn(0);
+        let running = runs.then(|| b.card.jobs.next(true).expect("the load"));
+        b.card.jobs.halt();
+        b.end();
+        b.turn(0);
+        assert!(b.run.is_some() && b.saves.is_empty());
+        if running.is_some() {
+            assert!(b.card.jobs.halt_goes_on());
+            let store = b.card.jobs.store().unwrap().0;
+            b.card
+                .jobs
+                .finish(Ok(Answer::Loaded(Loaded::Nothing, store)));
+        }
+        b.settle();
+        assert!(b.run.is_none(), "it is over");
+        assert_eq!((b.saves.len(), b.told), (1, false));
+        // Without the halt's leave nothing else starts.
+        assert_eq!(b.card.ask(Request::Load(id())), Err(CardErr::Busy));
+    }
+}
+
+#[test]
+fn a_store_that_opens_during_a_halt_still_gets_the_last_changes() {
+    let mut b = Bench::new();
+    b.set(b"one");
+    b.eject();
+    b.turn(0);
+    b.card.jobs.halt();
+    b.card.jobs.opened(CARD);
+    b.turn(0);
+    b.end();
+    b.settle();
+    assert!(b.run.is_none());
+    assert_eq!(b.saves.len(), 1);
+}
+
+#[test]
 fn without_a_card_the_end_waits_for_nothing() {
     let mut b = Bench::new();
     b.set(b"one");
@@ -717,6 +762,55 @@ fn an_app_that_asks_too_fast_waits_in_its_call() {
         }
     }
     assert!((3..=6).contains(&waits), "{waits}");
+}
+
+#[test]
+fn waiting_for_a_file_in_the_background_is_a_rest() {
+    let mut b = left();
+    let mut waits = 0;
+    for _ in 0..10 {
+        b.run().called();
+        assert!(!b.run().rests(), "it has just asked");
+        while b.serve(call::ASSETS_READ, &asset()).is_none() {
+            if b.run().rests() {
+                waits += 1;
+                let now = b.now;
+                b.now = b.run().next_due(now).unwrap();
+                assert!(b.run().rests(), "until it is served");
+            } else {
+                b.settle();
+            }
+        }
+        assert!(!b.run().rests());
+    }
+    assert!(waits > 5, "{waits}");
+    // In front, and with any other call, the wait is the app's own time.
+    let mut b = Bench::new();
+    let mut waits = 0;
+    for _ in 0..10 {
+        b.run().called();
+        while b.serve(call::ASSETS_READ, &asset()).is_none() {
+            assert!(!b.run().rests());
+            if b.run().open == Open::Asset {
+                b.settle();
+            } else {
+                waits += 1;
+                let now = b.now;
+                b.now = b.run().next_due(now).unwrap();
+            }
+        }
+    }
+    assert!(waits > 5, "{waits}");
+    let mut b = left();
+    let page = request(&[]);
+    for _ in 0..6 {
+        b.run().called();
+        while b.serve(call::UI_PAGE, &page).is_none() {
+            assert!(!b.run().rests());
+            let now = b.now;
+            b.now = b.run().next_due(now).unwrap();
+        }
+    }
 }
 
 #[test]

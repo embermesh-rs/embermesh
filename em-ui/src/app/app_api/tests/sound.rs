@@ -29,7 +29,7 @@ fn play(b: &mut Bench, request: &[u8]) -> Status {
                 assert_eq!(b.reply[..a.len], reply[..]);
                 return a.status;
             }
-            Served::Again { at_ms } => {
+            Served::Again { at_ms, .. } => {
                 assert!(at_ms > b.now && at_ms - b.now <= PLAY_COST_MS);
                 b.now = at_ms;
             }
@@ -203,11 +203,12 @@ fn an_app_that_plays_all_the_time_waits() {
                     assert_eq!(a.status, status);
                     served += 1;
                 }
-                Served::Again { at_ms } => {
+                Served::Again { at_ms, .. } => {
                     assert!(at_ms > b.now && at_ms - b.now <= PLAY_COST_MS);
                     // What waits has not got to the driver.
                     let _ = b.api.take_sound();
-                    assert_eq!(b.raw(call::SOUND_PLAY, &request), Served::Again { at_ms });
+                    let again = Served::Again { at_ms, rest: false };
+                    assert_eq!(b.raw(call::SOUND_PLAY, &request), again);
                     assert_eq!(b.api.take_sound(), None);
                     // A stop never waits, and costs nothing.
                     assert_eq!(b.call(call::SOUND_STOP, &[]), ok(Value::Bool(true)));
