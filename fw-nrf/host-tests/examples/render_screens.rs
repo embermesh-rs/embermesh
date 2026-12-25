@@ -86,6 +86,7 @@ fn page_name(p: Page) -> &'static str {
         Page::Gps => "gps",
         Page::Buzzer => "buzzer",
         Page::Leds => "leds",
+        Page::MsgWake => "msg-wake",
         Page::Sensors => "sensors",
         Page::Offgrid => "offgrid",
         Page::Dfu => "dfu",
@@ -129,6 +130,7 @@ fn companion_live() -> Live {
         pairing_pin: None,
         buzzer_on: true,
         leds_off: false,
+        msg_wake_off: false,
         advert_sent: None,
         msg_light: None,
         confirm: Confirm::None,
@@ -266,6 +268,10 @@ fn screens() -> Vec<(String, Screen)> {
     });
     state("buzzer-silent", Page::Buzzer, &|l| l.buzzer_on = false);
     state("leds-off", Page::Leds, &|l| l.leds_off = true);
+    // The e-paper has no Msg wake page.
+    if !EPD {
+        state("msg-wake-off", Page::MsgWake, &|l| l.msg_wake_off = true);
+    }
     state("radio-tx-off", Page::Radio, &|l| l.tx_off = true);
     state("radio-errors", Page::Radio, &|l| l.rx_err = 14);
     state("traffic-errors", Page::Traffic, &|l| l.rx_err = 14);

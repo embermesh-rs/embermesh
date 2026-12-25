@@ -906,9 +906,10 @@ from it:
   saved brightness back. There is no mute tile (the node has no such setting) and no WiFi tile.
 - The display prefs `scr_off` (screen timeout, 5-300 s, 60 s when unset), `bright` (10-100 %,
   full when unset) and `wake` (wake the screen on a message while no app is connected) are
-  ZephCore's keys; the T-Deck edits and uses them. The backlight has 16 steps, so the brightness
-  goes in steps of about 6 %, and the lowest setting is still lit. `msg_lt` (the message light)
-  is not offered: the T-Deck has no LED.
+  ZephCore's keys; the T-Deck edits and uses them. The Heltec T1 and T096 use `wake` too (below),
+  also while an app is connected. The backlight has 16 steps, so the brightness goes in steps of
+  about 6 %, and the lowest setting is still lit. `msg_lt` (the message light) is not offered: the
+  T-Deck has no LED.
 - **A channel that changes under an open chat.** When the phone app puts another channel in the slot
   of the open chat (or gives the channel another name or secret), the screen closes the chat, drops
   the unsent text and says "Channel changed". A text that still waited to go out fails instead. The
@@ -1731,9 +1732,12 @@ differences:
   - **TCXO 3.0 V**, as in MeshCore and LilyGo's examples; Meshtastic uses 1.8 V.
   - **I2C** is not used.
 - **Heltec T1**: wake from power-off with the bottom button (ZephCore's top button is read by the
-  bootloader as "enter DFU"). The UI has 13 pages (no WiFi page), shows the BLE PIN full-screen
-  only while pairing, wakes the screen on a new message, shows UTC, and has no vibrate mode. A first long press on the Advert page sends zero-hop, and a second
-  within 3 s also floods.
+  bootloader as "enter DFU"). The companion UI has 14 pages (no WiFi page; one more, Msg wake),
+  shows the BLE PIN full-screen only while pairing, wakes the screen on a new message, shows UTC,
+  and has no vibrate mode. The Msg wake page or `set screen.wake off` stops a message from turning
+  the screen on (the stored `zc.wake` pref, on by default; the same on the T096). A screen that is
+  already lit stays lit for a message, and the buzzer and the LED act as before. A first long press
+  on the Advert page sends zero-hop, and a second within 3 s also floods.
 - **LilyGo T-Echo**: the e-paper redraws only for a reason, never on a timer: an incoming message,
   a button press, a page change, a GPS fix, a BLE pairing PIN, or a battery change of 10
   percentage points or more since the last redraw. The clock and uptime show the time of the last

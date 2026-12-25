@@ -2943,6 +2943,55 @@ fn battery_alert_scales_with_the_cells_in_series() {
 }
 
 #[test]
+fn screen_wake_get_and_set() {
+    let mut m = Mock::companion();
+    m.caps.screen_wake = true;
+    m.prefs.wake_on_msg = 1;
+    eq(&mut m, "get screen.wake", "screen.wake: on");
+    for (arg, want, value) in [
+        ("off", "OK - screen.wake off", 0),
+        ("on", "OK - screen.wake on", 1),
+        ("0", "OK - screen.wake off", 0),
+        ("1", "OK - screen.wake on", 1),
+    ] {
+        let (r, fx) = run(&mut m, &std::format!("set screen.wake {arg}"), 0);
+        assert_eq!(r, want);
+        assert!(saved(&fx));
+        assert_eq!(m.prefs.wake_on_msg, value);
+    }
+    eq(&mut m, "set screen.wake off", "OK - screen.wake off");
+    eq(&mut m, "get screen.wake", "screen.wake: off");
+    for bad in ["maybe", "2", "onx"] {
+        let (r, fx) = run(&mut m, &std::format!("set screen.wake {bad}"), 0);
+        assert_eq!(r, "ERROR: use on|off|1|0");
+        assert!(!saved(&fx));
+        assert_eq!(m.prefs.wake_on_msg, 0, "a bad value changes nothing");
+    }
+    eq(
+        &mut m,
+        "help",
+        "Companion extras (get|set):\r\n autoshutdown <mV>, 0 = off\r\n v.contact on|off\r\n v.batteryalert <mV>|0|default\r\n screen.wake on|off",
+    );
+}
+
+#[test]
+fn screen_wake_is_local_and_needs_the_capability() {
+    let mut m = Mock::companion();
+    m.caps.screen_wake = true;
+    m.prefs.wake_on_msg = 1;
+    eq_remote(&mut m, "get screen.wake", "Unknown command");
+    eq_remote(&mut m, "set screen.wake off", "Unknown command");
+    assert_eq!(m.prefs.wake_on_msg, 1);
+
+    m.caps.screen_wake = false;
+    eq(&mut m, "get screen.wake", "??: screen.wake");
+    let (r, fx) = run(&mut m, "set screen.wake off", 0);
+    assert!(r.starts_with("unknown config: "), "{r}");
+    assert!(!saved(&fx));
+    assert_eq!(m.prefs.wake_on_msg, 1);
+}
+
+#[test]
 fn companion_local() {
     let mut m = Mock::companion();
     m.caps.companion_wifi = true;

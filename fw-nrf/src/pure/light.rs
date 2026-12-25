@@ -3,7 +3,8 @@
 //! On a TFT the light is the screen: anything that wakes the UI (boot, a button, a message)
 //! lights it, and it goes dark a timeout after the last activity. A bistable (e-paper) board
 //! keeps its picture, so its light is manual: only the touch pad (the "light key") turns it on, an
-//! incoming message lights it only if the user enabled "light on message", and boot never does. In
+//! incoming message lights it only if the user enabled "light on message", and boot never does. On
+//! a TFT the user can stop messages from lighting it (`screen.wake`, "Msg wake"). In
 //! both modes the light, once on, stays on for the timeout after any activity.
 //!
 //! Times are milliseconds on a wrapping `u32` clock.
@@ -16,7 +17,10 @@ pub enum Cause {
     /// The light key: the touch pad on the T-Echo.
     Key,
     /// An incoming message.
-    Message,
+    Message {
+        /// The user's `wake_on_msg`. A manual light ignores it (it has "light on message").
+        wake: bool,
+    },
 }
 
 /// The light: on or off, and when it goes off.
@@ -62,7 +66,13 @@ impl Light {
         match cause {
             Cause::Key => true,
             Cause::Button => !self.manual,
-            Cause::Message => !self.manual || self.msg_light,
+            Cause::Message { wake } => {
+                if self.manual {
+                    self.msg_light
+                } else {
+                    wake
+                }
+            }
         }
     }
 
@@ -109,6 +119,8 @@ mod tests {
     use super::*;
 
     const T: u32 = 10_000;
+    const MSG: Cause = Cause::Message { wake: true };
+    const QUIET_MSG: Cause = Cause::Message { wake: false };
 
     #[test]
     fn a_tft_light_follows_every_wake() {
@@ -117,11 +129,37 @@ mod tests {
         assert!(!l.tick(12_999));
         assert!(l.tick(13_000));
         assert!(!l.lit());
-        for cause in [Cause::Button, Cause::Key, Cause::Message] {
+        for cause in [Cause::Button, Cause::Key, MSG] {
             let mut l = Light::boot(false, false, 0, 0);
             l.tick(0);
             assert!(l.event(cause, 20_000, T), "{cause:?}");
             assert!(l.lit());
+        }
+    }
+
+    #[test]
+    fn with_wake_off_a_message_does_not_light_a_dark_tft() {
+        let mut l = Light::boot(false, false, 0, 0);
+        l.tick(0);
+        assert!(!l.event(QUIET_MSG, 1_000, T));
+        assert!(!l.lit());
+        assert!(l.event(Cause::Button, 2_000, T), "a button still lights it");
+    }
+
+    #[test]
+    fn with_wake_off_a_message_still_keeps_a_lit_tft_on() {
+        let mut l = Light::boot(false, false, 0, T);
+        assert!(!l.event(QUIET_MSG, 5_000, T), "already lit");
+        assert!(!l.tick(T), "extended");
+        assert!(l.tick(5_000 + T));
+    }
+
+    #[test]
+    fn a_manual_light_ignores_the_wake_setting() {
+        for wake in [false, true] {
+            let cause = Cause::Message { wake };
+            assert!(!Light::boot(true, false, 0, 0).lights(cause), "{wake}");
+            assert!(Light::boot(true, true, 0, 0).lights(cause), "{wake}");
         }
     }
 
@@ -136,7 +174,7 @@ mod tests {
     fn a_manual_light_only_comes_on_from_the_key() {
         let mut l = Light::boot(true, false, 0, 0);
         assert!(!l.event(Cause::Button, 1_000, T));
-        assert!(!l.event(Cause::Message, 2_000, T));
+        assert!(!l.event(MSG, 2_000, T));
         assert!(!l.lit());
         assert!(l.event(Cause::Key, 3_000, T));
         assert!(l.lit());
@@ -145,13 +183,13 @@ mod tests {
     #[test]
     fn a_message_lights_a_manual_light_only_when_enabled() {
         let mut l = Light::boot(true, false, 0, 0);
-        assert!(!l.event(Cause::Message, 0, T));
+        assert!(!l.event(MSG, 0, T));
         assert!(l.toggle_msg_light());
-        assert!(l.event(Cause::Message, 1, T));
+        assert!(l.event(MSG, 1, T));
         assert!(l.lit());
         l.tick(1 + T);
         assert!(!l.toggle_msg_light());
-        assert!(!l.event(Cause::Message, 20_000, T));
+        assert!(!l.event(MSG, 20_000, T));
         assert!(!l.lit());
     }
 

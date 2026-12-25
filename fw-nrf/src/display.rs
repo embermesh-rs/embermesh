@@ -3,7 +3,7 @@
 //!
 //! It follows ZephCore's button UI (`helpers/ui-button/ui_task.c`): one tap on the user button is
 //! the next page, two the LED toggle, three the buzzer toggle, four the GPS toggle, five a flood
-//! advert, a one second hold the page's action (BLE, GPS, buzzer, LEDs, off-grid with a confirming
+//! advert, a one second hold the page's action (BLE, GPS, buzzer, LEDs, message wake, off-grid with a confirming
 //! second press, advert, DFU, power off); the second button is the previous page. On a board with
 //! one button (the T096) two taps are the previous page and three the LED toggle, as ZephCore's
 //! T096 (`pure::taps::tap_action`). A press while the screen is off only wakes it. The toggles that ZephCore persists (LEDs, buzzer, BLE, GPS,
@@ -31,7 +31,8 @@ use embermesh::role::MeshEvent;
 use embermesh::ui::{
     EV_ADVERT_FLOOD, EV_ADVERT_ZERO_HOP, EV_BLE_OFF, EV_BLE_ON, EV_BUZZER_OFF, EV_BUZZER_ON,
     EV_FIND_STOP, EV_GPS_OFF, EV_GPS_ON, EV_LEDS_OFF, EV_LEDS_ON, EV_MSG_LIGHT_OFF,
-    EV_MSG_LIGHT_ON, EV_OFFGRID_OFF, EV_OFFGRID_ON, MsgKind, UiSnap,
+    EV_MSG_LIGHT_ON, EV_MSG_WAKE_OFF, EV_MSG_WAKE_ON, EV_OFFGRID_OFF, EV_OFFGRID_ON, MsgKind,
+    UiSnap,
 };
 use heapless::{String, Vec};
 
@@ -216,6 +217,9 @@ pub struct PrefsView {
     pub tz_min: i16,
     /// `leds.hb` mode (decides whether a new message flashes the LED).
     pub leds_hb: u8,
+    /// A message leaves a dark TFT dark (`wake_on_msg` 0). Inverted, so that the default, shown
+    /// before the first publication, wakes.
+    pub msg_wake_off: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -740,6 +744,7 @@ impl Ui {
             pairing_pin: pairing.then_some(prefs.pin),
             buzzer_on: self.buzzer_on,
             leds_off: self.leds_off,
+            msg_wake_off: prefs.msg_wake_off,
             advert_sent: self.advert_sent.map(|(flood, _)| flood),
             msg_light: self.msg_light_notice.map(|(on, _)| on),
             confirm: if self.confirm.0 != Confirm::None {
@@ -1061,11 +1066,12 @@ pub async fn display_task(
             }
             Either5::Third(kind) => {
                 // An incoming message redraws a bistable panel; it lights the front light only
-                // where the light follows the UI or "light on message" is on.
+                // where the light follows the UI (unless "Msg wake" is off) or "light on
+                // message" is on.
                 forced = true;
                 crate::btrace!("UI notify {:?} on={}", kind, u8::from(u.light.lit()));
                 // A new message: buzz unless an app is there to receive it, and wake the screen
-                // (ZephCore only buzzes; the wake is this port's addition).
+                // if the user wants that (ZephCore only buzzes; the wake is this port's addition).
                 let connected = u.live(Instant::now()).link != Link::None;
                 // The LED flashes for a message with no app to take it, as ZephCore.
                 if msg_flash_allowed(shared().2.leds_hb, u.leds_off, connected) {
@@ -1078,7 +1084,10 @@ pub async fn display_task(
                     })
                     .await;
                 }
-                if u.light.event(Cause::Message, ms(), timeout_ms) {
+                let wake_on_msg = !shared().2.msg_wake_off;
+                if u.light
+                    .event(Cause::Message { wake: wake_on_msg }, ms(), timeout_ms)
+                {
                     wake(&mut lcd, &mut backlight, &spec).await;
                 }
             }
@@ -1271,6 +1280,7 @@ async fn act(g: Gesture, u: &mut Ui, pages: &[Page], scr: &mut Screen<'_>) {
             Some(Page::Gps) => toggle_gps(u).await,
             Some(Page::Buzzer) => toggle_buzzer(u).await,
             Some(Page::Leds) => toggle_leds(u).await,
+            Some(Page::MsgWake) => toggle_msg_wake(u, now),
             Some(Page::Offgrid) => offgrid_press(u, now),
             Some(Page::Dfu) => confirm(u, Confirm::Dfu, now, scr).await,
             Some(Page::Shutdown) => confirm(u, Confirm::Shutdown, now, scr).await,
@@ -1338,6 +1348,15 @@ async fn toggle_gps(u: &mut Ui) {
         .await;
     }
     request(if on { EV_GPS_ON } else { EV_GPS_OFF });
+}
+
+/// The Msg wake page's press: asks for the other state of the published one.
+fn toggle_msg_wake(u: &Ui, now: Instant) {
+    request(if u.live(now).msg_wake_off {
+        EV_MSG_WAKE_ON
+    } else {
+        EV_MSG_WAKE_OFF
+    });
 }
 
 /// The Offgrid page's press: the first arms the confirmation (only where it can do something), a
