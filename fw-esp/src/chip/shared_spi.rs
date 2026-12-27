@@ -13,7 +13,9 @@
 //! The transfer holds the SPI driver: nobody can use the bus, or switch its clock, before the strip
 //! has ended. So everybody who takes the lock first settles the bus: waits for the DMA, raises the
 //! display's chip select and gets the driver back. The display and the SD card do that as part of
-//! taking the lock ([`display_lock`], [`sd_lock`]), the radio with [`settle_radio`].
+//! taking the lock ([`display_lock`], [`sd_lock`]), the radio with [`settle_radio`]. The SD card's
+//! wait for a strip ends at its lock deadline: it then leaves the strip alone and fails with
+//! [`LinkError::Busy`].
 //!
 //! The radio has priority. It raises [`RADIO_WANTS_BUS`] before it waits for the lock, and the
 //! display and the SD card do not go on with the lock while the flag is up, also when it was raised
@@ -267,11 +269,25 @@ fn sending(bus: &Bus) -> bool {
 /// chip select, puts the driver back and keeps the buffer and the chip select for the display. Does
 /// nothing when no strip was sent. For the thread executor; the radio has [`settle_radio`].
 fn settle(bus: &mut Bus) {
+    settle_by(bus, None);
+}
+
+/// [`settle`] that gives up at `deadline`. Returns false then, with a strip still sending: it is
+/// left untouched in the bus for the next user. Once the strip has ended the deadline is not
+/// checked: it is taken apart and this returns true.
+///
+/// It bounds only the caller's wait. The display's next [`settle`] still waits for such a strip without
+/// a limit, so this does not cure a DMA that never ends.
+fn settle_by(bus: &mut Bus, deadline: Option<Instant>) -> bool {
     let waited = sending(bus);
     while sending(bus) {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return false;
+        }
         core::hint::spin_loop();
     }
     unpark(bus, waited);
+    true
 }
 
 /// [`settle`] for the radio's interrupt executor: sleeps until the strip should have ended, then in
@@ -688,7 +704,7 @@ impl SdSpeed {
 pub enum LinkError {
     /// The shared bus was never set up ([`init`] failed or did not run).
     NoBus,
-    /// The bus stayed taken for [`SD_LOCK_TIMEOUT_MS`].
+    /// The bus stayed taken, or a display strip was still being sent, for [`SD_LOCK_TIMEOUT_MS`].
     Busy,
     /// The SPI driver refused a transfer.
     Spi(esp_hal::spi::Error),
@@ -712,8 +728,9 @@ impl core::fmt::Display for LinkError {
 
 impl core::error::Error for LinkError {}
 
-/// How long [`SdSpi::session`] waits for the bus before it gives up. The radio and the display
-/// hold it for a few milliseconds at most, so this is only reached when something is stuck.
+/// How long [`SdSpi::session`] waits for the bus, also for a display strip to end, before it gives
+/// up. The radio and the display hold it for a few milliseconds at most, so this is only reached
+/// when something is stuck.
 pub const SD_LOCK_TIMEOUT_MS: u64 = 50;
 
 /// The SD card's chip select until [`SdSpi::take`] (driven high from the board's start).
@@ -727,7 +744,9 @@ pub fn provide_sd_cs(cs: Output<'static>) {
 }
 
 /// Takes the bus lock for the SD card, blocking: waits while the radio wants the bus, then spins
-/// on the lock and settles the bus. Called from the thread executor only, where the display never
+/// on the lock and settles the bus, all within [`SD_LOCK_TIMEOUT_MS`]: past it, also with a strip
+/// still sending, it releases the lock and returns [`LinkError::Busy`]. A strip that is still
+/// sending is not touched. Called from the thread executor only, where the display never
 /// holds the lock across a yield; the radio's executor preempts the spin.
 fn sd_lock() -> Result<MutexGuard<'static, CriticalSectionRawMutex, Option<Bus>>, LinkError> {
     let deadline = Instant::now() + Duration::from_millis(SD_LOCK_TIMEOUT_MS);
@@ -735,8 +754,11 @@ fn sd_lock() -> Result<MutexGuard<'static, CriticalSectionRawMutex, Option<Bus>>
         if !RADIO_WANTS_BUS.load(Ordering::Acquire)
             && let Ok(mut guard) = BUS.try_lock()
         {
-            if let Some(bus) = guard.as_mut() {
-                settle(bus);
+            if let Some(bus) = guard.as_mut()
+                && !settle_by(bus, Some(deadline))
+            {
+                // Strip still sending at the deadline: leave it for the next user.
+                return Err(LinkError::Busy);
             }
             // The radio may have raised the flag since the check, also while a strip ended: let it
             // go first.
