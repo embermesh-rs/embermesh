@@ -6,6 +6,7 @@
 //! | `/x/iGG` | the index of group `GG`: which slot of each section is current, its length and CRC-32 |
 //! | `/x/sGGNNa`, `/x/sGGNNb` | the two slots of section `NN` of group `GG` |
 //! | `/x/f-<name>` | a plain file |
+//! | `/x/off` | the owner switched the extension off (the role's file, not the extension's) |
 //!
 //! A commit writes each changed section of one group to its unused slot and then replaces the
 //! index of the group in one atomic write, so all its sections change together or none does. The
@@ -52,6 +53,8 @@ const READ_TRIES: u8 = 3;
 
 const DIR: &str = "/x";
 const GUARD: &str = "/x/guard";
+/// Its presence means off, whatever it holds.
+const OFF: &str = "/x/off";
 /// What `Storage::write_atomic` adds to the name of a file while it writes the new content. A
 /// power cut can leave such a file.
 const TEMP: &str = ".tmp";
@@ -394,6 +397,47 @@ impl<'a, S: Storage> ExtStore<'a, S> {
     pub async fn delete_guard(&mut self) -> Result<(), StoreError> {
         self.in_use()?;
         gone(self.st.remove(GUARD).await)
+    }
+
+    /// Whether the owner switched the extension off. Up to 3 tries; never writes.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`], if the volume does not say.
+    pub(crate) async fn read_off(&mut self) -> Result<bool, StoreError> {
+        self.in_use()?;
+        let mut last = StoreError::Io;
+        for _ in 0..READ_TRIES {
+            match self.st.len(OFF).await {
+                Ok(_) => return Ok(true),
+                Err(StoreError::NotFound) => return Ok(false),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Stores the owner's switch.
+    ///
+    /// The one write that may use the reserve: the owner must be able to switch off an extension
+    /// that filled the volume. The file is so short that it takes no block, except for `/x`
+    /// itself if that does not exist yet, and it stays while the extension writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`].
+    pub(crate) async fn write_off(&mut self, off: bool) -> Result<(), StoreError> {
+        self.in_use()?;
+        if !off {
+            return gone(self.st.remove(OFF).await);
+        }
+        match self.put(OFF, b"1").await {
+            Err(StoreError::NoSpace) => {
+                let _ = self.clean_up().await;
+                self.put(OFF, b"1").await
+            }
+            r => r,
+        }
     }
 
     /// Replaces the content of the sections of `group` in `dirty`, all or none; the others and

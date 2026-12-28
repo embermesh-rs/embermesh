@@ -63,19 +63,7 @@ pub(crate) fn command<A: UplinkHook, const N: usize>(
     if region_load_active {
         return None;
     }
-    let cmd = c_str(cmd);
-    if is_blank(cmd) {
-        return None;
-    }
-    let cmd = skip_space(cmd);
-    let (tag, line) = if cmd.len() > 4 && cmd[2] == b'|' {
-        cmd.split_at(3)
-    } else {
-        (&[][..], cmd)
-    };
-    let Ok(tag) = core::str::from_utf8(tag) else {
-        return None;
-    };
+    let (tag, line) = split_tag(cmd)?;
     let save = if from == Sender::Local && line == b"help brokers" && hook.help_line(0).is_some() {
         let mut i = 0;
         while let Some(l) = hook.help_line(i) {
@@ -97,6 +85,22 @@ pub(crate) fn command<A: UplinkHook, const N: usize>(
     // The reply can hold a network or user name: wiped as the role wipes its own.
     text.into_bytes().as_mut_slice().zeroize();
     Some(save_effects(save))
+}
+
+/// The request tag (`xy|`, empty if there is none) and the command of a line, without the leading
+/// spaces and what follows a NUL. `None` for a blank line, or a tag that is not text.
+pub(crate) fn split_tag(cmd: &[u8]) -> Option<(&str, &[u8])> {
+    let cmd = c_str(cmd);
+    if is_blank(cmd) {
+        return None;
+    }
+    let cmd = skip_space(cmd);
+    let (tag, line) = if cmd.len() > 4 && cmd[2] == b'|' {
+        cmd.split_at(3)
+    } else {
+        (&[][..], cmd)
+    };
+    Some((core::str::from_utf8(tag).ok()?, line))
 }
 
 /// Whether a CA paste takes the local console's lines: the console editor then lets ESC or
@@ -126,7 +130,7 @@ pub(crate) fn abort_paste<A: UplinkHook, const N: usize>(
 }
 
 /// Appends as much of `part` as fits in `reply`, cut at a character boundary.
-fn push_cut<const N: usize>(reply: &mut String<N>, part: &str) {
+pub(crate) fn push_cut<const N: usize>(reply: &mut String<N>, part: &str) {
     let mut n = part.len().min(N - reply.len());
     while !part.is_char_boundary(n) {
         n -= 1;

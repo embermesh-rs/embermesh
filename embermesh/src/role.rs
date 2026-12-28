@@ -100,6 +100,11 @@ pub trait Role {
     /// The role can run a find-me alert; the mesh task publishes it only when true.
     const HAS_FIND: bool = false;
 
+    /// Whether the role was built with an extension ([`crate::extension`]): the platform then
+    /// reports a failed [`SaveMask::EXT`]. The others keep the default, so their images do not
+    /// carry it.
+    const HAS_EXT: bool = false;
+
     /// Sync, never blocks. On any event, service everything due: link and console input,
     /// `mesh.poll`, `mesh.maintenance` when `ms_until_maintenance == Some(0)`, queued remote
     /// CLI, own timers. Spurious events are harmless. The returned [`Effects`] carries only
@@ -133,6 +138,11 @@ pub trait Role {
     fn ui_role(&mut self) -> Option<&mut dyn crate::ui_tap::UiRole> {
         None
     }
+
+    /// The platform halts now, for `halt`: called right before [`Persist::flush_pending`], so a
+    /// role that tells the kinds apart knows which it is, also when the platform decided on it.
+    /// The default ignores it.
+    fn note_halt(&mut self, _halt: Halt) {}
 
     /// When the find-me alert ends on the role's ms clock (bit 0 forced set); 0 = none.
     fn find_until_ms(&self) -> u32 {
@@ -231,6 +241,16 @@ pub trait RoleInfo {
 /// returning a large value.
 #[allow(async_fn_in_trait)] // Single-core executors; no `Send` bound wanted (see `Storage`).
 pub trait BootInPlace<S: Storage> {
+    /// The first thing that runs on the volume: the platform calls it once, after it opened the
+    /// storage and before it starts the radio and calls [`boot_in_place`](Self::boot_in_place). A
+    /// repeater with an extension gives it its early turn here
+    /// ([`RepeaterExt::early_boot`](crate::extension::RepeaterExt::early_boot)), unless the owner
+    /// switched it off. It never fails: what goes wrong must not stop the node from starting.
+    /// The other roles keep the default, which does nothing.
+    async fn early_boot(&mut self, storage: &mut S) {
+        let _ = storage;
+    }
+
     /// Fills a blank role in place. No local larger than 1 KB; tables are loaded directly into
     /// `self`. Same semantics and errors as the role's `boot()`.
     ///

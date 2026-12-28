@@ -285,6 +285,27 @@ impl FloodRetry {
         }
     }
 
+    /// Forgets the packets `pick` takes: they are not sent again. `withdraw` removes a queued
+    /// resend and returns whether it found it. One that is neither queued nor reported can be on
+    /// the air, if `sending`: its slot stays, so that the caller finds it again when it comes back
+    /// to the queue or was sent.
+    pub fn forget(
+        &mut self,
+        sending: bool,
+        pick: &dyn Fn(&Packet) -> bool,
+        withdraw: &mut dyn FnMut(&Packet) -> bool,
+    ) {
+        for s in &mut self.slots {
+            let handed_out = matches!(s.phase, Phase::Resending | Phase::Cancel | Phase::Linger);
+            if s.phase != Phase::Free
+                && pick(&s.pkt)
+                && (!handed_out || withdraw(&s.pkt) || !sending)
+            {
+                s.phase = Phase::Free;
+            }
+        }
+    }
+
     /// Checks handed-out resends that have gone unreported for [`RESEND_STALE_MS`]. If
     /// `queued` says the packet is still in the outbound queue, the check is pushed back;
     /// otherwise the resend was lost (dropped or freed elsewhere): `skipped` += 1 and the slot

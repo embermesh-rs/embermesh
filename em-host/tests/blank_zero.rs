@@ -6,16 +6,24 @@
 //! Run `cargo test -p em-host --test blank_zero -- --nocapture` to see the sizes.
 
 use em_app::bridge::{EspNowPort, Rs232Port};
-use embermesh::bridge::Bridge;
+use embermesh::bridge::{Bridge, NoBridge};
+use embermesh::extension::{
+    ExtCli, ExtEnv, ExtHost, ExtPoll, ExtStore, GroupRx, HaltCause, Outgoing, PrefsOverlay,
+    RepeaterExt, SendResult, Sender, heapless,
+};
 use embermesh::role::Driver;
 use embermesh::roles::companion::CompanionRole;
 use embermesh::roles::observer::ObserverRole;
 use embermesh::roles::repeater::RepeaterRole;
+use embermesh::storage::Storage;
 use embermesh::uplink::addon::{NoUplink, Profile, UplinkAddon};
 use embermesh::uplink::{
     BrokerCfg, LinkState, Reconnect, SlotState, TopicKind, UplinkCommon, UplinkNews, UplinkPort,
 };
 use meshcore::consts::MAX_TRANS_UNIT;
+use meshcore::identity::{GroupChannel, Identity};
+use meshcore::mesh::MAX_HASH_MATCHES;
+use meshcore::packet::Packet;
 use meshcore::radio::{Radio, RxMeta, TxOutcome, TxStartError};
 
 /// A zero-sized radio, as `PortRadio` is in the firmware.
@@ -175,6 +183,64 @@ fn repeater_with_bridge_blank_is_all_zero() {
             &bad[..bad.len().min(16)]
         );
     }
+}
+
+/// An extension without a state of its own: what is left is the role's state about it.
+struct ZstExt;
+
+impl RepeaterExt for ZstExt {
+    type Host = ExtHost;
+    async fn early_boot<S: Storage>(&mut self, _: &mut ExtStore<'_, S>) {}
+    async fn boot<S: Storage>(&mut self, _: &mut ExtStore<'_, S>, _: &mut ExtEnv<'_>) {}
+    fn channels(&mut self, _: u8, _: &mut heapless::Vec<GroupChannel, MAX_HASH_MATCHES>) {}
+    fn on_group_data(&mut self, _: &GroupRx<'_>, _: &[u8]) {}
+    fn on_node_heard(&mut self, _: &Identity, _: u32) {}
+    fn allow_forward(&self, _: &Packet) -> bool {
+        true
+    }
+    fn overlay(&self) -> &PrefsOverlay {
+        &PrefsOverlay::EMPTY
+    }
+    fn cli(
+        &mut self,
+        _: &[u8],
+        _: Sender,
+        _: &mut heapless::String<{ embermesh::cli::LOCAL_REPLY_MAX }>,
+    ) -> ExtCli {
+        ExtCli::NotMine
+    }
+    fn poll(&mut self, _: &mut ExtEnv<'_>) -> ExtPoll {
+        ExtPoll::default()
+    }
+    fn next_wake(&self, _: u32) -> Option<u32> {
+        None
+    }
+    fn next_send(&mut self) -> Option<Outgoing<'_>> {
+        None
+    }
+    fn on_sent(&mut self, _: SendResult) {}
+    async fn persist<S: Storage>(&mut self, _: &mut ExtStore<'_, S>) {}
+    async fn before_halt<S: Storage>(&mut self, _: &mut ExtStore<'_, S>, _: HaltCause) {}
+}
+
+static REPEATER_EXT: Holder<Driver<RepeaterRole<ZstRadio, NoUplink, NoBridge, ZstExt>>> =
+    Holder(Driver::new(RepeaterRole::with_extension(ZstRadio, ZstExt)));
+
+#[test]
+fn repeater_with_extension_blank_is_all_zero() {
+    println!(
+        "size_of RepeaterRole<ZstRadio, NoUplink, NoBridge, ZstExt> = {} bytes (+{} for the role's state)",
+        size_of::<RepeaterRole<ZstRadio, NoUplink, NoBridge, ZstExt>>(),
+        size_of::<RepeaterRole<ZstRadio, NoUplink, NoBridge, ZstExt>>()
+            - size_of::<RepeaterRole<ZstRadio>>()
+    );
+    let bad = nonzero_offsets(&REPEATER_EXT);
+    assert!(
+        bad.is_empty(),
+        "repeater-extension blank has {} non-zero bytes, first offsets {:?}",
+        bad.len(),
+        &bad[..bad.len().min(16)]
+    );
 }
 
 static OBSERVER: Holder<Driver<ObserverRole<ZstRadio, ZstPort>>> =
