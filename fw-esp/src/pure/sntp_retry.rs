@@ -1,8 +1,9 @@
 //! When the clock task asks the time server: at once for every new address lease, and after a
 //! failed attempt again, 30 s later and then doubling up to 10 minutes, until one attempt of the
 //! lease succeeds. While a broker slot still waits for a trusted clock (a token login refused
-//! for want of one), it keeps asking on the same schedule even after a success, so a reading
-//! the role did not trust is followed by another.
+//! for want of one), or the role for a reading that confirms the last one, it keeps asking on the
+//! same schedule even after a success, so a reading the role did not trust is followed by
+//! another.
 //!
 //! The clock task records the first attempt of each lease whatever its outcome (the connectors
 //! wait for that one only, so a failing server never holds the brokers back); the retries run
@@ -39,7 +40,7 @@ impl SntpRetry {
 
     /// Whether to ask the time server now (`now_ms`, monotonic), with `lease` the current
     /// address lease (0: none yet) and `clock_wanted` whether a broker slot waits for a trusted
-    /// clock.
+    /// clock or the role for a reading that confirms the last one.
     pub fn due(&self, lease: u32, now_ms: u64, clock_wanted: bool) -> bool {
         if lease == 0 {
             return false;

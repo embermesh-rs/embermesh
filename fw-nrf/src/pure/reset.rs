@@ -69,10 +69,15 @@ pub const NRF54L_LABELS: &[(&str, u32)] = &[
 ];
 
 /// The nRF54L15 classes for the unclean-boot run. Deliberate: pin reset, the CTRL-AP resets and
-/// `DIF` (a debugger's), the System OFF wake sources (`OFF`, `LPCOMP`, `GRTC`, `NFC`). Unclean:
-/// both watchdogs and `LOCKUP`. `SREQ` carries a panic marker, as on the nRF52 (our own reboots
+/// `DIF` (a debugger's), the System OFF wake sources (`OFF`, `LPCOMP`, `GRTC`, `NFC`), and
+/// `SECTAMPER`: the chip's voltage glitch detectors and the reset they trigger are on after every
+/// reset, until `embassy_nrf::init` switches the detectors off, so a supply dip early in a boot can
+/// show as a tamper reset instead of a brown-out (no bit). Unclean: both watchdogs and `LOCKUP`. `SREQ` carries a panic marker, as on the nRF52 (our own reboots
 /// clear the marker first, so a panic source seen after `SREQ` is a panic's), but over the plain
-/// Unclean boot marker it is deliberate: a probe's reset.
+/// Unclean boot marker it is deliberate: a probe's reset. No bit at all is a power-on or brown-out
+/// reset, or a glitch detector's: the only three that clear RESETREAS, and they clear
+/// `POWER.GPREGRET` with it (datasheet, "Reset behavior"), so [`PanicMark::carried_from`] has the
+/// same rule here as on the nRF52840.
 pub const NRF54L_CLASSES: ResetClasses = ResetClasses {
     deliberate: nrf54l::RESETPIN
         | nrf54l::CTRLAPSOFT
@@ -82,7 +87,8 @@ pub const NRF54L_CLASSES: ResetClasses = ResetClasses {
         | nrf54l::LPCOMP
         | nrf54l::DIF
         | nrf54l::GRTC
-        | nrf54l::NFC,
+        | nrf54l::NFC
+        | nrf54l::SECTAMPER,
     unclean: nrf54l::DOG0 | nrf54l::DOG1 | nrf54l::LOCKUP,
     deliberate_over_unclean: nrf54l::SREQ,
 };
@@ -136,7 +142,7 @@ pub fn reset_reason_text_por<const POR: bool>(
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
-    use super::super::panic_mark::PanicSource;
+    use super::super::panic_mark::{NRF52_CLASSES, PanicSource};
     use super::*;
 
     fn text52(reasons: u32, panic: Option<PanicMark>) -> String<REASON_LEN> {
@@ -239,8 +245,8 @@ mod tests {
     #[test]
     fn nrf54l_classes_follow_the_pac_layout() {
         let stale = Some(PanicMark::boot(0));
-        // Deliberate: pin, every debugger reset, every System OFF wake source.
-        for bit in [0, 3, 4, 5, 8, 9, 10, 11, 12] {
+        // Deliberate: pin, every debugger reset, every System OFF wake source, the tamper reset.
+        for bit in [0, 3, 4, 5, 8, 9, 10, 11, 12, 13] {
             assert_eq!(carried54(1 << bit, stale), 0, "bit {bit}");
         }
         // SREQ over the plain Unclean boot marker is a probe reset: deliberate.
@@ -294,6 +300,58 @@ mod tests {
             mark = Some(PanicMark::boot(carried));
         }
         assert!(carried >= 2);
+    }
+
+    #[test]
+    fn nrf54l_power_dips_never_open_the_fault_console() {
+        // The marker's RAM copy survives each dip. A brown-out sets no bit; one that the glitch
+        // detectors catch first is a tamper reset.
+        for reason in [0, nrf54l::SECTAMPER] {
+            let mut mark = None;
+            for dip in 1..=5 {
+                let carried = carried54(reason, mark);
+                assert_eq!(carried, 0, "reason {reason:#x}, dip {dip}");
+                mark = Some(PanicMark::boot(carried));
+            }
+            // Real failures after the dips still count to the threshold.
+            for wedge in [nrf54l::DOG0, nrf54l::DOG1, nrf54l::LOCKUP] {
+                let first = carried54(wedge, mark);
+                let second = carried54(wedge, Some(PanicMark::boot(first)));
+                assert_eq!((first, second), (1, 2), "wedge {wedge:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_no_reason_only_a_marker_in_the_register_counts_on_both_chips() {
+        for (chip, classes) in [("nRF52840", NRF52_CLASSES), ("nRF54L15", NRF54L_CLASSES)] {
+            let carried = |register, ram| PanicMark::carried_from(classes, 0, register, ram);
+            assert_eq!(carried(None, None), 0, "{chip}: a first boot");
+            for source in [
+                PanicSource::Fault,
+                PanicSource::MpslAssert,
+                PanicSource::SdcFault,
+                PanicSource::Rng,
+                PanicSource::BondErase,
+                PanicSource::Other,
+                PanicSource::Unclean,
+            ] {
+                for consecutive in 1..=3 {
+                    let mark = Some(PanicMark {
+                        source,
+                        consecutive,
+                    });
+                    // A power loss clears the register, so something else cleared RESETREAS.
+                    assert_eq!(carried(mark, mark), consecutive, "{chip}: {mark:?}");
+                    assert_eq!(carried(mark, None), consecutive, "{chip}: {mark:?}");
+                    // Only the RAM kept it: a short dip.
+                    assert_eq!(carried(None, mark), 0, "{chip}: {mark:?}");
+                }
+            }
+            // The two differ: the register's is the one that counts.
+            let (one, two) = (Some(PanicMark::boot(0)), Some(PanicMark::boot(1)));
+            assert_eq!(carried(one, two), 1, "{chip}");
+        }
     }
 
     #[test]

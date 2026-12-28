@@ -3,8 +3,8 @@
 //! Layout and wording follow ZephCore's mono UI (`helpers/ui-button/ui_pages.c`): a top bar (node
 //! name left, clock and battery percent right), a row of page dots, a separator line, then the
 //! page's rows centred in what is left. Companion pages: Messages, Recent, Radio, Traffic,
-//! Bluetooth, Advert, GPS, Buzzer, LEDs, Sensors, Offgrid, DFU, Shutdown (ZephCore's list without
-//! the WiFi page); every other role: Status, Radio, Shutdown.
+//! Bluetooth, Advert, GPS, Buzzer, LEDs, Msg wake, Sensors, Offgrid, DFU, Shutdown
+//! (ZephCore's list without the WiFi page, with Msg wake added); every other role: Status, Radio, Shutdown.
 
 use core::fmt::Write as _;
 
@@ -52,6 +52,8 @@ pub enum Page {
     Buzzer,
     /// LEDs on or off.
     Leds,
+    /// Whether a message turns the screen on; on e-paper also whether it redraws.
+    MsgWake,
     /// Environment sensors (none yet) and the battery.
     Sensors,
     /// Off-grid mode (client repeat), with a confirming second press.
@@ -64,7 +66,7 @@ pub enum Page {
     Status,
 }
 
-const COMPANION: [Page; 13] = [
+const COMPANION: &[Page] = &[
     Page::Messages,
     Page::Recent,
     Page::Radio,
@@ -74,12 +76,13 @@ const COMPANION: [Page; 13] = [
     Page::Gps,
     Page::Buzzer,
     Page::Leds,
+    Page::MsgWake,
     Page::Sensors,
     Page::Offgrid,
     Page::Dfu,
     Page::Shutdown,
 ];
-const COMPANION_QUIET: [Page; 12] = [
+const COMPANION_QUIET: &[Page] = &[
     Page::Messages,
     Page::Recent,
     Page::Radio,
@@ -88,6 +91,7 @@ const COMPANION_QUIET: [Page; 12] = [
     Page::Advert,
     Page::Gps,
     Page::Leds,
+    Page::MsgWake,
     Page::Sensors,
     Page::Offgrid,
     Page::Dfu,
@@ -99,8 +103,8 @@ const SERVER: [Page; 3] = [Page::Status, Page::Radio, Page::Shutdown];
 /// without a buzzer (`buzzer` false) has no Buzzer page.
 pub fn pages(companion: bool, buzzer: bool) -> &'static [Page] {
     match (companion, buzzer) {
-        (true, true) => &COMPANION,
-        (true, false) => &COMPANION_QUIET,
+        (true, true) => COMPANION,
+        (true, false) => COMPANION_QUIET,
         (false, _) => &SERVER,
     }
 }
@@ -281,6 +285,8 @@ pub struct Live {
     pub buzzer_on: bool,
     /// The LEDs are disabled.
     pub leds_off: bool,
+    /// A message does not turn the screen on.
+    pub msg_wake_off: bool,
     /// An advert was just sent (`true` = flood), shown for two seconds.
     pub advert_sent: Option<bool>,
     /// "Light on message" was just switched (the new state), shown briefly.
@@ -639,6 +645,21 @@ pub fn render(fb: &mut FrameBuf, info: &Info, live: &Live, pages: &[Page], idx: 
                 1,
                 2,
                 if live.leds_off {
+                    "Press to Enable"
+                } else {
+                    "Press to Disable"
+                },
+            );
+        }
+        Page::MsgWake => {
+            let off = live.msg_wake_off;
+            let _ = write!(s, "Msg wake: {}", if off { "off" } else { "on" });
+            rowc(fb, 0, 2, &s, if off { DIM } else { OK });
+            row(
+                fb,
+                1,
+                2,
+                if off {
                     "Press to Enable"
                 } else {
                     "Press to Disable"
@@ -1060,14 +1081,15 @@ mod tests {
         assert_eq!(next(9, 10), 0);
         assert_eq!(prev(0, 10), 9);
         assert_eq!((next(0, 0), prev(0, 0)), (0, 0));
-        assert_eq!(pages(true, true).len(), 13);
-        assert_eq!(next(12, 13), 0);
+        let n = 14;
+        assert_eq!(pages(true, true).len(), n);
+        assert_eq!(next(n - 1, n), 0);
         assert_eq!(
             pages(false, true),
             &[Page::Status, Page::Radio, Page::Shutdown]
         );
         // No buzzer: the same list without the Buzzer page, for any role.
-        assert_eq!(pages(true, false).len(), 12);
+        assert_eq!(pages(true, false).len(), n - 1);
         assert!(!pages(true, false).contains(&Page::Buzzer));
         assert!(pages(true, true).contains(&Page::Buzzer));
         assert_eq!(pages(false, false), pages(false, true));
@@ -1452,7 +1474,7 @@ mod tests {
             battery_mv: 0,
             ..live()
         };
-        for idx in 0..13 {
+        for idx in 0..pages(true, true).len() {
             let mut fb = FrameBuf::new();
             render(&mut fb, &i, &l, pages(true, true), idx);
             render(&mut fb, &i, &l, pages(false, true), idx);
@@ -1993,11 +2015,30 @@ mod tests {
         let at = |x: Page| p.iter().position(|&q| q == x).unwrap();
         assert_eq!(at(Page::Traffic), at(Page::Radio) + 1);
         assert_eq!(at(Page::Bluetooth), at(Page::Traffic) + 1);
-        assert_eq!(at(Page::Sensors), at(Page::Leds) + 1);
+        // Msg wake, this port's page, follows the LEDs.
+        assert_eq!(at(Page::Sensors), at(Page::Leds) + 2);
         assert_eq!(at(Page::Offgrid), at(Page::Sensors) + 1);
         assert_eq!(at(Page::Dfu), at(Page::Offgrid) + 1);
         // Servers keep their three pages.
         assert!(!pages(false, true).contains(&Page::Offgrid));
+    }
+
+    #[test]
+    fn msg_wake_page_is_on_companions_only_and_shows_both_states() {
+        for buzzer in [false, true] {
+            let p = pages(true, buzzer);
+            let at = |x: Page| p.iter().position(|&q| q == x).unwrap();
+            assert_eq!(at(Page::MsgWake), at(Page::Leds) + 1);
+        }
+        assert!(!pages(false, true).contains(&Page::MsgWake));
+        let on = live();
+        let off = Live {
+            msg_wake_off: true,
+            ..live()
+        };
+        assert!(draw(&on, Page::MsgWake) != draw(&off, Page::MsgWake));
+        // The longest row fits the screen, at double size on the e-paper.
+        assert!("Press to Disable".len() * CELL_W * if EPD { 2 } else { 1 } <= WIDTH);
     }
 
     // Colour: the attribute tiles exist on the TFT build only.
@@ -2084,8 +2125,8 @@ mod tests {
         #[test]
         fn dots_and_separator_use_the_theme() {
             let fb = draw(&live(), Page::Messages);
-            // Dot spacing 10, 13 pages: the first page'"'"'s block is centred at 160/2 - 60.
-            let first = (WIDTH - 12 * 10) / 2;
+            // Dot spacing 10, 14 pages: the first page'"'"'s block is centred at 160/2 - 65.
+            let first = (WIDTH - 13 * 10) / 2;
             assert_eq!(colours(&fb, DOTS_Y, DOTS_Y + 3, first - 1, first + 2), [OK]);
             assert_eq!(
                 colours(&fb, DOTS_Y, DOTS_Y + 3, first + 8, first + 12),

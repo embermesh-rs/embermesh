@@ -42,7 +42,7 @@ mod tests;
 use core::cell::RefCell;
 
 use heapless::String;
-use meshcore::dispatcher::Wake;
+use meshcore::dispatcher::{ERR_EVENT_STARTRX_TIMEOUT, Wake};
 use meshcore::identity::Identity;
 use meshcore::mesh::Mesh;
 use meshcore::radio::Radio;
@@ -627,6 +627,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
                 s,
                 now,
                 sys,
+                &mut h.uplink,
                 &mut h.anchor,
                 &mut h.sign_anchor,
                 &mut h.timesync,
@@ -648,6 +649,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
     /// After the dispatch: relaxes CAD once TX starvation was reported, and saves the prefs when
     /// the radio's CAD offset or base changed (`onCadOffsetChanged`).
     fn cad_step(&mut self, sys: &mut Sys<'_>) {
+        if self.cad.radio_restarted(&*sys.radio) {
+            self.mesh.add_err_flags(ERR_EVENT_STARTRX_TIMEOUT);
+        }
         let relax = self.zc.take_cad_relax();
         let h = self.zc.inner_mut();
         if self.cad.step(relax, &mut h.prefs, &mut *sys.radio) {
@@ -1231,7 +1235,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> Role for RepeaterRo
     /// The admin floor follows `target`, the true time; what the uplink signs follows `shown`.
     fn trust_clock_slewing(&mut self, shown: u32, target: u32, now_ms: u32) {
         let h = self.zc.inner_mut();
-        h.anchor.set(target, now_ms);
+        h.anchor.set_restored(target, now_ms);
         // The uplink signs with it only up to two years after the build.
         if below_sign_ceiling(shown, h.timesync.build_epoch()) {
             h.sign_anchor.set(shown, now_ms);

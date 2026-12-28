@@ -11,7 +11,9 @@
 //! non-nRF52840 board is `E_LAYOUT`.
 //!
 //! Versions are `gdfu-Y.M.K[-rcN][-emN]`: ordered by `Y.M.K`, then release candidate (a release
-//! is above its candidates), then the EmberMesh build number (none is 0).
+//! is above its candidates), then the EmberMesh build number (none is 0). An installed
+//! development build may carry more (`-<sha>`, `-dirty`, `+<text>`), which the order ignores; a
+//! pin, and the bootloader read back after the install, may not.
 //!
 //! Unlike [`crate::otafix`], a drive with no `SoftDevice:` line is refused: the updaters are
 //! `_nosd` (bootloader only), and nothing else shows that the board would boot.
@@ -77,8 +79,13 @@ fn tagged(part: &str, tag: &str) -> Option<Option<u32>> {
 }
 
 /// Reads a `gdfu-` token. Also returns whether anything followed the known parts (the `-<sha>`
-/// and `-dirty` of a development build), which the order ignores.
+/// and `-dirty` of a development build, or the `+<text>` of a local one), which the order ignores.
 fn parse_token(token: &str) -> Option<(Version, bool)> {
+    let (token, build) = match token.split_once('+') {
+        Some((_, "")) => return None,
+        Some((token, _)) => (token, true),
+        None => (token, false),
+    };
     let mut parts = token.strip_prefix(PREFIX)?.split('-');
     let core = parts.next()?;
     let (y, core) = number(core)?;
@@ -101,7 +108,7 @@ fn parse_token(token: &str) -> Option<(Version, bool)> {
         v.em = n?;
         next = parts.next();
     }
-    Some((v, next.is_some()))
+    Some((v, build || next.is_some()))
 }
 
 /// Checks the pin: sizes bounded, the name, an exact version and no empty Board-ID.
@@ -254,6 +261,7 @@ pub fn gdfu_after_check(info: &BootInfo, pinned: &Pinned) -> Result<()> {
     }
     if version_token(&info.version)
         .and_then(parse_token)
+        .filter(|&(_, extra)| !extra)
         .map(|(v, _)| v)
         != Some(want)
     {
@@ -376,6 +384,8 @@ mod tests {
             "gdfu-2026.11.9",
             "gdfu-2025.99.99",
             "gdfu-2026.12.3-4-gabc-dirty",
+            "gdfu-2026.12.3+wdt.80070bf8",
+            "gdfu-2026.12.3-rc2+wdt-em9",
         ] {
             let plan = check(older, false).unwrap_or_else(|e| panic!("{older}: {e}"));
             assert!(!plan.switching && !plan.reinstall, "{older}");
@@ -384,6 +394,7 @@ mod tests {
             VER,
             "gdfu-2026.12.3-em1-dirty",
             "gdfu-2026.12.3-em1-3-gabc1234",
+            "gdfu-2026.12.3-em1+wdt.80070bf8",
         ] {
             assert_eq!(
                 kind(check(equal, false)),
@@ -397,6 +408,7 @@ mod tests {
             "gdfu-2026.12.4",
             "gdfu-2026.12.4-rc1",
             "gdfu-2027.1.0",
+            "gdfu-2026.12.4+wdt",
         ] {
             for reinstall in [false, true] {
                 assert_eq!(
@@ -417,6 +429,9 @@ mod tests {
             "gdfu-2026.12.3-rcx",
             "gdfu-2026.12.3-em",
             "gdfu-2026.12.3-em1a",
+            "gdfu-2026.12.3+",
+            "gdfu-2026.12+wdt",
+            "gdfu-+wdt",
             "gdfu-99999999999.1.1",
         ] {
             for reinstall in [false, true] {
@@ -527,7 +542,7 @@ mod tests {
         let e = &LOCK[0];
         let i = info("0.6.1", e.1, e.3);
         let good = pin(e);
-        let mutations: [&dyn Fn(&mut Pinned); 14] = [
+        let mutations: [&dyn Fn(&mut Pinned); 15] = [
             &|p| p.name = "OTAFIX".into(),
             &|p| p.name = String::new(),
             &|p| p.name = "x".repeat(4096),
@@ -535,6 +550,7 @@ mod tests {
             &|p| p.version = "2026.12.3".into(),
             &|p| p.version = "gdfu-2026.12".into(),
             &|p| p.version = "gdfu-2026.12.3-dirty".into(),
+            &|p| p.version = "gdfu-2026.12.3-em1+wdt".into(),
             &|p| p.version = "gdfu-2026.12.3-em1 x".into(),
             &|p| p.version = "v".repeat(4096),
             &|p| p.board_id = String::new(),
@@ -584,6 +600,8 @@ mod tests {
             ("gdfu-2026.12.3-rc1-em1", e.1),
             ("0.6.1", e.1),
             ("gdfu-garbage", e.1),
+            ("gdfu-2026.12.3-em1-dirty", e.1),
+            ("gdfu-2026.12.3-em1+x", e.1),
             (VER, "WisBlock-RAK4631-Board"),
         ] {
             let got = gdfu_after_check(&info(v, id, e.3), &p).unwrap_err();
@@ -597,7 +615,7 @@ mod tests {
     fn arbitrary_text_does_not_panic() {
         let p = pin(&LOCK[0]);
         let pieces = [
-            "gdfu-", "rc", "em", "-", ".", "9", " ", "é", "\0", "S140", "OTAFIX",
+            "gdfu-", "rc", "em", "-", "+", ".", "9", " ", "é", "\0", "S140", "OTAFIX",
         ];
         let mut texts: Vec<String> = Vec::new();
         for a in pieces {

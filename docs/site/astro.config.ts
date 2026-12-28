@@ -80,6 +80,7 @@ export default defineConfig({
           label: "Reference",
           items: [{ slug: "differences", label: "Differences from MeshCore" }],
         },
+        { label: "Releases", items: autogenerateIfPresent("releases") },
       ],
       plugins: [
         starlightLinksValidator({

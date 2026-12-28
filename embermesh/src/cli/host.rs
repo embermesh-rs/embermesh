@@ -103,9 +103,21 @@ pub struct CliCaps {
     pub display: bool,
     /// Repeater build (`ZEPHCORE_REPEATER`): `get buzzer` / `set buzzer` are compiled out.
     pub buzzer: bool,
+    /// An incoming message turns the screen on unless `wake_on_msg` is off, so the companion's
+    /// `screen.wake` exists.
+    pub screen_wake: bool,
 }
 
 impl CliCaps {
+    /// Cells in series of the board's battery pack, from its full voltage (about 4.2 V a cell); at
+    /// least 1.
+    pub const fn battery_cells(&self) -> u8 {
+        const CELL_FULL_MV: u16 = 4200;
+        // At most 16: the sum saturates at `u16::MAX`.
+        let n = self.battery_full_mv.saturating_add(CELL_FULL_MV / 2) / CELL_FULL_MV;
+        if n == 0 { 1 } else { n as u8 }
+    }
+
     /// A repeater on the XIAO nRF52840 build.
     pub fn repeater() -> Self {
         Self {
@@ -123,6 +135,7 @@ impl CliCaps {
             display_rotate: false,
             display: false,
             buzzer: false,
+            screen_wake: false,
         }
     }
 }
@@ -179,6 +192,8 @@ pub struct RadioActive {
     pub diag: (u32, u32),
     /// The RX duty-cycle state (EmberMesh-only `dc:` field).
     pub dc: DcState,
+    /// Restarts of a radio chip that did not work, since boot, and the reason for the last.
+    pub restarts: (u32, &'static str),
 }
 
 /// The RX duty-cycle state shown by `get radio.active`.
@@ -894,6 +909,13 @@ pub trait CliHost {
     ///
     /// [`WIFI_PWD_REFUSED`]: crate::cli::WIFI_PWD_REFUSED
     fn wifi_password_readable(&self) -> bool {
+        true
+    }
+    /// Whether `start dfu`, `poweroff` and `shutdown` may run. False for the app's CLI over TCP,
+    /// which has no authentication; the command then replies [`HALT_REFUSED_OVER_WIFI`].
+    ///
+    /// [`HALT_REFUSED_OVER_WIFI`]: crate::cli::HALT_REFUSED_OVER_WIFI
+    fn halt_allowed(&self) -> bool {
         true
     }
     /// Whether `erase` (factory reset) may run. False for the app's CLI over TCP, which has no

@@ -19,6 +19,8 @@ pub(crate) struct Port {
     pub(crate) lost: [u32; MAX_BROKERS],
     pub(crate) news: UplinkNews,
     pub(crate) heap: Option<HeapStats>,
+    /// What the role last asked for ([`UplinkPort::want_time`]).
+    pub(crate) time_wanted: bool,
 }
 
 impl core::fmt::Debug for Port {
@@ -61,6 +63,9 @@ impl UplinkPort for Port {
     }
     fn take_news(&mut self) -> UplinkNews {
         core::mem::take(&mut self.news)
+    }
+    fn want_time(&mut self, wanted: bool) {
+        self.time_wanted = wanted;
     }
     fn overruns(&self, slot: usize) -> u32 {
         self.lost.get(slot).copied().unwrap_or(0)

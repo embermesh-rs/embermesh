@@ -160,8 +160,10 @@ pub static SPEC: BoardSpec = BoardSpec {
     // for System OFF (the FEM and the panel draw nothing useful there) and holds the backlight
     // (P1.12, active low) off. CTX (P1.09) goes low too: the radio's sleep lowers it, but a radio
     // stopped mid-transmit must not leave it high into an unpowered FEM. The GNSS rail has its
-    // own path (`gps::shutdown`).
+    // own path (`gps::shutdown`). The white LED (P0.28, active high) goes off as well: the LED task
+    // cannot run once the executor halts, so a lit LED would stay lit.
     off_pins: &[
+        (0, 28, Level::Low),
         (1, 9, Level::Low),
         (0, 12, Level::Low),
         (0, 30, Level::Low),

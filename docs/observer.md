@@ -10,8 +10,9 @@ This page is for people who set up an observer and for contributors. The command
 
 ## What you need
 
-- An ESP32-S3 board with a LoRa radio: the Seeed XIAO ESP32-S3 + Wio-SX1262, or the RAK3112
-  (released, marked untested).
+- An ESP32-S3 board with a LoRa radio: the Seeed XIAO ESP32-S3 + Wio-SX1262, the LilyGo T-Beam 1W,
+  or one of these, marked Untested: RAK3112, Heltec V3, V4 or V4-R8, B&Q Station G2, LilyGo T-Beam
+  Supreme.
 - A WiFi network (WPA2-PSK or open) that can reach your MQTT broker. The node also asks
   `pool.ntp.org` for the time over UDP port 123.
 - An MQTT broker. Plain MQTT or TLS 1.2 both work. For a broker with a password, use TLS.
@@ -29,6 +30,9 @@ a cable, see [Update the firmware over the air](#update-the-firmware-over-the-ai
 cargo xtask build xiaos3 observer
 cargo xtask flash xiaos3 observer --serial <MAC>
 ```
+
+Without `EM_OTA_PUBKEY` this makes a dev build: after `start ota` it installs firmware from anyone on
+your network. See [flashing.md](flashing.md#dev-builds-accept-updates-from-anyone).
 
 `<MAC>` is the board's MAC address. See [flashing.md](flashing.md#esp32-s3-xiao-esp32-s3-and-rak3112)
 for finding it, and for the backup a node that runs other firmware needs.

@@ -82,9 +82,23 @@ impl Chip {
     }
 }
 
-/// Main stack (MSP): the top of RAM down. `cargo xtask` reports the free
-/// RAM between the statics and the stack.
-const STACK_BYTES: u32 = 24 * 1024;
+/// Main stack (MSP) of a binary, bytes: the top of RAM down. `cargo xtask` reports the free RAM
+/// between the statics and the stack, and refuses a stack that differs from its image table
+/// (`Image::stack_kib` in `xtask/src/table.rs`, which says why each size).
+///
+/// `dev` is an nRF54L15 `-dev` image, whose RTT buffer leaves less RAM. A new size on the
+/// nRF54L15 also needs its boot marker address in the flash tools (`MARKER_ADDRS` in
+/// `xtask/src/backup/nrf54.rs` and `tools/nrf54-flash.sh`).
+fn stack_bytes(bin: &str, chip: Chip, dev: bool) -> u32 {
+    let kib = match chip {
+        _ if !bin.ends_with("_companion") => 24,
+        Chip::Nrf52 => 32,
+        Chip::Nrf54l if dev => 25,
+        Chip::Nrf54l => 27,
+    };
+    kib * 1024
+}
+
 /// The retained-clock block, a fixed 32 bytes just below the stack. The linker asserts it lies
 /// above `Layout::retained_min`.
 const RETAINED_BYTES: u32 = 32;
@@ -221,9 +235,9 @@ fn active_chip() -> Chip {
 }
 
 /// The `memory.x` of a binary.
-fn memory_x(bin: &str, chip: Chip, app_start: u32) -> String {
+fn memory_x(bin: &str, chip: Chip, app_start: u32, stack_bytes: u32) -> String {
     let l = chip.layout();
-    let ret_start = l.ram_end - STACK_BYTES - RETAINED_BYTES;
+    let ret_start = l.ram_end - stack_bytes - RETAINED_BYTES;
     let flash_len = l.app_end - app_start;
     let ram_len = ret_start - l.ram_start;
     let (ram_start, ram_end, app_end, bond_start) =
@@ -252,13 +266,13 @@ fn memory_x(bin: &str, chip: Chip, app_start: u32) -> String {
          /* {note}: never part of the image. */\n\
          ASSERT(ORIGIN(FLASH) + LENGTH(FLASH) <= {bond_start:#010X}, \"app overlaps bond store\");\n\
          \n\
-         /* RAM ends below the retained block, which ends where the {STACK_BYTES}-byte main\n\
+         /* RAM ends below the retained block, which ends where the {stack_bytes}-byte main\n\
          \x20  stack begins (top of RAM): statics | RETAINED | stack. The retained-clock block\n\
          \x20  is NOLOAD: the startup code never writes it, so it survives soft resets. The\n\
          \x20  clock block (.em_retained) comes first, so its address is the same in every\n\
-         \x20  build; chip extras (.em_retained.*) follow it. */\n\
+         \x20  build with this stack; chip extras (.em_retained.*) follow it. */\n\
          _stack_start = {ram_end:#010X};\n\
-         _stack_end = _stack_start - {STACK_BYTES};\n\
+         _stack_end = _stack_start - {stack_bytes};\n\
          SECTIONS\n\
          {{\n\
          \x20 .em_retained (NOLOAD) : ALIGN(4)\n\
@@ -352,6 +366,7 @@ fn main() {
     }
 
     let chip = active_chip();
+    let dev = env::var_os("CARGO_FEATURE_RTT").is_some();
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR for build scripts"));
     for (bin, bin_chip, app_start) in BINS {
         if bin_chip != chip {
@@ -359,7 +374,8 @@ fn main() {
         }
         let dir = out.join(bin);
         fs::create_dir_all(&dir).expect("OUT_DIR is writable");
-        fs::write(dir.join("memory.x"), memory_x(bin, chip, app_start))
+        let stack = stack_bytes(bin, chip, dev);
+        fs::write(dir.join("memory.x"), memory_x(bin, chip, app_start, stack))
             .expect("OUT_DIR is writable");
         println!("cargo:rustc-link-arg-bin={bin}=-L{}", dir.display());
     }

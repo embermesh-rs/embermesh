@@ -1,12 +1,20 @@
 name: Check out ember-meshcore
 description: >
-  Check out the sibling repository ember-meshcore next to this one, at the ref named in
-  .github/ember-meshcore-ref. The firmware depends on it by path (../ember-meshcore), so the layout is
+  Check out the sibling repository ember-meshcore next to this one, at the ref given or else the one
+  named in .github/ember-meshcore-ref. The firmware depends on it by path (../ember-meshcore), so the layout is
   $GITHUB_WORKSPACE/embermesh and $GITHUB_WORKSPACE/ember-meshcore. This repository must be checked
   out at $GITHUB_WORKSPACE/embermesh first. The repository is public: no token is needed.
 
 # When ember-meshcore becomes a submodule at deps/ember-meshcore, delete this action, check this
 # repository out with `submodules: true`, and change the path dependencies.
+
+inputs:
+  ref:
+    description: >
+      The commit to check out. Release looks it up once and gives it to every job, so that one
+      release has one version of the library. Empty: the ref in .github/ember-meshcore-ref.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -15,7 +23,17 @@ runs:
       id: ref
       shell: bash
       working-directory: ${{ github.workspace }}
-      run: echo "ref=$(embermesh/.github/scripts/ember-meshcore-ref.sh)" >> "$GITHUB_OUTPUT"
+      env:
+        REF: ${{ inputs.ref }}
+      run: |
+        set -euo pipefail
+        ref="${REF:-$(embermesh/.github/scripts/ember-meshcore-ref.sh)}"
+        # On a release tag a branch would let two jobs build different code, with no trace of it.
+        if [[ "$GITHUB_REF" == refs/tags/v* ]] && ! [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::a release is built from a full ember-meshcore commit, not from \"$ref\""
+          exit 1
+        fi
+        echo "ref=$ref" >> "$GITHUB_OUTPUT"
     - name: Check out ember-meshcore
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:

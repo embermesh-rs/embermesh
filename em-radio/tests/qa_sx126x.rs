@@ -16,6 +16,7 @@ use embedded_hal_async::spi::{self, Operation, SpiDevice};
 
 // opcodes and registers from the SX126x datasheet
 const GET_STATUS: u8 = 0xC0;
+const GET_PACKET_TYPE: u8 = 0x11;
 const READ_REGISTER: u8 = 0x1D;
 const GET_IRQ_STATUS: u8 = 0x12;
 const GET_RX_BUFFER_STATUS: u8 = 0x13;
@@ -84,13 +85,18 @@ impl SpiDevice for Spi {
                 Operation::Write(b) => w.extend_from_slice(b),
                 Operation::Read(buf) => match w[0] {
                     GET_STATUS => buf[0] = 0x22,
+                    // Always set to LoRa: no test here resets the chip.
+                    GET_PACKET_TYPE => buf.copy_from_slice(&[0x22, 0x01]),
                     READ_REGISTER => {
                         let a = u16::from_be_bytes([w[1], w[2]]);
                         for (i, b) in buf.iter_mut().enumerate() {
                             *b = *f.regs.get(&(a + i as u16)).unwrap_or(&0);
                         }
                     }
-                    GET_IRQ_STATUS => buf.copy_from_slice(&f.irq.to_be_bytes()),
+                    GET_IRQ_STATUS => {
+                        buf[0] = 0x24;
+                        buf[1..].copy_from_slice(&f.irq.to_be_bytes());
+                    }
                     // Status byte first (STBY_RC, data available), then the payload.
                     GET_RX_BUFFER_STATUS => {
                         buf[0] = 0x24;
@@ -111,6 +117,11 @@ impl SpiDevice for Spi {
                     }
                     _ => buf.fill(0),
                 },
+                // The status byte (STBY_RC, data available) comes out behind the opcode.
+                Operation::TransferInPlace(b) => {
+                    w.extend_from_slice(b);
+                    b.fill(0x24);
+                }
                 Operation::DelayNs(_) => {}
                 _ => panic!("unexpected op"),
             }

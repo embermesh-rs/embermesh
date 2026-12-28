@@ -256,6 +256,9 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
         return;
     }
     if command == b"start dfu" {
+        if refuse_halt(cx) {
+            return;
+        }
         match cx.host.caps().dfu {
             DfuSupport::Esp32S3 => {
                 say!(cx, "OK - rebooting to ESP32 download mode");
@@ -280,6 +283,9 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
         let r = OtaReply::Stop(cx.host.ota_stop());
         ota_reply(cx, r);
     } else if command.starts_with(b"poweroff") || command.starts_with(b"shutdown") {
+        if refuse_halt(cx) {
+            return;
+        }
         say!(cx, "OK - powering off");
         cx.fx.power_off = true;
     } else if command.starts_with(b"reboot") {
@@ -1331,6 +1337,16 @@ fn radio_set(cx: &mut Cx<'_>, config: &[u8]) -> bool {
     true
 }
 
+/// Refuses, and returns true, when the command came over the companion's WiFi: the node would not
+/// come back by itself.
+fn refuse_halt(cx: &mut Cx<'_>) -> bool {
+    if cx.host.halt_allowed() {
+        return false;
+    }
+    say!(cx, crate::cli::HALT_REFUSED_OVER_WIFI);
+    true
+}
+
 /// Replies `Err - ...` and returns true when the transmit gate is closed (a command that would
 /// transmit must not claim success).
 pub(crate) fn refuse_tx(cx: &mut Cx<'_>) -> bool {
@@ -1361,6 +1377,7 @@ fn radio_active(cx: &mut Cx<'_>) {
             a.diag.1,
             a.dc.label()
         );
+        radio_restarts(cx, a.restarts);
         return;
     };
     let mut b = Buf::<16>::new(15);
@@ -1382,6 +1399,14 @@ fn radio_active(cx: &mut Cx<'_>) {
         a.diag.1,
         a.dc.label()
     );
+    radio_restarts(cx, a.restarts);
+}
+
+/// The end of `get radio.active` once the radio chip had to be restarted; nothing before that.
+fn radio_restarts(cx: &mut Cx<'_>, (n, why): (u32, &str)) {
+    if n != 0 {
+        let _ = write!(cx.r, " restarts={n} ({why})");
+    }
 }
 
 fn set_radio(cx: &mut Cx<'_>, arg: &[u8]) {

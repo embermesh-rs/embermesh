@@ -394,8 +394,22 @@ const ALLOW: &[Allow] = &[
         case: "sensor/s6",
         kind: "o_only",
         what: "",
-        why: "the sensor never forwards, even with `repeat on`",
+        why: "the sensor never forwards, and refuses `set repeat on`",
         check: never_forwards,
+    },
+    Allow {
+        case: "sensor/s6",
+        kind: "cli",
+        what: "set repeat on",
+        why: "refused, as ZephCore's sensor does (SensorMesh.cpp:656); upstream takes it and forwards",
+        check: repeat_refused,
+    },
+    Allow {
+        case: "sensor/s6",
+        kind: "cli",
+        what: "get repeat",
+        why: "`set repeat on` was refused, so the setting stays off",
+        check: repeat_stays_off,
     },
     Allow {
         case: "sensor/cli-local",
@@ -625,7 +639,7 @@ fn no_battery_alerts(c: &Case, d: &Diff) -> Result<(), String> {
 }
 
 /// The oracle re-broadcasts the second flood advert (path grown by its own hash); the Rust sensor does
-/// not, though `get repeat` answers `on`.
+/// not: it refused `set repeat on`, and `get repeat` answers `off`.
 fn never_forwards(c: &Case, d: &Diff) -> Result<(), String> {
     let f = d.o.first().ok_or("no oracle frame")?;
     let rx: Vec<Vec<u8>> = c.input()["events"]
@@ -642,15 +656,15 @@ fn never_forwards(c: &Case, d: &Diff) -> Result<(), String> {
             && f.raw[2..3] == x[2..3]
             && f.raw[4..] == x[3..]
     });
-    let repeat_on = c
+    let repeat_off = c
         .run
         .out
         .iter()
         .filter(|e| e["ev"] == "cli")
-        .any(|e| unhex(&e["reply"]) == b"> on");
-    (f.ptype == 4 && fwd && repeat_on)
+        .any(|e| unhex(&e["reply"]) == b"> off");
+    (f.ptype == 4 && fwd && repeat_off)
         .then_some(())
-        .ok_or_else(|| "not a forwarded advert, or `get repeat` is not on".into())
+        .ok_or_else(|| "not a forwarded advert, or `get repeat` is not off".into())
 }
 
 /// Own adverts: the same number on both sides; Rust's first is 10.5 s after boot (the oracle's 16 s), the
@@ -815,6 +829,18 @@ fn float_format(_c: &Case, d: &Diff) -> Result<(), String> {
 fn no_magic(_c: &Case, d: &Diff) -> Result<(), String> {
     let (o, r) = sole(d);
     (o == "**Magic now done**" && r == "Unknown command")
+        .then_some(())
+        .ok_or_else(|| format!("{o:?} / {r:?}"))
+}
+fn repeat_refused(_c: &Case, d: &Diff) -> Result<(), String> {
+    let (o, r) = sole(d);
+    (o == "OK - repeat is now ON" && r == "ERR - repeat now deprecated")
+        .then_some(())
+        .ok_or_else(|| format!("{o:?} / {r:?}"))
+}
+fn repeat_stays_off(_c: &Case, d: &Diff) -> Result<(), String> {
+    let (o, r) = sole(d);
+    (o == "> on" && r == "> off")
         .then_some(())
         .ok_or_else(|| format!("{o:?} / {r:?}"))
 }

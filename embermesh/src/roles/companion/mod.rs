@@ -50,7 +50,7 @@ use zeroize::{Zeroize, Zeroizing};
 use meshcore::chat::{ChannelDetails, ChatCtx, ChatMesh, ContactInfo, MAX_ANON_CONTACTS};
 use meshcore::companion::PUSH_CODE_CONTACTS_FULL;
 use meshcore::consts::{PRV_KEY_SIZE, PUB_KEY_SIZE};
-use meshcore::dispatcher::Wake;
+use meshcore::dispatcher::{ERR_EVENT_STARTRX_TIMEOUT, Wake};
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::Mesh;
 use meshcore::radio::Radio;
@@ -633,7 +633,8 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             }
         }
         let gated = source != CliSource::Console;
-        // The app's CLI over an untrusted link (TCP) never reaches the key or the WiFi password.
+        // The app's CLI over an untrusted link (TCP) never reaches the key or the WiFi password,
+        // and cannot erase the node, power it off or put it in its flashing mode.
         let untrusted = self.untrusted_app(source);
         let (cfx, host_save) = {
             let mut host = cli_host::Host {
@@ -647,6 +648,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 key_export: !gated || (self.key_export && !untrusted),
                 key_import: !gated || (self.key_import && !untrusted),
                 wifi_pwd_readable: source != CliSource::Remote && !untrusted,
+                halt_ok: !untrusted,
                 factory_reset_ok: !untrusted,
                 secret: false,
                 to_console: !gated,
@@ -926,6 +928,9 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     /// After the dispatch: relaxes CAD once TX starvation was reported, and saves the prefs when
     /// the radio's CAD offset or base changed (`onCadOffsetChanged`).
     fn cad_step(&mut self, sys: &mut Sys<'_>, fx: &mut Effects) {
+        if self.cad.radio_restarted(&*sys.radio) {
+            self.mesh.add_err_flags(ERR_EVENT_STARTRX_TIMEOUT);
+        }
         let relax = self.zc.take_cad_relax();
         let prefs = &mut self.zc.inner_mut().handler_mut().prefs;
         if self.cad.step(relax, prefs, &mut *sys.radio) {
@@ -1032,7 +1037,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
     /// battery" goes out live and the node powers off [`VC_SHUTDOWN_GRACE_MS`] later without
     /// saving the reason; otherwise at once, with the `Low Voltage` reason saved for the next boot.
     ///
-    /// Unknown external power counts as external power, so a board that cannot tell is never cut
+    /// Where the board cannot tell external power, the alert goes out and the node is never cut
     /// off.
     fn power_step(&mut self, now: u32, sys: &mut Sys<'_>, fx: &mut Effects) {
         if let Some(t) = self.shutdown_at
@@ -1055,11 +1060,12 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
             },
             v_battery_alert_mv: p.v_battery_alert_mv,
             alert_enabled: vc_on,
+            cells: self.caps.get().battery_cells(),
         };
         let board = &mut *sys.board;
         let acts = self.power.tick(now, &cfg, || BatterySample {
             mv: board.battery_mv().unwrap_or(0),
-            external_power: board.external_powered().unwrap_or(true),
+            external_power: board.external_powered(),
         });
         if let Some((mv, at)) = acts.alert {
             let mut msg: String<48> = String::new();

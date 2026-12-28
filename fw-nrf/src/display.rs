@@ -3,7 +3,7 @@
 //!
 //! It follows ZephCore's button UI (`helpers/ui-button/ui_task.c`): one tap on the user button is
 //! the next page, two the LED toggle, three the buzzer toggle, four the GPS toggle, five a flood
-//! advert, a one second hold the page's action (BLE, GPS, buzzer, LEDs, off-grid with a confirming
+//! advert, a one second hold the page's action (BLE, GPS, buzzer, LEDs, message wake, off-grid with a confirming
 //! second press, advert, DFU, power off); the second button is the previous page. On a board with
 //! one button (the T096) two taps are the previous page and three the LED toggle, as ZephCore's
 //! T096 (`pure::taps::tap_action`). A press while the screen is off only wakes it. The toggles that ZephCore persists (LEDs, buzzer, BLE, GPS,
@@ -31,7 +31,8 @@ use embermesh::role::MeshEvent;
 use embermesh::ui::{
     EV_ADVERT_FLOOD, EV_ADVERT_ZERO_HOP, EV_BLE_OFF, EV_BLE_ON, EV_BUZZER_OFF, EV_BUZZER_ON,
     EV_FIND_STOP, EV_GPS_OFF, EV_GPS_ON, EV_LEDS_OFF, EV_LEDS_ON, EV_MSG_LIGHT_OFF,
-    EV_MSG_LIGHT_ON, EV_OFFGRID_OFF, EV_OFFGRID_ON, MsgKind, UiSnap,
+    EV_MSG_LIGHT_ON, EV_MSG_WAKE_OFF, EV_MSG_WAKE_ON, EV_OFFGRID_OFF, EV_OFFGRID_ON, MsgKind,
+    UiSnap,
 };
 use heapless::{String, Vec};
 
@@ -216,6 +217,9 @@ pub struct PrefsView {
     pub tz_min: i16,
     /// `leds.hb` mode (decides whether a new message flashes the LED).
     pub leds_hb: u8,
+    /// A message leaves a dark screen dark, and an unlit e-paper as it is (`wake_on_msg` 0).
+    /// Inverted, so that the default, shown before the first publication, wakes.
+    pub msg_wake_off: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -238,6 +242,8 @@ static LOW_BATTERY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static ALIVE: AtomicBool = AtomicBool::new(false);
 /// How long the low-battery screen stays lit on the TFT before the panel is darkened.
 const LOW_BATTERY_HOLD_MS: u32 = 3000;
+/// How long the e-paper shows the Msg wake state it asked for ahead of the publication.
+const MSG_WAKE_ASKED_MS: u64 = 2000;
 /// What a full e-paper refresh may take, so the picture is on the glass before the chip halts.
 const LOW_BATTERY_EPD_MS: u32 = 4000;
 /// Time for the panel to be drawn and put to sleep around the hold.
@@ -636,6 +642,8 @@ struct Ui {
     leds_off: bool,
     /// "Msg light: on/off" is shown until then.
     msg_light_notice: Option<(bool, Instant)>,
+    /// E-paper: what the Msg wake page's press asked for, shown until the publication has it.
+    msg_wake_asked: Option<(bool, Instant)>,
 }
 
 /// The mesh loop's last publication (defaults before the first).
@@ -699,6 +707,12 @@ fn usb_present() -> bool {
 }
 
 impl Ui {
+    /// The Msg wake state to show: the one just asked for, else the published one.
+    fn msg_wake_off(&self, prefs: &PrefsView) -> bool {
+        self.msg_wake_asked
+            .map_or(prefs.msg_wake_off, |(off, _)| off)
+    }
+
     fn live(&self, now: Instant) -> Live {
         let (snap, rtc, prefs) = shared();
         let mv = crate::board::battery_mv_cached();
@@ -740,6 +754,7 @@ impl Ui {
             pairing_pin: pairing.then_some(prefs.pin),
             buzzer_on: self.buzzer_on,
             leds_off: self.leds_off,
+            msg_wake_off: self.msg_wake_off(&prefs),
             advert_sent: self.advert_sent.map(|(flood, _)| flood),
             msg_light: self.msg_light_notice.map(|(on, _)| on),
             confirm: if self.confirm.0 != Confirm::None {
@@ -867,6 +882,7 @@ pub async fn display_task(
         buzzer_on,
         leds_off,
         msg_light_notice: None,
+        msg_wake_asked: None,
     };
     // The splash stays up for its time unless a button is pressed.
     let mut splash_until = Some(Instant::now() + SPLASH);
@@ -953,6 +969,18 @@ pub async fn display_task(
             u.msg_light_notice = None;
             forced = true;
         }
+        if u.msg_wake_asked.is_some_and(|(_, t)| now >= t) {
+            u.msg_wake_asked = None;
+        }
+        // The Msg wake page is redrawn when the state on the glass is not the one to show: the
+        // command changed it, or a press did not take.
+        if pages.get(u.idx) == Some(&Page::MsgWake)
+            && drawn
+                .as_ref()
+                .is_some_and(|f| f.live.msg_wake_off != u.msg_wake_off(&shared().2))
+        {
+            forced = true;
+        }
         if u.advert_flood_until.is_some_and(|t| now >= t) {
             u.advert_flood_until = None;
         }
@@ -1004,7 +1032,10 @@ pub async fn display_task(
                     log::warn!("display: bus error");
                 }
                 crate::btrace!("FLUSH end {} ms", t0.elapsed().as_millis());
-                watch.drawn((frame.live.battery_mv != 0).then_some(frame.live.battery_pct));
+                watch.drawn(
+                    (frame.live.battery_mv != 0).then_some(frame.live.battery_pct),
+                    shown.is_ok(),
+                );
                 drawn = Some(frame);
             }
             forced = false;
@@ -1061,11 +1092,11 @@ pub async fn display_task(
             }
             Either5::Third(kind) => {
                 // An incoming message redraws a bistable panel; it lights the front light only
-                // where the light follows the UI or "light on message" is on.
-                forced = true;
+                // where the light follows the UI or "light on message" is on. With "Msg wake"
+                // off it does neither while the light is off.
                 crate::btrace!("UI notify {:?} on={}", kind, u8::from(u.light.lit()));
                 // A new message: buzz unless an app is there to receive it, and wake the screen
-                // (ZephCore only buzzes; the wake is this port's addition).
+                // if the user wants that (ZephCore only buzzes; the wake is this port's addition).
                 let connected = u.live(Instant::now()).link != Link::None;
                 // The LED flashes for a message with no app to take it, as ZephCore.
                 if msg_flash_allowed(shared().2.leds_hb, u.leds_off, connected) {
@@ -1078,7 +1109,11 @@ pub async fn display_task(
                     })
                     .await;
                 }
-                if u.light.event(Cause::Message, ms(), timeout_ms) {
+                let wake_on_msg = !shared().2.msg_wake_off;
+                forced |= watch.message(wake_on_msg, u.light.lit());
+                if u.light
+                    .event(Cause::Message { wake: wake_on_msg }, ms(), timeout_ms)
+                {
                     wake(&mut lcd, &mut backlight, &spec).await;
                 }
             }
@@ -1089,12 +1124,17 @@ pub async fn display_task(
                 break;
             }
         }
-        // A bare touch of the light key only lights: nothing for the e-paper to redraw.
-        if batch
+        // A bare touch of the light key only lights: nothing for the e-paper to redraw, unless a
+        // message arrived that it has not shown.
+        let acts = batch
             .iter()
-            .any(|e| !(spec.manual_light && matches!(e, BtnEvent::Press(Btn::Prev))))
-        {
+            .any(|e| !(spec.manual_light && matches!(e, BtnEvent::Press(Btn::Prev))));
+        if !batch.is_empty() && watch.buttons(acts) {
             forced = true;
+            if watch.held() {
+                // Draw even if the frame is the same: the last refresh may have failed.
+                drawn = None;
+            }
             sched.activity(ms());
         }
 
@@ -1271,6 +1311,7 @@ async fn act(g: Gesture, u: &mut Ui, pages: &[Page], scr: &mut Screen<'_>) {
             Some(Page::Gps) => toggle_gps(u).await,
             Some(Page::Buzzer) => toggle_buzzer(u).await,
             Some(Page::Leds) => toggle_leds(u).await,
+            Some(Page::MsgWake) => toggle_msg_wake(u, now),
             Some(Page::Offgrid) => offgrid_press(u, now),
             Some(Page::Dfu) => confirm(u, Confirm::Dfu, now, scr).await,
             Some(Page::Shutdown) => confirm(u, Confirm::Shutdown, now, scr).await,
@@ -1338,6 +1379,16 @@ async fn toggle_gps(u: &mut Ui) {
         .await;
     }
     request(if on { EV_GPS_ON } else { EV_GPS_OFF });
+}
+
+/// The Msg wake page's press: asks for the other state of the shown one.
+fn toggle_msg_wake(u: &mut Ui, now: Instant) {
+    let off = !u.live(now).msg_wake_off;
+    request(if off { EV_MSG_WAKE_OFF } else { EV_MSG_WAKE_ON });
+    // The e-paper is redrawn at once, before the role publishes the new pref, and not again.
+    if Lcd::BISTABLE {
+        u.msg_wake_asked = Some((off, now + Duration::from_millis(MSG_WAKE_ASKED_MS)));
+    }
 }
 
 /// The Offgrid page's press: the first arms the confirmation (only where it can do something), a

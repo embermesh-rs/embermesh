@@ -35,7 +35,8 @@ use embedded_hal_async::spi::{Operation, SpiDevice};
 use crate::chip::LoRaChip;
 use crate::timing::cad_timeout_ms;
 use crate::types::{
-    CadParams, CadProbe, ChipCaps, ChipInfo, Irq, LoraChipKind, LoraHwCaps, ModemConfig, RxMeta,
+    CadParams, CadProbe, ChipCaps, ChipHealth, ChipInfo, Irq, LoraChipKind, LoraHwCaps,
+    ModemConfig, RxMeta,
 };
 use regs::*;
 
@@ -189,10 +190,13 @@ pub enum Error<S> {
     /// RX_DONE with a length outside 1..=255.
     InvalidFrameLength(u8),
     /// A GetStatus read came back all ones (stat1 0xFF, IRQ word
-    /// 0xFFFFFFFF): MISO floating high, not a chip. Never acted on.
+    /// 0xFFFFFFFF): MISO floating high, not a chip. Never acted on. Also when no chip answered
+    /// behind a change of the RX boost.
     BusFault,
     /// SetRx was issued twice and the chip still reports it is not in RX.
     NotReceiving,
+    /// The chip was reset since [`init`](LoRaChip::init): its settings are gone.
+    SettingsLost,
     /// A read command's answer was not CMD_DATA (stat1 of the answer): the
     /// window carried the status stream, not the data. Never decoded.
     BadResponse {
@@ -301,12 +305,14 @@ pub struct Lr1110<SPI, BUSY, IRQ, RST, D> {
     sleeping: bool,
     /// RX boost the layer above asked for.
     boost_wanted: bool,
-    /// RX boost as last written to the chip (off after a reset).
-    boost_chip: bool,
+    /// RX boost as last written to the chip (off after a reset); `None` if it may not have heard it.
+    boost_chip: Option<bool>,
     /// The IRQs the last `take_irq` reported, for `read_rx`.
     last_irq: Irq,
     /// The raw IRQ word the last `take_irq` read, before filtering.
     last_raw: u32,
+    /// This chip did not clear the cause of its last reset at `init`: it says nothing until the next.
+    cause_stuck: bool,
 }
 
 type Res<T, S> = Result<T, Error<S>>;
@@ -344,9 +350,10 @@ where
             mode: Mode::Unknown,
             sleeping: false,
             boost_wanted: board.rx_boosted,
-            boost_chip: false,
+            boost_chip: None,
             last_irq: Irq::empty(),
             last_raw: 0,
+            cause_stuck: false,
         }
     }
 
@@ -478,6 +485,45 @@ where
         Ok(Status { stat2: b[1], irq })
     }
 
+    /// Whether a stat2 byte says that the chip was reset since `init`.
+    fn was_reset(&self, stat2: u8) -> bool {
+        !self.cause_stuck && tables::was_reset(stat2)
+    }
+
+    /// Clears the cause of the last reset, so that the next one shows. Known from Semtech's driver
+    /// only. On a chip where it does not work (tried twice) the cause is ignored: the node would
+    /// restart its radio for ever.
+    async fn clear_reset_cause(&mut self) -> Res<(), SPI::Error> {
+        let known = core::mem::take(&mut self.cause_stuck);
+        for _ in 0..2 {
+            self.command(GET_STATUS, &[]).await?;
+            match self.verify_not_reset().await {
+                Err(Error::SettingsLost) => {}
+                told => return told,
+            }
+        }
+        self.cause_stuck = true;
+        if !known {
+            log::warn!("radio chip: the cause of its last reset does not clear, ignored");
+        }
+        Ok(())
+    }
+
+    /// An error if the chip was reset since `init`. For right before it goes on air or listens to
+    /// the channel. One bad answer can be a glitch: it is asked again.
+    async fn verify_not_reset(&mut self) -> Res<(), SPI::Error> {
+        let mut told = Error::SettingsLost;
+        for _ in 0..2 {
+            told = match self.get_status().await {
+                Ok(st) if !self.was_reset(st.stat2) => return Ok(()),
+                Ok(_) => Error::SettingsLost,
+                Err(Error::BusFault) => Error::BusFault,
+                Err(e) => return Err(e),
+            };
+        }
+        Err(told)
+    }
+
     async fn get_errors(&mut self) -> Res<u16, SPI::Error> {
         let mut b = [0u8; 2];
         let stat1 = self.read(GET_ERRORS, &[], &mut b).await?;
@@ -502,12 +548,24 @@ where
     }
 
     /// SetSleep. The chip does not drive BUSY low in sleep: no BUSY wait, the
-    /// next command wakes it with an NSS pulse first.
+    /// next command wakes it with an NSS pulse first. An error if the chip was reset since `init`:
+    /// it says so while it takes the command, and the wake overwrites the cause.
     async fn set_sleep(&mut self, warm: bool) -> Res<(), SPI::Error> {
-        self.command(SET_SLEEP, &tables::sleep_args(warm)).await?;
+        self.ready().await?;
+        let [op_hi, op_lo] = SET_SLEEP.to_be_bytes();
+        let [a, b, c, d, e] = tables::sleep_args(warm);
+        // Stat1 and stat2 come out behind it.
+        let mut w = [op_hi, op_lo, a, b, c, d, e];
+        self.spi
+            .transaction(&mut [Operation::TransferInPlace(&mut w)])
+            .await
+            .map_err(Error::Spi)?;
         self.sleeping = true;
         self.mode = Mode::Unknown;
         self.delay.delay_us(SLEEP_WAKE_US).await;
+        if self.was_reset(w[1]) {
+            return Err(Error::SettingsLost);
+        }
         Ok(())
     }
 
@@ -531,9 +589,15 @@ where
             .await
     }
 
+    /// Taken for set only if a chip answers right after it.
     async fn set_rx_boosted_raw(&mut self, on: bool) -> Res<(), SPI::Error> {
+        self.boost_chip = None;
         self.command(SET_RX_BOOSTED, &[u8::from(on)]).await?;
-        self.boost_chip = on;
+        if let Ok(st) = self.get_status().await
+            && (CHIP_MODE_STBY_RC..=CHIP_MODE_TX).contains(&tables::chip_mode(st.stat2))
+        {
+            self.boost_chip = Some(on);
+        }
         Ok(())
     }
 
@@ -583,6 +647,8 @@ where
     /// not written here: SetRxBoosted before a frequency raises CMD_ERROR.
     async fn init_chip(&mut self, hw: &LoraHwCaps) -> Res<(), SPI::Error> {
         let fw = self.ensure_probed()?.fw;
+        // First, so that a reset during the rest of `init` shows as well.
+        self.clear_reset_cause().await?;
         // A TCXO board latches HF_XOSC_START at reset, before it knows of the
         // TCXO; cleared so the check below sees only this init's errors.
         self.get_errors().await?;
@@ -612,26 +678,11 @@ where
         self.last_errors = self.get_errors().await?;
         self.clear_errors().await?;
         self.clear_irq_raw(IRQ_ALL).await?;
-        self.boost_chip = false;
+        self.boost_chip = Some(false);
         self.mode = Mode::Standby;
         self.last_irq = Irq::empty();
         self.last_raw = 0;
         Ok(())
-    }
-
-    /// Hardware restore of a chip whose BUSY stuck (ZephCore
-    /// `lr11xx_hardware_reset`): reset, identify, the init sequence.
-    async fn restore(&mut self, hw: &LoraHwCaps) -> Res<(), SPI::Error> {
-        // Forget the configuration first: a restore that fails part way leaves
-        // the driver unconfigured (no RX, TX or CAD), not half set up. The
-        // probe and init state stay, so the next `configure` (the service's
-        // recovery) tries the restore again instead of leaving the radio
-        // dead until a reboot (the service never probes again).
-        self.cfg = None;
-        self.mode = Mode::Unknown;
-        let v = self.identify().await?;
-        self.version = Some(v);
-        self.init_chip(hw).await
     }
 
     /// The modem programme ZephCore issues on every RX and TX entry
@@ -656,20 +707,27 @@ where
             .await
     }
 
+    /// Whether the chip says that it receives. An error if it was reset since `init`.
+    async fn receives(&mut self) -> Res<bool, SPI::Error> {
+        let stat2 = self.get_status().await?.stat2;
+        if self.was_reset(stat2) {
+            self.verify_not_reset().await?;
+        }
+        Ok(tables::chip_mode(stat2) == CHIP_MODE_RX)
+    }
+
     /// Continuous RX from a configured chip (ZephCore `lr11xx_rx_start`):
     /// clear IRQs, SetRx 0xFFFFFF, then GetStatus; a chip not in RX gets one
     /// full re-entry (standby, modem programme, clear, SetRx).
     async fn restart_rx(&mut self, cfg: &ModemConfig) -> Res<(), SPI::Error> {
         self.clear_irq_raw(IRQ_ALL).await?;
         self.set_rx(RX_CONTINUOUS).await?;
-        let st = self.get_status().await?;
-        if tables::chip_mode(st.stat2) != CHIP_MODE_RX {
+        if !self.receives().await? {
             self.standby_rc().await?;
             self.apply_modem(cfg, false).await?;
             self.clear_irq_raw(IRQ_ALL).await?;
             self.set_rx(RX_CONTINUOUS).await?;
-            let st = self.get_status().await?;
-            if tables::chip_mode(st.stat2) != CHIP_MODE_RX {
+            if !self.receives().await? {
                 // Not receiving: do not leave the driver claiming RX.
                 self.mode = Mode::Unknown;
                 return Err(Error::NotReceiving);
@@ -788,6 +846,21 @@ where
         matches!(e, Error::InvalidConfig(_))
     }
 
+    fn error_health(e: &Self::Error) -> ChipHealth {
+        match e {
+            Error::SettingsLost => ChipHealth::Reset,
+            // As ZephCore's `lr11xx_hardware_reset`: only a reset frees a chip whose BUSY stuck.
+            Error::BusyTimeout | Error::BusFault | Error::BadResponse { .. } => {
+                ChipHealth::NoAnswer
+            }
+            _ => ChipHealth::Good,
+        }
+    }
+
+    async fn reset(&mut self) -> Result<(), Self::Error> {
+        self.reset_pulse().await
+    }
+
     /// Reset pulse (a GPIO, not a bus write), then GetVersion twice and
     /// GetStatus, reads only. Up to three such cycles, 10 ms apart, while
     /// nothing answers; a bootloader or another chip type ends it at once. [`Error::NotFound`] unless the answer reports
@@ -844,22 +917,16 @@ where
     }
 
     /// Validates, then standby, image calibration ±2 MHz and the RX modem
-    /// programme (so CAD works before the first RX). A chip whose BUSY is
-    /// stuck at the first command gets one hardware restore (reset and the
-    /// init sequence), then the configuration again. An invalid configuration
-    /// sends nothing and keeps the previous one.
+    /// programme (so CAD works before the first RX). An invalid configuration
+    /// sends nothing and keeps the previous one. An error if the chip was reset since `init`: it
+    /// takes all this, but runs without what `init` set.
     async fn configure(&mut self, cfg: &ModemConfig) -> Result<(), Self::Error> {
         let hw = self.ensure_init()?;
         Self::validate(&hw, cfg).map_err(Error::InvalidConfig)?;
         self.cfg = None;
-        match self.standby_rc().await {
-            Err(Error::BusyTimeout) => {
-                self.restore(&hw).await?;
-                self.standby_rc().await?;
-            }
-            r => r?,
-        }
+        self.standby_rc().await?;
         self.configure_chip(cfg).await?;
+        self.verify_not_reset().await?;
         self.cfg = Some(*cfg);
         Ok(())
     }
@@ -874,7 +941,7 @@ where
         }
         self.clear_irq_raw(IRQ_ALL).await?;
         self.apply_modem(&cfg, false).await?;
-        if self.boost_chip != self.boost_wanted {
+        if self.boost_chip != Some(self.boost_wanted) {
             self.set_rx_boosted_raw(self.boost_wanted).await?;
         }
         self.last_irq = Irq::empty();
@@ -953,8 +1020,11 @@ where
         let read = self.read_frame(buf, irq).await;
         let cleanup = self.after_frame(&cfg).await;
         let meta = read?;
-        cleanup?;
-        Ok(meta)
+        match cleanup {
+            // The frame is whole, and every check finds the reset behind it.
+            Ok(()) | Err(Error::SettingsLost) => Ok(meta),
+            Err(e) => Err(e),
+        }
     }
 
     /// Port of ZephCore `lr11xx_cad_start` (CAD only, exit to STDBY_RC; the
@@ -984,6 +1054,7 @@ where
         .await?;
         self.clear_irq_raw(IRQ_ALL).await?;
         self.high_acp_workaround().await?;
+        self.verify_not_reset().await?;
         self.command(SET_CAD, &[]).await?;
         self.mode = Mode::Cad;
 
@@ -1049,6 +1120,7 @@ where
         self.last_raw = 0;
         self.high_acp_workaround().await?;
         let steps = tables::tx_timeout_steps(&cfg, data.len());
+        self.verify_not_reset().await?;
         self.command(SET_TX, &tables::be24(steps)).await?;
         self.mode = Mode::Tx;
         Ok(())
@@ -1071,24 +1143,39 @@ where
 
     /// While receiving, SetRxBoosted at once, then ClearIrq (the command
     /// raises a spurious CMD_ERROR); otherwise on the next RX entry, where the
-    /// frequency is set (ZephCore `lr11xx_set_rx_boost`).
+    /// frequency is set (ZephCore `lr11xx_set_rx_boost`). An error if the chip may not have heard
+    /// it: the next RX entry writes it again.
     async fn set_rx_boosted(&mut self, on: bool) -> Result<(), Self::Error> {
         self.boost_wanted = on;
-        if self.mode == Mode::Rx && self.boost_chip != on {
+        if self.mode == Mode::Rx && self.boost_chip != Some(on) {
             self.set_rx_boosted_raw(on).await?;
             self.clear_irq_raw(IRQ_ALL).await?;
+            if self.boost_chip.is_none() {
+                return Err(Error::BusFault);
+            }
         }
         Ok(())
     }
 
-    /// SetSleep, cold start: only a reset or an NSS wake (which finds an
-    /// unconfigured chip) leaves it. The driver forgets `init` and `configure`.
+    /// SetSleep, cold start. NRESET is then held low (ZephCore holds every radio in reset at
+    /// power-off), so [`probe`](LoRaChip::probe) is required before the chip is used again. Held low
+    /// as well if the chip does not take the command or was never found (the error says so): it must
+    /// not draw power while the node is off.
     async fn sleep(&mut self) -> Result<(), Self::Error> {
-        self.ensure_probed()?;
-        self.set_sleep(false).await?;
+        let told = match self.ensure_probed() {
+            Ok(_) => self.set_sleep(false).await,
+            Err(e) => Err(e),
+        };
+        self.mode = Mode::Unknown;
         self.hw = None;
         self.cfg = None;
-        Ok(())
+        self.version = None;
+        self.reset.set_low().map_err(|_| Error::Pin)?;
+        match told {
+            // It sleeps all the same.
+            Err(Error::SettingsLost) => Ok(()),
+            told => told,
+        }
     }
 
     /// Port of ZephCore `lr11xx_recalibrate_locked`: warm sleep, wake,
@@ -1113,6 +1200,23 @@ where
         self.clear_irq_raw(IRQ_ALL).await?;
         self.mode = Mode::Standby;
         Ok(())
+    }
+
+    /// GetStatus, a bare read: the chip mode must be RX while the driver receives, the test
+    /// ZephCore's `lr11xx_rx_start` makes, and likewise after an RX entry that failed. The status
+    /// must not name a reset either, in any mode. A silent bus reads as mode 0 or 7. The chip's
+    /// settings have no readback here.
+    async fn check(&mut self) -> Result<ChipHealth, Self::Error> {
+        self.ensure_init()?;
+        let stat2 = self.get_status().await?.stat2;
+        let idle = !matches!(self.mode, Mode::Rx | Mode::Unknown);
+        Ok(match tables::chip_mode(stat2) {
+            CHIP_MODE_STBY_RC..=CHIP_MODE_TX if self.was_reset(stat2) => ChipHealth::Reset,
+            CHIP_MODE_RX => ChipHealth::Good,
+            CHIP_MODE_STBY_RC..=CHIP_MODE_TX if idle => ChipHealth::Good,
+            CHIP_MODE_STBY_RC..=CHIP_MODE_TX => ChipHealth::Reset,
+            _ => ChipHealth::NoAnswer,
+        })
     }
 
     /// No jammed-AGC fault on this part; drift is handled by

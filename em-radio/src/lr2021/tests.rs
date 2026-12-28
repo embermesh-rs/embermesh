@@ -55,9 +55,17 @@ struct Fake {
     last_status: u8,
     mode: u8,
     reset_mode: u8,
+    /// Stat2 bits 7:4: 2 after NRESET, until GetStatus is sent as a command.
+    cause: u8,
+    /// It stays all the same.
+    cause_sticks: bool,
+    /// Upcoming SetRx commands that do not take.
+    rx_entry_fails: usize,
     version: [u8; 2],
     mem: HashMap<u32, u32>,
     pram_takes: bool,
+    /// The supply dips when the patch is started.
+    dip_in_patch: bool,
     rx_fifo: Vec<u8>,
     rx_fifo_clears: usize,
     rx_len: u16,
@@ -69,6 +77,12 @@ struct Fake {
     /// the first GET_AND_CLEAR_IRQ.
     cad_stray_first: bool,
     cad_later: Option<bool>,
+    /// The first status read after SET_LORA_CAD has this in every byte.
+    bad_cad_answer: Option<u8>,
+    /// Raised together with CAD_DONE.
+    cad_extra_irq: u32,
+    /// From SET_LORA_CAD on every answer is zeros.
+    cad_goes_silent: bool,
     busy_stuck: bool,
     sleeping: bool,
     reset_log: Vec<bool>,
@@ -95,6 +109,7 @@ impl Fake {
 
     fn reset(&mut self) {
         self.mode = self.reset_mode;
+        self.cause = RESET_PIN;
         self.tcxo_set = false;
         self.errors = 0;
         self.irq = 0;
@@ -105,7 +120,10 @@ impl Fake {
     }
 
     fn stat(&self, cmd_status: u8) -> [u8; 2] {
-        [(cmd_status << 1) | u8::from(self.irq != 0), self.mode]
+        [
+            (cmd_status << 1) | u8::from(self.irq != 0),
+            self.cause << 4 | self.mode,
+        ]
     }
 
     fn apply(&mut self, w: &[u8]) {
@@ -118,6 +136,7 @@ impl Fake {
             f.last_status = CMD_STATUS_DATA;
         };
         match op {
+            GET_STATUS if !self.cause_sticks => self.cause = 0,
             GET_VERSION => read(self, self.version.to_vec()),
             GET_ERRORS => read(self, self.errors.to_be_bytes().to_vec()),
             CLEAR_ERRORS => self.errors = 0,
@@ -144,6 +163,10 @@ impl Fake {
                 self.mode = 0;
             }
             SET_STANDBY => self.mode = CHIP_MODE_STBY_RC,
+            ENABLE_PRAM if self.dip_in_patch => {
+                self.reset();
+                self.cause = RESET_POWER;
+            }
             ENABLE_PRAM => {
                 if self.pram_takes && self.mem.get(&PRAM_BASE) == Some(&PRAM_MAGIC) {
                     self.mem.insert(PRAM_MAGIC_ADDR, PRAM_MAGIC);
@@ -173,6 +196,7 @@ impl Fake {
             // The chip appends to the Tx FIFO; only CLEAR_TX_FIFO empties it.
             WRITE_TX_FIFO => self.tx_fifo.extend_from_slice(a),
             CLEAR_TX_FIFO => self.tx_fifo.clear(),
+            SET_RX if self.rx_entry_fails > 0 => self.rx_entry_fails -= 1,
             SET_RX => self.mode = 4,
             SET_TX => self.mode = 5,
             SET_LORA_CAD => {
@@ -181,6 +205,10 @@ impl Fake {
                     self.cad_later = self.cad_result;
                 } else if let Some(det) = self.cad_result {
                     self.irq |= IRQ_CAD_DONE | if det { IRQ_CAD_DETECTED } else { 0 };
+                    self.irq |= self.cad_extra_irq;
+                }
+                if self.cad_goes_silent {
+                    self.absent = Some(0);
                 }
             }
             GET_RX_PACKET_LENGTH => read(self, self.rx_len.to_be_bytes().to_vec()),
@@ -215,6 +243,11 @@ impl Fake {
                 let mut s = self.stat(self.last_status).to_vec();
                 s.extend(self.irq.to_be_bytes());
                 self.log.push(Frame::Status);
+                if self.irq & IRQ_CAD_DONE != 0
+                    && let Some(b) = self.bad_cad_answer.take()
+                {
+                    s.fill(b);
+                }
                 s
             }
         }
@@ -247,6 +280,8 @@ impl Fake {
     }
 }
 
+const SLEEP_OP: [u8; 2] = SET_SLEEP.to_be_bytes();
+
 struct Spi(Shared);
 
 impl spi::ErrorType for Spi {
@@ -264,6 +299,15 @@ impl SpiDevice for Spi {
                 Operation::Write(b) => {
                     wake = false;
                     w.extend_from_slice(b);
+                }
+                // A command that has its own window: the status comes out behind it.
+                Operation::TransferInPlace(buf) if w.is_empty() && buf.starts_with(&SLEEP_OP) => {
+                    wake = false;
+                    w.extend_from_slice(buf);
+                    buf[..2].copy_from_slice(&f.stat(f.last_status));
+                    if let Some(v) = f.absent {
+                        buf.fill(v);
+                    }
                 }
                 Operation::TransferInPlace(buf) => {
                     wake = false;
@@ -513,7 +557,7 @@ fn probe_retries_a_read_that_lost_the_busy_race() {
     assert!(matches!(
         block_on(d.probe()),
         Err(Error::NotFound {
-            stat: [0x04, 0x01],
+            stat: [0x04, 0x21],
             ..
         })
     ));
@@ -560,7 +604,7 @@ fn probe_rejects_undefined_chip_mode() {
         assert_eq!(
             block_on(d.probe()),
             Err(Error::NotFound {
-                stat: [0x06, mode],
+                stat: [0x06, 0x20 | mode],
                 version: [0x01, 0x18]
             })
         );
@@ -627,10 +671,15 @@ fn init_sequence() {
     assert_eq!(
         rest,
         [
+            // GetStatus as a command: the cause of the reset is cleared.
+            c(&[0x01, 0x00]),
+            Frame::Status,
             c(&[0x01, 0x01]),
             c(&[0x01, 0x2D, 0x00]),
-            c(&[0x01, 0x06, 0x80, 0x0F, 0xF8, 0x01]),
             c(&[0x01, 0x06, 0x80, 0x0F, 0xFC, 0x01]),
+            c(&[0x01, 0x06, 0x80, 0x0F, 0xF8, 0x01]),
+            c(&[0x01, 0x00]),
+            Frame::Status,
             // TCXO 1.6 V, 5 ms = 160 000 periods of 32 MHz.
             c(&[0x01, 0x20, 0x00, 0x00, 0x02, 0x71, 0x00]),
             // DIO8 as IRQ, pull-down.
@@ -674,8 +723,8 @@ fn init_skips_pram_for_other_firmware_and_tolerates_a_refusal() {
     block_on(d.probe()).unwrap();
     block_on(d.init(&HW)).unwrap();
     assert_eq!(f.borrow().count(ENABLE_PRAM), 1);
-    // Magic word absent: no type/version read, runs unpatched.
-    assert_eq!(f.borrow().count(READ_REGMEM32), 1);
+    // Magic word absent: runs unpatched.
+    assert_eq!(f.borrow().count(READ_REGMEM32), 2);
     assert_eq!(d.pram_version(), None);
 }
 
@@ -826,6 +875,7 @@ fn configure_sequence() {
         c(&[0x01, 0x10]),
     ];
     want.extend(rx_programme());
+    want.push(Frame::Status);
     assert_eq!(f.borrow().seq(), want);
     assert_eq!(d.config(), Some(&modem()));
     assert_eq!(d.mode(), Mode::Standby);
@@ -885,6 +935,20 @@ fn configure_retries_a_refused_front_end_calibration() {
         assert_eq!(f.borrow().count(CALIBRATE_FRONT_END), refusals + 1);
         assert_eq!(d.config(), Some(&modem()));
     }
+}
+
+/// A chip that was reset has no TCXO: a refusal is no matter of a signal on the air then.
+#[test]
+fn configure_tells_a_reset_chip_by_its_first_refused_calibration() {
+    let f = Fake::lr2021();
+    let mut d = initialised(&f);
+    f.borrow_mut().cause = RESET_POWER;
+    f.borrow_mut().fe_rejects = usize::MAX;
+    let e = block_on(d.configure(&modem())).unwrap_err();
+    assert_eq!(e, Error::SettingsLost);
+    assert_eq!(<Dut as LoRaChip>::error_health(&e), ChipHealth::Reset);
+    assert_eq!(f.borrow().count(CALIBRATE_FRONT_END), 1);
+    assert_eq!(d.config(), None);
 }
 
 /// Refused every time: bounded, and the driver neither receives nor transmits afterwards.
@@ -1061,6 +1125,7 @@ fn continuous_rx_sequence() {
     want.extend(rx_programme());
     want.push(c(&[0x02, 0x0C, 0xFF, 0xFF, 0xFF]));
     want.push(c(&CLEAR_ALL));
+    want.push(Frame::Status);
     assert_eq!(f.borrow().seq(), want);
     assert_eq!(f.borrow().irq, 0, "stale IRQs cleared");
     assert_eq!(d.mode(), Mode::Rx);
@@ -1396,6 +1461,7 @@ fn cad_free_busy_and_timeout() {
             c(&[0x01, 0x28, 0x00]),
             c(&[0x02, 0x27, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 54]),
             c(&CLEAR_ALL),
+            Frame::Status,
             c(&[0x02, 0x28]),
             c(&[0x01, 0x17]),
         ]
@@ -1512,7 +1578,77 @@ fn cad_then_tx_waits_again_after_an_irq_that_is_not_cad_done() {
     }
     assert_eq!(block_on(d.cad_then_tx(&p, &[1, 2, 3])), Ok(CadTx::Started));
     assert_eq!(d.mode(), Mode::Tx);
-    assert_eq!(f.borrow().count(GET_AND_CLEAR_IRQ), 2);
+    // The first is read with its error word and cleared, the CAD's own is not read that way.
+    assert_eq!(f.borrow().count(GET_AND_CLEAR_IRQ), 1);
+}
+
+/// The chip is on the air once the CAD is over: a verdict lost to a bad answer would have the frame
+/// sent again after its end.
+#[test]
+fn cad_then_tx_asks_again_after_a_bad_answer_and_keeps_the_tx_done() {
+    for bad in [0x00, 0xFF] {
+        for heard in [false, true] {
+            let f = Fake::lr2021();
+            let mut d = ready(&f);
+            let p = cad_params_for(&modem());
+            {
+                let mut st = f.borrow_mut();
+                st.cad_result = Some(heard);
+                st.bad_cad_answer = Some(bad);
+                // A frame shorter than the time until the driver looks.
+                st.cad_extra_irq = if heard { 0 } else { IRQ_TX_DONE };
+            }
+            let want = if heard { CadTx::Busy } else { CadTx::Started };
+            assert_eq!(block_on(d.cad_then_tx(&p, &[1, 2, 3])), Ok(want));
+            assert_eq!(f.borrow().bad_cad_answer, None);
+            assert_eq!(f.borrow().irq & (IRQ_CAD_DONE | IRQ_CAD_DETECTED), 0);
+            if !heard {
+                assert_eq!(block_on(d.take_irq()), Ok(Irq::TX_DONE));
+            }
+        }
+    }
+}
+
+/// An error latched beside CAD_DONE would hold the IRQ line high while the frame is on the air.
+#[test]
+fn cad_then_tx_clears_all_but_the_end_of_the_transmission() {
+    let others = IRQ_ERROR | IRQ_CMD_ERROR | IRQ_SYNC_WORD_HEADER_VALID | IRQ_PREAMBLE_DETECTED;
+    for end in [0, IRQ_TX_DONE, IRQ_TIMEOUT] {
+        let f = Fake::lr2021();
+        let mut d = ready(&f);
+        f.borrow_mut().cad_result = Some(false);
+        f.borrow_mut().cad_extra_irq = others | end;
+        assert_eq!(
+            block_on(d.cad_then_tx(&cad_params_for(&modem()), &[1, 2, 3])),
+            Ok(CadTx::Started)
+        );
+        assert_eq!(f.borrow().irq, end);
+    }
+}
+
+/// No answer at all: the chip is told to stop at once, not after the CAD's time limit.
+#[test]
+fn cad_then_tx_stops_the_chip_when_the_verdict_cannot_be_read() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    f.borrow_mut().cad_result = Some(false);
+    f.borrow_mut().cad_goes_silent = true;
+    assert_eq!(
+        block_on(d.cad_then_tx(&cad_params_for(&modem()), &[1, 2, 3])),
+        Err(Error::CadTimeout)
+    );
+    assert_eq!(f.borrow().cmds().last().unwrap(), &[0x01, 0x28, 0x00]);
+    assert_eq!(f.borrow().count(GET_AND_CLEAR_IRQ), 0);
+}
+
+#[test]
+fn a_busy_line_that_never_falls_counts_as_no_answer() {
+    let f = Fake::lr2021();
+    let mut d = initialised(&f);
+    f.borrow_mut().busy_stuck = true;
+    let e = block_on(d.configure(&modem())).unwrap_err();
+    assert_eq!(e, Error::BusyTimeout);
+    assert_eq!(<Dut as LoRaChip>::error_health(&e), ChipHealth::NoAnswer);
 }
 
 #[test]
@@ -1599,6 +1735,7 @@ fn tx_sequence() {
     want.push(c(&[0x00, 0x02, 0x11, 0x00, 1, 2, 3]));
     want.push(c(&[0x01, 0x11]));
     want.push(c(&CLEAR_ALL));
+    want.push(Frame::Status);
     // 5 s floor = 163 840 RTC steps.
     want.push(c(&[0x02, 0x0D, 0x02, 0x80, 0x00]));
     assert_eq!(f.borrow().seq(), want);
@@ -1678,6 +1815,7 @@ fn standby_rssi_errors_and_status() {
         Ok(Status {
             cmd_status: CMD_STATUS_DATA,
             chip_mode: 4,
+            was_reset: false,
             irq: IRQ_RX_DONE
         })
     );
@@ -1734,7 +1872,8 @@ fn rx_boost_toggle() {
     // Receiving: applied now; unchanged value sends nothing.
     f.borrow_mut().log.clear();
     block_on(d.set_rx_boost(true)).unwrap();
-    assert_eq!(f.borrow().seq(), [c(&[0x02, 0x01, 0x00, 0x07])]);
+    let boost_on = c(&[0x02, 0x01, 0x00, 0x07]);
+    assert_eq!(f.borrow().seq(), [boost_on, Frame::Status]);
     f.borrow_mut().log.clear();
     block_on(d.set_rx_boost(true)).unwrap();
     assert!(f.borrow().log.is_empty());
@@ -1748,7 +1887,26 @@ fn trait_boost_matches_inherent() {
     f.borrow_mut().log.clear();
     block_on(LoRaChip::set_rx_boosted(&mut d, false)).unwrap();
     assert!(!d.rx_boost());
-    assert_eq!(f.borrow().seq(), [c(&[0x02, 0x01, 0x00, 0x00])]);
+    let boost_off = c(&[0x02, 0x01, 0x00, 0x00]);
+    assert_eq!(f.borrow().seq(), [boost_off, Frame::Status]);
+}
+
+/// The caller then starts RX again, which writes it.
+#[test]
+fn a_boost_the_chip_did_not_hear_is_an_error() {
+    for miso in [0x00, 0xFF] {
+        let f = Fake::lr2021();
+        let mut d = ready(&f);
+        block_on(d.start_rx_continuous()).unwrap();
+        f.borrow_mut().absent = Some(miso);
+        assert_eq!(block_on(d.set_rx_boost(false)), Err(Error::NotReceiving));
+        f.borrow_mut().absent = None;
+        block_on(d.start_rx_continuous()).unwrap();
+        assert_eq!(
+            f.borrow().find(SET_RX_PATH).unwrap(),
+            [0x02, 0x01, 0x00, 0x00]
+        );
+    }
 }
 
 #[test]
@@ -1762,10 +1920,14 @@ fn sleep_without_retention_forgets_init() {
         [0x01, 0x27, 0x00, 0, 0, 0, 0]
     );
     assert_eq!(d.mode(), Mode::Unknown);
-    assert!(matches!(
+    assert_eq!(f.borrow().reset_log.last(), Some(&false));
+    assert_eq!(block_on(d.start_rx_continuous()), Err(Error::NotProbed));
+    block_on(d.probe()).unwrap();
+    assert_eq!(f.borrow().reset_log.last(), Some(&true));
+    assert_eq!(
         block_on(d.start_rx_continuous()),
         Err(Error::NotInitialized)
-    ));
+    );
     // Not probed: refused.
     let f2 = Fake::lr2021();
     let mut d2 = dut(&f2);
@@ -1784,6 +1946,109 @@ fn release_returns_parts() {
 }
 
 #[test]
+fn check_wants_the_chip_in_rx() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good), "standby");
+    block_on(d.start_rx_continuous()).unwrap();
+    f.borrow_mut().log.clear();
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Good));
+    assert_eq!(f.borrow().seq(), [Frame::Status], "one bare read");
+    f.borrow_mut().mode = CHIP_MODE_STBY_RC;
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+    for silent in [0x00, 0xFF] {
+        f.borrow_mut().mode = silent;
+        assert_eq!(block_on(d.check()), Ok(ChipHealth::NoAnswer));
+    }
+}
+
+/// By the cause of its last start, in any mode, and also when it receives again.
+#[test]
+fn check_sees_a_reset_chip_in_every_mode() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    for mode in 1..=5 {
+        for (cause, want) in [
+            (0, ChipHealth::Good),
+            (RESET_POWER, ChipHealth::Reset),
+            (RESET_PIN, ChipHealth::Reset),
+            // Wake-ups from sleep.
+            (5, ChipHealth::Good),
+            (6, ChipHealth::Good),
+        ] {
+            f.borrow_mut().mode = mode;
+            f.borrow_mut().cause = cause;
+            assert_eq!(block_on(d.check()), Ok(want), "mode {mode}, cause {cause}");
+        }
+    }
+}
+
+/// No CAD and no transmit starts, and the error says why.
+#[test]
+fn a_reset_chip_is_never_told_to_transmit() {
+    let p = cad_params_for(&modem());
+    for how in 0..3 {
+        let f = Fake::lr2021();
+        let mut d = ready(&f);
+        f.borrow_mut().cause = RESET_POWER;
+        let e = match how {
+            0 => block_on(d.start_tx(&[1, 2, 3])).unwrap_err(),
+            1 => block_on(d.cad(&p)).unwrap_err(),
+            _ => block_on(d.cad_then_tx(&p, &[1, 2, 3])).unwrap_err(),
+        };
+        assert_eq!(e, Error::SettingsLost);
+        assert_eq!(<Dut as LoRaChip>::error_health(&e), ChipHealth::Reset);
+        assert_eq!(f.borrow().count(SET_TX) + f.borrow().count(SET_LORA_CAD), 0);
+    }
+}
+
+/// Told while it takes the sleep command, because its wake names another cause.
+#[test]
+fn a_recalibration_finds_a_reset_chip() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    f.borrow_mut().cause = RESET_POWER;
+    assert_eq!(block_on(d.recalibrate()), Err(Error::SettingsLost));
+    assert_eq!(f.borrow().count(CALIBRATE), 0);
+}
+
+/// A chip that lost the patch differs from one that does not take it, which runs unpatched.
+#[test]
+fn a_reset_while_the_patch_is_loaded_fails_the_init() {
+    for (dip, want) in [(true, Err(Error::SettingsLost)), (false, Ok(()))] {
+        let f = Fake::lr2021();
+        f.borrow_mut().pram_takes = false;
+        f.borrow_mut().dip_in_patch = dip;
+        let mut d = dut(&f);
+        block_on(d.probe()).unwrap();
+        assert_eq!(block_on(d.init(&HW)), want);
+        assert_eq!(d.pram_version(), None);
+    }
+}
+
+#[test]
+fn an_rx_entry_that_does_not_take_is_repeated_once_then_an_error() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    f.borrow_mut().rx_entry_fails = 1;
+    block_on(d.start_rx_continuous()).unwrap();
+    assert_eq!((f.borrow().count(SET_RX), d.mode()), (2, Mode::Rx));
+    f.borrow_mut().rx_entry_fails = 2;
+    assert_eq!(block_on(d.start_rx_continuous()), Err(Error::NotReceiving));
+    // In standby, but not because the driver put it there.
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+}
+
+#[test]
+fn all_ones_irq_is_not_an_event() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    f.borrow_mut().irq = u32::MAX;
+    assert_eq!(block_on(d.take_irq()), Ok(Irq::empty()));
+}
+
+#[test]
 fn start_tx_from_rx_goes_through_standby_without_a_cad() {
     let f = Fake::lr2021();
     let mut d = ready(&f);
@@ -1798,4 +2063,69 @@ fn start_tx_from_rx_goes_through_standby_without_a_cad() {
     let tx = ops.iter().position(|&o| o == SET_TX).unwrap();
     assert!(standby < write && write < tx);
     assert_eq!(f.borrow().count(SET_LORA_CAD), 0);
+}
+
+/// Semtech's driver is the only word for it that GetStatus clears the cause. Where it does not, the
+/// chip must work without it: a reset is then seen by the mode alone.
+#[test]
+fn a_cause_that_does_not_clear_is_ignored_until_the_next_init() {
+    let f = Fake::lr2021();
+    f.borrow_mut().cause_sticks = true;
+    let mut d = dut(&f);
+    let lines = crate::test_log::count("does not clear", || {
+        for _ in 0..2 {
+            block_on(d.probe()).unwrap();
+            block_on(d.init(&HW)).unwrap();
+            assert_ne!(f.borrow().cause, 0);
+            block_on(d.configure(&modem())).unwrap();
+            block_on(d.start_rx_continuous()).unwrap();
+            assert_eq!(block_on(d.check()), Ok(ChipHealth::Good));
+            block_on(d.recalibrate()).unwrap();
+            f.borrow_mut().cause = RESET_POWER;
+            block_on(d.start_tx(&[1, 2, 3])).unwrap();
+            assert_eq!(block_on(d.check()), Ok(ChipHealth::Good));
+        }
+    });
+    assert_eq!(lines, 1, "said once, not at every restart");
+    // The mode still tells.
+    block_on(d.start_rx_continuous()).unwrap();
+    f.borrow_mut().mode = CHIP_MODE_STBY_RC;
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+    // A chip that clears it is believed again.
+    f.borrow_mut().cause_sticks = false;
+    block_on(d.probe()).unwrap();
+    block_on(d.init(&HW)).unwrap();
+    f.borrow_mut().cause = RESET_POWER;
+    assert_eq!(block_on(d.check()), Ok(ChipHealth::Reset));
+}
+
+/// It takes the settings and says that it receives, but runs without what `init` set.
+#[test]
+fn a_reset_chip_is_neither_configured_nor_receiving() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    f.borrow_mut().cause = RESET_POWER;
+    let e = block_on(d.start_rx_continuous()).unwrap_err();
+    assert_eq!(e, Error::SettingsLost);
+    assert_eq!(<Dut as LoRaChip>::error_health(&e), ChipHealth::Reset);
+    assert_eq!(block_on(d.configure(&modem())), Err(Error::SettingsLost));
+    assert_eq!(block_on(d.start_rx_continuous()), Err(Error::NotConfigured));
+}
+
+/// A chip that hangs, or that a restart did not find, draws no power while the node is off.
+#[test]
+fn sleep_holds_a_dead_chip_in_reset() {
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    f.borrow_mut().busy_stuck = true;
+    assert_eq!(block_on(LoRaChip::sleep(&mut d)), Err(Error::BusyTimeout));
+    assert_eq!(f.borrow().reset_log.last(), Some(&false));
+
+    let f = Fake::lr2021();
+    let mut d = ready(&f);
+    f.borrow_mut().absent = Some(0xFF);
+    assert!(block_on(d.probe()).is_err());
+    assert_eq!(f.borrow().reset_log.last(), Some(&true));
+    assert_eq!(block_on(LoRaChip::sleep(&mut d)), Err(Error::NotProbed));
+    assert_eq!(f.borrow().reset_log.last(), Some(&false));
 }

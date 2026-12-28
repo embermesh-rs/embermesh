@@ -94,6 +94,8 @@ pub struct FakeNode {
     pub folder_hold: bool,
     /// Refuses every storage command with this error, when set.
     pub storage_error: Option<StorageError>,
+    /// The card goes on writing a backup after the command to delete it, as on the device.
+    pub delete_later: bool,
     /// The passphrase of the backup in progress, until the UI takes it.
     pub pending_passphrase: Option<Passphrase>,
     /// The packet log, newest first; edit through [`FakeNode::log_packet`].
@@ -260,6 +262,7 @@ impl FakeNode {
             folder_held: None,
             folder_hold: false,
             storage_error: None,
+            delete_later: false,
             pending_passphrase: None,
             packets: Vec::new(),
             limits: Some(SAMPLE_LIMITS),
@@ -684,6 +687,7 @@ impl FakeNode {
             snr_x4,
             sent_as_flood: false,
             via_app: false,
+            other_channel: false,
             #[cfg(feature = "apps")]
             by_card_app: false,
         })
@@ -710,6 +714,7 @@ impl FakeNode {
             snr_x4: None,
             sent_as_flood: flood,
             via_app: false,
+            other_channel: false,
             #[cfg(feature = "apps")]
             by_card_app: false,
         })
@@ -776,6 +781,8 @@ impl FakeNode {
                 other_ids: 0,
                 overflow: false,
                 damaged: false,
+                full: false,
+                backup_full: false,
                 rebuilt: false,
             };
         });
@@ -1059,6 +1066,7 @@ fn alloc_channels() -> Vec<ChannelSummary> {
     ] {
         v.push(ChannelSummary {
             idx,
+            tag: u32::from(idx) + 1,
             name: name(nm),
             kind,
             unread,
@@ -1388,6 +1396,7 @@ impl UiNode for FakeNode {
                     }
                 });
             }
+            StorageCommand::DeleteBackup if self.delete_later => {}
             StorageCommand::DeleteBackup => {
                 self.set_storage(|s| s.state = StorageState::Ready);
             }
@@ -2430,6 +2439,15 @@ fn msg_detail_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     ));
     out.push(("msgdetail-sent-resend-ask", msg_sheet(&mut n, chan, &[13])));
     out.push(("msgdetail-sent-new-ask", msg_sheet(&mut n, chan, &[1, 13])));
+    // One that was written to the channel that had the slot before.
+    if let Some(m) = n.msgs.iter_mut().find(|m| m.id == id) {
+        m.other_channel = true;
+    }
+    n.refresh_for_test();
+    out.push((
+        "msgdetail-other-channel-ask",
+        msg_sheet(&mut n, chan, &[1, 13]),
+    ));
 
     // Sent a moment ago, nobody heard it yet; a failed DM; an app DM acked along a path.
     let mut n = FakeNode::sample();
@@ -3235,6 +3253,28 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
         .1,
     ));
     out.push((
+        "storage-full",
+        storage_screen(StorageState::Ready, |s| {
+            s.warn = true;
+            s.full = true;
+            s.free_mb = 0;
+        })
+        .1,
+    ));
+    let (mut n, mut ui) = storage_screen(
+        StorageState::Working {
+            what: StorageJob::Backup,
+            pct: 63,
+        },
+        |_| {},
+    );
+    n.set_storage(|s| {
+        s.state = StorageState::Ready;
+        s.backup_full = true;
+    });
+    ui.sync(&mut n, t);
+    out.push(("storage-backup-full-toast", ui));
+    out.push((
         "storage-damaged",
         storage_screen(StorageState::Ready, |s| s.damaged = true).1,
     ));
@@ -3273,7 +3313,7 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     out.push(("storage-overflow-on", ui));
 
     // Dialogs over Home.
-    let dialogs: [(&'static str, StorageState); 5] = [
+    let dialogs: [(&'static str, StorageState); 6] = [
         ("dialog-first-use", StorageState::NeedsConsent),
         (
             "dialog-rolled-back",
@@ -3282,6 +3322,10 @@ fn storage_scenarios(out: &mut Vec<(&'static str, Ui)>) {
         (
             "dialog-not-fat",
             StorageState::NotReadable(NotReadable::NotFat),
+        ),
+        (
+            "dialog-card-full",
+            StorageState::NotReadable(NotReadable::Full),
         ),
         ("dialog-card-lost", StorageState::Lost),
         ("dialog-card-not-writable", StorageState::NotWritable),

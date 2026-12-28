@@ -44,6 +44,10 @@ pub const EV_MSG_LIGHT_ON: MeshEvent = MeshEvent::role(16);
 pub const EV_MSG_LIGHT_OFF: MeshEvent = MeshEvent::role(17);
 /// Stop the find-me alert (any press on the device).
 pub const EV_FIND_STOP: MeshEvent = MeshEvent::role(18);
+/// Let an incoming message turn the screen on, or redraw an e-paper (persisted as `wake`).
+pub const EV_MSG_WAKE_ON: MeshEvent = MeshEvent::role(19);
+/// Leave a dark screen as it is for an incoming message.
+pub const EV_MSG_WAKE_OFF: MeshEvent = MeshEvent::role(20);
 
 /// How long a time source tag stays shown after the sync (ZephCore
 /// `CONFIG_ZEPHCORE_UI_TIME_SOURCE_FRESH_HOURS`, 12).
@@ -125,6 +129,12 @@ pub fn apply_prefs_events(ev: MeshEvent, p: &mut NodePrefs) -> bool {
     put(
         &mut p.msg_light,
         pick(ev, EV_MSG_LIGHT_ON, EV_MSG_LIGHT_OFF),
+        &mut changed,
+    );
+    // `wake_on_msg` is "on" too; the pick is inverted so that off still wins.
+    put(
+        &mut p.wake_on_msg,
+        pick(ev, EV_MSG_WAKE_OFF, EV_MSG_WAKE_ON).map(|off| !off),
         &mut changed,
     );
     changed
@@ -366,6 +376,15 @@ mod tests {
         assert!(!apply_prefs_events(EV_MSG_LIGHT_ON, &mut p), "already on");
         assert!(apply_prefs_events(EV_MSG_LIGHT_OFF, &mut p));
         assert_eq!(p.msg_light, 0);
+
+        assert_eq!(p.wake_on_msg, 1, "on by default");
+        assert!(apply_prefs_events(EV_MSG_WAKE_OFF, &mut p));
+        assert_eq!(p.wake_on_msg, 0);
+        assert!(!apply_prefs_events(EV_MSG_WAKE_OFF, &mut p), "already off");
+        assert!(apply_prefs_events(EV_MSG_WAKE_ON, &mut p));
+        assert_eq!(p.wake_on_msg, 1);
+        assert!(apply_prefs_events(EV_MSG_WAKE_ON | EV_MSG_WAKE_OFF, &mut p));
+        assert_eq!(p.wake_on_msg, 0, "off wins");
     }
 
     #[test]
@@ -407,6 +426,11 @@ mod tests {
             EV_GPS_ON,
             EV_OFFGRID_OFF,
             EV_OFFGRID_ON,
+            EV_MSG_LIGHT_ON,
+            EV_MSG_LIGHT_OFF,
+            EV_FIND_STOP,
+            EV_MSG_WAKE_ON,
+            EV_MSG_WAKE_OFF,
         ];
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {

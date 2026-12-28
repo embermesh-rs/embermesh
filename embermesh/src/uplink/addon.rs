@@ -180,6 +180,9 @@ pub trait UplinkHook {
         id: &LocalIdentity,
         f: &StatusFacts<'_>,
     ) -> (Option<SntpSample>, Option<u32>);
+    /// Whether the time server should be asked again soon: the role has a reading that nothing
+    /// confirms yet. The default does nothing.
+    fn ask_time_again(&mut self, _again: bool) {}
     /// Whether the uplink is turned on.
     fn enabled(&self) -> bool;
     /// Line `i` of the help for the uplink commands (`help brokers`), `None` past the last.
@@ -1365,6 +1368,10 @@ impl<U: UplinkPort> UplinkHook for UplinkAddon<U> {
         self.run_status_timer(now_ms, f.epoch, f);
         self.next_at = Some(self.next_deadline(now_ms));
         (None, self.next_at)
+    }
+
+    fn ask_time_again(&mut self, again: bool) {
+        self.port.want_time(again);
     }
 
     fn enabled(&self) -> bool {

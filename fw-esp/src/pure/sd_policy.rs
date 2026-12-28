@@ -8,6 +8,7 @@
 //! then waits for the user. Layout: `"EMC1" | count u8 | count * (card_id[16] | counter u64 LE)`,
 //! the most recently used entry last. A damaged file reads as an empty table.
 
+use em_ui::model::{StorageState, StorageStatus};
 use heapless::Vec;
 
 /// The file in the node's internal flash.
@@ -261,6 +262,101 @@ impl WriteRetry {
     }
 }
 
+/// How many opens of the card try to read the message history after a start.
+const HISTORY_TRIES: u8 = 3;
+
+/// Whether to read the message history when the card is opened. It is read once after a start. A
+/// card error ends the session, so the next open tries again, but not for ever: at a spot that
+/// can never be read the store would not get ready.
+#[derive(Debug)]
+pub struct HistoryLoad {
+    tries_left: u8,
+}
+
+impl HistoryLoad {
+    /// Not read yet.
+    pub const fn new() -> Self {
+        Self {
+            tries_left: HISTORY_TRIES,
+        }
+    }
+
+    /// Whether to read it now.
+    pub fn is_due(&self) -> bool {
+        self.tries_left > 0
+    }
+
+    /// The read ended, or there is no memory for it: not again until a restart.
+    pub fn done(&mut self) {
+        self.tries_left = 0;
+    }
+
+    /// The card failed on the way. `true` when that was the last try: what was read is used then.
+    pub fn failed(&mut self) -> bool {
+        self.tries_left = self.tries_left.saturating_sub(1);
+        self.tries_left == 0
+    }
+}
+
+impl Default for HistoryLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether the card is full, as the user is told: once, until there is more room than there was
+/// when a write did not fit. A small write can come and go meanwhile.
+#[derive(Debug, Default)]
+pub struct FullCard {
+    /// The most bytes that were free when a write did not fit.
+    free: Option<u64>,
+}
+
+impl FullCard {
+    /// Nothing found the card full.
+    pub const fn new() -> Self {
+        Self { free: None }
+    }
+
+    /// A write did not fit while `free` bytes were free.
+    pub fn found(&mut self, free: u64) {
+        self.free = Some(self.free.map_or(free, |f| f.max(free)));
+    }
+
+    /// The card has `free` bytes free. `true` when that ends the full card: what was skipped may be
+    /// written now.
+    pub fn made_room(&mut self, free: u64) -> bool {
+        self.free.take_if(|f| free > *f).is_some()
+    }
+
+    /// Whether the card is full.
+    pub fn is_full(&self) -> bool {
+        self.free.is_some()
+    }
+}
+
+/// Notes a complete backup in the status, to be shown before anything else is written: what fails
+/// after that is no failure of the backup. `clock`: the time, if the node has one.
+pub fn backup_done(st: &mut StorageStatus, clock: Option<u32>) {
+    st.backups = st.backups.saturating_add(1);
+    st.last_backup = clock.filter(|&t| t != 0).or(st.last_backup);
+}
+
+/// The status after the card failed: without its figures, but with the count of the backups. The UI
+/// may not have seen it go up yet, and must not take a complete backup for a failed one.
+/// `failing`: writes failed, and none has worked since.
+pub fn lost_status(st: &StorageStatus, failing: bool) -> StorageStatus {
+    StorageStatus {
+        state: if failing {
+            StorageState::NotWritable
+        } else {
+            StorageState::Lost
+        },
+        backups: st.backups,
+        ..StorageStatus::default()
+    }
+}
+
 /// Whether `/sd_ctr` may be written: the table changed since the last write, and the last write
 /// (if any this boot) is [`CTR_WRITE_MS`] ago.
 pub fn ctr_write_due(changed: bool, last_write_ms: Option<u64>, now_ms: u64) -> bool {
@@ -379,6 +475,74 @@ mod tests {
         assert!(r.is_failing());
         r.worked(Write::Index);
         assert!(!r.is_failing());
+    }
+
+    #[test]
+    fn a_failed_history_load_is_tried_on_the_next_two_opens() {
+        let mut h = HistoryLoad::new();
+        for last in [false, false, true] {
+            assert!(h.is_due());
+            assert_eq!(h.failed(), last);
+        }
+        // Given up: the next open gets the store ready without it.
+        assert!(!h.is_due());
+        assert!(h.failed() && !h.is_due());
+        // A read that worked is not repeated, also after a failure before it.
+        let mut h = HistoryLoad::new();
+        assert!(!h.failed());
+        h.done();
+        assert!(!h.is_due());
+    }
+
+    #[test]
+    fn a_full_card_stays_full_until_there_is_more_room() {
+        let mut f = FullCard::new();
+        assert!(!f.is_full() && !f.made_room(0));
+        f.found(4_096);
+        // A channels snapshot takes a cluster and gives one back; the contacts still do not fit.
+        for free in [4_096, 3_584, 4_096] {
+            assert!(!f.made_room(free) && f.is_full(), "{free}");
+        }
+        // Records fill the rest, and do not fit then: no more room by that.
+        f.found(0);
+        assert!(!f.made_room(4_096) && f.is_full());
+        // The user deletes something.
+        assert!(f.made_room(4_097) && !f.is_full());
+        assert!(!f.made_room(1 << 30), "said once");
+    }
+
+    /// The write of the index right after a backup fails, and the card is lost before the UI looks.
+    #[test]
+    fn a_complete_backup_still_counts_on_a_card_that_is_lost_right_after_it() {
+        let writing = StorageStatus {
+            backups: 2,
+            last_backup: Some(100),
+            free_mb: 5,
+            full: true,
+            ..StorageStatus::default()
+        };
+        let mut st = writing;
+        backup_done(&mut st, Some(200));
+        assert_eq!((st.backups, st.last_backup), (3, Some(200)));
+        for (failing, state) in [
+            (false, StorageState::Lost),
+            (true, StorageState::NotWritable),
+        ] {
+            let want = StorageStatus {
+                state,
+                backups: 3,
+                ..StorageStatus::default()
+            };
+            assert_eq!(lost_status(&st, failing), want);
+            // One that was not complete does not count.
+            assert_eq!(lost_status(&writing, failing).backups, 2);
+        }
+        // Without a clock the time of the one before stays.
+        for clock in [None, Some(0)] {
+            let mut st = writing;
+            backup_done(&mut st, clock);
+            assert_eq!((st.backups, st.last_backup), (3, Some(100)));
+        }
     }
 
     #[test]

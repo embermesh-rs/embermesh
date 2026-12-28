@@ -12,8 +12,11 @@ default = []
 # the drawing of its text, and the contract for opening apps from the card. Only in the images that
 # can run apps.
 apps = ["dep:em-appkit"]
+# Bench only (the T-Deck's `ota-bench` image): the picture of what the UI draws for the USB console
+# (`ui shot`), with the rules for the pages it may not show. Under `cfg(test)` it is always built.
+shot = []
 # Host-only: the PNG simulator and the FakeNode (std).
-sim = ["dep:png", "dep:em-lua", "apps"]
+sim = ["dep:png", "dep:em-lua", "apps", "shot"]
 # Host-only: the font generator binary and its regeneration test (fontdue 0.9.5; never a firmware dependency).
 fontgen = ["dep:fontdue"]
 # Host-only: the boot splash logo generator binary and its regeneration test (reads PNGs with png).
@@ -50,6 +53,10 @@ required-features = ["logogen"]
 
 [[example]]
 name = "render_all"
+required-features = ["sim"]
+
+[[example]]
+name = "shot_dump"
 required-features = ["sim"]
 
 [[example]]

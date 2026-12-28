@@ -822,15 +822,18 @@ class Shell(unittest.TestCase):
         r = self.flash(elf)
         self.assertEqual(r.returncode, 0, r.stderr)
         kinds = [c.split()[0] for c in self.calls()]
-        self.assertEqual(kinds, ["list", "download", "write", "write", "reset", "read"])
+        self.assertEqual(kinds, ["list", "download"] + ["write"] * 4 + ["reset", "read"])
         self.assertIn("--verify", self.calls()[1])
         self.assertTrue(self.calls()[1].endswith("image.elf"), "a private copy is flashed")
         self.assertNotIn("app.elf", self.calls()[1])
-        # The leftover: GPREGRET[1] and the marker word of the retained block (not the clock
-        # words, not UICR), cleared after the download and before the reset.
+        # The leftover: GPREGRET[1] and the marker word of the retained block, for each main
+        # stack size (not the clock words, not UICR), cleared after the download and before the
+        # reset.
         self.assertTrue(self.calls()[2].endswith("b32 0x5010E504 0"), self.calls()[2])
         self.assertTrue(self.calls()[3].endswith("b32 0x20039FEC 0"), self.calls()[3])
-        self.assertIn("b32 0x0 1", self.calls()[5])
+        self.assertTrue(self.calls()[4].endswith("b32 0x20039BEC 0"), self.calls()[4])
+        self.assertTrue(self.calls()[5].endswith("b32 0x200393EC 0"), self.calls()[5])
+        self.assertIn("b32 0x0 1", self.calls()[7])
         self.assert_all_pinned()
 
     def test_flash_refuses_an_out_of_window_elf_without_touching_the_probe(self):
@@ -862,7 +865,7 @@ class Shell(unittest.TestCase):
         elf.write_bytes(make_elf(segments=[(0, 64)]))
         self.assertEqual(self.flash(elf).returncode, 0)
         writes = [c for c in self.calls() if c.split()[0] == "write"]
-        self.assertEqual(len(writes), 2)
+        self.assertEqual(len(writes), 4)
         for c in writes:
             addr = int(c.split()[-2], 16)
             self.assertTrue(0x20000000 <= addr < 0x20040000 or 0x5010E000 <= addr < 0x5010F000, c)

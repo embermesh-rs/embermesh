@@ -213,7 +213,17 @@ pub mod fw;
 #[cfg(feature = "apps")]
 mod prompt;
 pub mod shade;
+#[cfg(any(test, feature = "shot"))]
+mod shot;
 pub mod touch;
+
+/// Text typed in a chat that was closed before it was sent.
+struct Draft {
+    conv: ConvId,
+    /// [`ChannelSummary::tag`](crate::model::ChannelSummary::tag) of a channel.
+    tag: Option<u32>,
+    text: String,
+}
 
 /// The user interface state.
 pub struct Ui {
@@ -292,6 +302,8 @@ pub struct Ui {
     flash: Option<(heapless::String<80>, bool, u32)>,
     reveal_until: Option<u32>,
     chat: Option<Chat>,
+    /// What was typed and not sent in the chat that was closed last.
+    draft: Option<Draft>,
     sheet: Option<Sheet>,
     /// The quick settings shade, while it is open.
     shade: Option<shade::Shade>,
@@ -304,6 +316,10 @@ pub struct Ui {
     pub(crate) files: Option<crate::screens::files::Files>,
     storage_back: Screen,
     pub(crate) pass: PassFlow,
+    /// The user deleted the backup that is being written: how it ends is no news.
+    backup_deleted: bool,
+    /// The backup that is being written is complete, whatever happens to the card after that.
+    backup_saved: bool,
     /// The page about an app that ended, while it is up.
     #[cfg(any(test, feature = "apps"))]
     app_page: Option<app_page::AppPage>,
@@ -364,6 +380,17 @@ fn collect_all<T: Clone>(hint: usize, mut run: impl FnMut(&mut dyn FnMut(&T))) -
         }
         cap = cap + extra + cap / 4;
     }
+}
+
+/// Whether the card is busy with a backup.
+fn backing(s: StorageState) -> bool {
+    matches!(
+        s,
+        StorageState::Working {
+            what: StorageJob::Backup,
+            ..
+        }
+    )
 }
 
 fn deadline_passed(now: u32, d: u32) -> bool {
@@ -522,6 +549,7 @@ impl Ui {
             flash: None,
             reveal_until: None,
             chat: None,
+            draft: None,
             sheet: None,
             shade: None,
             toast: None,
@@ -531,6 +559,8 @@ impl Ui {
             files: None,
             storage_back: Screen::Home,
             pass: PassFlow::new(),
+            backup_deleted: false,
+            backup_saved: false,
             #[cfg(any(test, feature = "apps"))]
             app_page: None,
             #[cfg(feature = "apps")]
@@ -1084,15 +1114,15 @@ impl Ui {
 
     fn storage_changed(&mut self, old: &StorageStatus) {
         let (o, n) = (old.state, self.storage.state);
-        let backing = |s: StorageState| {
-            matches!(
-                s,
-                StorageState::Working {
-                    what: StorageJob::Backup,
-                    ..
-                }
-            )
-        };
+        let full = self.storage.full;
+        // A notice about the card that is no longer true goes.
+        self.dialog_pending.take_if(|k| match k {
+            DialogKind::ChannelReplaced => false,
+            DialogKind::Unreadable(NotReadable::Full) => !full && (old.full || o != n),
+            _ => o != n,
+        });
+        // Only a higher count is a new file.
+        self.backup_saved |= backing(o) && self.storage.backups > old.backups;
         if o != n {
             let dialog = match n {
                 StorageState::NeedsConsent => Some(DialogKind::FirstUse),
@@ -1109,15 +1139,49 @@ impl Ui {
                 StorageState::NotWritable => Some(DialogKind::NotWritable),
                 _ => None,
             };
-            // The Storage screen says the same in its own words.
-            self.dialog_pending = dialog.filter(|_| self.storage_view.is_none());
-            if backing(o) && !backing(n) && !self.pass.active {
-                if self.storage.backups != old.backups {
+            if let Some(k) = dialog {
+                self.notify_card(k);
+            }
+            if backing(o) && !backing(n) {
+                let saved = core::mem::take(&mut self.backup_saved);
+                if core::mem::take(&mut self.backup_deleted) {
+                    // "Backup deleted" was shown when the user chose it.
+                } else if !saved {
+                    if self.pass.active {
+                        // The words are of a file that is gone. The user may be writing them down
+                        // while the screen is dark.
+                        self.pass.wipe();
+                        self.sheet = None;
+                        self.light_up();
+                    }
+                    let why = if self.storage.backup_full {
+                        "Card full. Nothing was saved."
+                    } else {
+                        "Nothing was saved."
+                    };
+                    self.show_toast(None, "Backup failed", why, true);
+                } else if !self.pass.active {
                     self.show_toast(None, "Backup saved", "", false);
-                } else {
-                    self.show_toast(None, "Backup failed", "Nothing was saved.", true);
                 }
             }
+        }
+        // Said once, when the card gets full: it stays full until there is room again.
+        if full && !old.full {
+            self.notify_card(DialogKind::Unreadable(NotReadable::Full));
+        }
+    }
+
+    /// Has a dialog about the card open next. The Storage screen says the same in its own words.
+    fn notify_card(&mut self, kind: DialogKind) {
+        if self.storage_view.is_none() {
+            self.notify(kind);
+        }
+    }
+
+    /// Has a dialog open next, unless a more serious one waits.
+    fn notify(&mut self, kind: DialogKind) {
+        if self.dialog_pending.is_none_or(|k| k.rank() <= kind.rank()) {
+            self.dialog_pending = Some(kind);
         }
     }
 
@@ -1193,7 +1257,53 @@ impl Ui {
     fn reload_channels(&mut self, node: &dyn UiNode) {
         self.channels = collect_all(self.channels.len(), |f| node.for_each_channel(f));
         self.rebuild_visible(Section::Chats);
+        self.drop_replaced();
         self.update_chat_meta();
+    }
+
+    /// [`ChannelSummary::tag`](crate::model::ChannelSummary::tag) of the channel `conv` goes to.
+    fn conv_tag(&self, conv: ConvId) -> Option<u32> {
+        let ConvId::Channel(i) = conv else {
+            return None;
+        };
+        self.channels.iter().find(|c| c.idx == i).map(|c| c.tag)
+    }
+
+    /// Whether the slot of `conv` holds another channel than the one with `tag`. A slot that is
+    /// empty takes no text, so it does not count.
+    fn replaced(&self, conv: ConvId, tag: Option<u32>) -> bool {
+        self.conv_tag(conv).is_some_and(|t| tag != Some(t))
+    }
+
+    /// Ends what the user was writing to a channel whose slot holds another one now: it must not
+    /// go there. The dialog takes the keys, so that nothing still being typed acts elsewhere.
+    fn drop_replaced(&mut self) {
+        let chat = self.chat.as_ref().map(|c| (c.conv, c.tag));
+        let quick = self.quick.as_ref().map(|q| (q.conv, q.tag));
+        let draft = self.draft.as_ref().map(|d| (d.conv, d.tag));
+        if draft.is_some_and(|(c, t)| self.replaced(c, t)) {
+            self.draft = None;
+        }
+        if chat.is_some_and(|(c, t)| self.replaced(c, t)) {
+            self.chat = None;
+            if matches!(self.sheet, Some(Sheet::Message { .. } | Sheet::Ask { .. })) {
+                self.sheet = None;
+            }
+        } else if quick.is_some_and(|(c, t)| self.replaced(c, t)) {
+            self.quick = None;
+        } else {
+            return;
+        }
+        self.gesture = None;
+        self.notify(DialogKind::ChannelReplaced);
+    }
+
+    /// Before a text goes out: the channels may have changed since the last [`Ui::sync`].
+    fn check_channels(&mut self, node: &dyn UiNode) {
+        let read = self.revs.map(|r| r.channels);
+        if read.is_some_and(|r| r != node.revisions().channels) {
+            self.reload_channels(node);
+        }
     }
 
     /// Re-reads the packet log (at most [`radio::PACKET_LOG_MAX`], newest first).
@@ -1533,13 +1643,16 @@ impl Ui {
             return;
         }
         // While a quick reply is being typed the keys belong to it: a toast that pops up must
-        // not turn Enter into "open the toast's chat" or Backspace into "dismiss".
+        // not turn Enter into "open the toast's chat" or Backspace into "dismiss". The same goes
+        // for text in the open chat: there a key only dismisses the toast, and then acts.
         if self.quick.is_none()
             && self.shade.is_none()
             && let Some(t) = &self.toast
             && let Some(conv) = t.conv
         {
             match ev {
+                InputEvent::Key(_) if self.drafting() => self.toast = None,
+                InputEvent::Click if self.drafting() => {}
                 InputEvent::Key(Key::Enter) | InputEvent::Click => {
                     self.toast = None;
                     self.open_chat(conv, node);
@@ -1621,6 +1734,10 @@ impl Ui {
 
     /// Sends the text of an own message as a new message.
     fn do_send_new(&mut self, node: &mut dyn UiNode, msg: &Message) {
+        self.check_channels(node);
+        if self.chat.is_none() {
+            return;
+        }
         match node.send_text(msg.conv, &msg.text) {
             Ok(_) => self.reload_chat(node),
             Err(e) => self.show_toast(None, "Send failed", send_error_text(e), true),
@@ -1669,10 +1786,12 @@ impl Ui {
                                 Action::SendNew => AskKind::SendNew,
                                 _ => AskKind::Trace,
                             };
-                            if kind == AskKind::Trace || overlay::needs_ask(&msg, detail.as_deref())
+                            let who = overlay::asks_who(kind, &msg);
+                            if kind == AskKind::Trace
+                                || who
+                                || overlay::needs_ask(&msg, detail.as_deref())
                             {
-                                #[cfg(feature = "apps")]
-                                let to = overlay::is_failed_app_msg(&msg).then(|| {
+                                let to = who.then(|| {
                                     self.reload_convs(node);
                                     self.conv_name(msg.conv)
                                 });
@@ -1681,7 +1800,6 @@ impl Ui {
                                     msg,
                                     // Cancel is highlighted: a stray Enter sends nothing.
                                     sel: 1,
-                                    #[cfg(feature = "apps")]
                                     to,
                                 });
                             } else if kind == AskKind::Resend {
@@ -1725,8 +1843,11 @@ impl Ui {
                     }
                     Action::DeleteBackup => {
                         self.pass.wipe();
+                        self.backup_deleted = backing(self.storage.state);
                         if self.storage_cmd(node, StorageCommand::DeleteBackup) {
                             self.show_toast(None, "Backup deleted", "", false);
+                        } else {
+                            self.backup_deleted = false;
                         }
                     }
                     Action::KeepBackup => {
@@ -2181,6 +2302,7 @@ impl Ui {
             accent,
             text,
             max_text: node.max_text_bytes(conv),
+            tag: self.conv_tag(conv),
         });
     }
 
@@ -2207,6 +2329,7 @@ impl Ui {
     }
 
     fn send_quick(&mut self, node: &mut dyn UiNode) {
+        self.check_channels(node);
         let Some(q) = self.quick.as_ref() else {
             return;
         };
@@ -2232,7 +2355,10 @@ impl Ui {
         let Some(q) = self.quick.take() else {
             return;
         };
+        // A text kept for this chat stays kept: the reply takes the field.
+        let draft = self.draft.take();
         self.open_chat(q.conv, node);
+        self.draft = draft;
         if let Some(chat) = self.chat.as_mut() {
             chat.cursor = q.text.len();
             chat.compose = q.text;
@@ -3211,6 +3337,7 @@ impl Ui {
     // ---- chat -----------------------------------------------------------------------------------
 
     fn open_chat(&mut self, conv: ConvId, node: &mut dyn UiNode) {
+        self.close_chat();
         let accent = match conv {
             ConvId::Dm(_) => theme::CHATS,
             ConvId::Channel(_) => theme::CHANNELS,
@@ -3229,9 +3356,15 @@ impl Ui {
         let mut v = Vec::new();
         let got = node.messages(conv, None, chat::PAGE, &mut |m| v.push(m.clone()));
         chat.exhausted = got < chat::PAGE;
+        chat.tag = self.conv_tag(conv);
         chat.set_today(self.today());
         chat.set_messages(v);
         chat.scroll_to_first_unread(unread);
+        // The text comes back, the focus stays on the messages: a second Enter must not send it.
+        if let Some(d) = self.draft.take_if(|d| d.conv == conv) {
+            chat.cursor = d.text.len();
+            chat.compose = d.text;
+        }
         self.quick = None;
         self.chat = Some(chat);
         self.update_chat_meta();
@@ -3240,8 +3373,23 @@ impl Ui {
         }
     }
 
+    /// Closes the open chat, if there is one. Text that was not sent is kept until the chat is
+    /// opened again, or another one closes with text.
     fn close_chat(&mut self) {
-        self.chat = None;
+        if let Some(c) = self.chat.take()
+            && !c.compose.is_empty()
+        {
+            self.draft = Some(Draft {
+                conv: c.conv,
+                tag: c.tag,
+                text: c.compose,
+            });
+        }
+    }
+
+    /// Whether the open chat's text field holds text: a notice must not take the user from it.
+    pub(crate) fn drafting(&self) -> bool {
+        self.chat.as_ref().is_some_and(|c| !c.compose.is_empty())
     }
 
     fn chat_input(&mut self, ev: InputEvent, node: &mut dyn UiNode) {
@@ -3275,6 +3423,10 @@ impl Ui {
                         let m = m.clone();
                         self.open_message_sheet(m, MsgPage::Info, node);
                     }
+                }
+                // With text in the field it is meant for that.
+                InputEvent::Key(Key::Backspace) if !chat.compose.is_empty() => {
+                    chat.focus = Focus::Compose;
                 }
                 InputEvent::Key(Key::Backspace) => self.close_chat(),
                 InputEvent::Key(Key::Char(b)) => {
@@ -3319,6 +3471,7 @@ impl Ui {
     }
 
     fn send(&mut self, node: &mut dyn UiNode) {
+        self.check_channels(node);
         let Some(chat) = self.chat.as_mut() else {
             return;
         };

@@ -102,6 +102,19 @@ impl Irq {
         .union(Irq::HEADER_ERR);
 }
 
+/// Answer of [`LoRaChip::check`](crate::LoRaChip::check).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipHealth {
+    /// The chip answers and holds its settings, as far as the driver can tell.
+    Good,
+    /// The driver has no check.
+    Unsupported,
+    /// Nothing answers: the bus reads zeros, ones or a state no chip has.
+    NoAnswer,
+    /// A chip answers, but not as it was left: it lost its settings or is not receiving.
+    Reset,
+}
+
 /// What a chip needs from the layer above, beyond the common trait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ChipCaps {

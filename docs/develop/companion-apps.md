@@ -50,7 +50,8 @@ bytes:
 
 The node answers with `RESP_CODE_DEVICE_INFO` (code 13), an 82-byte frame with the firmware version
 code, the contact and channel limits, the BLE PIN, the build date, the manufacturer and the version
-string. It arrives as `3e 52 00 0d ...`. Over TCP the PIN field is 0.
+string. It arrives as `3e 52 00 0d ...`. Over TCP the PIN field is 0. The version string is
+`EmberMesh v1.19.0.1`; on a pre-release it is `v1.19.0.1-rc.8`, which is all that the field holds.
 
 The framing is implemented in `frame.rs` of `ember-meshcore` (`meshcore/src/frame.rs`), and for TCP
 in `em-app/src/link/tcp.rs`. The USB link is `em-app/src/link/usb.rs`.

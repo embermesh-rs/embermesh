@@ -1516,6 +1516,85 @@ fn moving_chunks_to_ext_power_cut_sweep() {
     });
 }
 
+// ---- a server's marks files on the smallest `/lfs` ----
+
+use meshcore::acl::{ClientAcl, FORGOTTEN_MARKS, MAX_CLIENTS, PERM_ACL_ADMIN};
+use meshcore::identity::{Identity, LocalIdentity};
+
+/// The nRF54L15's `/lfs`, the smallest of all boards (`fw-nrf/src/chip/nrf54l/layout.rs`).
+type SmallestDev = RamBlockDevice<{ 23 * 4096 }>;
+
+/// A full access list from `keys`: every entry an admin with a login and a request mark, and as
+/// many marks of read-only shared logins that are gone as the shared marks file holds, all from
+/// `ts` on.
+fn full_acl(keys: &[Identity], ts: u32) -> std::boxed::Box<ClientAcl> {
+    let mut acl = std::boxed::Box::new(ClientAcl::new());
+    let (admins, shared) = keys.split_at(MAX_CLIENTS);
+    for key in shared {
+        acl.put_shared_client(key, 1).unwrap().last_timestamp = ts;
+        assert_eq!(acl.remove_shared(1), 1);
+    }
+    for key in admins {
+        let c = acl.put_client(key, PERM_ACL_ADMIN).unwrap();
+        c.permissions = PERM_ACL_ADMIN;
+        c.last_timestamp = ts;
+        c.last_req_timestamp = ts + 1;
+    }
+    acl
+}
+
+/// The marks files are replaced through a second copy, so they need a spare block. The smallest
+/// volume has it even when every file a server can have is there at its largest, the packet log
+/// included (which stops at 8 free blocks, so this is fuller than a node gets).
+#[test]
+fn the_smallest_volume_has_room_to_replace_the_marks_files() {
+    use embermesh::datastore::{ACL_FILE_MAX, REGIONS_FILE_MAX, ServerStore};
+    use embermesh::prefs::json::PREFS_JSON_MAX;
+    use meshcore::acl::{
+        ACL_MARKS_FILE_MAX, ACL_MARKS_TRAILER_MAX, ACL_SHARED_FILE_MAX, ACL_TS_FILE_MAX,
+    };
+
+    on_big_stack(|| {
+        let (mut s, _) = LfsStore::<SmallestDev, NoExt>::open(SmallestDev::new(), None);
+        for (path, n) in [
+            (paths::SERVER_IDENTITY, 96),
+            (paths::SERVER_IDENTITY_BAD, 96),
+            (paths::SERVER_PREFS_JSON, PREFS_JSON_MAX),
+            (paths::SERVER_PREFS_LEGACY, 352),
+            (paths::REGIONS, REGIONS_FILE_MAX),
+            (paths::FILTER, 1924),
+            ("/packet_log", 8192),
+            ("/packet_log.1", 8192),
+        ] {
+            block_on(s.write_atomic(path, &mut Fill(n))).expect(path);
+        }
+        let keys: Vec<Identity> = (0..MAX_CLIENTS + FORGOTTEN_MARKS)
+            .map(|n| *LocalIdentity::from_seed(&[n as u8 + 1; 32]).identity())
+            .collect();
+        let trailer = [7u8; ACL_MARKS_TRAILER_MAX];
+        let save = |s: &mut LfsStore<SmallestDev, NoExt>, ts: u32| {
+            let mut store = ServerStore::new(&mut *s, BuildDefaults::default());
+            block_on(store.save_acl_with(&full_acl(&keys, ts), |_| true, &trailer))
+        };
+        assert_eq!(save(&mut s, 100), Ok(()));
+        for (path, n) in [
+            (paths::ACL, ACL_FILE_MAX),
+            (paths::ACL_TS, ACL_TS_FILE_MAX),
+            (paths::ACL_MARKS, ACL_MARKS_FILE_MAX),
+            (paths::ACL_SHARED, ACL_SHARED_FILE_MAX),
+        ] {
+            assert_eq!(block_on(s.len(path)), Ok(n as u32), "{path} at its largest");
+        }
+        let free = free_int(&mut s);
+        assert!(free >= 1, "no block to spare");
+        // Many flushes, so the directory's log fills and is compacted too.
+        for ts in 101..130 {
+            assert_eq!(save(&mut s, ts), Ok(()), "flush {ts}");
+            assert_eq!(free_int(&mut s), free, "flush {ts} leaves nothing behind");
+        }
+    });
+}
+
 #[test]
 fn only_an_unmountable_internal_volume_reports_unmountable() {
     let mut junk = Int::new();

@@ -3,7 +3,8 @@
 //! Port of ZephCore `NoiseFloorEstimator.h`, the RSSI timing helpers of
 //! `radio_common.h` and the constants of `radio_tuning.h`. Pure arithmetic;
 //! the radio service owns the sampler (when to read, the idle-RX guards, the
-//! median-of-N burst) and feeds each median in here.
+//! median-of-N burst, the second reading of a suspicious one) and feeds each
+//! median in here.
 
 /// EMA weight is `1 / 2^EMA_SHIFT`; also the number of warm-up ticks.
 pub const EMA_SHIFT: u32 = 3;
@@ -17,13 +18,19 @@ pub const SAMPLING_THRESHOLD_DB: i32 = 14;
 pub const CEILING_DBM: i32 = -50;
 /// dB above the floor at which the channel counts as visibly busy.
 pub const QUIET_GUARD_DB: i32 = 7;
+/// A sample this many dB below the floor is read again before it counts.
+pub const CONFIRM_DB: i32 = 6;
+/// Time until that second reading, ms. The SX126x's GetRssiInst answers about -127 dBm when the
+/// receiver starts and takes about 8 ms to climb to the channel's level.
+pub const CONFIRM_DELAY_MS: u64 = 10;
 
 /// Outcome of [`NoiseFloorEstimator::update`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Update {
     /// First sample: the floor was seeded from it.
     Seeded,
-    /// The sample was taken as interference and ignored.
+    /// The sample was taken as interference, or was too low to be a reading of the channel, and
+    /// ignored.
     Rejected,
     /// The sample was folded into the floor.
     Updated,
@@ -55,7 +62,8 @@ impl NoiseFloorEstimator {
         self.floor.is_some()
     }
 
-    /// Ticks since seeding (wraps at 255; only the low bits matter).
+    /// Ticks since seeding, up to 255, then from 240 again: only the low bits matter once the
+    /// warm-up is over, and it must not come round again.
     pub fn tick(&self) -> u8 {
         self.unguarded
     }
@@ -66,13 +74,27 @@ impl NoiseFloorEstimator {
         self.floor.is_none_or(|f| rssi <= f + QUIET_GUARD_DB)
     }
 
-    /// Fold one sample in, clamped to `[floor_min, CEILING_DBM]`.
+    /// Whether to read again, [`CONFIRM_DELAY_MS`] later, before `rssi` counts: a first sample,
+    /// or one [`CONFIRM_DB`] or more below the floor. A receiver that has just started is a
+    /// likelier cause than a quieter channel.
+    pub fn wants_confirm(&self, rssi: i32) -> bool {
+        self.floor.is_none_or(|f| rssi <= f - CONFIRM_DB)
+    }
+
+    /// Fold one sample in, clamped to [`CEILING_DBM`].
     ///
-    /// The first `2^EMA_SHIFT` ticks accept every sample; after that a sample
+    /// A sample below `floor_min` ([`floor_min_dbm`]) is rejected: no channel reads that low.
+    ///
+    /// The first `2^EMA_SHIFT` ticks accept every other sample and weigh them
+    /// equally (a running mean), so that a bad seed neither locks the real
+    /// floor out nor lingers. After that a sample
     /// [`SAMPLING_THRESHOLD_DB`] or more above the floor is rejected, except
     /// every [`UNGUARDED_INTERVAL`]th tick so that a sustained rise is still
     /// tracked. The step rounds to nearest, symmetric in sign.
     pub fn update(&mut self, rssi: i32, floor_min: i32) -> Update {
+        if rssi < floor_min {
+            return Update::Rejected;
+        }
         let clamp = |v: i32| v.max(floor_min).min(CEILING_DBM);
         let Some(floor) = self.floor else {
             self.floor = Some(clamp(rssi));
@@ -82,13 +104,20 @@ impl NoiseFloorEstimator {
         let w = 1i32 << EMA_SHIFT;
         let warmup = i32::from(self.unguarded) < w;
         let periodic = !warmup && self.unguarded & (UNGUARDED_INTERVAL - 1) == 0;
-        self.unguarded = self.unguarded.wrapping_add(1);
+        // 1/2, 1/3 .. 1/w during warm-up.
+        let div = w.min(i32::from(self.unguarded) + 2);
+        // ZephCore's counter wraps to 0, which repeats the warm-up every 256 ticks: one sample of
+        // interference then counts for half the floor.
+        self.unguarded = self
+            .unguarded
+            .checked_add(1)
+            .unwrap_or(u8::MAX - (UNGUARDED_INTERVAL - 1));
         if !warmup && !periodic && rssi >= floor + SAMPLING_THRESHOLD_DB {
             return Update::Rejected;
         }
         let diff = rssi - floor;
-        let half = if diff > 0 { w / 2 } else { -(w / 2) };
-        self.floor = Some(clamp(floor + (diff + half) / w));
+        let half = if diff > 0 { div / 2 } else { -(div / 2) };
+        self.floor = Some(clamp(floor + (diff + half) / div));
         Update::Updated
     }
 }
@@ -151,6 +180,16 @@ pub fn floor_min_dbm(bw_hz: u32) -> i32 {
 mod tests {
     use super::*;
 
+    /// An estimator at `floor`, past warm-up.
+    fn warmed(floor: i32, floor_min: i32) -> NoiseFloorEstimator {
+        let mut e = NoiseFloorEstimator::new();
+        for _ in 0..=1 << EMA_SHIFT {
+            e.update(floor, floor_min);
+        }
+        assert_eq!(e.floor(), floor);
+        e
+    }
+
     #[test]
     fn seeds_then_warms_up() {
         let mut e = NoiseFloorEstimator::new();
@@ -159,16 +198,18 @@ mod tests {
         assert!(e.is_quiet(-20));
         assert_eq!(e.update(-110, -126), Update::Seeded);
         assert_eq!(e.floor(), -110);
-        // Warm-up: a sample far above the floor is still taken.
-        // diff = 40 -> (40 + 4) / 8 = 5.
+        // Warm-up: a sample far above the floor is still taken, and weighs as much as the seed.
+        // diff = 40 -> (40 + 1) / 2 = 20.
         assert_eq!(e.update(-70, -126), Update::Updated);
-        assert_eq!(e.floor(), -105);
+        assert_eq!(e.floor(), -90);
     }
 
     #[test]
-    fn seed_is_clamped() {
+    fn seed_is_checked_and_clamped() {
         let mut e = NoiseFloorEstimator::new();
-        e.update(-140, -126);
+        assert_eq!(e.update(-140, -126), Update::Rejected);
+        assert!(!e.is_seeded());
+        assert_eq!(e.update(-126, -126), Update::Seeded);
         assert_eq!(e.floor(), -126);
         let mut e = NoiseFloorEstimator::new();
         e.update(-20, -126);
@@ -177,8 +218,8 @@ mod tests {
 
     #[test]
     fn rounding_is_symmetric() {
-        let mut e = NoiseFloorEstimator::new();
-        e.update(-100, -126);
+        // Past warm-up the step is 1/8.
+        let mut e = warmed(-100, -126);
         // diff -3: (-3 - 4) / 8 = 0 (truncation toward zero, as in C).
         e.update(-103, -126);
         assert_eq!(e.floor(), -100);
@@ -211,6 +252,26 @@ mod tests {
         assert_eq!(e.update(f + 30, -126), Update::Updated);
     }
 
+    /// The tick counter runs on for ever, the warm-up comes once.
+    #[test]
+    fn the_warm_up_does_not_come_round_again() {
+        let mut e = warmed(-110, -126);
+        for i in 0..2_000 {
+            let periodic = e.tick().is_multiple_of(UNGUARDED_INTERVAL);
+            let was = e.floor();
+            let got = e.update(-70, -126);
+            if periodic {
+                // At most an eighth of the 40 dB.
+                assert_eq!(got, Update::Updated, "sample {i}");
+                assert!(e.floor() - was <= 5, "sample {i}: {was} to {}", e.floor());
+            } else {
+                assert_eq!(got, Update::Rejected, "sample {i}");
+            }
+            // Back to the quiet level, to keep the 40 dB.
+            e.floor = Some(-110);
+        }
+    }
+
     #[test]
     fn quiet_guard() {
         let mut e = NoiseFloorEstimator::new();
@@ -231,15 +292,18 @@ mod tests {
         assert_eq!(sort_and_median(&mut s), -100);
     }
 
-    // UNIT-NOISE-001..004: moved from embermesh `ext/noise_floor.rs` (W6),
-    // IDs and expected values unchanged.
+    // UNIT-NOISE-001..005: IDs and expected values of ZephCore 1.19.1
+    // (`tests/unit/radio_tests.cpp`).
 
     /// UNIT-NOISE-001.
     #[test]
     fn unit_noise_001_seed_within_clamp() {
         let mut e = NoiseFloorEstimator::new();
         assert!(!e.is_seeded() && e.floor() == 0 && e.is_quiet(-20));
-        assert_eq!(e.update(-130, -123), Update::Seeded);
+        // Below the thermal floor: not a reading, so it cannot seed.
+        assert_eq!(e.update(-130, -123), Update::Rejected);
+        assert!(!e.is_seeded());
+        assert_eq!(e.update(-123, -123), Update::Seeded);
         assert_eq!(e.floor(), -123);
         let mut hot = NoiseFloorEstimator::new();
         assert_eq!(hot.update(-40, -123), Update::Seeded);
@@ -283,26 +347,24 @@ mod tests {
     /// UNIT-NOISE-003.
     #[test]
     fn unit_noise_003_rounding_symmetric_dead_zone() {
-        let mut down = NoiseFloorEstimator::new();
-        down.update(-100, -130);
+        let mut down = warmed(-100, -130);
         for _ in 0..200 {
             down.update(-110, -130);
         }
         assert_eq!(down.floor(), -107);
-        let mut up = NoiseFloorEstimator::new();
-        up.update(-110, -130);
-        for _ in 0..7 {
-            up.update(-100, -130);
-        }
-        let mut one = NoiseFloorEstimator::new();
-        one.update(-100, -130);
+        let mut one = warmed(-100, -130);
         one.update(-96, -130);
         assert_eq!(one.floor(), -99);
         one.update(-103, -130);
         assert_eq!(one.floor(), -100);
         one.update(-97, -130);
         assert_eq!(one.floor(), -100);
-        assert!(up.floor() > -110 && up.floor() <= -103);
+        // The same upwards.
+        let mut up = warmed(-110, -130);
+        for _ in 0..200 {
+            up.update(-100, -130);
+        }
+        assert_eq!(up.floor(), -103);
     }
 
     /// UNIT-NOISE-004.
@@ -317,6 +379,29 @@ mod tests {
         assert!(!e.is_quiet(-110 + QUIET_GUARD_DB + 1));
     }
 
+    /// UNIT-NOISE-005.
+    #[test]
+    fn unit_noise_005_warmup_mean_and_confirm() {
+        // A low seed (the dip after the receiver starts) is mostly gone after warm-up.
+        let mut e = NoiseFloorEstimator::new();
+        assert!(e.wants_confirm(-104)); // unseeded: every seed is read twice
+        e.update(-112, -126);
+        for _ in 0..1 << EMA_SHIFT {
+            e.update(-104, -126);
+        }
+        assert!((-106..=-104).contains(&e.floor()), "{}", e.floor());
+        // Seeded: only readings well below the floor are read again.
+        let f = e.floor();
+        assert!(!e.wants_confirm(f - CONFIRM_DB + 1));
+        assert!(e.wants_confirm(f - CONFIRM_DB));
+        // The chip's empty reading below the thermal floor never moves the floor.
+        assert_eq!(e.update(-127, -126), Update::Rejected);
+        assert_eq!(e.floor(), f);
+        // A genuine drop above the thermal floor is still tracked.
+        assert_eq!(e.update(f - 10, -126), Update::Updated);
+        assert!(e.floor() < f);
+    }
+
     #[test]
     fn median_odd_and_empty() {
         assert_eq!(sort_and_median(&mut []), 0);
@@ -326,7 +411,9 @@ mod tests {
     #[test]
     fn floor_min_above_ceiling_does_not_panic() {
         let mut e = NoiseFloorEstimator::new();
-        e.update(-80, -40);
+        e.update(-30, -40);
+        assert_eq!(e.floor(), CEILING_DBM);
+        e.update(-30, -40);
         assert_eq!(e.floor(), CEILING_DBM);
     }
 

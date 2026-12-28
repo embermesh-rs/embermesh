@@ -27,7 +27,8 @@ pub enum LinkTrust {
     /// TCP over WiFi, which has no authentication (as upstream): the companion refuses from it
     /// the private key import, `get wifi.pwd`, signing, the Bluetooth PIN read and set, granting
     /// the remote-CLI permission on a contact, `set find.allow`, `set wifi.keyexport`, and
-    /// factory reset (`CMD_FACTORY_RESET` and the CLI `erase`). It also refuses the private key
+    /// factory reset (`CMD_FACTORY_RESET` and the CLI `erase`), and the CLI `start dfu`,
+    /// `poweroff` and `shutdown`. It also refuses the private key
     /// export, unless the owner turned `wifi.keyexport` on (off by default).
     Untrusted,
 }
@@ -84,6 +85,13 @@ pub trait CompanionLink {
     /// [write-busy](Self::is_write_busy).
     fn has_dump_room(&self) -> bool {
         !self.is_write_busy()
+    }
+    /// Whether the next reply to the client that asked would be lost: the link takes it
+    /// ([`try_send`](Self::try_send) is `Ok`) and drops it, as TCP does while its queue is full.
+    /// A [busy](Self::is_write_busy) link that refuses the frame loses nothing, because the sender
+    /// retries: false. Default: false.
+    fn would_drop_reply(&self) -> bool {
+        false
     }
     /// Queues a whole frame or nothing.
     ///
@@ -218,7 +226,7 @@ mod tests {
     #[test]
     fn null_link_is_inert() {
         let mut l = NullLink;
-        assert!(!l.is_connected() && !l.is_write_busy());
+        assert!(!l.is_connected() && !l.is_write_busy() && !l.would_drop_reply());
         assert_eq!(l.try_send(&[1, 2]), Ok(()));
         assert_eq!(l.try_recv(), None);
         assert_eq!(l.take_event(), None);

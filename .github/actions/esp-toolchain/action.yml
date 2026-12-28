@@ -3,7 +3,8 @@ description: >
   Install the Espressif Rust toolchain (rustup toolchain `esp`, Xtensa GCC and clang, from espup)
   and espflash, plus CMake and make for the from-C MbedTLS build, at the versions pinned in .github/scripts/install-esp-toolchain.sh, and put
   LIBCLANG_PATH and the Xtensa GCC on the environment of the following steps. The toolchain and the
-  two cargo-installed tools are cached under a key of that script, so bumping a pin refreshes it.
+  two cargo-installed tools are cached under a key of that script, so bumping a pin refreshes it. Not
+  on a release tag: there they are installed anew, not taken from what an earlier run saved.
   This repository must be checked out at $GITHUB_WORKSPACE/embermesh first. The fw-esp crates need
   ember-meshcore beside it as well (the ember-meshcore action).
 
@@ -11,6 +12,7 @@ runs:
   using: composite
   steps:
     - name: Cache the Espressif toolchain, espup and espflash
+      if: ${{ github.ref_type != 'tag' }}
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |

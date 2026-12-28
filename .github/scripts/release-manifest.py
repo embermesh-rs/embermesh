@@ -10,16 +10,20 @@ the expected ones: per nRF52 board the maint package (kind "maint-dfu"), the wip
 ("wipe-dfu") and the wipe UF2 ("wipe-uf2"); the OTAFIX bootloader updater packages the lock names
 ("otafix-dfu", with a `bootloader` object made from the lock); the GDFU ones likewise ("gdfu-dfu",
 whose `bootloader` object also has the radio `band`) with GDFU's licence, tools/gdfu-LICENSE.txt
-(kind "license"); Lua's licence, tools/LICENSE-lua.txt (the same kind; also published on its own as
-LICENSE-lua.txt); and tools/em-web.tar.gz, kind "em-web"; board and role are null where they do not
+(kind "license"); our licence, the third-party notices and Lua's licence, tools/LICENSE,
+tools/THIRD_PARTY_NOTICES.txt and tools/LICENSE-lua.txt (the same kind; also published on their
+own, without tools/); and tools/em-web.tar.gz, kind "em-web"; board and role are null where they do not
 apply). The nRF52 DFU entries carry sdReq, read from the zip's own manifest.json (for a bootloader
 package it must be the one SoftDevice the lock names).
 
 GDFU has its own kind because a flasher drops the kinds it does not know: one that does not know
 GDFU must not offer it as OTAFIX.
 
-Environment: GITHUB_SHA (40 hex, the commit), EM_OTA_PUBKEY (64 hex, the ESP OTA key the images
-were built with), SOURCE_DATE_EPOCH (optional, the "created" time; otherwise now).
+Environment: GITHUB_SHA (40 hex, the commit), EMBER_MESHCORE_SHA (40 hex, the commit of the protocol
+library ember-meshcore every image was built with: `emberMeshcoreCommit`), EM_OTA_PUBKEY (64 hex, the
+ESP OTA key the images were built with), SOURCE_DATE_EPOCH (optional, the "created" time; otherwise
+now). A reader of format 1 ignores fields it does not know (the web flasher does), so a new field
+such as `emberMeshcoreCommit` needs no new format.
 Standard library only. The signature is made over the exact bytes of the output (xtask
 sign-manifest); this script never sees a key.
 """
@@ -74,7 +78,7 @@ HELTEC_BOARDS = {
 }
 HELTEC_MERGED = ["companion", "repeater", "room_server", "sensor", "kiss", "observer"]
 HELTEC_OTA = ["companion", "repeater", "room_server", "observer"]
-# The LilyGo T-Deck (untested) has the companion only.
+# The LilyGo T-Deck (released) has the companion only.
 TDECK_PREFIX, TDECK_BOARD = "lilygo_tdeck", "lilygo-tdeck"
 # file-name role -> manifest role (the names `cargo xtask` uses)
 ROLE = {
@@ -119,7 +123,8 @@ def table():
             yield f"{prefix}_{r}.ota", "esp-ota", board, ROLE[r]
     yield f"{TDECK_PREFIX}_companion-merged.bin", "esp-merged", TDECK_BOARD, ROLE["companion"]
     yield f"{TDECK_PREFIX}_companion.ota", "esp-ota", TDECK_BOARD, ROLE["companion"]
-    yield LUA_LICENSE, "license", None, None
+    for name in LICENSES:
+        yield name, "license", None, None
 
 
 def tool_table():
@@ -144,7 +149,9 @@ def load_lock(path, script="otafix_lock"):
 
 EM_WEB = "tools/em-web.tar.gz"  # the web flasher's wasm package, in the tools bundle
 GDFU_LICENSE = "tools/gdfu-LICENSE.txt"  # the licence of the GDFU binaries in the bundle
-LUA_LICENSE = "LICENSE-lua.txt"  # the licence of the Lua in the T-Deck images; also in the bundle
+# Published on their own and in the bundle: our licence, those of the third-party code in the images,
+# and Lua's (in the T-Deck images).
+LICENSES = ("LICENSE", "THIRD_PARTY_NOTICES.txt", "LICENSE-lua.txt")
 
 
 def die(msg):
@@ -184,6 +191,9 @@ def main():
     commit = os.environ.get("GITHUB_SHA", "")
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         die("GITHUB_SHA is not 40 lowercase hex digits")
+    library = os.environ.get("EMBER_MESHCORE_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", library):
+        die("EMBER_MESHCORE_SHA is not 40 lowercase hex digits")
     ota_key = os.environ.get("EM_OTA_PUBKEY", "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{64}", ota_key):
         die("EM_OTA_PUBKEY is not 64 hex digits")
@@ -212,7 +222,7 @@ def main():
         for e in pins["entries"]:
             expected[f"tools/{e['package']}"] = (kind, e["board"], (pins, e))
     expected[GDFU_LICENSE] = ("license", None, None)
-    expected[f"tools/{LUA_LICENSE}"] = ("license", None, None)
+    expected.update({f"tools/{name}": ("license", None, None) for name in LICENSES})
     expected[EM_WEB] = ("em-web", None, None)
     try:
         with tarfile.open(bundle, "r:gz") as t:
@@ -250,8 +260,8 @@ def main():
     if not all(re.fullmatch(r"(tools/)?[A-Za-z0-9._-]+", p) for p in paths):
         die("a path does not match the site's rule")
 
-    manifest = {"format": 1, "tag": tag, "version": m.group(1), "prerelease": m.group(2) is not None,
-                "commit": commit, "created": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    manifest = {"format": 1, "tag": tag, "version": tag.removeprefix("v"), "prerelease": m.group(2) is not None,
+                "commit": commit, "emberMeshcoreCommit": library, "created": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "otaKey": ota_key, "files": files}
     sys.stdout.write(json.dumps(manifest, indent=1) + "\n")
 

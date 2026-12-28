@@ -414,7 +414,8 @@ mod hw {
     }
 
     /// Sends the mesh loop's frames to the client, each with its header. A frame that cannot be
-    /// handed to the socket within [`SEND_STALL_MS`] ends the session.
+    /// handed to the socket within [`SEND_STALL_MS`] ends the session. The next frame is asked for
+    /// only once this one is in the socket: [`TcpShared::next_tx`] relies on it.
     async fn write_loop(w: &mut TcpWriter<'_>, link: &'static TcpShared) -> End {
         loop {
             let mut frame = link.next_tx().await;

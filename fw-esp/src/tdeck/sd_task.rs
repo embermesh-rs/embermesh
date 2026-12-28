@@ -65,6 +65,11 @@
 //!   busy, does not. The saves of apps have their own limit, and one that waits goes before the
 //!   next try.
 //!
+//! - **Full card**: the oldest piece of the history makes room for a write that does not fit
+//!   (`SdStore::with_room`), once the free space is counted. Without an old piece the session goes
+//!   on: records are written while the open segment has slots and wait then, a snapshot is skipped
+//!   until there is room, and `StorageStatus::full` tells the user.
+//!
 //! Every store call is blocking and bounded (a command and a few blocks, or one unit of
 //! background work); the task yields or sleeps between them, and the radio's interrupt executor
 //! preempts it.
@@ -117,7 +122,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::chip::rng::EspEntropy;
 use crate::chip::shared_spi::SdPort;
-use crate::pure::sd_policy::{self, CtrTable, FILE_MAX, Write, WriteRetry};
+use crate::pure::sd_policy::{self, CtrTable, FILE_MAX, FullCard, HistoryLoad, Write, WriteRetry};
 
 type Card = SdCard<SdPort>;
 pub(super) type Store = SdStore<Card, SdRng>;
@@ -515,9 +520,12 @@ struct Task {
     last_checkpoint: u64,
     /// When to write again after a failure.
     retry: WriteRetry,
+    /// Whether a write found the card full.
+    full: FullCard,
     /// The manifest counter seen last: a higher one says that a commit worked.
     counter: u64,
-    preloaded: bool,
+    /// Whether the message history is still to be read.
+    history: HistoryLoad,
     /// The channels snapshot that waits for the contacts snapshot to be written.
     channels: Option<Zeroizing<Vec<u8>>>,
     /// The backup written last this boot (`DeleteBackup` removes it).
@@ -569,8 +577,9 @@ async fn sd_task() {
         appended: false,
         last_checkpoint: now_ms(),
         retry: WriteRetry::new(),
+        full: FullCard::new(),
         counter: 0,
-        preloaded: false,
+        history: HistoryLoad::new(),
         channels: None,
         last_backup_no: None,
         card_id: [0; 16],
@@ -604,14 +613,8 @@ impl Task {
                     );
                     match self.session(card).await {
                         End::Lost => {
-                            self.status = StorageStatus {
-                                state: if self.retry.is_failing() {
-                                    StorageState::NotWritable
-                                } else {
-                                    StorageState::Lost
-                                },
-                                ..StorageStatus::default()
-                            };
+                            self.status =
+                                sd_policy::lost_status(&self.status, self.retry.is_failing());
                             SD.set_status(self.status);
                             LOST_PROBE
                         }
@@ -695,6 +698,7 @@ impl Task {
                     OpenError::Card => return End::Lost,
                     OpenError::NotFat => NotReadable::NotFat,
                     OpenError::HeaderDamaged => NotReadable::HeaderDamaged,
+                    OpenError::Full => NotReadable::Full,
                     OpenError::Fs | OpenError::NoFolder => NotReadable::CardError,
                 };
                 self.set_state(StorageState::NotReadable(nr));
@@ -774,9 +778,41 @@ impl Task {
             let _ = self.probe(store);
             End::Lost
         } else {
-            self.set_state(StorageState::NotReadable(NotReadable::CardError));
+            self.set_state(StorageState::NotReadable(match e {
+                SdError::Full => NotReadable::Full,
+                _ => NotReadable::CardError,
+            }));
             End::Unusable
         }
+    }
+
+    /// Runs a write that may not fit: the oldest piece of the history makes room for it, if there
+    /// is one. `None`: the card is full, which is no error of the card, so the session goes on.
+    fn with_room<T>(
+        &mut self,
+        store: &mut Store,
+        write: impl FnMut(&mut Store) -> Result<T, SdError>,
+    ) -> Result<Option<T>, SdError> {
+        let r = store.with_room(write)?;
+        if r.is_none() {
+            self.found_full(store)?;
+        }
+        Ok(r)
+    }
+
+    /// A write did not fit. The status says so from the next [`refresh`](Self::refresh) on.
+    fn found_full(&mut self, store: &mut Store) -> Result<(), SdError> {
+        if !self.full.is_full() {
+            warn!("sd: card full; what does not fit is not written");
+        }
+        // Not counted yet (a halt): any free space counts as more room.
+        let free = if self.counted {
+            store.usage()?.free_bytes
+        } else {
+            0
+        };
+        self.full.found(free);
+        Ok(())
     }
 
     /// The card holds older data than this node saw (or its manifests were rebuilt, so its age
@@ -835,7 +871,7 @@ impl Task {
                 match store.snapshot_step(&mut cur, SNAP_READ_CHUNKS, &mut |b| {
                     contacts.extend_from_slice(b)
                 }) {
-                    Ok(true) if self.preloaded => {
+                    Ok(true) if !self.history.is_due() => {
                         Timer::after_micros(u64::from(sd_policy::step_pause_us(
                             t.elapsed().as_micros(),
                             crate::chip::shared_spi::display_idle_ms(),
@@ -861,10 +897,10 @@ impl Task {
             );
         }
         embassy_futures::yield_now().await;
-        if !self.preloaded {
-            self.preloaded = true;
+        if self.history.is_due() {
             let t0 = Instant::now();
             let mut recs: Vec<LogRecord> = Vec::new();
+            let mut card_error = None;
             if recs.try_reserve_exact(HISTORY_CAP).is_ok() {
                 let mut cur = store.newest_begin(HISTORY_CAP);
                 loop {
@@ -876,9 +912,19 @@ impl Task {
                             self.status.damaged = true;
                             break;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            if !self.history.failed() {
+                                warn!("sd: history not read: {e}; the next open tries again");
+                                return Err(e);
+                            }
+                            // The records come newest first, so the ones read are the newest.
+                            warn!("sd: history read up to a card error: {e}");
+                            card_error = Some(e);
+                            break;
+                        }
                     }
                 }
+                self.history.done();
                 let read_ms = t0.elapsed().as_millis();
                 // The bridge takes them once its history exists (after the first exchange). Only
                 // message records make history: without one there is nothing to wait for.
@@ -896,12 +942,17 @@ impl Task {
                     "sd: {} records read in {read_ms} ms, {added} messages preloaded",
                     recs.len()
                 );
+                if let Some(e) = card_error {
+                    return Err(e);
+                }
             } else {
+                self.history.done();
                 warn!("sd: no memory for the history preload");
             }
         }
         self.status.backups = store.backup_count()?;
         self.status.last_backup = store.last_backup();
+        self.full = FullCard::new();
         // The free space is counted in steps by the ready loop; until it is known only records
         // that fit in place are written (see `flush`).
         self.counted = false;
@@ -930,7 +981,12 @@ impl Task {
             self.status.total_mb = sd_policy::mb(u.total_bytes);
             self.status.free_mb = sd_policy::mb(u.free_bytes);
             self.status.warn = Retention::default().should_warn(&u);
+            if self.full.made_room(u.free_bytes) {
+                // The one that did not fit was skipped.
+                SD.request_snapshot();
+            }
         }
+        self.status.full = self.full.is_full();
         // Messages only (not delivery or mark-read records). While a count is not known yet the
         // last figure stays; the recount in `count_step` fills it in.
         if let Some(n) = store.message_count() {
@@ -978,7 +1034,7 @@ impl Task {
     fn flush(&mut self, store: &mut Store, force: bool) -> Result<bool, SdError> {
         let now = now_ms();
         let waiting = self.records_waiting();
-        if waiting == 0 {
+        if waiting == 0 || self.no_room_for_records(store)? {
             self.waiting_since = None;
             return Ok(false);
         }
@@ -995,11 +1051,18 @@ impl Task {
         // One record per append, dropped from the buffer once on the card: if a later one
         // fails, the reopened store recovers the slots already written, and they must not be
         // appended twice.
+        let mut full = false;
         let r = sd_policy::write_waiting(&mut self.pending, |r| {
             if !any && !store.append_in_place() {
                 return Ok(false);
             }
-            store.append(core::slice::from_ref(r))?;
+            if store
+                .with_room(|s| s.append(core::slice::from_ref(r)))?
+                .is_none()
+            {
+                full = true;
+                return Ok(false);
+            }
             self.appended = true;
             self.retry.worked(Write::Record);
             Ok(true)
@@ -1007,6 +1070,12 @@ impl Task {
         if let Err(e) = r {
             self.write_failed(Write::Record, e);
             return Err(e);
+        }
+        if full {
+            // They wait until there is room.
+            self.waiting_since = None;
+            self.found_full(store)?;
+            return Ok(false);
         }
         self.waiting_since = (self.records_waiting() > 0).then_some(now);
         let dropped = SD.take_dropped();
@@ -1018,7 +1087,7 @@ impl Task {
         if self.counted {
             match store.prune(Retention::default()) {
                 Ok(0) => {}
-                Ok(_) => info!("sd: card over 90% full; oldest journal segments deleted"),
+                Ok(n) => info!("sd: little free space; {n} oldest journal segments deleted"),
                 Err(e) => {
                     self.write_failed(Write::Index, e);
                     return Err(e);
@@ -1026,6 +1095,16 @@ impl Task {
             }
         }
         Ok(true)
+    }
+
+    /// Whether the card is full for records too: no slot left, no free space, no old piece of the
+    /// history to delete. They are not tried again then until that changes.
+    fn no_room_for_records(&self, store: &mut Store) -> Result<bool, SdError> {
+        if !self.full.is_full() || !self.counted || store.append_in_place() {
+            return Ok(false);
+        }
+        let u = store.usage()?;
+        Ok(u.free_bytes == 0 && u.segments < 2)
     }
 
     /// Notes the manifest counter; a new one says that a commit worked.
@@ -1039,10 +1118,12 @@ impl Task {
 
     /// Commits the manifest and notes the counter.
     fn checkpoint(&mut self, store: &mut Store) -> Result<(), SdError> {
-        let c = store.checkpoint()?;
-        self.appended = false;
+        let c = self.with_room(store, |s| s.checkpoint())?;
         self.last_checkpoint = now_ms();
-        self.committed(c);
+        if let Some(c) = c {
+            self.appended = false;
+            self.committed(c);
+        }
         Ok(())
     }
 
@@ -1235,10 +1316,11 @@ impl Task {
         if let Some(snap) = SD.take_snapshot() {
             self.put_snapshot(store, snap)?;
         }
-        let mut busy = store.step()?;
+        // Without room there is nothing more to do now.
+        let mut busy = self.with_room(store, |s| s.step())?.unwrap_or(false);
         if !busy && let Some(ch) = self.channels.take() {
-            store.put_snapshot(SnapKind::Channels, &ch)?;
-            busy = true;
+            let put = self.with_room(store, |s| s.put_snapshot(SnapKind::Channels, &ch))?;
+            busy = put.is_some();
         }
         if sd_policy::checkpoint_due(self.appended, self.last_checkpoint, now_ms()) {
             self.checkpoint(store)?;
@@ -1291,16 +1373,16 @@ impl Task {
         let deadline = t0 + Duration::from_millis(HALT_SNAPSHOT_MS);
         loop {
             if !store.snapshot_pending() {
-                match self.channels.take() {
-                    Some(ch) => store.put_snapshot(SnapKind::Channels, &ch)?,
-                    None => break,
-                }
+                let Some(ch) = self.channels.take() else {
+                    break;
+                };
+                self.with_room(store, |s| s.put_snapshot(SnapKind::Channels, &ch))?;
             }
             if Instant::now() >= deadline {
                 warn!("sd: final snapshot not finished within the hold; the previous one stays");
                 return Ok(());
             }
-            store.step()?;
+            self.with_room(store, |s| s.step())?;
             embassy_futures::yield_now().await;
         }
         info!(
@@ -1351,10 +1433,11 @@ impl Task {
     }
 
     /// Starts writing a snapshot: contacts now (a bounded first unit, the rest in steps), then
-    /// channels once the contacts are on the card.
+    /// channels once the contacts are on the card. One that does not fit is skipped: the one before
+    /// it stays.
     fn put_snapshot(&mut self, store: &mut Store, snap: Snapshot) -> Result<(), SdError> {
         let Snapshot { contacts, channels } = snap;
-        store.put_snapshot(SnapKind::Contacts, &contacts)?;
+        self.with_room(store, |s| s.put_snapshot(SnapKind::Contacts, &contacts))?;
         // A newer one replaces a channels snapshot not yet written (dropping it wipes it).
         self.channels = Some(channels);
         Ok(())
@@ -1416,6 +1499,7 @@ impl Task {
     /// Writes a backup. The passphrase goes to the UI first; a failed backup is deleted.
     async fn backup(&mut self, store: &mut Store, include_identity: bool) -> Result<(), SdError> {
         let t0 = Instant::now();
+        self.status.backup_full = false;
         self.set_state(StorageState::Working {
             what: StorageJob::Backup,
             pct: 0,
@@ -1445,11 +1529,11 @@ impl Task {
             warn!("sd: no fresh snapshot for the backup; the last one is used");
         }
         loop {
-            if !store.step()? {
-                match self.channels.take() {
-                    Some(ch) => store.put_snapshot(SnapKind::Channels, &ch)?,
-                    None => break,
-                }
+            if !self.with_room(store, |s| s.step())?.unwrap_or(false) {
+                let Some(ch) = self.channels.take() else {
+                    break;
+                };
+                self.with_room(store, |s| s.put_snapshot(SnapKind::Channels, &ch))?;
             }
             if HALT.signaled() {
                 info!("sd: backup not started: halting");
@@ -1492,8 +1576,12 @@ impl Task {
         let mut file = match store.backup_create() {
             Ok(f) => f,
             Err(e) => {
+                warn!("sd: backup not made: {e}");
                 SD.discard_passphrase();
-                return Err(e);
+                // With room left it is the names that ran out, which is the same error.
+                self.status.backup_full = e == SdError::Full && store.usage()?.free_bytes == 0;
+                // A full card is no error of the card: the session goes on.
+                return if e == SdError::Full { Ok(()) } else { Err(e) };
             }
         };
         let number = file.number();
@@ -1513,21 +1601,36 @@ impl Task {
             Ok(true) => {
                 store.backup_close(file)?;
                 self.last_backup_no = Some(number);
-                self.status.backups = store.backup_count()?;
-                // The time goes into the card's manifest, so it is still shown after a
-                // restart. Without a clock there is no time to keep.
-                if let Some(t) = UI_BRIDGE.handle().status().clock {
-                    let c = store.set_last_backup(t)?;
-                    // That commit also took the records appended so far.
-                    self.appended = false;
-                    self.last_checkpoint = now_ms();
-                    self.committed(c);
-                }
-                self.status.last_backup = store.last_backup();
+                // It is complete: the UI hears of it before anything else can fail.
+                let clock = UI_BRIDGE.handle().status().clock;
+                sd_policy::backup_done(&mut self.status, clock);
+                SD.set_status(self.status);
                 info!(
                     "sd: backup {number} written in {} ms",
                     t0.elapsed().as_millis()
                 );
+                // The time goes into the card's manifest, so it is still shown after a
+                // restart. Without a clock there is no time to keep.
+                let Some(t) = clock else {
+                    return Ok(());
+                };
+                match self.with_room(store, |s| s.set_last_backup(t)) {
+                    Ok(Some(c)) => {
+                        // That commit also took the records appended so far.
+                        self.appended = false;
+                        self.last_checkpoint = now_ms();
+                        self.committed(c);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!("sd: the time of backup {number} was not kept: {e}");
+                        // After an error of the card the store must be opened again. That is no
+                        // failure of the backup.
+                        if fatal(e) {
+                            return Err(e);
+                        }
+                    }
+                }
                 Ok(())
             }
             Ok(false) => {
@@ -1629,7 +1732,10 @@ impl Task {
         let mut at = 0;
         while at < out.len() {
             let end = (at + BACKUP_WRITE).min(out.len());
-            store.backup_write(file, &out[at..end])?;
+            if let Err(e) = store.backup_write(file, &out[at..end]) {
+                self.status.backup_full = e == SdError::Full;
+                return Err(e);
+            }
             at = end;
             embassy_futures::yield_now().await;
             if HALT.signaled() {

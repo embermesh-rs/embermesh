@@ -51,7 +51,7 @@ impl Pending {
                 attempt,
                 ts,
             },
-            Pending::Channel { id, idx } => Pending::Bound {
+            Pending::Channel { id, idx, .. } => Pending::Bound {
                 id,
                 to: UiBound::Channel { idx, tag: bind },
                 attempt: 0,
@@ -77,9 +77,9 @@ impl Pending {
             },
             Pending::Bound {
                 id,
-                to: UiBound::Channel { idx, .. },
+                to: UiBound::Channel { idx, tag },
                 ..
-            } => Pending::Channel { id, idx },
+            } => Pending::Channel { id, idx, tag },
             p => p,
         }
     }
@@ -427,13 +427,11 @@ mod tests {
         let team = t.target(TEAM);
         assert_eq!(team.kind, ConvKind::Channel(ChannelKind::Private));
         assert_eq!(team.name.as_str(), "team");
-        // The tag is the documented hash.
+        // The tag is the documented hash: the name ends at its zero byte.
         let mut secret = [0; 32];
         secret[..16].copy_from_slice(&SECRET);
-        let mut name = [0; 32];
-        name[..4].copy_from_slice(b"team");
         let mut tag = [0; 32];
-        meshcore::crypto::sha256_into(&mut tag, &[b"embermesh/ui/channel", &secret, &name]);
+        meshcore::crypto::sha256_into(&mut tag, &[b"embermesh/ui/channel", &secret, b"team"]);
         assert!(team.bind == tag);
         assert!(t.ui.send_target(ConvId::Dm([9; 6])).is_none());
         assert!(t.ui.send_target(ConvId::Channel(3)).is_none());

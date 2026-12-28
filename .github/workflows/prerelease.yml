@@ -1,11 +1,18 @@
 name: Prerelease
 
-# A pre-release on command: Actions > Prerelease > Run workflow, on the branch named in
-# PRERELEASE_BRANCH below. It tags the branch's newest commit as v<version>-rc.<n> (see
-# .github/scripts/prepare-prerelease.sh), where <version> is the firmware version in
-# embermesh/src/version.rs, then starts the Release workflow on that tag, which builds and
-# publishes it as a GitHub pre-release. The branch itself isn't changed: the tag holds a commit of
-# its own.
+# A release on command: Actions > Prerelease > Run workflow, on the branch named in
+# PRERELEASE_BRANCH below. It tags the branch's newest commit (see
+# .github/scripts/prepare-prerelease.sh), then starts the Release workflow on that tag, which builds
+# and publishes it.
+#   - A pre-release, the default: the tag is v<version>-rc.<n>, where <version> is the firmware
+#     version in embermesh/src/version.rs.
+#   - A final release, only when `kind` is set to final and the version is typed again as
+#     `confirm_final`: the tag is v<version>. CI and Firmware must have passed on the commit
+#     (.github/scripts/check-ci-green.sh), docs/releases/v<version>.md must hold its summary, and
+#     .github/ember-meshcore-ref on the branch must name a full commit, so that CI tested the library
+#     that the release is built with.
+# The branch itself isn't changed: the tag holds a commit of its own, whose
+# .github/ember-meshcore-ref names the exact ember-meshcore commit.
 on:
   workflow_dispatch:
     inputs:
@@ -14,7 +21,16 @@ on:
         type: string
         default: ""
       ember_meshcore_ref:
-        description: ember-meshcore branch, tag or commit to build against (empty keeps .github/ember-meshcore-ref)
+        description: Only for a pre-release, the ember-meshcore branch, tag or full commit to build against (empty for the one in .github/ember-meshcore-ref); the tag records its commit
+        type: string
+        default: ""
+      kind:
+        description: A pre-release (a candidate for testers) or the final release
+        type: choice
+        options: [pre-release, final]
+        default: pre-release
+      confirm_final:
+        description: Only for a final release, type its version again to confirm, like 1.19.0.1
         type: string
         default: ""
 
@@ -26,24 +42,46 @@ concurrency:
   group: prerelease
 
 env:
-  # The branch pre-releases are made from: main until 1.18.0.1 is released, then dev.
+  # The branch releases are made from: main until 1.18.0.1 is released, then dev.
   PRERELEASE_BRANCH: dev
 
 jobs:
+  # A job of its own, so that the scripts it runs have a token that can only read.
+  ci:
+    name: ${{ inputs.kind == 'pre-release' && 'Release branch (CI not checked)' || 'Release branch, and CI passed' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Only from the release branch
+        if: github.ref != format('refs/heads/{0}', env.PRERELEASE_BRANCH)
+        run: |
+          echo "::error::Run this on $PRERELEASE_BRANCH (Use workflow from: $PRERELEASE_BRANCH), not $GITHUB_REF_NAME"
+          exit 1
+      # A pre-release is made without this check. Not skipped as a job: the next one needs it.
+      - if: ${{ inputs.kind != 'pre-release' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The history, for a commit that changes documentation alone and has no run of its own.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: CI and Firmware passed on this commit
+        if: ${{ inputs.kind != 'pre-release' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check-ci-green.sh "$PRERELEASE_BRANCH"
+
   tag:
     name: Tag and release
+    needs: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
       actions: write
     steps:
-      - name: Only from the pre-release branch
-        if: github.ref != format('refs/heads/{0}', env.PRERELEASE_BRANCH)
-        run: |
-          echo "::error::Run this on $PRERELEASE_BRANCH (Use workflow from: $PRERELEASE_BRANCH), not $GITHUB_REF_NAME"
-          exit 1
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The tags, to number it and to find the previous one.
@@ -52,12 +90,17 @@ jobs:
           # one push that needs it.
           persist-credentials: false
 
-      - name: Version and tag name
+      - name: Version, tag name and ember-meshcore commit
         id: prepare
         env:
           VERSION: ${{ inputs.version }}
           EMBER_MESHCORE_REF: ${{ inputs.ember_meshcore_ref }}
-        run: echo "tag=$(.github/scripts/prepare-prerelease.sh "$VERSION" "$EMBER_MESHCORE_REF")" >> "$GITHUB_OUTPUT"
+          KIND: ${{ inputs.kind }}
+          CONFIRM_FINAL: ${{ inputs.confirm_final }}
+        run: |
+          # Not inside the echo, which would hide that the script refused.
+          tag="$(.github/scripts/prepare-prerelease.sh "$VERSION" "$EMBER_MESHCORE_REF" "$KIND" "$CONFIRM_FINAL")"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Tag
         env:
@@ -66,7 +109,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # Its own commit, even when nothing changed (no ember-meshcore ref given).
+          # Its own commit, which holds the ember-meshcore commit.
           git commit -q --allow-empty -am "chore(release): $TAG"
           git tag -a "$TAG" -m "EmberMesh $TAG"
           # The token goes to this one command only, the way actions/checkout would have stored it.
@@ -81,6 +124,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.prepare.outputs.tag }}
         run: |
-          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+          if ! gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"; then
+            echo "::error::$TAG is pushed, but the Release workflow did not start. Do not tag again: run the Release workflow on that tag (Actions, Release, Run workflow, Use workflow from: Tags, $TAG)"
+            exit 1
+          fi
           echo "### $TAG" >> "$GITHUB_STEP_SUMMARY"
           echo "Tagged; the Release workflow is building it: https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml" >> "$GITHUB_STEP_SUMMARY"

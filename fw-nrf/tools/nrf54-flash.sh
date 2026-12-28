@@ -7,7 +7,10 @@
 # only, never UICR); 2. exactly one pinned probe; 3. the copy is downloaded with readback verify,
 # sector erase only (the whole-chip erase option is never used: it would wipe /lfs); 4. clear
 # the leftover boot marker, `POWER.GPREGRET[1]` and its copy in the retained RAM (the fourth word
-# of the block at 0x20039FE0; the three clock words stay, so the clock carries across a reflash),
+# of the block right below the main stack, for each stack size of the images: 24 KiB, 25 KiB (the
+# companion's -dev image) and 27 KiB (the companion), as MARKER_ADDRS in
+# xtask/src/backup/nrf54.rs; the three clock words stay, so the clock carries across a reflash with
+# an image of the same stack size),
 # by RAM and POWER register writes only, never UICR; 5. reset;
 # 6. an attach check after NRF54_ATTACH_WAIT_S seconds (default 60). Run as
 #   bash --noprofile --norc nrf54-flash.sh <elf>
@@ -35,6 +38,8 @@ probe download --verify "$tmp/image.elf"
 # POWER.GPREGRET[1] (POWER_S 0x5010E000 + 0x504) and the marker word of `.em_retained`.
 probe write b32 0x5010E504 0
 probe write b32 0x20039FEC 0
+probe write b32 0x20039BEC 0
+probe write b32 0x200393EC 0
 probe reset
 sleep "$wait_s"
 probe read b32 0x0 1 >/dev/null ||

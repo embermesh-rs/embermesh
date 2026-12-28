@@ -283,15 +283,20 @@ mod hw {
 
     /// The WiFi driver's buffers for the hotspot: one upload at a time over a 4 KiB TCP window
     /// needs far fewer than the defaults (10 static receive buffers of about 1.6 KB each, up to
-    /// 32 dynamic ones). The OTA mode's memory all comes from the heap that BLE uses otherwise
-    /// (the companion's is the tightest: 80 KiB in all).
+    /// 32 dynamic ones). The OTA mode's memory all comes from the heap that BLE uses otherwise.
+    /// It is tightest on a companion without `companion-wifi` (64 KiB in all). Measured there on a
+    /// XIAO ESP32-S3: 9.9 KB free with a phone joined, 8.3 KB at the least during an upload of
+    /// 1.3 MB, and 1.5 KB under a ping flood with no failed allocation. With 6 static and 8
+    /// dynamic buffers and a window of 6 it was 6.3, 5.0 and 0.5 KB, and uploads broke off under
+    /// the flood; an upload took as long. esp-radio wants the block-ack window smaller than the
+    /// dynamic number.
     #[cfg(feature = "ota-ap")]
     fn controller_config() -> ControllerConfig {
         ControllerConfig::default()
-            .with_static_rx_buf_num(6)
-            .with_dynamic_rx_buf_num(12)
+            .with_static_rx_buf_num(4)
+            .with_dynamic_rx_buf_num(4)
             .with_dynamic_tx_buf_num(12)
-            .with_rx_ba_win(6)
+            .with_rx_ba_win(3)
     }
 
     /// Starts the access point, the TCP/IP stack on [`AP_ADDR`] and the runner, access-point

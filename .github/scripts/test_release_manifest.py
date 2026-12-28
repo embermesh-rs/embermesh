@@ -26,6 +26,7 @@ spec.loader.exec_module(rm)  # importing must not run main()
 
 TAG = "v1.19.0.1-rc.1"
 COMMIT = "a" * 40
+LIBRARY = "c" * 40
 KEY = "b" * 64
 
 
@@ -55,7 +56,8 @@ def tool_members(lock=None):
     for e in rm.load_lock(GDFU_LOCK, "gdfu_lock")["entries"]:
         members[f"tools/{e['package']}"] = dfu_bytes("bootloader", e["sd_req"])
     members[rm.GDFU_LICENSE] = b"MIT License"
-    members[f"tools/{rm.LUA_LICENSE}"] = b"Lua licence"
+    for name in rm.LICENSES:
+        members[f"tools/{name}"] = name.encode()
     members[rm.EM_WEB] = rm.EM_WEB.encode()
     return members
 
@@ -81,7 +83,8 @@ def make_dist(dist, tag=TAG):
 
 
 def run(dist, tag=TAG, lock=LOCK, gdfu_lock=GDFU_LOCK, **env):
-    e = {"PATH": os.environ.get("PATH", ""), "GITHUB_SHA": COMMIT, "EM_OTA_PUBKEY": KEY}
+    e = {"PATH": os.environ.get("PATH", ""), "GITHUB_SHA": COMMIT, "EMBER_MESHCORE_SHA": LIBRARY,
+         "EM_OTA_PUBKEY": KEY}
     e.update(env)
     return subprocess.run([sys.executable, "-I", SCRIPT, dist, tag, lock, gdfu_lock], env=e,
                           capture_output=True, text=True, check=False)
@@ -129,7 +132,7 @@ class Table(unittest.TestCase):
         paths = ([t[0] for t in rm.table()] + [p for p, _, _ in rm.tool_table()] + [rm.EM_WEB]
                  + [f"tools/{e['package']}" for e in rm.load_lock(LOCK)["entries"]]
                  + [f"tools/{e['package']}" for e in rm.load_lock(GDFU_LOCK, "gdfu_lock")["entries"]]
-                 + [rm.GDFU_LICENSE, f"tools/{rm.LUA_LICENSE}"])
+                 + [rm.GDFU_LICENSE] + [f"tools/{name}" for name in rm.LICENSES])
         self.assertEqual(len(paths), len(set(paths)))
         for p in paths:
             self.assertRegex(p, r"^(tools/)?[A-Za-z0-9._-]+$")
@@ -195,9 +198,10 @@ class Main(unittest.TestCase):
         m = json.loads(r.stdout)
         self.assertEqual(m["format"], 1)
         self.assertEqual(m["tag"], TAG)
-        self.assertEqual(m["version"], "1.19.0.1")
+        self.assertEqual(m["version"], "1.19.0.1-rc.1", "what the images report")
         self.assertTrue(m["prerelease"])
         self.assertEqual(m["commit"], COMMIT)
+        self.assertEqual(m["emberMeshcoreCommit"], LIBRARY)
         self.assertEqual(m["created"], "1970-01-01T00:00:00Z")
         self.assertEqual(m["otaKey"], KEY)
         listed = sorted(f["path"] for f in m["files"])
@@ -205,7 +209,7 @@ class Main(unittest.TestCase):
         want = sorted([t[0] for t in rm.table()] + [p for p, _, _ in rm.tool_table()] + [rm.EM_WEB]
                       + [f"tools/{e['package']}" for e in lock["entries"]]
                       + [f"tools/{e['package']}" for e in rm.load_lock(GDFU_LOCK, "gdfu_lock")["entries"]]
-                      + [rm.GDFU_LICENSE, f"tools/{rm.LUA_LICENSE}"])
+                      + [rm.GDFU_LICENSE] + [f"tools/{name}" for name in rm.LICENSES])
         self.assertEqual(listed, want)
         kinds = {f["kind"] for f in m["files"]}
         self.assertTrue({"maint-dfu", "wipe-dfu", "wipe-uf2", "otafix-dfu", "em-web"} <= kinds)
@@ -232,6 +236,22 @@ class Main(unittest.TestCase):
                 self.assertIsNone(f["board"])
                 self.assertIsNone(f["role"])
 
+    def test_a_final_tag_is_not_a_prerelease(self):
+        os.remove(os.path.join(self.dist, f"embermesh-tools-{TAG}.tar.gz"))
+        write_bundle(self.dist, tool_members(), "v1.19.0.1")
+        r = run(self.dist, tag="v1.19.0.1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = json.loads(r.stdout)
+        self.assertEqual((m["format"], m["tag"], m["version"]), (1, "v1.19.0.1", "1.19.0.1"))
+        self.assertIs(m["prerelease"], False)
+
+    def test_the_library_commit_is_required(self):
+        # A branch name is not a record of what was built.
+        for bad in ("", "dev", "c" * 39, "C" * 40):
+            r = run(self.dist, EMBER_MESHCORE_SHA=bad)
+            self.assertNotEqual(r.returncode, 0, bad)
+            self.assertIn("EMBER_MESHCORE_SHA", r.stderr)
+
     def test_gdfu_entries_have_their_own_kind_and_a_band(self):
         m = json.loads(run(self.dist).stdout)
         lock = rm.load_lock(GDFU_LOCK, "gdfu_lock")
@@ -253,24 +273,28 @@ class Main(unittest.TestCase):
         self.assertEqual((lic["kind"], lic["board"], lic["role"]), ("license", None, None))
         self.assertNotIn("bootloader", lic)
 
-    def test_the_lua_licence_is_listed_on_its_own_and_in_the_bundle(self):
+    def test_the_licences_are_listed_on_their_own_and_in_the_bundle(self):
         by_path = {f["path"]: f for f in json.loads(run(self.dist).stdout)["files"]}
-        for path in ("LICENSE-lua.txt", "tools/LICENSE-lua.txt"):
-            f = by_path[path]
-            self.assertEqual((f["kind"], f["board"], f["role"]), ("license", None, None))
+        for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt", "LICENSE-lua.txt"):
+            for path in (name, f"tools/{name}"):
+                f = by_path[path]
+                self.assertEqual((f["kind"], f["board"], f["role"]), ("license", None, None))
 
-    def test_a_missing_lua_licence_fails(self):
-        members = tool_members()
-        del members["tools/LICENSE-lua.txt"]
-        write_bundle(self.dist, members)
-        r = run(self.dist)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("must hold exactly", r.stderr)
-        write_bundle(self.dist, tool_members())
-        os.remove(os.path.join(self.dist, "LICENSE-lua.txt"))
-        r = run(self.dist)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("LICENSE-lua.txt", r.stderr)
+    def test_a_missing_licence_fails(self):
+        for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt", "LICENSE-lua.txt"):
+            members = tool_members()
+            del members[f"tools/{name}"]
+            write_bundle(self.dist, members)
+            r = run(self.dist)
+            self.assertNotEqual(r.returncode, 0, name)
+            self.assertIn("must hold exactly", r.stderr)
+            write_bundle(self.dist, tool_members())
+            path = os.path.join(self.dist, name)
+            os.rename(path, path + ".away")
+            r = run(self.dist)
+            self.assertNotEqual(r.returncode, 0, name)
+            self.assertIn(f"release-manifest: {name}: ", r.stderr)
+            os.rename(path + ".away", path)
 
     def test_bundle_missing_gdfu_files_fails(self):
         for part in ("update-gdfu", "gdfu-LICENSE"):

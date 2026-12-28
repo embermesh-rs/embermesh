@@ -345,6 +345,12 @@ pub fn chip_mode(stat2: u8) -> u8 {
     stat2 & 0x07
 }
 
+/// Whether a stat2 byte names a reset as the last start of the chip (bits 7:4). A wake from sleep
+/// is none.
+pub fn was_reset(stat2: u8) -> bool {
+    matches!(stat2 >> 4, RESET_POWER | RESET_PIN)
+}
+
 /// The 24-bit signed frequency offset at the end of GetLoraPacketStatus.
 pub fn freq_offset_hz(b: [u8; 3]) -> i32 {
     (i32::from_be_bytes([b[0], b[1], b[2], 0])) >> 8

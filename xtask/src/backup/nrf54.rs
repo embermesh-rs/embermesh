@@ -30,9 +30,13 @@ use crate::{Error, Result};
 
 /// `POWER.GPREGRET[1]` (POWER_S 0x5010E000 + 0x504): the boot marker the next image would see.
 const GPREGRET1_ADDR: u32 = 0x5010_E504;
-/// The marker word of `.em_retained`: the fourth word of the block at 0x20039FE0. The three
-/// clock words stay, so the clock carries across a reflash.
-const MARKER_ADDR: u32 = 0x2003_9FEC;
+/// The marker word of `.em_retained`, the fourth word of the 32-byte block right below the main
+/// stack, for each stack size of the nRF54L15 images (`Image::stack_kib`): 24 KiB, 25 KiB (the
+/// companion's `-dev` image) and 27 KiB (the companion). All are cleared, since a restored or
+/// foreign image does not say which it uses; in an image with another size the word is free RAM
+/// or stack, and the reset follows at once. The three clock words stay, so the clock carries
+/// across a reflash with an image of the same stack size.
+const MARKER_ADDRS: [u32; 3] = [0x2003_9FEC, 0x2003_9BEC, 0x2003_93EC];
 /// Default seconds to wait before the attach check after a flash.
 const ATTACH_WAIT_S: u64 = 60;
 
@@ -228,7 +232,10 @@ fn attach_wait(value: Option<&str>) -> Result<u64> {
 /// and POWER register writes only, never UICR.
 fn clear_boot_marker(probe: &Probe) -> Result<()> {
     probe.write_word(GPREGRET1_ADDR, 0)?;
-    probe.write_word(MARKER_ADDR, 0)
+    for addr in MARKER_ADDRS {
+        probe.write_word(addr, 0)?;
+    }
+    Ok(())
 }
 
 /// Flashes an ELF: the image guard checks a private copy, and that same copy is downloaded
@@ -619,8 +626,27 @@ mod tests {
         for f in lay().regions() {
             assert!(f.addr + f.size.unwrap() <= UICR);
         }
-        const { assert!(GPREGRET1_ADDR > 0x5000_0000 && MARKER_ADDR >= 0x2000_0000) };
-        const { assert!(MARKER_ADDR < 0x2004_0000) };
+        const { assert!(GPREGRET1_ADDR > 0x5000_0000) };
+        for addr in MARKER_ADDRS {
+            assert!((0x2000_0000..0x2004_0000).contains(&addr), "{addr:#x}");
+        }
+    }
+
+    /// The marker of every nRF54L15 image is cleared. The build holds each image to the stack
+    /// size of the table, so an address worked out from it is the image's own.
+    #[test]
+    fn the_marker_of_every_image_is_cleared() {
+        let marker = |stack_kib: u32| 0x2004_0000 - stack_kib * 1024 - 32 + 3 * 4;
+        let mut used: Vec<u32> = crate::table::IMAGES
+            .iter()
+            .filter(|i| i.chip == crate::table::Chip::Nrf54l15)
+            .flat_map(|i| [i.stack_kib(false), i.stack_kib(true)].map(marker))
+            .collect();
+        used.sort_unstable();
+        used.dedup();
+        let mut cleared = MARKER_ADDRS;
+        cleared.sort_unstable();
+        assert_eq!(used, cleared);
     }
 
     #[test]

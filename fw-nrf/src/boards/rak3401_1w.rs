@@ -97,7 +97,14 @@ pub static SPEC: BoardSpec = BoardSpec {
     // ZephCore's power-off leaves `3V3_S` (P1.02, which also feeds the PA's 5 V boost) and the
     // FEM enable (P0.21) on. EmberMesh drives both low for System OFF: measured on battery,
     // 9.73 mA with them on and about 249 uA with them off (2026-11-26). Boot sets both high again.
-    off_pins: &[(0, 21, Level::Low), (1, 2, Level::Low)],
+    // The LEDs (green P1.03, blue P1.04) go off too (active high: the LED task cannot run once the
+    // executor halts, so a lit LED would stay lit).
+    off_pins: &[
+        (0, 21, Level::Low),
+        (1, 2, Level::Low),
+        (1, 3, Level::Low),
+        (1, 4, Level::Low),
+    ],
     // An SX1262 board.
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,

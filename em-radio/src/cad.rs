@@ -447,7 +447,7 @@ impl CadHw for CadHwShadow {
 /// RSSI burst counters shown by the status line (`_rssi_*` in ZephCore).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RssiBurstStats {
-    /// Bursts taken.
+    /// Bursts folded into the floor.
     pub bursts: u32,
     /// Sum of per-burst spreads, dB.
     pub spread_sum: u32,

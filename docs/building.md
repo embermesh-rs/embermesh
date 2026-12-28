@@ -208,7 +208,7 @@ ESP32-S3 images (built last; `cargo xtask list` shows them all):
 | RAK3112 (the ESP32-S3 module on the RAK3312 core, 16 MB) | `rak3112_{companion,repeater,room_server,sensor,kiss}`, `rak3112_{repeater,room_server}_uplink`, `rak3112_observer`, `rak3112_repeater_bridge_{rs232,espnow}` | Released, marked Untested (not soaked yet; expect bugs; its bridge images are not yet collected into releases). The companion (BLE, the companion's WiFi and the OTA hotspot, as the XIAO's) is untested on hardware. |
 | B&Q Station G2 (16 MB) | `station_g2_{companion,repeater,room_server,sensor,kiss}`, `station_g2_{repeater,room_server}_uplink`, `station_g2_observer`, `station_g2_repeater_bridge_espnow` | Released, marked Untested (not tested on hardware). Its bridge image is not yet collected into releases. |
 | LilyGo T-Beam Supreme, SX1262 (8 MB) | `lilygo_tbeam_supreme_{companion,repeater,room_server,sensor,kiss,observer}` | Released, marked Untested (not tested on hardware). |
-| LilyGo T-Deck (16 MB, 8 MB PSRAM) | `lilygo_tdeck_companion` | Released, marked Untested. The companion with the on-device UI on the display, keyboard and trackball (feature `tdeck-ui`), and a WiFi station started on demand next to BLE with the on-device update controller (feature `handheld-hotspot`): a web upload page, a self-update from a URL, a Bluetooth upload and a live WPA2 hotspot for the upload page, opened on the device or by a local `start ota`. An update installs only by a decision on the device; see [ota.md](ota.md#lilygo-t-deck). Its size limit is its own smaller OTA slot (7920 KiB), not the XIAO's. |
+| LilyGo T-Deck (16 MB, 8 MB PSRAM) | `lilygo_tdeck_companion` | Released. The companion with the on-device UI on the display, keyboard and trackball (feature `tdeck-ui`), and a WiFi station started on demand next to BLE with the on-device update controller (feature `handheld-hotspot`): a web upload page, a self-update from a URL, a Bluetooth upload and a live WPA2 hotspot for the upload page, opened on the device or by a local `start ota`. An update installs only by a decision on the device; see [ota.md](ota.md#lilygo-t-deck). Its size limit is its own smaller OTA slot (7920 KiB), not the XIAO's. |
 
 The T-Deck's display shares the SPI bus with the radio; the radio has priority. Its companion
 image runs the role on the PSRAM.
@@ -329,7 +329,7 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask build <board> companion --crypto-v2` | Experimental: an nRF52840 companion with the `crypto-v2` feature (FluxCore-compatible v2 crypto and the `get/set crypto*` commands, see [differences.md](differences.md#experimental-crypto-v2-bench-image-only)), written as `<image>-cryptov2.uf2` (and `.elf`, `-ota.zip`); with `--dmg-test` too, `<image>-dmg-test-cryptov2`. `cargo xtask flash <board> companion --crypto-v2 --serial <SERIAL>` flashes it. Never in `build all` or a release. Never for a node in use. |
 | `cargo xtask` or `cargo xtask menu` | In a terminal: choose a board, role and build, then build and flash it (see [flashing.md](flashing.md#build-and-flash-from-a-menu)). Without a terminal, `cargo xtask` prints the usage. |
 | `cargo xtask list [--json]` | The table: board, role, binary, chip, base, size target, shipped or debug-only, features. `--json` prints the boards (with their release status: `released`, `untested` or `unreleased`) and the images as one JSON document, for the release scripts. |
-| `cargo xtask flash <board> <role> [--build] [--dev] [--serial <SERIAL>] [--backup <dir>] [--erase-data]` | Flash one image (see below). A missing image is built first (ESP32-S3: only with `EM_OTA_PUBKEY` set); `--build` always builds it. `--backup` and `--erase-data` are for the ESP32-S3 boards. In a terminal, without `--serial` it lists the connected boards and asks which ([board picker](flashing.md#the-board-picker)). |
+| `cargo xtask flash <board> <role> [--build] [--dev] [--serial <SERIAL>] [--backup <dir>] [--erase-data]` | Flash one image (see below). An image that is missing or reports another version is built first (ESP32-S3: only with `EM_OTA_PUBKEY` set); `--build` always builds it. `--backup` and `--erase-data` are for the ESP32-S3 boards. In a terminal, without `--serial` it lists the connected boards and asks which ([board picker](flashing.md#the-board-picker)). |
 | `cargo xtask sign <file.ota>... [--key-file <path> \| --key-stdin]` | Sign ESP32-S3 OTA packages in place. See [OTA packages](#ota-packages). |
 | `cargo xtask ota-keygen <dir>` | Make an OTA signing key in `<dir>` and print its public key. |
 
@@ -356,8 +356,9 @@ a node after a backup. Both tool images, and the OTAFIX bootloader updaters pinn
 `cargo xtask otafix-pack`), are published only inside `embermesh-tools-<tag>.tar.gz`. So are the
 GDFU updaters pinned in `.github/gdfu.lock` (`.github/scripts/gdfu.sh` and `cargo xtask gdfu-pack`,
 which also checks the radio marker of the board and band) and GDFU's licence,
-`.github/gdfu-LICENSE.txt`. Lua's licence (`vendor/lua/LICENSE`) goes in too, and is
-also a release file of its own, `LICENSE-lua.txt`: Lua is part of the T-Deck companion.
+`.github/gdfu-LICENSE.txt`. The other licences go in too, and are also release files of their own:
+`LICENSE`, `THIRD_PARTY_NOTICES.txt` (the software of others in the images and tools) and Lua's
+(`vendor/lua/LICENSE`) as `LICENSE-lua.txt`, because Lua is part of the T-Deck companion.
 
 `flash` on an nRF52840 board finds the board by its USB serial (under `/dev/serial/by-id`), does the
 1200-baud touch, waits for its UF2 drive (`/dev/disk/by-id/usb-Adafruit_nRF_UF2_<SERIAL>-0:0`), checks
@@ -380,6 +381,7 @@ Set these as environment variables or arguments:
 | `EM_OTA_PUBKEY=<64 hex digits>` | The OTA public key to build into the ESP32-S3 images. Set: a release build that takes only packages signed by the matching key. Unset or empty: a dev build that accepts unsigned packages. An all-zero or invalid key stops the build. Only the ESP32-S3 build sees it. See [OTA packages](#ota-packages). |
 | `EM_TDECK_CPU_MHZ=80\|160\|240` | The LilyGo T-Deck's CPU clock in MHz. Unset: 240, the chip's maximum. 160 saves power, but a full-screen redraw takes about 100 ms instead of 78 ms and the signature checks are 1.5 times slower; 80 is slower again. Any other value stops the build. Only the T-Deck image sees it. |
 | `SOURCE_DATE_EPOCH=<unix seconds>` | Fix the build date, for a reproducible build. |
+| `EM_RELEASE_TAG=<tag>` | The release tag the images are built for. Unset or empty: they report the plain version. See [The version](#the-version). |
 | `--bringup` | With `build all`, also build the dev-only `bringup` image (XIAO layout). Never shipped. |
 | `--p256-selftest` | Also build `p256_selftest`, which runs the P-256 known-answer test on a Heltec T1. Never shipped. |
 | `--bringup-nrf54`, `--p256-selftest-nrf54` | The same two dev images for the nRF54L15 (`bringup_nrf54-dev`, `p256_selftest-dev`). |
@@ -399,6 +401,39 @@ ONLY="xiao_nrf52840_repeater" cargo xtask build all
 
 `build all` always builds the nRF54L15 images after the nRF52840 ones, and the ESP32-S3 images last.
 `ONLY` filters all of them, so a name from one chip builds nothing for the others.
+
+### The version
+
+`embermesh/src/version.rs` is the one place that defines the version, `<upstream MeshCore
+version>.<EmberMesh revision>`. A normal build reports it as it is.
+
+An image built for a pre-release also reports its number. The Release workflow gives the tag to
+every build in the environment variable `EM_RELEASE_TAG`, which `version.rs` reads:
+
+| `EM_RELEASE_TAG` | `ver` reports |
+|---|---|
+| unset or empty | `EmberMesh v1.19.0.1` |
+| `v1.19.0.1` (a final release) | `EmberMesh v1.19.0.1` |
+| `v1.19.0.1-rc.8` (a pre-release) | `EmberMesh v1.19.0.1-rc.8` |
+
+So a node on a pre-release sees the final release as newer. The pre-releases `v1.19.0.1-rc.1` to
+`rc.7` were built before this and report `1.19.0.1`.
+
+- The build stops when the tag is not one of this version, or has more than 15 characters
+  (`v1.19.0.1-rc.99`): the version field of an [OTA package](#ota-packages) would cut it. The
+  Prerelease workflow does not make such a tag. Raise the EmberMesh revision instead.
+- Set the variable for the whole command, `EM_RELEASE_TAG=<tag> cargo xtask build ...`: `xtask` has
+  the version built in too, and stops when its own tag is another one. A changed tag builds
+  everything that depends on the version again.
+- Images built with a tag stay in the output folder. `cargo xtask flash` and `restore --app` read the
+  version of the image they find there, and build it again when it is not the one a build would give
+  it now. So a later `flash` without the variable does not put a release's number on your node.
+- The Release workflow reads the version back from every image, before it signs a package and before
+  it publishes, and stops if one is not the tag's. You can do the same:
+
+  ```sh
+  python3 -I .github/scripts/check-image-versions.py v1.19.0.1-rc.8 fw-nrf/out/xiao_nrf52840_companion.uf2
+  ```
 
 ### OTA packages
 
@@ -435,7 +470,7 @@ app image, so a flasher, `esptool image-info` and OTA tools can tell what a file
 
 | Field | Value |
 |-------|-------|
-| `version` | The firmware version, as `ver` reports it without the `v`: `1.19.0.1`. A pre-release (`-rc.<n>` tag) carries the same version. |
+| `version` | The firmware version, as `ver` reports it without the `EmberMesh v`: `1.19.0.1`, or `1.19.0.1-rc.8` for a pre-release. |
 | `project_name` | `embermesh-<role>`, the role as in `cargo xtask list`: `embermesh-companion`, `-repeater`, `-room-server`, `-sensor`, `-kiss`, `-observer`, `-repeater-uplink`, `-room-server-uplink`. The two bridge images are `embermesh-bridge-rs232` and `embermesh-bridge-espnow` (the field holds 31 bytes). The dev bins are `embermesh-bringup`, `-radio-test`, `-ota-test`, `-chiptest` and `-net-spike`. The LilyGo T-Deck images (`lilygo_tdeck_companion` and the bench image `lilygo_tdeck_ui_stress`) name the board instead: `embermesh-tdeck-companion`, which `cargo xtask flash` and `backup` read from a node to tell a T-Deck from a RAK3112 (they also take `lilygo-tdeck`, the name of older T-Deck images). |
 | `time`, `date` | The build time and date in UTC (`HH:MM:SS`, `YYYY-MM-DD`), from `SOURCE_DATE_EPOCH` when set, so the same sources give the same image. |
 
@@ -445,14 +480,14 @@ esptool --chip esp32s3 image-info fw-esp/out/xiao_esp32s3_repeater.bin
 # App version: 1.19.0.1
 ```
 
-The version comes from `embermesh/src/version.rs`, the one place that defines it. `cargo xtask build`
+The version comes from `embermesh/src/version.rs` (see [The version](#the-version)). `cargo xtask build`
 reads the descriptor back from each ESP32-S3 app image and fails when it does not carry that
 version and the image's name. The descriptor is not part of the OTA package check: the package
 header and the key block do not depend on it.
 
 ### Size gates
 
-`cargo xtask build` prints each image's flash use and the RAM left between the statics and the 24 KB stack.
+`cargo xtask build` prints each image's flash use, its main stack and the RAM left between the statics and the stack.
 It warns when an image goes over its target, and CI fails on any `WARN` line.
 
 | Role | Flash target | Free RAM before the stack |
@@ -464,6 +499,21 @@ It warns when an image goes over its target, and CI fails on any `WARN` line.
 
 An image over 640 KiB (nRF52840) or over the 1320 KiB app region (nRF54L15) fails the build. A
 RAM shortfall only warns.
+
+An image with the wrong main stack fails the build. All mesh work and the interrupts share this
+stack, and a node that overruns it restarts. The sizes are in `xtask/src/table.rs`
+(`Image::stack_kib`):
+
+| Images | Main stack |
+|---|---|
+| nRF52840 companion | 32 KiB |
+| nRF54L15 companion | 27 KiB (`-dev`: 25 KiB) |
+| other nRF images | 24 KiB |
+| ESP32-S3 companion | at least 40 KiB |
+| other ESP32-S3 images | at least 32 KiB |
+
+On the nRF chips `fw-nrf/build.rs` reserves the stack, and the build checks that it matches the
+table. On the ESP32-S3 the stack is the internal RAM that the statics and the heap leave.
 
 For nRF54L15 it also runs `tools/elf-guard.py` on every ELF and every hex. The guard
 refuses an image that has anything outside the app window or anything in UICR. If it refuses, the
@@ -525,12 +575,12 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `dmg-test` | As on nRF (the radio's `dmg-test`). A bench image: `sign` refuses it. | never |
 | `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
-| `tdeck-ui` | The T-Deck: SPI2 shared by the radio, the ST7789 display and the microSD card, the on-device UI (em-ui and em-app's UI bridge), the keyboard and trackball, a fitted GPS module on UART1, the encrypted card store (em-sdstore) and its age backups (em-age); the role on the PSRAM. Not with `ota-ap`, `wifi`, `companion-wifi` or a bridge. | `lilygo_tdeck_companion` (released, marked untested) |
+| `tdeck-ui` | The T-Deck: SPI2 shared by the radio, the ST7789 display and the microSD card, the on-device UI (em-ui and em-app's UI bridge), the keyboard and trackball, a fitted GPS module on UART1, the encrypted card store (em-sdstore) and its age backups (em-age); the role on the PSRAM. Not with `ota-ap`, `wifi`, `companion-wifi` or a bridge. | `lilygo_tdeck_companion` (released) |
 | `handheld-ota` | The T-Deck's on-demand WiFi: a station next to BLE (esp-radio coexistence) on its own network thread, started when something asks for it and stopped after (10 minutes idle), with the companion's `wifi.ssid` and `wifi.pwd` (set on the device's Update settings, which also write them to the prefs); the update controller with its web upload page on the station address, the self-update from a URL (`http` and `https`, through MbedTLS) and the Bluetooth upload (`ota`, not the hotspot `ota-ap`; the Bluetooth PIN is set on the device only: `SET_DEVICE_PIN` is disabled; `start ota` and `stop ota` are local only). Without `handheld-hotspot`, `start ota` answers that the build has no OTA. Includes `tdeck-ui`. | as part of `handheld-hotspot` |
-| `handheld-hotspot` | `handheld-ota` with a live WPA2 hotspot for the upload page (a fresh key per window), next to BLE and without a reboot; opened from the device's update app or by a local `start ota` (USB console or the app's command line, never a mesh contact). | `lilygo_tdeck_companion` (released, marked untested) |
+| `handheld-hotspot` | `handheld-ota` with a live WPA2 hotspot for the upload page (a fresh key per window), next to BLE and without a reboot; opened from the device's update app or by a local `start ota` (USB console or the app's command line, never a mesh contact). | `lilygo_tdeck_companion` (released) |
 | `ui-stress` | Bench only: the T-Deck UI redraws the whole screen without pause and walks through its screens. Includes `tdeck-ui`, `dev-stats`, `verbose-logs` and `sd-bench`. | never |
 | `sd-bench` | Bench only: the T-Deck card store logs every backup passphrase and can hex-dump or delete a backup from the USB console. | never (part of `ui-stress`) |
-| `lua-apps` | Lua apps on the T-Deck ([Lua apps on the T-Deck](develop/lua-apps.md)). Includes `handheld-ota`. Not with `ota-bench`, whose console presses keys: `--ota-bench` builds without it. `cargo xtask build` also turns on esp-rtos's check for a stack overflow (`ESP_RTOS_CONFIG_SW_TASK_OVERFLOW_DETECTION`). | `lilygo_tdeck_companion` (released, marked untested) |
+| `lua-apps` | Lua apps on the T-Deck ([Lua apps on the T-Deck](develop/lua-apps.md)). Includes `handheld-ota`. Not with `ota-bench`, whose console presses keys: `--ota-bench` builds without it. `cargo xtask build` also turns on esp-rtos's check for a stack overflow (`ESP_RTOS_CONFIG_SW_TASK_OVERFLOW_DETECTION`). | `lilygo_tdeck_companion` (released) |
 | `lua-bench` | Bench only: `lua-apps` with a USB console that opens built-in test apps, hostile ones among them (`cargo xtask build lilygo-tdeck companion --lua-bench`). It never transmits (the radio's `tx-lock`). | never |
 | `radio-test` | Needed by the `radio_test_esp` bin, which also needs `EM_TEST_RADIO` (the test channel, which you supply). | never |
 | `wifi` | The broker uplink: the WiFi station, TCP/IP stack, SNTP, TLS and the PSRAM heap. Implies `ota`, with the upload page on the station. On the repeater and room server the uplink stays off until `uplink.enable on`. | observer, `repeater_uplink`, `room_server_uplink` |

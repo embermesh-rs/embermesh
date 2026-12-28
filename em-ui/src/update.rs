@@ -19,8 +19,9 @@ use core::fmt;
 use heapless::String;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Longest version text kept (longer text is cut).
-pub const VERSION_MAX: usize = 24;
+/// Longest version text kept (longer text is cut): the running version of a release candidate,
+/// `EmberMesh v1.19.0.1-rc.10`, is the longest there is.
+pub const VERSION_MAX: usize = 25;
 /// Longest Wi-Fi name (802.11 SSID).
 pub const SSID_MAX: usize = 32;
 /// Longest Wi-Fi password (WPA2 passphrase).
@@ -137,6 +138,9 @@ pub struct UpdateSource {
     pub label: Label,
 }
 
+/// The words for an update refused until the next restart.
+const RESTART_FIRST: &str = "Restart the T-Deck first.";
+
 /// Why an update stopped. The words are the UX spec's ([`FailReason::text`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FailReason {
@@ -152,6 +156,8 @@ pub enum FailReason {
     Cancelled,
     /// Another update is running.
     Busy,
+    /// An installed update was taken back: no other one before a restart.
+    RestartFirst,
     /// The server name did not resolve.
     Dns,
     /// The TLS handshake failed.
@@ -193,6 +199,7 @@ impl FailReason {
             FailReason::Timeout => "Not confirmed in 2 minutes. Discarded.",
             FailReason::Cancelled => "Cancelled.",
             FailReason::Busy => "Another update is in progress.",
+            FailReason::RestartFirst => RESTART_FIRST,
             FailReason::Dns => "Cannot find the server. Check the URL.",
             FailReason::Tls => "Secure connection failed.",
             FailReason::Http => "The server refused the download. Check the URL.",
@@ -243,6 +250,7 @@ impl FailReason {
             FailReason::Timeout => "Not confirmed in time",
             FailReason::Cancelled => "Cancelled",
             FailReason::Busy => "Another update running",
+            FailReason::RestartFirst => "Restart first",
             FailReason::Dns => "Cannot find the server",
             FailReason::Tls => "Secure connection failed",
             FailReason::Http => "Server refused",
@@ -402,11 +410,13 @@ pub struct PendingImage {
     pub https_unverified: bool,
     /// The download came from the update URL over plain http: neither encrypted nor verified.
     pub plain_http: bool,
-    /// The running version, when this image is not newer (a downgrade or a re-install).
+    /// The running version, when this image is not known to be newer or the same (a downgrade).
     pub downgrade_from: Option<Version>,
+    /// The image has the running version (a re-install, no downgrade).
+    pub same_version: bool,
     /// Where it came from.
     pub source: UpdateSource,
-    /// Needs the typed code: unsigned, foreign-key or downgrade. The UI also treats any such
+    /// Needs the typed code: unsigned, foreign-key or not newer. The UI also treats any such
     /// image as custom when this is false ([`PendingImage::needs_code`]).
     pub custom: bool,
     /// Seconds until it is discarded; `None` for no countdown.
@@ -418,7 +428,10 @@ impl PendingImage {
     /// says so, and also for anything that is not a signed, newer image: the UI never relies
     /// on the flag alone.
     pub fn needs_code(&self) -> bool {
-        self.custom || self.trust != Trust::Signed || self.downgrade_from.is_some()
+        self.custom
+            || self.trust != Trust::Signed
+            || self.downgrade_from.is_some()
+            || self.same_version
     }
 }
 
@@ -782,6 +795,8 @@ pub enum UpdateErr {
     Unavailable,
     /// Another update is in progress.
     Busy,
+    /// An installed update was taken back: no other one before a restart.
+    RestartFirst,
     /// The command does not fit the state the flow is in.
     NotNow,
     /// The running image is not confirmed yet.
@@ -801,6 +816,7 @@ impl UpdateErr {
         match self {
             UpdateErr::Unavailable => "Not available yet",
             UpdateErr::Busy => "Another update is in progress.",
+            UpdateErr::RestartFirst => RESTART_FIRST,
             UpdateErr::NotNow => "Not possible right now.",
             UpdateErr::Unconfirmed => "Wait: new firmware is still being tested.",
             UpdateErr::WrongCode => "Those characters do not match the hash.",
@@ -921,6 +937,7 @@ mod tests {
             https_unverified: false,
             plain_http: false,
             downgrade_from: None,
+            same_version: false,
             source: UpdateSource {
                 via: Via::Web,
                 label: Label::new(),
@@ -935,6 +952,9 @@ mod tests {
         img.downgrade_from = Some(Version::try_from("0.9.4").unwrap());
         assert!(img.needs_code(), "downgrade with custom == false");
         img.downgrade_from = None;
+        img.same_version = true;
+        assert!(img.needs_code(), "same version with custom == false");
+        img.same_version = false;
         img.custom = true;
         assert!(img.needs_code());
     }
@@ -948,6 +968,7 @@ mod tests {
             FailReason::Timeout,
             FailReason::Cancelled,
             FailReason::Busy,
+            FailReason::RestartFirst,
             FailReason::Dns,
             FailReason::Tls,
             FailReason::Http,
@@ -961,6 +982,9 @@ mod tests {
         ] {
             assert!(!r.text().is_empty() && r.short().len() <= 26, "{r:?}");
         }
+        // One sentence for the page and the toast.
+        assert_eq!(FailReason::RestartFirst.text(), "Restart the T-Deck first.");
+        assert_eq!(UpdateErr::RestartFirst.text(), "Restart the T-Deck first.");
         assert_eq!(
             FailReason::Http.text_with(Some(404)).as_str(),
             "Server answered 404. Check the URL."

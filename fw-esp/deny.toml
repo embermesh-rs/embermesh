@@ -1,0 +1,29 @@
+# The advisories accepted for the ESP32-S3 firmware. Its licences, bans and sources are checked with
+# ../deny.toml (.github/scripts/cargo_deny.py).
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "warn"
+unmaintained = "workspace"
+unsound = "all"
+# RUSTSEC-2026-0574..0582: unsound code in heapless 0.8.0. fw-esp reaches heapless 0.8.0 only
+# through embassy-sync 0.6.2 and 0.7.2, which esp-sync 0.3.0 pulls in for its `RawMutex` impls
+# (esp-hal, esp-alloc, esp-radio, esp-rtos, esp-storage depend on esp-sync). No heapless 0.8 type
+# is instantiated in the firmware: everything that uses heapless (em-app, embermesh, trouble-host,
+# embassy-sync 0.8) is on heapless 0.9.4, which has the fixes. Drop these when esp-sync moves to an
+# embassy-sync on heapless >= 0.9.4 (check `cargo tree -i heapless@0.8.0`).
+ignore = [
+    { id = "RUSTSEC-2026-0574", reason = "heapless 0.8.0, not used by the firmware (above)" },
+    { id = "RUSTSEC-2026-0575", reason = "heapless 0.8.0, not used by the firmware (above)" },
+    { id = "RUSTSEC-2026-0576", reason = "heapless 0.8.0, not used by the firmware (above)" },
+    { id = "RUSTSEC-2026-0577", reason = "heapless 0.8.0, not used by the firmware (above)" },
+    { id = "RUSTSEC-2026-0578", reason = "heapless 0.8.0, not used by the firmware (above)" },
+    { id = "RUSTSEC-2026-0579", reason = "heapless 0.8.0, not used by the firmware (above)" },
+    { id = "RUSTSEC-2026-0580", reason = "heapless 0.8.0, not used by the firmware (above)" },
+    { id = "RUSTSEC-2026-0581", reason = "heapless 0.8.0, not used by the firmware (above)" },
+    { id = "RUSTSEC-2026-0582", reason = "heapless 0.8.0, not used by the firmware (above)" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 5.0.0: only its AVX-512 backend on x86_64, see ../deny.toml" },
+]
+unused-ignored-advisory = "allow"

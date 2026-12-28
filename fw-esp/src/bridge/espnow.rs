@@ -51,7 +51,8 @@ const SLOW_SEND: Duration = Duration::from_millis(100);
 /// How long [`start`] waits for the first config to be handled.
 const FIRST_WAIT: Duration = Duration::from_secs(2);
 
-/// The WiFi driver's buffers: the OTA hotspot's counts, which the repeater's heap is sized for.
+/// The WiFi driver's buffers, which the repeater's heap is sized for. The OTA hotspot uses fewer
+/// (`net::softap`).
 fn controller_config() -> ControllerConfig {
     ControllerConfig::default()
         .with_static_rx_buf_num(6)

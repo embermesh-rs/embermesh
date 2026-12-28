@@ -115,7 +115,10 @@ pub static SPEC: BoardSpec = BoardSpec {
     // off (`tft_pwr_enable` P0.13 and `disp_pwr_enable` P0.15, both active low, so high is off);
     // the buzzer's DIN (P0.09) idles low. All of them are parked at these levels from boot, so a
     // CLI `poweroff`, which does not pass through the display task, leaves the panel dark too.
+    // The white LED (P0.16, active low) goes off as well: the LED task cannot run once the executor
+    // halts, so a lit LED would stay lit.
     off_pins: &[
+        (0, 16, Level::High),
         (1, 6, Level::High),
         (0, 13, Level::High),
         (0, 15, Level::High),

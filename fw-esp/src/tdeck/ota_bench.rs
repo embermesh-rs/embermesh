@@ -13,7 +13,17 @@
 //!   [`send`]), the queue the keyboard and trackball fill: every update decision is still made
 //!   on the real sheets and passes the UI's capability.
 //! - `ui state` reads [`state_line`]: the update flow's state, the WiFi, the booted slot, and
-//!   what the UI shows (published by the UI task every turn, [`ui_turn`]).
+//!   what the UI shows (published by the UI task every turn, [`ui_turn`]): the screen, and
+//!   `layers=` (which sheet, dialog or toast shows, by kind only: `dialog:first-use`, never its
+//!   words or a name) and `shot=` (whether `ui shot` would take a picture of this page, and why
+//!   not).
+//! - `ui shot` sends a picture of what the UI draws ([`super::ota_shot`]). It shows what the UI
+//!   would draw, not the panel or the backlight. It refuses the pages and dialogs that can show a
+//!   secret (backup passphrase, the update page with its web upload code, hotspot key and WiFi
+//!   password form, the QR code, the Bluetooth PIN) and cannot be taken while an app has the
+//!   display. A picture shows whatever the allowed pages show: messages, contact names and positions, and
+//!   anything typed or received, a password somebody wrote in a chat included: keep it out of
+//!   shared logs, issues and commits. The host side is `fw-esp/tools/hil/tdeck-ota/tdeck-ota.sh shot`.
 //!
 //! BENCH ONLY: `ui state` prints the web upload window's address WITH its code. The code is a
 //! per-window secret that the normal image shows on its screen only; printing it is what lets
@@ -42,9 +52,9 @@ use crate::pure::handheld_ota::controller::State;
 pub const TURN_MS: u32 = 500;
 
 /// Room for the UI's part of `ui state`.
-const UI_LINE_MAX: usize = 192;
+const UI_LINE_MAX: usize = 320;
 /// Room for the whole `ui state` reply.
-pub const STATE_MAX: usize = 640;
+pub const STATE_MAX: usize = 800;
 
 /// WiFi settings from the console, waiting for the UI task. Both are wiped where they lie when
 /// the UI task takes them ([`take_creds`]), and on drop.
@@ -251,6 +261,13 @@ pub fn ui_turn(ui: &Ui, node: &mut dyn UiNode) {
         ui.fw_sheet_open(),
         ui.toast_open()
     );
+    // Which sheet, dialog or toast shows, by kind only (never its text), and whether `ui shot`
+    // would take a picture of this page.
+    let _ = write!(s, " layers={}", ui.layers());
+    let _ = match ui.shot_gate() {
+        Ok(a) => write!(s, " shot=ok:{}", a.page),
+        Err(r) => write!(s, " shot=refused:{}", r.id()),
+    };
     if let Some(d) = ui.fw_decision() {
         let _ = write!(
             s,

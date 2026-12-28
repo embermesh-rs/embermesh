@@ -35,7 +35,7 @@ cargo xtask list                                  # the image table
 cargo xtask build <board> <role> [--dev]          # one image; --dev is nRF54L15 only
 cargo xtask build all                             # every shipped image, with size gates
 cargo xtask build all --no-esp                    # without the ESP32-S3 images (no Espressif tools)
-cargo xtask flash <board> <role> --serial <SERIAL> # builds a missing image; --build always builds
+cargo xtask flash <board> <role> --serial <SERIAL> # builds an image that is missing or of another version; --build always builds
 cargo xtask sign <file.ota>... --key-file <path>  # ESP32-S3 OTA packages; see "OTA keys and signing"
 cargo xtask ota-keygen <dir>                      # a new OTA signing key, outside any git tree
 ```
@@ -96,7 +96,7 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   There is no OTAFIX build for the Lite: never install the T-Echo's on it. Leave P0.18 (reset) alone.
   Every board has a release status (`Board::status` in `xtask/src/table.rs`, shown by
   `cargo xtask list --json`): `released`, `untested` or `unreleased`. The RAK3112 (the
-  module on the RAK3312 core), the T-Deck, the three Heltec WiFi LoRa 32 boards, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag, the ThinkNode M3 and M1, the T-Echo Lite, the B&Q Station G2 and the LilyGo T-Beam Supreme are `untested`: they are released and the web flasher offers them (not yet the Heltec V3, V4 and V4-R8, the Station G2 or the T-Beam Supreme: it lacks their ESP32-S3 board checks, so use `cargo xtask` for those until then; the same goes for the T-Beam 1W, which is `released`),
+  module on the RAK3312 core), the three Heltec WiFi LoRa 32 boards, the SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag, the ThinkNode M3 and M1, the T-Echo Lite, the B&Q Station G2 and the LilyGo T-Beam Supreme are `untested`: they are released and the web flasher offers them (not yet the Heltec V3, V4 and V4-R8, the Station G2 or the T-Beam Supreme: it lacks their ESP32-S3 board checks, so use `cargo xtask` for those until then; the same goes for the T-Beam 1W, which is `released`),
   but the release notes and the flasher mark them "Untested" (not tested on hardware, or not soaked
   yet; expect bugs), to attract testers. The AB Labs XIAO LR2021 carrier (`xiao54lr`: a XIAO nRF54L15
   with an LR2021 radio, feature `lr2021`; roles `companion` and `repeater`, plus the
@@ -168,6 +168,7 @@ cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
 cargo test --locked -p embermesh --features handheld-pin,handheld-cli
 cargo test --locked -p em-app --features ble,ble-ota,lfs-cache,apps
 python3 -I fw-nrf/tools/tests/test_tools.py
+python3 -I fw-esp/tools/hil/tdeck-ota/test_shot.py
 cargo build --locked -p em-flashrules --target wasm32-unknown-unknown
 cargo xtask build all 2>&1 | tee /tmp/xtask.log; ! grep WARN /tmp/xtask.log
 ```
@@ -246,7 +247,8 @@ cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask b
 - Example scopes: `xtask`, `fw-nrf`, `em-radio`, `em-app`, `em-host`, `em-conformance`, `cli`,
   `prefs`, `ble`, `vendor`, `docs`, `release`.
 - A breaking change has `!` after the scope and a `BREAKING CHANGE:` footer that says what breaks and
-  what to do. Release notes are generated from commit messages.
+  what to do. Release notes are generated from commit messages: breaking commits come first, with
+  that footer's text.
 - Commits are signed. Do not use `--no-gpg-sign` or `-c commit.gpgsign=false`.
 - Do not commit unless asked. Do not push, tag or force-push.
 
@@ -255,15 +257,37 @@ cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask b
 - Work on `dev`. `main` holds releases.
 - Pre-releases run from `dev`: Actions, Prerelease, Run workflow. It tags `v<version>-rc.<n>`; the
   Release workflow then builds and publishes a GitHub pre-release. Do not create release tags by hand.
+- A final release (`v<version>`) comes from the same workflow, and only when a maintainer decides it:
+  set `kind` to `final` and type the version again in `confirm_final` (the default is a
+  pre-release). It is refused unless CI and Firmware passed on the commit, the tag is new,
+  `docs/releases/v<version>.md`, its hand-written summary, exists and `.github/ember-meshcore-ref` on
+  `dev` names a full commit (a pull request sets it first). It is published as the latest
+  release, not as a pre-release. An agent never starts one.
+- After a final is published, a maintainer brings `main` to the release commit: a fast-forward to the
+  commit of `dev` below the tag, or a pull request from `dev` to `main`
+  (`docs/develop/contributing.md`, "Make a final release"). GitHub takes the README, the issue forms
+  and the scheduled workflows from `main`.
+- The Prerelease workflow writes the full ember-meshcore commit into the tag's
+  `.github/ember-meshcore-ref`. Every job of a release builds with that commit, and `manifest.json`
+  (`emberMeshcoreCommit`) and the notes name it. The jobs of a release use no caches.
 - A release holds the firmware images, the nRF54 tools, `SHA256SUMS`, the signed manifest and the
   tools bundle `embermesh-tools-<tag>.tar.gz`: the nRF52840 `maint` and `wipe` tools, `em-web`, and
   the bootloader updaters pinned in `.github/otafix.lock` and `.github/gdfu.lock` (with
-  `.github/gdfu-LICENSE.txt`). Lua's licence (`vendor/lua/LICENSE`; Lua is in the T-Deck image) is
-  published as `LICENSE-lua.txt`, on its own and in the bundle.
+  `.github/gdfu-LICENSE.txt`). `LICENSE`, `THIRD_PARTY_NOTICES.txt` and Lua's licence
+  (`vendor/lua/LICENSE`, as `LICENSE-lua.txt`; Lua is in the T-Deck image) are published on their own
+  and in the bundle.
+- `THIRD_PARTY_NOTICES.txt` holds the licences of all software in a release that is not ours. After
+  a change to a `Cargo.lock` or to `vendor/`, make it again with
+  `python3 -I .github/scripts/third_party_notices.py` and commit it; CI (Advisories) refuses an old
+  one. Ported code, C code, fonts and binary libraries are listed by hand in that script (`EXTRAS`):
+  add yours there, with its licence text.
 - A wrong bootloader pin can leave a board that only an SWD probe
   recovers: change a lock only from the released files, and have it reviewed.
 - Firmware version: `<upstream MeshCore version>.<EmberMesh revision>`, for example `1.19.0.1`,
-  defined once in `embermesh/src/version.rs`. Bump it there only. The tag must match it.
+  defined once in `embermesh/src/version.rs`. Bump it there only. The tag must match it. The images
+  of a pre-release add its number (`1.19.0.1-rc.8`): the Release workflow gives the tag to the
+  builds as `EM_RELEASE_TAG`, and checks every image for it
+  (`.github/scripts/check-image-versions.py`).
 - The Release workflow builds the XIAO ESP32-S3 images with the repository variable
   `EM_OTA_PUBKEY`, signs the `.ota` packages in the protected `release` environment, and checks that
   every published ESP32-S3 file carries that key (`.github/scripts/verify-esp-key.py`). The release
@@ -292,7 +316,7 @@ Reason: a node must be upgradeable from ZephCore in place, and put back.
 - When you add a feature, compare image sizes against ZephCore and upstream MeshCore.
 - MeshCore's nRF52 images exclude its separate SoftDevice (about 148 KiB). Add it before comparing.
 - Close gaps where you can without cutting features.
-- Size gates (warn targets per image, fail limits, free RAM) live in `xtask/src/table.rs`. Change a
+- Size gates (warn targets per image, fail limits, free RAM, main stack) live in `xtask/src/table.rs`. Change a
   target there and say why in the commit message. Do not raise a target to silence a warning.
 - `fw-nrf/tools/size_report.py <elf>` lists the largest contributors.
 
@@ -301,6 +325,12 @@ Reason: a node must be upgradeable from ZephCore in place, and put back.
 - Each local change to a crate in `vendor/` is listed in that crate's `PATCHES.md` and in
   `vendor/VENDOR.md`, in the same commit.
 - Keep patches small. Report a patch upstream when it fixes a bug there.
+- When you change a `Cargo.lock`, a crate in `vendor/` or a dependency, run
+  `python3 -I .github/scripts/cargo_deny.py` (needs `cargo install cargo-deny --locked`; CI:
+  `.github/workflows/advisories.yml`). It checks every lockfile and the vendored crates for security
+  advisories, licences and sources, and refuses a path crate that is neither ours nor in `vendor/`.
+  An accepted advisory goes into `deny.toml` (into
+  `fw-esp/deny.toml` for `fw-esp`), with the reason. Read the terms of a licence before you allow it.
 
 ## Hardware safety
 
@@ -364,9 +394,13 @@ A mistake here can brick a board or flash someone else's.
   passphrase; it compiles only together with `ui-stress`; `settings-probe` changes the node's
   settings on a script, and only `cargo xtask build lilygo-tdeck companion --settings-probe` builds
   it, as a `-settings-probe` image, never in `build all` or a signed image; `ota-bench` is the T-Deck
-  update bench: its USB console injects keys into the UI, saves WiFi settings and prints the web
-  upload window's code, and only `cargo xtask build lilygo-tdeck companion --ota-bench` builds it,
-  as an `-ota-bench` image, never in `build all`, a release or a signed image; its hardware test is
+  update bench: its USB console injects keys into the UI, saves WiFi settings, prints the web
+  upload window's code and sends a picture of what the UI draws (`ui shot`: the UI's drawing, not
+  the panel; it shows whatever the allowed pages show: messages, contact names and positions, and anything
+  typed or received, a password somebody wrote in a chat included, so a picture stays out of shared
+  logs, issues and commits; the device refuses the backup passphrase, the update page, the QR code and the
+  Bluetooth PIN; see `fw-esp/src/tdeck/ota_shot.rs`), and only `cargo xtask build lilygo-tdeck
+  companion --ota-bench` builds it, as an `-ota-bench` image, never in `build all`, a release or a signed image; its hardware test is
   `fw-esp/tools/hil/tdeck-ota/tdeck-ota.sh`, which follows the WiFi env-file rules of "Observer
   hardware tests" and uses throwaway OTA keys only; `lua-bench` is the Lua bench:
   its USB console opens built-in test apps, hostile ones among them, and only `cargo xtask build
@@ -378,7 +412,7 @@ A mistake here can brick a board or flash someone else's.
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).
-- RAK3112, LilyGo T-Deck, Heltec V3, V4 and V4-R8, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3 and M1, LilyGo T-Echo Lite, B&Q Station G2 and LilyGo T-Beam Supreme images are released, marked Untested (`Board::status`). Only
+- RAK3112, Heltec V3, V4 and V4-R8, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3 and M1, LilyGo T-Echo Lite, B&Q Station G2 and LilyGo T-Beam Supreme images are released, marked Untested (`Board::status`). Only
   the AB Labs LR2021 carrier is unreleased: do not publish its images. The T-Deck bench image `lilygo_tdeck_ui_stress` (`cargo xtask build lilygo-tdeck bringup`,
   feature `ui-stress`) never goes on a node the user uses. The T1000-E's `bringup_t1000e` image is
   dev only and never shipped. The T1000-E bootloader may not read its button (it expects the

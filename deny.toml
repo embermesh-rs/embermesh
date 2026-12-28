@@ -1,0 +1,73 @@
+# cargo deny: advisories, licences and sources of every crate this repository builds. Run it with
+# `.github/scripts/cargo_deny.py` (the Advisories workflow does), which reads every lockfile and has
+# the crates of vendor/ looked up under their crates.io name and version too.
+
+[graph]
+all-features = true
+
+[advisories]
+# Warnings, as with cargo audit: a yanked release. Not reported: an unmaintained crate that only
+# another crate depends on.
+yanked = "warn"
+unmaintained = "workspace"
+unsound = "all"
+# Accepted advisories, each with a reason. Those of fw-esp only are in fw-esp/deny.toml.
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 5.0.0 (vendored in ember-meshcore): wrong results of the AVX-512 backend only, on x86_64. The firmware is ARM and Xtensa, and no host build sets that backend or a target CPU. Drop this when the vendored crate is 5.1.0 or newer." },
+]
+# One list serves several lockfiles, so an entry need not match in each.
+unused-ignored-advisory = "allow"
+
+[licenses]
+# Checked against the `license` field and the licence files of each crate, the tests and tools too.
+# Before you add a licence here, read its terms.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+exceptions = [
+    # The fuzzer of em-lua: never in an image.
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+    # Nordic's Bluetooth controller and MPSL, binary libraries in the nRF images: only for Nordic's
+    # own chips, and not to be reverse engineered.
+    { crate = "nrf-mpsl-sys", allow = ["LicenseRef-Nordic-5-Clause"] },
+    { crate = "nrf-sdc-sys", allow = ["LicenseRef-Nordic-5-Clause"] },
+    # The C string functions that littlefs needs.
+    { crate = "tinyrlibc", allow = ["BlueOak-1.0.0"] },
+]
+# One list for several lockfiles: not every entry matches in each.
+unused-allowed-license = "allow"
+unused-license-exception = "allow"
+# At the default of 0.8, Nordic's licence passes for BSD-3-Clause if its hash below no longer fits.
+confidence-threshold = 0.93
+
+# These crates name a file, not a licence. A changed file fails the check, so its terms get read.
+[[licenses.clarify]]
+crate = "nrf-mpsl-sys"
+expression = "LicenseRef-Nordic-5-Clause"
+license-files = [{ path = "third_party/nordic/nrfxlib/LICENSE", hash = 0x42474f6a }]
+
+[[licenses.clarify]]
+crate = "nrf-sdc-sys"
+expression = "LicenseRef-Nordic-5-Clause"
+license-files = [{ path = "third_party/nordic/nrfxlib/LICENSE", hash = 0x42474f6a }]
+
+[[licenses.clarify]]
+crate = "tinyrlibc"
+expression = "BlueOak-1.0.0 AND BSD-3-Clause"
+license-files = [{ path = "LICENCES.md", hash = 0x391e9384 }]
+
+[bans]
+# Two versions of one crate are normal in trees of this size.
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

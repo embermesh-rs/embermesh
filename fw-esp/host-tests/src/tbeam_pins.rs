@@ -5,8 +5,8 @@
 use crate::heltec_pins::{code, gpios};
 use crate::pure::battery_adc::{AdcCtrl, CHANNEL_GPIO4};
 use crate::pure::board_hw::tbeam_1w::{
-    BATTERY, BATTERY_GPIO, DRIVEN, FAN_GPIO, INPUTS, LED_GPIO, LORA_NRESET_GPIO, NEVER_DRIVEN,
-    NTC_GPIO, RADIO_POWER_GPIO, RXEN_GPIO, SD_CS_GPIO,
+    BATTERY, BATTERY_FULL_MV, BATTERY_GPIO, DRIVEN, FAN_GPIO, INPUTS, LED_GPIO, LORA_NRESET_GPIO,
+    NEVER_DRIVEN, NTC_GPIO, RADIO_POWER_GPIO, RXEN_GPIO, SD_CS_GPIO,
 };
 use std::collections::BTreeSet;
 
@@ -37,6 +37,17 @@ fn the_lists_do_not_overlap() {
     assert!(inputs.is_disjoint(&never));
     assert_eq!(driven.len(), DRIVEN.len());
     assert_eq!(inputs.len(), INPUTS.len());
+}
+
+/// The default and the limit of `v.batteryalert` are per cell: the CLI must see the pack's two.
+#[test]
+fn the_cli_counts_two_cells_in_series() {
+    assert!(code(BOARD).contains("battery_full_mv: BATTERY_FULL_MV"));
+    let caps = embermesh::cli::CliCaps {
+        battery_full_mv: BATTERY_FULL_MV,
+        ..embermesh::cli::CliCaps::repeater()
+    };
+    assert_eq!(caps.battery_cells(), 2);
 }
 
 #[test]

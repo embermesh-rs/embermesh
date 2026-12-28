@@ -177,7 +177,12 @@ impl<Ro: Role + Persist<Store> + RoleInfo> Node<Ro> {
 }
 
 impl<Ro: WithUplink> Node<Ro> {
-    fn boot(role: Ro, mut store: Store) -> Self {
+    fn boot(role: Ro, store: Store) -> Self {
+        Self::boot_built(role, store, BUILD_EPOCH)
+    }
+
+    /// Boots firmware built at `build_epoch`.
+    fn boot_built(role: Ro, mut store: Store, build_epoch: u32) -> Self {
         let mut rig = Rig::new();
         rig.rtc = ManualRtc(T0_RTC);
         rig.rng = XorShiftRng(7);
@@ -185,9 +190,13 @@ impl<Ro: WithUplink> Node<Ro> {
         let mut d = Box::new(Driver::new(role));
         {
             let mut sys = rig.sys();
+            let cfg = BootCfg {
+                build_epoch,
+                ..cfg()
+            };
             block_on(d.role_mut().boot_in_place(
                 &mut store,
-                &cfg(),
+                &cfg,
                 &mut sys,
                 &mut TestCrypto(XorShiftRng(9)),
             ))
@@ -802,4 +811,354 @@ fn a_ca_paste_with_junk_is_refused_and_saves_nothing() {
     );
     assert!(n.d.role().hook().ca().is_empty());
     assert_eq!(n.say("get mqtt.ca"), "(not set)");
+}
+
+// ---- Network time and the admin replay floor ----------------------------------------------------
+
+const YEAR: u32 = 365 * 86_400;
+
+/// A direct login frame with the default admin password from `c` to `rep`, dated `ts`.
+fn login_frame(c: &LocalIdentity, rep: &[u8; 32], ts: u32, is_room: bool) -> Vec<u8> {
+    use meshcore::consts::{PAYLOAD_TYPE_ANON_REQ, PH_TYPE_SHIFT, ROUTE_TYPE_DIRECT};
+    let mut data = ts.to_le_bytes().to_vec();
+    if is_room {
+        data.extend_from_slice(&[0; 4]); // sync_since
+    }
+    data.extend_from_slice(b"password\0");
+    let secret = c.shared_secret(rep).expect("key");
+    let mut ct = [0u8; 200];
+    let n = meshcore::crypto::encrypt_then_mac(secret.as_bytes(), &mut ct, &data);
+    let mut payload = std::vec![rep[0]];
+    payload.extend_from_slice(&c.identity().pub_key);
+    payload.extend_from_slice(&ct[..n]);
+    let mut p = meshcore::packet::Packet::new();
+    p.header = ROUTE_TYPE_DIRECT | (PAYLOAD_TYPE_ANON_REQ << PH_TYPE_SHIFT);
+    p.payload[..payload.len()].copy_from_slice(&payload);
+    p.payload_len = payload.len() as u8;
+    let mut buf = [0u8; 255];
+    let n = p.write_to(&mut buf);
+    buf[..n].to_vec()
+}
+
+/// Whether an admin login from `c` dated `ts` is answered.
+fn admin_gets_in<Ro: WithUplink>(
+    n: &mut Node<Ro>,
+    c: &LocalIdentity,
+    ts: u32,
+    is_room: bool,
+) -> bool {
+    let rep = n.d.role().self_id().identity().pub_key;
+    n.d.role_mut().radio().tx_log.clear();
+    n.hear(&login_frame(c, &rep, ts, is_room));
+    for _ in 0..600 {
+        n.step(n.t + 1);
+    }
+    n.d.role_mut()
+        .radio()
+        .tx_log
+        .iter()
+        .any(|f| (f[0] >> 2) & 0x0F == meshcore::consts::PAYLOAD_TYPE_RESPONSE)
+}
+
+/// The time server answers `secs`.
+fn sntp<Ro: WithUplink>(n: &mut Node<Ro>, secs: u32) {
+    let at_ms = n.t + 1;
+    n.port_mut().news.sntp = Some(SntpSample {
+        unix_secs: secs,
+        at_ms,
+    });
+    n.step(at_ms);
+}
+
+fn a_far_network_time_does_not_lock_the_admins_out<Ro: WithUplink>(
+    make: fn() -> Ro,
+    is_room: bool,
+) {
+    let known = LocalIdentity::from_seed(&[1; 32]);
+    let fresh = LocalIdentity::from_seed(&[2; 32]);
+    // Past the token window, and inside it (where only the day rule stops it).
+    for far in [15 * YEAR, YEAR, 2 * 86_400] {
+        let mut n = Node::boot(make(), store_with(is_room, Some(&creds(true))));
+        set_by_hand(&mut n, T0_RTC);
+        assert!(admin_gets_in(&mut n, &known, T0_RTC + 1, is_room));
+        sntp(&mut n, T0_RTC + far);
+        assert_eq!(n.rig.rtc.0, T0_RTC + far, "the clock itself follows it");
+        assert!(admin_gets_in(&mut n, &known, T0_RTC + 60, is_room), "{far}");
+        assert!(admin_gets_in(&mut n, &fresh, T0_RTC + 60, is_room), "{far}");
+        // The floor is still there: a login from two hours before is refused.
+        let old = LocalIdentity::from_seed(&[3; 32]);
+        assert!(!admin_gets_in(&mut n, &old, T0_RTC - 7_200, is_room));
+        // A good answer within a day of the floor still raises it.
+        sntp(&mut n, T0_RTC + 80_000);
+        assert!(!admin_gets_in(&mut n, &old, T0_RTC + 70_000, is_room));
+        assert!(admin_gets_in(&mut n, &old, T0_RTC + 80_000, is_room));
+    }
+}
+
+#[test]
+fn a_far_network_time_does_not_lock_the_repeater_admins_out() {
+    a_far_network_time_does_not_lock_the_admins_out(repeater, false);
+}
+
+#[test]
+fn a_far_network_time_does_not_lock_the_room_admins_out() {
+    a_far_network_time_does_not_lock_the_admins_out(room, true);
+}
+
+/// Sets the clock on the local console, which confirms the floor at `secs`.
+fn set_by_hand<Ro: WithUplink>(n: &mut Node<Ro>, secs: u32) {
+    let out = n.say(&std::format!("time {secs}"));
+    assert!(out.starts_with("OK - clock"), "{out:?}");
+}
+
+/// Whether the replay floor stands at `now`: a login recorded two hours before it is refused, and
+/// one dated `now` is answered. Each call signs in with a new key (`seed`), so no mark of its own
+/// decides.
+fn floor_is_at<Ro: WithUplink>(n: &mut Node<Ro>, seed: u8, now: u32, is_room: bool) -> bool {
+    let key = LocalIdentity::from_seed(&[seed; 32]);
+    // The wall clock caps the floor, and `ManualRtc` steps back where the real clock slews: it
+    // would hide an anchor left too high. Far ahead, it leaves the anchor alone to decide.
+    let shown = core::mem::replace(&mut n.rig.rtc.0, now + 2 * YEAR);
+    let at = !admin_gets_in(n, &key, now - 7_200, is_room) && admin_gets_in(n, &key, now, is_room);
+    n.rig.rtc.0 = shown;
+    at
+}
+
+fn the_answer_after_an_unconfirmed_first_one_replaces_it<Ro: WithUplink>(
+    make: fn() -> Ro,
+    is_room: bool,
+) {
+    let a = LocalIdentity::from_seed(&[1; 32]);
+    // Without a trusted clock the floor has nothing to measure the first answer by. It takes one
+    // a year ahead, one further ahead than the node would sign with, and one in the past.
+    for (first, locked) in [
+        (T0_RTC + YEAR, true),
+        (T0_RTC + 15 * YEAR, true),
+        (T0_RTC - YEAR / 2, false),
+    ] {
+        let mut n = Node::boot(make(), store_with(is_room, Some(&creds(true))));
+        sntp(&mut n, first);
+        assert!(n.port().time_wanted, "nothing confirms it");
+        assert_eq!(!admin_gets_in(&mut n, &a, T0_RTC, is_room), locked);
+        // The next answer is right: the floor goes there, down or up.
+        sntp(&mut n, T0_RTC + 30);
+        assert!(floor_is_at(&mut n, 2, T0_RTC + 30, is_room), "{first}");
+        assert!(n.port().time_wanted, "one more has to confirm it");
+        sntp(&mut n, T0_RTC + 90);
+        assert!(!n.port().time_wanted);
+        // Confirmed, it holds against one wrong answer.
+        sntp(&mut n, first);
+        sntp(&mut n, T0_RTC + 120);
+        assert!(!n.port().time_wanted);
+        assert!(floor_is_at(&mut n, 3, T0_RTC + 120, is_room), "{first}");
+    }
+}
+
+#[test]
+fn the_answer_after_an_unconfirmed_first_one_replaces_it_on_the_repeater() {
+    the_answer_after_an_unconfirmed_first_one_replaces_it(repeater, false);
+}
+
+#[test]
+fn the_answer_after_an_unconfirmed_first_one_replaces_it_on_the_room() {
+    the_answer_after_an_unconfirmed_first_one_replaces_it(room, true);
+}
+
+fn the_first_answer_replaces_a_clock_restored_at_boot<Ro: WithUplink>(
+    make: fn() -> Ro,
+    is_room: bool,
+) {
+    // Off for two days or a year, or the clock was wrong before: a year ahead.
+    for restored in [T0_RTC - 2 * 86_400, T0_RTC - YEAR, T0_RTC + YEAR] {
+        // At rest, and in the middle of a backward slew (the time shown is an hour ahead).
+        for lead in [0, 3_600] {
+            let mut n = Node::boot(make(), store_with(is_room, Some(&creds(true))));
+            n.rig.rtc.0 = restored + lead;
+            match lead {
+                0 => n.d.role_mut().trust_clock(restored, 1),
+                _ => {
+                    let role = n.d.role_mut();
+                    role.trust_clock_slewing(restored + lead, restored, 1);
+                }
+            }
+            // Until an answer comes, the floor is the restored time.
+            assert!(floor_is_at(&mut n, 1, restored, is_room), "{restored}");
+            sntp(&mut n, T0_RTC);
+            assert!(floor_is_at(&mut n, 2, T0_RTC, is_room), "{restored}");
+            assert!(n.port().time_wanted, "one more has to confirm it");
+            sntp(&mut n, T0_RTC + 30);
+            assert!(!n.port().time_wanted);
+            assert!(floor_is_at(&mut n, 3, T0_RTC + 30, is_room), "{restored}");
+        }
+    }
+}
+
+#[test]
+fn the_first_answer_replaces_a_clock_restored_at_boot_on_the_repeater() {
+    the_first_answer_replaces_a_clock_restored_at_boot(repeater, false);
+}
+
+#[test]
+fn the_first_answer_replaces_a_clock_restored_at_boot_on_the_room() {
+    the_first_answer_replaces_a_clock_restored_at_boot(room, true);
+}
+
+fn one_wrong_answer_does_not_move_a_confirmed_floor<Ro: WithUplink>(
+    make: fn() -> Ro,
+    is_room: bool,
+) {
+    for wrong in [T0_RTC - YEAR / 2, T0_RTC - 2 * 86_400, T0_RTC + YEAR] {
+        let mut n = Node::boot(make(), store_with(is_room, Some(&creds(true))));
+        set_by_hand(&mut n, T0_RTC);
+        sntp(&mut n, wrong);
+        assert!(n.port().time_wanted, "asked again soon");
+        // The right answer that follows ends the asking, and the floor is where it was.
+        sntp(&mut n, T0_RTC + 30);
+        assert!(!n.port().time_wanted);
+        assert!(floor_is_at(&mut n, 1, T0_RTC + 30, is_room), "{wrong}");
+    }
+}
+
+#[test]
+fn one_wrong_answer_does_not_move_a_confirmed_floor_on_the_repeater() {
+    one_wrong_answer_does_not_move_a_confirmed_floor(repeater, false);
+}
+
+#[test]
+fn one_wrong_answer_does_not_move_a_confirmed_floor_on_the_room() {
+    one_wrong_answer_does_not_move_a_confirmed_floor(room, true);
+}
+
+fn two_answers_that_agree_settle_it<Ro: WithUplink>(make: fn() -> Ro, is_room: bool) {
+    let boot = |floor: u32| {
+        let mut n = Node::boot(make(), store_with(is_room, Some(&creds(true))));
+        set_by_hand(&mut n, floor);
+        n
+    };
+    // The floor is a year too high: the second right answer lowers it.
+    let mut n = boot(T0_RTC + YEAR);
+    sntp(&mut n, T0_RTC);
+    assert!(n.port().time_wanted);
+    sntp(&mut n, T0_RTC + 30);
+    assert!(!n.port().time_wanted);
+    assert!(floor_is_at(&mut n, 1, T0_RTC + 30, is_room));
+    // Two that agree on a time far ahead end the asking, but raise nothing.
+    let mut n = boot(T0_RTC);
+    sntp(&mut n, T0_RTC + YEAR);
+    assert!(n.port().time_wanted);
+    sntp(&mut n, T0_RTC + YEAR + 30);
+    assert!(!n.port().time_wanted);
+    assert!(floor_is_at(&mut n, 1, T0_RTC + 60, is_room));
+    // A time set on the console clears what the answers left open: the next far one is the
+    // first again.
+    let mut n = boot(T0_RTC + YEAR);
+    sntp(&mut n, T0_RTC);
+    set_by_hand(&mut n, T0_RTC + YEAR + 60);
+    sntp(&mut n, T0_RTC + 30);
+    assert!(n.port().time_wanted);
+    assert!(floor_is_at(&mut n, 1, T0_RTC + YEAR + 60, is_room));
+}
+
+#[test]
+fn two_answers_that_agree_settle_it_on_the_repeater() {
+    two_answers_that_agree_settle_it(repeater, false);
+}
+
+#[test]
+fn two_answers_that_agree_settle_it_on_the_room() {
+    two_answers_that_agree_settle_it(room, true);
+}
+
+fn answers_that_never_agree_are_asked_for_eight_times<Ro: WithUplink>(
+    make: fn() -> Ro,
+    is_room: bool,
+) {
+    for trusted in [false, true] {
+        let mut n = Node::boot(make(), store_with(is_room, Some(&creds(true))));
+        if trusted {
+            set_by_hand(&mut n, T0_RTC);
+        }
+        // Two rounds: the next address lease brings an answer again, and a new round.
+        for i in 1..=16 {
+            sntp(&mut n, T0_RTC + i * YEAR);
+            assert_eq!(n.port().time_wanted, i % 8 != 0, "{trusted} {i}");
+        }
+        sntp(&mut n, T0_RTC + 30);
+        sntp(&mut n, T0_RTC + 60);
+        assert!(!n.port().time_wanted);
+        assert!(floor_is_at(&mut n, 1, T0_RTC + 60, is_room), "{trusted}");
+    }
+}
+
+#[test]
+fn answers_that_never_agree_are_asked_for_eight_times_on_the_repeater() {
+    answers_that_never_agree_are_asked_for_eight_times(repeater, false);
+}
+
+#[test]
+fn answers_that_never_agree_are_asked_for_eight_times_on_the_room() {
+    answers_that_never_agree_are_asked_for_eight_times(room, true);
+}
+
+/// A direct advert from `id` dated `ts`.
+fn advert_frame(id: &LocalIdentity, ts: u32) -> Vec<u8> {
+    use meshcore::consts::{PAYLOAD_TYPE_ADVERT, PH_TYPE_SHIFT, ROUTE_TYPE_DIRECT};
+    let mut body = id.identity().pub_key.to_vec();
+    body.extend_from_slice(&ts.to_le_bytes());
+    let mut signed = body.clone();
+    let app = [0x81u8, b'P'];
+    signed.extend_from_slice(&app);
+    let mut f = std::vec![
+        ROUTE_TYPE_DIRECT | (PAYLOAD_TYPE_ADVERT << PH_TYPE_SHIFT),
+        0
+    ];
+    f.extend_from_slice(&body);
+    f.extend_from_slice(&id.sign(&signed));
+    f.extend_from_slice(&app);
+    f
+}
+
+fn network_time_makes_a_floor_on_old_firmware<Ro: WithUplink>(make: fn() -> Ro, is_room: bool) {
+    // Built three years ago: nothing is signed any more, but the floor still protects.
+    let boot = || {
+        let store = store_with(is_room, Some(&creds(true)));
+        Node::boot_built(make(), store, T0_RTC - 3 * YEAR)
+    };
+    // The first answer on a node without a trusted clock.
+    let mut n = boot();
+    sntp(&mut n, T0_RTC);
+    assert!(floor_is_at(&mut n, 1, T0_RTC, is_room));
+    n.port_mut().news.token_wanted = 1;
+    n.step(n.t + 1);
+    assert_eq!(n.port().tokens.last(), Some(&(0, None)), "not signed with");
+    // A floor that is too low: by less than a day, one answer raises it.
+    let mut n = boot();
+    set_by_hand(&mut n, T0_RTC - 80_000);
+    sntp(&mut n, T0_RTC);
+    assert!(floor_is_at(&mut n, 1, T0_RTC, is_room));
+    // By more, one answer that the mesh agrees with: six neighbours, heard for over an hour.
+    let mut n = boot();
+    set_by_hand(&mut n, T0_RTC - YEAR);
+    for up in [10, 4_000] {
+        n.step(up * 1_000);
+        for seed in 40..46 {
+            n.hear(&advert_frame(
+                &LocalIdentity::from_seed(&[seed; 32]),
+                T0_RTC + up,
+            ));
+        }
+    }
+    sntp(&mut n, T0_RTC + 4_000);
+    assert!(!n.port().time_wanted);
+    assert!(floor_is_at(&mut n, 1, T0_RTC + 4_000, is_room));
+}
+
+#[test]
+fn network_time_makes_a_floor_on_an_old_repeater() {
+    network_time_makes_a_floor_on_old_firmware(repeater, false);
+}
+
+#[test]
+fn network_time_makes_a_floor_on_an_old_room() {
+    network_time_makes_a_floor_on_old_firmware(room, true);
 }

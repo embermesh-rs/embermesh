@@ -93,6 +93,31 @@ fn check_epoch(value: Option<&str>) -> Result<()> {
     }
 }
 
+/// `EM_RELEASE_TAG` must be the tag this program was built with (`built`): the images read the
+/// variable when they are built, and the OTA packages and the check of the ESP32-S3 app descriptor
+/// use the version in this program. `embermesh/src/version.rs` checks the tag itself.
+fn check_release_tag(value: Option<&str>, built: Option<&str>) -> Result<()> {
+    let value = value.filter(|v| !v.is_empty());
+    if value == built {
+        return Ok(());
+    }
+    let show = |tag: Option<&str>| tag.map_or("no tag".to_owned(), |t| format!("`{t}`"));
+    Err(Error(format!(
+        "EM_RELEASE_TAG says {}, but this xtask was built for {}: build xtask again with the same \
+         EM_RELEASE_TAG (`cargo xtask` does it)",
+        show(value),
+        show(built)
+    )))
+}
+
+/// [`check_release_tag`] for this program and its environment.
+fn check_env_release_tag() -> Result<()> {
+    check_release_tag(
+        std::env::var("EM_RELEASE_TAG").ok().as_deref(),
+        embermesh::version::RELEASE_TAG,
+    )
+}
+
 /// Images `build all` builds, in order, with whether each is the `-dev` variant.
 fn plan(extras: &[&'static Image], only: &[String]) -> Result<Vec<(&'static Image, bool)>> {
     if let Some(unknown) = only
@@ -143,6 +168,10 @@ fn plan(extras: &[&'static Image], only: &[String]) -> Result<Vec<(&'static Imag
 
 fn build(args: &BuildArgs) -> Result<()> {
     check_epoch(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())?;
+    check_env_release_tag()?;
+    if let Some(tag) = embermesh::version::RELEASE_TAG {
+        println!("release build: the images report {tag}");
+    }
     let root = root();
     let opts = Options {
         verbose: std::env::var_os("VERBOSE").is_some_and(|v| !v.is_empty()),
@@ -371,6 +400,8 @@ fn dispatch() -> Result<()> {
         }
         cli::Command::Build(args) => build(&args)?,
         cli::Command::Flash(mut args) => {
+            // The version that an image already built is compared with.
+            check_env_release_tag()?;
             // `xtask flash` refuses the wipe image itself; do not ask about a board first.
             if args.image.role != table::Role::Wipe {
                 let what = format!(
@@ -932,5 +963,28 @@ mod tests {
         assert!(check_epoch(Some("")).is_err());
         assert!(check_epoch(Some("yesterday")).is_err());
         assert!(check_epoch(Some("-5")).is_err());
+    }
+
+    #[test]
+    fn the_images_and_this_program_have_one_release_tag() {
+        let rc = Some("v1.19.0.1-rc.8");
+        assert!(check_release_tag(None, None).is_ok());
+        assert!(check_release_tag(Some(""), None).is_ok());
+        assert!(check_release_tag(rc, rc).is_ok());
+        for (value, built) in [
+            (rc, None),
+            (None, rc),
+            (Some(""), rc),
+            (Some("v1.19.0.1-rc.9"), rc),
+            (Some("v1.19.0.1"), rc),
+        ] {
+            let why = check_release_tag(value, built).unwrap_err().to_string();
+            assert!(why.contains("build xtask again"), "{why}");
+        }
+        let why = check_release_tag(rc, None).unwrap_err().to_string();
+        assert!(
+            why.contains("says `v1.19.0.1-rc.8`") && why.contains("built for no tag"),
+            "{why}"
+        );
     }
 }

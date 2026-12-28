@@ -1,5 +1,0 @@
-# No advisories are ignored here. p256-vectors uses RustCrypto p256 0.14 (crypto-bigint 0.7) as an
-# independent reference, so RUSTSEC-2026-0387 (crypto-bigint 0.5.5, through p256 0.13) no longer
-# applies to this lockfile. It is never linked into firmware.
-[advisories]
-ignore = []

@@ -126,6 +126,9 @@ pub struct Message {
     pub sent_as_flood: bool,
     /// Outgoing: it was typed in the phone app, not on this device.
     pub via_app: bool,
+    /// Outgoing, to a channel: another one has its index now, or the node cannot tell (a message
+    /// from before a restart). Its text goes there only after a question.
+    pub other_channel: bool,
     /// Outgoing: an app on the card proposed it and the owner confirmed it here.
     #[cfg(feature = "apps")]
     pub by_card_app: bool,
@@ -206,6 +209,8 @@ pub struct ContactSummary {
 pub struct ChannelSummary {
     /// Channel index.
     pub idx: u8,
+    /// Tells this channel from another one that takes its index later. Never shown or logged.
+    pub tag: u32,
     /// Name.
     pub name: Name,
     /// Kind.
@@ -602,6 +607,8 @@ pub enum NotReadable {
     CardError,
     /// The EmberMesh folder on the card is damaged.
     HeaderDamaged,
+    /// There is no room on the card for the EmberMesh folder.
+    Full,
     /// The card holds older data than this node last saw; the user decides whether to go on.
     RolledBack,
 }
@@ -657,10 +664,15 @@ pub struct StorageStatus {
     pub messages: u32,
     /// Unix seconds of the newest backup.
     pub last_backup: Option<u32>,
-    /// Backups on the card; a change after a job means it wrote one.
+    /// Backups on the card. It goes up as soon as one is complete, and a card that is lost right
+    /// then keeps it: the UI tells by it whether a backup was saved.
     pub backups: u16,
+    /// The last backup did not fit on the card.
+    pub backup_full: bool,
     /// The card is 80% full or more.
     pub warn: bool,
+    /// Something did not fit on the card, and there was no old history to delete for it.
+    pub full: bool,
     /// Folders of other identities on the card (unreadable with this node's key).
     pub other_ids: u8,
     /// "Keep extra contacts on the card" is on (a setting of the node, off by default). It takes

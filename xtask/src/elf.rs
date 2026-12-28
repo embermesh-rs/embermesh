@@ -44,6 +44,32 @@ pub fn load_range(elf: &[u8]) -> Result<(u32, u32), String> {
     Ok((lo.unwrap_or(0), hi))
 }
 
+/// Address and size of the section `name`; `None` when the file has no such section, or is not
+/// a 32-bit little-endian ELF.
+pub fn section(elf: &[u8], name: &str) -> Option<(u32, u32)> {
+    if elf.get(..6) != Some(b"\x7fELF\x01\x01") {
+        return None;
+    }
+    let shoff = u32_at(elf, 0x20)? as usize;
+    let shentsize = usize::from(u16_at(elf, 0x2E)?);
+    let shnum = usize::from(u16_at(elf, 0x30)?);
+    let shstrndx = usize::from(u16_at(elf, 0x32)?);
+    // The word at `off` of section header `n`.
+    let field = |n: usize, off: usize| {
+        let at = n.checked_mul(shentsize)?.checked_add(shoff)?;
+        u32_at(elf, at.checked_add(off)?)
+    };
+    let names = elf.get(field(shstrndx, 0x10)? as usize..)?;
+    (0..shnum).find_map(|n| {
+        let rest = names.get(field(n, 0)? as usize..)?;
+        let end = rest.strip_prefix(name.as_bytes())?;
+        if end.first() != Some(&0) {
+            return None;
+        }
+        Some((field(n, 0x0C)?, field(n, 0x14)?))
+    })
+}
+
 /// Address of `name` in `llvm-nm` output.
 pub fn nm_symbol(nm_output: &str, name: &str) -> Option<u32> {
     nm_output.lines().find_map(|l| {
@@ -51,6 +77,31 @@ pub fn nm_symbol(nm_output: &str, name: &str) -> Option<u32> {
         let (addr, _kind, sym) = (f.next()?, f.next()?, f.next()?);
         (sym == name).then(|| u32::from_str_radix(addr, 16).ok())?
     })
+}
+
+/// An ELF32 with the sections `(name, addr, size)` and no contents, for tests.
+#[cfg(test)]
+pub fn with_sections(sections: &[(&str, u32, u32)]) -> Vec<u8> {
+    let mut names = b"\0".to_vec();
+    let mut rows = vec![[0u32; 10]];
+    for &(name, addr, size) in sections {
+        // sh_name, sh_type NOBITS, sh_flags, sh_addr, sh_offset, sh_size, ...
+        rows.push([names.len() as u32, 8, 3, addr, 0, size, 0, 0, 4, 0]);
+        names.extend_from_slice(name.as_bytes());
+        names.push(0);
+    }
+    let shstr = names.len() as u32;
+    names.extend_from_slice(b".shstrtab\0");
+    rows.push([shstr, 3, 0, 0, 52, names.len() as u32, 0, 0, 1, 0]);
+    let mut b = vec![0u8; 52];
+    b[..6].copy_from_slice(b"\x7fELF\x01\x01");
+    b[0x20..0x24].copy_from_slice(&(52 + names.len() as u32).to_le_bytes());
+    b[0x2E..0x30].copy_from_slice(&40u16.to_le_bytes());
+    b[0x30..0x32].copy_from_slice(&(rows.len() as u16).to_le_bytes());
+    b[0x32..0x34].copy_from_slice(&(rows.len() as u16 - 1).to_le_bytes());
+    b.extend_from_slice(&names);
+    b.extend(rows.iter().flatten().flat_map(|w| w.to_le_bytes()));
+    b
 }
 
 #[cfg(test)]
@@ -100,6 +151,29 @@ mod tests {
         e.truncate(60);
         assert!(load_range(&e).is_err());
         assert!(load_range(&elf(&[(1, u32::MAX, 2)])).is_err());
+    }
+
+    #[test]
+    fn finds_sections() {
+        let e = with_sections(&[
+            (".stack_other", 1, 2),
+            (".bss", 0x3FC9_DA40, 0x100),
+            (".stack", 0x3FCD_4710, 28_656),
+        ]);
+        assert_eq!(section(&e, ".stack"), Some((0x3FCD_4710, 28_656)));
+        assert_eq!(section(&e, ".bss"), Some((0x3FC9_DA40, 0x100)));
+        assert_eq!(section(&e, ".stac"), None);
+        assert_eq!(section(&e, ".missing"), None);
+        // Not an ELF, no section table, a cut table: no section, and no panic.
+        assert_eq!(section(b"", ".stack"), None);
+        assert_eq!(section(&elf(&[(1, 0, 1)]), ".stack"), None);
+        for n in 0..e.len() {
+            assert_eq!(section(&e[..n], ".missing"), None);
+        }
+        // The names' section index is out of range.
+        let mut bad = e;
+        bad[0x32] = 0xFF;
+        assert_eq!(section(&bad, ".stack"), None);
     }
 
     #[test]

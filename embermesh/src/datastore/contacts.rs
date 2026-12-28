@@ -156,6 +156,17 @@ async fn read_marker<S: Storage>(s: &mut S) -> Result<Marker, StoreError> {
     }
 }
 
+/// Whether the single `/contacts3` exists. Any answer but the length and
+/// [`StoreError::NotFound`] is an error: a failed read is not a file, and taking it for one
+/// makes the chunks out of date.
+async fn single_file_exists<S: Storage>(s: &mut S) -> Result<bool, StoreError> {
+    match s.len(paths::CONTACTS).await {
+        Ok(_) => Ok(true),
+        Err(StoreError::NotFound) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Removes `path`; a file that is not there is not an error.
 async fn remove_if_present<S: Storage>(s: &mut S, path: &str) -> Result<(), StoreError> {
     match s.remove(path).await {
@@ -526,7 +537,7 @@ impl<S: Storage> CompanionStore<S> {
         let k = self.chunk_records()?;
         let s = &mut self.storage;
         let marker = read_marker(s).await?;
-        if s.len(paths::CONTACTS).await == Err(StoreError::NotFound) {
+        if !single_file_exists(s).await? {
             // No single file: the chunks are the list, and a marker is the leftover of a
             // migration that finished.
             if marker != Marker::Absent {
@@ -607,7 +618,7 @@ impl<S: Storage> CompanionStore<S> {
         let s = &mut self.storage;
         let mut out = ContactsLoad::default();
         let (mut first, mut skip) = (0, 0);
-        if s.len(paths::CONTACTS).await != Err(StoreError::NotFound) {
+        if single_file_exists(s).await? {
             let marker = read_marker(s).await?;
             let layout = LEGACY_SPLIT
                 && match marker {
@@ -939,6 +950,43 @@ mod tests {
             assert_eq!(load_all(&mut s), l);
             l[100] = person(100, 9);
             assert_eq!(save(&mut s, &l), Ok(350));
+            assert_eq!(load_all(&mut s), l);
+        });
+    }
+
+    /// One failed look at `/contacts3` is not a `/contacts3`: the conversion stops before it
+    /// deletes a chunk or writes the marker, at boot and in the one a save runs first.
+    #[test]
+    fn one_failed_look_at_the_single_file_deletes_nothing() {
+        big_stack(|| {
+            for boot in [true, false] {
+                let mut s = store();
+                let l = people(350, 0);
+                assert_eq!(save(&mut s, &l), Ok(350));
+                let ops = s.storage().ops;
+                s.storage().fail_len_once = Some(BASE);
+                let r = if boot {
+                    block_on(s.migrate_contacts())
+                } else {
+                    save(&mut s, &l[..340]).map(|_| ())
+                };
+                assert_eq!(r, Err(StoreError::Io), "boot {boot}");
+                assert_eq!(s.storage().ops, ops, "boot {boot}: flash was touched");
+                assert_eq!(load_all(&mut s), l, "boot {boot}");
+            }
+        });
+    }
+
+    /// The same in a load: an error, not an empty list that the next save would store.
+    #[test]
+    fn one_failed_look_at_the_single_file_fails_the_load() {
+        big_stack(|| {
+            let mut s = store();
+            let l = people(350, 0);
+            assert_eq!(save(&mut s, &l), Ok(350));
+            s.storage().fail_len_once = Some(BASE);
+            let r = block_on(s.load_contacts(|_| true));
+            assert_eq!(r.map(|o| o.count), Err(StoreError::Io));
             assert_eq!(load_all(&mut s), l);
         });
     }

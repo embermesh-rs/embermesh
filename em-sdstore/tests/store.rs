@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use em_sdstore::{OpenError, Retention, SdError, SnapKind};
+use em_sdstore::{ExportMeta, OpenError, Retention, SdError, SnapKind, Usage};
 
 #[test]
 fn create_append_reopen_and_pc_reads_it() {
@@ -169,7 +169,7 @@ fn deleting_frees_space_as_a_pc_counts_it() {
 }
 
 #[test]
-fn retention_warns_at_80_and_prunes_at_90() {
+fn retention_warns_at_80_and_prunes_below_the_reserve() {
     let mut img = fat32_image(40);
     let card0 = Card::new(img.clone());
     let (s, _) = open(&card0, 1, 1, true, 0, 64).unwrap();
@@ -181,10 +181,10 @@ fn retention_warns_at_80_and_prunes_at_90() {
     let card = Card::new(img);
     let (mut s, _) = open(&card, 1, 1, true, 0, 64).unwrap();
     let pol = Retention::default();
-    assert_eq!((pol.warn_percent, pol.prune_percent), (80, 90));
+    assert_eq!((pol.warn_percent, pol.reserve_percent), (80, 10));
     let u = s.usage().unwrap();
     assert!(!pol.should_warn(&u), "{}%", u.used_percent());
-    // Append whole segments until past 90%.
+    // Append whole segments until less than 10% is free (this card is a small one).
     let mut n = 0u64;
     while !pol.should_prune(&s.usage().unwrap()) {
         let recs: Vec<_> = (n..n + 8).map(rec).collect();
@@ -202,6 +202,9 @@ fn retention_warns_at_80_and_prunes_at_90() {
     assert!(pruned >= 1);
     let u2 = s.usage().unwrap();
     assert!(!pol.should_prune(&u2), "{}% after prune", u2.used_percent());
+    // No more went than was needed: with one segment more on the card it was short.
+    let segment = 65 * 512;
+    assert!(u2.free_bytes - segment < pol.reserve(u2.total_bytes));
     assert_eq!(u2.segments, segs_before - pruned);
     // The newest records are still there; the oldest are gone.
     let left = all(&mut s).unwrap();
@@ -699,15 +702,90 @@ fn prune_never_starts_a_full_fat_scan() {
     s.checkpoint().unwrap();
     drop(s);
     let (mut s, _) = open(&card, 1, 2, false, 0, 16).unwrap();
+    // One byte more than is free: the oldest segment has to go.
     let all_full = Retention {
         warn_percent: 0,
-        prune_percent: 0,
+        reserve_bytes: Pc::mount(&card.image()).free_clusters() as u64 * 512 + 1,
+        reserve_percent: 100,
     };
     let before = card.faults.reads.get();
     assert_eq!(s.prune(all_full).unwrap(), 0, "free space not counted yet");
     assert_eq!(card.faults.reads.get(), before, "no FAT block read");
     while !s.usage_step(16).unwrap() {}
-    assert!(s.prune(all_full).unwrap() > 0, "counted: prunes as usual");
+    assert_eq!(s.prune(all_full).unwrap(), 1, "counted: prunes as usual");
+}
+
+/// The reserve is 64 MiB, or 10% of a card smaller than 640 MiB.
+#[test]
+fn the_reserve_is_small_on_a_large_card() {
+    let pol = Retention::default();
+    let gib = 1u64 << 30;
+    for (total, reserve) in [
+        (0, 0),
+        (100 << 20, 10 << 20),
+        (640 << 20, 64 << 20),
+        (32 * gib, 64 << 20),
+        (2048 * gib, 64 << 20),
+    ] {
+        assert_eq!(pol.reserve(total), reserve, "{total}");
+        let mut u = Usage {
+            total_bytes: total,
+            free_bytes: reserve,
+            ..Usage::default()
+        };
+        assert!(!pol.should_prune(&u), "{total}");
+        if let Some(less) = reserve.checked_sub(1) {
+            u.free_bytes = less;
+            assert!(pol.should_prune(&u), "{total}");
+        }
+    }
+}
+
+/// The user's own files fill the card, not the history: deleting the history would not help.
+#[test]
+fn files_of_the_user_do_not_cost_the_history() {
+    // `percent`: how full the card is with the user's files; `kept`: how many of 21 segments stay.
+    let segment = 65 * 512u64;
+    for (percent, all_kept) in [(89, true), (91, false), (95, true), (99, true)] {
+        let img = fat32_image(40);
+        let total = Pc::mount(&img).free_clusters() as u64 * 512;
+        let card = Card::new(img);
+        let (mut s, _) = open(&card, 1, 1, true, 0, 64).unwrap();
+        let n = 64 * 20 + 3u64;
+        let recs: Vec<_> = (0..n).map(rec).collect();
+        for b in recs.chunks(8) {
+            s.append(b).unwrap();
+            drain(&mut s);
+        }
+        let c = s.checkpoint().unwrap();
+        drop(s);
+        // On a computer the user copies music on the card.
+        let mut img = card.image();
+        let used = total - Pc::mount(&img).free_clusters() as u64 * 512;
+        fill(
+            &mut img,
+            "MUSIC.BIN",
+            (total * percent / 100 - used) as usize,
+        );
+        let card = Card::new(img);
+        let (mut s, _) = open(&card, 1, 2, false, c, 64).unwrap();
+        s.append(&[rec(n)]).unwrap();
+        let pol = Retention::default();
+        let before = s.usage().unwrap();
+        let gone = s.prune(pol).unwrap();
+        let after = s.usage().unwrap();
+        let left = all(&mut s).unwrap();
+        if all_kept {
+            assert_eq!(gone, 0, "{percent}%");
+            assert_eq!(left, (0..=n).collect::<Vec<_>>());
+        } else {
+            // It helps here, so the oldest go, and only as many as are needed.
+            assert!(pol.should_prune(&before) && !pol.should_prune(&after));
+            assert!(after.free_bytes - segment < pol.reserve(after.total_bytes));
+            assert!(gone > 0 && left.len() > 64, "{gone} segments deleted");
+        }
+        assert_eq!(*left.last().unwrap(), n);
+    }
 }
 
 #[test]
@@ -1022,4 +1100,193 @@ fn a_free_count_that_is_too_high_ends_in_full_after_one_reopen() {
     let left = u64::from(Pc::mount(&card.image()).free_clusters()) * 512;
     assert_eq!(s.usage().unwrap().free_bytes, left);
     assert_eq!(work(&mut s), Err(SdError::Full));
+}
+
+/// A card with `segments` journal segments (the last one with 5 records) and `free` free clusters.
+fn full_card(segments: u64, free: usize) -> (Card, u64, u64) {
+    let card = Card::new(fat32_image(40));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 64).unwrap();
+    s.put_snapshot(SnapKind::Contacts, &[1u8; 152]).unwrap();
+    drain(&mut s);
+    let n = 64 * (segments - 1) + 5;
+    for k in 0..n {
+        s.append(&[rec(k)]).unwrap();
+        drain(&mut s);
+    }
+    let c = s.checkpoint().unwrap();
+    drop(s);
+    let mut img = card.image();
+    leave_free(&mut img, free);
+    (Card::new(img), c, n)
+}
+
+/// One old segment is enough room for what does not fit, and no more goes.
+#[test]
+fn a_full_card_gives_up_its_oldest_segment_for_a_write() {
+    let (card, c, n) = full_card(4, 0);
+    let (mut s, _) = open(&card, 1, 2, false, c, 64).unwrap();
+    assert_eq!(s.usage().unwrap().free_bytes, 0);
+    let contacts = [7u8; 152 * 4];
+    let r = s.with_room(|s| s.put_snapshot(SnapKind::Contacts, &contacts));
+    assert_eq!(r, Ok(Some(())));
+    drain(&mut s);
+    assert_eq!(s.usage().unwrap().segments, 3);
+    assert_eq!(all(&mut s).unwrap(), (64..n).collect::<Vec<_>>());
+    let mut back = Vec::new();
+    assert!(
+        s.get_snapshot(SnapKind::Contacts, &mut |b| back.extend_from_slice(b))
+            .unwrap()
+    );
+    assert_eq!(back, contacts);
+    drop(s);
+    assert_eq!(fat_check(&card.image()).crosslinked, 0);
+}
+
+/// With nothing old to delete the store goes on: records go where there is room for them, the
+/// snapshot before stays, and nothing is left behind by what did not fit.
+#[test]
+fn a_full_card_without_old_segments_keeps_the_store_open() {
+    for free in [0, 3] {
+        let (card, c, n) = full_card(1, free);
+        let (mut s, _) = open(&card, 1, 2, false, c, 64).unwrap();
+        let left = s.usage().unwrap().free_bytes;
+        assert_eq!(left, free as u64 * 512);
+        let files = emb_files(&card.image()).len();
+        let writes = card.faults.writes.get();
+        for _ in 0..3 {
+            let r = s.with_room(|s| s.put_snapshot(SnapKind::Contacts, &[7u8; 152 * 20]));
+            assert_eq!(r, Ok(None), "it does not fit");
+            assert!(!s.snapshot_pending());
+        }
+        assert_eq!(card.faults.writes.get(), writes, "found before a write");
+        assert_eq!(emb_files(&card.image()).len(), files);
+        assert_eq!(s.usage().unwrap().free_bytes, left);
+        if free > 0 {
+            // A new segment has room to begin, and the old one makes room for the rest of it.
+            for k in n..200 {
+                assert_eq!(s.with_room(|s| s.append(&[rec(k)])), Ok(Some(())), "{k}");
+            }
+            let have = all(&mut s).unwrap();
+            assert_eq!(have, (have[0]..200).collect::<Vec<_>>());
+            assert!(have[0] > 0 && s.usage().unwrap().segments <= 2);
+            continue;
+        }
+        // The slots that are there take records; then the card is full for them too.
+        let mut at = n;
+        while s.with_room(|s| s.append(&[rec(at)])).unwrap().is_some() {
+            at += 1;
+        }
+        assert_eq!(at, 64);
+        assert_eq!(all(&mut s).unwrap(), (0..at).collect::<Vec<_>>());
+        // A step does not fit either, and says so without an error of the card.
+        assert_eq!(s.with_room(|s| s.step()), Ok(None));
+        // What was there is still there after a restart.
+        let c = s.checkpoint().unwrap();
+        drop(s);
+        let (mut s, _) = open(&card, 1, 3, false, c, 64).unwrap();
+        assert_eq!(all(&mut s).unwrap(), (0..at).collect::<Vec<_>>());
+        let mut back = Vec::new();
+        s.get_snapshot(SnapKind::Contacts, &mut |b| back.extend_from_slice(b))
+            .unwrap();
+        assert_eq!(back, [1u8; 152]);
+    }
+}
+
+/// The free space is not counted yet, so the snapshot finds the card full only while it is written.
+#[test]
+fn a_snapshot_that_runs_out_of_room_is_deleted() {
+    let (card, c, _) = full_card(1, 3);
+    let (mut s, _) = open(&card, 1, 2, false, c, 64).unwrap();
+    let files = emb_files(&card.image()).len();
+    let r = s
+        .put_snapshot(SnapKind::Contacts, &[7u8; 152 * 20])
+        .and_then(|()| {
+            while s.step()? {}
+            Ok(())
+        });
+    assert_eq!(r, Err(SdError::Full));
+    assert!(!s.snapshot_pending());
+    assert_eq!(emb_files(&card.image()).len(), files);
+    assert_eq!(s.usage().unwrap().free_bytes, 3 * 512);
+}
+
+/// A halt can come before the free space is counted: a snapshot that does not fit is left out then,
+/// the store says so, and the history stays.
+#[test]
+fn a_full_card_loses_nothing_before_its_free_space_is_counted() {
+    // Full while the snapshot begins, and in a later step of it.
+    for free in [3, 12] {
+        let (card, c, n) = full_card(4, free);
+        let (mut s, _) = open(&card, 1, 2, false, c, 64).unwrap();
+        let files = emb_files(&card.image()).len();
+        let mut r = s.with_room(|s| s.put_snapshot(SnapKind::Contacts, &[7u8; 152 * 100]));
+        assert_eq!(r, if free > 9 { Ok(Some(())) } else { Ok(None) });
+        while r == Ok(Some(())) && s.snapshot_pending() {
+            r = s.with_room(|s| s.step().map(drop));
+        }
+        assert_eq!(r, Ok(None), "{free} free: said to be full");
+        assert!(!s.snapshot_pending());
+        assert_eq!(emb_files(&card.image()).len(), files);
+        assert_eq!(s.usage().unwrap().segments, 4);
+        assert_eq!(all(&mut s).unwrap(), (0..n).collect::<Vec<_>>());
+        let mut back = Vec::new();
+        s.get_snapshot(SnapKind::Contacts, &mut |b| back.extend_from_slice(b))
+            .unwrap();
+        assert_eq!(back, [1u8; 152], "the one before");
+    }
+}
+
+/// Records take the room that a snapshot began with: the oldest segment makes room for the rest of
+/// it, and the snapshot is not lost on the way.
+#[test]
+fn a_snapshot_goes_on_after_the_oldest_segment_made_room() {
+    let (card, c, n) = full_card(4, 40);
+    let (mut s, _) = open(&card, 1, 2, false, c, 64).unwrap();
+    s.usage().unwrap();
+    let contacts: Vec<u8> = (0..152 * 100u32).map(|i| i as u8).collect();
+    s.put_snapshot(SnapKind::Contacts, &contacts).unwrap();
+    let mut at = n;
+    while s.usage().unwrap().free_bytes > 0 {
+        s.append(&[rec(at)]).unwrap();
+        at += 1;
+    }
+    assert!(s.snapshot_pending());
+    while s.snapshot_pending() {
+        assert_eq!(s.with_room(|s| s.step().map(drop)), Ok(Some(())));
+    }
+    let mut back = Vec::new();
+    s.get_snapshot(SnapKind::Contacts, &mut |b| back.extend_from_slice(b))
+        .unwrap();
+    assert!(back == contacts, "written to the end");
+    assert_eq!(all(&mut s).unwrap(), (64..at).collect::<Vec<_>>());
+    drop(s);
+    assert_eq!(fat_check(&card.image()).crosslinked, 0);
+}
+
+#[test]
+fn a_full_card_does_not_lose_history_while_it_is_exported() {
+    let (card, c, n) = full_card(4, 0);
+    let (mut s, _) = open(&card, 1, 2, false, c, 64).unwrap();
+    s.usage().unwrap();
+    let ex = s.export_begin(ExportMeta {
+        node_name: "n".into(),
+        public_key: [0; 32],
+        firmware: "f".into(),
+        created: 0,
+        identity: None,
+    });
+    let write = |s: &mut Store| s.put_snapshot(SnapKind::Contacts, &[7u8; 152]);
+    assert_eq!(s.with_room(write), Ok(None));
+    assert_eq!(s.usage().unwrap().segments, 4);
+    s.export_end(ex);
+    assert_eq!(all(&mut s).unwrap().len() as u64, n);
+    assert_eq!(s.with_room(write), Ok(Some(())));
+}
+
+#[test]
+fn the_first_use_of_a_full_card_says_that_it_is_full() {
+    let mut img = fat32_image(40);
+    leave_free(&mut img, 0);
+    let card = Card::new(img);
+    assert_eq!(open(&card, 1, 1, true, 0, 64).err(), Some(OpenError::Full));
 }

@@ -11,11 +11,13 @@
 //!   agree. `full.bin` is that read, `bond.bin` and `lfs.bin` are cut from it. Then `board.txt`
 //!   (with `device=<MAC>`) and, last, the manifest. Then reset the board.
 //! - **restore:** verify a private copy of the backup, which must be for this board and, unless
-//!   `--clone-identity`, this node. Take a safety backup of the board as it is (stop if that
-//!   fails), write `full.bin` from 0 in chunks, erasing its long erased runs (see [`chunks`]) (with `--data-only`: `bond.bin`, then `lfs.bin`), read each
-//!   written window back and compare SHA-256, reset.
+//!   `--clone-identity`, this node; an image for another board in it stops a clone. Take a
+//!   safety backup of the board as it is (stop if that fails; this node's own `full.bin` goes
+//!   back whatever board the image on it is for), write `full.bin` from 0 in chunks, erasing its
+//!   long erased runs (see [`chunks`]) (with `--data-only`: `bond.bin`, then `lfs.bin`), read
+//!   each written window back and compare SHA-256, reset.
 //! - **recover:** as restore of `full.bin`, but erase the whole flash first and read all of it
-//!   back. There is no safety backup: run `backup` first.
+//!   back. There is no safety backup of the backup's own node: use `restore` while that works.
 //!
 //! Nothing here writes outside the flash, and the only partial erase is of the bond store and
 //! `/lfs` ([`erase_data`], for `flash --erase-data`).
@@ -187,16 +189,20 @@ fn cut<'a>(l: &Layout, full: &'a [u8], name: &str) -> Result<&'a [u8]> {
         .ok_or_else(|| Error::from(format!("{name}: outside the read")))
 }
 
-/// Reads the board into the staging area of `dir` and finishes the backup there.
+/// Reads the board into the staging area of `dir` and finishes the backup there. `any_image`: do
+/// not check which board the image on it is for ([`check_label`]).
 fn read_into(
     tool: &dyn EspTool,
     l: &Layout,
     mac: &[u8; 6],
     mut dir: OutDir,
     source: &str,
+    any_image: bool,
 ) -> Result<PathBuf> {
     let full = read_twice(tool, l, dir.scratch())?;
-    check_label(l, &full, mac)?;
+    if !any_image {
+        check_label(l, &full, mac)?;
+    }
     for name in FILES {
         let data = cut(l, &full, name)?;
         dir.stage(name, data)?;
@@ -238,7 +244,7 @@ pub fn backup(
     let dir = OutDir::prepare(out, backup_names(), allow_no_git)?;
     check_target(tool, l, mac)?;
     let path = contacting(tool, || {
-        read_into(tool, l, mac, dir, "xtask backup (espflash)")
+        read_into(tool, l, mac, dir, "xtask backup (espflash)", false)
     })?;
     tool.hard_reset().map_err(|e| {
         Error::from(format!(
@@ -304,6 +310,67 @@ fn check_device(v: &Verified, mac: &[u8; 6], clone: bool) -> Result<()> {
     safety_check_device(v.device.as_deref(), &mac_hex(mac), clone)
 }
 
+/// Whether the backup was read from the node `mac`.
+fn is_of(v: &Verified, mac: &[u8; 6]) -> bool {
+    v.device.as_deref() == Some(mac_hex(mac).as_str())
+}
+
+/// Checks the image in the backup before the backup goes to the node `mac`. The safety backup that
+/// [`restore`] takes can hold an image for another board. That may go back to its own node, with a
+/// warning, but not to another one, whose pins it would drive wrongly. `data_only`: the image is
+/// not written, so it is enough that it keeps its data where `l` has it.
+///
+/// # Errors
+///
+/// The backup holds an image for another board, and is of another node or, with `data_only`, has
+/// the bond store and `/lfs` elsewhere.
+fn check_image(l: &Layout, v: &Verified, mac: &[u8; 6], data_only: bool) -> Result<()> {
+    if !v.has(l, "full.bin")? {
+        return Ok(());
+    }
+    let full = v.read(l, "full.bin")?;
+    let Some(wrong) = wrong_image(l, &full)? else {
+        return Ok(());
+    };
+    let (board, image) = (l.board, wrong.name(l));
+    let our_table = full
+        .get(TABLE_ADDR as usize..(TABLE_ADDR + TABLE_LEN) as usize)
+        .is_some_and(|t| check_table(l, t) == TableVerdict::Ours);
+    const KEEP: &str = "Nothing was touched. Keep the backup, it may be the only copy of that \
+                        node's identity";
+    if data_only {
+        return if our_table {
+            Ok(())
+        } else {
+            Err(Error::from(format!(
+                "restore --data-only: this backup holds {image}, which keeps its data elsewhere \
+                 than one for {board}, so its bond.bin and lfs.bin may not be the node's bond \
+                 store and /lfs. {KEEP}"
+            )))
+        };
+    }
+    if is_of(v, mac) {
+        eprintln!(
+            "warning: this backup holds {image}, not one for {board}, and puts it back as it was. \
+             For an image for {board} use a backup from before that image"
+        );
+        return Ok(());
+    }
+    let data = if our_table {
+        format!(
+            ". `cargo xtask restore {board} {} <dir> --data-only --clone-identity` moves its \
+             identity and data alone, to a node that runs an image for {board}",
+            node_args(board, mac)
+        )
+    } else {
+        String::new()
+    };
+    Err(Error::from(format!(
+        "this backup holds {image}, not one for {board}: on another node it would drive the pins \
+         wrongly. {KEEP}{data}"
+    )))
+}
+
 /// Checks that `dir` is a verified full backup of this very node (no clone): the gate before
 /// anything replaces or erases the node's data (`flash --erase-data --backup <dir>`, and a flash
 /// over a foreign image). Returns the verified backup, so the caller can compare it with what
@@ -315,7 +382,7 @@ fn check_device(v: &Verified, mac: &[u8; 6], clone: bool) -> Result<()> {
 pub fn check_backup_for(l: &Layout, dir: &Path, mac: &[u8; 6]) -> Result<Verified> {
     let v = load_verified(dir, l)
         .map_err(|e| Error::from(format!("--backup {}: {e}", dir.display())))?;
-    if v.device.as_deref() != Some(mac_hex(mac).as_str()) {
+    if !is_of(&v, mac) {
         return Err(Error::from(format!(
             "--backup {}: not a backup of {}; nothing was touched",
             dir.display(),
@@ -463,13 +530,15 @@ fn write_full(
     Ok(())
 }
 
-/// Takes the safety backup of the board as it is into `safety` (stop if that fails).
+/// Takes the safety backup of the board as it is into `safety` (stop if that fails). `any_image` as
+/// in [`read_into`].
 fn take_safety(
     tool: &dyn EspTool,
     l: &Layout,
     mac: &[u8; 6],
     safety: OutDir,
     path: &Path,
+    any_image: bool,
 ) -> Result<()> {
     check_target(tool, l, mac)?;
     contacting(tool, || {
@@ -479,6 +548,7 @@ fn take_safety(
             mac,
             safety,
             "xtask restore (safety backup, espflash)",
+            any_image,
         )
         .map_err(|e| {
             Error::from(format!(
@@ -494,9 +564,10 @@ fn take_safety(
 ///
 /// # Errors
 ///
-/// The backup does not verify or does not belong here, the safety backup fails (nothing is
-/// changed then), `--data-only` finds a partition table that is not ours, or a write does not
-/// read back as the backup.
+/// The backup does not verify, does not belong here or would put an image for another board on
+/// another node, the safety backup fails (nothing is changed then), `--data-only` finds an image
+/// for another board or a partition table that is not ours, or a write does not read back as the
+/// backup.
 pub fn restore(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], run: &RestoreRun<'_>) -> Result<()> {
     // Nothing touches the board before the backup and the safety directory are in order.
     let v = load_verified(run.dir, l)?;
@@ -513,12 +584,17 @@ pub fn restore(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], run: &RestoreRun<'
             )));
         }
     }
+    check_image(l, &v, mac, run.data_only)?;
     let safety_path = match run.safety {
         Some(p) => p.to_path_buf(),
         None => safety_dir_for(run.dir, &run.stamp),
     };
     let safety = OutDir::prepare(&safety_path, backup_names(), run.allow_no_git)?;
-    take_safety(tool, l, mac, safety, &safety_path)?;
+    // The node's own backup says which board this is, so a wrong image on the node must not stop
+    // the way back. A clone has only the image to tell, and --data-only would leave the wrong
+    // image on the node and start it.
+    let any_image = is_of(&v, mac) && !run.clone_identity && !run.data_only;
+    take_safety(tool, l, mac, safety, &safety_path, any_image)?;
 
     let scratch = private_in(run.dir)?;
     if run.data_only {
@@ -531,7 +607,7 @@ pub fn restore(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], run: &RestoreRun<'
                 TableVerdict::Foreign(why) => Err(Error::from(format!(
                     "restore --data-only: the node runs a foreign layout ({why}), so the \
                      backup's windows are not its bond store and /lfs. Nothing was written; the \
-                     board as it is, is in {}. Use a full restore or recover",
+                     board as it is, is in {}. Use a full restore (without --data-only)",
                     safety_path.display()
                 ))),
             }
@@ -572,9 +648,9 @@ pub struct RecoverRun<'a> {
 ///
 /// # Errors
 ///
-/// The backup does not verify or does not belong here, the safety backup of a cloned recover
-/// fails (nothing is changed then), or the flash does not read back as `full.bin` after the
-/// write.
+/// The backup does not verify, does not belong here or would put an image for another board on
+/// another node, the safety backup of a cloned recover fails (nothing is changed then), or the
+/// flash does not read back as `full.bin` after the write.
 pub fn recover(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], run: &RecoverRun<'_>) -> Result<()> {
     let v = load_verified(run.dir, l)?;
     check_device(&v, mac, run.clone_identity)?;
@@ -583,14 +659,15 @@ pub fn recover(tool: &dyn EspTool, l: &Layout, mac: &[u8; 6], run: &RecoverRun<'
             "recover: full.bin is not in the manifest; nothing was touched",
         ));
     }
+    check_image(l, &v, mac, false)?;
     // A backup of another node replaces this node's identity: keep the board as it is first.
-    let own = v.device.as_deref() == Some(mac_hex(mac).as_str());
+    let own = is_of(&v, mac);
     let safety_path = safety_dir_for(run.dir, &run.stamp);
     if own {
         check_target(tool, l, mac)?;
     } else {
         let safety = OutDir::prepare(&safety_path, backup_names(), run.allow_no_git)?;
-        take_safety(tool, l, mac, safety, &safety_path)?;
+        take_safety(tool, l, mac, safety, &safety_path, false)?;
     }
     let scratch = private_in(run.dir)?;
     eprintln!("erasing the whole flash, then writing full.bin");
@@ -933,10 +1010,11 @@ fn other_table_error(l: &Layout, others: &[Board], mac: &[u8; 6], done: &str) ->
     Error::from(format!(
         "the node {} has the partition table of {} (its bond store and /lfs are where that \
          board keeps them), not {}'s: it runs an EmberMesh image for another board. {done}. Name \
-         the board `{first}` in the command instead",
+         the board `{first}` in the command instead. {}",
         mac_colon(mac),
         names.join(", "),
         l.board,
+        way_back(l.board, mac),
     ))
 }
 
@@ -1113,23 +1191,71 @@ fn node_app(tool: &dyn EspTool, scratch: &Path, table: &[u8]) -> Result<Vec<u8>>
 /// marker too) and a RAK3112 image does not.
 const TDECK_NAME_IN_IMAGE: &[u8] = b"LilyGo T-Deck";
 
-/// The board label check of a backup or a restore's safety backup: `full` is the node's whole
-/// flash, `l` the board it is read as. On a node of ours (this board's partition table, or
-/// another ESP32-S3 board's) the active app's marker must not name another board. A node whose
-/// active app says `lilygo-tdeck` is a T-Deck; an unmarked one is a T-Deck only if its app holds
-/// the T-Deck's manufacturer string (an image from before the marker). A node with another
-/// board's table counts as that board's unless its app is marked for `l`'s board. A foreign node
-/// (no board's table) is read as asked: nothing on it says which board it is.
+/// What a refusal says to the owner of a node of `board` that another board's image got onto:
+/// `restore` first, because `recover` erases what may be the only copy of the node's identity.
+fn way_back(board: Board, mac: &[u8; 6]) -> String {
+    let node = node_args(board, mac);
+    format!(
+        "If this is a {board} that got a wrong image, `cargo xtask restore {board} {node} <dir>` \
+         (without --data-only and --clone-identity) puts an earlier backup of this very node \
+         back, and first saves the node as it is, its data too. Only if restore cannot do it: \
+         `cargo xtask recover {board} {node} <dir>`, which erases the whole flash and saves \
+         nothing of it. Without a backup, erase nothing: the node has the only copy of its \
+         identity"
+    )
+}
+
+/// Why the active app of a node of ours is not an image for the board it is read as
+/// ([`wrong_image`]).
+enum WrongImage<'a> {
+    /// It is marked for this other board (its alias).
+    Marked(&'a str),
+    /// The node has the partition table of these other boards, and the app has no marker.
+    OtherTable(Vec<Board>),
+    /// It has no marker, and the images for the board it is read as have one.
+    Unmarked,
+}
+
+impl WrongImage<'_> {
+    /// How a message names the image, on a node or in a backup read as `l`'s board.
+    fn name(&self, l: &Layout) -> String {
+        match self {
+            WrongImage::Marked(m) => marked_image(m),
+            WrongImage::OtherTable(others) => {
+                let names: Vec<String> = others.iter().map(ToString::to_string).collect();
+                format!(
+                    "an EmberMesh image with the partition table of {}",
+                    names.join(", ")
+                )
+            }
+            WrongImage::Unmarked if l.board == Board::LilygoTdeck => {
+                "an EmberMesh image that is not a T-Deck's (no board marker, no T-Deck name in \
+                 it; a RAK3112 has the same partition table)"
+                    .to_owned()
+            }
+            WrongImage::Unmarked => format!(
+                "an EmberMesh image that is not {}'s (no board marker for it)",
+                l.board
+            ),
+        }
+    }
+}
+
+/// Looks for an image of another board in `full`, a node's whole flash read as `l`'s board. On a
+/// node of ours (this board's partition table, or another ESP32-S3 board's) the active app's
+/// marker must not name another board. A node whose active app says `lilygo-tdeck` is a T-Deck; an
+/// unmarked one is a T-Deck only if its app holds the T-Deck's manufacturer string (an image from
+/// before the marker). A node with another board's table counts as that board's unless its app is
+/// marked for `l`'s board. A foreign node (no board's table) is read as asked: nothing on it says
+/// which board it is.
 ///
 /// # Errors
 ///
-/// A T-Deck read as another board, a node of ours that is not a T-Deck read as one, a node whose
-/// app is marked for another board, or a node with another board's table and no marker for this
-/// one.
-pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
+/// The flash rules do not know `l`'s board.
+fn wrong_image<'a>(l: &Layout, full: &'a [u8]) -> Result<Option<WrongImage<'a>>> {
     let (ta, tl) = (TABLE_ADDR as usize, TABLE_LEN as usize);
     let Some(table) = full.get(ta..ta + tl) else {
-        return Ok(());
+        return Ok(None);
     };
     let ours = check_table(l, table) == TableVerdict::Ours;
     let others = if ours {
@@ -1138,12 +1264,12 @@ pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
         other_boards_of_table(l, table)
     };
     if !ours && others.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let otadata = otadata_row(&table_rows(table))
         .and_then(|r| full.get(r.addr as usize..(r.addr + r.len) as usize));
     let Some(addr) = active_app(table, otadata) else {
-        return Ok(());
+        return Ok(None);
     };
     let a = addr as usize;
     let head = full.get(a..a + APP_HEAD_LEN as usize).unwrap_or(&[]);
@@ -1157,40 +1283,50 @@ pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
         .windows(TDECK_NAME_IN_IMAGE.len())
         .any(|w| w == TDECK_NAME_IN_IMAGE);
     let spec = rules_spec(l.board)?;
-    match app {
+    Ok(match app {
         em_flashrules::AppBoard::Marked(m) if m != spec.alias && m != spec.name => {
-            Err(Error::from(format!(
-                "the node {} runs {} (app descriptor {}): read it as `{}`, not {}. Nothing was kept",
-                mac_colon(mac),
-                marked_image(m),
-                descriptor_names(m),
-                em_flashrules::board(m).map_or(m, |b| b.name),
-                l.board
-            )))
+            Some(WrongImage::Marked(m))
         }
         // Another board's table, and no marker for this board on the app: that board's node.
         em_flashrules::AppBoard::Unmarked | em_flashrules::AppBoard::None if !ours => {
-            Err(other_table_error(l, &others, mac, "Nothing was kept"))
+            Some(WrongImage::OtherTable(others))
         }
         // An image from before the marker counts as a T-Deck's when it holds the T-Deck's name.
         em_flashrules::AppBoard::Unmarked
             if spec.marker_prefix.is_some() && !(spec.alias == "tdeck" && names_tdeck) =>
         {
-            let what = if spec.alias == "tdeck" {
-                "a T-Deck's (no board marker, no T-Deck name in it; a RAK3112 has the same \
-                 partition table)"
-                    .to_owned()
-            } else {
-                format!("{}'s (no board marker for it)", l.board)
-            };
-            Err(Error::from(format!(
-                "the node {} runs an EmberMesh image that is not {what}: read it as its own \
-                 board. Nothing was kept",
-                mac_colon(mac)
-            )))
+            Some(WrongImage::Unmarked)
         }
-        _ => Ok(()),
-    }
+        _ => None,
+    })
+}
+
+/// The board label check of a backup, and of the safety backup of a restore, except where the
+/// node's own `full.bin` replaces the image ([`restore`]): `full` is the node's whole flash, which
+/// must hold no image of another board ([`wrong_image`]).
+///
+/// # Errors
+///
+/// The node runs an image for another board than `l`'s.
+pub fn check_label(l: &Layout, full: &[u8], mac: &[u8; 6]) -> Result<()> {
+    let Some(wrong) = wrong_image(l, full)? else {
+        return Ok(());
+    };
+    let (node, name) = (mac_colon(mac), wrong.name(l));
+    let way_back = way_back(l.board, mac);
+    Err(match wrong {
+        WrongImage::Marked(m) => Error::from(format!(
+            "the node {node} runs {name} (app descriptor {}): read it as `{}`, not {}. Nothing \
+             was kept. {way_back}",
+            descriptor_names(m),
+            em_flashrules::board(m).map_or(m, |b| b.name),
+            l.board,
+        )),
+        WrongImage::OtherTable(others) => other_table_error(l, &others, mac, "Nothing was kept"),
+        WrongImage::Unmarked => Error::from(format!(
+            "the node {node} runs {name}: read it as its own board. Nothing was kept. {way_back}"
+        )),
+    })
 }
 
 /// The project names a message gives as the marker of `alias`.
@@ -1342,7 +1478,8 @@ pub fn flash_with(
                     "the node {} runs an EmberMesh image that is not marked as {what}: flashing \
                      an image for {} onto {other} would drive its pins wrongly. Nothing was \
                      touched. If this is a {}, back it up with \
-                     `cargo xtask backup {} {} <dir>`, then flash again with --backup <dir>",
+                     `cargo xtask backup {} {} <dir>`, then flash again with --backup <dir>. If \
+                     that is refused, a wrong image is on it. {}",
                     mac_colon(mac),
                     l.board,
                     if l.board == Board::LilygoTdeck {
@@ -1351,7 +1488,8 @@ pub fn flash_with(
                         l.board.to_string()
                     },
                     l.board,
-                    node_args(l.board, mac)
+                    node_args(l.board, mac),
+                    way_back(l.board, mac)
                 )));
             }
             let TableVerdict::Foreign(why) = verdict else {
@@ -1395,7 +1533,7 @@ pub fn flash_with(
             Error::from(format!(
                 "{e}. The bond store and /lfs were erased first: their data is in the backup {dir}. \
                  Put it back with `cargo xtask restore {} {} {dir} --data-only` once \
-                 the node runs an image of this layout, or `recover` for the whole flash",
+                 the node runs an image of this layout, or without --data-only for the whole flash",
                 l.board,
                 node_args(l.board, mac)
             ))
@@ -4199,7 +4337,7 @@ mod tests {
         assert!(e.contains("were erased first"), "{e}");
         assert!(e.contains(mine.to_str().unwrap()), "{e}");
         assert!(
-            e.contains("restore xiao-esp32s3 --serial 02:00:00:00:00:01"),
+            e.contains("restore xiao-esp32s3 --serial 02:00:00:00:00:01") && !e.contains("recover"),
             "{e}"
         );
         assert!(e.contains("the board was reset"), "{e}");
@@ -4250,6 +4388,167 @@ mod tests {
         assert_eq!(rig.sim.calls().last(), Some(&Call::Reset));
         // A full restore does not depend on the node's table.
         rig.restore(&dir, false, false, "S2").unwrap();
+    }
+
+    /// A Heltec V4 with an image of ours, a backup of it, and then `wrong` flashed over its app by
+    /// some other tool.
+    fn v4_with_a_wrong_image(tag: &str, wrong: &str) -> (FlashRig, PathBuf) {
+        let f = rig16(
+            tag,
+            &HELTEC_V4,
+            "heltec_v4_repeater.elf",
+            Some("embermesh-hv4-repeater"),
+            None,
+        );
+        let dir = f.rig.backup("good").unwrap();
+        let n = APP_HEAD_LEN as usize;
+        f.rig.sim.state().flash[OTA0..OTA0 + n].copy_from_slice(&app_head(wrong));
+        f.rig.sim.state().calls.clear();
+        (f, dir)
+    }
+
+    /// Images that `check_label` refuses on a Heltec V4: marked for another board, and unmarked.
+    const WRONG_ON_V4: [(&str, &str); 2] = [
+        ("marked", "embermesh-hv4r8-repeater"),
+        ("unmarked", "embermesh-repeater"),
+    ];
+
+    /// Checks that the refusal `e` of a wrong image on a Heltec V4 sends its owner to `restore`, and
+    /// to `recover` only after it, with what that costs.
+    fn names_restore_first(e: &str) {
+        let at = |s: &str| e.find(s).unwrap_or_else(|| panic!("no \"{s}\" in: {e}"));
+        let node = "heltec-v4 --serial 02:00:00:00:00:01 <dir>";
+        let restore = at(&format!("cargo xtask restore {node}"));
+        let recover = at(&format!("cargo xtask recover {node}"));
+        assert!(restore < at("Only if restore cannot do it"), "{e}");
+        assert!(at("Only if restore cannot do it") < recover, "{e}");
+        assert!(recover < at("erases the whole flash"), "{e}");
+    }
+
+    #[test]
+    fn a_nodes_own_backup_goes_back_over_a_wrong_image() {
+        for (tag, wrong) in WRONG_ON_V4 {
+            let (f, dir) = v4_with_a_wrong_image(&format!("ownback-{tag}"), wrong);
+            // Data from after the backup.
+            let lfs = f.rig.win("lfs.bin");
+            f.rig.sim.state().flash[lfs.start + 100] ^= 0xFF;
+            let as_it_was = f.rig.flash();
+            f.rig.restore(&dir, false, false, "S1").unwrap();
+            assert!(f.rig.flash() == fs::read(dir.join("full.bin")).unwrap());
+            // The safety backup holds the board as it was, the wrong image too.
+            let safety = f.rig.dir("good.before-S1");
+            verify_manifest(&safety, &HELTEC_V4).unwrap();
+            assert!(fs::read(safety.join("full.bin")).unwrap() == as_it_was);
+            // Its data goes onto the right image, and all of it back to its own node.
+            f.rig.restore(&safety, true, false, "S2").unwrap();
+            assert!(f.rig.flash()[lfs.clone()] == as_it_was[lfs]);
+            f.rig.restore(&safety, false, false, "S3").unwrap();
+            assert!(f.rig.flash() == as_it_was);
+        }
+    }
+
+    #[test]
+    fn data_only_does_not_leave_a_wrong_image_on_the_node() {
+        for (tag, wrong) in WRONG_ON_V4 {
+            let (f, dir) = v4_with_a_wrong_image(&format!("owndata-{tag}"), wrong);
+            let e = err(f.rig.restore(&dir, true, false, "S1"));
+            assert!(e.contains("nothing was changed"), "{e}");
+            names_restore_first(&e);
+            f.rig.no_writes();
+            assert!(!f.rig.dir("good.before-S1").exists());
+        }
+    }
+
+    #[test]
+    fn clone_identity_keeps_the_board_check() {
+        for (tag, wrong) in WRONG_ON_V4 {
+            let (f, own) = v4_with_a_wrong_image(&format!("cloneback-{tag}"), wrong);
+            let other = Rig::new(&format!("cloneback-{tag}-other"), &HELTEC_V4, OTHER);
+            let others = other.backup("theirs").unwrap();
+            for (i, dir) in [&others, &own].into_iter().enumerate() {
+                let e = err(f.rig.restore(dir, false, true, &format!("S{i}")));
+                assert!(e.contains("the safety backup failed"), "{e}");
+                names_restore_first(&e);
+            }
+            f.rig.no_writes();
+        }
+    }
+
+    #[test]
+    fn a_wrong_image_in_a_backup_does_not_go_to_another_node() {
+        for (tag, wrong) in WRONG_ON_V4 {
+            // The safety backup of a restore over a wrong image: labelled as a Heltec V4's.
+            let (a, dir) = v4_with_a_wrong_image(&format!("clonewrong-{tag}"), wrong);
+            a.rig.restore(&dir, false, false, "S0").unwrap();
+            let safety = a.rig.dir("good.before-S0");
+            let b = Rig::new(&format!("clonewrong-{tag}-b"), &HELTEC_V4, OTHER);
+            b.sim.state().flash[OTA0..OTA0 + APP_HEAD_LEN as usize]
+                .copy_from_slice(&app_head("embermesh-hv4-repeater"));
+            for e in [
+                err(b.restore(&safety, false, true, "S1")),
+                err(b.recover(&safety, true, "S2")),
+            ] {
+                assert!(e.contains("not one for heltec-v4"), "{e}");
+                assert!(e.contains("Nothing was touched"), "{e}");
+                assert!(e.contains("Keep the backup"), "{e}");
+                assert!(e.contains("--data-only --clone-identity"), "{e}");
+            }
+            assert!(b.sim.calls().is_empty(), "the board was not touched");
+            // What the message names works: the data moves, B's image stays.
+            let before = b.flash();
+            b.restore(&safety, true, true, "S3").unwrap();
+            let (now, saved) = (b.flash(), fs::read(safety.join("full.bin")).unwrap());
+            for data in ["bond.bin", "lfs.bin"] {
+                assert!(now[b.win(data)] == saved[b.win(data)]);
+            }
+            assert!(now[..OTA1] == before[..OTA1]);
+        }
+    }
+
+    /// A Heltec V3's image keeps its data elsewhere than a XIAO's, so `lfs.bin` of such a backup may
+    /// not be the node's data: only the whole of it goes back, to its own node.
+    #[test]
+    fn a_backup_with_another_boards_table_only_goes_back_whole_to_its_node() {
+        let a = Rig::new("clonetable", &XIAO_S3, MAC);
+        let dir = a.backup("good").unwrap();
+        a.sim.state().flash[0x8000..0x9000].copy_from_slice(&our_table(&HELTEC_V3));
+        a.restore(&dir, false, false, "S0").unwrap();
+        let safety = a.dir("good.before-S0");
+        let b = Rig::new("clonetable-b", &XIAO_S3, OTHER);
+        a.sim.state().calls.clear();
+        let clone = err(b.restore(&safety, false, true, "S1"));
+        assert!(!clone.contains("--data-only"), "{clone}");
+        for e in [
+            clone,
+            err(b.restore(&safety, true, true, "S1")),
+            err(a.restore(&safety, true, false, "S1")),
+        ] {
+            assert!(e.contains("with the partition table of"), "{e}");
+            assert!(e.contains("Nothing was touched. Keep the backup"), "{e}");
+        }
+        for rig in [&a, &b] {
+            assert!(rig.sim.calls().is_empty(), "the board was not touched");
+        }
+        a.restore(&safety, false, false, "S2").unwrap();
+        assert!(a.flash() == fs::read(safety.join("full.bin")).unwrap());
+    }
+
+    #[test]
+    fn the_refusals_of_a_wrong_image_name_restore_first() {
+        for (tag, wrong) in WRONG_ON_V4 {
+            let (f, _) = v4_with_a_wrong_image(&format!("names-{tag}"), wrong);
+            let e = err(f.rig.backup("b"));
+            assert!(e.contains("Nothing was kept"), "{e}");
+            names_restore_first(&e);
+        }
+        // `flash` onto the unmarked node: its advice is `backup`, which refuses it (above).
+        let (f, dir) = v4_with_a_wrong_image("names-flash", "embermesh-repeater");
+        let e = err(f.run(&FlashOpts::default()));
+        assert!(e.contains("cargo xtask backup heltec-v4 "), "{e}");
+        names_restore_first(&e);
+        // The last way works too.
+        f.rig.recover(&dir, false, "S1").unwrap();
+        assert!(f.rig.flash() == fs::read(dir.join("full.bin")).unwrap());
     }
 
     #[test]

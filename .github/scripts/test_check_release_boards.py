@@ -51,7 +51,8 @@ def boards_doc():
 GOOD = ["xiao_nrf52840_repeater.uf2", "xiao_nrf52840_repeater-ota.zip", "rak4631_companion.uf2",
         "rak4631_companion-ota.zip", "xiao_nrf54l15_kiss.hex", "xiao_nrf54l15_kiss.elf",
         "rak3112_observer-merged.bin", "rak3112_observer.ota", "rak3112_sensor-merged.bin",
-        "LICENSE-lua.txt", f"embermesh-nrf54-tools-{TAG}.tar.gz", f"embermesh-tools-{TAG}.tar.gz"]
+        "LICENSE", "THIRD_PARTY_NOTICES.txt", "LICENSE-lua.txt",
+        f"embermesh-nrf54-tools-{TAG}.tar.gz", f"embermesh-tools-{TAG}.tar.gz"]
 
 
 class Base(unittest.TestCase):

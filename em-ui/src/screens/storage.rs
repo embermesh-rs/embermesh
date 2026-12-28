@@ -243,11 +243,18 @@ fn build(st: &StorageStatus, include_identity: bool, tz: Tz) -> (Layout, u16) {
             if st.damaged {
                 para(&mut l, y, "Some data damaged", CONTACTS);
             }
-            if st.warn {
+            if st.full {
                 para(
                     &mut l,
                     y,
-                    "Over 80% full. The oldest data goes at 90%.",
+                    "Card full. New messages may not be saved.",
+                    CONTACTS,
+                );
+            } else if st.warn {
+                para(
+                    &mut l,
+                    y,
+                    "Over 80% full. When little is free, the oldest messages go.",
                     CONTACTS,
                 );
             }
@@ -348,7 +355,7 @@ fn build(st: &StorageStatus, include_identity: bool, tz: Tz) -> (Layout, u16) {
             );
         }
         StorageState::NotReadable(why) => {
-            head(&mut l, y, "Card not usable", ERROR);
+            head(&mut l, y, DialogKind::Unreadable(why).title(), ERROR);
             para(&mut l, y, DialogKind::Unreadable(why).body(), TEXT2);
         }
         StorageState::Working { what, pct } => {

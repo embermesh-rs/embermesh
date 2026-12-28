@@ -282,9 +282,14 @@ fn read(w: Region, off: u32, buf: &mut [u8]) -> Result<(), FlashFault> {
         let mut bounce = Aligned([0; CHUNK + WORD]);
         with(|i| {
             let abs = i.part(w)?.offset + at - head as u32;
-            i.flash
-                .read_nor(abs, &mut bounce.0[..span])
-                .map_err(map_storage)
+            let words = &mut bounce.0[..span];
+            // Always aligned (`Aligned`), but the compiler loses track of that in the slicing.
+            // This check tells it again, so it drops `read_nor`'s path for unaligned buffers,
+            // whose 4 KiB buffer would otherwise be in the stack frame of every read.
+            if !(words.as_ptr() as usize).is_multiple_of(WORD) {
+                return Err(FlashFault::Misaligned);
+            }
+            i.flash.read_nor(abs, words).map_err(map_storage)
         })?;
         buf[done..done + take].copy_from_slice(&bounce.0[head..head + take]);
         done += take;
@@ -318,9 +323,12 @@ fn write(w: Region, off: u32, data: &[u8]) -> Result<(), FlashFault> {
         let at = off + (n * CHUNK) as u32;
         with(|i| {
             let abs = i.part(w)?.offset + at;
-            i.flash
-                .write_nor(abs, &bounce.0[..piece.len()])
-                .map_err(map_storage)
+            let words = &bounce.0[..piece.len()];
+            // As in `read`: always aligned, and the check keeps a 4 KiB buffer off the stack.
+            if !(words.as_ptr() as usize).is_multiple_of(WORD) {
+                return Err(FlashFault::Misaligned);
+            }
+            i.flash.write_nor(abs, words).map_err(map_storage)
         })?;
     }
     Ok(())

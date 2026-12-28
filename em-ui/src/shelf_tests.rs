@@ -64,9 +64,13 @@ fn to_second(n: &mut FakeNode, app: &str) -> (Ui, u32) {
     focus_app(&mut ui, n, app, T0 + 100);
     key(&mut ui, n, ENTER, T0 + 200);
     assert_eq!(ask_page(&ui), Some(AskPage::Facts), "facts first");
-    // The facts are not gated: no waiting.
+    // The facts are not gated: no waiting. "More" first, while there is more to read.
     ball(&mut ui, n, 1, 0, T0 + 210);
-    key(&mut ui, n, ENTER, T0 + 220);
+    for _ in 0..4 {
+        if ask_page(&ui) == Some(AskPage::Facts) {
+            key(&mut ui, n, ENTER, T0 + 220);
+        }
+    }
     (ui, T0 + 220)
 }
 
@@ -603,6 +607,141 @@ fn the_facts_page_is_not_gated() {
     assert_eq!(ask_sel(&ui), 1);
     key(&mut ui, &mut n, ENTER, T0 + 12);
     assert_eq!(ask_page(&ui), Some(AskPage::Warn));
+}
+
+/// The text of the lines of the approval page that are in view, whole.
+fn in_view(ui: &Ui) -> Vec<String> {
+    let Page::Ask(a) = &ui.apps.card.page else {
+        panic!("no approval page")
+    };
+    a.lines
+        .iter()
+        .filter(|l| l.y >= a.top && l.y + l.h <= a.top + a.text_h())
+        .map(|l| l.text.clone())
+        .collect()
+}
+
+fn right_label(ui: &Ui) -> &'static str {
+    match &ui.apps.card.page {
+        Page::Ask(a) => a.labels()[1],
+        _ => panic!("no approval page"),
+    }
+}
+
+/// The permission lines as they are laid out: the first words of each.
+fn perm_order(ui: &Ui) -> Vec<String> {
+    let text = lines_of(ui);
+    let words = ["Read your", "Offer to", "Use the", "See your", "See the"];
+    let mut at: Vec<(usize, String)> = words
+        .iter()
+        .filter_map(|w| {
+            let i = text.find(w)?;
+            let new = text[..i].ends_with("NEW: ");
+            Some((i, std::format!("{}{w}", if new { "NEW: " } else { "" })))
+        })
+        .collect();
+    at.sort();
+    at.into_iter().map(|(_, w)| w).collect()
+}
+
+const FIVE: &str = "fullscreen,contacts,channels,messages.read,messages.send";
+
+/// Opens the approval page of an app that asks for `perms`; it was allowed with `before`.
+fn asked(name: &str, before: Option<&str>, perms: &str) -> (FakeNode, Ui) {
+    let mut n = sample_node();
+    if let Some(p) = before {
+        n.shelf.add("ZLOG", name, "1.0", p, "-- a");
+        n.shelf.allow("ZLOG");
+        n.shelf.save_bytes("ZLOG", 2000);
+    }
+    n.shelf.add("ZLOG", name, "1.0", perms, "-- b");
+    let mut ui = on_apps(&mut n, T0);
+    focus_app(&mut ui, &mut n, "ZLOG", T0);
+    key(&mut ui, &mut n, ENTER, T0 + 10);
+    assert_eq!(ask_page(&ui), Some(AskPage::Facts));
+    (n, ui)
+}
+
+#[test]
+fn messages_come_first_then_what_is_new() {
+    let (_, ui) = asked("Log", None, FIVE);
+    assert_eq!(
+        perm_order(&ui),
+        ["Read your", "Offer to", "Use the", "See your", "See the"]
+    );
+    let (_, ui) = asked("Log", Some("fullscreen,messages.send"), FIVE);
+    assert_eq!(
+        perm_order(&ui),
+        [
+            "NEW: Read your",
+            "Offer to",
+            "NEW: See your",
+            "NEW: See the",
+            "Use the"
+        ]
+    );
+}
+
+#[test]
+fn next_comes_only_after_every_permission_was_in_view() {
+    let wide = "WWWWWWWWWWWWWWWWWWWWWWWW";
+    for (name, before, perms) in [
+        ("Log", None, FIVE),
+        (wide, None, FIVE),
+        ("Log", Some("fullscreen,contacts,channels"), FIVE),
+        (wide, Some("channels"), FIVE),
+        ("Log", Some(FIVE), FIVE),
+    ] {
+        for touch in [false, true] {
+            let (mut n, mut ui) = asked(name, before, perms);
+            let all: Vec<String> = match &ui.apps.card.page {
+                Page::Ask(a) => a.lines.iter().map(|l| l.text.clone()).collect(),
+                _ => unreachable!(),
+            };
+            // Up to the last line about the permissions.
+            let end = all
+                .iter()
+                .position(|l| l.starts_with(card_apps::READ_AND_SEND))
+                .expect("the warning");
+            assert_eq!(right_label(&ui), "More", "{name} {before:?}");
+            assert_eq!(ask_sel(&ui), 0, "Cancel is lit");
+            ball(&mut ui, &mut n, 1, 0, T0 + 1000);
+            let mut seen = in_view(&ui);
+            // Reading is in view at once, unless a very wide name takes the room.
+            let reads = seen.iter().any(|l| l.contains("Read your messages"));
+            assert!(reads || name == wide, "{before:?}: {seen:?}");
+            let mut t = T0 + 2000;
+            while right_label(&ui) == "More" {
+                assert!(t < T0 + 20_000, "it ends");
+                if touch {
+                    tap(&mut ui, &mut n, RIGHT.0, RIGHT.1, t);
+                } else {
+                    key(&mut ui, &mut n, ENTER, t);
+                }
+                assert_eq!(ask_page(&ui), Some(AskPage::Facts), "More only scrolls");
+                seen.extend(in_view(&ui));
+                t += 1000;
+            }
+            for l in &all[..=end] {
+                assert!(seen.contains(l), "never in view: {l}");
+            }
+            // Scrolling back up hides a line again.
+            for _ in 0..20 {
+                ball(&mut ui, &mut n, 0, -1, t);
+            }
+            assert_eq!(right_label(&ui), "More");
+            for _ in 0..20 {
+                ball(&mut ui, &mut n, 0, 1, t);
+            }
+            assert_eq!(right_label(&ui), "Next");
+            key(&mut ui, &mut n, ENTER, t);
+            assert_ne!(ask_page(&ui), Some(AskPage::Facts));
+            assert_eq!(started(&n), 0);
+        }
+    }
+    // Everything is in view: Next at once.
+    let (_, ui) = asked("Log", None, "messages.read,messages.send");
+    assert_eq!(right_label(&ui), "Next");
 }
 
 #[test]

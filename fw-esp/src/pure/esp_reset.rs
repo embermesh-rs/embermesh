@@ -55,12 +55,14 @@ pub const fn reason_bit(code: u32) -> u32 {
     if code < 32 { 1 << code } else { 0 }
 }
 
-/// How the ESP32-S3 reset codes count for the unclean-boot run. Deliberate: power-on, deep-sleep
+/// How the ESP32-S3 reset codes count for the unclean-boot run. Deliberate: power-on, brown-out
+/// (the marker in the RTC memory can survive it, and a supply dip is not a failed boot), deep-sleep
 /// wake, and the resets a host tool asks for over USB (serial or JTAG side) or JTAG. Unclean: every
 /// watchdog. A software reset carries the marker the previous run left: our own reboots clear it,
 /// a panic writes its source.
 pub const ESP32S3_CLASSES: ResetClasses = ResetClasses {
     deliberate: bit(code::POWERON)
+        | bit(code::SYS_BROWNOUT)
         | bit(code::DEEPSLEEP)
         | bit(code::USB_UART)
         | bit(code::USB_JTAG)
@@ -179,6 +181,7 @@ mod tests {
         let prev = Some(PanicMark::next(PanicSource::Other, 1));
         for c in [
             code::POWERON,
+            code::SYS_BROWNOUT,
             code::DEEPSLEEP,
             code::USB_UART,
             code::USB_JTAG,

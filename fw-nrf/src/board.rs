@@ -172,8 +172,9 @@ pub struct BoardSpec {
     /// `zephcore_power_off` step 3), whether or not the radio's sleep got to hold it.
     pub lora_nreset: (u8, u8),
     /// Pins driven to a fixed level just before System OFF, as `(port, pin, level)`: the rails
-    /// ZephCore's `zephcore_power_off` turns off that this firmware keeps on while it runs (GPIO
-    /// levels persist in System OFF, so a rail left on keeps drawing). The GPS rail has its own
+    /// ZephCore's `zephcore_power_off` turns off that this firmware keeps on while it runs, and
+    /// every LED the LED task drives, at its off level (GPIO levels persist in System OFF, so a
+    /// rail left on keeps drawing and a lit LED stays lit). The GPS rail has its own
     /// path ([`crate::chip::gps::shutdown`]) and the LoRa NRESET is held by the radio's sleep.
     pub off_pins: &'static [(u8, u8, Level)],
     /// The TX power a fresh node starts with, dBm, when the board sets one (ZephCore's

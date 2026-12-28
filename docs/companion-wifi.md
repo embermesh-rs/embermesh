@@ -145,10 +145,17 @@ across reboots, and a node that never had it set has it off.
 - **Dead connections free up.** The node sends a keep-alive every 10 seconds. A client that has
   not answered anything for 30 seconds is dropped, so an app that went away without closing frees
   the port within about 30 seconds. ZephCore has no keep-alive.
-- **A client that stops reading never holds up Bluetooth and USB.** Messages that find the TCP
-  queue full are dropped for that client only. If the queue stays full for 10 seconds, or a
-  message cannot be sent for 10 seconds, the node closes the connection. A few lost WiFi packets
-  can hold it up for some seconds; that does not end the connection.
+- **A client that stops reading never holds up Bluetooth and USB.** Replies and pushes that find the
+  TCP queue full are dropped for that client only. A stored message is not lost this way: the node
+  keeps it, and the client gets it when it asks again. If the client asks for the next message while
+  the last one still waits in the node, the request waits too, with everything the client sent after
+  it. If the queue stays full for 10 seconds, or a message cannot be sent for 10 seconds, the node
+  closes the connection. A few lost WiFi packets can hold it up for some seconds; that does not end
+  the connection.
+- **A message can still be lost when the connection breaks.** Once the node has given a message to
+  its network stack, it cannot tell whether the app got it. If the app then asks for the next one
+  and the connection breaks before the message arrives, that message is gone. An app that waits for
+  each message before it asks for the next one does not lose any this way.
 - **A frame that is too large closes the connection.**
 - **Losing WiFi drops the client.** Bluetooth and USB are not affected.
 - **Replies go to the app that asked.** As in ZephCore 1.19, a reply goes to the app whose command
@@ -181,7 +188,7 @@ and do not forward port 5000 to the internet.
 ### What a TCP client cannot do
 
 Over a TCP connection, the node refuses what would give away your keys, the WiFi password or the
-Bluetooth PIN, or grant someone powers over the node:
+Bluetooth PIN, grant someone powers over the node, or leave it switched off:
 
 | Over TCP | Reply |
 |---|---|
@@ -197,6 +204,7 @@ Bluetooth PIN, or grant someone powers over the node:
 | The app CLI's `set wifi.keyexport` | `Err - not available over WiFi`, also as a message to the v-contact |
 | App command `CMD_FACTORY_RESET` | `RESP_CODE_DISABLED` (a reset brings back the default Bluetooth PIN and erases the bonds) |
 | The app CLI's `erase` | `Err - not available over WiFi` |
+| The app CLI's `start dfu`, `poweroff` and `shutdown` | `Err - not available over WiFi, use USB or Bluetooth`, also as a message to the v-contact. After these someone may have to go to the node to start it again |
 
 A secret you ask for over Bluetooth or USB never goes to a TCP client that is connected at the same
 time, whatever `wifi.keyexport` says: the private key export, `get prv.key` and `get wifi.pwd` go
@@ -223,8 +231,10 @@ Everything else the app can do. Someone on your network can, without a password:
 - act as your node's identity on the mesh: log in to repeaters and room servers that trust your
   node's key and run admin commands there. No password is needed once their access list holds your
   key. The client also sees the replies to your own remote-admin sessions;
-- reboot the node, and repoint `wifi.ssid` and `wifi.pwd` (it cannot read the password) so the node
-  joins another network after a reboot, as well as change the radio settings;
+- reboot the node or put it in its update mode (`start ota`), but not power it off or put it in its
+  flashing mode (`start dfu`);
+- repoint `wifi.ssid` and `wifi.pwd` (it cannot read the password) so the node joins another network
+  after a reboot, and change the radio settings;
 - see the replies your other apps get over Bluetooth and USB (except the secrets above);
 - disturb the Bluetooth app: each `CMD_APP_START` over TCP restarts the contact sync and the
   message-wait state, so repeated ones can disrupt the app's sync (they do not touch a signing

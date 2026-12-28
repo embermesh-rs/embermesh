@@ -26,8 +26,8 @@ use embedded_hal_async::spi::{Operation, SpiDevice};
 use crate::chip::LoRaChip;
 use crate::timing::{cad_timeout_ms, ldro_enabled, ms_to_steps24, tx_timeout_ms};
 use crate::types::{
-    CadParams, CadProbe, CadTx, ChipCaps, ChipInfo, DcWindow, Irq, LoraChipKind, LoraHwCaps,
-    ModemConfig, PaMode, RxMeta, RxRead,
+    CadParams, CadProbe, CadTx, ChipCaps, ChipHealth, ChipInfo, DcWindow, Irq, LoraChipKind,
+    LoraHwCaps, ModemConfig, PaMode, RxMeta, RxRead,
 };
 use regs::*;
 pub use tables::{
@@ -38,6 +38,10 @@ pub use tables::{
 /// absent, unpowered or hung); the operation fails with
 /// [`Error::BusyTimeout`] and is not retried.
 pub const BUSY_TIMEOUT_MS: u32 = 100;
+
+/// BUSY high for longer than this means that a duty-cycled chip sleeps. After a command it is high
+/// too, but only while the chip works on it.
+const BUSY_SETTLE_MS: u32 = 1;
 
 /// NRESET low time; the datasheet minimum is 100 µs.
 const RESET_PULSE_US: u32 = 1000;
@@ -120,6 +124,10 @@ pub enum Error<S> {
     HeaderWithoutCrc,
     /// RX_DONE with zero payload length.
     EmptyFrame,
+    /// A read came back with a status byte no chip sends (attached): nothing answered.
+    NoAnswer(u8),
+    /// The chip lost what `init` and `configure` wrote: what OCP or the packet type read instead.
+    SettingsLost(u8),
 }
 
 /// What the driver believes the chip is doing.
@@ -383,14 +391,18 @@ where
     // --- bus primitives --------------------------------------------------
 
     async fn wait_busy(&mut self) -> Res<(), SPI::Error> {
-        match select(
-            self.busy.wait_for_low(),
-            self.delay.delay_ms(BUSY_TIMEOUT_MS),
-        )
-        .await
-        {
-            Either::First(r) => r.map_err(|_| Error::Pin),
-            Either::Second(()) => Err(Error::BusyTimeout),
+        if self.busy_falls(BUSY_TIMEOUT_MS).await? {
+            Ok(())
+        } else {
+            Err(Error::BusyTimeout)
+        }
+    }
+
+    /// Whether BUSY is low, or falls within `ms`.
+    async fn busy_falls(&mut self, ms: u32) -> Res<bool, SPI::Error> {
+        match select(self.busy.wait_for_low(), self.delay.delay_ms(ms)).await {
+            Either::First(r) => r.map(|()| true).map_err(|_| Error::Pin),
+            Either::Second(()) => Ok(false),
         }
     }
 
@@ -524,16 +536,33 @@ where
         self.dc_resume(woke).await
     }
 
-    async fn read_registers_unchecked(&mut self, addr: u16, out: &mut [u8]) -> Res<(), SPI::Error> {
+    /// Returns the status byte, which the chip clocks out behind the opcode of every command
+    /// (as `read_checked` uses it; RadioLib takes the same byte, `statusPos` 1).
+    async fn read_registers_unchecked(&mut self, addr: u16, out: &mut [u8]) -> Res<u8, SPI::Error> {
         self.wait_busy().await?;
         let [hi, lo] = addr.to_be_bytes();
+        let mut head = [READ_REGISTER, hi, lo, 0x00];
         self.spi
-            .transaction(&mut [
-                Operation::Write(&[READ_REGISTER, hi, lo, 0x00]),
-                Operation::Read(out),
-            ])
+            .transaction(&mut [Operation::TransferInPlace(&mut head), Operation::Read(out)])
             .await
-            .map_err(Error::Spi)
+            .map_err(Error::Spi)?;
+        Ok(head[1])
+    }
+
+    /// Reads registers that are written back changed: an error unless the chip answered, so that
+    /// the zeros or ones of a silent bus never end up in a register. One bad answer can be a
+    /// glitch: the read is repeated once. Returns the good answer's status byte.
+    async fn read_answered(&mut self, addr: u16, out: &mut [u8]) -> Res<u8, SPI::Error> {
+        let mut again = true;
+        loop {
+            let status = self.read_registers_unchecked(addr, out).await?;
+            if tables::is_valid_chip_mode(tables::status_chip_mode(status)) {
+                return Ok(status);
+            }
+            if !core::mem::take(&mut again) {
+                return Err(Error::NoAnswer(status));
+            }
+        }
     }
 
     async fn read_register(&mut self, addr: u16) -> Res<u8, SPI::Error> {
@@ -560,8 +589,9 @@ where
 
     async fn update_register(&mut self, addr: u16, clear: u8, set: u8) -> Res<(), SPI::Error> {
         // Not generic over a closure: each closure type was its own async state machine.
-        let v = self.read_register(addr).await?;
-        self.write_register(addr, (v & !clear) | set).await
+        let mut v = [0u8; 1];
+        self.read_answered(addr, &mut v).await?;
+        self.write_register(addr, (v[0] & !clear) | set).await
     }
 
     async fn clear_irq_raw(&mut self, raw: u16) -> Res<(), SPI::Error> {
@@ -569,16 +599,31 @@ where
     }
 
     async fn irq_raw(&mut self) -> Res<u16, SPI::Error> {
-        let mut b = [0u8; 2];
-        self.read_command(GET_IRQ_STATUS, &mut b).await?;
-        Ok(u16::from_be_bytes(b))
+        self.wait_busy().await?;
+        let mut b = [0u8; 3];
+        self.spi
+            .transaction(&mut [Operation::Write(&[GET_IRQ_STATUS]), Operation::Read(&mut b)])
+            .await
+            .map_err(Error::Spi)?;
+        let [status, hi, lo] = b;
+        let raw = u16::from_be_bytes([hi, lo]);
+        // IRQs a chip can have are taken whatever the status says: a lost TX_DONE or frame would
+        // be worse. No IRQ, or bits no chip sets, count only with a status a chip can send:
+        // otherwise a silent bus would pass for an idle channel.
+        let sound = raw != 0 && raw & !IRQ_ALL == 0;
+        if sound || tables::is_valid_chip_mode(tables::status_chip_mode(status)) {
+            Ok(raw & IRQ_ALL)
+        } else {
+            Err(Error::NoAnswer(status))
+        }
     }
 
     // --- duty cycle ------------------------------------------------------
 
-    /// Whether the chip is in its duty-cycle sleep phase (BUSY high).
-    fn busy_high(&mut self) -> Res<bool, SPI::Error> {
-        self.busy.is_high().map_err(|_| Error::Pin)
+    /// Whether the chip is in its duty-cycle sleep phase: BUSY high, and not just because of the
+    /// command before.
+    async fn asleep(&mut self) -> Res<bool, SPI::Error> {
+        Ok(!self.busy_falls(BUSY_SETTLE_MS).await?)
     }
 
     /// Entry-point wake for duty-cycle mode.
@@ -589,10 +634,11 @@ where
     /// stall to the next RX window, and SetSleep/Calibrate are only valid from standby). BUSY is
     /// then awaited, the mode is Standby and duty cycle is no longer tracked.
     ///
-    /// Not `leave` (reads and register writes): a sleeping chip (BUSY high) is woken with a bare
-    /// NSS edge (raw GetStatus) and BUSY awaited, but duty cycle stays tracked: the chip is now
-    /// in STBY_RC, and the next duty-cycle read sees that status and restarts the cycle. An
-    /// awake chip is left alone.
+    /// Not `leave` (reads and register writes): a sleeping chip is woken with a bare NSS edge (raw
+    /// GetStatus) and BUSY awaited, but duty cycle stays tracked: the chip is now in STBY_RC, and
+    /// [`dc_resume`](Self::dc_resume) restarts the cycle. An awake chip is left alone. True only for
+    /// a chip that is in STBY_RC: in any other state it was awake after all, perhaps with a frame
+    /// that a restart of the cycle would cut off.
     async fn dc_wake(&mut self, leave: bool) -> Res<bool, SPI::Error> {
         if self.dc_args.is_none() {
             return Ok(false);
@@ -606,14 +652,16 @@ where
             // A chip that was already waking itself may have dropped the raw one.
             self.standby_rc().await?;
             self.dc_args = None;
-        } else if self.busy_high()? {
+        } else if self.asleep().await? {
             self.spi
                 .transaction(&mut [Operation::Write(&[GET_STATUS, 0x00])])
                 .await
                 .map_err(Error::Spi)?;
-            self.wait_busy().await?;
-            self.mode = Mode::Standby;
-            return Ok(true);
+            let status = self.get_status().await?;
+            if tables::status_chip_mode(status) == MODE_STBY_RC {
+                self.mode = Mode::Standby;
+                return Ok(true);
+            }
         }
         Ok(false)
     }
@@ -627,8 +675,7 @@ where
         }
     }
 
-    /// GetIrqStatus with the status byte, without waiting for BUSY first: `None` when BUSY is
-    /// high (the chip sleeps; a sleeping chip cannot be mid-packet, and talking to it would wake
+    /// GetIrqStatus with the status byte: `None` when BUSY stays high (the chip sleeps; a sleeping chip cannot be mid-packet, and talking to it would wake
     /// it). A chip that was waking answers garbage (0xFF, 0x00): the status must be RX or
     /// STBY_RC and not a command error, else BUSY is awaited and the read repeated once; a
     /// second bad answer is `None`. FS is accepted too, but only with a terminal IRQ (RX_DONE,
@@ -636,7 +683,7 @@ where
     /// duty-cycled chip sits after a packet or a timeout (status 0xC4 with RX_DONE).
     async fn dc_irq_read(&mut self) -> Res<Option<(u8, u16)>, SPI::Error> {
         for attempt in 0..2 {
-            if self.busy_high()? {
+            if self.asleep().await? {
                 return Ok(None);
             }
             let mut b = [0u8; 3];
@@ -787,38 +834,33 @@ where
         self.wait_busy().await
     }
 
-    /// Add `addr` to the warm-start retention list unless present
-    /// (read-modify-write; a corrupt count byte is treated as empty).
-    async fn retain_register(&mut self, addr: u16) -> Res<(), SPI::Error> {
-        let mut buf = [0u8; 1 + 2 * MAX_RETENTION_REGS];
-        self.read_registers(REG_RETENTION_LIST, &mut buf).await?;
-        let mut n = usize::from(buf[0]);
-        if n > MAX_RETENTION_REGS {
-            n = 0;
-        }
-        let present = buf[1..1 + 2 * n]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .any(|c| u16::from_be_bytes(*c) == addr);
-        if present || n == MAX_RETENTION_REGS {
-            return Ok(());
-        }
-        buf[1 + 2 * n..3 + 2 * n].copy_from_slice(&addr.to_be_bytes());
-        buf[0] = (n + 1) as u8;
-        self.write_registers(REG_RETENTION_LIST, &buf).await
-    }
-
+    /// Write the whole list of registers that the chip keeps across a warm sleep. Not added to what
+    /// is there: the list is empty after a reset, and one misread would put a wrong list back.
     async fn install_retention_list(&mut self) -> Res<(), SPI::Error> {
-        self.retain_register(REG_RX_GAIN).await?;
-        self.retain_register(REG_TX_MODULATION).await?;
-        if self.expected == LoraChipKind::Sx1262 {
-            // Kept across warm sleep like the gain, then set again: the retention list
-            // restores it on wake, but a fresh chip or a calibration leaves it clear.
-            self.retain_register(REG_RX_STRONG_SIGNAL).await?;
-            self.apply_rx_strong_signal_fix().await?;
+        // One SX1262 was measured to keep OCP across warm sleep by itself, in the AGC reset and in a
+        // duty cycle, as ZephCore says. On a chip where that is wrong, `check` would take every
+        // duty-cycled chip for a reset one.
+        let three = [REG_RX_GAIN, REG_TX_MODULATION, REG_OCP, 0];
+        let four = [
+            REG_RX_GAIN,
+            REG_TX_MODULATION,
+            REG_RX_STRONG_SIGNAL,
+            REG_OCP,
+        ];
+        let (count, regs) = if self.expected == LoraChipKind::Sx1262 {
+            (4, four)
+        } else {
+            (3, three)
+        };
+        let mut list = [0u8; 1 + 2 * MAX_RETENTION_REGS];
+        list[0] = count;
+        for (slot, reg) in list[1..].as_chunks_mut::<2>().0.iter_mut().zip(regs) {
+            *slot = reg.to_be_bytes();
         }
-        Ok(())
+        self.write_registers(REG_RETENTION_LIST, &list).await?;
+        // Set again after it: the list restores it on wake, but a fresh chip or a calibration
+        // leaves it clear.
+        self.apply_rx_strong_signal_fix().await
     }
 
     /// SX1262 receive fix for strong nearby signals: set bit 0 of the undocumented register
@@ -890,7 +932,9 @@ where
                 SET_PA_CONFIG,
                 &[pa.duty_cycle, pa.hp_max, pa.device_sel, PA_LUT],
             ),
-            // SetPaConfig does not update OCP; the HP PA needs 140 mA.
+            // The HP PA needs 140 mA. SetPaConfig sets that by itself on the SX1262 (0x38, as
+            // measured), so this is only for certain. Either way OCP says nothing about an
+            // earlier reset from here on.
             (WRITE_REGISTER, &[ocp_hi, ocp_lo, pa.ocp]),
             (SET_TX_PARAMS, &[power.to_be_bytes()[0], ramp]),
         ])
@@ -910,13 +954,80 @@ where
         self.set_packet_params(preamble, 0xFF).await
     }
 
+    /// An error unless OCP is as `init` left it: a chip reset since then has lost its TCXO, RF
+    /// switch and IRQ routing too. A wrong value is read once more before it counts. As in
+    /// `check`, STBY_XOSC is no answer: a bus stuck at the OCP value reads as it.
+    async fn verify_ocp(&mut self, kind: LoraChipKind) -> Res<(), SPI::Error> {
+        let mut ocp = [0u8; 1];
+        let mut last = Error::NotConfigured;
+        for _ in 0..2 {
+            let status = self.read_answered(REG_OCP, &mut ocp).await?;
+            if tables::status_chip_mode(status) == MODE_STBY_XOSC {
+                last = Error::NoAnswer(status);
+            } else if ocp[0] == tables::pa_setting(kind, 0).ocp {
+                return Ok(());
+            } else {
+                last = Error::SettingsLost(ocp[0]);
+            }
+        }
+        Err(last)
+    }
+
+    /// An error unless the chip answers and is set to LoRa. A reset puts it back to GFSK, and only
+    /// `init` and `configure` set the type, so this finds a reset that a transmit has hidden from
+    /// OCP, and on the SX1261 too, whose OCP is the reset value. No byte a bus can stick at is both
+    /// this type and a valid status. A bad answer is read once more before it counts.
+    async fn verify_packet_type(&mut self) -> Res<(), SPI::Error> {
+        let mut again = true;
+        loop {
+            self.wait_busy().await?;
+            let mut b = [0u8; 2];
+            self.spi
+                .transaction(&mut [
+                    Operation::Write(&[GET_PACKET_TYPE]),
+                    Operation::Read(&mut b),
+                ])
+                .await
+                .map_err(Error::Spi)?;
+            let [status, kind] = b;
+            let answered = tables::is_valid_chip_mode(tables::status_chip_mode(status));
+            if answered && kind == PACKET_TYPE_LORA {
+                return Ok(());
+            }
+            if !core::mem::take(&mut again) {
+                return Err(if answered && kind == PACKET_TYPE_GFSK {
+                    Error::SettingsLost(kind)
+                } else {
+                    Error::NoAnswer(status)
+                });
+            }
+        }
+    }
+
+    /// An error if the chip does not answer meanwhile, asked twice. `packet_len` is then unknown: a
+    /// length taken for set would have the receiver drop every longer frame until the next transmit.
     async fn set_packet_params(&mut self, preamble: u16, len: u8) -> Res<(), SPI::Error> {
         let [p_hi, p_lo] = preamble.to_be_bytes();
-        // Explicit header, CRC on, standard IQ.
-        self.command(SET_PACKET_PARAMS, &[p_hi, p_lo, 0x00, len, 0x01, 0x00])
-            .await?;
-        self.packet_len = Some(len);
-        Ok(())
+        self.packet_len = None;
+        let mut again = true;
+        loop {
+            // Explicit header, CRC on, standard IQ.
+            let mut w = [SET_PACKET_PARAMS, p_hi, p_lo, 0x00, len, 0x01, 0x00];
+            self.wait_busy().await?;
+            self.spi
+                .transaction(&mut [Operation::TransferInPlace(&mut w)])
+                .await
+                .map_err(Error::Spi)?;
+            // The status byte comes out behind the opcode.
+            let status = w[1];
+            if tables::is_valid_chip_mode(tables::status_chip_mode(status)) {
+                self.packet_len = Some(len);
+                return Ok(());
+            }
+            if !core::mem::take(&mut again) {
+                return Err(Error::NoAnswer(status));
+            }
+        }
     }
 }
 
@@ -949,6 +1060,9 @@ where
             (CLEAR_IRQ_STATUS, &IRQ_ALL.to_be_bytes()),
         ])
         .await?;
+        // The last command before the chip may go on air by itself. If it is reset after this, it
+        // has forgotten the exit into TX as well.
+        self.verify_packet_type().await?;
         self.set_rf_path(RfPath::Rx)?;
         self.command(SET_CAD, &[]).await?;
         // From here on `CAD_LBT` may be transmitting. As `Tx`, `take_irq` leaves the RF path
@@ -1032,13 +1146,15 @@ where
         self.reset_irq_state();
         let steps = ms_to_steps24(tx_timeout_ms(&cfg, data.len()));
         let [_, t2, t1, t0] = steps.to_be_bytes();
-        let tail: [(u8, &[u8]); 3] = [
+        let head: [(u8, &[u8]); 2] = [
             (SET_TX_PARAMS, &[power.to_be_bytes()[0], RAMP_800_US]),
             (CLEAR_IRQ_STATUS, &IRQ_ALL.to_be_bytes()),
-            (SET_TX, &[t2, t1, t0]),
         ];
         // Without a CAD the power is already set.
-        self.commands(&tail[usize::from(cad.is_none())..]).await?;
+        self.commands(&head[usize::from(cad.is_none())..]).await?;
+        // A chip reset by now would send on settings of its own.
+        self.verify_packet_type().await?;
+        self.command(SET_TX, &[t2, t1, t0]).await?;
         self.mode = Mode::Tx;
         Ok(true)
     }
@@ -1060,6 +1176,22 @@ where
 
     fn is_config_refused(e: &Self::Error) -> bool {
         matches!(e, Error::InvalidConfig(_))
+    }
+
+    fn error_health(e: &Self::Error) -> ChipHealth {
+        match e {
+            Error::NoAnswer(_) | Error::BusyTimeout => ChipHealth::NoAnswer,
+            Error::SettingsLost(_) => ChipHealth::Reset,
+            _ => ChipHealth::Good,
+        }
+    }
+
+    async fn reset(&mut self) -> Result<(), Self::Error> {
+        self.mode = Mode::Unknown;
+        self.dc_args = None;
+        self.reset_pulse().await?;
+        // The chip may have been sending until now.
+        self.set_rf_path(RfPath::Off)
     }
 
     /// Reset pulse (a GPIO, not a bus write), then GetStatus and the version
@@ -1120,7 +1252,14 @@ where
         } else {
             REGULATOR_LDO
         };
-        self.command(SET_REGULATOR_MODE, &[reg]).await?;
+        let [ocp_hi, ocp_lo] = REG_OCP.to_be_bytes();
+        let ocp = tables::pa_setting(info.kind, 0).ocp;
+        self.commands(&[
+            // First, so that `configure` finds it gone if the chip is reset anywhere after it.
+            (WRITE_REGISTER, &[ocp_hi, ocp_lo, ocp]),
+            (SET_REGULATOR_MODE, &[reg]),
+        ])
+        .await?;
         if let Some((code, steps)) = tcxo {
             // XOSC_START_ERR is set at POR on TCXO boards: clear, enable the
             // TCXO, recalibrate everything against it, then check.
@@ -1146,12 +1285,9 @@ where
         }
         let [m_hi, m_lo] = IRQ_MASK.to_be_bytes();
         let [d_hi, d_lo] = DIO1_MASK.to_be_bytes();
-        let [ocp_hi, ocp_lo] = REG_OCP.to_be_bytes();
-        let ocp = tables::pa_setting(info.kind, 0).ocp;
         self.commands(&[
             (SET_RX_TX_FALLBACK_MODE, &[FALLBACK_FS]),
             (SET_DIO_IRQ_PARAMS, &[m_hi, m_lo, d_hi, d_lo, 0, 0, 0, 0]),
-            (WRITE_REGISTER, &[ocp_hi, ocp_lo, ocp]),
         ])
         .await?;
         self.install_retention_list().await?;
@@ -1188,6 +1324,9 @@ where
         self.cfg = None;
         self.set_rf_path(RfPath::Off)?;
         self.standby_rc().await?;
+        // `init` has set the type already: other than LoRa, the chip was reset since. On the SX1261
+        // only this shows it, as OCP has the reset value there.
+        self.verify_packet_type().await?;
         self.command(SET_PACKET_TYPE, &[PACKET_TYPE_LORA]).await?;
         self.calibrate_image(cfg.freq_hz).await?;
         self.command(
@@ -1208,9 +1347,14 @@ where
         self.set_packet_params(cfg.preamble_len, 0xFF).await?;
         // DS §15.4: with standard IQ, bit 2 of 0x0736 must be set.
         self.update_register(REG_IQ_POLARITY, 0, 0x04).await?;
+        // Every write succeeds on a silent bus and on a reset chip too: only a readback tells. OCP
+        // has to be read before SetPaConfig, which sets it. The packet type shows a reset since the
+        // top of this function.
+        self.verify_ocp(info.kind).await?;
         self.apply_pa(info.kind, cfg.tx_power_dbm, false).await?;
         self.write_rx_gain().await?;
         self.apply_rx_strong_signal_fix().await?;
+        self.verify_packet_type().await?;
         self.cfg = Some(*cfg);
         Ok(())
     }
@@ -1466,6 +1610,38 @@ where
         self.set_rx_boosted_gain(on).await
     }
 
+    /// Two reads: the status byte must name a chip mode, OCP must hold what `init` wrote, and the
+    /// packet type must be LoRa. A cold reset puts OCP back to 60 mA (0x18, ZephCore
+    /// `sx126x_hal_configure_tx_params`), which on the SX1262 and SX1268 is not our 0x38. A transmit
+    /// that fails halfway may have written OCP again since; the packet type stays GFSK then. In
+    /// continuous RX the chip must also report RX: a reset chip sits in STBY_RC. A sleeping chip
+    /// is woken and put back into its cycle, as by any other read.
+    async fn check(&mut self) -> Result<ChipHealth, Self::Error> {
+        let (info, _) = self.ensure_init()?;
+        let woke = self.dc_wake(false).await?;
+        let mut ocp = [0u8; 1];
+        let status = self.read_registers_unchecked(REG_OCP, &mut ocp).await?;
+        let lora = self.verify_packet_type().await;
+        self.dc_resume(woke).await?;
+        let mode = tables::status_chip_mode(status);
+        // The driver uses STBY_XOSC only within a transmit; a bus stuck at the OCP value reads as it.
+        let expected = if self.mode == Mode::Rx && self.dc_args.is_none() {
+            mode == MODE_RX
+        } else {
+            mode != MODE_STBY_XOSC
+        };
+        if !tables::is_valid_chip_mode(mode) {
+            return Ok(ChipHealth::NoAnswer);
+        }
+        if !expected || ocp[0] != tables::pa_setting(info.kind, 0).ocp {
+            return Ok(ChipHealth::Reset);
+        }
+        match lora {
+            Err(Error::SettingsLost(_)) => Ok(ChipHealth::Reset),
+            r => r.map(|()| ChipHealth::Good),
+        }
+    }
+
     fn fem_rx_gain_supported(&self) -> bool {
         Sx126x::fem_rx_gain_supported(self)
     }
@@ -1479,20 +1655,25 @@ where
     /// must be probed and initialised again before any use. NRESET is then
     /// held low (ZephCore holds the radio in reset too: nothing, not even a
     /// stray NSS edge, wakes it), so [`probe`](LoRaChip::probe) is required
-    /// before the chip is used again.
+    /// before the chip is used again. Held low as well if the chip does not take the command or was
+    /// never found (the error says so): it must not draw power while the node is off.
     async fn sleep(&mut self) -> Result<(), Self::Error> {
-        self.ensure_probed()?;
-        self.dc_wake(true).await?;
-        self.set_rf_path(RfPath::Off)?;
-        self.command(SET_SLEEP, &[SLEEP_COLD_START]).await?;
+        let path = self.set_rf_path(RfPath::Off);
+        let told = async {
+            self.ensure_probed()?;
+            self.dc_wake(true).await?;
+            self.command(SET_SLEEP, &[SLEEP_COLD_START]).await
+        }
+        .await;
         self.header_seen = false;
         self.mode = Mode::Unknown;
+        self.dc_args = None;
         self.hw = None;
         self.cfg = None;
         self.packet_len = None;
         self.info = None;
         self.reset.set_low().map_err(|_| Error::Pin)?;
-        Ok(())
+        told.and(path)
     }
 
     fn cad_base_peak(&self, symbols: u8) -> u8 {

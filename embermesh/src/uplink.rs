@@ -705,6 +705,10 @@ pub trait UplinkPort {
     fn slot_state(&self, slot: usize) -> SlotState;
     /// Takes the news since the last call.
     fn take_news(&mut self) -> UplinkNews;
+    /// Whether the network side should ask the time server again soon although the last query of
+    /// the lease succeeded: the role has a reading that nothing confirms yet. It stands until
+    /// the next call. The default does nothing.
+    fn want_time(&mut self, _wanted: bool) {}
     /// Queue overruns of `slot`: messages it lost because its broker fell a whole queue
     /// behind (0 when the network side does not count them, or for a slot out of range).
     fn overruns(&self, _slot: usize) -> u32 {

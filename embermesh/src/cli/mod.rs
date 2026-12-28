@@ -72,6 +72,11 @@ pub const WIFI_PWD_REFUSED: &str = "> Err - not available over WiFi";
 /// authentication (`set find.allow`, `set wifi.keyexport`, `erase`).
 pub const REFUSED_OVER_WIFI: &str = "Err - not available over WiFi";
 
+/// The companion's reply to `start dfu`, `poweroff` and `shutdown` from the app over TCP (WiFi):
+/// after these somebody may have to go to the node, so a link without authentication cannot run
+/// them. An EmberMesh addition; over USB and Bluetooth they answer as upstream.
+pub const HALT_REFUSED_OVER_WIFI: &str = "Err - not available over WiFi, use USB or Bluetooth";
+
 /// One command in flight.
 pub(crate) struct Cx<'a> {
     pub(crate) host: &'a mut dyn CliHost,

@@ -597,6 +597,41 @@ fn sending_a_failed_message_of_an_app_again_asks_and_names_the_recipient_of_now(
     }
 }
 
+/// A message of ours that was written to the channel that had this slot before, also one that waited
+/// and failed because of it: its text goes to the channel of now only after a question.
+#[test]
+fn the_text_of_another_channel_is_sent_as_new_only_after_a_question_that_names_this_one() {
+    for d in [Delivery::Failed, Delivery::Sent] {
+        let (mut n, id) = sent(d, 0);
+        let m = n.msgs.iter_mut().find(|m| m.id == id).expect("pushed");
+        m.other_channel = true;
+        n.refresh_for_test();
+        let mut ui = msg_sheet(&mut n, chan(), &[DOWN]);
+        let c = n.convs.iter_mut().find(|c| c.id == chan()).expect("listed");
+        c.name = Name::try_from("Another one").expect("fits");
+        key(&mut ui, &mut n, ENTER, T);
+        let Some(Sheet::Ask { kind, to, .. }) = ui.sheet_ref() else {
+            panic!("no question");
+        };
+        assert_eq!(
+            (*kind, to.as_ref().map(|t| t.as_str())),
+            (AskKind::SendNew, Some("Another one")),
+            "{d:?}"
+        );
+        // Cancel is lit: a stray Enter sends nothing.
+        key(&mut ui, &mut n, ENTER, T);
+        assert_eq!(page(&ui), Some(MsgPage::Info));
+        assert!(n.sent.is_empty());
+        // The user wants it there.
+        ball(&mut ui, &mut n, 0, 1, T);
+        key(&mut ui, &mut n, ENTER, T);
+        ball(&mut ui, &mut n, 0, -1, T);
+        key(&mut ui, &mut n, ENTER, T);
+        assert_eq!(n.sent, ["meet at nine"], "{d:?}");
+        assert!(n.resent.is_empty());
+    }
+}
+
 #[cfg(feature = "apps")]
 #[test]
 fn the_owners_own_failed_message_is_sent_again_without_a_question() {

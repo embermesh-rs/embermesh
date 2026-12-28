@@ -188,6 +188,9 @@ cargo xtask build xiaos3 repeater-bridge-espnow
 cargo xtask build rak3112 repeater-bridge-espnow
 ```
 
+Without `EM_OTA_PUBKEY` the ESP32-S3 ones (`xiaos3`, `rak3112`) are dev builds: read
+[Dev builds accept updates from anyone](flashing.md#dev-builds-accept-updates-from-anyone) first.
+
 `cargo xtask build all` builds them too. Build requirements, the image names and the output folders
 are in [building.md](building.md). Flash as for the same board's other images
 ([flashing.md](flashing.md)), for example:

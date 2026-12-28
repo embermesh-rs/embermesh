@@ -83,7 +83,9 @@ pub enum OpenError {
     HeaderDamaged,
     /// There is no folder for this identity and `create` was false.
     NoFolder,
-    /// Another filesystem error (full card, too many entries, malformed directory).
+    /// The card is full, so the folder cannot be created or opened.
+    Full,
+    /// Another filesystem error (too many entries, malformed directory).
     Fs,
 }
 
@@ -94,6 +96,7 @@ impl fmt::Display for OpenError {
             Self::Card => "card error",
             Self::HeaderDamaged => "storage header damaged",
             Self::NoFolder => "no storage folder for this identity",
+            Self::Full => "card full",
             Self::Fs => "filesystem error",
         })
     }
@@ -143,6 +146,7 @@ fn sd_err<E: core::error::Error>(e: embedded_sdmmc::Error<E>) -> SdError {
 fn open_err(e: SdError) -> OpenError {
     match e {
         SdError::Card => OpenError::Card,
+        SdError::Full => OpenError::Full,
         _ => OpenError::Fs,
     }
 }
@@ -220,21 +224,25 @@ impl Usage {
     }
 }
 
-/// The retention policy: warn at `warn_percent` used, delete the oldest segments at
-/// `prune_percent`.
+/// The retention policy: warn at `warn_percent` used, delete the oldest segments when less than a
+/// small reserve is free. The reserve is an amount, not a share, because the rest of the card
+/// belongs to the user's own files: those must not cost the history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retention {
     /// Show the "card almost full" warning from this fill level.
     pub warn_percent: u8,
-    /// [`SdStore::prune`] deletes oldest segments from this fill level until below it.
-    pub prune_percent: u8,
+    /// [`SdStore::prune`] deletes oldest segments while less than this many bytes are free.
+    pub reserve_bytes: u64,
+    /// The reserve is never more than this share of the card.
+    pub reserve_percent: u8,
 }
 
 impl Default for Retention {
     fn default() -> Self {
         Self {
             warn_percent: 80,
-            prune_percent: 90,
+            reserve_bytes: 64 << 20,
+            reserve_percent: 10,
         }
     }
 }
@@ -245,9 +253,15 @@ impl Retention {
         u.used_percent() >= self.warn_percent
     }
 
-    /// `true` when [`SdStore::prune`] would delete segments.
+    /// The bytes that should stay free on a card of `total_bytes`.
+    pub fn reserve(&self, total_bytes: u64) -> u64 {
+        let share = total_bytes.saturating_mul(u64::from(self.reserve_percent)) / 100;
+        share.min(self.reserve_bytes)
+    }
+
+    /// `true` when less than the reserve is free.
     pub fn should_prune(&self, u: &Usage) -> bool {
-        u.used_percent() >= self.prune_percent
+        u.free_bytes < self.reserve(u.total_bytes)
     }
 }
 
@@ -451,6 +465,11 @@ impl<D: BlockDevice> Io<D> {
             .and_then(|n| off.checked_add(n))
             .ok_or(SdError::Full)?;
         let before = *len;
+        // Known to be full: do not search the whole FAT for a cluster that is not there.
+        let clusters = |len: u32| self.geom.clusters_for(u64::from(len));
+        if self.free == Some(0) && clusters(end) > clusters(before) {
+            return Err(SdError::Full);
+        }
         let mut r = Ok(());
         while r.is_ok() && *len < off {
             let n = (off - *len).min(BLOCK as u32);
@@ -813,6 +832,9 @@ pub struct SdStore<D: BlockDevice, R: CryptoRng> {
     open: Option<SegFile>,
     next: Option<SegFile>,
     staging: Option<Staging>,
+    /// [`SdStore::with_room`] runs its write a second time if it can make room: a snapshot that
+    /// finds the card full stays staged for that.
+    second_try: bool,
     pending_deletes: Vec<u32>,
     max_seg_no: u32,
     max_gen: [u32; 2],
@@ -1020,6 +1042,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             open: None,
             next: None,
             staging: None,
+            second_try: false,
             pending_deletes: Vec::new(),
             max_seg_no: 0,
             max_gen: [0, 0],
@@ -1443,6 +1466,9 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
 
     /// Creates a file with its plaintext block-0 header.
     fn create_file(&mut self, kind: u8, generation: u32) -> Result<(RawFile, u32, u32), SdError> {
+        if self.io.free == Some(0) {
+            return Err(SdError::Full);
+        }
         let file_id = self.new_file_id()?;
         let raw = self
             .io
@@ -1456,6 +1482,10 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         let mut len = 0;
         if let Err(e) = self.io.write_at(raw, 0, &h, &mut len, true) {
             let _ = self.io.close(raw);
+            if e == SdError::Full {
+                // The empty file would stay until the next open, which deletes it otherwise.
+                let _ = self.io.delete(self.io.dir, &emb_name(file_id));
+            }
             return Err(e);
         }
         Ok((raw, file_id, len))
@@ -1638,7 +1668,22 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         Ok(())
     }
 
+    /// Writes the next chunks of the snapshot. One that does not fit on the card is dropped, and what
+    /// was written of it deleted: the one before it stays. If [`with_room`](Self::with_room) is about
+    /// to make room, it stays staged instead and goes on from the chunk that did not fit.
     fn step_snapshot(&mut self) -> Result<(), SdError> {
+        let r = self.write_snapshot_unit();
+        if r == Err(SdError::Full)
+            && !(self.second_try && self.can_make_room())
+            && let Some(st) = self.staging.take()
+        {
+            self.io.close(st.raw)?;
+            self.io.delete(self.io.dir, &emb_name(st.file_id))?;
+        }
+        r
+    }
+
+    fn write_snapshot_unit(&mut self) -> Result<(), SdError> {
         let st = self.staging.as_mut().expect("checked by the caller");
         let mut done = 0;
         while st.next < st.chunks && done < UNIT {
@@ -1919,6 +1964,11 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
                 }
             }
         }
+        let chunks = chunks_for(data.len() as u32);
+        let bytes = (u64::from(chunks) + 1) * BLOCK as u64;
+        if (self.io.free).is_some_and(|f| f < self.io.geom.clusters_for(bytes)) {
+            return Err(SdError::Full);
+        }
         let k = usize::from(kind - 2);
         let generation = self.max_gen[k].checked_add(1).ok_or(SdError::Full)?;
         let (raw, file_id, file_len) = self.create_file(kind, generation)?;
@@ -1932,7 +1982,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             generation,
             raw,
             key: keys::file_key(&self.dek, file_id, generation),
-            chunks: chunks_for(data.len() as u32),
+            chunks,
             stream,
             next: 0,
             file_len,
@@ -2066,8 +2116,10 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         })
     }
 
-    /// Deletes the oldest journal segments (never the open one) while the card is at or above
-    /// `policy.prune_percent` full, with one manifest commit. Returns how many it deleted.
+    /// Deletes the oldest journal segments (never the open one) while less than the reserve of
+    /// `policy` is free, with one manifest commit. Returns how many it deleted: none when even
+    /// all of them would not free the reserve, because then other files fill the card and the
+    /// history would go for nothing.
     /// Does nothing while an export runs, and nothing (`Ok(0)`) while the free space is not
     /// counted yet ([`usage_step`](Self::usage_step)): it never starts a full FAT scan.
     pub fn prune(&mut self, policy: Retention) -> Result<u32, SdError> {
@@ -2079,18 +2131,50 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
         if !policy.should_prune(&u) {
             return Ok(0);
         }
-        let limit = u.total_bytes * u64::from(policy.prune_percent) / 100;
-        let mut used = u.total_bytes - u.free_bytes;
+        let short = policy.reserve(u.total_bytes) - u.free_bytes;
         let per =
             self.io.geom.clusters_for(u64::from(self.full_len())) * self.io.geom.cluster_bytes();
-        let mut k = 0;
-        while used >= limit && k + 1 < self.man.segs.len() {
-            used = used.saturating_sub(per);
-            k += 1;
-        }
-        if k == 0 {
+        let k = usize::try_from(short.div_ceil(per)).unwrap_or(usize::MAX);
+        if k >= self.man.segs.len() {
             return Ok(0);
         }
+        self.delete_oldest(k)
+    }
+
+    /// Runs `write`. If it finds the card full, the oldest journal segment is deleted (never the open
+    /// one) and `write` runs once more. `Ok(None)`: the card is full, and there is no old segment
+    /// to delete, or one was not enough. The store can go on then. Nothing is deleted either while an
+    /// export runs, or while the free space is not counted yet ([`usage_step`](Self::usage_step)).
+    pub fn with_room<T>(
+        &mut self,
+        mut write: impl FnMut(&mut Self) -> Result<T, SdError>,
+    ) -> Result<Option<T>, SdError> {
+        self.second_try = true;
+        let r = write(self);
+        self.second_try = false;
+        match r {
+            Err(SdError::Full) => {}
+            r => return r.map(Some),
+        }
+        if !self.can_make_room() {
+            return Ok(None);
+        }
+        self.delete_oldest(1)?;
+        match write(self) {
+            Err(SdError::Full) => Ok(None),
+            r => r.map(Some),
+        }
+    }
+
+    /// Whether [`with_room`](Self::with_room) may delete the oldest segment. During an export
+    /// deletions wait, so they make no room. Without a count, a card that fails looks like a full
+    /// one, and that must not cost the history.
+    fn can_make_room(&self) -> bool {
+        !self.held && !self.export_active && self.io.free.is_some() && self.man.segs.len() >= 2
+    }
+
+    /// Deletes the `k` oldest journal segments (fewer than there are), with one manifest commit.
+    fn delete_oldest(&mut self, k: usize) -> Result<u32, SdError> {
         let mut m = self.man.clone();
         let gone: Vec<u32> = m.segs.drain(..k).map(|s| s.file_id).collect();
         self.commit(m)?;

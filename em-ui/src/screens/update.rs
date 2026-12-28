@@ -804,7 +804,7 @@ pub fn status_rows(v: &UpdateView, st: &State, now: u32, at_ms: u32) -> Vec<Row>
                 }
                 VersionCmp::Same => {
                     r.push(Row::Text {
-                        text: fmt!(128, "{ver} is the latest"),
+                        text: fmt!(128, "{ver} is the same version as running"),
                         tone: Tone::Plain,
                     });
                     r.push(act(Act::InstallAnyway, "Install anyway...", ready));
@@ -1022,6 +1022,11 @@ impl State {
             Act::Check | Act::Retry => Out::Cmd(UpdateCmd::Check),
             Act::Install => Out::Cmd(UpdateCmd::Install),
             Act::InstallAnyway => match &v.state {
+                UpdateState::Checked {
+                    version,
+                    cmp: VersionCmp::Same,
+                    ..
+                } => Out::Ask(AskKind::Same(version.clone())),
                 UpdateState::Checked { version, .. } => Out::Ask(AskKind::Older {
                     version: version.clone(),
                     running: v.running.clone(),

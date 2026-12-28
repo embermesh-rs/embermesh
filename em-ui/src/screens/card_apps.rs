@@ -291,9 +291,11 @@ pub fn fail_text(f: OpenFail) -> &'static str {
     }
 }
 
-/// What a permission lets an app do, in plain words.
+/// What a permission lets an app do, in plain words. The messages come first: they matter most.
 pub fn perm_words(p: Perms) -> heapless::Vec<(Perms, &'static str), 5> {
     let all = [
+        (Perms::MSG_READ, "Read your messages, old and new."),
+        (Perms::MSG_SEND, "Offer to send messages. You OK each one."),
         (
             Perms::FULLSCREEN,
             "Use the whole screen. It can look like a page of this device.",
@@ -303,8 +305,6 @@ pub fn perm_words(p: Perms) -> heapless::Vec<(Perms, &'static str), 5> {
             "See your contacts: names, when last heard, hops.",
         ),
         (Perms::CHANNELS, "See the names of your channels."),
-        (Perms::MSG_READ, "Read your messages, old and new."),
-        (Perms::MSG_SEND, "Offer to send messages. You OK each one."),
     ];
     let mut v = heapless::Vec::new();
     for (bit, words) in all {

@@ -10,11 +10,12 @@ use embermesh::cli::CliCaps;
 ///
 /// `display` is set wherever a panel exists; `display_rotate` stays off because no panel driver
 /// here can rotate live (the CLI then says "this panel cannot rotate"). `buzzer` follows the
-/// board's buzzer, which a board without a panel never has.
+/// board's buzzer, which a board without a panel never has. `screen_wake` is set with a panel.
 pub fn with_display(caps: CliCaps, display: Option<bool>) -> CliCaps {
     CliCaps {
         display: display.is_some(),
         buzzer: display.unwrap_or(false),
+        screen_wake: display.is_some(),
         ..caps
     }
 }
@@ -29,6 +30,7 @@ mod tests {
         assert!(caps.buzzer);
         assert!(caps.display);
         assert!(!caps.display_rotate);
+        assert!(caps.screen_wake);
     }
 
     #[test]
@@ -36,6 +38,7 @@ mod tests {
         let caps = with_display(CliCaps::repeater(), Some(false));
         assert!(caps.display);
         assert!(!caps.buzzer);
+        assert!(caps.screen_wake);
     }
 
     #[test]
@@ -43,5 +46,6 @@ mod tests {
         let caps = with_display(CliCaps::repeater(), None);
         assert!(!caps.display);
         assert!(!caps.buzzer);
+        assert!(!caps.screen_wake);
     }
 }

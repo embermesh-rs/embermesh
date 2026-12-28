@@ -374,6 +374,12 @@ fn link_news_and_wakeups() {
     assert_eq!(u.take_news(), UplinkNews::default());
     u.set_wifi_ready(false);
     assert!(!u.link().wifi_ready);
+    // The role asks for another reading until it says otherwise.
+    assert!(!u.time_wanted());
+    u.set_time_wanted(true);
+    assert!(u.time_wanted() && u.time_wanted());
+    u.set_time_wanted(false);
+    assert!(!u.time_wanted());
 }
 
 #[test]

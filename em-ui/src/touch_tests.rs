@@ -501,6 +501,33 @@ fn the_toast_opens_its_chat_or_dismisses_and_guards_against_stray_taps() {
     assert_eq!(ui.section(), Some(Section::Chats));
 }
 
+#[test]
+fn a_tap_on_the_toast_leaves_a_half_typed_message_alone() {
+    let (mut n, mut ui) = setup(b"c");
+    key(&mut ui, &mut n, 13, T);
+    let open = ui.open_conversation().expect("a chat");
+    let dm = |c: &&ConvSummary| c.id != open && matches!(c.id, ConvId::Dm(_));
+    let other = n.convs.iter().find(dm).expect("another chat").id;
+    type_str(&mut ui, &mut n, "see you at nine", T);
+    n.arrive(other, "Other", "ping", SAMPLE_NOW + 1);
+    ui.sync(&mut n, T0);
+    // The right side, and the left side over the chat's back target.
+    for (x, at) in [(160, T0 + 1000), (20, T0 + 3000)] {
+        assert!(ui.toast_open());
+        tap(&mut ui, &mut n, x, 30, at);
+        assert_eq!(ui.open_conversation(), Some(open), "x {x}");
+        assert_eq!(ui.chat_ref().unwrap().compose, "see you at nine");
+        assert!(!ui.toast_open(), "the tap dismissed it");
+        n.arrive(other, "Other", "ping", SAMPLE_NOW + 2);
+        ui.sync(&mut n, at + 500);
+    }
+    // With an empty field the tap opens the chat, as before.
+    ui.chat_mut().unwrap().compose.clear();
+    ui.chat_mut().unwrap().cursor = 0;
+    tap(&mut ui, &mut n, 160, 30, T0 + 5000);
+    assert_eq!(ui.open_conversation(), Some(other));
+}
+
 // 17
 #[test]
 fn only_the_show_pin_row_reveals_the_pin_and_pages_drag_by_20_px() {

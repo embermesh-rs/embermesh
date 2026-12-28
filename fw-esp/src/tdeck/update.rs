@@ -217,6 +217,10 @@ impl Controller for Ctl<'_> {
         ota::web_window(self.0, open);
     }
 
+    fn restart_first(&self) -> bool {
+        ota::with(|m| m.restart_first())
+    }
+
     fn ble_locked(&self) -> bool {
         ota::with(|m| m.ble_gate().is_locked())
     }
@@ -250,6 +254,7 @@ impl Controller for Ctl<'_> {
         crate::handheld::fetch::request(self.0, f).map_err(|r| match r {
             Reason::NoUrl => UpdateErr::Invalid,
             Reason::Busy => UpdateErr::Busy,
+            Reason::RestartFirst => UpdateErr::RestartFirst,
             _ => UpdateErr::NotNow,
         })
     }

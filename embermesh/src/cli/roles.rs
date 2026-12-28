@@ -11,7 +11,9 @@ use super::region;
 use super::util::{atoi, from_hex, skip_space, strtol, utf8_prefix, write_hex};
 use super::{Buf, Cx, is_blank_line, reply, say};
 use crate::effects::SaveMask;
-use crate::ext::power_policy::{AutoShutdownError, PowerConfig, parse_auto_shutdown_mv};
+use crate::ext::power_policy::{
+    ALERT_MAX_CELL_MV, AutoShutdownError, PowerConfig, parse_auto_shutdown_mv, per_pack,
+};
 use crate::prefs::BATTERY_ALERT_BOARD_DEFAULT;
 use meshcore::txt::strncpy;
 
@@ -95,8 +97,10 @@ pub(crate) fn server<const FILTER: bool>(cx: &mut Cx<'_>, command: &[u8], role: 
             cx.host.room_post(utf8_prefix(msg));
             say!(cx, "OK");
         }
-    } else if role == Role::RoomServer && command.starts_with(b"set repeat on") {
-        // A room server never forwards (upstream 8579c667, 481f72ca).
+    } else if matches!(role, Role::Sensor | Role::RoomServer)
+        && command.starts_with(b"set repeat on")
+    {
+        // Neither ever forwards (upstream 8579c667, 481f72ca; ZephCore `SensorMesh.cpp:656`).
         say!(cx, "ERR - repeat now deprecated");
     } else {
         handle_command(cx, command);
@@ -124,7 +128,7 @@ fn sensor_io(cx: &mut Cx<'_>, command: &[u8]) {
     if let Some(args) = command.strip_prefix(b"io ") {
         let g = cx.host.gpio();
         let op = args.first().copied().unwrap_or(0);
-        let bits = if matches!(op, b'r' | b's' | b't') {
+        let bits = if matches!(op, b'r'..=b't') {
             &args[1..]
         } else {
             args
@@ -318,7 +322,10 @@ pub(crate) fn companion(cx: &mut Cx<'_>, command: &[u8]) {
 /// `handle_vcontact_cli`, `PowerPolicy::handleCommand` and `companion_wifi_cli`, in that order.
 /// True if the line was one of them.
 fn companion_extras(cx: &mut Cx<'_>, line: &[u8]) -> bool {
-    vcontact_cli(cx, line) || power_policy_cli(cx, line) || wifi_cli(cx, line)
+    vcontact_cli(cx, line)
+        || power_policy_cli(cx, line)
+        || wifi_cli(cx, line)
+        || screen_wake_cli(cx, line)
 }
 
 const HELP_HEAD: &str = "Companion extras (get|set):\r\n";
@@ -332,6 +339,9 @@ fn vcontact_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
             cx.r.push_str(" autoshutdown <mV>, 0 = off\r\n");
         }
         cx.r.push_str(" v.contact on|off\r\n v.batteryalert <mV>|0|default");
+        if cx.host.caps().screen_wake {
+            cx.r.push_str("\r\n screen.wake on|off");
+        }
         return true;
     }
     if line == b"get v.contact" {
@@ -399,13 +409,15 @@ fn vcontact_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
         let v: u16 = if arg.starts_with(b"default") {
             BATTERY_ALERT_BOARD_DEFAULT
         } else {
-            // Numbers only, as for autoshutdown.
+            // Numbers only, as for autoshutdown. The limit is one cell's; the reading and the
+            // threshold are the whole pack's.
+            let max = per_pack(ALERT_MAX_CELL_MV, cx.host.caps().battery_cells());
             let (n, used) = strtol(arg);
             let tail_ok = arg[used..]
                 .iter()
                 .all(|b| matches!(b, b' ' | b'\r' | b'\n' | b'\t'));
-            if !arg.first().is_some_and(u8::is_ascii_digit) || !tail_ok || n > 5000 {
-                say!(cx, "ERROR: use 0 (off), 1-5000 mV, or default");
+            if !arg.first().is_some_and(u8::is_ascii_digit) || !tail_ok || n > max.into() {
+                reply!(cx, "ERROR: use 0 (off), 1-{max} mV, or default");
                 return true;
             }
             n as u16
@@ -475,6 +487,7 @@ fn alert_threshold_mv(cx: &Cx<'_>) -> u16 {
         },
         v_battery_alert_mv: p.v_battery_alert_mv,
         alert_enabled: true,
+        cells: cx.host.caps().battery_cells(),
     }
     .alert_threshold_mv()
 }
@@ -511,6 +524,48 @@ fn power_policy_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
                 }
             }
         }
+        return true;
+    }
+    false
+}
+
+/// `get`/`set screen.wake`: whether an incoming message turns the screen on (`wake_on_msg`). Only
+/// where the screen obeys it. Returns whether `line` was one.
+fn screen_wake_cli(cx: &mut Cx<'_>, line: &[u8]) -> bool {
+    if !cx.host.caps().screen_wake {
+        return false;
+    }
+    if line == b"get screen.wake" {
+        let on = cx.host.prefs().wake_on_msg != 0;
+        say!(
+            cx,
+            if on {
+                "screen.wake: on"
+            } else {
+                "screen.wake: off"
+            }
+        );
+        return true;
+    }
+    if let Some(arg) = line.strip_prefix(b"set screen.wake ") {
+        let en = match skip_space(arg) {
+            b"on" | b"1" => true,
+            b"off" | b"0" => false,
+            _ => {
+                say!(cx, "ERROR: use on|off|1|0");
+                return true;
+            }
+        };
+        cx.host.prefs_mut().wake_on_msg = u8::from(en);
+        cx.fx.save |= SaveMask::PREFS;
+        say!(
+            cx,
+            if en {
+                "OK - screen.wake on"
+            } else {
+                "OK - screen.wake off"
+            }
+        );
         return true;
     }
     false

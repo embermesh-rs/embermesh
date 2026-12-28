@@ -575,7 +575,8 @@ pub const fn reason_code(r: Reason) -> u8 {
         Reason::Signature => 5,
         Reason::Hash => 6,
         Reason::Flash => 7,
-        Reason::Busy => 8,
+        // The update page knows no code of its own for a restart that must come first.
+        Reason::Busy | Reason::RestartFirst => 8,
         Reason::Cancelled => 9,
         Reason::Timeout | Reason::Stalled => 10,
         Reason::Declined => 11,
@@ -1768,6 +1769,7 @@ mod tests {
             (Reason::Hash, 6),
             (Reason::Flash, 7),
             (Reason::Busy, 8),
+            (Reason::RestartFirst, 8),
             (Reason::Cancelled, 9),
             (Reason::Timeout, 10),
             (Reason::Declined, 11),

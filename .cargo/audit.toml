@@ -1,5 +1,0 @@
-# Accepted advisories for the workspace lockfiles, each with a reason. None at present: the
-# workspace now uses the vendored trouble-host with RustCrypto p256 0.14 (crypto-bigint 0.7), so
-# RUSTSEC-2026-0387 (crypto-bigint 0.5.5) no longer reaches any lockfile audited from here.
-[advisories]
-ignore = []

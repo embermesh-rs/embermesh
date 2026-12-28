@@ -23,8 +23,8 @@ use crate::app::Ui;
 use crate::format::{self, fmt};
 use crate::geom::Rect;
 use crate::model::{
-    BatterySource, Condition, GpsStatus, NodeStatus, RadioState, SettingId, SettingState,
-    SettingValue, StorageJob, StorageState, StorageStatus,
+    BatterySource, Condition, GpsStatus, NodeStatus, NotReadable, RadioState, SettingId,
+    SettingState, SettingValue, StorageJob, StorageState, StorageStatus,
 };
 use crate::paint::Paint;
 use crate::setting;
@@ -261,6 +261,8 @@ pub fn storage_state_word(st: &StorageStatus) -> &'static str {
         StorageState::NoCard => "No card",
         StorageState::Starting => "Starting",
         StorageState::NeedsConsent => "Not set up",
+        StorageState::Ready if st.full => "Full",
+        StorageState::NotReadable(NotReadable::Full) => "Full",
         StorageState::Ready => "Ready",
         StorageState::Lost => "Card lost",
         StorageState::NotWritable => "Not writable",

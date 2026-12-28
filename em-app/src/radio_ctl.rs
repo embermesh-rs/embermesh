@@ -176,6 +176,11 @@ impl RadioCtl for RadioCtlAdapter {
         self.ctl.rx_diag()
     }
 
+    fn restarts(&self) -> (u32, &'static str) {
+        let (n, why) = self.ctl.restarts();
+        (n, why.label())
+    }
+
     /// Both chip drivers support boosted gain.
     fn set_rx_boosted_gain(&mut self, on: bool) -> bool {
         self.ctl.set_rx_boosted_gain(on);

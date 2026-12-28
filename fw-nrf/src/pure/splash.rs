@@ -194,6 +194,24 @@ mod tests {
         }
     }
 
+    /// The version of a release candidate is on the screen from its first character to its last.
+    #[test]
+    fn the_longest_version_fits() {
+        for version in ["v1.19.0.1-rc.8", "v1.19.0.1-rc.99"] {
+            let (vx, vy, vs) = version_at(version);
+            let w = version.len() * CELL_W * vs;
+            assert!(vx > 0 && vx + w + MARGIN == WIDTH, "{version}: {vx}");
+            let mut fb = FrameBuf::new();
+            render(&mut fb, "Ember", version);
+            let expect = only_text(vx, vy, version, vs);
+            for y in vy..HEIGHT {
+                for x in 0..WIDTH {
+                    assert_eq!(fb.pixel(x, y), expect.pixel(x, y), "{version} ({x},{y})");
+                }
+            }
+        }
+    }
+
     #[test]
     fn role_and_board_strings_are_gone() {
         // Draw each forbidden string where the old layout put it and check none of them is there.

@@ -5,8 +5,8 @@ use crate::app::Ui;
 use crate::geom::Rect;
 use crate::input::{InputEvent, Key, TouchPhase};
 use crate::model::UiNode;
-use crate::screens::fwsheet::{GUARD_MS, Hit, Slot, slot_labels};
-use crate::screens::update::{self, Act, Row};
+use crate::screens::fwsheet::{AskKind, GUARD_MS, Hit, Slot, slot_labels};
+use crate::screens::update::{self, Act, Out, Row};
 use crate::sim::*;
 use crate::sim_fw::{
     T, after_guard, home_ui, node_with, open_update, signed_image, tightest_image, unsigned_image,
@@ -282,7 +282,7 @@ fn a_decision_names_the_image_it_was_made_for() {
 
 #[test]
 fn an_image_that_claims_to_be_plain_but_is_not_gets_the_code() {
-    // The node says custom == false, yet the image is unsigned or a downgrade.
+    // The node says custom == false, yet the image is unsigned, a downgrade or a re-install.
     for img in [
         PendingImage {
             custom: false,
@@ -291,6 +291,11 @@ fn an_image_that_claims_to_be_plain_but_is_not_gets_the_code() {
         PendingImage {
             custom: false,
             downgrade_from: Some(heapless::String::try_from("0.9.9").expect("fits")),
+            ..signed_image()
+        },
+        PendingImage {
+            custom: false,
+            same_version: true,
             ..signed_image()
         },
     ] {
@@ -563,6 +568,11 @@ fn the_decision_sheet_fits_the_screen_in_every_shape() {
         unsigned_image(),
         tightest_image(),
         PendingImage {
+            downgrade_from: None,
+            same_version: true,
+            ..tightest_image()
+        },
+        PendingImage {
             no_key: true,
             ..unsigned_image()
         },
@@ -706,6 +716,45 @@ fn installing_an_older_image_asks_with_cancel_focused() {
     key(&mut ui, &mut n, 13, T);
     assert!(n.update_cmds.is_empty(), "Enter on the default cancels");
     assert!(!ui.fw_sheet_open());
+    key(&mut ui, &mut n, 13, T);
+    ball(&mut ui, &mut n, 0, -1, T);
+    key(&mut ui, &mut n, 13, T);
+    assert_eq!(n.update_cmds, [UpdateCmd::InstallAnyway]);
+}
+
+#[test]
+fn an_image_with_the_running_version_is_called_the_same_not_older() {
+    let mut n = node_with(UpdateState::Checked {
+        version: heapless::String::try_from("v1.19.0.1-rc.10").expect("fits"),
+        trust: Trust::Signed,
+        cmp: VersionCmp::Same,
+        size: None,
+    });
+    let mut ui = update_page(&mut n);
+    assert!(rows_of(&ui).iter().any(|r| matches!(
+        r,
+        Row::Text { text, .. } if text == "v1.19.0.1-rc.10 is the same version as running"
+    )));
+    assert_eq!(focus_label(&ui), "Install anyway...");
+    let rows = rows_of(&ui);
+    let anyway = rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                Row::Action {
+                    act: Act::InstallAnyway,
+                    ..
+                }
+            )
+        })
+        .expect("offered");
+    let out = update::State::new().activate(&rows, anyway, ui.fw_view().expect("view"));
+    assert!(matches!(out, Out::Ask(AskKind::Same(v)) if v == "v1.19.0.1-rc.10"));
+    key(&mut ui, &mut n, 13, T);
+    assert!(n.update_cmds.is_empty(), "asked first");
+    key(&mut ui, &mut n, 13, T);
+    assert!(n.update_cmds.is_empty(), "Enter on the default cancels");
     key(&mut ui, &mut n, 13, T);
     ball(&mut ui, &mut n, 0, -1, T);
     key(&mut ui, &mut n, 13, T);

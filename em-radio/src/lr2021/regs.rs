@@ -2,6 +2,9 @@
 //! rev 2.1; encodings as Semtech's lr20xx_driver v2.0.2 sends them).
 
 // System (§6).
+/// Sent as a command it clears the cause of the last reset, which a bare status read does not
+/// (`lr20xx_system_clear_reset_status_info`).
+pub const GET_STATUS: u16 = 0x0100;
 pub const GET_VERSION: u16 = 0x0101;
 pub const WRITE_REGMEM32: u16 = 0x0104;
 pub const READ_REGMEM32: u16 = 0x0106;
@@ -91,7 +94,13 @@ pub const CMD_STATUS_DATA: u8 = 3;
 
 // Chip modes (stat2 bits 2:0).
 pub const CHIP_MODE_STBY_RC: u8 = 1;
+pub const CHIP_MODE_RX: u8 = 4;
 pub const CHIP_MODE_TX: u8 = 5;
+
+// Causes of the last reset (stat2 bits 7:4, `lr20xx_system_reset_status_t`). The others are 0,
+// cleared, and the wake-ups from sleep: 5 by NSS, 6 by the RTC.
+pub const RESET_POWER: u8 = 1;
+pub const RESET_PIN: u8 = 2;
 
 // IRQ bits (§6.6).
 pub const IRQ_PREAMBLE_DETECTED: u32 = 1 << 5;

@@ -17,8 +17,8 @@ use core::marker::PhantomData;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use meshcore::acl::{
-    ACL_MARKS_FILE_MAX, ACL_RECORD_SIZE, ACL_SHARED_FILE_MAX, ACL_TS_FILE_MAX, ClientAcl,
-    ClientInfo, MAX_CLIENTS,
+    ACL_MARKS_FILE_MAX, ACL_RECORD_SIZE, ACL_SHARED_FILE_MAX, ACL_SHARED_RECORD_SIZE,
+    ACL_TS_FILE_MAX, ClientAcl, ClientInfo, FORGOTTEN_MARKS, MAX_CLIENTS,
 };
 
 use meshcore::config::{ConfigError, SliceWriter};
@@ -209,7 +209,11 @@ pub const ACL_FILE_MAX: usize = MAX_CLIENTS * ACL_RECORD_SIZE;
 const _: () = assert!(
     ACL_FILE_MAX >= ACL_TS_FILE_MAX
         && ACL_FILE_MAX >= ACL_MARKS_FILE_MAX
-        && ACL_FILE_MAX >= ACL_SHARED_FILE_MAX
+        // Twice, and an ACL record: a save merges the new shared marks file with the one on
+        // flash, and looks up its clients in the ACL.
+        && ACL_FILE_MAX >= 2 * ACL_SHARED_FILE_MAX + ACL_RECORD_SIZE
+        // `clients_in_acl` has a bit for each record of the shared marks file.
+        && FORGOTTEN_MARKS <= u64::BITS as usize
 );
 /// Size of the largest `regions2` file that is read.
 pub const REGIONS_FILE_MAX: usize = REGIONS_HEADER_SIZE + MAX_REGION_ENTRIES * REGION_RECORD_SIZE;
@@ -700,6 +704,108 @@ async fn file_equals<S: Storage>(s: &mut S, path: &str, want: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// Magic of the shared marks file.
+const SHARED_MAGIC: [u8; 4] = *b"EMS1";
+/// Size of its checksum.
+const SHARED_SUM: usize = 4;
+/// One of its records.
+type SharedRecord = [u8; ACL_SHARED_RECORD_SIZE];
+
+/// The checksum of the shared marks file (FNV-1a).
+fn shared_sum(data: &[u8]) -> [u8; SHARED_SUM] {
+    let sum = data.iter().fold(0x811C_9DC5_u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    sum.to_le_bytes()
+}
+
+/// Which records of the shared marks file `new` are of a client in the ACL on flash: bit `i` for
+/// record `i`. Reads the ACL in parts through `buf`.
+async fn clients_in_acl<S: Storage>(s: &mut S, new: &[u8], buf: &mut [u8]) -> u64 {
+    let whole = buf.len() - buf.len() % ACL_RECORD_SIZE;
+    let new = new[SHARED_MAGIC.len()..].as_chunks::<ACL_SHARED_RECORD_SIZE>();
+    let (mut found, mut off) = (0, 0);
+    while let Ok(n @ 1..) = read_at(s, paths::ACL, off, &mut buf[..whole]).await {
+        for client in buf[..n].as_chunks::<ACL_RECORD_SIZE>().0 {
+            for (i, rec) in new.0.iter().enumerate() {
+                found |= u64::from(rec[..PUB_KEY_SIZE] == client[..PUB_KEY_SIZE]) << i;
+            }
+        }
+        off += n as u32; // at most `ACL_FILE_MAX`
+    }
+    found
+}
+
+/// Adds to the shared marks file in `new[..len]` ([`ClientAcl::save_shared_marks`]; no file if
+/// `len` is 0) the records of the file `old` that hold a mark it lacks, and returns the new
+/// length. A key can then be there twice: loading takes the larger of each mark. `None` if `old`
+/// lacks no mark of `new`, so there is nothing to write. An `old` that a boot would ignore
+/// (missing, cut short or damaged) holds none.
+///
+/// Should that be more than [`FORGOTTEN_MARKS`] records, those of `new` that are not on flash yet
+/// (not in `old`, nor in the ACL there: `in_acl`, see [`clients_in_acl`]) are left out first, the
+/// oldest before the others, then those of `old`.
+fn merge_shared_marks(new: &mut [u8], len: usize, old: &[u8], in_acl: u64) -> Option<usize> {
+    const START: usize = SHARED_MAGIC.len();
+    // Whether one of `by` has the key of `rec` and no mark below its marks.
+    let covered = |rec: &SharedRecord, by: &[SharedRecord]| {
+        let (key, marks) = rec.split_at(PUB_KEY_SIZE);
+        by.iter().any(|b| {
+            let mut pairs = marks
+                .as_chunks()
+                .0
+                .iter()
+                .zip(b[PUB_KEY_SIZE..].as_chunks().0);
+            b.starts_with(key)
+                && pairs.all(|(m, b)| u32::from_le_bytes(*m) <= u32::from_le_bytes(*b))
+        })
+    };
+
+    let mut end = len.checked_sub(SHARED_SUM)?;
+    let old: &[SharedRecord] = match old.split_last_chunk::<SHARED_SUM>() {
+        Some((body, sum)) if body.starts_with(&SHARED_MAGIC) && *sum == shared_sum(body) => {
+            match body[START..].as_chunks() {
+                (records, []) => records,
+                _ => &[],
+            }
+        }
+        _ => &[],
+    };
+    let records = new[START..end].as_chunks().0;
+    let count = records.len();
+    let added = old.iter().filter(|r| !covered(r, records)).count();
+    let mut over = (count + added).saturating_sub(FORGOTTEN_MARKS);
+    for i in (0..count).rev() {
+        let at = START + i * ACL_SHARED_RECORD_SIZE;
+        let key = &new[at..at + PUB_KEY_SIZE];
+        let on_flash = in_acl & (1 << i) != 0 || old.iter().any(|r| r.starts_with(key));
+        if over > 0 && !on_flash {
+            new.copy_within(at + ACL_SHARED_RECORD_SIZE..end, at);
+            end -= ACL_SHARED_RECORD_SIZE;
+            over -= 1;
+        }
+    }
+    if new[START..end]
+        .as_chunks()
+        .0
+        .iter()
+        .all(|r| covered(r, old))
+    {
+        return None;
+    }
+    for rec in old {
+        if !covered(rec, new[START..end].as_chunks().0)
+            && let Some(free) = new.get_mut(end..end + rec.len() + SHARED_SUM)
+        {
+            free[..rec.len()].copy_from_slice(rec);
+            end += rec.len();
+        }
+    }
+    let sum = shared_sum(&new[..end]);
+    new[end..end + SHARED_SUM].copy_from_slice(&sum);
+    Some(end + SHARED_SUM)
 }
 
 /// Writes `prefs.json`; a server file takes the options `J` picks.
@@ -1337,16 +1443,28 @@ impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
     }
 
     /// Rewrites the ACL file with the entries that have permissions and pass `filter`, then the
-    /// timestamp sidecar for the same entries. A file that already holds exactly the new content
-    /// is left alone, so a timestamp-only flush does not rewrite the ACL.
+    /// sidecars. A file that already holds exactly the new content is left alone, so a
+    /// timestamp-only flush does not rewrite the ACL.
     ///
-    /// As in ZephCore (`ZephyrFS::open("w")` unlinks first) the old file is removed and the new
-    /// one written in place: a power cut between the two loses the ACL, and one part-way leaves
-    /// a truncated file whose complete records still load.
+    /// The marks of a client that leaves the ACL move to the shared marks file, and back when it
+    /// returns (those of one that only `filter` leaves out are not kept). So that file is written
+    /// first with what it gains, keeping what it has, and last without what it loses: at every
+    /// point in between, a file that loads holds the client's marks (loading takes the larger).
+    /// Should both not fit its [`FORGOTTEN_MARKS`] records, marks that were not on flash wait for
+    /// the last write; if that is not enough, some of what the file had goes at once.
+    ///
+    /// As in ZephCore (`ZephyrFS::open("w")` unlinks first) the old ACL file is removed and the
+    /// new one written in place: a power cut between the two loses the ACL, so the marks of the
+    /// clients in it load for nobody, and one part-way leaves a truncated file whose complete
+    /// records still load. The sidecars are the replay protection, so each is replaced
+    /// atomically: a power cut or an error leaves the old marks or the new ones. That needs a free
+    /// block beside the old file; without one the marks on flash stay as they are
+    /// ([`StoreError::NoSpace`]).
     ///
     /// # Errors
     ///
-    /// The storage error; the old file is then gone or partly written.
+    /// The storage error. A failed ACL write leaves the old file gone or partly written, a failed
+    /// sidecar write leaves the old one; the files after it are not written.
     pub async fn save_acl(
         &mut self,
         acl: &ClientAcl,
@@ -1369,16 +1487,21 @@ impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
     ) -> Result<(), StoreError> {
         let mut filter = filter;
         let mut buf = Zeroizing::new([0u8; ACL_FILE_MAX]);
-        // The ACL, then the three sidecars, through one buffer, one after another (see
-        // `load_acl_with`); one loop, so the code that writes a file is there once.
-        for path in [
+        // The ACL, then the sidecars, with the shared marks before and after them, through one
+        // buffer, one after another (see `load_acl_with`); one loop, so the code that writes a
+        // file is there once.
+        for (step, path) in [
+            paths::ACL_SHARED,
             paths::ACL,
             paths::ACL_TS,
             paths::ACL_MARKS,
             paths::ACL_SHARED,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             buf.fill(0);
-            let len = match path {
+            let mut len = match path {
                 paths::ACL => acl.save(&mut buf[..], &mut filter),
                 paths::ACL_TS => acl.save_timestamps(&mut buf[..ACL_TS_FILE_MAX], &mut filter),
                 paths::ACL_MARKS => {
@@ -1387,6 +1510,21 @@ impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
                 _ => acl.save_shared_marks(&mut buf[..ACL_SHARED_FILE_MAX]),
             }
             .map_err(|_| StoreError::NoSpace)?;
+            if step == 0 {
+                let (new, rest) = buf.split_at_mut(ACL_SHARED_FILE_MAX);
+                let (old, rest) = rest.split_at_mut(ACL_SHARED_FILE_MAX);
+                // As at a boot, a file that cannot be read holds no marks.
+                let n = read_file(&mut self.storage, path, old).await.unwrap_or(0);
+                let in_acl = if len + n > ACL_SHARED_FILE_MAX {
+                    clients_in_acl(&mut self.storage, &new[..len], rest).await
+                } else {
+                    0 // both fit
+                };
+                let Some(merged) = merge_shared_marks(new, len, &old[..n], in_acl) else {
+                    continue; // it gains nothing
+                };
+                len = merged;
+            }
             if path == paths::ACL_SHARED && len == 0 {
                 // The shared logins' marks: a file only while there are some.
                 match self.storage.remove(path).await {
@@ -1394,7 +1532,13 @@ impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
                     Err(e) => return Err(e),
                 }
             } else if !file_equals(&mut self.storage, path, &buf[..len]).await {
-                self.replace_unlinked(path, &buf[..len]).await?;
+                if path == paths::ACL {
+                    self.replace_unlinked(path, &buf[..len]).await?;
+                } else {
+                    self.storage
+                        .write_atomic(path, &mut SliceSource::new(&buf[..len]))
+                        .await?;
+                }
             }
         }
         Ok(())
@@ -1475,6 +1619,8 @@ impl<S: Storage, J: ServerJsonOpts> ServerStore<S, J> {
 #[cfg(test)]
 mod tests {
     use std::vec::Vec;
+
+    use meshcore::identity::Identity;
 
     use super::*;
     use crate::prefs::golden::{self, build, companion_text, hex, sample, server_text};
@@ -2200,6 +2346,509 @@ mod tests {
         assert_eq!(
             block_on(s.load_acl_with(&mut ClientAcl::new(), &me, &mut t)),
             Ok((1, None))
+        );
+    }
+
+    /// An admin, and a read-only shared login, with every mark at `ts` or above.
+    fn acl_with_marks(ts: u32) -> ClientAcl {
+        let mut acl = ClientAcl::new();
+        let c = acl.put_client(id(2).identity(), 3).unwrap();
+        c.permissions = 3;
+        c.last_timestamp = ts;
+        c.last_req_timestamp = ts + 1;
+        acl.put_shared_client(id(3).identity(), 1)
+            .unwrap()
+            .last_timestamp = ts;
+        acl
+    }
+
+    /// The login, request and shared-login marks a boot reads.
+    fn marks_on_flash(s: &mut ServerStore<Ram>) -> [u32; 3] {
+        let mut back = ClientAcl::new();
+        assert_eq!(block_on(s.load_acl(&mut back, &id(1))), Ok(1), "the ACL");
+        let c = back.get_by_idx(0).unwrap();
+        [
+            c.last_timestamp,
+            c.last_req_timestamp,
+            back.forgotten_timestamp(&id(3).identity().pub_key),
+        ]
+    }
+
+    /// The bytes of the three marks files, in the order a flush writes them.
+    fn marks_files(s: &mut ServerStore<Ram>) -> [Vec<u8>; 3] {
+        [paths::ACL_SHARED, paths::ACL_TS, paths::ACL_MARKS]
+            .map(|p| s.storage().get(p).expect(p).to_vec())
+    }
+
+    /// A power cut before any storage operation of a marks flush leaves each file whole, old or
+    /// new, and no mark lower than it was: a recorded login must not be accepted again.
+    #[test]
+    fn a_power_cut_in_a_marks_flush_keeps_the_marks() {
+        let mut s = server();
+        block_on(s.save_acl(&acl_with_marks(200), |_| true)).unwrap();
+        let new = marks_files(&mut s);
+        for cut in 0..=3 {
+            let mut s = server();
+            block_on(s.save_acl(&acl_with_marks(100), |_| true)).unwrap();
+            assert_eq!(marks_on_flash(&mut s), [100, 101, 100]);
+            let old = marks_files(&mut s);
+            let at = s.storage().ops + cut;
+            s.storage().cut_at_op = Some(at);
+            let done = block_on(s.save_acl(&acl_with_marks(200), |_| true));
+            s.storage().cut_at_op = None;
+            // One operation per file: a replaced file is never missing in between.
+            assert_eq!(done.is_ok(), cut == 3, "cut before op {cut}: {done:?}");
+            for (i, got) in marks_files(&mut s).iter().enumerate() {
+                let want = if i < cut as usize { &new[i] } else { &old[i] };
+                assert!(got == want, "cut before op {cut}: file {i}");
+            }
+            let got = marks_on_flash(&mut s);
+            assert!(
+                got.iter().zip([100, 101, 100]).all(|(&g, o)| g >= o),
+                "cut before op {cut}: {got:?}"
+            );
+        }
+    }
+
+    /// A marks file that cannot be written (a device error, or no room for a second copy) keeps
+    /// its old content.
+    #[test]
+    fn a_failed_marks_save_leaves_the_old_file() {
+        for path in [paths::ACL_TS, paths::ACL_MARKS, paths::ACL_SHARED] {
+            let mut s = server();
+            block_on(s.save_acl(&acl_with_marks(100), |_| true)).unwrap();
+            let old = s.storage().get(path).unwrap().to_vec();
+            s.storage().fail_path = Some(path);
+            assert_eq!(
+                block_on(s.save_acl(&acl_with_marks(200), |_| true)),
+                Err(StoreError::Io),
+                "{path}"
+            );
+            assert_eq!(s.storage().get(path), Some(&old[..]), "{path}");
+        }
+
+        let mut s = server();
+        block_on(s.save_acl(&acl_with_marks(100), |_| true)).unwrap();
+        let old = marks_files(&mut s);
+        // The ACL and `acl_mk` take a block each, the two other files are small enough to take
+        // none: two blocks are a full volume.
+        s.storage().volume_blocks = Some(2);
+        assert_eq!(
+            block_on(s.save_acl(&acl_with_marks(200), |_| true)),
+            Err(StoreError::NoSpace)
+        );
+        assert_eq!(marks_files(&mut s)[2], old[2], "acl_mk");
+        // One free block is enough.
+        s.storage().volume_blocks = Some(3);
+        block_on(s.save_acl(&acl_with_marks(200), |_| true)).unwrap();
+        assert_eq!(marks_on_flash(&mut s), [200, 201, 200]);
+    }
+
+    const ACL_FILES: [&str; 4] = [
+        paths::ACL,
+        paths::ACL_TS,
+        paths::ACL_MARKS,
+        paths::ACL_SHARED,
+    ];
+
+    /// The ACL and its marks files, as they are on flash.
+    type AclFiles = [Option<Vec<u8>>; 4];
+
+    fn acl_files(s: &mut ServerStore<Ram>) -> AclFiles {
+        ACL_FILES.map(|p| s.storage().get(p).map(<[u8]>::to_vec))
+    }
+
+    /// A node with `files` on its flash.
+    fn node_with(files: &AclFiles) -> ServerStore<Ram> {
+        let mut s = server();
+        for (path, data) in ACL_FILES.iter().zip(files) {
+            if let Some(d) = data {
+                s.storage().put(path, d).unwrap();
+            }
+        }
+        s
+    }
+
+    fn set_marks(c: &mut ClientInfo, m: [u32; 3]) {
+        [
+            c.last_timestamp,
+            c.last_req_timestamp,
+            c.last_blank_timestamp,
+        ] = m;
+    }
+
+    /// The login, request and blank re-login marks a boot gives the clients `CLIENTS`: those of
+    /// the entry, or those a new entry for the key starts from.
+    fn marks_after_boot(s: &mut ServerStore<Ram>) -> [[u32; 3]; 4] {
+        let mut back = ClientAcl::new();
+        block_on(s.load_acl(&mut back, &id(1))).unwrap();
+        CLIENTS.map(|n| {
+            let mut acl = back.clone();
+            let c = acl.put_client(id(n).identity(), 2).expect("room for it");
+            [
+                c.last_timestamp,
+                c.last_req_timestamp,
+                c.last_blank_timestamp,
+            ]
+        })
+    }
+
+    /// The client that moves.
+    const MOVER: u8 = 2;
+    /// An admin that stays.
+    const ADMIN: u8 = 3;
+    /// A shared read-only login that stays.
+    const READER: u8 = 4;
+    /// Another client, not in the list.
+    const OTHER: u8 = 5;
+    const CLIENTS: [u8; 4] = [MOVER, ADMIN, READER, OTHER];
+
+    /// The marks of a read-only login that ended, for the client `n`.
+    fn forgotten_login(acl: &mut ClientAcl, n: u8, marks: [u32; 3]) {
+        set_marks(acl.put_shared_client(id(n).identity(), 1).unwrap(), marks);
+        acl.remove_shared(1);
+    }
+
+    /// The client `n` as a saved entry with `role`.
+    fn saved(acl: &mut ClientAcl, n: u8, role: u8, marks: [u32; 3]) {
+        set_marks(acl.put_client(id(n).identity(), role).unwrap(), marks);
+    }
+
+    /// An access list with `ADMIN` and `READER`, and what `setup` adds before them.
+    fn acl_before(setup: fn(&mut ClientAcl)) -> ClientAcl {
+        let mut acl = ClientAcl::new();
+        setup(&mut acl);
+        saved(&mut acl, ADMIN, 3, [300, 330, 320]);
+        let reader = acl.put_shared_client(id(READER).identity(), 1).unwrap();
+        set_marks(reader, [400, 430, 420]);
+        for c in 0..acl.len() {
+            let c = acl.get_by_idx_mut(c).unwrap();
+            // The first to be evicted, once the unsaved entries are gone.
+            c.last_activity = u32::from(c.id != *id(MOVER).identity());
+        }
+        acl
+    }
+
+    /// Fills the list, so that the next client evicts `MOVER`.
+    fn fill(acl: &mut ClientAcl) {
+        assert_eq!(acl.remove_shared(1), 1, "the reader's marks stay");
+        let mut n = 10;
+        while acl.len() < MAX_CLIENTS {
+            let c = acl.put_client(id(n).identity(), 2).unwrap();
+            c.last_activity = 1;
+            n += 1;
+        }
+    }
+
+    /// The marks of `n` read-only logins that ended, of clients nobody asks for (others for
+    /// another `n`).
+    fn forgotten_logins(acl: &mut ClientAcl, n: usize) {
+        for i in 0..n {
+            let mut key = [0xF0; 32];
+            key[..2].copy_from_slice(&[n as u8, i as u8]);
+            let c = acl.put_shared_client(&Identity::new(key), 1).unwrap();
+            set_marks(c, [10; 3]);
+            acl.remove_shared(1);
+        }
+    }
+
+    /// Whatever stops a save half-way while a client's marks move from one file to another, no
+    /// mark is lower at the next boot than it was, and the next save completes the move.
+    #[test]
+    fn marks_survive_every_step_of_a_move_between_the_files() {
+        type Step = fn(&mut ClientAcl);
+        const MARKS: [u32; 3] = [100, 130, 120];
+        // `(what happens, before, the move, storage operations its save needs)`
+        let moves: [(&str, Step, Step, u32); 11] = [
+            (
+                "an admin is removed",
+                |a| saved(a, MOVER, 3, MARKS),
+                |a| assert!(a.apply_permissions(&id(1), &id(MOVER).identity().pub_key, 0)),
+                5,
+            ),
+            (
+                "an admin with older marks in acl_sh is removed",
+                |a| {
+                    forgotten_login(a, MOVER, [50, 140, 60]);
+                    // A guest entry leaves them there, and so does the admin it becomes.
+                    let c = a.put_shared_client(id(MOVER).identity(), 0).unwrap();
+                    (c.permissions, c.shared_login) = (3, false);
+                    set_marks(c, [100, 140, 120]);
+                },
+                |a| assert!(a.apply_permissions(&id(1), &id(MOVER).identity().pub_key, 0)),
+                5,
+            ),
+            (
+                "a member is evicted",
+                |a| saved(a, MOVER, 2, MARKS),
+                |a| {
+                    fill(a);
+                    saved(a, OTHER, 2, [500, 530, 520]);
+                },
+                5,
+            ),
+            (
+                "a member is evicted by a client with marks in acl_sh",
+                |a| {
+                    saved(a, MOVER, 2, MARKS);
+                    forgotten_login(a, OTHER, [500, 530, 520]);
+                },
+                |a| {
+                    fill(a);
+                    a.put_client(id(OTHER).identity(), 2).unwrap();
+                },
+                6,
+            ),
+            (
+                "a removed client logs in as an admin",
+                |a| forgotten_login(a, MOVER, MARKS),
+                |a| assert!(a.put_client(id(MOVER).identity(), 3).is_some()),
+                5,
+            ),
+            (
+                "a read-only login becomes an admin",
+                |a| set_marks(a.put_shared_client(id(MOVER).identity(), 1).unwrap(), MARKS),
+                |a| assert!(a.apply_permissions(&id(1), &id(MOVER).identity().pub_key, 3)),
+                5,
+            ),
+            (
+                "a read-only login in acl_sh twice becomes an admin, and an admin is removed",
+                |a| {
+                    forgotten_login(a, MOVER, [50; 3]);
+                    // A guest entry leaves them there, and so does the read-only one it becomes.
+                    let c = a.put_shared_client(id(MOVER).identity(), 0).unwrap();
+                    c.permissions = 1;
+                    set_marks(c, MARKS);
+                },
+                |a| {
+                    assert!(a.apply_permissions(&id(1), &id(MOVER).identity().pub_key, 3));
+                    assert!(a.apply_permissions(&id(1), &id(ADMIN).identity().pub_key, 0));
+                },
+                6,
+            ),
+            (
+                "a guest with marks in acl_sh becomes an admin",
+                |a| {
+                    forgotten_login(a, MOVER, MARKS);
+                    a.put_shared_client(id(MOVER).identity(), 0).unwrap();
+                },
+                |a| {
+                    let c = a.get_client_mut(&id(MOVER).identity().pub_key).unwrap();
+                    (c.permissions, c.shared_login) = (3, false);
+                },
+                4,
+            ),
+            (
+                "a read-only login becomes an admin, and a mark not on flash gets its place",
+                |a| {
+                    // acl_sh has room for the two live logins and 38 of these 40: not the first
+                    // two, and `OTHER` is the last.
+                    forgotten_logins(a, 2);
+                    forgotten_login(a, OTHER, [500, 530, 520]);
+                    forgotten_logins(a, FORGOTTEN_MARKS - 3);
+                    set_marks(a.put_shared_client(id(MOVER).identity(), 1).unwrap(), MARKS);
+                },
+                |a| assert!(a.apply_permissions(&id(1), &id(MOVER).identity().pub_key, 3)),
+                5,
+            ),
+            (
+                "an admin is removed with acl_sh full",
+                |a| {
+                    forgotten_logins(a, FORGOTTEN_MARKS);
+                    saved(a, MOVER, 3, MARKS);
+                },
+                |a| assert!(a.apply_permissions(&id(1), &id(MOVER).identity().pub_key, 0)),
+                5,
+            ),
+            (
+                "an admin is removed and a new read-only login comes with acl_sh full",
+                |a| {
+                    forgotten_logins(a, FORGOTTEN_MARKS);
+                    saved(a, MOVER, 3, MARKS);
+                },
+                |a| {
+                    assert!(a.apply_permissions(&id(1), &id(MOVER).identity().pub_key, 0));
+                    let c = a.put_shared_client(id(OTHER).identity(), 1).unwrap();
+                    set_marks(c, [500, 530, 520]);
+                },
+                6,
+            ),
+        ];
+        for (what, setup, go, want_ops) in moves {
+            let mut acl = acl_before(setup);
+            let mut s = server();
+            block_on(s.save_acl(&acl, |_| true)).unwrap();
+            let (old, before) = (acl_files(&mut s), marks_after_boot(&mut s));
+            assert!(before[0].iter().all(|&m| m >= 100), "{what}: {before:?}");
+            go(&mut acl);
+            let mut s = node_with(&old);
+            block_on(s.save_acl(&acl, |_| true)).unwrap();
+            let (ops, new) = (s.storage().ops, acl_files(&mut s));
+            assert_ne!(old, new, "{what}");
+
+            // What stops the save: `(kind, operation)`, or the bytes of the ACL written.
+            let steps = ["cut", "fail", "late"].map(|kind| (0..ops).map(move |op| (kind, op)));
+            let part = [0, 100, 136].map(|n| ("part", n));
+            for (kind, at) in steps.into_iter().flatten().chain(part) {
+                let mut s = node_with(&old);
+                let r = s.storage();
+                match kind {
+                    "cut" => r.cut_at_op = Some(at),
+                    "fail" => r.fail_at_op = Some(at),
+                    "late" => r.late_error_at_op = Some(at),
+                    _ => r.fail_in_place_after = Some(at as usize),
+                }
+                let done = block_on(s.save_acl(&acl, |_| true));
+                assert!(done.is_err() || kind == "late", "{what}: {kind} {at}");
+                let r = s.storage();
+                (r.cut_at_op, r.fail_at_op, r.late_error_at_op) = (None, None, None);
+                let now = acl_files(&mut s);
+                // The ACL is replaced in place, as in ZephCore: while it is gone or cut short, so
+                // are the clients that stay in it, and their marks load for nobody.
+                let whole = now[0] == old[0] || now[0] == new[0];
+                let got = marks_after_boot(&mut s);
+                for ((n, got), before) in CLIENTS.iter().zip(got).zip(before) {
+                    assert!(
+                        (*n == ADMIN && !whole) || got.iter().zip(before).all(|(&g, b)| g >= b),
+                        "{what}: {kind} {at}: client {n}: {before:?} -> {got:?}"
+                    );
+                }
+                block_on(s.save_acl(&acl, |_| true)).unwrap();
+                assert_eq!(acl_files(&mut s), new, "{what}: {kind} {at}: the next save");
+            }
+            assert_eq!(ops, want_ops, "{what}: no write too many");
+        }
+    }
+
+    /// Marks lowered on purpose with a removal do not come back from the file on flash, not
+    /// even when another client's marks move in the same save, or when a write fails first.
+    #[test]
+    fn marks_lowered_with_a_removal_stay_lowered() {
+        let key = id(MOVER).identity().pub_key;
+        for most in [0, 50] {
+            let mut acl = acl_before(|a| {
+                forgotten_login(a, MOVER, [80, 90, 85]);
+                let c = a.put_shared_client(id(MOVER).identity(), 0).unwrap();
+                (c.permissions, c.shared_login) = (3, false);
+                set_marks(c, [100, 130, 120]);
+            });
+            let mut s = server();
+            block_on(s.save_acl(&acl, |_| true)).unwrap();
+            let old = acl_files(&mut s);
+            assert_eq!(marks_after_boot(&mut s)[0], [100, 130, 120]);
+            // The entry goes, comes back with what the list kept, and goes with the lower marks.
+            assert!(acl.apply_permissions(&id(1), &key, 0));
+            saved(&mut acl, MOVER, 3, [most; 3]);
+            assert!(acl.apply_permissions(&id(1), &key, 0));
+            // Another client's marks move to the same file.
+            assert!(acl.apply_permissions(&id(1), &id(ADMIN).identity().pub_key, 0));
+            for fail in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)] {
+                let mut s = node_with(&old);
+                s.storage().fail_at_op = fail;
+                let first = block_on(s.save_acl(&acl, |_| true));
+                assert_eq!(first.is_ok(), fail.is_none(), "{fail:?}");
+                if first.is_err() {
+                    block_on(s.save_acl(&acl, |_| true)).unwrap();
+                }
+                let got = marks_after_boot(&mut s);
+                assert_eq!(got[..2], [[most; 3], [300, 330, 320]], "{fail:?}");
+                let file = s.storage().get(paths::ACL_SHARED).unwrap();
+                assert_eq!(file.windows(32).any(|w| *w == key), most != 0, "{fail:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn merging_shared_marks_ignores_a_damaged_file_and_stops_when_full() {
+        // The file of the read-only logins `keys`, which ended with their marks at `ts`.
+        let file = |keys: core::ops::Range<u8>, ts: u32| {
+            let mut acl: ClientAcl = ClientAcl::new();
+            for n in keys {
+                forgotten_login(&mut acl, n, [ts; 3]);
+            }
+            let mut buf = std::vec![0u8; ACL_SHARED_FILE_MAX];
+            let len = acl.save_shared_marks(&mut buf).unwrap();
+            (buf, len)
+        };
+        let load = |data: &[u8]| {
+            let mut acl: ClientAcl = ClientAcl::new();
+            let n = acl.load_shared_marks(data);
+            (n, acl)
+        };
+        let ts = |acl: &ClientAcl, n: u8| acl.forgotten_timestamp(&id(n).identity().pub_key);
+
+        // Keys 2 and 3 are in both, once with the newer marks here and once there.
+        let (old, old_len) = file(2..5, 100);
+        for (new_ts, want) in [(200, 200), (50, 100)] {
+            let (mut new, len) = file(1..4, new_ts);
+            let len = merge_shared_marks(&mut new, len, &old[..old_len], 0).expect("a new key");
+            let (_, acl) = load(&new[..len]);
+            assert_eq!([1, 2, 3, 4].map(|n| ts(&acl, n)), [new_ts, want, want, 100]);
+        }
+
+        // What a boot ignores adds nothing.
+        let mut flipped = old[..old_len].to_vec();
+        flipped[10] ^= 1;
+        let mut magic = old[..old_len].to_vec();
+        magic[3] = b'2';
+        for bad in [
+            &[][..],
+            &old[..3],
+            &old[..old_len - 1],
+            &old[..old_len - ACL_SHARED_RECORD_SIZE],
+            &flipped,
+            &magic,
+        ] {
+            let (mut new, len) = file(1..4, 50);
+            let was = new.clone();
+            assert_eq!(merge_shared_marks(&mut new, len, bad, 0), Some(len));
+            assert_eq!(new, was);
+        }
+
+        // Nothing to write: no marks, the same ones, fewer or lower ones. A larger one is.
+        assert_eq!(merge_shared_marks(&mut [0; 8], 0, &old[..old_len], 0), None);
+        for (keys, new_ts, gains) in [
+            (2..5, 100, false),
+            (3..4, 100, false),
+            (2..5, 99, false),
+            (3..4, 101, true),
+        ] {
+            let (mut new, len) = file(keys, new_ts);
+            let merged = merge_shared_marks(&mut new, len, &old[..old_len], 0);
+            assert_eq!(merged, gains.then_some(old_len), "{new_ts}");
+        }
+
+        // A full file takes no more records, if all of its own are on flash.
+        let max = FORGOTTEN_MARKS as u8;
+        let (full, len) = file(1..max + 1, 50);
+        assert_eq!(len, ACL_SHARED_FILE_MAX);
+        let (old, old_len) = file(max + 1..max + 2, 100);
+        let mut new = full.clone();
+        let merged = merge_shared_marks(&mut new, len, &old[..old_len], u64::MAX);
+        assert_eq!(merged, Some(len));
+        let (n, acl) = load(&new);
+        assert_eq!(n, FORGOTTEN_MARKS);
+        assert_eq!([1, max, max + 1].map(|n| ts(&acl, n)), [50, 50, 0]);
+
+        // Else the oldest that is not makes room, and no other. Key 1 is the oldest, in the last
+        // record.
+        let last = 1 << (FORGOTTEN_MARKS - 1);
+        for (in_acl, gone) in [(0, 1), (last, 2), (last | last >> 1, 3)] {
+            let mut new = full.clone();
+            let merged = merge_shared_marks(&mut new, len, &old[..old_len], in_acl);
+            assert_eq!(merged, Some(len));
+            let (n, acl) = load(&new);
+            assert_eq!(n, FORGOTTEN_MARKS);
+            assert_eq!(ts(&acl, max + 1), 100);
+            for key in 1..=max {
+                assert_eq!(ts(&acl, key) == 0, key == gone, "{in_acl:x}: {key}");
+            }
+        }
+        // Nothing is left to write when only marks that are not on flash were new.
+        let (old, old_len) = file(2..max + 2, 50);
+        assert_eq!(
+            merge_shared_marks(&mut full.clone(), len, &old[..old_len], 0),
+            None
         );
     }
 

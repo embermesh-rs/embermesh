@@ -24,6 +24,7 @@ pub const SET_DIO2_AS_RF_SWITCH_CTRL: u8 = 0x9D;
 pub const SET_DIO3_AS_TCXO_CTRL: u8 = 0x97;
 pub const SET_RF_FREQUENCY: u8 = 0x86;
 pub const SET_PACKET_TYPE: u8 = 0x8A;
+pub const GET_PACKET_TYPE: u8 = 0x11;
 pub const SET_TX_PARAMS: u8 = 0x8E;
 pub const SET_MODULATION_PARAMS: u8 = 0x8B;
 pub const SET_PACKET_PARAMS: u8 = 0x8C;
@@ -41,6 +42,8 @@ pub const STANDBY_RC: u8 = 0x00;
 /// Standby with the 32 MHz oscillator running, and with it a TCXO supplied by DIO3.
 pub const STANDBY_XOSC: u8 = 0x01;
 pub const PACKET_TYPE_LORA: u8 = 0x01;
+/// The packet type after a reset.
+pub const PACKET_TYPE_GFSK: u8 = 0x00;
 pub const REGULATOR_LDO: u8 = 0x00;
 pub const REGULATOR_DCDC: u8 = 0x01;
 pub const CALIBRATE_ALL: u8 = 0x7F;
@@ -63,6 +66,8 @@ pub const PA_LUT: u8 = 0x01;
 
 /// GetStatus chip-mode field (bits 6:4) values.
 pub const MODE_STBY_RC: u8 = 2;
+/// STDBY_XOSC.
+pub const MODE_STBY_XOSC: u8 = 3;
 /// FS: the mode `SetRxTxFallbackMode(FALLBACK_FS)` leaves a duty-cycled chip in after a packet.
 pub const MODE_FS: u8 = 4;
 pub const MODE_RX: u8 = 5;

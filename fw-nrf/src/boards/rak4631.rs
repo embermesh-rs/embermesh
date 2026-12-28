@@ -111,8 +111,15 @@ pub static SPEC: BoardSpec = BoardSpec {
     // reset-gpios = <&gpio1 6 GPIO_ACTIVE_LOW>.
     lora_nreset: (1, 6),
     // ZephCore's `poweroff-gpios`: the SX1262 power enable (P1.05) and 3V3_S (P1.02) go low last,
-    // or the GPIO latch keeps them on through System OFF.
-    off_pins: &[(1, 5, Level::Low), (1, 2, Level::Low)],
+    // or the GPIO latch keeps them on through System OFF. The LEDs (green P1.03, blue P1.04) go
+    // off too (active high: the LED task cannot run once the executor halts, so a lit LED would
+    // stay lit).
+    off_pins: &[
+        (1, 5, Level::Low),
+        (1, 2, Level::Low),
+        (1, 3, Level::Low),
+        (1, 4, Level::Low),
+    ],
     // An SX1262 board.
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,
