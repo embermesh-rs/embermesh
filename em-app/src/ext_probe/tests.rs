@@ -52,6 +52,11 @@ fn start(store: &mut Box<Store>, unclean: u8) -> Option<Node> {
 }
 
 fn start_as(store: &mut Box<Store>, how: Start) -> Option<Node> {
+    try_start(store, how).ok()
+}
+
+/// As [`start_as`], with the message of the panic if the start failed.
+fn try_start(store: &mut Box<Store>, how: Start) -> Result<Node, &'static str> {
     let mut d = Box::new(Driver::new(Rep::with_extension(
         QueueRadio::new(),
         ExtProbe::blank(),
@@ -59,7 +64,7 @@ fn start_as(store: &mut Box<Store>, how: Start) -> Option<Node> {
     catch_unwind(AssertUnwindSafe(|| {
         block_on(crate::early_boot(&mut d, &mut **store, how));
     }))
-    .ok()?;
+    .map_err(|p| *p.downcast_ref::<&str>().expect("a literal panic message"))?;
     let mut rig = Rig::new();
     rig.rtc = ManualRtc(1_800_000_000);
     rig.board.battery_mv = Some(3900);
@@ -79,7 +84,7 @@ fn start_as(store: &mut Box<Store>, how: Start) -> Option<Node> {
         &mut Crypto(XorShiftRng(7)),
     ))
     .unwrap();
-    Some(Node {
+    Ok(Node {
         d,
         rig,
         store: core::mem::replace(store, Box::new(Store::new())),
@@ -389,7 +394,13 @@ fn every_start_of_an_order_counts_it_down() {
         let mut s = n.halt();
         assert_eq!(guard(&mut s), record(1, 5 | how));
         for unclean in 0..FAULT_CONSOLE_AT {
-            assert!(start(&mut s, unclean).is_none(), "{orders} {unclean}");
+            let failed = try_start(&mut s, Start::after(unclean)).err();
+            let message = if how == HANG {
+                "ext-probe: hang of this start asked for"
+            } else {
+                "ext-probe: crash of this start asked for"
+            };
+            assert_eq!(failed, Some(message), "{orders} {unclean}");
             let left = FAULT_CONSOLE_AT - 1 - unclean;
             let order = if left == 0 { 0 } else { left | how };
             let starts = 2 + u32::from(unclean.min(LEAVE_OUT_AT - 1));

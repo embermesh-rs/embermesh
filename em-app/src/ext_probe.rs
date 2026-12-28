@@ -492,8 +492,14 @@ impl RepeaterExt for ExtProbe {
         if order > 0 {
             match Guard::read(st).await {
                 Some(guard) => {
-                    if let Err(e) = (Guard { order, ..guard }).write(st).await {
-                        ::log::warn!("ext-probe: crashes not stored: {e}");
+                    match (Guard { order, ..guard }).write(st).await {
+                        Ok(()) => {}
+                        // Refused before anything was written.
+                        Err(e @ StoreError::NoSpace) => {
+                            ::log::warn!("ext-probe: crashes not stored: {e}");
+                        }
+                        // The record holds the old bytes or the new ones.
+                        Err(e) => ::log::warn!("ext-probe: crashes may not be stored: {e}"),
                     }
                 }
                 None => ::log::warn!("ext-probe: crashes not stored: guard record not readable"),

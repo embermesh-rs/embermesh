@@ -370,8 +370,9 @@ a bench image: it is never released or signed. Do not flash it to a node in use.
 The first three also work for a remote admin, the others only on the local console.
 
 The order of `crash-boot` and `hang-boot` is kept in the guard record, so it also works on a full
-volume. The node answers before it stores the order. If it cannot store it, the log says why, and the
-node starts normally.
+volume. The node answers before it stores the order. If the write is refused for lack of space, the
+node starts normally. After a flash error the order may still be there, and then the starts fail. The
+log says what happened.
 
 To test the limits on a board, use `probe crash-boot` or `probe hang-boot`: after 3 the node runs with the extension, and
 `probe` shows `failed 3`. After 4 `ext` answers `off until the restart, the node crashed too often`.
