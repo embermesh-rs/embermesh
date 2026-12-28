@@ -17,6 +17,8 @@ name: Test build
 # ESP32-S3 images carry the release PUBLIC key (the variable EM_OTA_PUBKEY), so a tester's node takes
 # signed official updates afterwards and no unsigned ones. Their .ota packages are not handed out.
 on:
+  push:
+    branches: [test/test-build-run]
   workflow_dispatch:
     inputs:
       commit:
@@ -73,7 +75,7 @@ jobs:
         id: commit
         working-directory: embermesh
         env:
-          COMMIT: ${{ inputs.commit }}
+          COMMIT: 5c8db102
         run: |
           set -euo pipefail
           found="$("$RUNNER_TEMP/scripts/test-build-commit.sh" "$COMMIT")"
@@ -82,7 +84,7 @@ jobs:
         id: library
         working-directory: embermesh
         env:
-          REF: ${{ inputs.ember_meshcore_ref }}
+          REF: 2293185a3b9faf339032c3ca34483e9621fa3b74
           SHA: ${{ steps.commit.outputs.sha }}
         run: |
           set -euo pipefail
@@ -106,8 +108,8 @@ jobs:
         id: matrix
         working-directory: embermesh
         env:
-          BOARDS: ${{ inputs.boards }}
-          ROLES: ${{ inputs.roles }}
+          BOARDS: rak4631
+          ROLES: repeater
         run: |
           set -euo pipefail
           cargo --locked xtask list --json > "$RUNNER_TEMP/boards.json"
