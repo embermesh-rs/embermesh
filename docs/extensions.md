@@ -323,6 +323,13 @@ part of it that still reads as good. Call `delete_group` again: it finishes the 
 | The owner's `ext off` | Any number. It takes no block once `/x/` exists |
 
 - The volume has 32 blocks on the nRF52840 and 23 on the nRF54L15. The owner's files are on it too.
+- **On the nRF54L15 an extension usually has no room to save.** A node in use had only 6 to 8 free blocks
+  there, and the first commit of a group needs at least 9: one for the section, two for the index, two for
+  the directory, and the 4 that stay free. It is refused with `NoSpace` then. The nRF52840 on the same test
+  bench had 20 free blocks.
+- `space` gives the free blocks, all blocks, and how many blocks the sections of a first commit may take
+  now (`for_sections`). Ask it before you start on something that needs several commits. The owner's files
+  can take the room at any time, so a commit can still be refused.
 - A section of more than 64 bytes takes at least one whole block, and so does the index of each
   group. A few large sections need less room than many small ones.
 - A commit needs room for a second copy of each section it changes. A commit of more than three

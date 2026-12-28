@@ -502,6 +502,47 @@ fn the_file_reserve_is_just_enough_for_the_first_commit_of_a_group() {
     });
 }
 
+/// `space` says what the next commit may take: that much fits, and not one block more. The numbers for
+/// the nRF54L15 are in `docs/extensions.md`.
+#[test]
+fn space_tells_how_much_a_commit_may_take() {
+    on_big_stack(|| {
+        let store = |s: &mut Lfs, id, blocks: usize, more: usize| {
+            let data = &vec![id; blocks * 4088 + more];
+            block_on(ExtStore::new(s).commit(G, &[Section { id, data }]))
+        };
+        let mut s = open(Dev::new());
+        block_on(ExtStore::new(&mut s).write_guard(b"abcd")).unwrap();
+        let sp = block_on(ExtStore::new(&mut s).space()).unwrap().unwrap();
+        assert_eq!((sp.total, sp.block_size), (23, 4096));
+        assert_eq!((sp.free, sp.reserve), (free(&mut s), RESERVE_BLOCKS));
+        let room = sp.for_sections();
+        assert_eq!(room, sp.free - 8);
+        assert_eq!(sp.blocks_for(room as usize * 4088), room);
+        assert_eq!(
+            store(&mut s, 0, room as usize, 1),
+            Err(CommitError::Unchanged(StoreError::NoSpace))
+        );
+        store(&mut s, 0, room as usize, 0).unwrap();
+
+        // The owner's files take most of the volume: 9 free blocks are the least for a first commit.
+        for (left, fits) in [(9, true), (8, false)] {
+            let mut s = open(Dev::new());
+            block_on(ExtStore::new(&mut s).write_guard(b"abcd")).unwrap();
+            let mut i = 0;
+            while free(&mut s) > left {
+                let mut src = SliceSource::new(&[1; 3000]);
+                block_on(s.write_atomic(&format!("/o{i}"), &mut src)).unwrap();
+                i += 1;
+            }
+            assert_eq!(free(&mut s), left);
+            let sp = block_on(ExtStore::new(&mut s).space()).unwrap().unwrap();
+            assert_eq!(sp.for_sections(), u32::from(fits));
+            assert_eq!(store(&mut s, 0, 0, 100).is_ok(), fits, "{left} free");
+        }
+    });
+}
+
 #[test]
 fn a_degraded_volume_reads_as_unreadable_and_refuses_every_change() {
     on_big_stack(|| {

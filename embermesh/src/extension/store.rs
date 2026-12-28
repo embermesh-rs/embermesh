@@ -20,7 +20,9 @@ use core::fmt;
 use heapless::{String, Vec};
 use zeroize::Zeroize;
 
-use crate::storage::{DEFAULT_BLOCK_SIZE, SliceSource, Storage, StoreError, WriteSource};
+use crate::storage::{
+    DEFAULT_BLOCK_SIZE, FreeBlocks, SliceSource, Storage, StoreError, WriteSource,
+};
 
 /// Groups of sections an extension can have; a group number is below this.
 pub const GROUPS_MAX: u8 = 8;
@@ -437,6 +439,34 @@ fn gone(r: Result<(), StoreError>) -> Result<(), StoreError> {
     }
 }
 
+/// How full the volume of the extension is ([`ExtStore::space`]), in blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    /// Bytes per block.
+    pub block_size: u32,
+    /// All blocks of the volume.
+    pub total: u32,
+    /// Blocks not in use.
+    pub free: u32,
+    /// Blocks a commit must leave free: [`RESERVE_BLOCKS`].
+    pub reserve: u32,
+}
+
+impl Space {
+    /// Blocks that the sections of one commit may take now, also if it is the first one of its
+    /// group. A commit writes the new sections next to the old ones, so to be able to replace a
+    /// state later, leave as much free as it takes.
+    pub const fn for_sections(&self) -> u32 {
+        self.free
+            .saturating_sub(self.reserve + METADATA_BLOCKS + FIRST_INDEX_COPIES as u32)
+    }
+
+    /// Most blocks a section or a plain file of `len` bytes takes. An empty one takes none.
+    pub fn blocks_for(&self, len: usize) -> u32 {
+        blocks_for(len, self.block_size)
+    }
+}
+
 /// An extension's view of the node's storage.
 ///
 /// Errors mean the same everywhere: [`StoreError::NotFound`] was never written,
@@ -462,6 +492,28 @@ impl<'a, S: Storage> ExtStore<'a, S> {
     /// The extension's files on `st`. Reads and writes nothing yet.
     pub fn new(st: &'a mut S) -> Self {
         Self { st, blank: 0 }
+    }
+
+    /// How much space there is, or `None` if the storage has no limit worth checking (a host
+    /// test). The owner's files are on the same volume, so it can shrink at any time. A commit or a
+    /// write that does not fit is refused in any case: this is for asking before starting on
+    /// something that needs more than one.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`].
+    pub async fn space(&mut self) -> Result<Option<Space>, StoreError> {
+        self.in_use()?;
+        let total = self.st.total_blocks(DIR);
+        Ok(match (self.st.free_blocks(DIR).await?, total) {
+            (Some(FreeBlocks { free, block_size }), Some(total)) => Some(Space {
+                block_size,
+                total,
+                free,
+                reserve: RESERVE_BLOCKS,
+            }),
+            _ => None,
+        })
     }
 
     /// Reads the guard record, with up to 3 tries. Never writes.

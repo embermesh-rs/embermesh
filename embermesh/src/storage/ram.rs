@@ -485,6 +485,10 @@ impl<const FILES: usize, const CAP: usize> Storage for RamStorage<FILES, CAP> {
         }))
     }
 
+    fn total_blocks(&self, _path: &str) -> Option<u32> {
+        self.volume_blocks
+    }
+
     async fn format(&mut self) -> Result<(), StoreError> {
         for s in &mut self.slots {
             *s = Slot::EMPTY;

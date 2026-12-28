@@ -664,8 +664,27 @@ fn a_volume_that_is_not_in_use_is_never_taken_for_an_empty_one() {
             assert_eq!(st.write_file("a", b"x").await, io);
             assert_eq!(st.read_file("a", 0, &mut b).await, Err(StoreError::Io));
             assert_eq!(st.remove_file("a").await, io);
+            assert_eq!(st.space().await, Err(StoreError::Io));
         });
         assert_eq!((r.ops, r.formats), (0, 0));
+    }
+}
+
+#[test]
+fn space_is_what_is_left_of_the_volume() {
+    let mut r = ram();
+    assert_eq!(block_on(ExtStore::new(&mut *r).space()), Ok(None));
+    for (total, room) in [(23, 15), (9, 1), (8, 0), (3, 0)] {
+        r.volume_blocks = Some(total);
+        let s = block_on(ExtStore::new(&mut *r).space()).unwrap().unwrap();
+        assert_eq!(
+            (s.block_size, s.total, s.free, s.reserve),
+            (4096, total, total, RESERVE_BLOCKS)
+        );
+        assert_eq!(s.for_sections(), room);
+        for (len, blocks) in [(0, 0), (1, 1), (4088, 1), (4089, 2), (2 * 4088, 2)] {
+            assert_eq!(s.blocks_for(len), blocks, "{len}");
+        }
     }
 }
 
