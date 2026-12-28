@@ -3,7 +3,7 @@
 //! and trackball ([`input`]), the touch panel ([`touch`]), the GPS receiver's UART ([`gps`]), the
 //! microSD card store ([`sd_task`];
 //! [`sd_console`] adds `sd ...` commands to the USB console of the dev and bench builds), and the
-//! bench builds' test picture with its redraw timings ([`bench`]).
+//! bench builds' test picture with its redraw timings (`bench`).
 //!
 //! The board module hands the pins over through [`provide_hw`] when it takes them. The boot calls
 //! [`start_display`] as soon as the shared bus is set up (with the radio's build, before the role
@@ -31,6 +31,8 @@ pub mod app_volume;
 pub mod apps;
 pub mod backlight;
 pub mod battery;
+// The test picture, only in the builds that show it.
+#[cfg(any(feature = "verbose-logs", feature = "ui-stress"))]
 pub mod bench;
 pub mod gps;
 pub mod input;
@@ -52,6 +54,7 @@ pub mod sd_task;
 #[cfg(feature = "lua-apps")]
 pub mod sound;
 pub mod st7789;
+pub mod strips;
 pub mod sysinfo;
 pub mod touch;
 pub mod ui_task;

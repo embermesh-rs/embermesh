@@ -1386,6 +1386,9 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 903;
 /// in the background, which do not count as its work: `lilygo_tdeck_companion` 2,632,736 bytes keyed against
 /// 2,630,928 before (+1,808), built at the same path; 2,632,128 unkeyed. The rest of the last KiB is for the
 /// spread between checkout paths.
+/// Still 2,572 KiB with the second strip buffer of the display (the next strip is prepared while one is
+/// sent): `lilygo_tdeck_companion` 2,633,168 bytes keyed against 2,632,736 before (+432), built at the same
+/// path; 2,632,560 unkeyed.
 const ESP_TDECK_TARGET: u32 = 2572;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
