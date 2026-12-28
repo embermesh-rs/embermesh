@@ -6,6 +6,7 @@
 use core::fmt;
 
 use meshcore::lpp::CayenneLpp;
+use meshcore::rng::Rng;
 
 use crate::cli::{OtaStart, OtaStop};
 use crate::storage::StorageUsage;
@@ -103,6 +104,13 @@ pub trait Board {
     /// and `set fan ...` answer as for any unknown setting. Only with feature `pa-fan`.
     #[cfg(any(test, feature = "pa-fan"))]
     fn fan_status(&mut self) -> Option<FanStatus> {
+        None
+    }
+    /// The generator for an extension's nonces
+    /// ([`ExtEnv::tested_rng`](crate::extension::ExtEnv::tested_rng)); `None` if the platform has
+    /// none. It must never hand out a block of 16 bytes that repeats the one before it: the node
+    /// restarts instead.
+    fn tested_rng(&mut self) -> Option<&mut dyn Rng> {
         None
     }
     /// Companion WiFi: the station has a DHCP lease (`get wifi.status`).

@@ -2,7 +2,7 @@
 //! stack high-water mark from `cortex-m-rt`'s `paint-stack` (the v7-M MPU guard of
 //! the nRF52 has the same role).
 //!
-//! `build.rs` makes the stack a fixed block at the top of RAM (`_stack_end`..`_stack_start`), with
+//! `memory_x.rs` makes the stack a fixed block at the top of RAM (`_stack_end`..`_stack_start`), with
 //! the retained block just below it. `MSPLIM` is set [`GUARD_BYTES`] above `_stack_end`: a push
 //! below it is not performed and raises a stack-overflow UsageFault (STKOF), which escalates to
 //! HardFault (UsageFault is not enabled). `CCR.STKOFHFNMIGN` lets the HardFault handler (and

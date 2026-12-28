@@ -473,12 +473,12 @@ ZephCore keeps its volume and needs no wipe.
 A RAK3401 may arrive running its factory Arduino app. After a 1200-baud touch its bootloader can
 show no UF2 drive. In that case flash over serial DFU instead:
 
-1. Get the DFU package `rak3401_1w_<role>-ota.zip` from the release. If you build the image
-   yourself, `cargo xtask build rak <role>` writes it to `fw-nrf/out/`.
+1. Get the DFU package `rak3401_1w_<role>-<tag>-ota.zip` from the release. If you build the image
+   yourself, `cargo xtask build rak <role>` writes `rak3401_1w_<role>-ota.zip` to `fw-nrf/out/`.
 2. Flash it on the board's serial port:
 
    ```sh
-   adafruit-nrfutil dfu serial --package rak3401_1w_repeater-ota.zip \
+   adafruit-nrfutil dfu serial --package rak3401_1w_repeater-v1.19.0.2-ota.zip \
      -p /dev/serial/by-id/<the bootloader's port> -b 115200
    ```
 
@@ -995,7 +995,7 @@ Nothing needs a debug probe or a bootloader drive.
 - **LilyGo T-Deck** (`lilygo-tdeck`, alias `tdeck`; 16 MB flash, the RAK3112's partition table)
   has one image, `companion` (`lilygo_tdeck_companion`), with the on-device UI. It is released.
   Flash it over USB with `cargo xtask`. A release also publishes a signed
-  `lilygo_tdeck_companion.ota`, which the device's own Firmware update app installs (web upload, a URL,
+  `lilygo_tdeck_companion-<tag>.ota`, which the device's own Firmware update app installs (web upload, a URL,
   Bluetooth or its live hotspot; see [ota.md](ota.md#lilygo-t-deck)).
 - **Heltec WiFi LoRa 32 V3, V4 and V4-R8** (`heltec-v3`, `heltec-v4`, `heltec-v4r8`; aliases `hv3`,
   `hv4`, `hv4r8`) have `companion`, `repeater`, `room_server`, `sensor`, `kiss` and `observer`. Their
@@ -1019,8 +1019,8 @@ Nothing needs a debug probe or a bootloader drive.
   `sensor`, `kiss` and `observer`. The repeater, room server and sensor have light sleep. Released,
   marked Untested. See [its section](#lilygo-t-beam-supreme).
 
-A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-merged.bin` for every role (the
-whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>.ota` for the companion, repeater,
+A release publishes, for the XIAO ESP32-S3, a `xiao_esp32s3_<role>-<tag>-merged.bin` for every role (the
+whole flash, for a USB flash) and a signed `xiao_esp32s3_<role>-<tag>.ota` for the companion, repeater,
 room server, their `_uplink` images and the observer (for [OTA updates](ota.md)). The bridge images
 are not in the releases: build them locally. The other ESP32-S3 boards' images are released too,
 all but the LilyGo T-Beam 1W's and the T-Deck's marked Untested. To flash with `cargo xtask`, build the images (see [building.md](building.md#esp32-s3-toolchain)); they land

@@ -17,6 +17,9 @@
 # go into the same bundle (tools/<file>), exactly the ones the lock names. So do the GDFU updater
 # packages gdfu.sh made from <gdfu.lock> in <gdfu dir>, with GDFU's licence
 # (.github/gdfu-LICENSE.txt) as tools/gdfu-LICENSE.txt: the licence of the binaries they hold.
+# The published images are named <bin>-<tag><suffix> (heltec_t1_companion-v1.19.0.2-ota.zip), so a
+# downloaded file says which release it is from. The files in the two tools bundles, the licences
+# and SHA256SUMS keep their names.
 # The licences are published next to the images and in the same bundle: ours (LICENSE), those of the
 # third-party code in the images (THIRD_PARTY_NOTICES.txt) and Lua's on its own (vendor/lua/LICENSE,
 # as LICENSE-lua.txt: Lua is part of the T-Deck companion).
@@ -29,24 +32,39 @@ gdfu="${10:?gdfu dir}" gdfu_lock="${11:?gdfu.lock}"
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$dist"
 
+# Puts images into <dist dir> under the names the release publishes.
+publish() { # <file>...
+  local file name suffix
+  for file in "$@"; do
+    name="${file##*/}"
+    case "$name" in
+      *-ota.zip) suffix=-ota.zip ;;
+      *-merged.bin) suffix=-merged.bin ;;
+      *.uf2 | *.hex | *.elf | *.ota) suffix=".${name##*.}" ;;
+      *) echo "collect-assets: $file is not a kind of image a release publishes" >&2; exit 1 ;;
+    esac
+    install -m 644 "$file" "$dist/${name%"$suffix"}-$tag$suffix"
+  done
+}
+
 roles=(repeater companion room_server sensor kiss)
 # The SenseCAP Solar Node P1, the Heltec T114, the Wio Tracker L1, the WisMesh Tag, the
 # ThinkNode M3 and M1 and the T-Echo Lite are untested boards, marked Untested.
 for board in xiao_nrf52840 heltec_t1 heltec_t096 lilygo_techo rak4631 seeed_sensecap_solar heltec_t114 \
   seeed_wio_tracker_l1 rak_wismesh_tag elecrow_thinknode_m3 elecrow_thinknode_m1 lilygo_techo_lite; do
   for role in "${roles[@]}"; do
-    install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"
+    publish "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip"
   done
 done
 # The RAK3401 and the Seeed T1000-E have repeater and companion only.
 for board in rak3401_1w seeed_t1000e; do
   for role in repeater companion; do
-    install -m 644 "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip" "$dist/"
+    publish "$out/${board}_${role}.uf2" "$out/${board}_${role}-ota.zip"
   done
 done
 for role in "${roles[@]}"; do
   for ext in hex elf; do
-    install -m 644 "$out/xiao_nrf54l15_${role}.$ext" "$dist/"
+    publish "$out/xiao_nrf54l15_${role}.$ext"
   done
 done
 
@@ -59,23 +77,23 @@ done
 # list does not publish them yet.
 for board in xiao_esp32s3 rak3112 lilygo_tbeam_1w station_g2; do
   for role in companion repeater room_server repeater_uplink room_server_uplink sensor kiss observer; do
-    install -m 644 "$esp/${board}_${role}-merged.bin" "$dist/"
+    publish "$esp/${board}_${role}-merged.bin"
   done
   for role in companion repeater room_server repeater_uplink room_server_uplink observer; do
-    install -m 644 "$esp/${board}_${role}.ota" "$dist/"
+    publish "$esp/${board}_${role}.ota"
   done
 done
 # The Heltec WiFi LoRa 32 V3, V4 and V4-R8 and the LilyGo T-Beam Supreme (untested): six roles, no
 # uplink images.
 for board in heltec_v3 heltec_v4 heltec_v4r8 lilygo_tbeam_supreme; do
   for role in companion repeater room_server sensor kiss observer; do
-    install -m 644 "$esp/${board}_${role}-merged.bin" "$dist/"
+    publish "$esp/${board}_${role}-merged.bin"
   done
   for role in companion repeater room_server observer; do
-    install -m 644 "$esp/${board}_${role}.ota" "$dist/"
+    publish "$esp/${board}_${role}.ota"
   done
 done
-install -m 644 "$esp/lilygo_tdeck_companion-merged.bin" "$esp/lilygo_tdeck_companion.ota" "$dist/"
+publish "$esp/lilygo_tdeck_companion-merged.bin" "$esp/lilygo_tdeck_companion.ota"
 add_licences() { # <dir>
   install -m 644 "$here/../../LICENSE" "$here/../../THIRD_PARTY_NOTICES.txt" "$1/"
   install -m 644 "$here/../../vendor/lua/LICENSE" "$1/LICENSE-lua.txt"
@@ -136,4 +154,6 @@ tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 \
   -C "$stage" -czf "$dist/embermesh-tools-$tag.tar.gz" "${maint_files[@]}"
 
 # Checksums last, over everything above.
+# find leaves SHA256SUMS itself out.
+# shellcheck disable=SC2094
 (cd "$dist" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)

@@ -248,7 +248,7 @@ async fn selftest_task(spawner: Spawner, early: Early) -> ! {
 #[cortex_m_rt::entry]
 fn main() -> ! {
     static EXECUTOR: StaticCell<Executor> = StaticCell::new();
-    let early = fw_nrf::early_init::<Board>(RoleKind::Repeater);
+    let early = fw_nrf::early_init::<Board>(RoleKind::Repeater, false);
     EXECUTOR
         .init(Executor::new())
         .run(|spawner| match selftest_task(spawner, early) {

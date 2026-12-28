@@ -327,6 +327,7 @@ nRF52840 (below `0x14A000` on nRF54L15).
 | `cargo xtask build <board> <role> [--dev]` | One image. `--dev` is the nRF54L15 `-dev` variant. |
 | `cargo xtask build <board> companion --dmg-test` | Bench only: an nRF52840 companion with the radio's `dmg-test` feature, written as `<image>-dmg-test.uf2` (and `.elf`, `-ota.zip`). Copy the UF2 to the board's bootloader drive by hand; `flash` does not pick it up. Never for a node in use. |
 | `cargo xtask build <board> companion --crypto-v2` | Experimental: an nRF52840 companion with the `crypto-v2` feature (FluxCore-compatible v2 crypto and the `get/set crypto*` commands, see [differences.md](differences.md#experimental-crypto-v2-bench-image-only)), written as `<image>-cryptov2.uf2` (and `.elf`, `-ota.zip`); with `--dmg-test` too, `<image>-dmg-test-cryptov2`. `cargo xtask flash <board> companion --crypto-v2 --serial <SERIAL>` flashes it. Never in `build all` or a release. Never for a node in use. |
+| `cargo xtask build <board> repeater --ext-probe` | Bench only: a repeater with a test extension that crashes the node on command (`xiao-nrf52840`, `xiao-nrf54l15`, `xiao-esp32s3`), written as `<image>-ext-probe`. `cargo xtask flash <board> repeater --ext-probe` flashes it. See [extensions.md](extensions.md#the-test-extension). Never in `build all` or a release. Never for a node in use. |
 | `cargo xtask` or `cargo xtask menu` | In a terminal: choose a board, role and build, then build and flash it (see [flashing.md](flashing.md#build-and-flash-from-a-menu)). Without a terminal, `cargo xtask` prints the usage. |
 | `cargo xtask list [--json]` | The table: board, role, binary, chip, base, size target, shipped or debug-only, features. `--json` prints the boards (with their release status: `released`, `untested` or `unreleased`) and the images as one JSON document, for the release scripts. |
 | `cargo xtask flash <board> <role> [--build] [--dev] [--serial <SERIAL>] [--backup <dir>] [--erase-data]` | Flash one image (see below). An image that is missing or reports another version is built first (ESP32-S3: only with `EM_OTA_PUBKEY` set); `--build` always builds it. `--backup` and `--erase-data` are for the ESP32-S3 boards. In a terminal, without `--serial` it lists the connected boards and asks which ([board picker](flashing.md#the-board-picker)). |
@@ -458,7 +459,7 @@ cargo xtask sign fw-esp/out/xiao_esp32s3_repeater.ota \
 
 Without `EM_OTA_PUBKEY` the image is a **dev build**: it takes unsigned packages from anyone who
 can reach its upload page, and `sign` refuses it. Do not run a dev build on a node in the field.
-`sign` also refuses a bench image (built with `fault-test`, `dev-stats` or `dmg-test`) and an image built for
+`sign` also refuses a bench image (built with `fault-test`, `dev-stats`, `dmg-test` or `ext-probe`, for example) and an image built for
 another key. The key file must be outside any git work tree and not readable by group or others.
 Release signing runs in CI, with the key on standard input: see
 [ota.md](ota.md#signing-releases).
@@ -512,7 +513,7 @@ stack, and a node that overruns it restarts. The sizes are in `xtask/src/table.r
 | ESP32-S3 companion | at least 40 KiB |
 | other ESP32-S3 images | at least 32 KiB |
 
-On the nRF chips `fw-nrf/build.rs` reserves the stack, and the build checks that it matches the
+On the nRF chips `fw-nrf/memory_x.rs` reserves the stack, and the build checks that it matches the
 table. On the ESP32-S3 the stack is the internal RAM that the statics and the heap leave.
 
 For nRF54L15 it also runs `tools/elf-guard.py` on every ELF and every hex. The guard
@@ -553,6 +554,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `dev-stats` | Log stack high-water and free RAM periodically. | never |
 | `dmg-test` | Bench: corrupts a share of clean received frames into the damaged-frame slot while `dmg` is on, to test recovery (`set dmg.test`, see [cli.md](cli.md#damaged-packets)). Only through `cargo xtask build <board> companion --dmg-test` (nRF52840 companions, one image, files named `<image>-dmg-test`); `build all` never builds it. | never |
 | `crypto-v2` | Experimental: the companion's crypto v2 policy over FluxCore-compatible AES-SIV. Only through `cargo xtask build <board> companion --crypto-v2` (nRF52840 companions, one image, files named `<image>-cryptov2`); `build all` never builds it. | never |
+| `ext-probe` | Bench: a repeater with the test extension ([extensions.md](extensions.md#the-test-extension)). Only through `cargo xtask build <board> repeater --ext-probe` (XIAO nRF52840 and XIAO nRF54L15). | never |
 | `hfxo-always-held` | Hold the high-frequency crystal for the whole run (fallback). | never |
 | `button-debug` | T1 button trace on a second USB serial port. Implies `display`. | never |
 | `hang-test` | Adds console commands `hang` and `panic` to test boot-loop detection. | nRF54L15 `-dev` images only |
@@ -574,6 +576,8 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `dev-stats` | Logs heap use and dropped USB chunks every 60 s. A companion with it uses its USB port as a console and works over BLE only. | never |
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `dmg-test` | As on nRF (the radio's `dmg-test`). A bench image: `sign` refuses it. | never |
+| `ext-probe` | As on nRF, for the XIAO ESP32-S3 repeater. A bench image: `sign` refuses it. | never |
+| `unsigned-ota` | For an image of your own with an [extension](extensions.md#building-an-image): lets it build without `EM_OTA_PUBKEY`. It then installs unsigned updates from anyone in range. Bench only. | never |
 | `bringup-rak3112` | `bringup_esp` blinks the RAK3112 TX LED. | never |
 | `tdeck-ui` | The T-Deck: SPI2 shared by the radio, the ST7789 display and the microSD card, the on-device UI (em-ui and em-app's UI bridge), the keyboard and trackball, a fitted GPS module on UART1, the encrypted card store (em-sdstore) and its age backups (em-age); the role on the PSRAM. Not with `ota-ap`, `wifi`, `companion-wifi` or a bridge. | `lilygo_tdeck_companion` (released) |
 | `handheld-ota` | The T-Deck's on-demand WiFi: a station next to BLE (esp-radio coexistence) on its own network thread, started when something asks for it and stopped after (10 minutes idle), with the companion's `wifi.ssid` and `wifi.pwd` (set on the device's Update settings, which also write them to the prefs); the update controller with its web upload page on the station address, the self-update from a URL (`http` and `https`, through MbedTLS) and the Bluetooth upload (`ota`, not the hotspot `ota-ap`; the Bluetooth PIN is set on the device only: `SET_DEVICE_PIN` is disabled; `start ota` and `stop ota` are local only). Without `handheld-hotspot`, `start ota` answers that the build has no OTA. Includes `tdeck-ui`. | as part of `handheld-hotspot` |

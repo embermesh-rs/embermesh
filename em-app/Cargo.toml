@@ -45,6 +45,9 @@ ui = ["dep:em-ui", "embermesh/ui-tap"]
 # and channels snapshots, the contact overflow restore, status, commands and the backup passphrase
 # hand-off for the firmware storage task. Only the T-Deck image enables it.
 sd = ["ui", "dep:em-sdstore", "zeroize/alloc"]
+# Bench only: the extension of the `ext-probe` images (`ext_probe`), which tries every hook of a
+# repeater extension and crashes on command. Never in a shipped image.
+ext-probe = []
 # Messages for the apps on the T-Deck's card (`ui_bridge::card_apps`): a send that an app proposed and
 # the owner confirmed, only to exactly the recipient they saw, and the range of the history. Only the
 # T-Deck image that runs such apps enables it (through fw-esp's `lua-apps`).

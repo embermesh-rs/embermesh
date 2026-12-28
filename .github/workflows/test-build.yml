@@ -1,0 +1,231 @@
+name: Test build
+
+# Images of any commit of this repository, for one or more boards, to send to users for testing: Run
+# workflow (docs/develop/contributing.md, "Test builds"). Each board gets an artifact
+# embermesh-<board>-<hash> with its images named <bin>-<hash><suffix>, SHA256SUMS, the licences and
+# BUILD.txt. It is not a release: nothing is published, tagged or signed, and no job has a secret or
+# an environment.
+#
+# The commit under test is checked out as embermesh/ and builds with its own xtask and scripts. What
+# plans, names and collects comes from the commit the workflow runs on (workflow/, or a copy made
+# before the switch), so older commits can be built. Only commits of a branch or a tag of this
+# repository are built, never one of a fork.
+#
+# No caches, as in a release: nothing is restored that another run saved, and nothing this build ran
+# is saved for another.
+#
+# ESP32-S3 images carry the release PUBLIC key (the variable EM_OTA_PUBKEY), so a tester's node takes
+# signed official updates afterwards and no unsigned ones. Their .ota packages are not handed out.
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Branch, tag or commit to build (empty: the one the workflow runs on)"
+        type: string
+        default: ""
+      boards:
+        description: "Boards (names or aliases of cargo xtask list --json), by spaces or commas; all for every one"
+        type: string
+        required: true
+      roles:
+        description: "Roles, by spaces or commas (empty: every released role of the board)"
+        type: string
+        default: ""
+      ember_meshcore_ref:
+        description: "ember-meshcore ref (empty: the one the commit names)"
+        type: string
+        default: ""
+
+run-name: "Test build: ${{ inputs.boards }} ${{ inputs.roles }} @ ${{ inputs.commit || github.ref_name }}"
+
+permissions:
+  contents: read
+
+# The same request again replaces the run before.
+concurrency:
+  group: test-build-${{ github.ref }}-${{ inputs.commit }}-${{ inputs.boards }}-${{ inputs.roles }}-${{ inputs.ember_meshcore_ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  plan:
+    name: Choose the commit and the images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+      short: ${{ steps.commit.outputs.short }}
+      library: ${{ steps.library.outputs.sha }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: embermesh
+          # Every branch and tag, to find the commit and to know that it is one of ours.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep the scripts of the workflow's commit
+        run: cp -R embermesh/.github/scripts "$RUNNER_TEMP/scripts"
+      - name: The commit to build
+        id: commit
+        working-directory: embermesh
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          found="$("$RUNNER_TEMP/scripts/test-build-commit.sh" "$COMMIT")"
+          echo "$found" >> "$GITHUB_OUTPUT"
+      - name: The ember-meshcore commit, once for every job
+        id: library
+        working-directory: embermesh
+        env:
+          REF: ${{ inputs.ember_meshcore_ref }}
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git checkout -q --detach "$SHA"
+          ref="$REF"
+          [ -n "$ref" ] || ref="$("$RUNNER_TEMP/scripts/ember-meshcore-ref.sh" .github/ember-meshcore-ref)"
+          sha="$("$RUNNER_TEMP/scripts/ember-meshcore-sha.sh" "$ref")"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # Not with the ember-meshcore action of the commit under test: an older one takes no ref, and
+      # would build with another library than BUILD.txt names.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/ember-meshcore
+          ref: ${{ steps.library.outputs.sha }}
+          path: ember-meshcore
+          persist-credentials: false
+      - name: Install the stable host toolchain from rust-toolchain.toml
+        working-directory: embermesh
+        run: rustup toolchain install
+      - name: The images to build, from the board table of that commit
+        id: matrix
+        working-directory: embermesh
+        env:
+          BOARDS: ${{ inputs.boards }}
+          ROLES: ${{ inputs.roles }}
+        run: |
+          set -euo pipefail
+          cargo --locked xtask list --json > "$RUNNER_TEMP/boards.json"
+          matrix="$(python3 -I "$RUNNER_TEMP/scripts/plan-test-build.py" "$RUNNER_TEMP/boards.json" "$BOARDS" "$ROLES")"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+      - name: Summary
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+          SHORT: ${{ steps.commit.outputs.short }}
+          LIBRARY: ${{ steps.library.outputs.sha }}
+          MATRIX: ${{ steps.matrix.outputs.matrix }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Test build of \`$SHORT\`"
+            echo
+            echo "embermesh \`$SHA\`, ember-meshcore \`$LIBRARY\`"
+            echo
+            echo "| Board | Artifact | Images |"
+            echo "|---|---|---|"
+            jq -r --arg h "$SHORT" '.[] | "| \(.board) | `embermesh-\(.board)-\($h)` | \(.bins) |"' <<< "$MATRIX"
+            echo
+            echo "A board whose job fails has no artifact. Downloading one needs a GitHub login, and it is kept for 30 days: download it and send the zip to the tester."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: ${{ matrix.board }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      # One board that does not build does not keep the others from the testers.
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      EM_OTA_PUBKEY: ${{ matrix.family == 'esp' && vars.EM_OTA_PUBKEY || '' }}
+    steps:
+      - name: The release public key is set
+        if: ${{ matrix.family == 'esp' }}
+        run: |
+          if ! [[ "$EM_OTA_PUBKEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::the variable EM_OTA_PUBKEY is empty or not 64 hex digits (see the comment at the top of release.yml)"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: embermesh
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: workflow
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/ember-meshcore
+          ref: ${{ needs.plan.outputs.library }}
+          path: ember-meshcore
+          persist-credentials: false
+      - name: Install the stable host toolchain from rust-toolchain.toml
+        working-directory: embermesh
+        run: rustup toolchain install
+      - if: ${{ matrix.family == 'nrf' }}
+        name: Install the pinned nightly from fw-nrf/rust-toolchain.toml
+        working-directory: embermesh/fw-nrf
+        run: rustup toolchain install
+      - if: ${{ matrix.family == 'nrf' }}
+        name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+      # The script of the esp-toolchain action, not the action: that one saves the toolchain in the
+      # cache after the job, when the code of the commit under test has run.
+      - if: ${{ matrix.family == 'esp' }}
+        name: Install the Espressif toolchain and espflash
+        working-directory: embermesh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          command -v cmake make > /dev/null
+          .github/scripts/install-esp-toolchain.sh
+      - name: Build the images
+        env:
+          ONLY: ${{ matrix.bins }}
+        run: workflow/.github/scripts/test-build-images.sh embermesh
+      - name: Every ESP32-S3 image carries the release key
+        if: ${{ matrix.family == 'esp' }}
+        env:
+          IMAGES: ${{ matrix.bins }}
+        run: |
+          set -euo pipefail
+          files=()
+          for bin in $IMAGES; do
+            files+=("embermesh/fw-esp/out/$bin.bin" "embermesh/fw-esp/out/$bin-merged.bin")
+          done
+          python3 -I workflow/.github/scripts/verify-esp-key.py "$EM_OTA_PUBKEY" "${files[@]}"
+      - name: Name the files after the commit
+        env:
+          BOARD: ${{ matrix.board }}
+          IMAGES: ${{ matrix.bins }}
+          HASH: ${{ needs.plan.outputs.short }}
+          COMMIT: ${{ needs.plan.outputs.sha }}
+          LIBRARY: ${{ needs.plan.outputs.library }}
+        run: |
+          set -euo pipefail
+          (cd embermesh && cargo --locked xtask list --json) > "$RUNNER_TEMP/boards.json"
+          VERSION="$(embermesh/.github/scripts/version.sh)"
+          SOURCE_DATE_EPOCH="$(git -C embermesh log -1 --format=%ct)"
+          export VERSION SOURCE_DATE_EPOCH
+          read -r -a bins <<< "$IMAGES"
+          workflow/.github/scripts/collect-test-build.sh embermesh "$RUNNER_TEMP/dist" "$RUNNER_TEMP/boards.json" \
+            "$BOARD" "$HASH" "${bins[@]}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: embermesh-${{ matrix.board }}-${{ needs.plan.outputs.short }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 30

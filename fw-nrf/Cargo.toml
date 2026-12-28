@@ -839,6 +839,10 @@ qspi = []
 # --dmg-test`): with damaged-frame capture on, a share of clean received frames is corrupted and
 # diverted to the damaged-frame slot, to test recovery on hardware.
 dmg-test = ["em-radio/dmg-test"]
+# Bench only, never shipped (`cargo xtask build <board> repeater --ext-probe`, on the two XIAO
+# boards): the repeater with an extension that tries every hook and crashes on command
+# (`em_app::ext_probe`). The other binaries are not changed by it.
+ext-probe = ["em-app/ext-probe"]
 # Experimental, never in a shipped image (cargo xtask sets it only for `build <board> companion
 # --crypto-v2`, files named `<image>-cryptov2`): the companion's crypto v2 policy over
 # FluxCore-compatible AES-SIV (docs/differences.md).

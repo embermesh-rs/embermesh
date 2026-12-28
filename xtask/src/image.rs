@@ -162,6 +162,78 @@ pub struct Options {
     /// Bench only: add the `lua-bench` feature and write `<stem>-lua-bench` files. Set only for
     /// the T-Deck companion (see `cli`); [`features`] never adds it.
     pub lua_bench: bool,
+    /// Bench only: add the `ext-probe` feature and write `<stem>-ext-probe` files. Set only for
+    /// the images of [`has_ext_probe`]; [`features`] never adds it.
+    pub ext_probe: bool,
+}
+
+/// The file-name suffix of a companion that corrupts received frames.
+pub const DMG_TEST_SUFFIX: &str = "-dmg-test";
+/// Printed when such an image is flashed.
+pub const DMG_TEST_WARNING: &str = "BENCH IMAGE (dmg-test): it corrupts received frames; never \
+     flash it to a node in use";
+
+/// The warning for a file that has the name of a bench or experimental image, wherever it lies:
+/// for `flash --image`, which takes any file.
+pub fn bench_warning(file: &std::path::Path) -> Option<&'static str> {
+    let stem = file.file_stem()?.to_str()?;
+    [
+        (EXT_PROBE_SUFFIX, EXT_PROBE_WARNING),
+        (LUA_BENCH_SUFFIX, LUA_BENCH_WARNING),
+        (OTA_BENCH_SUFFIX, OTA_BENCH_WARNING),
+        (SETTINGS_PROBE_SUFFIX, SETTINGS_PROBE_WARNING),
+        (DMG_TEST_SUFFIX, DMG_TEST_WARNING),
+        (CRYPTO_V2_SUFFIX, CRYPTO_V2_WARNING),
+    ]
+    .into_iter()
+    .find_map(|(suffix, warning)| stem.ends_with(suffix).then_some(warning))
+}
+
+/// The file-name suffix of a repeater with the test extension.
+pub const EXT_PROBE_SUFFIX: &str = "-ext-probe";
+/// Printed whenever an ext-probe image is built or flashed.
+pub const EXT_PROBE_WARNING: &str = "BENCH IMAGE (ext-probe): its test extension crashes the node \
+     on command; never flash it to a node in use";
+
+/// What the test extension may add to the warn target of the ESP32-S3 repeater, KiB. It takes about
+/// 42 KiB there and the target of the stock image leaves 2 KiB: without an allowance every build
+/// of this bench image would warn, and the target must stay tight for the image that ships. The
+/// fail limit is the same for both.
+const EXT_PROBE_ALLOWANCE_KIB: u32 = 48;
+
+/// The warn target of an ESP32-S3 image, KiB; 0 for none.
+fn esp_target_kib(img: &Image, opts: &Options) -> u32 {
+    match opts.target_kib {
+        Some(kib) => kib,
+        None if opts.ext_probe && img.target_kib > 0 => img.target_kib + EXT_PROBE_ALLOWANCE_KIB,
+        None => img.target_kib,
+    }
+}
+
+/// Whether the binary of `img` has the test extension of the feature `ext-probe`: one repeater per
+/// chip. The feature changes nothing in the other binaries, so an `-ext-probe` image of one would
+/// be a plain repeater under a false name.
+pub fn has_ext_probe(img: &Image) -> bool {
+    img.role == Role::Repeater
+        && matches!(img.board, Board::Xiao | Board::Xiao54 | Board::XiaoEsp32s3)
+}
+
+/// Adds the test extension to the image's name, and prints what it is.
+///
+/// # Errors
+///
+/// `img` has no such image.
+fn name_ext_probe(img: &Image, stem: &mut String) -> Result<()> {
+    if !has_ext_probe(img) {
+        return Err(Error::from(format!(
+            "--ext-probe only exists for the XIAO nRF52840, XIAO nRF54L15 and XIAO ESP32-S3 \
+             repeater images, not {}",
+            img.bin
+        )));
+    }
+    stem.push_str(EXT_PROBE_SUFFIX);
+    println!("    {EXT_PROBE_WARNING}");
+    Ok(())
 }
 
 /// The file-name suffix of the T-Deck Lua bench image.
@@ -254,7 +326,7 @@ fn check_stack(img: &Image, dev: bool, stack: Option<u32>) -> Result<()> {
         ),
         Chip::Nrf52840 | Chip::Nrf54l15 => format!(
             "FAIL: {stem}: the main stack is {stack} bytes, not the {want} of xtask/src/table.rs; \
-             keep fw-nrf/build.rs and the table equal"
+             keep fw-nrf/memory_x.rs and the table equal"
         ),
     }))
 }
@@ -393,6 +465,10 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
         feats.push_str(",crypto-v2");
         stem.push_str(CRYPTO_V2_SUFFIX);
         println!("    {CRYPTO_V2_WARNING}");
+    }
+    if opts.ext_probe {
+        name_ext_probe(img, &mut stem)?;
+        feats.push_str(",ext-probe");
     }
     match chip {
         Chip::Nrf52840 => println!("==> {} (base {:#x})", stem, img.base),
@@ -934,6 +1010,9 @@ fn esp_features(img: &Image, opts: &Options) -> Vec<&'static str> {
     if opts.lua_bench {
         feats.push("lua-bench");
     }
+    if opts.ext_probe {
+        feats.push("ext-probe");
+    }
     feats
 }
 
@@ -976,6 +1055,9 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
         }
         stem.push_str(LUA_BENCH_SUFFIX);
         println!("    {LUA_BENCH_WARNING}");
+    }
+    if opts.ext_probe {
+        name_ext_probe(img, &mut stem)?;
     }
     println!("==> {stem} (ESP32-S3, base {:#x})", img.base);
     let feats = esp_features(img, opts);
@@ -1030,7 +1112,7 @@ pub fn build_esp(tools: &EspTools, img: &Image, opts: &Options) -> Result<Built>
     crate::appdesc::check(&std::fs::read(&bin)?, img.board, img.role)?;
     let used = u32::try_from(std::fs::metadata(&bin)?.len())
         .map_err(|_| Error::from(format!("{} is too large", bin.display())))?;
-    let target = kib_bytes("--target-kib", opts.target_kib.unwrap_or(img.target_kib))?;
+    let target = kib_bytes("--target-kib", esp_target_kib(img, opts))?;
     let fail = match opts.fail_kib {
         Some(k) => kib_bytes("--fail-kib", k)?,
         None => img.fail_bytes(),
@@ -1667,6 +1749,104 @@ mod tests {
     }
 
     #[test]
+    fn no_image_gets_ext_probe_from_the_table() {
+        for i in table::IMAGES {
+            for dev in [false, true] {
+                for verbose in [false, true] {
+                    assert!(
+                        !features(&i, dev, verbose).contains(&"ext-probe"),
+                        "{}",
+                        i.bin
+                    );
+                }
+            }
+            assert!(!i.bin.contains("ext-probe") && !i.bin.contains("ext_probe"));
+        }
+    }
+
+    #[test]
+    fn the_test_extension_is_in_three_repeaters_under_their_own_name() {
+        let with: Vec<_> = table::IMAGES.iter().filter(|i| has_ext_probe(i)).collect();
+        assert_eq!(
+            with.iter().map(|i| i.bin).collect::<Vec<_>>(),
+            [
+                "xiao_nrf52840_repeater",
+                "xiao_nrf54l15_repeater",
+                "xiao_esp32s3_repeater"
+            ]
+        );
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for i in table::IMAGES {
+            let mut stem = i.stem(false);
+            assert_eq!(name_ext_probe(&i, &mut stem).is_ok(), has_ext_probe(&i));
+            assert_eq!(stem.ends_with(EXT_PROBE_SUFFIX), has_ext_probe(&i));
+            // The binaries say the same.
+            let fw = match i.chip {
+                Chip::Esp32s3 => "fw-esp",
+                Chip::Nrf52840 | Chip::Nrf54l15 => "fw-nrf",
+            };
+            let src = root.join(fw).join(format!("src/bin/{}.rs", i.bin));
+            let src = std::fs::read_to_string(&src).unwrap();
+            assert_eq!(src.contains("ext-probe"), has_ext_probe(&i), "{}", i.bin);
+        }
+        let esp = table::find(Board::XiaoEsp32s3, Role::Repeater).unwrap();
+        let opts = Options {
+            ext_probe: true,
+            ..Options::default()
+        };
+        assert_eq!(
+            esp_features(esp, &opts).join(","),
+            "esp32s3,ota-ap,light-sleep,stack-logs,warn-logs,ext-probe"
+        );
+        // Its larger target is its own: the stock image keeps the one of the table.
+        assert_eq!(
+            esp_target_kib(esp, &opts),
+            esp.target_kib + EXT_PROBE_ALLOWANCE_KIB
+        );
+        assert_eq!(esp_target_kib(esp, &Options::default()), esp.target_kib);
+    }
+
+    #[test]
+    fn a_bench_file_is_known_by_its_name() {
+        for (file, word) in [
+            ("a/xiao_esp32s3_repeater-ext-probe.elf", "(ext-probe)"),
+            ("lilygo_tdeck_companion-lua-bench.elf", "(lua-bench)"),
+            ("lilygo_tdeck_companion-ota-bench.elf", "(ota-bench)"),
+            (
+                "lilygo_tdeck_companion-settings-probe.elf",
+                "(settings-probe)",
+            ),
+            ("xiao_nrf52840_companion-dmg-test.elf", "(dmg-test)"),
+            (
+                "xiao_nrf52840_companion-dmg-test-cryptov2.elf",
+                "(crypto-v2)",
+            ),
+        ] {
+            let warning = bench_warning(std::path::Path::new(file)).unwrap();
+            assert!(warning.contains(word), "{file}");
+        }
+        for file in [
+            "x-ext-probe/xiao_esp32s3_repeater.elf",
+            "a-dev.elf",
+            "",
+            "/",
+        ] {
+            assert_eq!(bench_warning(std::path::Path::new(file)), None, "{file}");
+        }
+    }
+
+    /// `cargo xtask sign` goes by the flavour byte the build script of `fw-esp` puts into an image.
+    #[test]
+    fn the_esp_build_marks_every_bench_option_as_a_bench_image() {
+        let build = include_str!("../../fw-esp/build.rs");
+        let from = build.find("const BENCH_FEATURES").unwrap();
+        let list = &build[from..from + build[from..].find("];").unwrap()];
+        for feature in ["SETTINGS_PROBE", "OTA_BENCH", "LUA_BENCH", "EXT_PROBE"] {
+            assert!(list.contains(&format!("\"{feature}\"")), "{feature}");
+        }
+    }
+
+    #[test]
     fn no_image_gets_crypto_v2_from_the_table() {
         for i in table::IMAGES {
             for dev in [false, true] {
@@ -1697,6 +1877,7 @@ mod tests {
                         "settings-probe",
                         "ota-bench",
                         "lua-bench",
+                        "ext-probe",
                     ] {
                         assert!(
                             !f.contains(&bad),

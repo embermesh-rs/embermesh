@@ -1,6 +1,11 @@
 //! The panic marker kept in the 8-bit `GPREGRET2` retention register across a soft reset
-//! (pure; from spike S1/S4): bits 7..5 = `0b101`, bits 4..2 = source, bits 1..0 = consecutive
-//! panics (saturating at 3).
+//! (pure; from spike S1/S4): bits 7..5 = the tag, bits 4..2 = source, bits 1..0 = the low bits of
+//! the count of consecutive panics.
+//!
+//! The tag is `0b101` for a count of 1 to 3 and `0b110` for 4 to 7, where the count saturates: an
+//! image with an extension acts on counts up to 5 (`embermesh::extension::crash`). Images from
+//! before the second tag read it as no marker, so a node that goes back to one starts its count
+//! again.
 
 /// Where a panic or fault came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,14 +130,18 @@ pub const NRF52_CLASSES: ResetClasses = ResetClasses {
 pub struct PanicMark {
     /// Source of the most recent panic.
     pub source: PanicSource,
-    /// Panics in a row without a clean boot in between (1..=3, saturating).
+    /// Panics in a row without a clean boot in between (1..=[`MAX_COUNT`], saturating).
     pub consecutive: u8,
 }
 
+/// The tag for a count of 1 to 3.
 const TAG: u8 = 0xA0;
+/// The tag for a count of 4 to 7.
+const TAG_HIGH: u8 = 0xC0;
 /// The bits of the byte that hold the tag (the source's top bit, bit 4, is not one of them).
 const TAG_MASK: u8 = 0xE0;
-const MAX_COUNT: u8 = 3;
+/// The highest count a marker holds.
+pub const MAX_COUNT: u8 = 7;
 
 impl PanicMark {
     /// The marker for a new panic, given the count carried by this boot.
@@ -209,15 +218,18 @@ impl PanicMark {
 
     /// Encodes the marker for `GPREGRET2`.
     pub fn encode(self) -> u8 {
-        TAG | (self.source.code() << 2) | self.consecutive.min(MAX_COUNT)
+        let count = self.consecutive.min(MAX_COUNT);
+        let tag = if count > 3 { TAG_HIGH } else { TAG };
+        tag | (self.source.code() << 2) | (count & 3)
     }
 
     /// Decodes `GPREGRET2`; `None` if it holds no marker (wrong tag or a zero count).
     pub fn decode(raw: u8) -> Option<Self> {
-        if raw & TAG_MASK != TAG {
-            return None;
-        }
-        let consecutive = raw & 0x3;
+        let consecutive = match raw & TAG_MASK {
+            TAG => raw & 3,
+            TAG_HIGH => (raw & 3) + 4,
+            _ => return None,
+        };
         (consecutive > 0).then_some(Self {
             source: PanicSource::from_code(raw >> 2),
             consecutive,
@@ -304,7 +316,7 @@ mod tests {
             PanicSource::Other,
             PanicSource::Unclean,
         ] {
-            for consecutive in 1..=3 {
+            for consecutive in 1..=MAX_COUNT {
                 let m = PanicMark {
                     source,
                     consecutive,
@@ -318,8 +330,22 @@ mod tests {
     fn count_increments_and_saturates() {
         assert_eq!(PanicMark::next(PanicSource::Other, 0).consecutive, 1);
         assert_eq!(PanicMark::next(PanicSource::Other, 2).consecutive, 3);
-        assert_eq!(PanicMark::next(PanicSource::Other, 3).consecutive, 3);
-        assert_eq!(PanicMark::next(PanicSource::Other, u8::MAX).consecutive, 3);
+        assert_eq!(PanicMark::next(PanicSource::Other, 3).consecutive, 4);
+        for full in [MAX_COUNT, u8::MAX] {
+            assert_eq!(
+                PanicMark::next(PanicSource::Other, full).consecutive,
+                MAX_COUNT
+            );
+        }
+    }
+
+    /// Markers up to 3 are what every earlier image wrote: an update must read them the same.
+    #[test]
+    fn low_counts_keep_their_encoding() {
+        assert_eq!(PanicMark::next(PanicSource::Fault, 0).encode(), 0xA1);
+        assert_eq!(PanicMark::next(PanicSource::Other, 2).encode(), 0xAF);
+        assert_eq!(PanicMark::boot(1).encode(), 0xBA);
+        assert_eq!(PanicMark::boot(3).encode(), 0xD8);
     }
 
     #[test]
@@ -328,6 +354,8 @@ mod tests {
         assert_eq!(PanicMark::decode(0xFF), None);
         assert_eq!(PanicMark::decode(0x57), None);
         assert_eq!(PanicMark::decode(0xA8), None);
+        assert_eq!(PanicMark::decode(0x80), None);
+        assert_eq!(PanicMark::decode(0xE1), None);
         // Tag present, count 0.
         assert_eq!(PanicMark::decode(0xA4), None);
         assert_eq!(PanicMark::decode(0xA0), None);
@@ -354,9 +382,15 @@ mod tests {
         let (c3, m3) = boot(LOCKUP, m2);
         assert_eq!(c3, 2, "two unclean boots in a row: the fault console");
         assert_eq!(PanicMark::decode(m3).map(|m| m.consecutive), Some(3));
+        // An image with an extension goes on, to the limits of its own.
+        let mut raw = m3;
+        for expected in 3..=MAX_COUNT {
+            let (c, m) = boot(DOG, raw);
+            assert_eq!(c, expected);
+            raw = m;
+        }
         // Saturates, never wraps to 0.
-        let (c4, _) = boot(DOG, m3);
-        assert_eq!(c4, 3);
+        assert_eq!(boot(DOG, raw).0, MAX_COUNT);
     }
 
     #[test]

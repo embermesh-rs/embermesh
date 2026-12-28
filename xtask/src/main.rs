@@ -182,6 +182,7 @@ fn build(args: &BuildArgs) -> Result<()> {
         settings_probe: args.settings_probe,
         ota_bench: args.ota_bench,
         lua_bench: args.lua_bench,
+        ext_probe: args.ext_probe,
     };
     let steps = match &args.selection {
         Selection::All => {
@@ -420,6 +421,9 @@ fn dispatch() -> Result<()> {
         cli::Command::FlashImage(mut a) => {
             let what = format!("flash {}", a.elf.display());
             pick_serial(a.board, &what, &mut a.serial)?;
+            if let Some(warning) = image::bench_warning(&a.elf) {
+                println!("    {warning}");
+            }
             let esp = backup::esp32s3::FlashOpts {
                 erase_data: a.erase_data,
                 backup: a.backup.as_deref(),

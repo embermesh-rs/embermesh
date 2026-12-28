@@ -9,6 +9,7 @@ updater packages the locks name and em-web.tar.gz), then
 release-manifest.py over what it collected, and checks that
   - every collected file is listed in the manifest, or is on the short list below of files that
     are published but deliberately not listed;
+  - every published image carries the tag before its suffix;
   - every listed file exists: directly in dist, or as a member of the tools bundle;
   - the manifest and SHA256SUMS cover the same files;
   - with --boards (the output of `cargo xtask list --json`), check-release-boards.py accepts the
@@ -95,9 +96,13 @@ def stub_inputs(root):
     # Files that must never be published: collect-assets.sh must not pick them up.
     for name in ("xiao_nrf54l15_companion-dev.hex", "p256_selftest.uf2", "bringup.uf2", "bringup_t1000e.uf2",
                  "xiao_nrf52840_maint.uf2", "xiao_nrf52840_companion-dmg-test.uf2",
+                 "xiao_nrf52840_repeater-ext-probe.uf2", "xiao_nrf52840_repeater-ext-probe-ota.zip",
+                 "xiao_nrf54l15_repeater-ext-probe.hex", "xiao_nrf54l15_repeater-ext-probe.elf",
                  "xiao_nrf52840_wipe.uf2", "xiao_nrf52840_wipe-ota.zip",
                  "xiao_nrf52840_WIPE-identity-and-contacts.uf2"):
         put(os.path.join(out, name))
+    for ext in (".ota", "-merged.bin"):
+        put(os.path.join(esp, f"xiao_esp32s3_repeater-ext-probe{ext}"))
     for board in ("xiao_esp32s3", "rak3112", "lilygo_tbeam_1w", "station_g2"):
         for role in ("companion", "repeater", "room_server", "repeater_uplink", "room_server_uplink",
                      "sensor", "kiss", "observer"):
@@ -175,6 +180,9 @@ def main():
                     failures.append(f"listed but not in the tools bundle: {p}")
             elif p not in collected:
                 failures.append(f"listed but not collected: {p}")
+        for c in collected:
+            if c.endswith((".uf2", ".zip", ".hex", ".elf", ".ota", ".bin")) and f"-{TAG}" not in c:
+                failures.append(f"an image without the tag in its name: {c}")
         for p in NOT_LISTED:
             if not any(fnmatch.fnmatchcase(c, p) for c in collected):
                 failures.append(f"on the not-listed list but not collected (stale entry): {p}")

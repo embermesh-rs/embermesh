@@ -12,6 +12,10 @@
 //!
 //! The bridge hook `B` gets every frame sent (`logTx`) and received (`logRx`) and sends those
 //! from the source `bridge.source` selects. [`NoBridge`] makes both calls nothing.
+//!
+//! The extension `X` opens its own channels, hears adverts, may refuse a forward and may put
+//! other values of a few settings in effect ([`RepeaterMesh::prefs`] always holds the owner's).
+//! [`NoExt`] makes all of that nothing.
 
 use heapless::{Deque, Vec};
 use meshcore::acl::{
@@ -21,14 +25,14 @@ use meshcore::acl::{
 use meshcore::advert::{ADV_TYPE_REPEATER, AdvertDataBuilder, AdvertDataParser};
 use meshcore::consts::{
     MAX_ADVERT_DATA_SIZE, MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, PAYLOAD_TYPE_ANON_REQ,
-    PAYLOAD_TYPE_REQ, PAYLOAD_TYPE_RESPONSE, PAYLOAD_TYPE_TXT_MSG, PUB_KEY_SIZE,
-    ROUTE_TYPE_TRANSPORT_FLOOD,
+    PAYLOAD_TYPE_GRP_DATA, PAYLOAD_TYPE_REQ, PAYLOAD_TYPE_RESPONSE, PAYLOAD_TYPE_TXT_MSG,
+    PUB_KEY_SIZE, ROUTE_TYPE_TRANSPORT_FLOOD,
 };
 use meshcore::crypto::sha256_into;
 use meshcore::dispatcher::ERR_EVENT_DIAG1;
 use meshcore::envelope::Envelope;
-use meshcore::identity::{Identity, LocalIdentity};
-use meshcore::mesh::{MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
+use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
+use meshcore::mesh::{MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
 use meshcore::packet::Packet;
 use meshcore::pool::PacketHandle;
 use meshcore::region::{MAX_REGION_ENTRIES, REGION_DENY_FLOOD, RegionEntry, RegionMap};
@@ -41,6 +45,7 @@ use meshcore::txt::{
 };
 use zeroize::Zeroize;
 
+use super::ext_host::HostSlot;
 use super::flood_filter::{FloodFilter, Verdict};
 use crate::board::TelemetryLpp;
 use crate::bridge::{BridgeHook, BridgeSrc, NoBridge};
@@ -53,6 +58,7 @@ use crate::ext::rate_limiter::RateLimiter;
 use crate::ext::req_limit::ReqLimit;
 use crate::ext::timesync::MeshTimeSync;
 use crate::ext::twin_guard::TwinGuard;
+use crate::extension::{AdvertRx, GroupRx, HopInfo, NoExt, OverlayKey, RepeaterExt, RouteType};
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_bytes};
 use crate::role::Slot;
@@ -144,9 +150,11 @@ impl Drop for Job {
     }
 }
 
-/// The repeater's mesh handler; `A` is the uplink it feeds, `B` the bridge.
+/// The repeater's mesh handler; `A` is the uplink it feeds, `B` the bridge, `X` the extension.
 #[derive(Debug)]
-pub struct RepeaterMesh<A = NoUplink, B = NoBridge> {
+pub struct RepeaterMesh<A = NoUplink, B = NoBridge, X: RepeaterExt = NoExt> {
+    /// The owner's settings. What the extension overrides is read with [`eff`](Self::eff) and
+    /// never written here, so it cannot reach `prefs.json`.
     pub(crate) prefs: NodePrefs,
     /// Set by [`init`](Self::init); a [`Slot`] because `CliCaps` has niches.
     caps: Slot<CliCaps>,
@@ -219,6 +227,10 @@ pub struct RepeaterMesh<A = NoUplink, B = NoBridge> {
     pub(crate) uplink: A,
     /// The bridge: the packets sent or received are offered to it.
     pub(crate) bridge: B,
+    /// The extension. Its hooks run only while [`ext_active`](Self::ext_active).
+    pub(crate) ext: X,
+    /// The role's own state about it.
+    pub(crate) ext_host: X::Host,
     /// The telemetry last built: the reading for subscriber pushes (MeshCore 1.19), or the
     /// masked reading for a telemetry request. Each user builds it right before reading it.
     pub(crate) telemetry: TelemetryLpp,
@@ -228,16 +240,16 @@ pub struct RepeaterMesh<A = NoUplink, B = NoBridge> {
     pub(crate) next_read_ms: Option<u32>,
 }
 
-impl<A, B> ZcConfigSource for RepeaterMesh<A, B> {
+impl<A, B, X: RepeaterExt> ZcConfigSource for RepeaterMesh<A, B, X> {
     fn zc_config(&self) -> ZcPolicyConfig {
         ZcPolicyConfig::from_prefs(&self.prefs, None)
     }
 }
 
-impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
-    /// A handler of which every byte is zero (but for what `uplink` and `bridge` hold), so a
-    /// role holding it can live in `.bss`. Not usable until [`init`](Self::init) has run.
-    pub(crate) const fn blank(uplink: A, bridge: B) -> Self {
+impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
+    /// A handler of which every byte is zero (but for what `uplink`, `bridge` and
+    /// `ext` hold), so a role holding it can live in `.bss`. Not usable until [`init`](Self::init) has run.
+    pub(crate) const fn blank(uplink: A, bridge: B, ext: X) -> Self {
         Self {
             prefs: NodePrefs::BLANK,
             caps: Slot::Empty,
@@ -290,6 +302,8 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
             twins_refused: 0,
             uplink,
             bridge,
+            ext,
+            ext_host: X::Host::BLANK,
             telemetry: TelemetryLpp::with_max(0),
             last_read_rtc: 0,
             next_read_ms: None,
@@ -404,18 +418,97 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         self.login_rate_limited
     }
 
+    // ---- extension -----------------------------------------------------------------------
+
+    /// Whether the hooks of the extension run: there is one, and the owner did not switch it off.
+    pub(crate) fn ext_active(&self) -> bool {
+        X::PRESENT && self.ext_host.get().is_some_and(|g| g.active())
+    }
+
+    /// The value of a setting in effect: the extension's, else `owner`, the saved one in the
+    /// units of the CLI. Every reader of a setting in [`OverlayKey`] asks here, except
+    /// [`hidden`](Self::hidden) and the CLI, which go by what the owner saved.
+    fn eff(&self, key: OverlayKey, owner: u16) -> u16 {
+        if X::PRESENT
+            && self.ext_active()
+            && let Some(v) = self.ext.overlay().get(key)
+        {
+            v
+        } else {
+            owner
+        }
+    }
+
+    /// [`eff`](Self::eff) for a setting of one byte.
+    fn eff_u8(&self, key: OverlayKey, owner: u8) -> u8 {
+        if X::PRESENT {
+            // The overlay takes only values the CLI would, so they fit.
+            u8::try_from(self.eff(key, u16::from(owner))).unwrap_or(owner)
+        } else {
+            owner
+        }
+    }
+
+    /// The local advert interval in effect, minutes.
+    fn advert_minutes(&self) -> u16 {
+        self.eff(
+            OverlayKey::AdvertInterval,
+            u16::from(self.prefs.advert_interval) * 2,
+        )
+    }
+
+    /// The flood advert interval in effect, hours.
+    fn flood_advert_hours(&self) -> u16 {
+        self.eff(
+            OverlayKey::FloodAdvertInterval,
+            u16::from(self.prefs.flood_advert_interval),
+        )
+    }
+
+    /// Arms the advert timers again whose interval is no longer the one they were armed with.
+    /// The others run on, so an extension that reports a change often does not put the adverts
+    /// off for ever.
+    pub(crate) fn rearm_changed_adverts(&mut self, now: u32) {
+        let Some(g) = self.ext_host.get() else {
+            return;
+        };
+        let (flood, local) = (g.armed_flood_h, g.armed_local_min);
+        if self.flood_advert_hours() != flood {
+            self.update_flood_advert_timer(now);
+        }
+        if self.advert_minutes() != local {
+            self.update_advert_timer(now);
+        }
+    }
+
+    /// The wall clock for the extension, and whether a trusted source vouches for it. The
+    /// trusted one is capped at that source plus the time since, as for the advert gap.
+    pub(crate) fn ext_clock(&mut self, rtc_now: u32, now_ms: u32) -> (u32, bool) {
+        self.anchor
+            .trusted_peek(rtc_now, now_ms)
+            .map_or((rtc_now, false), |t| (t, true))
+    }
+
     // ---- timers --------------------------------------------------------------------------
 
     /// `updateAdvertTimer`.
     pub(crate) fn update_advert_timer(&mut self, now: u32) {
-        let iv = u32::from(self.prefs.advert_interval);
-        self.next_local_advert = (iv > 0).then(|| now.wrapping_add(iv * 2 * 60 * 1000));
+        let minutes = self.advert_minutes();
+        self.next_local_advert =
+            (minutes > 0).then(|| now.wrapping_add(u32::from(minutes) * 60 * 1000));
+        if let Some(g) = self.ext_host.get_mut() {
+            g.armed_local_min = minutes;
+        }
     }
 
     /// `updateFloodAdvertTimer`.
     pub(crate) fn update_flood_advert_timer(&mut self, now: u32) {
-        let iv = u32::from(self.prefs.flood_advert_interval);
-        self.next_flood_advert = (iv > 0).then(|| now.wrapping_add(iv * 60 * 60 * 1000));
+        let hours = self.flood_advert_hours();
+        self.next_flood_advert =
+            (hours > 0).then(|| now.wrapping_add(u32::from(hours) * 60 * 60 * 1000));
+        if let Some(g) = self.ext_host.get_mut() {
+            g.armed_flood_h = hours;
+        }
     }
 
     /// Re-derives the default flood scope from the map's default region (`onDefaultRegionChanged`).
@@ -436,7 +529,8 @@ impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
         }
     }
 
-    fn hidden(&self) -> bool {
+    /// The owner configured no adverts, whatever the extension puts in effect.
+    pub(super) fn hidden(&self) -> bool {
         self.prefs.advert_interval == 0 && self.prefs.flood_advert_interval == 0
     }
 
@@ -1412,7 +1506,7 @@ pub(crate) fn is_twin_cmd(line: &[u8]) -> bool {
     line.starts_with(b"get twin.guard") || line.starts_with(b"set twin.guard ")
 }
 
-impl<A: UplinkHook, B: BridgeHook> RepeaterMesh<A, B> {
+impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
     /// `get twin.guard` and `set twin.guard on|off|default` (ZephCore 1.19.1), for a line that
     /// [`is_twin_cmd`] accepted. Answered with the `filter` commands, so the other roles' images
     /// do not carry them. A change is saved with the prefs and applies at once (the switch is
@@ -1453,7 +1547,7 @@ fn path_has_self(me: &Identity, p: &Packet) -> bool {
         .any(|h| me.is_hash_match(h))
 }
 
-impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
+impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> MeshHandler for RepeaterMesh<A, B, X> {
     fn allow_packet_forward(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> bool {
         if self.prefs.disable_fwd != 0 {
             return false;
@@ -1462,9 +1556,9 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
         if flood
             && hop_limit_exceeded(
                 p,
-                self.prefs.flood_max,
-                self.prefs.flood_max_unscoped,
-                self.prefs.flood_max_advert,
+                self.eff_u8(OverlayKey::FloodMax, self.prefs.flood_max),
+                self.eff_u8(OverlayKey::FloodMaxUnscoped, self.prefs.flood_max_unscoped),
+                self.eff_u8(OverlayKey::FloodMaxAdvert, self.prefs.flood_max_advert),
             )
         {
             self.flood_filter.note_hops();
@@ -1473,8 +1567,9 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
         if flood && self.recv_region(p).is_none() {
             return false; // unknown transport code, or wildcard not allowed for a flood
         }
-        if flood && self.prefs.loop_detect != 0 {
-            let max = match self.prefs.loop_detect {
+        let loop_detect = self.eff_u8(OverlayKey::LoopDetect, self.prefs.loop_detect);
+        if flood && loop_detect != 0 {
+            let max = match loop_detect {
                 LOOP_DETECT_MINIMAL => &MAX_LOOP_MINIMAL,
                 LOOP_DETECT_MODERATE => &MAX_LOOP_MODERATE,
                 _ => &MAX_LOOP_STRICT,
@@ -1494,7 +1589,7 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
         }
         // Last, so only floods every other rule lets through are booked.
         if !flood {
-            return true;
+            return !self.ext_active() || self.ext.allow_forward(p);
         }
         let now = ctx.millis();
         // ZephCore 1.19.1: the twin guard comes before the other rules and the dead-pair
@@ -1504,19 +1599,20 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
             self.twins_refused = self.twins_refused.wrapping_add(1);
             return false;
         }
-        let trusted = if self.prefs.flood_advert_gap != 0 {
+        let advert_gap = self.eff(OverlayKey::FloodAdvertGap, self.prefs.flood_advert_gap);
+        let rate = self.eff_u8(OverlayKey::FloodRate, self.prefs.flood_rate);
+        let trusted = if advert_gap != 0 {
             self.anchor.trusted_peek(ctx.rtc().now(), now)
         } else {
             None
         };
-        if self.flood_filter.check(
-            p,
-            now,
-            trusted,
-            self.prefs.flood_advert_gap,
-            self.prefs.flood_rate,
-        ) != Verdict::Forward
-        {
+        if self.flood_filter.check(p, now, trusted, advert_gap, rate) != Verdict::Forward {
+            return false;
+        }
+        // After the filter, which books the packet as it does without an extension, and before
+        // the two rules that count what this node forwards. No drop counter: it is none of their
+        // reasons.
+        if self.ext_active() && !self.ext.allow_forward(p) {
             return false;
         }
         let self_hash = ctx.self_id().identity().pub_key[0];
@@ -1616,6 +1712,45 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
         false // no reciprocal path
     }
 
+    fn search_channels_by_hash(&mut self, hash: u8, out: &mut Vec<GroupChannel, MAX_HASH_MATCHES>) {
+        if self.ext_active() {
+            self.ext.channels(hash, out);
+        }
+    }
+
+    /// A packet on a channel of the extension. A text is dropped; both are still forwarded.
+    fn on_group_data_recv(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        p: &Packet,
+        ty: u8,
+        ch: &GroupChannel,
+        data: &[u8],
+    ) {
+        if !self.ext_active() || ty != PAYLOAD_TYPE_GRP_DATA {
+            return;
+        }
+        let now_ms = ctx.millis();
+        let (clock, clock_trusted) = self.ext_clock(ctx.rtc().now(), now_ms);
+        let flood = p.is_route_flood();
+        let rssi = self.pktlog.last_rssi();
+        let rx = GroupRx {
+            channel: ch,
+            ty,
+            flood,
+            hops: if flood { p.path_hash_count() } else { 0 },
+            path: &p.path[..p.path_byte_len().min(MAX_PATH_SIZE)],
+            path_len: p.path_len,
+            snr_q4: p.snr_q4,
+            // 0 dBm is what a radio without a reading reports.
+            rssi: (rssi != 0).then_some(rssi),
+            now_ms,
+            clock,
+            clock_trusted,
+        };
+        self.ext.on_group_data(&rx, data);
+    }
+
     fn on_advert_recv(
         &mut self,
         ctx: &mut MeshCtx<'_>,
@@ -1625,6 +1760,25 @@ impl<A: UplinkHook, B: BridgeHook> MeshHandler for RepeaterMesh<A, B> {
         app_data: &[u8],
     ) {
         let share = p.has_transport_codes() && p.transport_codes == [0, 0];
+        if self.ext_active() {
+            let route = if p.is_route_flood() {
+                RouteType::Flood
+            } else {
+                RouteType::Direct
+            };
+            let hop = HopInfo {
+                route,
+                path_len: p.path_len,
+            };
+            self.ext.on_advert(
+                id,
+                &AdvertRx {
+                    ts,
+                    hop,
+                    shared: share,
+                },
+            );
+        }
         // The signature was verified before this hook. Share rebroadcasts replay stale stored
         // adverts and would churn the sender's tenure.
         if !share {

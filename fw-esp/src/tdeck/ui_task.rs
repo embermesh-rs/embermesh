@@ -11,9 +11,8 @@
 //!
 //! Each turn waits for whichever comes first: an input event, a change in the bridge, or the UI's
 //! next deadline (splash end, toast end, minute clock, screen timeout). It then feeds the UI and draws the
-//! dirty rectangles strip by strip: each strip is rendered into the DMA buffer first, with the bus
-//! free, then sent ([`DisplaySpi::write_window`](crate::chip::shared_spi::DisplaySpi::write_window)
-//! holds the bus only for the window commands and the DMA), and the task yields between strips. The backlight follows `Ui::screen_on`; with the screen off
+//! dirty rectangles strip by strip ([`Strips::send`]): the next strip is rendered while the DMA sends
+//! the current one, and the task yields between strips. The backlight follows `Ui::screen_on`; with the screen off
 //! nothing is drawn (the UI repaints everything when it wakes).
 //!
 //! When the screen times out the panel goes fully off, not only its backlight: backlight off,
@@ -25,12 +24,12 @@
 //! or the preview while its editor is open) through the pulse dimmer ([`Backlight`]); it is set
 //! again on every turn, which sends pulses only when the level changed.
 //!
-//! When the backup passphrase page closes, the strip buffer is wiped: its last strip may still
-//! hold the words' pixels. Input times go to [`super::note_input`] (the storage task writes its
+//! The strip buffers are wiped ([`Strips::wipe`]) each time the backup passphrase page was drawn, here
+//! or while an app has the screen, and once more when it closes: they hold the words' pixels. Input times go to [`super::note_input`] (the storage task writes its
 //! journal when the UI is idle).
 //!
 //! The bench builds (`verbose-logs`, `ui-stress`) first show the test picture and log the redraw
-//! timings ([`super::bench`]). With `ui-stress` (bench only, never in an image for use) the loop
+//! timings (`super::bench`). With `ui-stress` (bench only, never in an image for use) the loop
 //! redraws the whole screen without pause and walks through the screens on a fixed script, to
 //! load the bus the display shares with the radio. A `ui-stress` image built with the
 //! environment variable `EM_UI_STRESS_SETTINGS` set first walks once through the settings
@@ -46,14 +45,14 @@ use em_app::ui_bridge::UiHandle;
 use em_app::ui_bridge::{UI_BRIDGE, UiBridge};
 use em_ui::{Canvas, DirtyList, Rect, STRIP_PIXELS, StripPlan, Ui};
 use embassy_time::Instant;
-use esp_hal::dma::DmaTxBuf;
 use esp_hal::gpio::{AnyPin, Output};
 use log::{error, info};
 
 use super::backlight::Backlight;
 use super::input::INPUT;
 use super::st7789::St7789;
-use crate::chip::shared_spi::{DisplaySpi, STRIP_BYTES, STRIP_PIXELS as BUS_STRIP_PIXELS, Window};
+use super::strips::{Pace, Sent, Strips};
+use crate::chip::shared_spi::{DisplaySpi, STRIP_PIXELS as BUS_STRIP_PIXELS, Window};
 
 /// The node the UI drives: the role's UI bridge, with the update controller's flow on the
 /// handheld build.
@@ -104,7 +103,8 @@ pub(super) fn now_ms() -> u32 {
     Instant::now().as_millis() as u32
 }
 
-fn window(r: Rect) -> Window {
+/// `r` as a window of the panel.
+pub(super) fn window(r: Rect) -> Window {
     Window {
         x: r.x,
         y: r.y,
@@ -113,53 +113,34 @@ fn window(r: Rect) -> Window {
     }
 }
 
-/// Renders the UI's view of `r` into `buf`.
-fn render(ui: &Ui, r: Rect, buf: &mut DmaTxBuf) {
-    let len = r.area() as usize * 2;
-    if let Some(bytes) = buf.as_mut_slice().get_mut(..len) {
-        ui.draw(&mut Canvas::new(r, bytes));
+/// `w` as a rectangle of the UI.
+pub(super) fn rect(w: Window) -> Rect {
+    Rect {
+        x: w.x,
+        y: w.y,
+        w: w.w,
+        h: w.h,
     }
 }
 
-/// How the strips of a frame are paced.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Pace {
-    /// Yield to the other tasks between strips (normal drawing).
-    Yield,
-    /// No yield between strips: the whole frame goes out in one run (about 70 ms for the full
-    /// screen). Only for the first frame after the boot splash, so Home replaces the splash in
-    /// one sweep even while the boot's background work (the card's free-space count, paced while
-    /// the display draws) runs. The bus is still taken per strip, so the radio (on its own
-    /// interrupt executor) is not held off.
-    Burst,
-}
-
-/// Draws the rectangles of `dirty`, strip by strip: each is rendered with the bus free, then sent.
-/// Returns the buffer and the number of strips that failed to send.
-pub(super) async fn paint(
+/// Draws the rectangles of `dirty`. Nothing of the backup passphrase page stays in the buffers.
+async fn paint(
     lcd: &mut St7789,
     ui: &Ui,
-    mut buf: DmaTxBuf,
+    strips: &mut Strips,
     dirty: &DirtyList,
     pace: Pace,
-) -> (DmaTxBuf, u32) {
-    let mut failed = 0;
-    for strip in StripPlan::new(dirty, BUS_STRIP_PIXELS) {
-        render(ui, strip, &mut buf);
-        let (sent, result) = lcd.write_window(window(strip), buf).await;
-        buf = sent;
-        if result.is_err() {
-            failed += 1;
-        }
-        // The bus is free here: let the other tasks run between strips.
-        if pace == Pace::Yield {
-            embassy_futures::yield_now().await;
-        }
+) -> Sent {
+    let windows = StripPlan::new(dirty, BUS_STRIP_PIXELS).map(window);
+    let sent = strips
+        .send(lcd, windows, pace, |w, out| {
+            ui.draw(&mut Canvas::new(rect(w), out));
+        })
+        .await;
+    if ui.passphrase_open() {
+        strips.wipe(lcd).await;
     }
-    if pace == Pace::Burst {
-        embassy_futures::yield_now().await;
-    }
-    (buf, failed)
+    sent
 }
 
 /// Reads the node into the UI once the bridge is ready; before that only runs the UI's timers
@@ -192,14 +173,15 @@ pub async fn ui_task(parts: DisplayParts) {
         super::first_frame_done();
         return;
     }
-    let Ok(mut buf) = esp_hal::dma_tx_buffer!(STRIP_BYTES) else {
+    let Some(mut strips) = Strips::take() else {
         error!("display: no DMA strip buffer; no display");
         super::first_frame_done();
         return;
     };
-    if cfg!(any(feature = "verbose-logs", feature = "ui-stress")) {
+    #[cfg(any(feature = "verbose-logs", feature = "ui-stress"))]
+    {
         backlight.set_pct(100);
-        buf = super::bench::run(&mut lcd, buf).await;
+        super::bench::run(&mut lcd, &mut strips).await;
     }
     #[cfg(feature = "handheld-ota")]
     let mut node: Node = em_ui::update_node::WithUpdate {
@@ -212,7 +194,8 @@ pub async fn ui_task(parts: DisplayParts) {
     // PSRAM: in this task's future its 2.7 KiB would be internal memory. Only this task uses it.
     let mut ui = Box::new(Ui::new());
     let _ = ui.take_dirty();
-    let (strips, failed) = paint(&mut lcd, &ui, buf, &DirtyList::full(), Pace::Yield).await;
+    let Sent { failed, .. } =
+        paint(&mut lcd, &ui, &mut strips, &DirtyList::full(), Pace::Yield).await;
     // Light only a drawn picture (at full brightness until the settings were read).
     backlight.set_pct(UI_BRIDGE.backlight_pct());
     // The splash's timer starts now that it can be seen. `tick` reads nothing from the node.
@@ -286,7 +269,7 @@ mod normal {
         lcd: &mut St7789,
         ui: &mut Ui,
         node: &mut Node,
-        mut strips: DmaTxBuf,
+        mut strips: Strips,
         backlight: &mut Backlight,
     ) -> ! {
         let mut pass_open = false;
@@ -451,8 +434,7 @@ mod normal {
                         Pace::Yield
                     };
                     let t0 = Instant::now();
-                    let (s, failed) = paint(lcd, ui, strips, &dirty, pace).await;
-                    strips = s;
+                    let Sent { failed, .. } = paint(lcd, ui, &mut strips, &dirty, pace).await;
                     if failed > 0 {
                         log::warn!("ui: {failed} strips failed to send");
                     }
@@ -517,10 +499,10 @@ mod normal {
             // screen that comes on counts once it is drawn.
             super::super::set_screen_on(ui.screen_on());
             // The passphrase page just closed (and the screen behind it was drawn, if on): no
-            // passphrase pixels may stay in the strip buffer.
+            // passphrase pixels may stay in the strip buffers.
             let open = ui.passphrase_open();
             if pass_open && !open {
-                wipe(&mut strips);
+                strips.wipe(lcd).await;
             }
             pass_open = open;
             if ui.screen_on() {
@@ -747,14 +729,6 @@ mod probe {
     }
 }
 
-/// Overwrites the whole strip buffer with zeros.
-fn wipe(buf: &mut DmaTxBuf) {
-    let b = buf.as_mut_slice();
-    b.fill(0);
-    // The DMA buffer is not read again before the next render: keep the stores.
-    core::hint::black_box(b);
-}
-
 /// The `ui-stress` bench loop: full-screen redraws without pause, and a fixed walk through the
 /// screens so each can be photographed under load.
 #[cfg(feature = "ui-stress")]
@@ -762,6 +736,7 @@ mod stress {
     use em_ui::{InputEvent, Key};
 
     use super::*;
+    use crate::chip::shared_spi::bus_peaks;
 
     const LEFT: InputEvent = InputEvent::Ball { dx: -1, dy: 0 };
     const RIGHT: InputEvent = InputEvent::Ball { dx: 1, dy: 0 };
@@ -881,7 +856,7 @@ mod stress {
         lcd: &mut St7789,
         ui: &mut Ui,
         node: &mut Node,
-        mut strips: DmaTxBuf,
+        mut strips: Strips,
         backlight: &mut Backlight,
     ) -> ! {
         info!("ui-stress: full redraws without pause; screen walk starts at home");
@@ -892,7 +867,7 @@ mod stress {
         if SETTINGS_WALK {
             info!("ui-stress: settings walk first (this changes the node's settings)");
         }
-        let (mut frames, mut failed, mut rate_at) = (0u32, 0u32, now_ms());
+        let (mut frames, mut total, mut rate_at) = (0u32, Sent::default(), now_ms());
         let mut pass_open = false;
         loop {
             let now = now_ms();
@@ -936,20 +911,23 @@ mod stress {
             ui.tick(node, now);
             let _ = ui.take_dirty();
             backlight.set_pct(UI_BRIDGE.backlight_pct());
-            let (s, f) = paint(lcd, ui, strips, &DirtyList::full(), Pace::Yield).await;
-            strips = s;
+            let sent = paint(lcd, ui, &mut strips, &DirtyList::full(), Pace::Yield).await;
             let open = ui.passphrase_open();
             if pass_open && !open {
-                wipe(&mut strips);
+                strips.wipe(lcd).await;
             }
             pass_open = open;
             frames += 1;
-            failed += f;
+            total.add(&sent);
             let since = now_ms().wrapping_sub(rate_at);
             if since >= RATE_MS {
-                info!("ui-stress: {frames} full frames in {since} ms ({failed} strips failed)");
+                let (mean, peaks) = (total.mean(frames), bus_peaks());
+                info!(
+                    "ui-stress: {frames} full frames in {since} ms ({} strips failed); mean {mean}; peaks since boot: radio wait {} display hold {} us",
+                    total.failed, peaks.radio_wait_us, peaks.display_hold_us
+                );
                 frames = 0;
-                failed = 0;
+                total = Sent::default();
                 rate_at = now_ms();
             }
         }

@@ -465,6 +465,8 @@ pub struct FakeBoard {
     pub pm_set: Option<bool>,
     /// The UF2 bootloader version token the board reports.
     pub bootloader: Option<&'static str>,
+    /// What stands for the tested generator; `None`: the platform has none.
+    pub tested_rng: Option<XorShiftRng>,
 }
 
 impl Default for FakeBoard {
@@ -487,11 +489,15 @@ impl Default for FakeBoard {
             pm_window_s: 0,
             pm_set: None,
             bootloader: None,
+            tested_rng: None,
         }
     }
 }
 
 impl Board for FakeBoard {
+    fn tested_rng(&mut self) -> Option<&mut dyn Rng> {
+        self.tested_rng.as_mut().map(|r| r as &mut dyn Rng)
+    }
     fn manufacturer(&self) -> &str {
         self.manufacturer
     }
@@ -801,6 +807,8 @@ pub struct QueueRadio<const N: usize> {
     pub receiving: bool,
     /// Airtime of every frame in ms ([`Self::AIRTIME_MS`] unless a test sets it).
     pub airtime_ms: u32,
+    /// Keeps the started frame on the air: its outcome comes once this is false again.
+    pub hold_outcome: bool,
     outcome: Option<TxOutcome>,
 }
 
@@ -827,6 +835,7 @@ impl<const N: usize> QueueRadio<N> {
             rx_end_ms: 0,
             receiving: false,
             airtime_ms: Self::AIRTIME_MS,
+            hold_outcome: false,
             outcome: None,
         }
     }
@@ -900,6 +909,9 @@ impl<const N: usize> Radio for QueueRadio<N> {
         self.rx_end_ms
     }
     fn take_send_outcome(&mut self) -> Option<TxOutcome> {
+        if self.hold_outcome {
+            return None;
+        }
         self.outcome.take()
     }
     fn is_tx_active(&self) -> bool {
