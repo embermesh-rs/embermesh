@@ -81,8 +81,8 @@ pub trait HostSlot: fmt::Debug + sealed::Sealed {
         storage: &mut S,
         sys: &mut Sys<'_>,
     );
-    /// Stores the owner's switch, then what the extension staged. The extension handles its own
-    /// errors.
+    /// Stores the owner's switch, then tells an extension it stopped, or stores what a running one
+    /// staged. The extension handles its own errors.
     ///
     /// # Errors
     ///
@@ -165,6 +165,8 @@ pub struct ExtHost {
     /// An `ext off` that is not on the volume yet. Not set by a switch that could not be read, nor
     /// by `ext on`: neither may write the file.
     off_unsaved: bool,
+    /// An `ext off` stopped the extension, which has not heard of it yet.
+    tell_off: bool,
     /// The extension was switched off, and a packet of it may still be on the air or be resent:
     /// each step drops what comes back.
     pub(super) sweeping: bool,
@@ -198,6 +200,7 @@ impl HostSlot for ExtHost {
         left_out: LeftOut::No,
         off_stored: false,
         off_unsaved: false,
+        tell_off: false,
         sweeping: false,
         wiped: false,
         persisting: false,
@@ -281,6 +284,7 @@ impl HostSlot for ExtHost {
                 self.off_unsaved = false;
             }
         }
+        self.tell_switched_off(ext);
         self.persist(ext, storage).await;
         r
     }
@@ -297,6 +301,7 @@ impl HostSlot for ExtHost {
             r = ExtStore::new(&mut *storage).write_off(true).await;
             self.off_stored |= r.is_ok();
         }
+        self.tell_switched_off(ext);
         // A halt the platform decided on can come before the save of the last step.
         self.persist(ext, storage).await;
         if self.active() {
@@ -332,6 +337,7 @@ impl ExtHost {
     pub(super) fn order(&mut self, off: bool) {
         self.off_unsaved = off;
         if off {
+            self.tell_off |= self.active();
             self.off = true;
             self.sweeping = true;
             self.persisting = false;
@@ -356,6 +362,14 @@ impl ExtHost {
         self.switch_known = true;
         self.off = read.unwrap_or(true);
         self.off_stored = read.unwrap_or(false);
+    }
+
+    /// Tells the extension once that the owner switched it off. Only after the write of the switch
+    /// was tried: if the hook crashes or hangs, the next start already goes by the order.
+    fn tell_switched_off<X: RepeaterExt>(&mut self, ext: &mut X) {
+        if core::mem::take(&mut self.tell_off) && !self.wiped {
+            ext.on_switched_off();
+        }
     }
 
     /// Runs the extension's `persist` if it is outstanding.

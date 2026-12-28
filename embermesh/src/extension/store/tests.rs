@@ -1,10 +1,13 @@
 use std::boxed::Box;
 use std::format;
+use std::string::String as StdString;
 use std::vec;
 use std::vec::Vec;
 
 use super::*;
 use crate::storage::ram::{RamStorage, block_on};
+
+mod stream;
 
 type Ram = RamStorage<48, 9000>;
 
@@ -130,6 +133,8 @@ fn bad_arguments_write_nothing() {
     let mut r = ram();
     assert_eq!(commit(&mut r, &[(16, b"x")]), UNCHANGED_IO);
     assert_eq!(commit(&mut r, &[(1, b"x"), (1, b"y")]), UNCHANGED_IO);
+    let many: Vec<(u8, &[u8])> = (0..=SECTIONS_MAX).map(|id| (id, &b"x"[..])).collect();
+    assert_eq!(commit(&mut r, &many), UNCHANGED_IO);
     assert_eq!(commit(&mut r, &[]), Ok(()));
     for group in [GROUPS_MAX, 255] {
         assert_eq!(commit_in(&mut r, group, &[(0, b"x")]), UNCHANGED_IO);
@@ -141,6 +146,15 @@ fn bad_arguments_write_nothing() {
     let w = block_on(ExtStore::new(&mut *r).write_guard(&long));
     assert_eq!(w, Err(StoreError::Io));
     assert_eq!((r.ops, r.file_count()), (0, 0));
+}
+
+#[test]
+fn every_section_of_a_group_can_change_at_once() {
+    let mut r = ram();
+    let all: Vec<(u8, &[u8])> = (0..SECTIONS_MAX).map(|id| (id, &b"x"[..])).collect();
+    commit(&mut r, &all).unwrap();
+    commit(&mut r, &all).unwrap();
+    assert!((0..SECTIONS_MAX).all(|id| section(&mut r, id).unwrap() == b"x"));
 }
 
 #[test]
@@ -776,7 +790,12 @@ fn the_commit_future_is_small() {
     let mut r = ram();
     let mut st = ExtStore::new(&mut *r);
     let n = size_of_val(&st.commit(0, &[]));
-    assert!(n < 1700, "{n}");
+    assert!(n < 1800, "{n}");
+    let from = size_of_val(&st.commit_from(0, &[], &mut Slices(&[])));
+    assert!(from < 1700, "{from}");
+    let mut b = [0; 1];
+    let read = size_of_val(&st.read_section_parts(0, 0, &mut b, |_, _| {}));
+    assert!(read < 1000, "{read}");
 }
 
 #[test]

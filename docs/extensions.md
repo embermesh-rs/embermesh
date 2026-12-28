@@ -18,7 +18,7 @@ memory and does nothing.
 | `boot` | The identity and the owner's settings are loaded | Load your state, work out the overlay |
 | `channels` | A group packet arrived | Give the channels with that hash |
 | `on_group_data` | A datagram on one of your channels (the first copy; texts are dropped) | Copy it and return. The repeater still forwards the packet |
-| `on_node_heard` | An advert with a valid signature | Note the node |
+| `on_node_heard` or `on_advert` | An advert with a valid signature | Note the node. Implement one of the two: `on_advert` also gets [how the advert came here](#how-far-a-packet-came) |
 | `allow_forward` | Before a packet is forwarded | Return `false` to refuse it. Change nothing |
 | `overlay` | The role needs a setting | Return the settings you override |
 | `cli` | A command line arrived, from the console or a remote admin | Answer your own commands. A remote admin gets up to 160 bytes |
@@ -27,6 +27,7 @@ memory and does nothing.
 | `next_send`, `on_sent` | After `poll` | Give a packet to send; learn what became of it |
 | `persist` | You asked for it in `poll` or `cli` | Write your state |
 | `before_halt` | Before a restart or power-off | Write what must not be lost |
+| `on_switched_off` | The owner switched your extension off | Wipe secrets from RAM ([Switching an extension off](#switching-an-extension-off)) |
 
 Rules:
 
@@ -48,14 +49,24 @@ Rules:
   time for `ext off`, which cancels it. A restart from `cli` runs at once.
 - The host does not limit how often you ask for `persist`. Each one wears the flash, so collect
   changes and write them together.
-- `on_node_heard` can carry an old timestamp: anyone can send a recorded advert again.
+- `on_node_heard` and `on_advert` can carry an old timestamp: anyone can send a recorded advert again.
 - Keep your state in a `static`, not on the stack. The stack of the nRF boards is small.
 
-`boot` and `poll` get an `ExtEnv`: the time, the random number generator, the public key, the battery
+`boot` and `poll` get an `ExtEnv`: the time, two random number generators, the public key, the battery
 voltage, the packet counters and the airtime of a packet. `sign_reserved` signs a message with the
 node's key, but only a message that starts with the reserved prefix (`RESERVED_SIGN_PREFIX`). There
-is no other way to the private key. Do not make long-term keys with the random number generator: it
-is the one the firmware uses for delays and nonces.
+is no other way to the private key.
+
+| Generator | For | If the hardware source fails |
+|---|---|---|
+| `rng` | Delays and the like | Nothing checks its output |
+| `tested_rng` | Nonces and padding | A block of 16 bytes that repeats the one before it is never handed out: the node restarts |
+
+`tested_rng` is `None` where the platform has none, as in most host tests. The nRF52840, the nRF54L15
+and the ESP32-S3 have one. Without it, leave out what needs it, and do not take `rng` instead. The check
+finds a source that is stuck, not one that is merely poor. The last block stays in RAM for the next
+comparison, so do not take a secret from `tested_rng` that you must wipe later. Do not make long-term
+keys with either generator.
 
 `before_halt` says why the node halts. `OnRequest` is a restart somebody asked for: `reboot`,
 `start dfu`, `start ota`, or your own restart with that cause. `Other` is everything else, such as a
@@ -74,6 +85,28 @@ console and from a remote admin:
   `erase`, `start ota`, `stop ota`, `start dfu`, `poweroff` or `shutdown`.
 - `ext`, alone or followed by a space and anything else.
 
+### How far a packet came
+
+`GroupRx::hop_info` and `AdvertRx::hop` give the route type and the path length byte as received.
+
+**None of it is signed.** Whoever sends or forwards a packet can write any route, hop count and hash
+size. Never take it as proof that a node is a neighbour.
+
+| Packet | `flood_hops` | What it means if nobody lied |
+|---|---|---|
+| Flood | `Some(0)` | Heard from its sender |
+| Flood | `Some(n)` | `n` repeaters forwarded it |
+| Direct | `None` | Not known. It is from a neighbour, or repeaters carried it to the end of its path. Both arrive with an empty path |
+
+- For a direct packet, `hash_size` can be a hint. MeshCore sends a packet for its neighbours with 1 byte
+  per hop, and forwarding keeps the number. So if nobody lied, a direct packet with more than 1 was most
+  likely sent along a path. With 1 it can be either.
+- An advert with `shared` set carries the mark of a node that sends it from its memory. The node it names
+  need not be near, whatever the hops say. `shared == false` proves nothing: anyone can send a recorded
+  advert again without the mark.
+- Only the first copy of an advert is reported. So whoever gets a copy to your node first decides the
+  route, the path and the mark you see.
+
 ## Switching an extension off
 
 The owner has the last word. These commands work on the local console and for a remote admin. The
@@ -84,6 +117,22 @@ repeater answers them itself, before your `cli`:
 | `ext` | Shows `on`, `off`, `off until the restart`, `off until the restart, the node crashed too often` or `off until the restart, for the update` |
 | `ext off` | Stops the extension at once, and keeps it off over restarts |
 | `ext on` | Lets it start again at the next restart |
+
+`ext off` works in this order:
+
+1. No hook runs any more, except the one in step 3. The packets that wait are dropped.
+2. The node saves the switch in `/x/off`.
+3. It calls `on_switched_off`, once, also if step 2 failed. Wipe your secrets from RAM here. The hook
+   gets no storage and returns nothing. Return quickly.
+4. The owner gets the reply.
+
+If your hook crashes or hangs, the node restarts, and your extension stays off, because the switch is
+already saved. Only if step 2 failed does it start again then. The hook does not run when the extension was
+not running: after `ext off` in a start without it ([When the node keeps crashing](#when-the-node-keeps-crashing))
+there is nothing to wipe, because none of its hooks ran in that start.
+
+After a factory reset (`erase`) the hook is not called either. Your secrets then stay in RAM until the
+restart that follows.
 
 While the extension is off, none of its hooks runs, not even `before_halt`. Its channels are closed,
 its settings give way to the owner's, its waiting packets are dropped, and what it had not stored is
@@ -182,6 +231,32 @@ group for each part of your state that lives and dies alone. `commit` replaces s
 one group together: after a power cut you find all the old ones or all the new ones. Two groups are
 never changed together. When one group is lost, the others stay. `delete_group` deletes one group.
 
+`commit` and `read_section` need each section in one piece in RAM. For large sections there are two calls
+that work in parts:
+
+- `commit_from` takes the sections from a `SectionSource`, which you implement: `len` gives the length of
+  a section, `read` its bytes from an offset on. If `len` is `None`, there is nothing to store for that
+  section: the whole commit fails with `Unchanged(Io)` before it writes anything. `Some(0)` stores an
+  empty section. The result, the errors and the free space are those of
+  `commit`. The checksum is made from the bytes that are written, so it always fits them. If `read` gives
+  0 before the end, the commit fails with `Unchanged(Io)` and the old state stays. It is never asked for
+  more than `len`. Do not change your state before the commit has returned.
+- `read_section_parts` gives you a section part by part. It reads the section twice: first it checks all
+  of it, then it hands out the parts and checks again. So you never get parts of a section that is damaged in flash. But
+  the second reading can fail too, and the result comes last. Each part opens the file again, so use a
+  buffer of a few hundred bytes. When the call has returned, or its future was dropped, the buffer holds
+  nothing of the section.
+
+Load a state of several sections with `read_section_parts` like this:
+
+1. Start with an empty state. Read the sections one after the other.
+2. The function that gets the parts cannot stop the reading. Let it keep its own first error, and ignore
+   the parts after it.
+3. If the call gave an error, or your function did, drop or reset everything you read, also from the
+   sections before. Then start again from the first section, or give up. After `Io` you can try again at
+   once. After `Corrupt` it does not help.
+4. Act on the state only when every section gave `Ok` on both sides.
+
 **Plain files.** For data that you can check or fetch again. Names have 1 to 24 characters from
 `a-z`, `0-9`, `_`, `.` and `-`, and must not end in `.tmp`. A write is atomic, but the content is not
 checked when you read it.
@@ -209,6 +284,9 @@ After `Unknown`, do nothing that was to follow the commit. If the new state turn
 your boot code must cope with that: `remove_files` deletes files that are no longer named, but a
 packet that was to be sent is not sent.
 
+If you drop the future of a commit before it is done (a timeout, a `select`), treat it like `Unknown`: the
+old state or the new one is stored, and nobody tells you which.
+
 After a commit that worked, carry out everything that was to follow it, even if one step fails.
 Nothing asks for it a second time.
 
@@ -219,7 +297,7 @@ Nothing asks for it a second time.
 | `NotFound` | Never written, or deleted | Start with an empty state |
 | `Corrupt` | It was written, and it cannot be read | Do not start with an empty state. Ask `is_newer`, and tell the owner |
 | `NoSpace` | It does not fit | Keep the old state, or delete files you can spare |
-| `Io` | The flash failed or is not in use, or an argument is wrong | Try again at the next boot |
+| `Io` | The flash failed or is not in use, or an argument or a `SectionSource` is wrong | You can try a read again at once. If it still fails, try again at the next boot |
 
 When the index of a group cannot be read, `read_section` returns `Corrupt` and `commit` returns
 `IndexLost` for that group. Nothing is overwritten. `is_newer` tells the two causes apart:
@@ -358,7 +436,7 @@ a bench image: it is never released or signed. Do not flash it to a node in use.
 |---|---|
 | `probe` | Shows how often each hook ran, the starts, and the failed starts in a row before this one |
 | `probe store` | Shows the stored number, the result of the last commit and why the last run ended |
-| `probe env` | Shows what the node lends: time, battery, airtime, signing, packets |
+| `probe env` | Shows what the node lends: time, battery, airtime, signing, the tested generator, packets, and how the last advert or datagram came |
 | `probe commit` | Adds one to the stored number and reads it back |
 | `probe overlay on`, `probe overlay off` | Turns the node's local adverts off, and gives the setting back |
 | `probe send` | Sends one packet to the nodes in range. The only thing it ever sends |
