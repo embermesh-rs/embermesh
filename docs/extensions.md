@@ -130,7 +130,8 @@ fault console after 5 failed starts, not after 2.
 
 - A rollback must never lower a replay floor, a revocation or a key version. Keep these apart from what
   you roll back.
-- Do not make the extension the only thing that enforces a security rule. At 4 the repeater runs
+- Do not make the extension the only thing that enforces a security rule. At 4, and after `start ota`
+  on the ESP32-S3, the repeater runs
   without it, and forwards what the extension would refuse.
 
 **Updates over WiFi (ESP32-S3).** `start ota` starts the node without the extension, so that you can
