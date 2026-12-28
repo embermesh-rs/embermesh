@@ -25,10 +25,14 @@ use esp_hal::rtc_cntl::sleep::{LowPower, RtcSleepConfig};
 
 use super::retained;
 use crate::pure::esp_reset::{ESP32S3_CLASSES, is_cpu_exception, reason_bit};
-use crate::pure::panic_mark::{PanicMark, PanicSource};
+use crate::pure::panic_mark::{MAX_COUNT, PanicMark, PanicSource};
 
-/// Run the fault console instead of the mesh after this many unclean boots in a row.
-pub const FAULT_CONSOLE_AFTER_PANICS: u8 = 2;
+/// Run the fault console instead of the mesh after this many unclean boots in a row, in an image without
+/// an extension ([`em_app::fault::panic_limit`] has the limit of every image).
+pub const FAULT_CONSOLE_AFTER_PANICS: u8 = em_app::fault::PANIC_LIMIT;
+
+// The marker must be able to count to the highest limit.
+const _: () = assert!(em_app::fault::panic_limit(true) <= MAX_COUNT);
 
 /// How long [`deep_sleep`] waits for the wake button to be released before it sleeps anyway.
 const RELEASE_WAIT_MS: u32 = 5_000;
@@ -63,7 +67,7 @@ impl ResetInfo {
         self.carried
     }
 
-    /// Whether the node should run the fault console instead of the mesh.
+    /// Whether a node without an extension should run the fault console instead of the mesh.
     pub fn needs_fault_console(&self) -> bool {
         self.consecutive_panics() >= FAULT_CONSOLE_AFTER_PANICS
     }

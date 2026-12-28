@@ -213,7 +213,7 @@ async fn bringup_task(spawner: Spawner, early: Early) -> ! {
 #[cortex_m_rt::entry]
 fn main() -> ! {
     static EXECUTOR: StaticCell<Executor> = StaticCell::new();
-    let early = fw_nrf::early_init::<AblabsXiaoNrf54l15Lr2021>(RoleKind::Repeater);
+    let early = fw_nrf::early_init::<AblabsXiaoNrf54l15Lr2021>(RoleKind::Repeater, false);
     EXECUTOR
         .init(Executor::new())
         .run(|spawner| match bringup_task(spawner, early) {

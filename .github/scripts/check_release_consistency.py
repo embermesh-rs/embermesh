@@ -95,9 +95,13 @@ def stub_inputs(root):
     # Files that must never be published: collect-assets.sh must not pick them up.
     for name in ("xiao_nrf54l15_companion-dev.hex", "p256_selftest.uf2", "bringup.uf2", "bringup_t1000e.uf2",
                  "xiao_nrf52840_maint.uf2", "xiao_nrf52840_companion-dmg-test.uf2",
+                 "xiao_nrf52840_repeater-ext-probe.uf2", "xiao_nrf52840_repeater-ext-probe-ota.zip",
+                 "xiao_nrf54l15_repeater-ext-probe.hex", "xiao_nrf54l15_repeater-ext-probe.elf",
                  "xiao_nrf52840_wipe.uf2", "xiao_nrf52840_wipe-ota.zip",
                  "xiao_nrf52840_WIPE-identity-and-contacts.uf2"):
         put(os.path.join(out, name))
+    for ext in (".ota", "-merged.bin"):
+        put(os.path.join(esp, f"xiao_esp32s3_repeater-ext-probe{ext}"))
     for board in ("xiao_esp32s3", "rak3112", "lilygo_tbeam_1w", "station_g2"):
         for role in ("companion", "repeater", "room_server", "repeater_uplink", "room_server_uplink",
                      "sensor", "kiss", "observer"):

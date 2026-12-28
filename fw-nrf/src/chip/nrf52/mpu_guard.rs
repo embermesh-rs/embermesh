@@ -1,7 +1,7 @@
 //! A 32-byte no-access MPU guard at the bottom of the main stack, and the stack high-water mark
 //! from `cortex-m-rt`'s `paint-stack`.
 //!
-//! `build.rs` makes the stack a fixed block at the top of RAM (`_stack_end`..`_stack_start`).
+//! `memory_x.rs` makes the stack a fixed block at the top of RAM (`_stack_end`..`_stack_start`).
 //! The lowest 32 bytes become a no-access MPU region: a stack overflow touches them, takes a
 //! fault (a HardFault; see `boot.rs`) and resets with a panic marker instead of silently
 //! corrupting statics. MPSL, the SoftDevice Controller and the radio executor do not use the MPU.

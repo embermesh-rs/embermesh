@@ -70,14 +70,48 @@ impl core::fmt::Debug for Dog {
     }
 }
 
-/// Starts the watchdog (or adopts the one that is running). `None` if disabled by [`WATCHDOG`]
-/// or if a running watchdog cannot be adopted.
-pub fn start(wdt: Peri<'static, WdtPeri>) -> Option<Dog> {
-    let secs = WATCHDOG?;
+/// The configuration of a watchdog of `secs` seconds.
+fn config(secs: u32) -> Config {
     let mut want = Config::default();
     want.timeout_ticks = secs * 32_768;
     want.action_during_sleep = SleepConfig::Run;
     want.action_during_debug_halt = HaltConfig::Pause;
+    want
+}
+
+/// Starts the watchdog before [`start`], which then adopts it: for code that runs before the board
+/// task feeds it. Does what the driver does, on the registers, because the driver keeps the
+/// peripheral. A watchdog that runs already is only reloaded; nothing happens if it is disabled by
+/// [`WATCHDOG`].
+pub fn start_ahead(_wdt: &Peri<'static, WdtPeri>) {
+    let Some(secs) = WATCHDOG else {
+        return;
+    };
+    let wdt = WDT_REGS;
+    #[cfg(not(feature = "nrf54l15"))]
+    let running = wdt.runstatus().read().runstatus();
+    #[cfg(feature = "nrf54l15")]
+    let running = wdt.runstatus().read().runstatuswdt();
+    if !running {
+        let want = config(secs);
+        wdt.config().write(|w| {
+            w.set_sleep(want.action_during_sleep);
+            w.set_halt(want.action_during_debug_halt);
+        });
+        wdt.intenset().write(|w| w.set_timeout(true));
+        wdt.crv().write_value(want.timeout_ticks);
+        // One reload channel, as `start` asks for.
+        wdt.rren().write(|w| w.set_rr(0, true));
+        wdt.tasks_start().write_value(1);
+    }
+    kick();
+}
+
+/// Starts the watchdog (or adopts the one that is running). `None` if disabled by [`WATCHDOG`]
+/// or if a running watchdog cannot be adopted.
+pub fn start(wdt: Peri<'static, WdtPeri>) -> Option<Dog> {
+    let secs = WATCHDOG?;
+    let want = config(secs);
     let (wdt, handle) = match Watchdog::try_new::<_, 1>(wdt, want) {
         Ok((w, [h])) => (w, h),
         Err(wdt) => {

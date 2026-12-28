@@ -14,7 +14,7 @@ memory and does nothing.
 
 | Hook | When it is called | What you do |
 |---|---|---|
-| `early_boot` | Before the radio and the role start. Your platform code calls `BootInPlace::early_boot` | Read the guard record, count the boot, write it |
+| `early_boot` | Before the radio and the role start | Read the guard record, count the boot, write it. You get the number of failed starts in a row ([When the node keeps crashing](#when-the-node-keeps-crashing)) |
 | `boot` | The identity and the owner's settings are loaded | Load your state, work out the overlay |
 | `channels` | A group packet arrived | Give the channels with that hash |
 | `on_group_data` | A datagram on one of your channels (the first copy; texts are dropped) | Copy it and return. The repeater still forwards the packet |
@@ -81,7 +81,7 @@ repeater answers them itself, before your `cli`:
 
 | Command | Effect |
 |---|---|
-| `ext` | Shows `on`, `off` or `off until the restart` |
+| `ext` | Shows `on`, `off`, `off until the restart`, `off until the restart, the node crashed too often` or `off until the restart, for the update` |
 | `ext off` | Stops the extension at once, and keeps it off over restarts |
 | `ext on` | Lets it start again at the next restart |
 
@@ -102,6 +102,53 @@ in the next step, and once more before a restart by command.
 
 During a `region load` the switch does not work: `ext off` or `ext on` ends the load, or becomes an
 entry of the list if the line is indented. Send it again after the load.
+
+## When the node keeps crashing
+
+The node counts the starts in a row that failed. A start failed if the node crashed, or if the
+watchdog reset it. The count goes back to 0 when the node has run well for a minute, and after a
+restart somebody asked for, a press of the reset button or a power loss.
+
+| Failed starts in a row | What happens at the next start |
+|---|---|
+| 1, 2 | A normal start |
+| 3 | A normal start, and your extension should undo what it changed last. The role does nothing: you get the number in `early_boot` |
+| 4 | The repeater runs without the extension until the next restart. No hook is called. `ext` says so |
+| 5 | The node stays in the fault console, off the air: it fails without the extension too. An image without an extension stops there after 2 |
+
+The numbers are constants in `embermesh/src/extension/crash.rs`, one set for all chips.
+
+At 4, nothing is written to `/x/off`. After a minute the count is 0, so the next restart tries the
+extension again. The node does not restart by itself, so the extension stays out until somebody
+restarts it, however long that takes. Until then, the owner can use the switch as always: `ext off`
+keeps the extension off after the restart too, and `ext on` lets it start at the restart.
+
+The limits are the same while the owner has switched the extension off: such a node also stops in the
+fault console after 5 failed starts, not after 2.
+
+**Anyone who can crash the node can cause both steps.** So:
+
+- A rollback must never lower a replay floor, a revocation or a key version. Keep these apart from what
+  you roll back.
+- Do not make the extension the only thing that enforces a security rule. At 4, and after `start ota`
+  on the ESP32-S3, the repeater runs
+  without it, and forwards what the extension would refuse.
+
+**Updates over WiFi (ESP32-S3).** `start ota` starts the node without the extension, so that you can
+replace one that crashes at every start. `ext` answers `off until the restart, for the update`. Nothing
+is written to `/x/off`, and the next normal start has the extension again.
+
+What this does not catch:
+
+- An extension that crashes later than a minute after the start. Each such crash counts from 0, so the
+  node restarts again and again. Count these crashes yourself, in the guard record.
+- A bad update of an ESP32-S3 over WiFi. A new image is unconfirmed until it has run for a minute. If it
+  fails twice in a row before that, the node goes back to the old image ([ota.md](ota.md#revert-after-a-bad-update)),
+  which counts from 0. So your extension never sees 3 there. A confirmed image, or one flashed over
+  USB, goes through all the steps.
+
+`early_boot` runs under the 30-second watchdog, so a start that hangs there counts
+as a failed one.
 
 ## Overriding settings
 
@@ -204,3 +251,124 @@ part of it that still reads as good. Call `delete_group` again: it finishes the 
   blocks can be refused when plain files take the room. Delete some of them then.
 - Replacing the guard record works even with no free block. It does not work when the flash itself
   fails.
+
+## Building an image
+
+**ESP32-S3: build with your own update key.** The node's OTA mode installs only updates signed with the
+key in the running image. An image without a key would install anything from anyone in range. So the
+build stops unless `EM_OTA_PUBKEY` is set to the public key of your update key ([ota.md](ota.md)):
+
+```sh
+EM_OTA_PUBKEY=<64 hex digits> cargo build --release
+```
+
+For a test on the bench, the feature `unsigned-ota` of `fw-esp` builds without a key. Never put such an
+image on a node in use.
+
+There is no tool yet that packs your image as a signed `.ota` file. Update your nodes over USB. `cargo
+xtask sign` signs only an existing `.ota` file, built with the same key and not a bench image, and only
+`cargo xtask build` makes such files, for the images of this repository.
+
+You need a binary project of your own, next to a checkout of `embermesh` and one of `ember-meshcore`.
+The whole program is one macro call:
+
+```rust
+#![no_std]
+#![no_main]
+
+fw_nrf::firmware!(
+    fw_nrf::boards::xiao_nrf52840::XiaoNrf52840,
+    Repeater,
+    MyExt,
+    MyExt::blank()
+);
+```
+
+On the ESP32-S3 it is `fw_esp::firmware!` with a board of `fw_esp::boards`. The last argument is the
+extension's value before the start, a constant expression.
+
+**Every byte of the blank must be zero.** It is part of the role's static in `.bss`, which has no room
+for a start value. Use an `enum` whose first variant is 0, `None` only where it is all zero bytes, and
+set other start values in `early_boot` or `boot`. A blank that breaks the rule fails the build:
+`section '.bss.em_role' cannot have non-zero bytes` (or `initializers`). To find the byte, copy the test
+`repeater_with_the_probe_blank_is_all_zero` from `em-host/tests/blank_zero.rs`: it prints the offset.
+
+### What the project needs
+
+Cargo reads patches, profiles and flags only from the project it builds, so copy them. Keep the
+copies the same as the originals when you update.
+
+| What | From |
+|---|---|
+| `[patch.crates-io]` and `[profile.release]` (with its `package` tables) | `fw-nrf/Cargo.toml` or `fw-esp/Cargo.toml`, with the paths changed |
+| `Cargo.lock`, to start with the tested versions | The same directory |
+| `rust-toolchain.toml` | The same directory |
+| `.cargo/config.toml` | The same directory, with the paths changed |
+
+Dependencies, besides `embermesh` and `meshcore` (package `ember-meshcore`):
+
+| Chip | Crates |
+|---|---|
+| nRF | `fw-nrf`, `embassy-executor`, `cortex-m-rt`. For the nRF54L15, `fw-nrf` with `default-features = false` and the feature `nrf54l15` |
+| ESP32-S3 | `fw-esp` with the features `ota-ap`, `light-sleep` and `warn-logs`, `embassy-executor`, `esp-hal` |
+
+The macro names the crates after `fw-nrf` and `fw-esp` directly, so each must be a dependency of the project. Use
+the versions of `fw-nrf` or `fw-esp`. Do not turn on an uplink or a bridge feature: the build fails.
+
+The build script on the nRF chips writes the memory layout:
+
+```rust
+#[path = "../embermesh/fw-nrf/memory_x.rs"]
+mod memory_x;
+
+fn main() {
+    // The name of the binary, the chip, and where the application starts on this board.
+    memory_x::emit(&[("my_repeater", memory_x::Chip::Nrf52, 0x0002_7000)]);
+}
+```
+
+The table in `fw-nrf/build.rs` has the start address of every board. A wrong one overwrites the
+SoftDevice or does not start. On the ESP32-S3 the build script is:
+
+```rust
+fn main() {
+    println!("cargo:rustc-link-arg=-Tlinkall.x");
+    println!("cargo:rustc-link-arg=-Wl,--no-warn-rwx-segments");
+}
+```
+
+There, the macro also asks for features that your project does not have. This stops the warnings:
+
+```toml
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("coex-spike", "companion-wifi", "lua-apps", "tdeck-ui"))'] }
+```
+
+`cargo xtask build` makes only the images of this repository. Its checks of the image size, the free
+RAM and the main stack do not run for yours, so check those yourself.
+
+## The test extension
+
+`cargo xtask build <board> repeater --ext-probe` builds a repeater with a small test extension, for the
+XIAO nRF52840, the XIAO nRF54L15 and the XIAO ESP32-S3. `cargo xtask flash` takes the same option. It is
+a bench image: it is never released or signed. Do not flash it to a node in use. The source,
+`em-app/src/ext_probe.rs`, is also an example that uses every hook.
+
+| Command | What it does |
+|---|---|
+| `probe` | Shows how often each hook ran, the starts, and the failed starts in a row before this one |
+| `probe store` | Shows the stored number, the result of the last commit and why the last run ended |
+| `probe env` | Shows what the node lends: time, battery, airtime, signing, packets |
+| `probe commit` | Adds one to the stored number and reads it back |
+| `probe overlay on`, `probe overlay off` | Turns the node's local adverts off, and gives the setting back |
+| `probe send` | Sends one packet to the nodes in range. The only thing it ever sends |
+| `probe restart` | Restarts the node |
+| `probe crash` | Crashes at once |
+| `probe crash-boot <1-5>` | Restarts. That many starts then crash, one after the other |
+| `probe hang-boot [1-5]` | The same, but the starts hang, and the watchdog ends each after 30 seconds. Without a number, one start |
+
+The first three also work for a remote admin, the others only on the local console.
+
+To test the limits on a board, use `probe crash-boot` or `probe hang-boot`: after 3 the node runs with the extension, and
+`probe` shows `failed 3`. After 4 `ext` answers `off until the restart, the node crashed too often`.
+After 5 the node is in the fault console; `reboot` there starts it again with the extension.

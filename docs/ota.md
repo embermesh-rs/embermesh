@@ -305,6 +305,12 @@ To leave OTA mode without updating, send `stop ota`. The node replies `OTA stopp
 normal operation. Outside OTA mode it replies `OTA not active`. Sending `start ota` while in OTA
 mode replies `OTA already active` and does not extend the time limits.
 
+### A repeater with an extension
+
+A repeater can be built with an [extension](extensions.md). In OTA mode it runs without it, so an
+extension that crashes at every start cannot stop the update. The extension is back at the next normal
+start.
+
 ### Protect the hotspot
 
 By default the hotspot is open, so anyone in range can join it. On a release image they still cannot

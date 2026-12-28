@@ -3,8 +3,8 @@
 //!
 //! The application starts right after the SoftDevice (0x26000 or 0x27000: per board, set by
 //! `build.rs`, so there is no `APP_START` here) and ends at [`APP_END`], where the bond store
-//! begins; `/lfs` follows it and the bootloader starts at 0xF4000. `build.rs` keeps its own copy
-//! of these numbers (a build script cannot import the crate) and exports them as
+//! begins; `/lfs` follows it and the bootloader starts at 0xF4000. `memory_x.rs` keeps its own
+//! copy of these numbers (a build script cannot import the crate) and `build.rs` exports them as
 //! `EM_NRF52_*`; the assertions below fail the build if the two ever differ.
 
 use crate::parse_u32;

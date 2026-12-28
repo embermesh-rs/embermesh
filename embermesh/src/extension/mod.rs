@@ -11,9 +11,12 @@
 //!
 //! The owner can switch an extension off (`ext off`, on the console or as a remote admin). Then
 //! none of its hooks runs, not even [`RepeaterExt::before_halt`], until `ext on` and a restart.
+//! The role does the same for one start when the node failed at too many in a row, or when it starts
+//! only to take an update ([`crash`]).
 //!
 //! An extension's state belongs in a static of the binary, never on the stack or in a future.
 
+pub mod crash;
 pub mod overlay;
 pub mod store;
 
@@ -49,7 +52,13 @@ pub trait RepeaterExt {
     type Host: HostSlot;
 
     /// Before the radio and the role start: read the guard record, count the boot, write it.
-    async fn early_boot<S: Storage>(&mut self, st: &mut ExtStore<'_, S>);
+    ///
+    /// `unclean` is how many starts in a row failed before this one, as the platform counts them:
+    /// 0 after a restart that was asked for, after a power loss and after a run of a minute. From
+    /// [`ROLL_BACK_AT`](crash::ROLL_BACK_AT) on, undo what changed last, but nothing that guards
+    /// the node (its doc says what). From [`LEAVE_OUT_AT`](crash::LEAVE_OUT_AT) on, and in a start
+    /// for an update, no hook is called, so it is always less.
+    async fn early_boot<S: Storage>(&mut self, st: &mut ExtStore<'_, S>, unclean: u8);
 
     /// The identity and the owner's settings are loaded; timers and mesh have not started.
     /// Restore the state in place, commit what the boot changed, work out the overlay. After an
@@ -113,7 +122,7 @@ impl RepeaterExt for NoExt {
     const PRESENT: bool = false;
     type Host = NoHost;
 
-    async fn early_boot<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>) {}
+    async fn early_boot<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>, _unclean: u8) {}
 
     async fn boot<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>, _env: &mut ExtEnv<'_>) {}
 
@@ -406,7 +415,7 @@ mod tests {
         {
             let mut st = ExtStore::new(&mut ram);
             block_on(async {
-                x.early_boot(&mut st).await;
+                x.early_boot(&mut st, 0).await;
                 x.boot(&mut st, &mut env).await;
                 x.persist(&mut st).await;
                 x.before_halt(&mut st, HaltCause::Other).await;

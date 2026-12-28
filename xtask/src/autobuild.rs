@@ -64,6 +64,7 @@ pub fn for_flash(
         settings_probe: args.settings_probe,
         ota_bench: args.ota_bench,
         lua_bench: args.lua_bench,
+        ext_probe: args.ext_probe,
         ..plain(args.image, args.dev)
     };
     run(&path, why.as_deref(), &wanted, build)
@@ -139,6 +140,7 @@ fn plain(img: &'static Image, dev: bool) -> BuildArgs {
         settings_probe: false,
         ota_bench: false,
         lua_bench: false,
+        ext_probe: false,
     }
 }
 
@@ -362,6 +364,18 @@ mod tests {
                 "flash tdeck companion --lua-bench --serial AA:BB:CC:DD:EE:FF",
                 "fw-esp/out/lilygo_tdeck_companion-lua-bench.elf",
             ),
+            (
+                "flash xiao repeater --ext-probe --serial ABC123",
+                "fw-nrf/out/xiao_nrf52840_repeater-ext-probe.uf2",
+            ),
+            (
+                "flash xiao54 repeater --ext-probe",
+                "fw-nrf/out/xiao_nrf54l15_repeater-ext-probe.elf",
+            ),
+            (
+                "flash xiaos3 repeater --ext-probe --serial AA:BB:CC:DD:EE:FF",
+                "fw-esp/out/xiao_esp32s3_repeater-ext-probe.elf",
+            ),
         ] {
             let dir = Scratch::new();
             let args = flash_args(line);
@@ -374,6 +388,7 @@ mod tests {
             assert_eq!(b.selection, Selection::One(args.image, args.dev));
             assert_eq!(b.crypto_v2, args.crypto_v2);
             assert_eq!(b.lua_bench, args.lua_bench);
+            assert_eq!(b.ext_probe, args.ext_probe);
             // Now it is there.
             let (r, built) = flash_run(&dir.0, line, true);
             r.unwrap();

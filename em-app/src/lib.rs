@@ -16,6 +16,7 @@
 //! - `frame-hexdump`: dump frames to the log, redacting secret-bearing opcodes (off).
 //! - `ui`: the on-device chat UI bridge (`ui_bridge`) over the companion's UI tap; needs a heap.
 //! - `sd`: the microSD card side of the UI bridge (`ui_bridge::sd`) for the firmware storage task.
+//! - `ext-probe`: the bench extension that tries every hook (`ext_probe`); never shipped.
 //! - `lfs-cache`: a two-block read cache under littlefs and fewer scans of the volume, for boards with RAM to spare; needs a heap.
 
 #![no_std]
@@ -47,6 +48,8 @@ pub mod ble;
 #[cfg(feature = "bridge")]
 pub mod bridge;
 pub mod clock;
+#[cfg(any(test, feature = "ext-probe"))]
+pub mod ext_probe;
 pub mod fault;
 pub mod gps;
 pub mod link;
@@ -63,10 +66,14 @@ pub mod trace;
 pub mod ui_bridge;
 pub mod uplink;
 
+/// Whether the bench extension of the feature `ext-probe` is compiled in. The firmware checks that
+/// such an image is marked as a bench image.
+pub const EXT_PROBE: bool = cfg!(feature = "ext-probe");
+
 pub use clock::RetainedSink;
 pub use link::MultiLink;
 pub use log::LogRing;
-pub use mesh_task::{MeshHooks, MeshIo, boot_role, run_mesh};
+pub use mesh_task::{MeshHooks, MeshIo, boot_role, early_boot, run_mesh};
 pub use port_radio::{PortRadio, install_port};
 pub use radio_ctl::RadioCtlAdapter;
 pub use rng::{

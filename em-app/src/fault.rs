@@ -1,15 +1,28 @@
 //! The fault console: what runs instead of the mesh after repeated panics. The firmware reads USB console bytes, feeds them to a [`FaultConsole`] and acts on
 //! the [`FaultCmd`] it returns.
 
+use embermesh::extension::crash;
 use heapless::Vec;
 
 /// Consecutive panics (reset reason marker) after which the node stays in the fault console
 /// instead of booting the mesh again.
 pub const PANIC_LIMIT: u8 = 2;
 
-/// Whether `consecutive_panics` panics in a row call for the fault console.
-pub const fn should_enter_fault_console(consecutive_panics: u8) -> bool {
-    consecutive_panics >= PANIC_LIMIT
+/// The limit of an image: [`PANIC_LIMIT`], or more for a role with an extension (`has_ext`,
+/// [`Role::HAS_EXT`](embermesh::role::Role::HAS_EXT)), which first tries to run without it
+/// ([`embermesh::extension::crash`]).
+pub const fn panic_limit(has_ext: bool) -> u8 {
+    if has_ext {
+        crash::FAULT_CONSOLE_AT
+    } else {
+        PANIC_LIMIT
+    }
+}
+
+/// Whether `consecutive_panics` panics in a row call for the fault console in an image whose role
+/// has an extension (`has_ext`) or none.
+pub const fn should_enter_fault_console(consecutive_panics: u8, has_ext: bool) -> bool {
+    consecutive_panics >= panic_limit(has_ext)
 }
 
 /// The prompt line printed when the fault console starts.
@@ -150,10 +163,25 @@ mod tests {
     }
 
     #[test]
-    fn panic_limit() {
-        assert!(!should_enter_fault_console(0));
-        assert!(!should_enter_fault_console(1));
-        assert!(should_enter_fault_console(2));
-        assert!(should_enter_fault_console(255));
+    fn a_role_without_an_extension_stops_at_two() {
+        assert!(!should_enter_fault_console(0, false));
+        assert!(!should_enter_fault_console(1, false));
+        assert!(should_enter_fault_console(2, false));
+        assert!(should_enter_fault_console(255, false));
+    }
+
+    #[test]
+    fn an_extension_gets_its_steps_before_the_fault_console() {
+        assert_eq!((panic_limit(false), panic_limit(true)), (2, 5));
+        let left_out = |unclean| crash::Start::after(unclean).left_out();
+        assert_eq!((crash::ROLL_BACK_AT, crash::LEAVE_OUT_AT), (3, 4));
+        for n in 0..=4 {
+            assert!(!should_enter_fault_console(n, true), "{n}");
+            assert_eq!(left_out(n) == crash::LeftOut::Crashes, n == 4, "{n}");
+        }
+        assert_eq!(crash::Start::UPDATE.left_out(), crash::LeftOut::Update);
+        assert!(should_enter_fault_console(5, true));
+        assert!(should_enter_fault_console(255, true));
+        assert_eq!(left_out(255), crash::LeftOut::Crashes);
     }
 }

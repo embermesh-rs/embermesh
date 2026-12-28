@@ -69,6 +69,7 @@ use crate::cli_console::{CliConsole, ConsoleInput, begin_reply, finish_reply};
 use crate::datastore::ServerStore;
 use crate::effects::{Effects, ModemConfig, RadioChange, RebootKind, SaveMask};
 use crate::ext::timesync::MeshTimeSync;
+use crate::extension::crash::Start;
 use crate::extension::{
     ExtCli, ExtEnv, FwdCounters, HaltCause, NoExt, RepeaterExt, SendResult, Sender,
 };
@@ -842,14 +843,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
         let off = match line {
             b"ext" => {
                 let g = self.zc.inner().ext_host.get()?;
-                answer(
-                    reply,
-                    match (g.off, g.off_stored) {
-                        (false, _) => "> on",
-                        (true, true) => "> off",
-                        (true, false) => "> off until the restart",
-                    },
-                );
+                answer(reply, g.status());
                 return Some(fx);
             }
             b"ext on" => false,
@@ -1098,9 +1092,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
 impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt, S: Storage> BootInPlace<S>
     for RepeaterRole<R, A, B, X>
 {
-    async fn early_boot(&mut self, storage: &mut S) {
+    async fn early_boot(&mut self, storage: &mut S, start: Start) {
         let h = self.zc.inner_mut();
-        h.ext_host.early_boot(&mut h.ext, storage).await;
+        h.ext_host.early_boot(&mut h.ext, storage, start).await;
     }
 
     /// See [`RepeaterRole::boot`]. On an error the role is left half-filled and must not be run.
