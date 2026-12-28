@@ -94,6 +94,7 @@ use chip::rng::{NrfEntropy, SdcRng};
 use chip::saadc::BatterySampler;
 use chip::wdt::Dog;
 use chip::{ChipParts, FlashPeri, WdtPeri, boot, mpsl, mpu_guard, radio, retained, wdt};
+use pure::erase::{Erased, Part};
 
 pub use em_app::PortRadio;
 pub use em_app::ble::BleLink;
@@ -386,18 +387,24 @@ impl FaultFlash {
 }
 
 /// Erases the bond store and `/lfs` one page at a time, feeding the watchdog and yielding to the
-/// USB task between pages (the whole range takes seconds; a blocking erase would starve both).
-async fn erase_all(flash: &mut FaultFlash, dog: &mut Option<Dog>) -> bool {
+/// USB task between pages (the whole range takes seconds; a blocking erase would starve both). A page
+/// that fails does not keep the others from being erased.
+async fn erase_all(flash: &mut FaultFlash, dog: &mut Option<Dog>) -> Erased {
+    let mut done = Erased::default();
     for addr in (BOND_START..LFS_START + LFS_LEN).step_by(pure::window::PAGE as usize) {
         if !flash.erase_page(addr) {
-            return false;
+            done.failed(if addr < LFS_START {
+                Part::Bonds
+            } else {
+                Part::Lfs
+            });
         }
         if let Some(d) = dog.as_mut() {
             d.feed();
         }
         embassy_futures::yield_now().await;
     }
-    true
+    done
 }
 
 /// The fault console (Data flow step 6): after repeated panics the mesh does not start; a USB
@@ -445,14 +452,7 @@ async fn fault_console(flash: FaultFlash, wdt: Peri<'static, WdtPeri>, companion
                         let done = erase_all(&mut flash, &mut dog).await;
                         // `/ext` (QSPI) is not formatted here: the console runs without the
                         // QSPI driver, and a 2 MB wipe is a long, watchdog-bound job.
-                        out_write(
-                            &mut out,
-                            if done {
-                                b"erased bonds and /lfs; /ext was kept\r\n> "
-                            } else {
-                                b"erase failed\r\n> "
-                            },
-                        );
+                        out_write(&mut out, done.report().as_bytes());
                     }
                     None => {}
                 }
