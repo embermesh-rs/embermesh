@@ -1156,7 +1156,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt, S: Storage> BootInP
                     &mut handler.ext,
                     &id,
                     self.mesh.dispatcher().radio(),
-                    store.storage(),
+                    // The storage itself, as in `early_boot` and `before_halt`: with the borrow
+                    // of it as a second type, the image has all store code of an extension twice.
+                    &mut **store.storage(),
                     sys,
                 )
                 .await;
@@ -1428,7 +1430,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt, S: Storage> Persist
             // a remote `ext on|off` is stored after the timestamp that stops its replay. If that
             // write failed the switch is stored all the same: the owner's order counts for more.
             let h = self.zc.inner_mut();
-            let r = h.ext_host.save(&mut h.ext, store.storage()).await;
+            let r = h.ext_host.save(&mut h.ext, &mut **store.storage()).await;
             note(SaveMask::EXT, r);
         }
         // Last, so the log never takes space a store above still needed.
