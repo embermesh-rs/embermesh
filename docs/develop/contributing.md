@@ -182,14 +182,16 @@ Connect, save a backup, then on the Install tab open "Install my own EmberMesh b
 file from my computer", and choose the `-merged.bin` (ESP32-S3), `.uf2` (nRF52840) or `.hex`
 (nRF54L15). The page calls the file unverified. It keeps the identity and contacts, and refuses an
 ESP32-S3 file made for another EmberMesh board. On nRF52840 the tester can instead send the
-`-ota.zip` from a phone with the nRF Device Firmware Update app ([ota.md](../ota.md)).
+`-ota.zip` from a phone with the nRF Device Firmware Update app, unless its bootloader is GDFU
+([ota.md](../ota.md)).
 
 Limits:
 
 - A test build is not a release. Nothing is tagged, published or signed, and it does not count for
   one.
 - The node reports the plain version, such as `v1.19.0.1`, not the commit.
-- ESP32-S3 images carry the release public key, so the node takes signed official updates later.
+- ESP32-S3 images carry the release public key, so a role with OTA updates (not sensor and KISS)
+  takes signed official ones later.
   There is no `.ota` file, because an unsigned one is refused: the tester flashes over USB.
 - Boards with the status `unreleased`, and tool and debug images, are never built.
 - A size-gate warning does not stop a test build, although CI fails on it.

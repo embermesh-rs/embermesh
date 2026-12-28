@@ -66,13 +66,15 @@ The page calls the file unverified, because it is not in a signed release.
 TEXT
   case "$chip" in
     nrf52840)
-      echo "Or send the -ota.zip from a phone with the nRF Device Firmware Update app."
+      echo "Or, if the node has an OTAFIX or another Bluetooth bootloader (not GDFU, which takes no update"
+      echo "from a phone), send the -ota.zip with the nRF Device Firmware Update app."
       ;;
     nrf54l15)
       echo "Or, from a checkout, flash over SWD: cargo xtask flash $alias --image <file>.elf"
       ;;
     esp32s3)
-      echo "There is no .ota file. The node still takes signed official updates afterwards."
+      echo "There is no .ota file. Go back to a release over USB, or, for a role whose release has an .ota"
+      echo "file (not sensor and kiss), with that signed update."
       ;;
   esac
   echo "How: https://github.com/${GITHUB_REPOSITORY:-embermesh-rs/embermesh}/blob/$COMMIT/docs/flashing.md"

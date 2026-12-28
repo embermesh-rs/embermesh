@@ -36,8 +36,8 @@ it).
 
 Check the file against `SHA256SUMS` from the same release before you use it.
 
-If you build the firmware yourself, `cargo xtask build` writes the same files, with two
-differences. An ESP32-S3 `.ota` is unsigned, and a build made without an OTA key is a dev build
+If you build the firmware yourself, `cargo xtask build` writes the same files, with three
+differences. Their names have no `<tag>` (`xiao_nrf52840_repeater-ota.zip`). An ESP32-S3 `.ota` is unsigned, and a build made without an OTA key is a dev build
 (see [Dev builds](#dev-builds)). See [building.md](building.md#ota-packages).
 
 ## nRF52840 boards (BLE DFU)
@@ -295,10 +295,10 @@ You need:
 
    ```text
    ver
-   EmberMesh v1.19.0.1 (Build: 7 Dec 2026)
+   EmberMesh v1.19.0.2 (Build: 7 Jan 2027)
    ```
 
-   A pre-release adds its number: `EmberMesh v1.19.0.1-rc.8`.
+   A pre-release adds its number: `EmberMesh v1.19.0.2-rc.1`.
 
 The upload page shows the board, the role and the firmware version the node runs now. Use it to
 pick the matching file.

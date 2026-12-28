@@ -91,9 +91,14 @@ jobs:
           [ -n "$ref" ] || ref="$("$RUNNER_TEMP/scripts/ember-meshcore-ref.sh" .github/ember-meshcore-ref)"
           sha="$("$RUNNER_TEMP/scripts/ember-meshcore-sha.sh" "$ref")"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - uses: ./embermesh/.github/actions/ember-meshcore
+      # Not with the ember-meshcore action of the commit under test: an older one takes no ref, and
+      # would build with another library than BUILD.txt names.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: ${{ github.repository_owner }}/ember-meshcore
           ref: ${{ steps.library.outputs.sha }}
+          path: ember-meshcore
+          persist-credentials: false
       - name: Install the stable host toolchain from rust-toolchain.toml
         working-directory: embermesh
         run: rustup toolchain install
@@ -158,9 +163,12 @@ jobs:
           path: workflow
           sparse-checkout: .github/scripts
           persist-credentials: false
-      - uses: ./embermesh/.github/actions/ember-meshcore
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: ${{ github.repository_owner }}/ember-meshcore
           ref: ${{ needs.plan.outputs.library }}
+          path: ember-meshcore
+          persist-credentials: false
       - name: Install the stable host toolchain from rust-toolchain.toml
         working-directory: embermesh
         run: rustup toolchain install
