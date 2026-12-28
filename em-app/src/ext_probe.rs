@@ -37,9 +37,9 @@ const HALT_GROUP: u8 = 1;
 /// The stored cause of a halt.
 const HALT_ASKED: u8 = 1;
 const HALT_OTHER: u8 = 2;
-/// The plain file with the number of starts that are still to fail, and how ([`HANG`]).
-const CRASH_FILE: &str = "crash";
-/// Added to the number: the starts hang, they do not crash.
+/// The length of the guard record ([`Guard`]).
+const GUARD_LEN: usize = 5;
+/// Added to the number of an order: the starts hang, they do not crash.
 const HANG: u8 = 0x80;
 
 const USAGE: &str = "Error: probe [store|env|commit|overlay on|overlay off|send|restart|crash|\
@@ -91,7 +91,7 @@ pub struct ExtProbe {
     want_commit: bool,
     want_send: bool,
     want_restart: bool,
-    /// `probe crash-boot`, `probe hang-boot`: what [`CRASH_FILE`] is to hold; 0 for no new order.
+    /// `probe crash-boot`, `probe hang-boot`: the order to store ([`Guard::order`]); 0 for none.
     want_crashes: u8,
     payload: [u8; PAYLOAD_LEN],
     /// What the node lent at the start and at the last poll.
@@ -245,7 +245,11 @@ impl ExtProbe {
                     persist = true;
                     restart = Some(HaltCause::OnRequest);
                     let what = if how == HANG { "hang" } else { "crash" };
-                    write!(reply, "OK - restarting, then {n} start(s) {what}")
+                    // The order is stored only after this reply, so it promises nothing.
+                    write!(
+                        reply,
+                        "Restarting, then {n} start(s) {what} if the order can be stored"
+                    )
                 }
                 None => reply.write_str(USAGE),
             },
@@ -267,6 +271,68 @@ fn failing_starts(cmd: &[u8]) -> Option<(u8, u8)> {
     }
 }
 
+/// The guard record: the count of the starts, little-endian, and the order of `probe crash-boot`
+/// or `probe hang-boot`. Both are here because replacing this record takes no block, so it works
+/// on a full volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Guard {
+    starts: u32,
+    /// How many starts are still to fail, with [`HANG`] if they are to hang; 0 for no order.
+    order: u8,
+}
+
+impl Guard {
+    /// The stored record, or an empty one if there was never one. A record of the count alone,
+    /// as an earlier probe image wrote it, has no order. `None` if the record cannot be read: the
+    /// old count is lost, so nothing may be written over it.
+    async fn read<S: Storage>(st: &mut ExtStore<'_, S>) -> Option<Self> {
+        match st.read_guard::<GUARD_LEN>().await {
+            GuardRead::Bytes([a, b, c, d, order]) => Some(Self {
+                starts: u32::from_le_bytes([a, b, c, d]),
+                order,
+            }),
+            GuardRead::NeverWritten => Some(Self {
+                starts: 0,
+                order: 0,
+            }),
+            GuardRead::Unreadable => match st.read_guard::<4>().await {
+                GuardRead::Bytes(b) => Some(Self {
+                    starts: u32::from_le_bytes(b),
+                    order: 0,
+                }),
+                _ => None,
+            },
+        }
+    }
+
+    async fn write<S: Storage>(self, st: &mut ExtStore<'_, S>) -> Result<(), StoreError> {
+        let [a, b, c, d] = self.starts.to_le_bytes();
+        st.write_guard(&[a, b, c, d, self.order]).await
+    }
+
+    /// Counts one failing start off the order: [`HANG`] or 0 if this start is to fail.
+    fn count_down(&mut self) -> Option<u8> {
+        let n = (self.order & !HANG).checked_sub(1)?;
+        let how = self.order & HANG;
+        self.order = if n == 0 { 0 } else { n | how };
+        Some(how)
+    }
+
+    /// Writes the record, then fails this start if `how` says so: only once the lower number is
+    /// stored, so the node cannot fail for ever.
+    async fn write_then_fail<S: Storage>(self, st: &mut ExtStore<'_, S>, how: Option<u8>) {
+        if let Err(e) = self.write(st).await {
+            ::log::warn!("ext-probe: guard record not written: {e}");
+            return;
+        }
+        match how {
+            Some(HANG) => hang(),
+            Some(_) => panic!("ext-probe: crash of this start asked for"),
+            None => {}
+        }
+    }
+}
+
 /// Stops for good, for the watchdog to end. Interrupts still run, as in a real endless loop.
 fn hang() -> ! {
     #[cfg(test)]
@@ -275,35 +341,6 @@ fn hang() -> ! {
     loop {
         core::hint::spin_loop();
     }
-}
-
-/// Counts one start down in the crash file, and fails this start if it is to fail: only once the
-/// lower number is stored, so the node cannot fail for ever.
-async fn fail_if_asked<S: Storage>(st: &mut ExtStore<'_, S>) {
-    if let Some(how) = take_crash(st).await {
-        if how == HANG {
-            hang();
-        }
-        panic!("ext-probe: crash of this start asked for");
-    }
-}
-
-/// The part of [`fail_if_asked`] that stores: [`HANG`] or 0 if this start is to fail.
-async fn take_crash<S: Storage>(st: &mut ExtStore<'_, S>) -> Option<u8> {
-    let mut left = [0u8];
-    if st.read_file(CRASH_FILE, 0, &mut left).await != Ok(1) {
-        return None;
-    }
-    let (n, how) = (left[0] & !HANG, left[0] & HANG);
-    if n == 0 {
-        return None;
-    }
-    let stored = if n == 1 {
-        st.remove_file(CRASH_FILE).await
-    } else {
-        st.write_file(CRASH_FILE, &[(n - 1) | how]).await
-    };
-    stored.ok().map(|()| how)
 }
 
 /// Fails a start without the extension, if `probe crash-boot` or `probe hang-boot` asked for that
@@ -316,8 +353,15 @@ async fn take_crash<S: Storage>(st: &mut ExtStore<'_, S>) -> Option<u8> {
 /// On purpose, see above.
 pub async fn crash_without_the_extension<S: Storage>(storage: &mut S, start: Start) {
     // Not a start for an update: that one must get through.
-    if start.left_out() == LeftOut::Crashes {
-        fail_if_asked(&mut ExtStore::new(storage)).await;
+    if start.left_out() != LeftOut::Crashes {
+        return;
+    }
+    let mut st = ExtStore::new(storage);
+    // The extension has not run, so the count of its starts stays as it is.
+    if let Some(mut guard) = Guard::read(&mut st).await
+        && let Some(how) = guard.count_down()
+    {
+        guard.write_then_fail(&mut st, Some(how)).await;
     }
 }
 
@@ -331,19 +375,14 @@ impl RepeaterExt for ExtProbe {
 
     async fn early_boot<S: Storage>(&mut self, st: &mut ExtStore<'_, S>, unclean: u8) {
         self.unclean = unclean;
-        let before = match st.read_guard::<4>().await {
-            GuardRead::Bytes(b) => Some(u32::from_le_bytes(b)),
-            GuardRead::NeverWritten => Some(0),
-            // The old count is lost: do not begin again from zero.
-            GuardRead::Unreadable => None,
+        let Some(mut guard) = Guard::read(st).await else {
+            ::log::warn!("ext-probe: guard record not readable");
+            return;
         };
-        if let Some(n) = before {
-            self.starts = n.wrapping_add(1);
-            if let Err(e) = st.write_guard(&self.starts.to_le_bytes()).await {
-                ::log::warn!("ext-probe: guard record not written: {e}");
-            }
-        }
-        fail_if_asked(st).await;
+        guard.starts = guard.starts.wrapping_add(1);
+        self.starts = guard.starts;
+        let how = guard.count_down();
+        guard.write_then_fail(st, how).await;
     }
 
     async fn boot<S: Storage>(&mut self, st: &mut ExtStore<'_, S>, env: &mut ExtEnv<'_>) {
@@ -360,7 +399,8 @@ impl RepeaterExt for ExtProbe {
         if st.read_section(HALT_GROUP, 0, &mut halt).await == Ok(1) {
             self.last_halt = halt[0];
         }
-        if let Err(e) = st.remove_files(|name| name == CRASH_FILE).await {
+        // The extension keeps no plain files: this removes what an earlier probe image left.
+        if let Err(e) = st.remove_files(|_| false).await {
             ::log::warn!("ext-probe: old files not removed: {e}");
         }
         self.battery_mv = env.battery_mv();
@@ -448,11 +488,16 @@ impl RepeaterExt for ExtProbe {
         if core::mem::take(&mut self.want_commit) {
             self.store_value(st).await;
         }
-        let crashes = core::mem::take(&mut self.want_crashes);
-        if crashes > 0
-            && let Err(e) = st.write_file(CRASH_FILE, &[crashes]).await
-        {
-            ::log::warn!("ext-probe: crashes not stored: {e}");
+        let order = core::mem::take(&mut self.want_crashes);
+        if order > 0 {
+            match Guard::read(st).await {
+                Some(guard) => {
+                    if let Err(e) = (Guard { order, ..guard }).write(st).await {
+                        ::log::warn!("ext-probe: crashes not stored: {e}");
+                    }
+                }
+                None => ::log::warn!("ext-probe: crashes not stored: guard record not readable"),
+            }
         }
     }
 

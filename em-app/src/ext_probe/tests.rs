@@ -296,7 +296,7 @@ fn a_crash_loop_reaches_every_limit_and_ends() {
         let mut n = start(&mut store(), 0).unwrap();
         assert_eq!(
             n.say(&format!("probe {how}-boot {crashes}")),
-            format!("OK - restarting, then {crashes} start(s) {how}")
+            format!("Restarting, then {crashes} start(s) {how} if the order can be stored")
         );
         let mut s = n.halt();
         let (unclean, node) = loop_of_starts(&mut s);
@@ -330,7 +330,7 @@ fn a_start_for_an_update_does_not_fail() {
     let mut n = start(&mut store(), 0).unwrap();
     assert_eq!(
         n.say("probe hang-boot"),
-        "OK - restarting, then 1 start(s) hang"
+        "Restarting, then 1 start(s) hang if the order can be stored"
     );
     let mut s = n.halt();
     let mut n = start_as(&mut s, Start::UPDATE).unwrap();
@@ -341,27 +341,117 @@ fn a_start_for_an_update_does_not_fail() {
     assert!(start(&mut s, 1).is_some());
 }
 
-/// A number that cannot be counted down does not crash the node, or it would never stop.
-#[test]
-fn a_crash_that_cannot_be_counted_does_not_happen() {
-    let mut s = store();
-    block_on(ExtStore::new(&mut *s).write_file(CRASH_FILE, &[3])).unwrap();
-    s.fail_path = Some("/x/f-crash");
-    let n = start(&mut s, 0);
-    assert!(n.is_some());
+const GUARD_FILE: &str = "/x/guard";
+
+fn put_guard(s: &mut Store, record: &[u8]) {
+    block_on(ExtStore::new(s).write_guard(record)).unwrap();
 }
 
-/// Every start of an order fails the way it was asked for.
+fn guard(s: &mut Store) -> Option<Guard> {
+    block_on(Guard::read(&mut ExtStore::new(s)))
+}
+
+fn record(starts: u32, order: u8) -> Option<Guard> {
+    Some(Guard { starts, order })
+}
+
+/// Fills the volume to its last block.
+fn fill(s: &mut Store) {
+    s.volume_blocks = Some(1000);
+    let free = block_on(s.free_blocks("/x/guard")).unwrap().unwrap().free;
+    s.volume_blocks = Some(1000 - free);
+}
+
 #[test]
-fn a_hang_stays_a_hang_while_it_is_counted_down() {
-    for (order, how) in [("probe crash-boot 3", 0), ("probe hang-boot 3", HANG)] {
+fn an_order_is_stored_and_obeyed_on_a_full_volume() {
+    let mut n = start(&mut store(), 0).unwrap();
+    fill(&mut n.store);
+    assert_eq!(
+        block_on(ExtStore::new(&mut *n.store).write_file("plain", &[1])),
+        Err(StoreError::NoSpace),
+        "a plain file has no room there"
+    );
+    n.say("probe crash-boot 2");
+    let mut s = n.halt();
+    assert_eq!(guard(&mut s), record(1, 2));
+    let (unclean, node) = loop_of_starts(&mut s);
+    assert_eq!(unclean, 2);
+    assert_eq!(guard(&mut node.unwrap().store), record(4, 0));
+}
+
+/// The starts with the extension count the order down and the count up, those without it only the
+/// order.
+#[test]
+fn every_start_of_an_order_counts_it_down() {
+    for (orders, how) in [("crash-boot", 0), ("hang-boot", HANG)] {
         let mut n = start(&mut store(), 0).unwrap();
-        n.say(order);
+        n.say(&format!("probe {orders} 5"));
         let mut s = n.halt();
-        let mut st = ExtStore::new(&mut *s);
-        for _ in 0..3 {
-            assert_eq!(block_on(take_crash(&mut st)), Some(how), "{order}");
+        assert_eq!(guard(&mut s), record(1, 5 | how));
+        for unclean in 0..FAULT_CONSOLE_AT {
+            assert!(start(&mut s, unclean).is_none(), "{orders} {unclean}");
+            let left = FAULT_CONSOLE_AT - 1 - unclean;
+            let order = if left == 0 { 0 } else { left | how };
+            let starts = 2 + u32::from(unclean.min(LEAVE_OUT_AT - 1));
+            assert_eq!(guard(&mut s), record(starts, order), "{orders} {unclean}");
         }
-        assert_eq!(block_on(take_crash(&mut st)), None);
+    }
+}
+
+#[test]
+fn a_record_of_an_earlier_image_keeps_its_count_and_its_order_is_gone() {
+    let mut s = store();
+    put_guard(&mut s, &7u32.to_le_bytes());
+    block_on(ExtStore::new(&mut *s).write_file("crash", &[3])).unwrap();
+    assert_eq!(guard(&mut s), record(7, 0));
+    // Without the extension nothing is changed.
+    let mut n = start(&mut s, LEAVE_OUT_AT).unwrap();
+    assert_eq!(n.store.get(GUARD_FILE), Some(&7u32.to_le_bytes()[..]));
+    let mut s = core::mem::replace(&mut n.store, Box::new(Store::new()));
+    let mut n = start(&mut s, 0).unwrap();
+    assert!(n.say("probe").starts_with("> starts 8 "));
+    assert_eq!(guard(&mut n.store), record(8, 0));
+    assert_eq!(n.store.get("/x/f-crash"), None);
+}
+
+/// A number that cannot be counted down does not fail the start, or the node would never stop.
+#[test]
+fn a_crash_that_cannot_be_counted_does_not_happen() {
+    for order in [3, 3 | HANG] {
+        for unclean in [0, LEAVE_OUT_AT] {
+            let mut s = store();
+            put_guard(&mut s, &[1, 0, 0, 0, order]);
+            s.fail_path = Some(GUARD_FILE);
+            let mut n = start(&mut s, unclean).unwrap();
+            assert_eq!(guard(&mut n.store), record(1, order));
+        }
+    }
+}
+
+#[test]
+fn an_order_that_cannot_be_written_is_not_obeyed() {
+    let mut n = start(&mut store(), 0).unwrap();
+    n.store.fail_path = Some(GUARD_FILE);
+    n.say("probe crash-boot 1");
+    let mut s = n.halt();
+    s.fail_path = None;
+    assert_eq!(guard(&mut s), record(1, 0));
+    assert!(start(&mut s, 0).is_some());
+}
+
+#[test]
+fn an_unreadable_record_holds_no_order_and_is_left_as_it_is() {
+    let mut s = store();
+    let bad = [1, 2, 3];
+    put_guard(&mut s, &bad);
+    let mut n = start(&mut s, 0).unwrap();
+    assert!(n.say("probe").starts_with("> starts 0 "));
+    n.say("probe crash-boot 1");
+    let mut s = n.halt();
+    assert_eq!(s.get(GUARD_FILE), Some(&bad[..]));
+    for unclean in [0, LEAVE_OUT_AT] {
+        let mut n = start(&mut s, unclean).unwrap();
+        s = core::mem::replace(&mut n.store, Box::new(Store::new()));
+        assert_eq!(s.get(GUARD_FILE), Some(&bad[..]));
     }
 }
