@@ -187,6 +187,7 @@ cd fw-nrf
 cargo clippy --locked --lib --bins -- -D warnings
 cargo clippy --locked --lib --bins --features p256-selftest -- -D warnings
 cargo clippy --locked --lib --bins --features rs232-bridge -- -D warnings
+cargo clippy --locked --lib --bins --features ext-probe -- -D warnings
 cargo clippy --locked --lib --bins --features env-sensors -- -D warnings
 cargo clippy --locked --lib --bins --features gps,env-sensors -- -D warnings
 cargo clippy --locked --lib --bins --features nrf52840,lr1110,gps -- -D warnings
@@ -195,6 +196,8 @@ cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-defau
   --features nrf54l15,uart-companion,debug-awake -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
   --features nrf54l15,p256-selftest -- -D warnings
+cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
+  --features nrf54l15,ext-probe -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
   --features nrf54l15,lr2021,uart-companion,debug-awake -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
@@ -214,6 +217,7 @@ cargo clippy --locked --release --bins --features wifi,ota-ap -- -D warnings
 cargo clippy --locked --release --bins --features ota-ap,rs232-bridge -- -D warnings
 cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
 cargo clippy --locked --release --bins --features ota-ap,light-sleep -- -D warnings
+cargo clippy --locked --release --bins --features ota-ap,light-sleep,ext-probe -- -D warnings
 cargo clippy --locked --release --bins --features pa-fan,ota-ap,light-sleep -- -D warnings
 cargo clippy --locked --release --bins --features pa-fan,ota-ap,companion-wifi -- -D warnings
 cargo clippy --locked --release --bins --features pa-fan,wifi -- -D warnings
@@ -389,8 +393,8 @@ A mistake here can brick a board or flash someone else's.
   board can still be backed up, check the by-id serial is that board's, and once EmberMesh runs,
   use `cargo xtask restore --data-only` if its data needs putting back. Only EmberMesh packages
   go this way; foreign images still go through `flash --foreign`.
-- Bench features `dev-stats`, `fault-test`, `dmg-test`, `sd-bench`, `settings-probe`, `ota-bench` and `lua-bench`
-  of `fw-esp` never go into an image you flash to a node the user uses (`sd-bench` logs every T-Deck backup
+- Bench features `dev-stats`, `fault-test`, `dmg-test`, `sd-bench`, `settings-probe`, `ota-bench`, `lua-bench` and
+  `ext-probe` of `fw-esp` never go into an image you flash to a node the user uses (`sd-bench` logs every T-Deck backup
   passphrase; it compiles only together with `ui-stress`; `settings-probe` changes the node's
   settings on a script, and only `cargo xtask build lilygo-tdeck companion --settings-probe` builds
   it, as a `-settings-probe` image, never in `build all` or a signed image; `ota-bench` is the T-Deck
@@ -406,7 +410,11 @@ A mistake here can brick a board or flash someone else's.
   its USB console opens built-in test apps, hostile ones among them, and only `cargo xtask build
   lilygo-tdeck companion --lua-bench` builds it, as a `-lua-bench` image, never in `build all`, a
   release or a signed image. The companion itself has `lua-apps`: an app's permissions come from the
-  user, never from the app's files, and nothing an app prints goes into its log). The same goes for `dmg-test` on nRF52840: only
+  user, never from the app's files, and nothing an app prints goes into its log). The same goes for `ext-probe`, a repeater with
+  a test extension that crashes the node on command (`docs/extensions.md`): only `cargo xtask build
+  <xiao|xiao54|xiaos3> repeater --ext-probe` builds it, as an `-ext-probe` image, never in `build all`,
+  a release or a signed image. Its `probe send` transmits, so the rules of Radio testing apply. The same
+  goes for `dmg-test` on nRF52840: only
   `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
   `build all`), for the bench. The experimental `crypto-v2` companion is kept out the same way:
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
@@ -445,7 +453,7 @@ reflash every node in the field.
   repo), built into the test image with `EM_OTA_PUBKEY=<its public key>`. Never test with the
   release key, and never put the release key on a bench.
 - `cargo xtask sign` refuses dev images (no key built in), bench images (`fault-test`,
-  `dev-stats`, `dmg-test`, `settings-probe`, `ota-bench`, `lua-bench`) and images built for another key. Do not work around this. A dev image accepts
+  `dev-stats`, `dmg-test`, `settings-probe`, `ota-bench`, `lua-bench`, `ext-probe`) and images built for another key. Do not work around this. A dev image accepts
   unsigned updates from anyone in range: never flash one to a node the user uses.
 - Release signing happens only in the Release workflow, in the protected `release` environment (the
   variable `EM_OTA_PUBKEY`, the secret `EM_OTA_SIGNING_KEY`). Do not move the secret elsewhere, add

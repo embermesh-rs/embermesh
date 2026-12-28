@@ -247,6 +247,7 @@ pub fn args_for(plan: &Plan) -> (BuildArgs, FlashArgs) {
             settings_probe: false,
             ota_bench: false,
             lua_bench: false,
+            ext_probe: false,
         },
         FlashArgs {
             image: plan.image,
@@ -260,6 +261,7 @@ pub fn args_for(plan: &Plan) -> (BuildArgs, FlashArgs) {
             settings_probe: false,
             ota_bench: false,
             lua_bench: false,
+            ext_probe: false,
             allow_unknown_bootloader: false,
             build: false,
         },
@@ -481,7 +483,8 @@ mod tests {
                         && !b.crypto_v2
                         && !b.settings_probe
                         && !b.ota_bench
-                        && !b.lua_bench,
+                        && !b.lua_bench
+                        && !b.ext_probe,
                 ));
                 Ok(())
             },
@@ -496,6 +499,7 @@ mod tests {
                         && !f.settings_probe
                         && !f.ota_bench
                         && !f.lua_bench
+                        && !f.ext_probe
                 );
                 Ok(())
             },
@@ -553,6 +557,7 @@ mod tests {
                 && !b.settings_probe
                 && !b.ota_bench
                 && !b.lua_bench
+                && !b.ext_probe
         );
         assert_eq!(f.serial.as_deref(), Some("0123456789ABCDEF"));
         assert!(f.backup.is_none() && !f.erase_data && !f.dev);

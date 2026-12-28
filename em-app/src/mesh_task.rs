@@ -11,6 +11,7 @@ use embermesh::datastore::{
     set_bond_erase_pending,
 };
 use embermesh::effects::SaveMask;
+use embermesh::extension::crash::{LeftOut, Start};
 use embermesh::link::{CompanionLink, Console};
 use embermesh::prefs::NodePrefs;
 use embermesh::radio_ctl::RadioCtl;
@@ -184,6 +185,30 @@ pub fn attach_damaged_slot<Ro: RoleInfo>(ctl: &RadioControl) {
 fn damaged_slot() -> &'static DamagedSlot {
     static SLOT: DamagedSlot = DamagedSlot::new();
     &SLOT
+}
+
+/// Gives the role's extension its early turn. The firmware calls it once, on the opened volume
+/// and before it builds the radio, and says what kind of start it is. A role without an extension
+/// does nothing here.
+pub async fn early_boot<Ro: Role + BootInPlace<S>, S: Storage>(
+    d: &mut Driver<Ro>,
+    s: &mut S,
+    start: Start,
+) {
+    if Ro::HAS_EXT {
+        match start.left_out() {
+            LeftOut::No => {}
+            LeftOut::Crashes => {
+                ::log::warn!("boot: too many unclean boots, this one runs without the extension");
+            }
+            LeftOut::Update => ::log::warn!("boot: OTA mode, without the extension"),
+        }
+    }
+    d.role_mut().early_boot(s, start).await;
+    #[cfg(any(test, feature = "ext-probe"))]
+    if Ro::HAS_EXT {
+        crate::ext_probe::crash_without_the_extension(s, start).await;
+    }
 }
 
 /// Boots the role inside `d` (a blank in `.bss`) from `s`.

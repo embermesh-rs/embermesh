@@ -16,6 +16,7 @@ use meshcore::mesh::MAX_HASH_MATCHES;
 use super::*;
 use crate::cli::{LOCAL_REPLY_MAX, REMOTE_REPLY_MAX};
 use crate::datastore::paths::SERVER_PREFS_JSON;
+use crate::extension::crash::{LEAVE_OUT_AT, Start};
 use crate::extension::{
     ExtPoll, ExtStore, GroupRx, NotReserved, Outgoing, OverlayKey, PrefsOverlay, Route,
 };
@@ -87,6 +88,8 @@ struct Script {
     log: Vec<StdString>,
     got: Vec<Got>,
     heard: Vec<([u8; 32], u32)>,
+    /// The count `early_boot` got.
+    unclean: Option<u8>,
     /// Calls of the reading hooks: `channels`, `allow_forward`.
     reads: usize,
     /// The answers of the next polls; empty: nothing.
@@ -131,7 +134,8 @@ impl Probe {
 impl RepeaterExt for Probe {
     type Host = ExtHost;
 
-    async fn early_boot<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>) {
+    async fn early_boot<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>, unclean: u8) {
+        self.s.borrow_mut().unclean = Some(unclean);
         self.note("early");
     }
     async fn boot<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>, env: &mut ExtEnv<'_>) {
@@ -276,6 +280,15 @@ fn x_store() -> Box<XStore> {
 
 impl XNode {
     fn boot(store: Box<XStore>, script: Script) -> Self {
+        Self::boot_after(0, store, script)
+    }
+
+    /// A start after `unclean` failed ones in a row.
+    fn boot_after(unclean: u8, store: Box<XStore>, script: Script) -> Self {
+        Self::boot_as(Start::after(unclean), store, script)
+    }
+
+    fn boot_as(start: Start, store: Box<XStore>, script: Script) -> Self {
         let s = Rc::new(RefCell::new(script));
         let probe = Probe {
             s: s.clone(),
@@ -296,7 +309,7 @@ impl XNode {
             halted: None,
         };
         let mut sys = n.rig.sys();
-        block_on(n.d.role_mut().early_boot(&mut *n.store));
+        block_on(n.d.role_mut().early_boot(&mut *n.store, start));
         block_on(n.d.role_mut().boot_in_place(
             &mut *n.store,
             &cfg(),
@@ -1507,6 +1520,111 @@ fn an_unreadable_switch_counts_as_off() {
     assert_eq!(n.air().len(), 1);
 }
 
+// ---------------------------------------------------------------------------------------------
+// After failed starts
+// ---------------------------------------------------------------------------------------------
+
+const CRASHED: &str = "> off until the restart, the node crashed too often";
+
+#[test]
+fn the_extension_learns_the_count_and_sits_out_from_the_fourth_failure_on() {
+    let mut store = x_store();
+    for unclean in 0..LEAVE_OUT_AT {
+        let mut n = XNode::boot_after(unclean, store, Script::default());
+        assert_eq!(n.log(), ["early", "boot"], "{unclean}");
+        assert_eq!(n.s.borrow().unclean, Some(unclean));
+        assert_eq!(n.say("ext"), "> on", "{unclean}");
+        store = n.store;
+    }
+    for unclean in [LEAVE_OUT_AT, LEAVE_OUT_AT + 1, u8::MAX] {
+        let script = Script {
+            overlay: overlay(&[(OverlayKey::FloodAdvertInterval, 3)]),
+            ..Script::default()
+        };
+        let files = store.file_count();
+        let mut n = XNode::boot_after(unclean, store, script);
+        assert_eq!(n.store.file_count(), files, "nothing is stored for it");
+        assert_eq!(n.h().next_flood_advert, Some(47 * 3_600_000));
+        stir(&mut n);
+        silent(&n, 0);
+        assert_eq!(n.s.borrow().unclean, None);
+        assert_eq!(n.say("ext"), CRASHED, "{unclean}");
+        // The node repeats all the same.
+        assert!(!n.air().is_empty());
+        n.halt(Halt::PowerOff);
+        silent(&n, 0);
+        assert!(n.store.get(OFF_FILE).is_none());
+        store = n.store;
+    }
+    // The next start with a cleared count has it again.
+    let mut n = XNode::boot(store, Script::default());
+    assert_eq!(n.log(), ["early", "boot"]);
+    assert_eq!(n.say("ext"), "> on");
+}
+
+#[test]
+fn the_switch_works_while_the_extension_sits_out() {
+    // `ext off` makes it last.
+    let mut n = XNode::boot_after(LEAVE_OUT_AT, x_store(), Script::default());
+    assert_eq!(n.say("ab|ext"), std::format!("ab|{CRASHED}"));
+    assert_eq!(n.say("ext off"), "OK");
+    assert_eq!(n.say("ext"), "> off");
+    let mut n = n.restart(Script::default());
+    assert!(n.log().is_empty());
+    assert_eq!(n.say("ext"), "> off");
+
+    // The owner's switch counts for more than the crashes, and `ext on` does not bring the
+    // extension back into this run.
+    let mut n = XNode::boot_after(LEAVE_OUT_AT, n.store, Script::default());
+    assert_eq!(n.say("ext"), "> off");
+    assert_eq!(n.say("ext on"), "OK - on after the restart");
+    assert_eq!(n.say("ext"), CRASHED);
+    assert_eq!(n.say("ext on"), "OK - on after the restart");
+    stir(&mut n);
+    silent(&n, 0);
+    let mut n = n.restart(Script::default());
+    assert_eq!(n.log(), ["early", "boot"]);
+    assert_eq!(n.say("ext"), "> on");
+
+    // A switch that is not saved leaves the crashes as the reason.
+    let mut n = XNode::boot_after(LEAVE_OUT_AT, n.store, Script::default());
+    n.store.fail_path = Some(OFF_FILE);
+    assert_eq!(
+        n.say("ext off"),
+        "Error: not saved, off only until the restart"
+    );
+    assert_eq!(n.say("ext"), CRASHED);
+}
+
+/// `start ota` must open the update window on a node whose extension crashes at every start: that
+/// start carries no count.
+#[test]
+fn a_start_for_an_update_goes_without_the_extension() {
+    const UPDATE: &str = "> off until the restart, for the update";
+    // A first start writes the node's own files.
+    let store = XNode::boot(x_store(), Script::default()).store;
+    let files = store.file_count();
+    let mut n = XNode::boot_as(Start::UPDATE, store, Script::default());
+    assert_eq!(n.store.file_count(), files, "nothing is stored for it");
+    stir(&mut n);
+    silent(&n, 0);
+    assert_eq!(n.s.borrow().unclean, None);
+    assert_eq!(n.say("ext"), UPDATE);
+    assert_eq!(n.say("ext on"), "OK - on after the restart");
+    assert_eq!(n.say("ext"), UPDATE);
+    assert!(n.store.get(OFF_FILE).is_none());
+    // The next start has it again.
+    let mut n = n.restart(Script::default());
+    assert_eq!(n.log(), ["early", "boot"]);
+    assert_eq!(n.say("ext"), "> on");
+
+    // The owner's switch still lasts.
+    assert_eq!(n.say("ext off"), "OK");
+    let mut n = XNode::boot_as(Start::UPDATE, n.store, Script::default());
+    assert!(n.log().is_empty());
+    assert_eq!(n.say("ext"), "> off");
+}
+
 #[test]
 fn a_remote_admin_can_switch_and_the_commands_after_it_wait_for_the_answer() {
     let mut n = XNode::new();
@@ -1687,7 +1805,7 @@ fn no_extension_costs_no_memory_and_no_storage_operation() {
 
     let mut n = Node::new(5);
     let ops = n.store.ops;
-    block_on(n.role.early_boot(&mut n.store));
+    block_on(n.role.early_boot(&mut n.store, Start::UPDATE));
     block_on(n.role.flush_pending(&mut n.store)).unwrap();
     n.role.note_halt(Halt::PowerOff);
     block_on(n.role.save(SaveMask::EXT, &mut n.store)).unwrap();

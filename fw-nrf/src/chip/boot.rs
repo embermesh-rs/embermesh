@@ -29,10 +29,14 @@ use cortex_m_rt::{ExceptionFrame, exception};
 
 use super::{BootRequest, mpu_guard, retained, soc};
 use crate::board::WakePin;
-use crate::pure::panic_mark::{PanicMark, PanicSource};
+use crate::pure::panic_mark::{MAX_COUNT, PanicMark, PanicSource};
 
-/// Run the fault console instead of the mesh after this many panics in a row.
-pub const FAULT_CONSOLE_AFTER_PANICS: u8 = 2;
+/// Run the fault console instead of the mesh after this many panics in a row, in an image without
+/// an extension ([`em_app::fault::panic_limit`] has the limit of every image).
+pub const FAULT_CONSOLE_AFTER_PANICS: u8 = em_app::fault::PANIC_LIMIT;
+
+// The marker must be able to count to the highest limit.
+const _: () = assert!(em_app::fault::panic_limit(true) <= MAX_COUNT);
 
 /// Consecutive panics carried into this boot (read by the panic handler).
 static CONSECUTIVE_PANICS: AtomicU8 = AtomicU8::new(0);
@@ -54,7 +58,7 @@ impl ResetInfo {
         self.carried
     }
 
-    /// Whether the node should run the fault console instead of the mesh.
+    /// Whether a node without an extension should run the fault console instead of the mesh.
     pub fn needs_fault_console(&self) -> bool {
         self.consecutive_panics() >= FAULT_CONSOLE_AFTER_PANICS
     }

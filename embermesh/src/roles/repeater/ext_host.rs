@@ -22,6 +22,7 @@ use meshcore::transport_key::TransportKey;
 use super::handler::Job;
 use crate::cli_console::is_secret_entry;
 use crate::ext::MAINTENANCE_IDLE;
+use crate::extension::crash::{LeftOut, Start};
 use crate::extension::{ExtEnv, ExtStore, FwdCounters, HaltCause, Outgoing, RepeaterExt, Route};
 use crate::role::{Slot, Sys};
 use crate::roles::server::scope::send_flood_scoped;
@@ -63,8 +64,14 @@ pub trait HostSlot: fmt::Debug + sealed::Sealed {
     fn get(&self) -> Option<&ExtHost>;
     /// The state, mutably.
     fn get_mut(&mut self) -> Option<&mut ExtHost>;
-    /// Reads the owner's switch and gives the extension its turn before the radio starts.
-    async fn early_boot<X: RepeaterExt, S: Storage>(&mut self, ext: &mut X, storage: &mut S);
+    /// Reads the owner's switch and gives the extension its turn before the radio starts, unless
+    /// this `start` goes without it.
+    async fn early_boot<X: RepeaterExt, S: Storage>(
+        &mut self,
+        ext: &mut X,
+        storage: &mut S,
+        start: Start,
+    );
     /// Boots the extension: its state and its overlay.
     async fn boot<X: RepeaterExt, R: Radio, S: Storage>(
         &mut self,
@@ -117,7 +124,7 @@ impl HostSlot for NoHost {
     fn get_mut(&mut self) -> Option<&mut ExtHost> {
         None
     }
-    async fn early_boot<X: RepeaterExt, S: Storage>(&mut self, _: &mut X, _: &mut S) {}
+    async fn early_boot<X: RepeaterExt, S: Storage>(&mut self, _: &mut X, _: &mut S, _: Start) {}
     async fn boot<X: RepeaterExt, R: Radio, S: Storage>(
         &mut self,
         _: &mut X,
@@ -148,8 +155,11 @@ impl HostSlot for NoHost {
 pub struct ExtHost {
     /// The owner's switch was read, or set, since the node started.
     switch_known: bool,
-    /// The owner switched the extension off: none of its hooks runs until the restart.
+    /// The extension is off, by the owner's switch or because this start goes without it: none of
+    /// its hooks runs until the restart.
     pub(super) off: bool,
+    /// Why this start goes without the extension, if it does.
+    left_out: LeftOut,
     /// What the volume says, for the next start.
     pub(super) off_stored: bool,
     /// An `ext off` that is not on the volume yet. Not set by a switch that could not be read, nor
@@ -185,6 +195,7 @@ impl HostSlot for ExtHost {
     const BLANK: Self = Self {
         switch_known: false,
         off: false,
+        left_out: LeftOut::No,
         off_stored: false,
         off_unsaved: false,
         sweeping: false,
@@ -208,10 +219,22 @@ impl HostSlot for ExtHost {
         Some(self)
     }
 
-    async fn early_boot<X: RepeaterExt, S: Storage>(&mut self, ext: &mut X, storage: &mut S) {
+    async fn early_boot<X: RepeaterExt, S: Storage>(
+        &mut self,
+        ext: &mut X,
+        storage: &mut S,
+        start: Start,
+    ) {
         self.read_switch(storage).await;
-        if self.active() {
-            ext.early_boot(&mut ExtStore::new(storage)).await;
+        self.left_out = start.left_out();
+        if self.left_out != LeftOut::No {
+            // Only for this start, so nothing is stored: the owner's switch stays as it is.
+            self.off = true;
+        }
+        if let Some(unclean) = start.unclean()
+            && self.active()
+        {
+            ext.early_boot(&mut ExtStore::new(storage), unclean).await;
         }
     }
 
@@ -288,6 +311,19 @@ impl ExtHost {
     /// Whether the hooks of the extension run.
     pub(super) const fn active(&self) -> bool {
         !self.off && !self.wiped
+    }
+
+    /// The answer to `ext`. A stored `ext off` comes first: it is what the next start goes by.
+    pub(super) const fn status(&self) -> &'static str {
+        match (self.off, self.off_stored, self.left_out) {
+            (false, ..) => "> on",
+            (true, true, _) => "> off",
+            (true, false, LeftOut::Crashes) => {
+                "> off until the restart, the node crashed too often"
+            }
+            (true, false, LeftOut::Update) => "> off until the restart, for the update",
+            (true, false, LeftOut::No) => "> off until the restart",
+        }
     }
 
     /// Takes the owner's order; [`save`](HostSlot::save) stores it. `ext off` stops the extension

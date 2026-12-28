@@ -12,7 +12,8 @@
 //! [`run`] on the thread executor, numbered as in the code (the numbers follow the design's
 //! data flow, so (5) comes late): (6) the fault console after repeated unclean boots, (7) MPSL,
 //! its task, the HFXO and USB, (8) the entropy source and its confirmation, (9) the flash bridge
-//! and the stores, (10) the radio and the first battery reading, (5) the retained wall clock,
+//! and the stores, then the early turn of an extension if the role has one, (10) the radio and the
+//! first battery reading, (5) the retained wall clock,
 //! (11) the role boot, (12) the radio service on the radio executor, (13) BLE (companion),
 //! (14) the board task (battery, watchdog, healthy-run mark) and the LED task, (15) the mesh
 //! loop.
@@ -60,13 +61,13 @@ pub mod wipe;
 
 use em_app::ble::{BleParams, BleShared, ble_params};
 use em_app::clock::MIN_VALID_TIME;
-use em_app::fault::{BANNER, FaultCmd, FaultConsole};
+use em_app::fault::{BANNER, FaultCmd, FaultConsole, panic_limit, should_enter_fault_console};
 use em_app::link::UsbMode;
 use em_app::log::{LogRing, default_level, level_policy};
 use em_app::storage::LfsStore;
 use em_app::{
     EmbassyMillis, MeshHooks, MeshIo, RadioCtlAdapter, RetainedSink, RngCell, boot_role,
-    install_port, run_mesh,
+    early_boot, install_port, run_mesh,
 };
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
@@ -77,9 +78,10 @@ use embedded_storage::nor_flash::NorFlash;
 use embermesh::cli::{CliCaps, DfuSupport, Role as CliRole};
 use embermesh::clock::WallClock;
 use embermesh::effects::RebootKind;
+use embermesh::extension::crash::Start;
 use embermesh::link::CompanionLink;
 use embermesh::prefs::{BuildDefaults, NodePrefs, RadioKind};
-use embermesh::role::{BootCfg, BootInPlace, Halt, Persist, Role, RoleInfo};
+use embermesh::role::{BootCfg, BootInPlace, Halt, Persist, RoleInfo};
 use log::{error, info, warn};
 use static_cell::StaticCell;
 
@@ -97,7 +99,7 @@ pub use em_app::PortRadio;
 pub use em_app::ble::BleLink;
 pub use em_app::link::{MultiLink, UsbConsole, UsbLink};
 pub use embermesh::link::NullLink;
-pub use embermesh::role::{Driver, RoleKind};
+pub use embermesh::role::{Driver, Role, RoleKind};
 pub use embermesh::roles::companion::CompanionRole;
 pub use embermesh::roles::kiss::KissRole;
 pub use embermesh::roles::repeater::RepeaterRole;
@@ -148,6 +150,26 @@ pub type RepeaterRoleT = RepeaterRole<
     embermesh::uplink::addon::NoUplink,
     embermesh::bridge::Bridge<em_app::bridge::Rs232Port>,
 >;
+
+/// The repeater role with the extension `X` (`embermesh::extension`), as
+/// `firmware!(Board, Repeater, X, blank)` builds it.
+pub type RepeaterExtRoleT<X> =
+    RepeaterRole<PortRadio, embermesh::uplink::addon::NoUplink, embermesh::bridge::NoBridge, X>;
+
+/// The blank of a repeater with an extension, for [`firmware!`]. `ext` is the extension's own
+/// blank.
+#[doc(hidden)]
+pub const fn blank_repeater_ext<X: embermesh::extension::RepeaterExt>(
+    ext: X,
+) -> RepeaterExtRoleT<X> {
+    const {
+        assert!(
+            !(X::PRESENT && cfg!(feature = "rs232-bridge")),
+            "a repeater with an extension cannot have a bridge: build without `rs232-bridge`"
+        );
+    }
+    RepeaterRole::with_extension(PortRadio, ext)
+}
 
 /// The blank repeater of [`firmware!`]: with feature `rs232-bridge` it holds the bridge (all
 /// zero as well, so the role static stays in `.bss`).
@@ -231,8 +253,9 @@ impl core::fmt::Debug for Early {
 }
 
 /// Steps 1 to 4 of the boot: the MPU guard, the HAL, the reset reason, the board (rails and LEDs
-/// parked), the logger. Call from `main` before the executor starts.
-pub fn early_init<B: BoardDef>(kind: RoleKind) -> Early {
+/// parked), the logger. Call from `main` before the executor starts. `has_ext` is the role's
+/// `Role::HAS_EXT`, for the boot log.
+pub fn early_init<B: BoardDef>(kind: RoleKind, has_ext: bool) -> Early {
     // The radio driver is chosen by feature `lr2021` or `lr1110`, the wiring by the board: an image must have
     // both or neither, or it would panic in `radio::build_chip` at boot (or drive an LR2021 with
     // the SX126x driver). Checked when this function is instantiated for a board, so `cargo
@@ -280,7 +303,7 @@ pub fn early_init<B: BoardDef>(kind: RoleKind) -> Early {
         warn!(
             "boot: {} unclean boot(s) in a row carried in (fault console at {})",
             reset.carried,
-            boot::FAULT_CONSOLE_AFTER_PANICS
+            panic_limit(has_ext)
         );
     }
     Early {
@@ -830,7 +853,7 @@ where
     } = chip;
 
     // (6) Repeated panics: the fault console instead of the mesh.
-    if em_app::fault::should_enter_fault_console(reset.consecutive_panics()) {
+    if should_enter_fault_console(reset.consecutive_panics(), Ro::HAS_EXT) {
         chip::wired::start_degraded(spawner, wired, kind);
         fault_console(raw_flash(flash), wdt_p, false).await;
     }
@@ -890,8 +913,8 @@ where
 
     // A factory reset whose bond erase did not finish: the abort marker of the last run (volatile,
     // lost on a power cut) or the erase-pending file in /lfs (written before the erase). Retry
-    // now, before BLE starts. Failing again aborts again, and two aborts in a row reach the fault
-    // console and its `erase`, which clears the bonds and /lfs (the file with it).
+    // now, before BLE starts. Failing again aborts again, and enough aborts in a row reach the
+    // fault console and its `erase`, which clears the bonds and /lfs (the file with it).
     let abort_marker =
         reset.panic.map(|m| m.source) == Some(pure::panic_mark::PanicSource::BondErase);
     let pending = match embermesh::datastore::bond_erase_pending(&mut store).await {
@@ -914,6 +937,17 @@ where
                 chip::boot::record_and_reset(pure::panic_mark::PanicSource::BondErase);
             }
         }
+    }
+
+    // The early turn of the role's extension. It runs its own code, before the board task feeds
+    // the watchdog. A start that hangs in it must end in a reset, which counts as an unclean one:
+    // after a power-on nothing else would end it. So the watchdog starts here, and below for the
+    // other roles.
+    if Ro::HAS_EXT {
+        wdt::start_ahead(&wdt_p);
+        let start = Start::after(reset.consecutive_panics());
+        early_boot(driver, &mut store, start).await;
+        wdt::kick();
     }
 
     // (10) The radio: pins to chip, service and port; the role talks to the port.
@@ -1010,7 +1044,7 @@ where
         radio: &mut radio_ctl,
     };
     if let Err(e) = boot_role(driver, &mut store, &cfg, &mut io, &mut id_rng).await {
-        // A reset with a panic marker: after a second failure in a row the fault console runs
+        // A reset with a panic marker: after enough failures in a row the fault console runs
         // (step 6) and `erase` becomes available.
         panic!("role boot failed: {e}");
     }
@@ -1186,6 +1220,11 @@ fn start_ble(
 /// `RoomServer`, `Sensor` or `Kiss`. With feature `rs232-bridge` the repeater carries the RS-232
 /// bridge.
 ///
+/// `firmware!(BoardType, Repeater, MyExt, MyExt::blank())` links an extension into the repeater: a
+/// type that implements `embermesh::extension::RepeaterExt`, and a constant expression for its
+/// blank. All bytes of the blank must be zero. The extension lives inside the role's static. `docs/extensions.md`
+/// says what the workspace of such a binary needs.
+///
 /// Emits the zero-initialised role static in `.bss.em_role` (the linker
 /// rejects a non-zero initializer in a `.bss` section, so a role whose blank is not all zero
 /// fails the build), the executor and the main task.
@@ -1205,6 +1244,15 @@ macro_rules! firmware {
             $board,
             $crate::RepeaterRoleT,
             $crate::blank_repeater(),
+            $crate::RoleKind::Repeater,
+            $crate::NullLink
+        );
+    };
+    ($board:ty, Repeater, $ext:ty, $blank:expr) => {
+        $crate::__firmware!(
+            $board,
+            $crate::RepeaterExtRoleT<$ext>,
+            $crate::blank_repeater_ext::<$ext>($blank),
             $crate::RoleKind::Repeater,
             $crate::NullLink
         );
@@ -1260,7 +1308,7 @@ macro_rules! __firmware {
         fn main() -> ! {
             static EXECUTOR: $crate::reexport::StaticCell<::embassy_executor::Executor> =
                 $crate::reexport::StaticCell::new();
-            let early = $crate::early_init::<$board>($kind);
+            let early = $crate::early_init::<$board>($kind, <$role as $crate::Role>::HAS_EXT);
             EXECUTOR
                 .init(::embassy_executor::Executor::new())
                 .run(|spawner| match main_task(spawner, early, ROLE.take()) {

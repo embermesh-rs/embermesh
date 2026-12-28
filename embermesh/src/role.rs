@@ -12,6 +12,7 @@ use crate::cli::CliCaps;
 use crate::datastore::PrefsLoad;
 use crate::effects::{BlobKey, Effects, RebootKind, SaveMask};
 use crate::ext::image_cal::{ImageCal, ImageCalStep};
+use crate::extension::crash::Start;
 use crate::link::{CompanionLink, Console};
 use crate::prefs::{BuildDefaults, NodePrefs};
 use crate::radio_ctl::RadioCtl;
@@ -245,10 +246,11 @@ pub trait BootInPlace<S: Storage> {
     /// storage and before it starts the radio and calls [`boot_in_place`](Self::boot_in_place). A
     /// repeater with an extension gives it its early turn here
     /// ([`RepeaterExt::early_boot`](crate::extension::RepeaterExt::early_boot)), unless the owner
-    /// switched it off. It never fails: what goes wrong must not stop the node from starting.
+    /// switched it off or this `start` goes without it
+    /// ([`Start::left_out`](crate::extension::crash::Start::left_out)). It never fails: what goes wrong must not stop the node from starting.
     /// The other roles keep the default, which does nothing.
-    async fn early_boot(&mut self, storage: &mut S) {
-        let _ = storage;
+    async fn early_boot(&mut self, storage: &mut S, start: Start) {
+        let _ = (storage, start);
     }
 
     /// Fills a blank role in place. No local larger than 1 KB; tables are loaded directly into

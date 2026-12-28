@@ -2868,7 +2868,7 @@ impl Image {
     /// saving the heard adverts) and an interrupt up to 4 KB more; the other roles stay under
     /// 26 KB with one, and the smallest of their stacks is 35.7 KB (an uplink image).
     ///
-    /// On the nRF chips it is the exact size of the block `fw-nrf/build.rs` reserves. The deepest
+    /// On the nRF chips it is the exact size of the block `fw-nrf/memory_x.rs` reserves. The deepest
     /// path of a companion takes 23.5 KB (nRF54L15) to 24.9 KB (nRF52840), and the radio's
     /// interrupt 3 to 3.6 KB more; the other roles stay under 18 KB with one. The nRF54L15 has no
     /// RAM for 32 KiB, and the `-dev` companion, which also holds the RTT buffer, none for 27 KiB.
@@ -3801,7 +3801,7 @@ mod tests {
         }
     }
 
-    /// Every image's main stack. `fw-nrf/build.rs` holds the nRF sizes a second time; a build
+    /// Every image's main stack. `fw-nrf/memory_x.rs` holds the nRF sizes a second time; a build
     /// compares the two.
     #[test]
     fn main_stacks_per_image() {

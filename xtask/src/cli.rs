@@ -93,6 +93,10 @@ a node in use.
 console opens built-in test apps, hostile ones among them
 (fw-esp/out/lilygo_tdeck_companion-lua-bench.*); never in `build all` or a
 signed image, never on a node in use.
+--ext-probe (build and flash, the repeater of xiao-nrf52840, xiao-nrf54l15 and xiao-esp32s3 only)
+is a bench image: a repeater with a test extension that crashes the node on command
+(<bin>-ext-probe.*; docs/extensions.md); never in `build all`, a release or a signed image, never
+on a node in use.
 `build all` also builds the ESP32-S3 images; --no-esp leaves them out (it says so).
 Environment: ONLY=\"bin ...\" (build all), VERBOSE=1, UF2CONV=<path>, SOURCE_DATE_EPOCH,
 EMBERMESH_ALLOW_NO_GIT=1, EM_RELEASE_TAG=<tag> (for a release: a pre-release's images then report
@@ -116,7 +120,7 @@ partition table, or a `-merged.bin` from 0x0, which also needs --replace-bootloa
 `.bin` below the bond store. xtask cannot check which board a file was built for, so
 --image-for <board> is your statement of it; it must be the board flashed. --serial and --backup <dir>, a current
 `cargo xtask backup` of this node, are required. Go back with `cargo xtask restore`. It takes no role, --image, --dev,
---dmg-test, --crypto-v2, --settings-probe, --ota-bench, --lua-bench or --erase-data.
+--dmg-test, --crypto-v2, --settings-probe, --ota-bench, --lua-bench, --ext-probe or --erase-data.
 backup, restore, recover: the nRF54L15 (xiao54), the nRF52840 and the ESP32-S3 boards work.
 For xiao54, --serial is the probe selector VID:PID:SERIAL (default: NRF54_PROBE); xiao54lr
 (its LR2021 images differ from the default probe's SX1262 board) requires --serial, with no
@@ -295,6 +299,9 @@ pub struct BuildArgs {
     /// Bench only: the T-Deck companion with the `lua-bench` feature (its console opens
     /// test apps), written under a `-lua-bench` name. Never part of `build all`.
     pub lua_bench: bool,
+    /// Bench only: a XIAO repeater with the `ext-probe` feature (a test extension that crashes the
+    /// node on command), written under an `-ext-probe` name. Never part of `build all`.
+    pub ext_probe: bool,
 }
 
 /// Arguments of `flash`.
@@ -323,6 +330,8 @@ pub struct FlashArgs {
     pub ota_bench: bool,
     /// Bench only: flash the `-lua-bench` image `build --lua-bench` wrote (T-Deck companion).
     pub lua_bench: bool,
+    /// Bench only: flash the `-ext-probe` image `build --ext-probe` wrote (XIAO repeaters).
+    pub ext_probe: bool,
     /// Accept a bootloader Model and Board-ID this tool does not know (nRF52840).
     pub allow_unknown_bootloader: bool,
     /// Build the image even if there is one.
@@ -638,7 +647,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     }
     let (mut dev, mut target_kib, mut fail_kib, mut no_esp) = (false, None, None, false);
     let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
-    let (mut ota_bench, mut lua_bench) = (false, false);
+    let (mut ota_bench, mut lua_bench, mut ext_probe) = (false, false, false);
     let mut extras = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -649,6 +658,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             "--settings-probe" => settings_probe = true,
             "--ota-bench" => ota_bench = true,
             "--lua-bench" => lua_bench = true,
+            "--ext-probe" => ext_probe = true,
             "--target-kib" => target_kib = Some(kib("--target-kib", it.next())?),
             "--fail-kib" => fail_kib = Some(kib("--fail-kib", it.next())?),
             "--bringup" => push_once(&mut extras, extra(Board::Xiao, Role::Bringup)),
@@ -703,6 +713,12 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
                     .into(),
             );
         }
+        if ext_probe {
+            return Err(
+                "--ext-probe is a bench option: it builds one repeater image, never `build all`"
+                    .into(),
+            );
+        }
         Selection::All
     } else {
         if no_esp {
@@ -731,6 +747,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         check_tdeck_companion("--ota-bench", ota_bench, image)?;
         check_tdeck_companion("--lua-bench", lua_bench, image)?;
         check_one_bench(settings_probe, ota_bench, lua_bench)?;
+        check_ext_probe(ext_probe, image)?;
         Selection::One(image, dev)
     };
     Ok(Command::Build(BuildArgs {
@@ -744,6 +761,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         settings_probe,
         ota_bench,
         lua_bench,
+        ext_probe,
     }))
 }
 
@@ -783,7 +801,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     let (mut erase_data, mut backup) = (false, None);
     let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
     let (mut ota_bench, mut allow_unknown_bootloader) = (false, false);
-    let mut lua_bench = false;
+    let (mut lua_bench, mut ext_probe) = (false, false);
     let mut build = false;
     let (mut foreign, mut replace_bootloader, mut built_for) = (None, false, None);
     // Flags the --foreign path refuses to see twice (the other paths keep the last value).
@@ -815,6 +833,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             "--settings-probe" => settings_probe = true,
             "--ota-bench" => ota_bench = true,
             "--lua-bench" => lua_bench = true,
+            "--ext-probe" => ext_probe = true,
             "--allow-unknown-bootloader" => allow_unknown_bootloader = true,
             "--erase-data" => erase_data = true,
             "--backup" => backup = Some(it.next().ok_or("--backup needs a directory")?),
@@ -846,6 +865,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             (settings_probe, "--settings-probe"),
             (ota_bench, "--ota-bench"),
             (lua_bench, "--lua-bench"),
+            (ext_probe, "--ext-probe"),
             (erase_data, "--erase-data"),
             (allow_unknown_bootloader, "--allow-unknown-bootloader"),
         ];
@@ -899,6 +919,9 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         if lua_bench {
             return Err("--lua-bench goes with <board> <role>, not with --image".into());
         }
+        if ext_probe {
+            return Err("--ext-probe goes with <board> <role>, not with --image".into());
+        }
         if allow_unknown_bootloader {
             return Err(
                 "--allow-unknown-bootloader goes with an nRF52840 <board> <role>, not with --image"
@@ -943,6 +966,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     check_tdeck_companion("--ota-bench", ota_bench, image)?;
     check_tdeck_companion("--lua-bench", lua_bench, image)?;
     check_one_bench(settings_probe, ota_bench, lua_bench)?;
+    check_ext_probe(ext_probe, image)?;
     check_esp_options(image.board, erase_data, backup.as_deref())?;
     let port = port_arg(image.board, serial.as_deref(), port)?;
     Ok(Command::Flash(FlashArgs {
@@ -957,6 +981,7 @@ fn parse_flash(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         settings_probe,
         ota_bench,
         lua_bench,
+        ext_probe,
         allow_unknown_bootloader,
         build,
     }))
@@ -1088,6 +1113,18 @@ fn check_one_bench(settings_probe: bool, ota_bench: bool, lua_bench: bool) -> Re
             "--settings-probe, --ota-bench and --lua-bench are separate bench images; pick one"
                 .into(),
         );
+    }
+    Ok(())
+}
+
+/// `--ext-probe` only goes with the repeaters whose binary has the test extension.
+fn check_ext_probe(set: bool, image: &Image) -> Result<(), String> {
+    if set && !crate::image::has_ext_probe(image) {
+        return Err(format!(
+            "--ext-probe only exists for the XIAO nRF52840, XIAO nRF54L15 and XIAO ESP32-S3 \
+             repeater images, not {}",
+            image.bin
+        ));
     }
     Ok(())
 }
@@ -1581,6 +1618,43 @@ mod tests {
     }
 
     #[test]
+    fn ext_probe_is_a_bench_option_for_the_xiao_repeaters() {
+        for (board, serial) in [
+            ("xiao", "--serial S1"),
+            ("xiao54", ""),
+            ("xiaos3", "--serial AA:BB:CC:DD:EE:FF"),
+        ] {
+            match p(&format!("build {board} repeater --ext-probe")).unwrap() {
+                Command::Build(a) => assert!(a.ext_probe, "{board}"),
+                other => panic!("{other:?}"),
+            }
+            match p(&format!("flash {board} repeater --ext-probe {serial}")).unwrap() {
+                Command::Flash(a) => assert!(a.ext_probe, "{board}"),
+                other => panic!("{other:?}"),
+            }
+            match p(&format!("build {board} repeater")).unwrap() {
+                Command::Build(a) => assert!(!a.ext_probe, "{board}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        for bad in [
+            "build all --ext-probe",
+            "build xiao companion --ext-probe",
+            "build xiao room-server --ext-probe",
+            "build xiao repeater-bridge-rs232 --ext-probe",
+            "build xiaos3 repeater-uplink --ext-probe",
+            "build rak repeater --ext-probe",
+            "build xiao54lr repeater --ext-probe",
+            "build rak3112 repeater --ext-probe",
+            "flash xiao companion --ext-probe --serial S1",
+            "flash rak repeater --ext-probe --serial S1",
+            "flash xiao --image x.elf --ext-probe",
+        ] {
+            assert!(p(bad).unwrap_err().contains("--ext-probe"), "{bad}");
+        }
+    }
+
+    #[test]
     fn flash_dmg_test_is_for_one_nrf52_companion() {
         for ok in [
             "flash rak companion --dmg-test --serial S1",
@@ -1861,6 +1935,7 @@ mod tests {
             ("flash xiao54 --foreign f.bin --dev", "--dev"),
             ("flash xiao --foreign f.bin --dmg-test", "--dmg-test"),
             ("flash xiao --foreign f.bin --crypto-v2", "--crypto-v2"),
+            ("flash xiao --foreign f.bin --ext-probe", "--ext-probe"),
             ("flash xiaos3 --foreign f.bin --erase-data", "--erase-data"),
             ("flash xiaos3 --foreign -x", "'-'"),
             ("flash bogus --foreign f.bin", "unknown board"),

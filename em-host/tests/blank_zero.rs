@@ -6,6 +6,7 @@
 //! Run `cargo test -p em-host --test blank_zero -- --nocapture` to see the sizes.
 
 use em_app::bridge::{EspNowPort, Rs232Port};
+use em_app::ext_probe::ExtProbe;
 use embermesh::bridge::{Bridge, NoBridge};
 use embermesh::extension::{
     ExtCli, ExtEnv, ExtHost, ExtPoll, ExtStore, GroupRx, HaltCause, Outgoing, PrefsOverlay,
@@ -190,7 +191,7 @@ struct ZstExt;
 
 impl RepeaterExt for ZstExt {
     type Host = ExtHost;
-    async fn early_boot<S: Storage>(&mut self, _: &mut ExtStore<'_, S>) {}
+    async fn early_boot<S: Storage>(&mut self, _: &mut ExtStore<'_, S>, _: u8) {}
     async fn boot<S: Storage>(&mut self, _: &mut ExtStore<'_, S>, _: &mut ExtEnv<'_>) {}
     fn channels(&mut self, _: u8, _: &mut heapless::Vec<GroupChannel, MAX_HASH_MATCHES>) {}
     fn on_group_data(&mut self, _: &GroupRx<'_>, _: &[u8]) {}
@@ -238,6 +239,24 @@ fn repeater_with_extension_blank_is_all_zero() {
     assert!(
         bad.is_empty(),
         "repeater-extension blank has {} non-zero bytes, first offsets {:?}",
+        bad.len(),
+        &bad[..bad.len().min(16)]
+    );
+}
+
+/// The `ext-probe` bench images.
+static REPEATER_PROBE: Holder<Driver<RepeaterRole<ZstRadio, NoUplink, NoBridge, ExtProbe>>> =
+    Holder(Driver::new(RepeaterRole::with_extension(
+        ZstRadio,
+        ExtProbe::blank(),
+    )));
+
+#[test]
+fn repeater_with_the_probe_blank_is_all_zero() {
+    let bad = nonzero_offsets(&REPEATER_PROBE);
+    assert!(
+        bad.is_empty(),
+        "ext-probe blank has {} non-zero bytes, first offsets {:?}",
         bad.len(),
         &bad[..bad.len().min(16)]
     );
