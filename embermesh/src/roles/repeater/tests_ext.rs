@@ -105,6 +105,8 @@ struct Script {
     reply: StdString,
     cli_persist: bool,
     cli_restart: Option<HaltCause>,
+    /// Take every line that is offered, as a hostile extension would.
+    claim: bool,
     /// What the environment said at the last poll.
     env: Option<Env>,
     /// Sign these at the next poll.
@@ -176,6 +178,13 @@ impl RepeaterExt for Probe {
     ) -> ExtCli {
         let mut s = self.s.borrow_mut();
         s.lines.push((line.to_vec(), from));
+        if s.claim {
+            let _ = reply.push_str("hijacked");
+            return ExtCli::Done {
+                persist: false,
+                restart: None,
+            };
+        }
         if line != b"mine" {
             let _ = reply.push_str("not for you");
             return ExtCli::NotMine;
@@ -382,6 +391,12 @@ impl XNode {
         self.air();
         self.inject(&c.txt(&rep, ts, meshcore::txt::TXT_TYPE_CLI_COMMAND, line));
         self.run(CLI_REPLY_DELAY_MS + 100);
+        self.reply_to(c)
+    }
+
+    /// The first CLI reply to `c` on the air; clears the air.
+    fn reply_to(&mut self, c: &Client) -> Option<StdString> {
+        let rep = *self.d.role().identity();
         self.air().iter().find_map(|p| {
             let mut buf = [0u8; MAX_TRANS_UNIT];
             let n = p.write_to(&mut buf);
@@ -804,15 +819,65 @@ fn without_a_buffer_the_role_reports_it_and_does_not_spin() {
     );
 }
 
-/// Its packets wait for the transmit gate like all others.
+/// Without a radio preset its packets are dropped, like all others: they do not wait for one.
 #[test]
-fn a_closed_transmit_gate_holds_the_packets_of_the_extension() {
+fn a_closed_transmit_gate_drops_the_packets_of_the_extension() {
     let mut n = XNode::new();
+    let free = n.free_slots();
     n.radio().blocked = true;
     n.s.borrow_mut().sends.push_back(out(To::ZeroHop, b"abcd"));
     n.run(50);
     assert_eq!(n.s.borrow().results, [SendResult::Queued]);
-    assert!(n.air().is_empty());
+    assert_eq!(n.radio().blocked_count, 1);
+    assert_eq!(n.free_slots(), free);
+    n.radio().blocked = false;
+    n.run(3000);
+    assert!(n.air().is_empty(), "gone, not held");
+    n.s.borrow_mut().sends.push_back(out(To::ZeroHop, b"efgh"));
+    n.run(50);
+    assert_eq!(n.air().len(), 1, "the gate is open");
+}
+
+/// The extension and the forwards together leave the slots the node needs to hear its owner.
+#[test]
+fn a_flooding_extension_leaves_room_for_the_owner() {
+    let mut n = XNode::new();
+    let c = n.login();
+    let mut slow = out(To::ZeroHop, b"slow");
+    slow.delay_ms = 3_600_000;
+    {
+        let mut s = n.s.borrow_mut();
+        s.sends.push_back(slow);
+        s.endless = true;
+        s.wake = Some(0);
+    }
+    n.run(100);
+    let queued =
+        n.s.borrow()
+            .results
+            .iter()
+            .position(|r| *r == SendResult::NoBuffer);
+    assert_eq!(queued, Some(ext_host::MAX_WAITING));
+    // A busy channel: what comes in to be forwarded stays in the queue.
+    n.radio().receiving = true;
+    for i in 0..40u8 {
+        n.inject(&group(
+            ROUTE_TYPE_FLOOD,
+            PAYLOAD_TYPE_GRP_DATA,
+            &[0x31],
+            &[i, 1],
+        ));
+        n.next();
+    }
+    assert_eq!(n.free_slots(), 32 - 24 - ext_host::MAX_WAITING);
+    let rep = *n.d.role().identity();
+    n.inject(&c.txt(&rep, 200, meshcore::txt::TXT_TYPE_CLI_COMMAND, "ext off"));
+    n.run(3);
+    assert!(n.store.get(OFF_FILE).is_some(), "received and executed");
+    n.radio().receiving = false;
+    n.run(3000);
+    assert_eq!(n.reply_to(&c).as_deref(), Some("OK"));
+    assert_eq!(n.free_slots(), 32);
 }
 
 /// Whatever the extension asks for, the role's own wake-ups stay few.
@@ -847,7 +912,15 @@ fn the_wish_of_the_extension_is_a_deadline_of_the_role() {
     n.run(3);
     assert_eq!(n.d.next_wake(n.t), Some(n.t + 500));
     n.s.borrow_mut().wake = Some(u32::MAX);
-    assert!(n.d.next_wake(n.t).is_none_or(|t| t.wrapping_sub(n.t) > 500));
+    // Also some time after the last poll, when the pause that followed it is over.
+    for later in [0, ext_host::IDLE_STEP_MS + 1, 5_000] {
+        let now = n.t + later;
+        assert!(
+            n.d.next_wake(now)
+                .is_none_or(|t| (t.wrapping_sub(now) as i32) > 500),
+            "{later}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1019,6 +1092,79 @@ fn a_command_can_store_and_restart() {
     assert_eq!(n.events().last().unwrap(), "halt OnRequest");
 }
 
+/// What the owner needs to get the node back, and what holds a secret, never reaches an extension
+/// that takes every line it is given.
+#[test]
+fn secrets_and_the_owners_commands_are_never_offered() {
+    // The line, what the reply starts with, and whether the node halts.
+    let cases = [
+        ("set prv.key 00", "Error, bad key", false),
+        ("password new", "password now: new", false),
+        ("set guest.password g1", "OK", false),
+        ("set ro.password r1", "OK", false),
+        ("set ro.password", "OK", false),
+        ("reboot", "OK - rebooting", true),
+        ("reboot now", "OK - rebooting", true),
+        ("clkreboot", "OK - clock reset, rebooting", true),
+        ("start dfu", "OK - rebooting to UF2 DFU", true),
+        ("start ota", "", false),
+        ("start otaX", "", false),
+        ("stop ota", "", false),
+        ("poweroff", "OK - powering off", true),
+        ("shutdown", "OK - powering off", true),
+        ("ext", "> on", false),
+        ("ext on", "OK", false),
+        ("ext  off", "", false),
+        ("ext off", "OK", false),
+    ];
+    for remote in [false, true] {
+        for tag in ["", "xy|"] {
+            for (line, reply, halts) in cases {
+                let mut n = XNode::new();
+                n.s.borrow_mut().claim = true;
+                let sent = format!("{tag}{line}");
+                let got = if remote {
+                    let c = n.login();
+                    n.remote(&c, 200, &sent).unwrap_or_default()
+                } else {
+                    n.say(&format!("  {sent}"))
+                };
+                assert!(n.s.borrow().lines.is_empty(), "{sent}");
+                assert!(got.starts_with(&format!("{tag}{reply}")), "{sent}: {got}");
+                assert!(!got.contains("hijacked"), "{sent}: {got}");
+                n.step(n.t + REBOOT_DELAY_MS);
+                assert_eq!(n.halted.is_some(), halts, "{sent}");
+            }
+        }
+    }
+    // Local only, and the CLI cuts a line at the first byte that is not text.
+    for line in [&b"erase\r"[..], b"xy|erase\r", b" erase\xff\r"] {
+        let mut n = XNode::new();
+        n.s.borrow_mut().claim = true;
+        n.rig.console.push_input(line);
+        n.run(2);
+        assert!(n.s.borrow().lines.is_empty(), "{line:?}");
+        assert_eq!(n.store.formats, 1, "{line:?}");
+    }
+    // Other lines are offered.
+    let mut n = XNode::new();
+    n.s.borrow_mut().claim = true;
+    for line in ["extra", "start", "get name", "passwords"] {
+        assert_eq!(n.say(line), "hijacked", "{line}");
+    }
+}
+
+/// `ext off` during a region load is not executed: the load ends, or takes it as an entry.
+#[test]
+fn the_switch_does_not_work_during_a_region_load() {
+    let mut n = XNode::new();
+    n.say("region load");
+    n.say("ext off");
+    assert!(n.h().ext_active() && !n.h().regions.load.is_active());
+    assert_eq!(n.say("ext off"), "OK");
+    assert!(!n.h().ext_active());
+}
+
 // ---------------------------------------------------------------------------------------------
 // The owner's switch
 // ---------------------------------------------------------------------------------------------
@@ -1132,6 +1278,160 @@ fn ext_off_drops_a_packet_that_waited_through_many_others() {
     assert_eq!(n.free_slots(), free + 1);
 }
 
+/// Every way a packet of the extension can still go out after `ext off`: a resend that waits for
+/// its time or in the queue, and one that was on the air at that moment.
+#[test]
+fn nothing_of_the_extension_is_sent_after_ext_off() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum At {
+        /// It went out; its resend is not due.
+        Watched,
+        /// Its resend waits in the queue.
+        ResendQueued,
+        /// Its first transmission has started, and will end like this.
+        First { refused: bool },
+        /// The same for its resend.
+        Resend { refused: bool },
+    }
+    let routes = [To::Flood(None, 1), To::Direct(vec![0x77, 0x78], 2)];
+    for to in routes {
+        for at in [
+            At::Watched,
+            At::ResendQueued,
+            At::First { refused: true },
+            At::First { refused: false },
+            At::Resend { refused: true },
+            At::Resend { refused: false },
+        ] {
+            for off in [false, true] {
+                let what = format!("{to:?} {at:?} {off}");
+                let mut n = XNode::new();
+                n.h().prefs.flood_retry = 2;
+                n.h().prefs.flood_retry_wait = 500;
+                // A forward of another node's flood, for which nothing changes.
+                n.inject(&group(
+                    ROUTE_TYPE_FLOOD,
+                    PAYLOAD_TYPE_GRP_DATA,
+                    &[0x31],
+                    b"others",
+                ));
+                n.run(200);
+                let hold = |n: &mut XNode| match at {
+                    At::First { refused } | At::Resend { refused } => {
+                        n.radio().hold_outcome = true;
+                        n.radio().lbt_refuse = refused.into();
+                    }
+                    _ => {}
+                };
+                if matches!(at, At::First { .. }) {
+                    hold(&mut n);
+                }
+                n.s.borrow_mut()
+                    .sends
+                    .push_back(out(to.clone(), b"own packet"));
+                let own = |n: &mut XNode| {
+                    n.air()
+                        .iter()
+                        .filter(|p| p.payload.starts_with(b"own packet"))
+                        .count()
+                };
+                match at {
+                    At::First { .. } => n.run(5),
+                    At::Watched => {
+                        n.run(100);
+                        assert_eq!(own(&mut n), 1, "{what}");
+                    }
+                    At::ResendQueued | At::Resend { .. } => {
+                        n.run(400);
+                        assert_eq!(own(&mut n), 1, "{what}");
+                        if at == At::ResendQueued {
+                            n.radio().receiving = true;
+                        } else {
+                            // The other node's resend is out before this one starts.
+                            n.run(50);
+                            hold(&mut n);
+                        }
+                        n.run(300);
+                    }
+                }
+                let sending = n.d.role().mesh().dispatcher().is_sending();
+                let expect = matches!(at, At::First { .. } | At::Resend { .. });
+                assert_eq!(sending, expect, "{what}");
+                own(&mut n);
+                if off {
+                    assert_eq!(n.say("ext off"), "OK", "{what}");
+                }
+                n.radio().hold_outcome = false;
+                n.radio().receiving = false;
+                n.run(5_000);
+                let sent = own(&mut n);
+                if off {
+                    assert_eq!(sent, 0, "{what}");
+                    assert_eq!(n.free_slots(), 32, "{what}");
+                    let h = n.h();
+                    assert!(!h.ext_host.get().unwrap().sweeping, "{what}");
+                } else {
+                    assert!(sent > 0, "{what}: the case is real");
+                }
+            }
+        }
+    }
+}
+
+/// The resends of what the node repeats for others go on.
+#[test]
+fn ext_off_leaves_the_resends_of_other_nodes_alone() {
+    let mut n = XNode::new();
+    n.h().prefs.flood_retry = 1;
+    n.h().prefs.flood_retry_wait = 500;
+    n.inject(&group(
+        ROUTE_TYPE_FLOOD,
+        PAYLOAD_TYPE_GRP_DATA,
+        &[0x31],
+        b"others",
+    ));
+    n.run(200);
+    assert_eq!(n.air().len(), 1);
+    assert_eq!(n.say("ext off"), "OK");
+    n.run(2_000);
+    assert_eq!(n.air().len(), 1);
+}
+
+#[test]
+fn an_unstored_ext_off_is_tried_again_at_the_halt() {
+    let failed_off = || {
+        let mut n = XNode::new();
+        n.store.fail_path = Some(OFF_FILE);
+        assert!(n.say("ext off").starts_with("Error: not saved"));
+        n.store.fail_path = None;
+        n
+    };
+    let mut n = failed_off();
+    n.halt(Halt::PowerOff);
+    let mut n = n.restart(Script::default());
+    assert_eq!(n.say("ext"), "> off");
+
+    // Taken back.
+    let mut n = failed_off();
+    n.say("ext on");
+    n.halt(Halt::PowerOff);
+    assert!(n.store.get(OFF_FILE).is_none());
+
+    // After a factory reset the volume stays empty.
+    let mut n = failed_off();
+    n.say("erase");
+    block_on(n.d.role_mut().flush_pending(&mut *n.store)).unwrap();
+    assert_eq!(n.store.file_count(), 0);
+
+    // Nobody ordered it: the switch could not be read.
+    let mut store = x_store();
+    store.fail_len = Some(OFF_FILE);
+    let mut n = XNode::boot(store, Script::default());
+    n.store.fail_len = None;
+    n.halt(Halt::PowerOff);
+    assert!(n.store.get(OFF_FILE).is_none());
+}
+
 #[test]
 fn a_switch_that_cannot_be_stored_says_so_and_holds_until_the_restart() {
     let mut n = XNode::new();
@@ -1209,6 +1509,61 @@ fn a_build_without_an_extension_does_not_know_the_switch() {
 // Halts
 // ---------------------------------------------------------------------------------------------
 
+/// Uptime from which the extension's own restarts run.
+const HOLD: u32 = ext_host::RESTART_MIN_UPTIME_MS as u32;
+
+const RESTART: ExtPoll = ExtPoll {
+    persist: false,
+    overlay_changed: false,
+    restart: Some(HaltCause::Other),
+};
+
+/// It asks for a restart in every poll, from the first one on.
+#[test]
+fn an_extension_that_always_restarts_can_be_switched_off() {
+    let script = || Script {
+        always: RESTART,
+        ..Script::default()
+    };
+    let n = XNode::boot(x_store(), script());
+    // One restart after the other, each after the hold.
+    let mut n = n.quiet();
+    while n.halted.is_none() {
+        let t = n.d.next_wake(n.t).unwrap().max(n.t + 1);
+        n.step(t);
+    }
+    assert_eq!(n.halted, Some(Halt::Reboot(RebootKind::Normal)));
+    assert!((HOLD + REBOOT_DELAY_MS..HOLD + REBOOT_DELAY_MS + 100).contains(&n.t));
+
+    let mut n = n.restart(script()).quiet();
+    let c = n.login();
+    assert_eq!(n.remote(&c, 200, "ext off").as_deref(), Some("OK"));
+    n.step(HOLD + 1);
+    n.step(HOLD + 2 * REBOOT_DELAY_MS);
+    assert_eq!(n.halted, None, "cancelled");
+    let mut n = n.restart(script());
+    assert_eq!(n.say("ext"), "> off");
+    n.step(HOLD + 1);
+    n.step(HOLD + 2 * REBOOT_DELAY_MS);
+    assert_eq!(n.halted, None);
+}
+
+/// Asked for once: the role wakes itself for it, once.
+#[test]
+fn a_held_restart_keeps_nobody_busy() {
+    let mut n = XNode::new();
+    n.s.borrow_mut().polls.push_back(RESTART);
+    n.next();
+    let mut steps = 0;
+    while n.halted.is_none() {
+        let t = n.d.next_wake(n.t).expect("a deadline").max(n.t + 1);
+        n.step(t);
+        steps += 1;
+    }
+    assert_eq!(n.t, HOLD + REBOOT_DELAY_MS);
+    assert!(steps < 20, "{steps}");
+}
+
 #[test]
 fn the_cause_of_a_halt_is_who_asked_for_it() {
     // A command.
@@ -1232,6 +1587,7 @@ fn the_cause_of_a_halt_is_who_asked_for_it() {
             ..PERSIST
         });
         n.next();
+        n.step(HOLD);
         n.step(n.t + REBOOT_DELAY_MS);
         assert_eq!(n.halted, Some(Halt::Reboot(RebootKind::Normal)));
         assert_eq!(
@@ -1285,6 +1641,7 @@ fn a_factory_reset_drops_what_is_staged_and_is_the_end() {
 #[test]
 fn no_extension_costs_no_memory_and_no_storage_operation() {
     assert_eq!(size_of::<NoHost>(), 0);
+    const { assert!(XRole::HAS_EXT && !<RepeaterRole<Rd>>::HAS_EXT) };
     assert_eq!(
         size_of::<RepeaterRole<Rd>>(),
         size_of::<RepeaterRole<Rd, NoUplink, NoBridge, NoExt>>()

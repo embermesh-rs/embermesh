@@ -63,7 +63,8 @@ pub trait RepeaterExt {
     /// drops repeats). Copy it out and return: no cryptography here.
     fn on_group_data(&mut self, rx: &GroupRx<'_>, data: &[u8]);
 
-    /// An advert whose signature the mesh verified, with its timestamp.
+    /// An advert whose signature the mesh verified, with its timestamp. That can be old: anyone
+    /// can send a recorded advert again.
     fn on_node_heard(&mut self, id: &Identity, ts: u32);
 
     /// False refuses to forward `p`. No side effects: a later rule may refuse it anyway.
@@ -75,7 +76,9 @@ pub trait RepeaterExt {
     /// Offers a CLI line: the raw bytes, without leading spaces and without a request tag
     /// (`xy|`), which the role puts in front of the reply itself. The reply goes to `reply`; a
     /// remote admin gets as much of it as fits a packet
-    /// ([`REMOTE_REPLY_MAX`](crate::cli::REMOTE_REPLY_MAX)).
+    /// ([`REMOTE_REPLY_MAX`](crate::cli::REMOTE_REPLY_MAX)). Lines that hold a secret, and the
+    /// commands the owner needs to get the node back (`ext`, `reboot`, `erase` and others), are
+    /// never offered.
     fn cli(&mut self, line: &[u8], from: Sender, reply: &mut String<LOCAL_REPLY_MAX>) -> ExtCli;
 
     /// Once per role step: process the queued input. Not while a [`Self::persist`] is
@@ -185,7 +188,8 @@ pub struct ExtPoll {
     pub persist: bool,
     /// [`RepeaterExt::overlay`] changed: arm the timers that depend on it again.
     pub overlay_changed: bool,
-    /// Restart the node.
+    /// Restart the node. Held back until the node has been up for two minutes, so that the owner
+    /// has time for `ext off`, which cancels it.
     pub restart: Option<HaltCause>,
 }
 
@@ -195,7 +199,8 @@ pub enum HaltCause {
     /// Somebody asked for this restart: `reboot`, a firmware update, or the extension on behalf
     /// of an authorised request.
     OnRequest,
-    /// Anything else: power-off, low battery, a restart the platform decided on.
+    /// Anything else: power-off, low battery, a restart the platform decided on (also after a
+    /// firmware upload or a phone's request for the bootloader).
     Other,
 }
 
@@ -208,7 +213,7 @@ pub enum ExtCli {
     Done {
         /// Run [`RepeaterExt::persist`].
         persist: bool,
-        /// Restart the node once the reply is out.
+        /// Restart the node once the reply is out, however short it has been up.
         restart: Option<HaltCause>,
     },
 }
@@ -248,11 +253,13 @@ pub struct Outgoing<'a> {
 /// What became of an [`Outgoing`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendResult {
-    /// In the transmit queue. That does not prove that it went on the air.
+    /// In the transmit queue. That does not prove that it went on the air: without a radio preset
+    /// the node drops it.
     Queued,
     /// Refused: the payload or the route is not valid. Sending it again does not help.
     Invalid,
-    /// No packet buffer was free; try again later. A few are kept for the repeater itself.
+    /// Three packets of the extension wait already, or no packet buffer was free; try again later.
+    /// A few buffers are kept for the repeater itself.
     NoBuffer,
 }
 
@@ -318,7 +325,8 @@ impl ExtEnv<'_> {
         self.clock
     }
 
-    /// The firmware's cryptographic random number generator.
+    /// The firmware's running random number generator: for delays, nonces and the like. The
+    /// firmware does not vouch for it as a source of keys, so never make a long-term key with it.
     pub fn rng(&mut self) -> &mut dyn Rng {
         self.rng
     }

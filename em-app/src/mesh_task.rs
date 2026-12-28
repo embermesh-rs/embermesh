@@ -356,6 +356,14 @@ async fn mesh_iteration<Ro: Role + Persist<S> + RoleInfo, S: Storage>(
         };
         let rep = perform_with_console(d.role_mut(), &step, s, &mut sink).await;
         log_report(&rep);
+        if Ro::HAS_EXT
+            && let Err(e) = &rep.save
+            && e.failed.contains(SaveMask::EXT)
+        {
+            // Apart from the other stores, so an image without an extension does not carry it. The
+            // role tries an `ext off` once more before the halt.
+            ::log::warn!("save failed: extension switch: {}", e.error);
+        }
         if let Ok(u) = s.usage().await {
             hooks.on_storage_usage(u);
         }
@@ -590,6 +598,8 @@ mod tests {
         Save(SaveMask),
         Blob(BlobKey),
         Prime,
+        NoteHalt(Halt),
+        Flush,
     }
 
     /// A role that returns queued effects and records what the loop did to it.
@@ -632,6 +642,9 @@ mod tests {
         fn next_deadline(&self, _now: u32) -> Option<u32> {
             self.deadline
         }
+        fn note_halt(&mut self, halt: Halt) {
+            self.calls.push(Call::NoteHalt(halt));
+        }
     }
 
     impl Persist<Store> for Fake {
@@ -651,6 +664,10 @@ mod tests {
         }
         async fn load_blob(&mut self, key: BlobKey, _s: &mut Store) -> Result<(), StoreError> {
             self.calls.push(Call::Blob(key));
+            Ok(())
+        }
+        async fn flush_pending(&mut self, _s: &mut Store) -> Result<(), SaveFailed> {
+            self.calls.push(Call::Flush);
             Ok(())
         }
     }
@@ -1161,6 +1178,25 @@ mod tests {
         w.sig.raise(MeshEvent::LINK_RX);
         assert_eq!(w.pass(), Some(Halt::Reboot(RebootKind::BleOta)));
         assert_eq!(w.d.role().calls, [Call::Save(SaveMask::PREFS)]);
+    }
+
+    /// The role must know the kind of the halt before its last writes.
+    #[test]
+    fn the_role_learns_of_the_halt_before_it_flushes() {
+        let mut w = world();
+        w.d.role_mut().deadline = Some(now_ms());
+        w.hooks.ui_halt = Some(Halt::PowerOff);
+        let mut io = w.x.io();
+        // The hook's `halt` never returns: here it panics.
+        let end = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            let mut f = pin!(run_mesh(&mut w.d, &mut w.s, &mut io, &mut w.hooks));
+            let _ = poll_once(&mut f);
+        }));
+        assert!(end.is_err(), "halted");
+        assert_eq!(
+            w.d.role().calls,
+            [Call::Prime, Call::NoteHalt(Halt::PowerOff), Call::Flush]
+        );
     }
 
     #[test]

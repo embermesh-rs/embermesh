@@ -11,7 +11,7 @@
 use core::cell::RefCell;
 use core::fmt;
 
-use heapless::{String, Vec};
+use heapless::String;
 use meshcore::consts::{PAYLOAD_TYPE_GRP_DATA, PH_TYPE_SHIFT};
 use meshcore::identity::LocalIdentity;
 use meshcore::mesh::MeshCtx;
@@ -20,8 +20,8 @@ use meshcore::radio::Radio;
 use meshcore::transport_key::TransportKey;
 
 use super::handler::Job;
+use crate::cli_console::is_secret_entry;
 use crate::ext::MAINTENANCE_IDLE;
-use crate::ext::contention::packet_hash32;
 use crate::extension::{ExtEnv, ExtStore, FwdCounters, HaltCause, Outgoing, RepeaterExt, Route};
 use crate::role::{Slot, Sys};
 use crate::roles::server::scope::send_flood_scoped;
@@ -32,9 +32,16 @@ use crate::storage::{Storage, StoreError};
 pub(super) const REMOTE_MAY_SWITCH: bool = true;
 /// Packets taken from the extension in one step of the role.
 pub(super) const SENDS_PER_STEP: usize = 2;
+/// Packets of the extension that may wait or be on the air at once. Forwards may take 24 of the
+/// 32 slots, whatever the extension holds, so only a small number leaves the node the five slots it
+/// needs to receive and to answer (`policy.rs`, the forward limit).
+pub(super) const MAX_WAITING: usize = 3;
 /// Packet slots the extension leaves free, for the frame being received and the node's own
 /// replies: an extension that sends too much must not stop the repeater.
 const KEEP_FREE: usize = 4;
+/// A restart the extension asks for in a poll waits until the node has been up this long, so an
+/// extension that always asks for one leaves the owner time for `ext off`.
+pub(super) const RESTART_MIN_UPTIME_MS: u64 = 120_000;
 /// Longest [`Outgoing::delay_ms`]. A packet holds one of the few slots while it waits, and a
 /// delay near half the range of the clock would count as already over.
 const MAX_DELAY_MS: u32 = 60 * 60 * 1000;
@@ -43,8 +50,6 @@ const MAX_DELAY_MS: u32 = 60 * 60 * 1000;
 pub(super) const RETRY_MS: u32 = 1000;
 /// The same after a poll that got nothing done.
 pub(super) const IDLE_STEP_MS: u32 = 20;
-/// Slots of the packet pool, so the most packets of the extension that can be queued.
-const POOL: usize = 32;
 
 /// Where the role keeps its own state about an extension: [`ExtHost`], or [`NoHost`] without
 /// one. The role alone calls the methods.
@@ -80,7 +85,8 @@ pub trait HostSlot: fmt::Debug + sealed::Sealed {
         ext: &mut X,
         storage: &mut S,
     ) -> Result<(), StoreError>;
-    /// The extension's last turn, after an outstanding store.
+    /// One more try to store an `ext off` that is not stored yet, then the extension's last turn,
+    /// after an outstanding store.
     async fn before_halt<X: RepeaterExt, S: Storage>(&mut self, ext: &mut X, storage: &mut S);
 }
 
@@ -132,6 +138,12 @@ pub struct ExtHost {
     pub(super) off: bool,
     /// What the volume says, for the next start.
     pub(super) off_stored: bool,
+    /// An `ext off` that is not on the volume yet. Not set by a switch that could not be read, nor
+    /// by `ext on`: neither may write the file.
+    off_unsaved: bool,
+    /// The extension was switched off, and a packet of it may still be on the air or be resent:
+    /// each step drops what comes back.
+    pub(super) sweeping: bool,
     /// A factory reset was asked for: no hook runs any more, nothing is written.
     pub(super) wiped: bool,
     /// The extension asked for its `persist`, which has not run yet.
@@ -142,6 +154,8 @@ pub struct ExtHost {
     persisted_last: bool,
     /// Somebody asked for the restart that is due.
     pub(super) restart_asked: bool,
+    /// A restart the extension asked for before [`RESTART_MIN_UPTIME_MS`].
+    pub(super) held_restart: Slot<HaltCause>,
     /// The node powers off, which counts for more than a restart.
     pub(super) power_off: bool,
     /// The advert intervals the timers were last armed with, in the units of the CLI.
@@ -151,8 +165,6 @@ pub struct ExtHost {
     not_before: Option<u32>,
     /// An `ext on` or `ext off` that waits for its write.
     pub(super) switch: Slot<SwitchCmd>,
-    /// [`packet_hash32`] of the extension's packets that may still be queued.
-    sent: Vec<u32, POOL>,
 }
 
 impl HostSlot for ExtHost {
@@ -160,17 +172,19 @@ impl HostSlot for ExtHost {
         switch_known: false,
         off: false,
         off_stored: false,
+        off_unsaved: false,
+        sweeping: false,
         wiped: false,
         persisting: false,
         stored: false,
         persisted_last: false,
         restart_asked: false,
+        held_restart: Slot::Empty,
         power_off: false,
         armed_flood_h: 0,
         armed_local_min: 0,
         not_before: None,
         switch: Slot::Empty,
-        sent: Vec::new(),
     };
     const PRESENT: bool = true;
     fn get(&self) -> Option<&ExtHost> {
@@ -227,6 +241,7 @@ impl HostSlot for ExtHost {
             }
             if r.is_ok() {
                 self.off_stored = off;
+                self.off_unsaved = false;
             }
         }
         self.persist(ext, storage).await;
@@ -234,6 +249,11 @@ impl HostSlot for ExtHost {
     }
 
     async fn before_halt<X: RepeaterExt, S: Storage>(&mut self, ext: &mut X, storage: &mut S) {
+        // The owner's order counts for more than what the extension still wants to write. Not
+        // after a factory reset, which leaves an empty volume.
+        if core::mem::take(&mut self.off_unsaved) && !self.wiped {
+            self.off_stored |= ExtStore::new(&mut *storage).write_off(true).await.is_ok();
+        }
         // A halt the platform decided on can come before the save of the last step.
         self.persist(ext, storage).await;
         if self.active() {
@@ -247,6 +267,26 @@ impl ExtHost {
     /// Whether the hooks of the extension run.
     pub(super) const fn active(&self) -> bool {
         !self.off && !self.wiped
+    }
+
+    /// Takes the owner's order; [`save`](HostSlot::save) stores it. `ext off` stops the extension
+    /// at once and drops what it has not stored and a restart it waits for. `ext on` changes
+    /// nothing before the restart.
+    pub(super) fn order(&mut self, off: bool) {
+        self.off_unsaved = off;
+        if off {
+            self.off = true;
+            self.sweeping = true;
+            self.persisting = false;
+            self.held_restart = Slot::Empty;
+        }
+    }
+
+    /// Keeps a restart for later. One that somebody asked for stays one.
+    pub(super) fn hold_restart(&mut self, cause: HaltCause) {
+        if cause == HaltCause::OnRequest || self.held_restart.as_ref().is_none() {
+            self.held_restart = Slot::Full(cause);
+        }
     }
 
     /// Reads the owner's switch, once per start. If it cannot be read the extension stays off: it
@@ -309,57 +349,55 @@ impl ExtHost {
         } else {
             next_wake?.min(MAINTENANCE_IDLE)
         };
-        let at = now.wrapping_add(ms);
-        Some(match self.not_before {
-            Some(t) if (t.wrapping_sub(at) as i32) > 0 => t,
-            _ => at,
-        })
-    }
-
-    /// Queues `out` as a packet of this node; false if no buffer is free.
-    pub(super) fn queue(&mut self, ctx: &mut MeshCtx<'_>, out: &OwnPacket) -> bool {
-        if ctx.free_slots() <= KEEP_FREE {
-            return false;
-        }
-        let Some(h) = ctx.obtain_new_packet() else {
-            return false;
-        };
-        ctx.packet_mut(&h).clone_from(&out.packet);
-        if self.sent.is_full() {
-            // At most 31 of them can still be queued: this one holds a slot too.
-            self.sent.retain(|&x| queued_at(ctx, |y| x == y).is_some());
-        }
-        let _ = self.sent.push(packet_hash32(&out.packet));
-        // Each of these marks the packet as seen, so the node does not repeat it.
-        match out.to {
-            To::ZeroHop => ctx.send_zero_hop(h, None, out.delay_ms),
-            To::Direct => {
-                ctx.send_direct(h, &out.packet.path, out.packet.path_len, out.delay_ms);
-            }
-            To::Flood { scope, hash_size } => {
-                send_flood_scoped(ctx, &scope, h, out.delay_ms, hash_size);
-            }
-        }
-        true
-    }
-
-    /// Takes the extension's packets that still wait off the transmit queue.
-    pub(super) fn drop_queued(&mut self, ctx: &mut MeshCtx<'_>) {
-        while let Some(i) = queued_at(ctx, |h| self.sent.contains(&h)) {
-            if !ctx.remove_outbound(i) {
-                break;
-            }
-        }
-        self.sent.clear();
+        // Both as a time from now: a wish of half the clock's range ("never") must not make a
+        // `not_before` that is past look like a later time.
+        let hold = self
+            .not_before
+            .map_or(0, |t| (t.wrapping_sub(now) as i32).max(0).unsigned_abs());
+        Some(now.wrapping_add(ms.max(hold)))
     }
 }
 
-/// The first queued group datagram whose hash `pick` takes.
-fn queued_at(ctx: &MeshCtx<'_>, pick: impl Fn(u32) -> bool) -> Option<usize> {
-    (0..ctx.outbound_total()).find(|&i| {
-        ctx.outbound_packet(i)
-            .is_some_and(|p| p.payload_type() == PAYLOAD_TYPE_GRP_DATA && pick(packet_hash32(p)))
-    })
+/// Whether a queued packet is the extension's. The repeater makes no group datagrams itself, so
+/// one that is not a forward is the extension's. So is a flood that no node has repeated yet: a
+/// resend (`flood.retry`) of a packet of its own, which the queue counts as a forward.
+pub(super) fn is_own(p: &Packet, forward: bool) -> bool {
+    p.payload_type() == PAYLOAD_TYPE_GRP_DATA
+        && (!forward || (p.is_route_flood() && p.path_hash_count() == 0))
+}
+
+/// Whether the resend tracker may hold this packet for the extension. A direct packet does not
+/// show whether this node made it or repeated it, so this takes both: when the extension is
+/// switched off, a direct datagram of another node can lose its resend.
+pub(super) fn may_be_own_resend(p: &Packet) -> bool {
+    is_own(p, p.is_route_flood())
+}
+
+/// How the commands start that stay the owner's. The CLI matches them the same way: in lower case,
+/// by prefix. `start dfu` and `erase` it matches only as a whole, but it first cuts a line at a
+/// byte that is not text, so a longer line can still be one of them. `set ro.password` is here for
+/// its form without a value, which clears that password. `set bridge.secret` is a secret that only
+/// some images know.
+const OWNER_COMMANDS: [&[u8]; 10] = [
+    b"reboot",
+    b"clkreboot",
+    b"erase",
+    b"start ota",
+    b"stop ota",
+    b"start dfu",
+    b"poweroff",
+    b"shutdown",
+    b"set ro.password",
+    b"set bridge.secret",
+];
+
+/// Whether a command (without its request tag) is never offered to the extension: it holds a
+/// secret, it is how the owner gets the node back, or it is `ext` in any form.
+pub(super) fn owner_only(line: &[u8]) -> bool {
+    is_secret_entry(line)
+        || OWNER_COMMANDS.iter().any(|c| line.starts_with(c))
+        || line == b"ext"
+        || line.starts_with(b"ext ")
 }
 
 /// What became of the packets of one step.
@@ -431,6 +469,28 @@ impl OwnPacket {
             to,
             delay_ms: out.delay_ms,
         })
+    }
+
+    /// Queues it as a packet of this node; false if no buffer is free.
+    pub(super) fn queue(&self, ctx: &mut MeshCtx<'_>) -> bool {
+        if ctx.free_slots() <= KEEP_FREE {
+            return false;
+        }
+        let Some(h) = ctx.obtain_new_packet() else {
+            return false;
+        };
+        ctx.packet_mut(&h).clone_from(&self.packet);
+        // Each of these marks the packet as seen, so the node does not repeat it.
+        match self.to {
+            To::ZeroHop => ctx.send_zero_hop(h, None, self.delay_ms),
+            To::Direct => {
+                ctx.send_direct(h, &self.packet.path, self.packet.path_len, self.delay_ms);
+            }
+            To::Flood { scope, hash_size } => {
+                send_flood_scoped(ctx, &scope, h, self.delay_ms, hash_size);
+            }
+        }
+        true
     }
 }
 

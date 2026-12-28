@@ -32,23 +32,45 @@ Rules:
 
 - Only the `async` hooks touch flash. The others must return quickly.
 - Store first, then send. The role does not ask for packets while a `persist` is outstanding.
-- The role takes at most two packets a step. They wait in the normal transmit queue, so the transmit
-  gate, the duty cycle and listen-before-talk apply. `NoBuffer` means: try again later.
+- The role takes at most two packets a step, and at most three may wait or be on the air at once. One
+  packet that another part of the node is sending counts too. `NoBuffer` means: try again later.
+- Your packets wait in the normal transmit queue for the duty cycle and for a free channel. They do
+  not wait for a radio preset: while none is set, the node drops each packet it would send, although
+  you got `Queued`.
 - `allow_forward` can only refuse. `repeat off` and the owner's other rules stay in effect, and a
   packet you refuse is in no drop counter.
 - The role slows down an extension that always wants more. It wakes itself again after 1 second when
   no buffer was free or two polls in a row asked for `persist`, and after 20 ms when a poll got
   nothing done.
+- A restart you ask for in `poll` waits until the node has been up for two minutes, so the owner has
+  time for `ext off`, which cancels it. A restart from `cli` runs at once.
+- The host does not limit how often you ask for `persist`. Each one wears the flash, so collect
+  changes and write them together.
+- `on_node_heard` can carry an old timestamp: anyone can send a recorded advert again.
 - Keep your state in a `static`, not on the stack. The stack of the nRF boards is small.
 
 `boot` and `poll` get an `ExtEnv`: the time, the random number generator, the public key, the battery
 voltage, the packet counters and the airtime of a packet. `sign_reserved` signs a message with the
 node's key, but only a message that starts with the reserved prefix (`RESERVED_SIGN_PREFIX`). There
-is no other way to the private key.
+is no other way to the private key. Do not make long-term keys with the random number generator: it
+is the one the firmware uses for delays and nonces.
 
 `before_halt` says why the node halts. `OnRequest` is a restart somebody asked for: `reboot`,
 `start dfu`, `start ota`, or your own restart with that cause. `Other` is everything else, such as a
-power-off or a low battery. After a factory reset (`erase`) no hook runs any more.
+power-off, a low battery, the restart after an update was uploaded, or a phone's request for the
+bootloader. After a factory reset (`erase`) no hook runs any more.
+
+### Commands you never get
+
+These lines go straight to the repeater's own commands, with or without a request tag, from the
+console and from a remote admin:
+
+- Lines with a secret: `password <pw>`, `set guest.password`, `set ro.password`, `set prv.key`,
+  `set bridge.secret`, and the WiFi and MQTT passwords. A mistyped line is not recognised, and you get
+  it like any other: do not log or store lines you do not know.
+- What the owner needs to get the node back: every line that starts with `reboot`, `clkreboot`,
+  `erase`, `start ota`, `stop ota`, `start dfu`, `poweroff` or `shutdown`.
+- `ext`, alone or followed by a space and anything else.
 
 ## Switching an extension off
 
@@ -63,9 +85,17 @@ repeater answers them itself, before your `cli`:
 
 While the extension is off, none of its hooks runs, not even `before_halt`. Its channels are closed,
 its settings give way to the owner's, its waiting packets are dropped, and what it had not stored is
-lost. Its files stay. If the switch cannot be saved, the reply says so, and `ext off` then holds only
-until the restart. The switch is the file `/x/off`. If the node cannot read it at boot, the extension
-stays off.
+lost. Its files stay. A packet whose transmission has already started may finish; after that nothing
+of the extension is sent, no repetition by `flood.retry` either. (A direct datagram of another node
+that waits for such a repetition can lose it until the transmitter is idle. If `flood.retry` was set to
+0 just before, one direct packet that already waited for its repetition can still go out.)
+
+If the switch cannot be saved, the reply says so, and `ext off` then holds only until the restart. The
+node tries to save it once more before it restarts or powers off. The switch is the file `/x/off`. If
+the node cannot read it at boot, the extension stays off.
+
+During a `region load` the switch does not work: `ext off` or `ext on` ends the load, or becomes an
+entry of the list if the line is indented. Send it again after the load.
 
 ## Overriding settings
 

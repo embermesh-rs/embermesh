@@ -57,7 +57,10 @@ pub use handler::{
     SERVER_RESPONSE_DELAY_MS, TELEM_SUBSCRIBE_MAX_SECS, TXT_ACK_DELAY_MS,
 };
 
-use self::ext_host::{OwnPacket, REMOTE_MAY_SWITCH, SENDS_PER_STEP, Sends, SwitchCmd};
+use self::ext_host::{
+    MAX_WAITING, OwnPacket, REMOTE_MAY_SWITCH, RESTART_MIN_UPTIME_MS, SENDS_PER_STEP, Sends,
+    SwitchCmd, is_own, may_be_own_resend, owner_only,
+};
 use self::handler::JobKind;
 use self::host::Host;
 use crate::bridge::{self, BridgeHook, NoBridge};
@@ -815,8 +818,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
     }
 
     /// Offers a command to the extension, after `ext`, `ext on` and `ext off`, which the role
-    /// answers itself so that they work whatever the extension does. Not during a region load,
-    /// which takes every line. The request tag is reflected as for every other command.
+    /// answers itself so that they work whatever the extension does. A line with a secret or a
+    /// command the owner needs to get the node back is not offered ([`owner_only`]). Not during a
+    /// region load, which takes every line. The request tag is reflected as for every other command.
     fn ext_command<const N: usize>(
         &mut self,
         cmd: &[u8],
@@ -851,7 +855,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
             b"ext on" => false,
             b"ext off" => true,
             _ => {
-                if !self.zc.inner().ext_active() {
+                if !self.zc.inner().ext_active() || owner_only(line) {
                     return None;
                 }
                 let mut text = String::<{ cli::LOCAL_REPLY_MAX }>::new();
@@ -872,10 +876,8 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
             answer(reply, crate::uplink::broker_cli::LOCAL_ONLY);
             return Some(fx);
         }
-        if off {
-            self.ext_off(sys);
-        }
         if let Some(g) = self.zc.inner_mut().ext_host.get_mut() {
+            g.order(off);
             g.switch = Slot::Full(SwitchCmd {
                 off,
                 stored: None,
@@ -884,23 +886,14 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
                 job: None,
             });
         }
+        if off {
+            // The hooks no longer run: now its settings and its packets go too.
+            let now = sys.env.ms.millis();
+            self.zc.inner_mut().rearm_changed_adverts(now);
+            self.sweep_ext(sys);
+        }
         fx.save = SaveMask::EXT;
         Some(fx)
-    }
-
-    /// The extension stops here and now: its hooks, its settings and the packets it has queued.
-    /// What it has not stored is dropped.
-    fn ext_off(&mut self, sys: &mut Sys<'_>) {
-        let now = sys.env.ms.millis();
-        self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
-            let h = zc.inner_mut();
-            if let Some(g) = h.ext_host.get_mut() {
-                g.off = true;
-                g.persisting = false;
-                g.drop_queued(ctx);
-            }
-            h.rearm_changed_adverts(now);
-        });
     }
 
     /// Answers the `ext on|off` of the last step, whose write was tried since. Without a write (a
@@ -938,6 +931,17 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
         SaveMask::EXT
     }
 
+    /// A restart the extension asked for in a poll: at once if the node has been up long enough,
+    /// else later. `ext off` cancels it until then.
+    fn release_restart(&mut self) {
+        if self.uptime_ms < RESTART_MIN_UPTIME_MS {
+            return;
+        }
+        let g = self.zc.inner_mut().ext_host.get_mut();
+        let cause = g.and_then(|g| g.held_restart.take());
+        self.ext_restart(cause);
+    }
+
     /// A restart the extension asks for, if any. The driver runs it after the reboot delay, so
     /// after the saves of this step. One that was asked for before stays as it is.
     fn ext_restart(&mut self, cause: Option<HaltCause>) {
@@ -958,6 +962,8 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
         if !X::PRESENT || !self.zc.inner().ext_active() {
             return;
         }
+        // Also while a store is outstanding, which the platform may never run.
+        self.release_restart();
         if self.zc.inner().ext_host.get().is_some_and(|g| g.persisting) {
             self.out_save |= SaveMask::EXT;
             return;
@@ -1000,16 +1006,64 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
         } else {
             sends = self.send_for_ext(sys);
         }
-        self.ext_restart(r.restart);
         if let Some(g) = self.zc.inner_mut().ext_host.get_mut() {
             g.stored = false;
             g.pace(now, r.persist, sends);
+            if let Some(cause) = r.restart {
+                g.hold_restart(cause);
+            }
+        }
+        self.release_restart();
+    }
+
+    /// The extension's packets that wait in the queue or are on the air. The dispatcher does not
+    /// say whose packet is on the air, so any counts as the extension's.
+    fn ext_waiting(&self) -> usize {
+        let d = self.mesh.dispatcher();
+        let pool = d.pool();
+        let queued = (0..pool.outbound_total())
+            .filter(|&i| {
+                !pool.outbound_is_forward(i)
+                    && pool.outbound_packet(i).is_some_and(|p| is_own(p, false))
+            })
+            .count();
+        queued + usize::from(d.is_sending())
+    }
+
+    /// After `ext off`: drops the extension's packets from the transmit queue and from the resend
+    /// tracker. A packet that was on the air at that moment can still come back: a busy channel
+    /// puts it back in the queue, and one that went out is tracked for a resend. So this runs
+    /// before each poll of the mesh, until once nothing was on the air.
+    fn sweep_ext(&mut self, sys: &mut Sys<'_>) {
+        if !X::PRESENT || !self.zc.inner().ext_host.get().is_some_and(|g| g.sweeping) {
+            return;
+        }
+        let sending = self.mesh.dispatcher().is_sending();
+        self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
+            zc.forget_resends(ctx, sending, &may_be_own_resend);
+        });
+        loop {
+            let pool = self.mesh.dispatcher().pool();
+            let found = (0..pool.outbound_total()).find(|&i| {
+                let forward = pool.outbound_is_forward(i);
+                pool.outbound_packet(i).is_some_and(|p| is_own(p, forward))
+            });
+            let Some(i) = found else { break };
+            let removed = self
+                .mesh
+                .with_ctx(&mut self.zc, &mut sys.env, |_, ctx| ctx.remove_outbound(i));
+            if !removed {
+                break;
+            }
+        }
+        if !sending && let Some(g) = self.zc.inner_mut().ext_host.get_mut() {
+            g.sweeping = false;
         }
     }
 
-    /// Queues what the extension wants sent, a few packets a step. They wait in the transmit
-    /// queue like every packet of the node: for the transmit gate, the duty cycle and a free
-    /// channel.
+    /// Queues what the extension wants sent, a few packets a step. In the transmit queue they wait
+    /// like every packet of the node for the duty cycle and a free channel. The transmit gate does
+    /// not make them wait: without a radio preset the dispatcher drops each packet it would send.
     fn send_for_ext(&mut self, sys: &mut Sys<'_>) -> Sends {
         let mut sends = Sends::default();
         for _ in 0..SENDS_PER_STEP {
@@ -1019,10 +1073,10 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
             let r = match OwnPacket::new(&out) {
                 None => SendResult::Invalid,
                 Some(p) => {
-                    let queued = self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
-                        let g = zc.inner_mut().ext_host.get_mut();
-                        g.is_some_and(|g| g.queue(ctx, &p))
-                    });
+                    let queued = self.ext_waiting() < MAX_WAITING
+                        && self
+                            .mesh
+                            .with_ctx(&mut self.zc, &mut sys.env, |_, ctx| p.queue(ctx));
                     if queued {
                         SendResult::Queued
                     } else {
@@ -1172,11 +1226,14 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RoleInfo for Repeat
 }
 
 impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> Role for RepeaterRole<R, A, B, X> {
+    const HAS_EXT: bool = X::PRESENT;
+
     fn on_event(&mut self, _ev: MeshEvent, sys: &mut Sys<'_>) -> Effects {
         let now = sys.env.ms.millis();
         self.tick_uptime(now);
         self.gps_step(sys);
         self.answer_switch(sys);
+        self.sweep_ext(sys);
         self.service_console(sys);
         self.poll(sys);
         self.run_timers(sys);
@@ -1192,6 +1249,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> Role for RepeaterRo
         self.time_sync_tick(sys);
         self.dead_pair_tick();
         self.service_ext(sys);
+        self.sweep_ext(sys);
         // Start what the timers and replies queued.
         self.poll(sys);
         self.cad_step(sys);
@@ -1291,6 +1349,12 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> Role for RepeaterRo
                 None
             };
             if let Some(t) = g.deadline(now_ms, wish) {
+                consider(t);
+            }
+            if h.ext_active()
+                && g.held_restart.as_ref().is_some()
+                && let Some(t) = self.filter_deadline(now_ms, RESTART_MIN_UPTIME_MS)
+            {
                 consider(t);
             }
         }

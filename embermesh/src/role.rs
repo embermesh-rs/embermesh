@@ -100,6 +100,11 @@ pub trait Role {
     /// The role can run a find-me alert; the mesh task publishes it only when true.
     const HAS_FIND: bool = false;
 
+    /// Whether the role was built with an extension ([`crate::extension`]): the platform then
+    /// reports a failed [`SaveMask::EXT`]. The others keep the default, so their images do not
+    /// carry it.
+    const HAS_EXT: bool = false;
+
     /// Sync, never blocks. On any event, service everything due: link and console input,
     /// `mesh.poll`, `mesh.maintenance` when `ms_until_maintenance == Some(0)`, queued remote
     /// CLI, own timers. Spurious events are harmless. The returned [`Effects`] carries only
