@@ -87,7 +87,15 @@ pub trait HostSlot: fmt::Debug + sealed::Sealed {
     ) -> Result<(), StoreError>;
     /// One more try to store an `ext off` that is not stored yet, then the extension's last turn,
     /// after an outstanding store.
-    async fn before_halt<X: RepeaterExt, S: Storage>(&mut self, ext: &mut X, storage: &mut S);
+    ///
+    /// # Errors
+    ///
+    /// The `ext off` could not be stored this time either.
+    async fn before_halt<X: RepeaterExt, S: Storage>(
+        &mut self,
+        ext: &mut X,
+        storage: &mut S,
+    ) -> Result<(), StoreError>;
 }
 
 mod sealed {
@@ -126,7 +134,13 @@ impl HostSlot for NoHost {
     ) -> Result<(), StoreError> {
         Ok(())
     }
-    async fn before_halt<X: RepeaterExt, S: Storage>(&mut self, _: &mut X, _: &mut S) {}
+    async fn before_halt<X: RepeaterExt, S: Storage>(
+        &mut self,
+        _: &mut X,
+        _: &mut S,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 /// The role's state about its extension. All bytes are zero when blank.
@@ -248,11 +262,17 @@ impl HostSlot for ExtHost {
         r
     }
 
-    async fn before_halt<X: RepeaterExt, S: Storage>(&mut self, ext: &mut X, storage: &mut S) {
+    async fn before_halt<X: RepeaterExt, S: Storage>(
+        &mut self,
+        ext: &mut X,
+        storage: &mut S,
+    ) -> Result<(), StoreError> {
+        let mut r = Ok(());
         // The owner's order counts for more than what the extension still wants to write. Not
         // after a factory reset, which leaves an empty volume.
         if core::mem::take(&mut self.off_unsaved) && !self.wiped {
-            self.off_stored |= ExtStore::new(&mut *storage).write_off(true).await.is_ok();
+            r = ExtStore::new(&mut *storage).write_off(true).await;
+            self.off_stored |= r.is_ok();
         }
         // A halt the platform decided on can come before the save of the last step.
         self.persist(ext, storage).await;
@@ -260,6 +280,7 @@ impl HostSlot for ExtHost {
             ext.before_halt(&mut ExtStore::new(storage), self.halt_cause())
                 .await;
         }
+        r
     }
 }
 

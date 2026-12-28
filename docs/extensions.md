@@ -31,7 +31,9 @@ memory and does nothing.
 Rules:
 
 - Only the `async` hooks touch flash. The others must return quickly.
-- Store first, then send. The role does not ask for packets while a `persist` is outstanding.
+- Store first, then send. The role does not ask for packets while a `persist` is outstanding. A
+  packet it already took does not wait for the write, so hand over only what may go out if the write
+  fails.
 - The role takes at most two packets a step, and at most three may wait or be on the air at once. One
   packet that another part of the node is sending counts too. `NoBuffer` means: try again later.
 - Your packets wait in the normal transmit queue for the duty cycle and for a free channel. They do
@@ -93,6 +95,10 @@ that waits for such a repetition can lose it until the transmitter is idle. If `
 If the switch cannot be saved, the reply says so, and `ext off` then holds only until the restart. The
 node tries to save it once more before it restarts or powers off. The switch is the file `/x/off`. If
 the node cannot read it at boot, the extension stays off.
+
+`OK` says that the switch is saved, no more. The timestamp that stops a replay of a remote command is
+written just before it, as for every remote command. If only that write fails, the node tries again
+in the next step, and once more before a restart by command.
 
 During a `region load` the switch does not work: `ext off` or `ext on` ends the load, or becomes an
 entry of the list if the line is indented. Send it again after the load.

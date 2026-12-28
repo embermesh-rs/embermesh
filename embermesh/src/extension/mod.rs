@@ -184,7 +184,8 @@ pub struct GroupRx<'a> {
 /// What [`RepeaterExt::poll`] asks the role for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExtPoll {
-    /// Run [`RepeaterExt::persist`] before anything else of the extension's is sent.
+    /// Run [`RepeaterExt::persist`] before the role takes another packet from the extension.
+    /// Packets it took before do not wait: they can go out before the write, or if it fails.
     pub persist: bool,
     /// [`RepeaterExt::overlay`] changed: arm the timers that depend on it again.
     pub overlay_changed: bool,

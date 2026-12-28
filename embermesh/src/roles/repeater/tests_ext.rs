@@ -838,6 +838,32 @@ fn a_closed_transmit_gate_drops_the_packets_of_the_extension() {
     assert_eq!(n.air().len(), 1, "the gate is open");
 }
 
+/// A resend of its flood waits as a forward, and still takes one of its places.
+#[test]
+fn a_waiting_resend_counts_as_a_packet_of_the_extension() {
+    let mut n = XNode::new();
+    n.h().prefs.flood_retry = 2;
+    n.h().prefs.flood_retry_wait = 500;
+    n.s.borrow_mut()
+        .sends
+        .push_back(out(To::Flood(None, 1), b"first"));
+    n.run(400);
+    assert_eq!(n.air().len(), 1);
+    // A busy channel keeps the resend in the queue.
+    n.radio().receiving = true;
+    n.run(300);
+    assert_eq!(n.free_slots(), 31, "the resend waits");
+    n.s.borrow_mut().results.clear();
+    for i in 0..ext_host::MAX_WAITING as u8 {
+        n.s.borrow_mut().sends.push_back(out(To::ZeroHop, &[i; 4]));
+    }
+    n.run(50);
+    let s = n.s.borrow();
+    let queued = s.results.iter().filter(|r| **r == SendResult::Queued);
+    assert_eq!(queued.count(), ext_host::MAX_WAITING - 1);
+    assert_eq!(s.results.last(), Some(&SendResult::NoBuffer));
+}
+
 /// The extension and the forwards together leave the slots the node needs to hear its owner.
 #[test]
 fn a_flooding_extension_leaves_room_for_the_owner() {
@@ -1410,6 +1436,12 @@ fn an_unstored_ext_off_is_tried_again_at_the_halt() {
     n.halt(Halt::PowerOff);
     let mut n = n.restart(Script::default());
     assert_eq!(n.say("ext"), "> off");
+
+    // It fails again: the platform hears of it.
+    let mut n = failed_off();
+    n.store.fail_path = Some(OFF_FILE);
+    let e = block_on(n.d.role_mut().flush_pending(&mut *n.store)).unwrap_err();
+    assert_eq!(e.failed, SaveMask::EXT);
 
     // Taken back.
     let mut n = failed_off();

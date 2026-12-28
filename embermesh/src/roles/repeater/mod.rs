@@ -923,7 +923,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
         }
     }
 
-    /// The extension wants its `persist`: nothing more of it is sent before that has run.
+    /// The extension wants its `persist`: no more packets are taken from it before that has run.
     fn want_persist(&mut self) -> SaveMask {
         if let Some(g) = self.zc.inner_mut().ext_host.get_mut() {
             g.persisting = true;
@@ -1016,15 +1016,15 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
         self.release_restart();
     }
 
-    /// The extension's packets that wait in the queue or are on the air. The dispatcher does not
+    /// The extension's packets that wait in the queue or are on the air, resent floods included. The dispatcher does not
     /// say whose packet is on the air, so any counts as the extension's.
     fn ext_waiting(&self) -> usize {
         let d = self.mesh.dispatcher();
         let pool = d.pool();
         let queued = (0..pool.outbound_total())
             .filter(|&i| {
-                !pool.outbound_is_forward(i)
-                    && pool.outbound_packet(i).is_some_and(|p| is_own(p, false))
+                let forward = pool.outbound_is_forward(i);
+                pool.outbound_packet(i).is_some_and(|p| is_own(p, forward))
             })
             .count();
         queued + usize::from(d.is_sending())
@@ -1430,7 +1430,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt, S: Storage> Persist
             note(SaveMask::IDENTITY, r);
         }
         if mask.contains(SaveMask::EXT) {
-            // Through `store`, as the uplink. Nothing without an extension.
+            // Through `store`, as the uplink. Nothing without an extension. After the ACL, so that
+            // a remote `ext on|off` is stored after the timestamp that stops its replay. If that
+            // write failed the switch is stored all the same: the owner's order counts for more.
             let h = self.zc.inner_mut();
             let r = h.ext_host.save(&mut h.ext, store.storage()).await;
             note(SaveMask::EXT, r);
@@ -1461,8 +1463,11 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt, S: Storage> Persist
 
     async fn flush_pending(&mut self, storage: &mut S) -> Result<(), SaveFailed> {
         let h = self.zc.inner_mut();
-        h.ext_host.before_halt(&mut h.ext, storage).await;
-        Ok(())
+        let r = h.ext_host.before_halt(&mut h.ext, storage).await;
+        r.map_err(|error| SaveFailed {
+            failed: SaveMask::EXT,
+            error,
+        })
     }
 
     async fn dump_log<K: DumpSink + ?Sized>(&mut self, storage: &mut S, out: &mut K) {
