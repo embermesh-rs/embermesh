@@ -15,8 +15,8 @@
 //! [`run`]: (2) the flash windows and the OTA boot check (a new image that keeps crashing is
 //! reverted), then the fault console after repeated unclean boots, (3) the wired link
 //! (USB-Serial-JTAG or UART0) and the watchdog (fed by the boot steps from here on), (4) the
-//! entropy source and its confirmation, (5) the stores, (6) the radio, (7) the retained wall
-//! clock, (8) the role boot, (9) the radio service on its interrupt executor,
+//! entropy source and its confirmation, (5) the stores, then the early turn of an
+//! extension if the role has one, (6) the radio, (7) the retained wall clock, (8) the role boot, (9) the radio service on its interrupt executor,
 //! (10) BLE (companion), the OTA hotspot (companion, repeater, room server in their OTA mode,
 //! feature `ota-ap`), the companion's WiFi station and TCP port after BLE (feature
 //! `companion-wifi`, see [`net::wifi::companion_station_wanted`]) or the broker uplink on its
@@ -142,14 +142,14 @@ compile_error!(
 
 use em_app::ble::{BleParams, BleShared, ble_params};
 use em_app::clock::MIN_VALID_TIME;
-use em_app::fault::{BANNER, FaultCmd, FaultConsole};
+use em_app::fault::{BANNER, FaultCmd, FaultConsole, panic_limit, should_enter_fault_console};
 use em_app::link::UsbMode;
 use em_app::log::{LogRing, default_level, level_policy};
 use em_app::storage::device::FlashFault;
 use em_app::storage::device::NoExt;
 use em_app::{
     EmbassyMillis, MeshHooks, MeshIo, RadioCtlAdapter, RetainedSink, RngCell, boot_role,
-    install_port, run_mesh,
+    early_boot, install_port, run_mesh,
 };
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
@@ -158,9 +158,10 @@ use embassy_time::{Duration, Instant, Timer};
 use embermesh::cli::{CliCaps, DfuSupport, PowerSaving, Role as CliRole};
 use embermesh::clock::WallClock;
 use embermesh::effects::RebootKind;
+use embermesh::extension::crash::Start;
 use embermesh::link::CompanionLink;
 use embermesh::prefs::{BuildDefaults, NodePrefs};
-use embermesh::role::{BootCfg, BootInPlace, Halt, Persist, Role, RoleInfo};
+use embermesh::role::{BootCfg, BootInPlace, Halt, Persist, RoleInfo};
 use esp_hal::gpio::Level;
 use esp_hal::peripherals::BT;
 use log::{error, info, warn};
@@ -183,7 +184,7 @@ pub use em_app::ble::BleLink;
 pub use em_app::link::{MultiLink, USB, UsbConsole, UsbLink};
 pub use em_app::uplink::StaticUplink;
 pub use embermesh::link::NullLink;
-pub use embermesh::role::{Driver, RoleKind};
+pub use embermesh::role::{Driver, Role, RoleKind};
 pub use embermesh::roles::companion::CompanionRole;
 pub use embermesh::roles::kiss::KissRole;
 pub use embermesh::roles::observer::ObserverRole;
@@ -283,6 +284,61 @@ pub type ObserverRoleT = ObserverRole<PortRadio, StaticUplink>;
 /// The store: `/lfs` only (no external flash on these boards).
 pub type Store = em_app::LfsStore<chip::flash::LfsRegion, em_app::storage::device::NoExt>;
 
+/// The repeater role with the extension `X` (`embermesh::extension`), as
+/// `firmware!(Board, Repeater, X, blank)` builds it.
+pub type RepeaterExtRoleT<X> =
+    RepeaterRole<PortRadio, embermesh::uplink::addon::NoUplink, embermesh::bridge::NoBridge, X>;
+
+/// The blank of a repeater with an extension, for [`firmware!`]. `ext` is the extension's own
+/// blank.
+#[doc(hidden)]
+pub const fn blank_repeater_ext<X: embermesh::extension::RepeaterExt>(
+    ext: X,
+) -> RepeaterExtRoleT<X> {
+    const {
+        assert!(
+            !(X::PRESENT
+                && cfg!(any(
+                    feature = "wifi-station",
+                    feature = "rs232-bridge",
+                    feature = "espnow-bridge"
+                ))),
+            "a repeater with an extension cannot have an uplink or a bridge: build without \
+             `wifi`, `rs232-bridge` and `espnow-bridge`"
+        );
+        assert!(
+            !X::PRESENT
+                || !cfg!(feature = "ota")
+                || cfg!(feature = "unsigned-ota")
+                || chip::ota::OTA_KEY.is_some()
+                || chip::ota::OTA_FLAVOUR == embermesh::ota_image::FLAVOUR_BENCH,
+            "this image would install unsigned updates from anyone in range: build with \
+             EM_OTA_PUBKEY set to the public key of your update key (docs/ota.md), or turn on the \
+             feature `unsigned-ota` of fw-esp for a test on the bench"
+        );
+    }
+    RepeaterRole::with_extension(PortRadio, ext)
+}
+
+/// The extra heap of a repeater with an extension, for [`firmware!`]: as a repeater without an
+/// uplink has, 48 KiB with `ota` for the WiFi driver of the OTA mode. A macro of its own because a
+/// `cfg` inside `firmware!` asks for the features of the crate that calls it.
+#[cfg(feature = "ota")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __repeater_ext_heap {
+    () => {
+        $crate::reexport::esp_alloc::heap_allocator!(size: 48 * 1024)
+    };
+}
+/// The extra heap of a repeater with an extension, for [`firmware!`]: none without `ota`.
+#[cfg(not(feature = "ota"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __repeater_ext_heap {
+    () => {};
+}
+
 /// The blank repeater of [`firmware!`]: with feature `wifi` it holds the uplink add-on, with a
 /// bridge feature the bridge (all zero as well).
 #[doc(hidden)]
@@ -353,7 +409,9 @@ pub trait UplinkGlue {
 impl UplinkGlue for CompanionRoleT {}
 impl UplinkGlue for SensorRoleT {}
 impl UplinkGlue for KissRoleT {}
-#[cfg(not(feature = "wifi-station"))]
+// The repeater without an uplink or a bridge, with an extension or none.
+impl<X: embermesh::extension::RepeaterExt> UplinkGlue for RepeaterExtRoleT<X> {}
+#[cfg(any(feature = "rs232-bridge", feature = "espnow-bridge"))]
 impl UplinkGlue for RepeaterRoleT {}
 #[cfg(not(feature = "wifi-station"))]
 impl UplinkGlue for RoomServerRoleT {}
@@ -482,8 +540,8 @@ macro_rules! app_desc {
         $crate::reexport::esp_bootloader_esp_idf::esp_app_desc!(
             $crate::APP_DESC_VERSION,
             $name,
-            env!("EM_BUILD_ISO_TIME"),
-            env!("EM_BUILD_ISO_DATE"),
+            $crate::APP_DESC_TIME,
+            $crate::APP_DESC_DATE,
             $crate::reexport::esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
             $crate::reexport::esp_bootloader_esp_idf::MMU_PAGE_SIZE,
             0,
@@ -496,6 +554,12 @@ macro_rules! app_desc {
 /// The app descriptor's `version`: the firmware version, `1.19.0.1`.
 #[doc(hidden)]
 pub const APP_DESC_VERSION: &str = embermesh::version::VERSION;
+/// The app descriptor's build time and date. Constants of this crate, whose build script sets the
+/// variables: the macro also runs in crates that have none.
+#[doc(hidden)]
+pub const APP_DESC_TIME: &str = env!("EM_BUILD_ISO_TIME");
+#[doc(hidden)]
+pub const APP_DESC_DATE: &str = env!("EM_BUILD_ISO_DATE");
 
 /// Re-exports the generated `main` of [`firmware!`] needs.
 #[doc(hidden)]
@@ -544,14 +608,19 @@ impl core::fmt::Debug for Early {
 }
 
 /// Step 1 of the boot: the HAL, the reset reason, the board (rails and LEDs parked), the heap,
-/// the logger. Call first in `main`, before the scheduler starts; `internal_heap` adds the
+/// the logger. Call first in `main`, before the scheduler starts; `has_ext` is the role's
+/// `Role::HAS_EXT`, for the boot log; `internal_heap` adds the
 /// internal heap regions (`esp_alloc::heap_allocator!`).
 ///
 /// Nothing allocates before the heap is set up here: the HAL init and [`BoardDef::take`] do
 /// not. In the `psram` builds the PSRAM goes in first, so plain allocations land there, and
 /// `internal_heap` runs after it (esp-alloc has three region slots: the PSRAM, the reclaimed
 /// bootloader RAM and the role's extra heap).
-pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> Early {
+pub fn early_init<B: BoardDef>(
+    kind: RoleKind,
+    has_ext: bool,
+    internal_heap: impl FnOnce(),
+) -> Early {
     // The T-Deck's System info measures the main stack's depth: paint it before anything runs.
     #[cfg(feature = "tdeck-ui")]
     #[allow(unsafe_code)] // The one call; the reason is in the SAFETY comment.
@@ -613,7 +682,7 @@ pub fn early_init<B: BoardDef>(kind: RoleKind, internal_heap: impl FnOnce()) -> 
         warn!(
             "boot: {} unclean boot(s) in a row carried in (fault console at {})",
             reset.carried,
-            boot::FAULT_CONSOLE_AFTER_PANICS
+            panic_limit(has_ext)
         );
     }
     if ota_mode {
@@ -1351,7 +1420,7 @@ where
     // The wired link's peripheral, as the board's spec says.
     let wired_hw = wired_hw::<B>(usb, uart0, uart0_pins, sw_int2);
     // Repeated unclean boots: the fault console instead of the mesh.
-    if em_app::fault::should_enter_fault_console(reset.consecutive_panics()) {
+    if should_enter_fault_console(reset.consecutive_panics(), Ro::HAS_EXT) {
         if let Some(hw) = wired_hw {
             wired::start(
                 spawner,
@@ -1376,7 +1445,7 @@ where
     let mut dog = wdt::start(timg1);
     // `fault-test` (bench only): panic until the fault console runs, to test it on hardware.
     #[cfg(feature = "fault-test")]
-    if reset.consecutive_panics() < boot::FAULT_CONSOLE_AFTER_PANICS {
+    if reset.consecutive_panics() < panic_limit(Ro::HAS_EXT) {
         Timer::after_millis(500).await;
         panic!("fault test");
     }
@@ -1460,6 +1529,18 @@ where
     }
 
     feed(&mut dog);
+
+    // The early turn of the role's extension. The OTA mode goes without it: `start ota` must open
+    // the hotspot on a node whose extension crashes, and that start carries no count.
+    if Ro::HAS_EXT {
+        let start = if ota_mode {
+            Start::UPDATE
+        } else {
+            Start::after(reset.consecutive_panics())
+        };
+        early_boot(driver, &mut store, start).await;
+        feed(&mut dog);
+    }
 
     // (6) The radio: pins to chip, service and port; the role talks to the port.
     #[cfg(not(feature = "tdeck-ui"))]
@@ -1573,7 +1654,7 @@ where
         driver.role_mut().set_broker_cap(broker_limit());
     }
     if let Err(e) = boot_role(driver, &mut store, &cfg, &mut io, &mut id_rng).await {
-        // A reset with a panic marker: after a second failure in a row the fault console runs.
+        // A reset with a panic marker: after enough failures in a row the fault console runs.
         panic!("role boot failed: {e}");
     }
     feed(&mut dog);
@@ -2005,8 +2086,13 @@ fn start_net(parts: net::NetParts, spec: &BoardSpec, kind: RoleKind) {
 /// `RoomServer`, `Sensor`, `Kiss` or `Observer` (needs feature `wifi`).
 ///
 /// Emits the ESP-IDF app descriptor (the bootloader checks it), the heap, the role static
-/// (zero-initialised, so it lands in `.bss`), the executor and the main
-/// task. With feature `wifi` the repeater and room server carry the broker uplink.
+/// (zero-initialised, in `.bss.em_role`: a blank with a byte that is not zero fails the build),
+/// the executor and the main task. With feature `wifi` the repeater and room server carry the broker uplink.
+///
+/// `firmware!(BoardType, Repeater, MyExt, MyExt::blank())` links an extension into the repeater: a
+/// type that implements `embermesh::extension::RepeaterExt`, and a constant expression for its
+/// blank. All bytes of the blank must be zero. The extension lives inside the role's static. `docs/extensions.md`
+/// says what the workspace of such a binary needs.
 #[macro_export]
 macro_rules! firmware {
     ($board:ty, Companion) => {
@@ -2068,6 +2154,18 @@ macro_rules! firmware {
                 $crate::reexport::esp_alloc::heap_allocator!(size: 88 * 1024);
                 #[cfg(all(feature = "ota", not(feature = "wifi-station")))]
                 $crate::reexport::esp_alloc::heap_allocator!(size: 48 * 1024);
+            }
+        );
+    };
+    ($board:ty, Repeater, $ext:ty, $blank:expr) => {
+        $crate::__firmware!(
+            $board,
+            $crate::RepeaterExtRoleT<$ext>,
+            $crate::blank_repeater_ext::<$ext>($blank),
+            $crate::RoleKind::Repeater,
+            $crate::NullLink,
+            {
+                $crate::__repeater_ext_heap!();
             }
         );
     };
@@ -2154,6 +2252,7 @@ macro_rules! __firmware {
         // coex-spike, companion-wifi and tdeck-ui: the role is built on the heap (the PSRAM)
         // instead, see below.
         #[cfg(not(any(feature = "coex-spike", feature = "companion-wifi", feature = "tdeck-ui")))]
+        #[unsafe(link_section = ".bss.em_role")]
         static ROLE: $crate::reexport::ConstStaticCell<$crate::Driver<$role>> =
             $crate::reexport::ConstStaticCell::new($crate::Driver::new($blank));
 
@@ -2173,7 +2272,7 @@ macro_rules! __firmware {
             > = $crate::reexport::StaticCell::new();
             // The heap's internal regions, added by `early_init` (after the PSRAM, if any): the
             // 64 KiB the second-stage bootloader used, reclaimed, then the role's extra heap.
-            let mut early = $crate::early_init::<$board>($kind, || {
+            let mut early = $crate::early_init::<$board>($kind, <$role as $crate::Role>::HAS_EXT, || {
                 $crate::reexport::esp_alloc::heap_allocator!(
                     #[$crate::reexport::esp_hal::ram(reclaimed)] size: 64 * 1024
                 );

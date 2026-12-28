@@ -71,6 +71,10 @@ jobs:
       # The experimental `-cryptov2` companion (cargo xtask build <board> companion --crypto-v2).
       - name: clippy (lib and bins, crypto-v2)
         run: cargo clippy --locked --lib --bins --features crypto-v2 -- -D warnings
+      # The repeater with the test extension (bench only, never shipped; built by `cargo xtask build
+      # <board> repeater --ext-probe`).
+      - name: clippy (lib and bins, ext-probe)
+        run: cargo clippy --locked --lib --bins --features ext-probe -- -D warnings
       # The RAK4631 images carry the WisBlock environment sensors (`env-sensors`); with `gps` too, the
       # two arms of `query_sensors` together.
       - name: clippy (lib and bins, env-sensors)
@@ -97,10 +101,32 @@ jobs:
         run: >
           cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
           --no-default-features --features nrf54l15,p256-selftest -- -D warnings
+      - name: clippy (nRF54L15, ext-probe)
+        run: >
+          cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
+          --no-default-features --features nrf54l15,ext-probe -- -D warnings
       - name: clippy (nRF54L15, LR2021 carrier)
         run: >
           cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
           --no-default-features --features nrf54l15,lr2021,uart-companion,debug-awake -- -D warnings
+      # Stable from the root rust-toolchain.toml runs the xtask.
+      - name: Install the stable host toolchain from rust-toolchain.toml
+        working-directory: embermesh
+        run: rustup toolchain install
+      # The only images here that link an extension: clippy does not link, and the check of the zero
+      # blank and the compile-time checks of `firmware!` run only in a full build. Built in this job,
+      # which uploads nothing: the job that builds the release images would publish them as artifacts.
+      - name: Build the bench images with an extension (ext-probe)
+        working-directory: embermesh
+        run: |
+          set -euo pipefail
+          for board in xiao-nrf52840 xiao-nrf54l15; do
+            cargo --locked xtask build "$board" repeater --ext-probe 2>&1 | tee -a "$RUNNER_TEMP/ext-probe.log"
+          done
+          if grep WARN "$RUNNER_TEMP/ext-probe.log"; then
+            echo "::error::an ext-probe image is over a size limit"
+            exit 1
+          fi
 
   fw-esp:
     name: fw-esp format, clippy and build (ESP32-S3)
@@ -153,6 +179,9 @@ jobs:
       # The XIAO ESP32-S3 and RAK3112 repeater, room-server and sensor images build with light sleep (and the OTA hotspot).
       - name: clippy (bins with light-sleep, for the repeater, room-server and sensor images)
         run: cargo clippy --locked --release --bins --features ota-ap,light-sleep -- -D warnings
+      # Bench only, never shipped or signed (`cargo xtask build xiao-esp32s3 repeater --ext-probe`).
+      - name: clippy (bins with ext-probe, the repeater with the test extension)
+        run: cargo clippy --locked --release --bins --features ota-ap,light-sleep,ext-probe -- -D warnings
       # The LilyGo T-Beam 1W bins need `pa-fan` (required-features: its board module, the fan task
       # and the fan commands are built only with it), with each image's feature set.
       - name: clippy (T-Beam 1W, repeater, room-server and sensor images)
@@ -218,6 +247,22 @@ jobs:
       # The two debug binaries that build with the default features; the `images` job builds the rest.
       - name: Build the debug binaries (bringup_esp, chiptest_esp)
         run: cargo build --locked --release --bin bringup_esp --bin chiptest_esp
+      # Stable from the root rust-toolchain.toml runs the xtask.
+      - name: Install the stable host toolchain from rust-toolchain.toml
+        working-directory: embermesh
+        run: rustup toolchain install
+      # The only images here that link an extension: clippy does not link, and the check of the zero
+      # blank and the compile-time checks of `firmware!` run only in a full build. Built in this job,
+      # which uploads nothing: the job that builds the release images would publish them as artifacts.
+      - name: Build the bench image with an extension (ext-probe)
+        working-directory: embermesh
+        run: |
+          set -euo pipefail
+          cargo --locked xtask build xiao-esp32s3 repeater --ext-probe 2>&1 | tee "$RUNNER_TEMP/ext-probe.log"
+          if grep WARN "$RUNNER_TEMP/ext-probe.log"; then
+            echo "::error::an ext-probe image is over a size limit"
+            exit 1
+          fi
 
   images:
     name: UF2 and nRF54 images, size gates

@@ -15,6 +15,7 @@ use crate::cli::{
     RegionState,
 };
 use crate::ext::flood_retry::FloodRetryStats;
+use crate::extension::RepeaterExt;
 use crate::policy::ZcPolicy;
 use crate::prefs::NodePrefs;
 use crate::role::RoleKind;
@@ -25,9 +26,9 @@ use crate::tx_guard::TxGate;
 use crate::uplink::addon::UplinkHook;
 
 /// Borrows what one CLI command may touch.
-pub(super) struct Host<'a, 'e, R: Radio, A, B> {
+pub(super) struct Host<'a, 'e, R: Radio, A, B, X: RepeaterExt> {
     pub(super) mesh: &'a mut Mesh<R>,
-    pub(super) zc: &'a mut ZcPolicy<RepeaterMesh<A, B>>,
+    pub(super) zc: &'a mut ZcPolicy<RepeaterMesh<A, B, X>>,
     pub(super) sys: &'a mut Sys<'e>,
     pub(super) uptime_secs: u32,
     usb_power: Option<bool>,
@@ -35,10 +36,10 @@ pub(super) struct Host<'a, 'e, R: Radio, A, B> {
     sender_ts: u32,
 }
 
-impl<'a, 'e, R: Radio, A: UplinkHook, B: BridgeHook> Host<'a, 'e, R, A, B> {
+impl<'a, 'e, R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> Host<'a, 'e, R, A, B, X> {
     pub(super) fn new(
         mesh: &'a mut Mesh<R>,
-        zc: &'a mut ZcPolicy<RepeaterMesh<A, B>>,
+        zc: &'a mut ZcPolicy<RepeaterMesh<A, B, X>>,
         sys: &'a mut Sys<'e>,
         uptime_secs: u32,
         sender_ts: u32,
@@ -54,12 +55,12 @@ impl<'a, 'e, R: Radio, A: UplinkHook, B: BridgeHook> Host<'a, 'e, R, A, B> {
         }
     }
 
-    fn inner(&self) -> &RepeaterMesh<A, B> {
+    fn inner(&self) -> &RepeaterMesh<A, B, X> {
         self.zc.inner()
     }
 }
 
-impl<R: Radio, A: UplinkHook, B: BridgeHook> CliHost for Host<'_, '_, R, A, B> {
+impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> CliHost for Host<'_, '_, R, A, B, X> {
     crate::gps::gps_cli_host!();
     fn caps(&self) -> &CliCaps {
         self.inner().caps()

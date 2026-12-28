@@ -734,6 +734,13 @@ mod hw {
         assert!(OTA_KEY_BLOCK_BYTES[KEY_BLOCK_LEN - 1] == OTA_FLAVOUR);
         assert!(OTA_FLAVOUR == FLAVOUR_RELEASE || OTA_FLAVOUR == FLAVOUR_BENCH);
     };
+    // The flavour follows the features of this crate, and another crate can turn on the bench
+    // extension in `em-app` alone.
+    const _: () = assert!(
+        !em_app::EXT_PROBE || OTA_FLAVOUR == FLAVOUR_BENCH,
+        "the bench extension is compiled in, but the image is not marked as a bench image: turn on \
+         the feature `ext-probe` of fw-esp, not the one of em-app"
+    );
     const _: () = assert!(REVERT_AFTER_UNCLEAN == FAULT_CONSOLE_AFTER_PANICS);
 
     /// Why an update was refused or failed.
@@ -2414,6 +2421,58 @@ mod tests {
             check_boot(&mut o, Ota1, Ota0, 2),
             Err(SelectError::Io("state"))
         );
+    }
+
+    /// Starts an image that crashes at every start, as `boot.rs` does it, until the count reaches
+    /// `limit`. Returns the counts the image in `ota_1` saw, those the one in `ota_0` saw, and
+    /// `otadata`.
+    fn crash_loop(state: ImageState, limit: u8) -> (Vec<u8>, Vec<u8>, Otadata) {
+        use crate::pure::esp_reset::{ESP32S3_CLASSES, code, reason_bit};
+        use crate::pure::panic_mark::{PanicMark, PanicSource};
+
+        let mut o = Otadata::new(Some(Ota1), state);
+        let (mut new, mut old) = (Vec::new(), Vec::new());
+        let mut marker = None;
+        for _ in 0..20 {
+            let booted = o.sel.unwrap();
+            let other = if booted == Ota0 { Ota1 } else { Ota0 };
+            let previous = marker.and_then(PanicMark::decode);
+            let reason = reason_bit(code::CPU_SW);
+            let unclean = PanicMark::carried_for(ESP32S3_CLASSES, reason, previous);
+            if booted == Ota1 { &mut new } else { &mut old }.push(unclean);
+            let report = check_boot(&mut o, booted, other, unclean).unwrap();
+            if report.check == BootCheck::Reverted {
+                // Our own restart: it clears the marker.
+                marker = None;
+                continue;
+            }
+            if unclean >= limit {
+                break;
+            }
+            marker = Some(PanicMark::next(PanicSource::Other, unclean).encode());
+        }
+        (new, old, o)
+    }
+
+    #[test]
+    fn a_crash_loop_reverts_a_pending_update_and_else_reaches_the_extension_limits() {
+        // The limits of an image with an extension.
+        let limit = embermesh::extension::crash::FAULT_CONSOLE_AT;
+        // A pending update goes back at two, before its extension's limits, and the old image
+        // counts from zero, with all its steps ahead.
+        for st in [ImageState::New, ImageState::PendingVerify] {
+            let (new, old, o) = crash_loop(st, limit);
+            assert_eq!(new, [0, 1, 2], "{st:?}");
+            assert_eq!(old, [0, 1, 2, 3, 4, 5], "{st:?}");
+            assert_eq!((o.sel, o.state), (Some(Ota0), ImageState::Valid));
+        }
+        // Nothing to go back to: the count goes on to the fault console.
+        for st in [ImageState::Valid, ImageState::Undefined] {
+            let (new, old, o) = crash_loop(st, limit);
+            assert_eq!(new, [0, 1, 2, 3, 4, 5], "{st:?}");
+            assert!(old.is_empty());
+            assert_eq!((o.sel, o.selects), (Some(Ota1), 0));
+        }
     }
 
     #[test]

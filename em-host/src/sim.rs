@@ -16,13 +16,13 @@ use embermesh::cli::CliCaps;
 use embermesh::clock::WallClock;
 use embermesh::datastore::paths::{COMPANION_PREFS_JSON, SERVER_PREFS_JSON};
 use embermesh::datastore::{CompanionStore, ServerStore};
-use embermesh::effects::ModemConfig;
+use embermesh::effects::{ModemConfig, RebootKind};
 use embermesh::link::Console;
 use embermesh::prefs::{BuildDefaults, NodePrefs};
 use embermesh::radio_ctl::RadioCtl;
 use embermesh::role::{
     BootCfg, BootInPlace, BootReport, Driver, Halt, IdentitySource, MeshEvent, PerformReport,
-    Persist, RoleInfo, Step, Sys, perform_with_console,
+    Persist, Role as _, RoleInfo, Step, Sys, perform_with_console,
 };
 use embermesh::roles::companion::CompanionRole;
 use embermesh::roles::kiss::KissRole;
@@ -342,15 +342,20 @@ impl AnyDriver {
         driver!(self, d => block_now(perform_with_console(d.role_mut(), step, storage, console)))
     }
 
+    /// What the platform loop does before a halt: the role learns of `halt`, then
     /// [`Persist::flush_pending`], unless the volume was erased.
     fn flush_pending(
         &mut self,
+        halt: Halt,
         storage: &mut NodeStorage,
     ) -> Result<(), embermesh::role::SaveFailed> {
-        driver!(self, d => if d.is_formatted() {
-            Ok(())
-        } else {
-            block_now(d.role_mut().flush_pending(storage))
+        driver!(self, d => {
+            d.role_mut().note_halt(halt);
+            if d.is_formatted() {
+                Ok(())
+            } else {
+                block_now(d.role_mut().flush_pending(storage))
+            }
         })
     }
 
@@ -1114,15 +1119,15 @@ impl Sim {
     /// [`SimError`] if the node does not exist or its boot fails.
     pub fn reboot(&mut self, node: NodeId) -> Result<(), SimError> {
         self.node(node)?;
-        self.flush_before_halt(node);
+        self.flush_before_halt(node, Halt::Reboot(RebootKind::Normal));
         self.restart(node)
     }
 
     /// What the platform loop does before any halt: the role writes what it holds back.
-    fn flush_before_halt(&mut self, id: NodeId) {
+    fn flush_before_halt(&mut self, id: NodeId, halt: Halt) {
         let n = &mut self.nodes[id];
         let Some(role) = n.role.as_mut() else { return };
-        if let Err(e) = role.flush_pending(&mut n.storage) {
+        if let Err(e) = role.flush_pending(halt, &mut n.storage) {
             let name = n.name.clone();
             self.say(format!(
                 "{name}: pending writes failed {:?}: {}",
@@ -1378,7 +1383,7 @@ impl Sim {
     }
 
     fn halt(&mut self, id: NodeId, h: Halt) {
-        self.flush_before_halt(id);
+        self.flush_before_halt(id, h);
         let name = self.nodes[id].name.clone();
         let t = self.now_ms();
         match h {

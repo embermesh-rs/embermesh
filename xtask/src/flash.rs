@@ -183,8 +183,9 @@ pub(crate) fn image_path(root: &Path, args: &FlashArgs) -> PathBuf {
         (args.settings_probe, crate::image::SETTINGS_PROBE_SUFFIX),
         (args.ota_bench, crate::image::OTA_BENCH_SUFFIX),
         (args.lua_bench, crate::image::LUA_BENCH_SUFFIX),
-        (args.dmg_test, "-dmg-test"),
+        (args.dmg_test, crate::image::DMG_TEST_SUFFIX),
         (args.crypto_v2, crate::image::CRYPTO_V2_SUFFIX),
+        (args.ext_probe, crate::image::EXT_PROBE_SUFFIX),
     ] {
         if on {
             name.push_str(suffix);
@@ -250,6 +251,9 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
     precheck(args)?;
     let img = args.image;
     let file = image_path(root, args);
+    if args.ext_probe {
+        println!("    {}", crate::image::EXT_PROBE_WARNING);
+    }
     match img.chip {
         Chip::Esp32s3 => {
             if args.settings_probe {
@@ -274,6 +278,8 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
                         " --ota-bench"
                     } else if args.lua_bench {
                         " --lua-bench"
+                    } else if args.ext_probe {
+                        " --ext-probe"
                     } else {
                         ""
                     }
@@ -291,11 +297,12 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
             let elf = file;
             if !elf.is_file() {
                 return Err(Error::from(format!(
-                    "{} not found; run `cargo xtask build {} {}{}` first",
+                    "{} not found; run `cargo xtask build {} {}{}{}` first",
                     elf.display(),
                     img.board,
                     img.role,
-                    if args.dev { " --dev" } else { "" }
+                    if args.dev { " --dev" } else { "" },
+                    if args.ext_probe { " --ext-probe" } else { "" }
                 )));
             }
             crate::backup::flash_elf(
@@ -308,9 +315,7 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
         }
         Chip::Nrf52840 => {
             if args.dmg_test {
-                println!(
-                    "    BENCH IMAGE (dmg-test): it corrupts received frames; never flash it to a node in use"
-                );
+                println!("    {}", crate::image::DMG_TEST_WARNING);
             }
             if args.crypto_v2 {
                 println!("    {}", crate::image::CRYPTO_V2_WARNING);
@@ -323,10 +328,11 @@ pub fn flash(root: &Path, args: &FlashArgs) -> Result<()> {
 fn flash_uf2(root: &Path, uf2: &Path, base: u32, args: &FlashArgs) -> Result<()> {
     if !uf2.is_file() {
         return Err(Error::from(format!(
-            "{} not found; run `cargo xtask build {} {}{}` first",
+            "{} not found; run `cargo xtask build {} {}{}{}` first",
             uf2.display(),
             args.image.board,
             args.image.role,
+            if args.ext_probe { " --ext-probe" } else { "" },
             match (args.dmg_test, args.crypto_v2) {
                 (false, false) => "",
                 (true, false) => " --dmg-test",
@@ -720,6 +726,7 @@ mod tests {
                 settings_probe: false,
                 ota_bench: false,
                 lua_bench: false,
+                ext_probe: false,
                 allow_unknown_bootloader: false,
                 build: false,
             };
@@ -745,6 +752,7 @@ mod tests {
             settings_probe: false,
             ota_bench: false,
             lua_bench: false,
+            ext_probe: false,
             allow_unknown_bootloader: false,
             build: false,
         };

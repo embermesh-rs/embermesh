@@ -68,7 +68,7 @@ const REREST_GPREGRET: u8 = 0x5E;
 const REREST_MAGIC: u32 = 0x5E5E_7001;
 
 /// The re-reset record: `[magic, RESETREAS of the boot that re-reset, !RESETREAS]`. In the
-/// retained block below the stack (`build.rs`: `.em_retained.*`), which the startup code never
+/// retained block below the stack (`memory_x.rs`: `.em_retained.*`), which the startup code never
 /// writes; the nRF54 spike showed RAM survives the `SYSRESETREQ` that ends the first boot. `GPREGRET[0]` is a
 /// second copy of the "in flight" flag, so a lost RAM record cannot cause a reset loop.
 #[unsafe(link_section = ".em_retained.rereset")]

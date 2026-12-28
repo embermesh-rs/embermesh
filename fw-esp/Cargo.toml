@@ -593,6 +593,13 @@ fault-test = []
 # refuses): with damaged-frame capture on, a share of clean received frames is corrupted and
 # diverted to the damaged-frame slot, to test recovery on hardware.
 dmg-test = ["em-radio/dmg-test"]
+# Bench only, never shipped or signed (`cargo xtask build xiao-esp32s3 repeater --ext-probe`): the
+# repeater with an extension that tries every hook and crashes on command (`em_app::ext_probe`).
+# Marks the image as a bench image. The other binaries are not changed by it.
+ext-probe = ["em-app/ext-probe"]
+# Lets a repeater with an extension be built without `EM_OTA_PUBKEY`. Its OTA mode then installs
+# unsigned updates from anyone in range, so only for a test on the bench. No image here uses it.
+unsigned-ota = []
 # `bringup_esp` only: blink the RAK3112 TX LED (GPIO46). Never in a node image.
 bringup-rak3112 = []
 # The WiFi driver and the TCP/IP stack, shared by the OTA hotspot and the observer's station.

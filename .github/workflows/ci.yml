@@ -249,6 +249,8 @@ jobs:
       # The split of build.yml's image jobs.
       - name: Unit tests of image_shards.py
         run: python3 -I .github/scripts/test_image_shards.py
+      - name: Unit tests of the Test build scripts
+        run: python3 -I .github/scripts/test_test_build.py
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       # The board table the release reads: each board's status and which images are released.

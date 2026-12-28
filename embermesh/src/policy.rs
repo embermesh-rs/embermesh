@@ -146,6 +146,21 @@ impl<H: MeshHandler + ZcConfigSource> ZcPolicy<H> {
         forward_delay_ms(draw, ctx.ms_since_rx_end())
     }
 
+    /// Stops the resends of the packets `pick` takes, and drops their copies from the outbound
+    /// queue ([`FloodRetry::forget`]). `sending`: a packet is on the air.
+    pub(crate) fn forget_resends(
+        &mut self,
+        ctx: &mut MeshCtx<'_>,
+        sending: bool,
+        pick: &dyn Fn(&Packet) -> bool,
+    ) {
+        self.retry
+            .forget(sending, pick, &mut |p| match queued_index(ctx, p) {
+                Some(i) => ctx.remove_outbound(i),
+                None => false,
+            });
+    }
+
     /// Drives the resend tracker: arms new entries, withdraws queued resends whose echo was
     /// heard, reaps resends that vanished unreported, and queues the resends that are due.
     fn flood_retry_maintenance(&mut self, ctx: &mut MeshCtx<'_>) {

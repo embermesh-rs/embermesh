@@ -2,7 +2,7 @@
 //!
 //! Three words, `em_app::clock::encode_now(t)` (whose magic word also says whether a GPS time
 //! is vouched for), and a fourth with the boot marker (a copy of `GPREGRET2`, which a watchdog
-//! reset clears), in a NOLOAD section that `build.rs`'s `memory.x`
+//! reset clears), in a NOLOAD section that the `memory.x` of `memory_x.rs`
 //! places in its own 32-byte `RETAINED` memory region at a fixed address just below the stack
 //! (0x20039FE0, but in the companions, whose stack is larger, 0x20037FE0 on the nRF52840 and
 //! 0x200393E0 on the nRF54L15, 0x20039BE0 in its `-dev` image). The startup code never writes it,

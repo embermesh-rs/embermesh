@@ -22,5 +22,6 @@ em-radio = { path = "../em-radio" }
 [dev-dependencies]
 # The zero-sized bridge ports of the firmware, for the blank-role test. This also builds em-app
 # with `bridge` in `cargo test --workspace`, so its bridge tests run there.
-em-app = { path = "../em-app", features = ["bridge"] }
+# `ext-probe`: the extension of the bench image, for the same test.
+em-app = { path = "../em-app", features = ["bridge", "ext-probe"] }
 
