@@ -317,7 +317,7 @@ fn parts_come_in_order_and_make_the_section() {
         }
         let mut stall = Stall(&mut r);
         let mut st = ExtStore::new(&mut stall);
-        let mut read = Box::pin(st.read_section_parts(G, 0, &mut buf, |_, _| {}));
+        let mut read = core::pin::pin!(st.read_section_parts(G, 0, &mut buf, |_, _| {}));
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
         assert!(read.as_mut().poll(&mut cx).is_pending());
     }
