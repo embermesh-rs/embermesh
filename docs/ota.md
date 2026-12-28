@@ -23,19 +23,21 @@ On a node with no OTA path, `start ota` replies `Err: no OTA in this build - fla
 
 ## Get the update file
 
-Each release publishes these files. Take the one named for your board and role.
+Each release publishes these files. Take the one named for your board and role. A file name carries
+the release's tag, `<tag>`, for example `v1.19.0.2` (releases up to v1.19.0.1 have names without
+it).
 
 | Node | File | Notes |
 |---|---|---|
-| nRF52840 | `<board>_<role>-ota.zip` | For example `xiao_nrf52840_repeater-ota.zip`. A DFU package for the bootloader |
-| XIAO ESP32-S3 (companion, repeater, room server) | `xiao_esp32s3_<role>.ota` | Signed. The role in the name is `companion`, `repeater`, `room_server`, `repeater_uplink` or `room_server_uplink` |
-| XIAO ESP32-S3 (any role) | `xiao_esp32s3_<role>-merged.bin` | Whole-flash image for a USB flash, not for OTA |
-| Other ESP32-S3 boards | `<board>_<role>.ota` | For example `station_g2_repeater.ota` or `lilygo_tbeam_supreme_repeater.ota`. The Heltec boards and the T-Beam Supreme have no uplink files. A node refuses a package made for another board |
+| nRF52840 | `<board>_<role>-<tag>-ota.zip` | For example `xiao_nrf52840_repeater-v1.19.0.2-ota.zip`. A DFU package for the bootloader |
+| XIAO ESP32-S3 (companion, repeater, room server) | `xiao_esp32s3_<role>-<tag>.ota` | Signed. The role in the name is `companion`, `repeater`, `room_server`, `repeater_uplink` or `room_server_uplink` |
+| XIAO ESP32-S3 (any role) | `xiao_esp32s3_<role>-<tag>-merged.bin` | Whole-flash image for a USB flash, not for OTA |
+| Other ESP32-S3 boards | `<board>_<role>-<tag>.ota` | For example `station_g2_repeater-v1.19.0.2.ota` or `lilygo_tbeam_supreme_repeater-v1.19.0.2.ota`. The Heltec boards and the T-Beam Supreme have no uplink files. A node refuses a package made for another board |
 
 Check the file against `SHA256SUMS` from the same release before you use it.
 
-If you build the firmware yourself, `cargo xtask build` writes the same files, with two
-differences. An ESP32-S3 `.ota` is unsigned, and a build made without an OTA key is a dev build
+If you build the firmware yourself, `cargo xtask build` writes the same files, with three
+differences. Their names have no `<tag>` (`xiao_nrf52840_repeater-ota.zip`). An ESP32-S3 `.ota` is unsigned, and a build made without an OTA key is a dev build
 (see [Dev builds](#dev-builds)). See [building.md](building.md#ota-packages).
 
 ## nRF52840 boards (BLE DFU)
@@ -206,8 +208,8 @@ The repeater and room server come in two images: the plain one (`repeater`, `roo
 the one with the MQTT broker uplink (`repeater_uplink`, `room_server_uplink`). The signed header of
 a package names the board and the *node role*, and both images of a role carry the same one
 (`repeater` or `room-server`). A node running either image therefore accepts the package of the other:
-upload `xiao_esp32s3_repeater_uplink.ota` to a plain repeater to add the uplink, and
-`xiao_esp32s3_repeater.ota` to take it away. Nothing else changes: the node keeps its identity and
+upload `xiao_esp32s3_repeater_uplink-<tag>.ota` to a plain repeater to add the uplink, and
+`xiao_esp32s3_repeater-<tag>.ota` to take it away. Nothing else changes: the node keeps its identity and
 settings, and the uplink's files stay on flash unused by the plain image. Both images are signed
 with the same key. The size limit is the same OTA slot for both.
 
@@ -277,11 +279,11 @@ You need:
    - Or from a shell:
 
      ```sh
-     curl --data-binary @xiao_esp32s3_repeater.ota http://192.168.100.1/upload
+     curl --data-binary @xiao_esp32s3_repeater-v1.19.0.2.ota http://192.168.100.1/upload
      ```
 
-     On another ESP32-S3 board, send its own `<board>_<role>.ota`, for example
-     `station_g2_repeater.ota` or `lilygo_tbeam_supreme_repeater.ota`. The node refuses a package
+     On another ESP32-S3 board, send its own `<board>_<role>-<tag>.ota`, for example
+     `station_g2_repeater-v1.19.0.2.ota` or `lilygo_tbeam_supreme_repeater-v1.19.0.2.ota`. The node refuses a package
      made for another board.
 
      A good upload answers `OK` with status 200.
@@ -293,10 +295,10 @@ You need:
 
    ```text
    ver
-   EmberMesh v1.19.0.1 (Build: 7 Dec 2026)
+   EmberMesh v1.19.0.2 (Build: 7 Jan 2027)
    ```
 
-   A pre-release adds its number: `EmberMesh v1.19.0.1-rc.8`.
+   A pre-release adds its number: `EmberMesh v1.19.0.2-rc.1`.
 
 The upload page shows the board, the role and the firmware version the node runs now. Use it to
 pick the matching file.
@@ -433,8 +435,9 @@ shows `wifi=up` once it has joined.
    | `Error starting OTA: -5`, `-1` | As for the hotspot nodes (see [Update](#update)); `-5` also when the upload page failed to start |
 
 2. From a machine on the same network, open that address in a browser, or use `curl --data-binary
-   @xiao_esp32s3_repeater_uplink.ota http://<node address>/upload`. Any package for the node's
-   board and role installs, so `xiao_esp32s3_repeater.ota` moves the node back to the plain image.
+   @xiao_esp32s3_repeater_uplink-<tag>.ota http://<node address>/upload`. Any package for the node's
+   board and role installs, so `xiao_esp32s3_repeater-<tag>.ota` moves the node back to the plain
+   image.
 3. Send `stop ota` when you are done (`OTA stopped`; `OTA not active` if the page was not open).
    The page also closes by itself after 600 seconds with no upload progress, or 1200 seconds after
    `start ota`. The node keeps running. A failed boot selection (status 500) reboots it on its old
@@ -470,7 +473,7 @@ a good upload it reboots into the new image. It also reboots after a failed boot
    errors are those of the hotspot nodes (see [Update](#update)). While the page is open,
    `start ota` replies `OTA already active` and does not extend its time limits.
 2. From a machine on the same network, open that address in a browser, or use `curl --data-binary
-   @xiao_esp32s3_observer.ota http://<observer address>/upload`.
+   @xiao_esp32s3_observer-<tag>.ota http://<observer address>/upload`.
 3. Send `stop ota` when you are done. The page also closes by itself after 600 seconds with no
    upload progress, or 1200 seconds after `start ota`. The observer then keeps running.
 
@@ -792,7 +795,7 @@ that an earlier run saved. The build jobs get the tag, and every image reports i
 | `manifest-sign` | `release` | Makes `manifest.json` and signs it with `EM_MANIFEST_SIGNING_KEY`. It checks the signature against `EM_MANIFEST_PUBKEY`. |
 | `publish` | none | Creates a draft release with every file and the signed manifest, checks that every file arrived, then publishes it: a `-rc.<n>` tag as a pre-release, a final one as the latest release. |
 
-A release publishes the signed `.ota` files for the companion, repeater and room server, `-merged.bin` for every XIAO ESP32-S3 role, and the
+A release publishes the signed `.ota` files for the companion, repeater and room server, `-merged.bin` for every XIAO ESP32-S3 role (all named with the tag), and the
 manifest and its signature for the [web flasher](flashing.md#web-flasher). The manifest key is a
 second key, separate from the OTA key: the variable `EM_MANIFEST_PUBKEY` and the secret
 `EM_MANIFEST_SIGNING_KEY` (also in the `release` environment). See the comments in

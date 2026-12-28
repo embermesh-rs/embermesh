@@ -7,18 +7,20 @@
 every file SHA256SUMS names, must be either
   - SHA256SUMS, LICENSE, THIRD_PARTY_NOTICES.txt, LICENSE-lua.txt,
     embermesh-nrf54-tools-<tag>.tar.gz or embermesh-tools-<tag>.tar.gz, or
-  - an image file: a stem plus the suffix collect-assets.sh publishes for that board's chip
-    (nRF52840: .uf2, -ota.zip; nRF54L15: .hex, .elf; ESP32-S3: -merged.bin, .ota), where the stem
-    is the `bin` of an image with `release: true` whose board's status is `released` or
-    `untested`.
+  - an image file: <stem>-<tag><suffix>, with this release's <tag> and the suffix
+    collect-assets.sh publishes for that board's chip (nRF52840: .uf2, -ota.zip; nRF54L15: .hex,
+    .elf; ESP32-S3: -merged.bin, .ota), where the stem is the `bin` of an image with
+    `release: true` whose board's status is `released` or `untested`.
 The bridge repeaters (`repeater-bridge-*` roles) are refused too: collect-assets.sh does not
 publish them yet, whatever the table says. A board status this script does not know, a malformed
-boards.json, a subdirectory in dist or any other file is an error: a `::error::` line per problem
-and exit status 1. Standard library only; reads names, never the files' contents.
+boards.json, an image without the tag or with another one, a subdirectory in dist or any other file
+is an error: a `::error::` line per problem and exit status 1. Standard library only; reads names,
+never the files' contents.
 """
 
 import json
 import os
+import re
 import sys
 
 FORMAT = 1
@@ -83,7 +85,12 @@ def check_name(name, releasable, tag):
             if not name.endswith(suffix):
                 continue
             stem = name[: -len(suffix)]
-            hit = releasable.get(stem)
+            if not stem.endswith(f"-{tag}"):
+                if re.sub(r"-v[0-9].*$", "", stem) in releasable:
+                    return (f"{name}: an image of this release carries its tag, {tag}, "
+                            f"before {suffix}")
+                continue
+            hit = releasable.get(stem[: -len(tag) - 1])
             if hit is None:
                 continue
             if suffix in SUFFIXES[hit[1]["chip"]]:

@@ -72,7 +72,7 @@ def write_bundle(dist, members, tag=TAG):
 
 def make_dist(dist, tag=TAG):
     """Every file the table names, as small stubs, and the tools bundle."""
-    for name, kind, _board, _role in rm.table():
+    for name, kind, _board, _role in rm.table(tag):
         path = os.path.join(dist, name)
         if kind == "nrf-dfu":
             dfu_zip(path)
@@ -129,7 +129,7 @@ class Entry(unittest.TestCase):
 
 class Table(unittest.TestCase):
     def test_paths_unique_and_valid(self):
-        paths = ([t[0] for t in rm.table()] + [p for p, _, _ in rm.tool_table()] + [rm.EM_WEB]
+        paths = ([t[0] for t in rm.table(TAG)] + [p for p, _, _ in rm.tool_table()] + [rm.EM_WEB]
                  + [f"tools/{e['package']}" for e in rm.load_lock(LOCK)["entries"]]
                  + [f"tools/{e['package']}" for e in rm.load_lock(GDFU_LOCK, "gdfu_lock")["entries"]]
                  + [rm.GDFU_LICENSE] + [f"tools/{name}" for name in rm.LICENSES])
@@ -138,13 +138,13 @@ class Table(unittest.TestCase):
             self.assertRegex(p, r"^(tools/)?[A-Za-z0-9._-]+$")
 
     def test_no_dev_or_unreleased_images(self):
-        for p, *_ in rm.table():
+        for p, *_ in rm.table(TAG):
             for bad in ("ablabs", "lr2021", "_bridge_", "_maint", "-dev", "selftest", "ui_stress",
                         "bench", "settings-probe", "ext-probe"):
                 self.assertNotIn(bad, p)
 
     def test_untested_boards_are_listed(self):
-        rows = list(rm.table())
+        rows = list(rm.table(TAG))
         by_board = {}
         for path, kind, board, role in rows:
             by_board.setdefault(board, set()).add((kind, role))
@@ -206,7 +206,7 @@ class Main(unittest.TestCase):
         self.assertEqual(m["otaKey"], KEY)
         listed = sorted(f["path"] for f in m["files"])
         lock = rm.load_lock(LOCK)
-        want = sorted([t[0] for t in rm.table()] + [p for p, _, _ in rm.tool_table()] + [rm.EM_WEB]
+        want = sorted([t[0] for t in rm.table(TAG)] + [p for p, _, _ in rm.tool_table()] + [rm.EM_WEB]
                       + [f"tools/{e['package']}" for e in lock["entries"]]
                       + [f"tools/{e['package']}" for e in rm.load_lock(GDFU_LOCK, "gdfu_lock")["entries"]]
                       + [rm.GDFU_LICENSE] + [f"tools/{name}" for name in rm.LICENSES])
@@ -238,7 +238,7 @@ class Main(unittest.TestCase):
 
     def test_a_final_tag_is_not_a_prerelease(self):
         os.remove(os.path.join(self.dist, f"embermesh-tools-{TAG}.tar.gz"))
-        write_bundle(self.dist, tool_members(), "v1.19.0.1")
+        make_dist(self.dist, "v1.19.0.1")
         r = run(self.dist, tag="v1.19.0.1")
         self.assertEqual(r.returncode, 0, r.stderr)
         m = json.loads(r.stdout)
@@ -328,10 +328,26 @@ class Main(unittest.TestCase):
         self.assertEqual(a.stdout, b.stdout)
 
     def test_missing_file_fails(self):
-        os.remove(os.path.join(self.dist, "xiao_esp32s3_companion.ota"))
+        os.remove(os.path.join(self.dist, f"xiao_esp32s3_companion-{TAG}.ota"))
         r = run(self.dist)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("release-manifest:", r.stderr)
+
+    def test_images_are_listed_under_their_tag(self):
+        files = json.loads(run(self.dist).stdout)["files"]
+        for f in files:
+            if not f["path"].startswith("tools/") and f["kind"] != "license":
+                self.assertIn(f"-{TAG}", f["path"])
+
+    def test_images_without_the_tag_or_of_another_fail(self):
+        name = f"rak4631_companion-{TAG}.uf2"
+        for other in ("rak4631_companion.uf2", "rak4631_companion-v1.19.0.1.uf2"):
+            with self.subTest(other=other):
+                os.rename(os.path.join(self.dist, name), os.path.join(self.dist, other))
+                r = run(self.dist)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(f"release-manifest: {name}: ", r.stderr)
+                os.rename(os.path.join(self.dist, other), os.path.join(self.dist, name))
 
     def test_unlisted_file_is_not_listed(self):
         with open(os.path.join(self.dist, "extra.bin"), "wb") as f:

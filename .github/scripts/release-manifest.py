@@ -3,18 +3,18 @@
 
     python3 -I .github/scripts/release-manifest.py <dist dir> <tag> <otafix.lock> <gdfu.lock> > dist/manifest.json
 
-An explicit name table, like collect-assets.sh: a file in the table that is missing is an error,
-and a file not in the table is not listed. Size and sha256 are of the file as published; the
-tools/ entries are those of the files inside embermesh-tools-<tag>.tar.gz (which must hold exactly
-the expected ones: per nRF52 board the maint package (kind "maint-dfu"), the wipe package
-("wipe-dfu") and the wipe UF2 ("wipe-uf2"); the OTAFIX bootloader updater packages the lock names
-("otafix-dfu", with a `bootloader` object made from the lock); the GDFU ones likewise ("gdfu-dfu",
-whose `bootloader` object also has the radio `band`) with GDFU's licence, tools/gdfu-LICENSE.txt
-(kind "license"); our licence, the third-party notices and Lua's licence, tools/LICENSE,
-tools/THIRD_PARTY_NOTICES.txt and tools/LICENSE-lua.txt (the same kind; also published on their
-own, without tools/); and tools/em-web.tar.gz, kind "em-web"; board and role are null where they do not
-apply). The nRF52 DFU entries carry sdReq, read from the zip's own manifest.json (for a bootloader
-package it must be the one SoftDevice the lock names).
+An explicit name table, like collect-assets.sh (an image is <bin>-<tag><suffix>): a file in the
+table that is missing is an error, and a file not in the table is not listed. Size and sha256 are of
+the file as published; the tools/ entries are those of the files inside embermesh-tools-<tag>.tar.gz
+(which must hold exactly the expected ones: per nRF52 board the maint package (kind "maint-dfu"),
+the wipe package ("wipe-dfu") and the wipe UF2 ("wipe-uf2"); the OTAFIX bootloader updater packages
+the lock names ("otafix-dfu", with a `bootloader` object made from the lock); the GDFU ones likewise
+("gdfu-dfu", whose `bootloader` object also has the radio `band`) with GDFU's licence,
+tools/gdfu-LICENSE.txt (kind "license"); our licence, the third-party notices and Lua's licence,
+tools/LICENSE, tools/THIRD_PARTY_NOTICES.txt and tools/LICENSE-lua.txt (the same kind; also
+published on their own, without tools/); and tools/em-web.tar.gz, kind "em-web"; board and role are
+null where they do not apply). The nRF52 DFU entries carry sdReq, read from the zip's own
+manifest.json (for a bootloader package it must be the one SoftDevice the lock names).
 
 GDFU has its own kind because a flasher drops the kinds it does not know: one that does not know
 GDFU must not offer it as OTAFIX.
@@ -102,27 +102,27 @@ ESP_OTA = ["companion", "repeater", "room_server", "repeater_uplink",
            "room_server_uplink", "observer"]
 
 
-def table():
-    """Yield (path, kind, board, role) for every release file, in a fixed order."""
+def table(tag):
+    """Yield (path, kind, board, role) for every file of the release <tag>, in a fixed order."""
     for prefix, board in NRF52_BOARDS.items():
         roles = RAK_ROLES if prefix in RAK_ROLE_BOARDS else NRF52_ROLES
         for r in roles:
-            yield f"{prefix}_{r}.uf2", "nrf-uf2", board, ROLE[r]
-            yield f"{prefix}_{r}-ota.zip", "nrf-dfu", board, ROLE[r]
+            yield f"{prefix}_{r}-{tag}.uf2", "nrf-uf2", board, ROLE[r]
+            yield f"{prefix}_{r}-{tag}-ota.zip", "nrf-dfu", board, ROLE[r]
     for r in NRF54_ROLES:
-        yield f"xiao_nrf54l15_{r}.hex", "nrf54-hex", "xiao-nrf54l15", ROLE[r]
+        yield f"xiao_nrf54l15_{r}-{tag}.hex", "nrf54-hex", "xiao-nrf54l15", ROLE[r]
     for prefix, board in ESP_BOARDS.items():
         for r in ESP_MERGED:
-            yield f"{prefix}_{r}-merged.bin", "esp-merged", board, ROLE[r]
+            yield f"{prefix}_{r}-{tag}-merged.bin", "esp-merged", board, ROLE[r]
         for r in ESP_OTA:
-            yield f"{prefix}_{r}.ota", "esp-ota", board, ROLE[r]
+            yield f"{prefix}_{r}-{tag}.ota", "esp-ota", board, ROLE[r]
     for prefix, board in HELTEC_BOARDS.items():
         for r in HELTEC_MERGED:
-            yield f"{prefix}_{r}-merged.bin", "esp-merged", board, ROLE[r]
+            yield f"{prefix}_{r}-{tag}-merged.bin", "esp-merged", board, ROLE[r]
         for r in HELTEC_OTA:
-            yield f"{prefix}_{r}.ota", "esp-ota", board, ROLE[r]
-    yield f"{TDECK_PREFIX}_companion-merged.bin", "esp-merged", TDECK_BOARD, ROLE["companion"]
-    yield f"{TDECK_PREFIX}_companion.ota", "esp-ota", TDECK_BOARD, ROLE["companion"]
+            yield f"{prefix}_{r}-{tag}.ota", "esp-ota", board, ROLE[r]
+    yield f"{TDECK_PREFIX}_companion-{tag}-merged.bin", "esp-merged", TDECK_BOARD, ROLE["companion"]
+    yield f"{TDECK_PREFIX}_companion-{tag}.ota", "esp-ota", TDECK_BOARD, ROLE["companion"]
     for name in LICENSES:
         yield name, "license", None, None
 
@@ -202,7 +202,7 @@ def main():
             else datetime.datetime.now(datetime.timezone.utc))
 
     files = []
-    for name, kind, board, role in table():
+    for name, kind, board, role in table(tag):
         path = os.path.join(dist, name)
         try:
             with open(path, "rb") as f:

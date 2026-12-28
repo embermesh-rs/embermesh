@@ -259,6 +259,8 @@ cargo build --locked --release --bin bringup_esp --bin chiptest_esp   # `xtask b
 ## Branches and releases
 
 - Work on `dev`. `main` holds releases.
+- Test builds of any commit, for users to try, come from Actions, Test build
+  (`docs/develop/contributing.md`, "Test builds"). They never count as releases.
 - Pre-releases run from `dev`: Actions, Prerelease, Run workflow. It tags `v<version>-rc.<n>`; the
   Release workflow then builds and publishes a GitHub pre-release. Do not create release tags by hand.
 - A final release (`v<version>`) comes from the same workflow, and only when a maintainer decides it:
