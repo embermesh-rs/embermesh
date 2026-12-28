@@ -3025,6 +3025,10 @@ fn remote_log_never_dumps() {
 #[path = "tests_bridge.rs"]
 mod bridged;
 
+/// The repeater with an extension.
+#[path = "tests_ext.rs"]
+mod extended;
+
 /// The dead-pair filter.
 #[path = "tests_filter.rs"]
 mod dead_pair;

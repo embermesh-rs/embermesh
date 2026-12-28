@@ -5,22 +5,34 @@
 //! the role's save step, so nothing an extension announces leaves the node before it is stored.
 //! [`NoExt`] is the build without an extension and costs nothing.
 //!
-//! **The repeater does not call these hooks yet.** This module is the contract and its storage.
+//! The repeater ([`crate::roles::repeater`]) calls the hooks; its constructor
+//! [`with_extension`](crate::roles::repeater::RepeaterRole::with_extension) links an extension.
+//! The released images have none. An extension cannot be combined with an uplink or a bridge.
+//!
+//! The owner can switch an extension off (`ext off`, on the console or as a remote admin). Then
+//! none of its hooks runs, not even [`RepeaterExt::before_halt`], until `ext on` and a restart.
 //!
 //! An extension's state belongs in a static of the binary, never on the stack or in a future.
 
 pub mod overlay;
 pub mod store;
 
+use core::cell::RefCell;
+
+/// The version whose types the hooks take, for an extension that does not depend on it itself.
+pub use heapless;
 use heapless::{String, Vec};
-use meshcore::identity::{GroupChannel, Identity};
+use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::MAX_HASH_MATCHES;
 use meshcore::packet::Packet;
 use meshcore::rng::Rng;
 use meshcore::transport_key::TransportKey;
 
+use crate::board::Board;
 use crate::cli::{LOCAL_REPLY_MAX, PacketStats};
 use crate::roles::repeater::flood_filter::FloodDropStats;
+pub use crate::roles::repeater::{ExtHost, HostSlot, NoHost};
+use crate::sign_guard;
 use crate::storage::Storage;
 pub use crate::uplink::broker_cli::Sender;
 pub use overlay::{OutOfRange, OverlayKey, PrefsOverlay};
@@ -31,6 +43,10 @@ pub use store::{CommitError, ExtStore, GROUPS_MAX, GuardRead, SECTIONS_MAX, Sect
 pub trait RepeaterExt {
     /// False only for [`NoExt`]: the role leaves out its extension glue at compile time.
     const PRESENT: bool = true;
+
+    /// Where the role keeps its own state about the extension: always [`ExtHost`]. (A build
+    /// without an extension has [`NoHost`] there and so no byte of it.)
+    type Host: HostSlot;
 
     /// Before the radio and the role start: read the guard record, count the boot, write it.
     async fn early_boot<S: Storage>(&mut self, st: &mut ExtStore<'_, S>);
@@ -53,21 +69,26 @@ pub trait RepeaterExt {
     /// False refuses to forward `p`. No side effects: a later rule may refuse it anyway.
     fn allow_forward(&self, p: &Packet) -> bool;
 
-    /// The settings the extension puts in effect.
+    /// The settings the extension puts in effect. Read whenever one of them is needed.
     fn overlay(&self) -> &PrefsOverlay;
 
-    /// Offers a CLI line (raw bytes, as typed or received). The reply goes to `reply`.
+    /// Offers a CLI line: the raw bytes, without leading spaces and without a request tag
+    /// (`xy|`), which the role puts in front of the reply itself. The reply goes to `reply`; a
+    /// remote admin gets as much of it as fits a packet
+    /// ([`REMOTE_REPLY_MAX`](crate::cli::REMOTE_REPLY_MAX)).
     fn cli(&mut self, line: &[u8], from: Sender, reply: &mut String<LOCAL_REPLY_MAX>) -> ExtCli;
 
-    /// Once per role step: process the queued input.
+    /// Once per role step: process the queued input. Not while a [`Self::persist`] is
+    /// outstanding.
     fn poll(&mut self, env: &mut ExtEnv<'_>) -> ExtPoll;
 
     /// Milliseconds until [`Self::poll`] is wanted; `Some(0)` while committed work waits, `None`
-    /// when only new input matters.
+    /// when only new input matters. The role wakes itself less often for an extension that gets
+    /// nothing done, asks for one [`Self::persist`] after the other, or finds no packet buffer.
     fn next_wake(&self, now_ms: u32) -> Option<u32>;
 
-    /// The next packet to send. Asked after [`Self::poll`], and only while no
-    /// [`Self::persist`] is outstanding.
+    /// The next packet to send. Asked after [`Self::poll`], at most twice a step, and only while
+    /// no [`Self::persist`] is outstanding.
     fn next_send(&mut self) -> Option<Outgoing<'_>>;
 
     /// What became of the last [`Outgoing`]; called exactly once for each.
@@ -77,7 +98,7 @@ pub trait RepeaterExt {
     async fn persist<S: Storage>(&mut self, st: &mut ExtStore<'_, S>);
 
     /// The last call before the node halts or restarts, after the reboot delay. Not called after
-    /// a factory reset.
+    /// a factory reset. If a [`Self::persist`] is outstanding, it runs first.
     async fn before_halt<S: Storage>(&mut self, st: &mut ExtStore<'_, S>, cause: HaltCause);
 }
 
@@ -87,6 +108,7 @@ pub struct NoExt;
 
 impl RepeaterExt for NoExt {
     const PRESENT: bool = false;
+    type Host = NoHost;
 
     async fn early_boot<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>) {}
 
@@ -219,7 +241,7 @@ pub struct Outgoing<'a> {
     pub payload: &'a [u8],
     /// Where it goes.
     pub route: Route<'a>,
-    /// Least time until it is sent.
+    /// Least time until it is sent; at most one hour.
     pub delay_ms: u32,
 }
 
@@ -230,7 +252,7 @@ pub enum SendResult {
     Queued,
     /// Refused: the payload or the route is not valid. Sending it again does not help.
     Invalid,
-    /// No packet buffer was free; try again later.
+    /// No packet buffer was free; try again later. A few are kept for the repeater itself.
     NoBuffer,
 }
 
@@ -245,15 +267,30 @@ pub struct FwdCounters {
 
 /// What the node lends an extension for one [`RepeaterExt::boot`] or [`RepeaterExt::poll`].
 pub struct ExtEnv<'a> {
-    now_ms: u32,
-    uptime_secs: u32,
-    clock: (u32, bool),
-    rng: &'a mut dyn Rng,
-    identity: &'a Identity,
-    battery_mv: u16,
-    counters: FwdCounters,
-    airtime: &'a dyn Fn(usize) -> u32,
+    pub(crate) now_ms: u32,
+    pub(crate) uptime_secs: u32,
+    pub(crate) clock: (u32, bool),
+    pub(crate) rng: &'a mut dyn Rng,
+    /// Holds the private key: lent only through [`ExtEnv::identity`] and
+    /// [`ExtEnv::sign_reserved`].
+    pub(crate) identity: &'a LocalIdentity,
+    /// Asked only when the extension wants the battery: a reading can start a measurement.
+    pub(crate) board: RefCell<&'a mut dyn Board>,
+    pub(crate) counters: FwdCounters,
+    pub(crate) airtime: &'a dyn Fn(usize) -> u32,
 }
+
+/// [`ExtEnv::sign_reserved`] refused: the message does not start with the reserved prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotReserved;
+
+impl core::fmt::Display for NotReserved {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the message does not start with the reserved prefix")
+    }
+}
+
+impl core::error::Error for NotReserved {}
 
 impl core::fmt::Debug for ExtEnv<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -274,7 +311,9 @@ impl ExtEnv<'_> {
         self.uptime_secs
     }
 
-    /// The wall clock in UNIX seconds, and whether it comes from a trusted source.
+    /// The wall clock in UNIX seconds, and whether it comes from a trusted source. A trusted time
+    /// is never later than that source and the time since vouch for. In [`RepeaterExt::boot`] no
+    /// source has vouched for it yet.
     pub fn clock(&self) -> (u32, bool) {
         self.clock
     }
@@ -286,12 +325,16 @@ impl ExtEnv<'_> {
 
     /// The node's public key.
     pub fn identity(&self) -> &Identity {
-        self.identity
+        self.identity.identity()
     }
 
     /// Battery voltage in mV; 0 when unknown.
     pub fn battery_mv(&self) -> u16 {
-        self.battery_mv
+        self.board
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut b| b.battery_mv())
+            .unwrap_or(0)
     }
 
     /// The packet counters.
@@ -300,8 +343,24 @@ impl ExtEnv<'_> {
     }
 
     /// How long a packet of `packet_len` bytes takes on the air with the radio settings in use.
+    /// In [`RepeaterExt::boot`] the radio does not have the owner's settings yet.
     pub fn airtime_ms(&self, packet_len: usize) -> u32 {
         (self.airtime)(packet_len)
+    }
+
+    /// Signs `msg` with the node's identity key. The only way to sign bytes that start with
+    /// [`RESERVED_SIGN_PREFIX`](crate::sign_guard::RESERVED_SIGN_PREFIX), and it signs no others:
+    /// an extension cannot make an advert or any other message of the node.
+    ///
+    /// # Errors
+    ///
+    /// [`NotReserved`] if `msg` does not start with that prefix.
+    pub fn sign_reserved(&self, msg: &[u8]) -> Result<[u8; 64], NotReserved> {
+        if sign_guard::is_reserved(msg) {
+            Ok(self.identity.sign(msg))
+        } else {
+            Err(NotReserved)
+        }
     }
 }
 
@@ -309,7 +368,7 @@ impl ExtEnv<'_> {
 mod tests {
     use super::*;
     use crate::storage::ram::{RamStorage, block_on};
-    use crate::testkit::XorShiftRng;
+    use crate::testkit::{FakeBoard, XorShiftRng};
 
     #[test]
     fn no_ext_is_zero_size_and_touches_nothing() {
@@ -320,14 +379,18 @@ mod tests {
 
         let mut ram = RamStorage::<2, 64>::new();
         let mut rng = XorShiftRng(1);
-        let id = Identity::new([3; 32]);
+        let id = LocalIdentity::from_seed(&[3; 32]);
+        let mut board = FakeBoard {
+            battery_mv: Some(3900),
+            ..FakeBoard::default()
+        };
         let mut env = ExtEnv {
             now_ms: 5,
             uptime_secs: 6,
             clock: (7, true),
             rng: &mut rng,
             identity: &id,
-            battery_mv: 3900,
+            board: RefCell::new(&mut board),
             counters: FwdCounters::default(),
             airtime: &|n| n as u32 * 2,
         };
@@ -346,7 +409,7 @@ mod tests {
         assert_eq!(x.next_wake(0), None);
         assert_eq!(x.next_send(), None);
         x.on_sent(SendResult::Queued);
-        x.on_node_heard(&id, 1);
+        x.on_node_heard(id.identity(), 1);
         assert!(x.allow_forward(&Packet::default()));
         let mut found = Vec::new();
         x.channels(0, &mut found);
@@ -359,7 +422,11 @@ mod tests {
     #[test]
     fn env_hands_out_what_the_role_gave_it() {
         let mut rng = XorShiftRng(1);
-        let id = Identity::new([3; 32]);
+        let id = LocalIdentity::from_seed(&[3; 32]);
+        let mut board = FakeBoard {
+            battery_mv: Some(3900),
+            ..FakeBoard::default()
+        };
         let counters = FwdCounters {
             drops: FloodDropStats {
                 rate: 4,
@@ -373,7 +440,7 @@ mod tests {
             clock: (7, true),
             rng: &mut rng,
             identity: &id,
-            battery_mv: 3900,
+            board: RefCell::new(&mut board),
             counters,
             airtime: &|n| n as u32 * 2,
         };
@@ -382,10 +449,39 @@ mod tests {
             (5, 6, (7, true))
         );
         assert_eq!((env.battery_mv(), env.airtime_ms(100)), (3900, 200));
-        assert_eq!(env.identity().pub_key, [3; 32]);
+        assert_eq!(env.identity(), id.identity());
         assert_eq!(env.counters().drops.rate, 4);
         let mut b = [0u8; 8];
         env.rng().fill_bytes(&mut b);
         assert_ne!(b, [0; 8]);
+    }
+
+    #[test]
+    fn only_reserved_messages_are_signed_and_debug_shows_no_key() {
+        let mut rng = XorShiftRng(1);
+        let mut board = FakeBoard::default();
+        let id = LocalIdentity::from_seed(&[7; 32]);
+        let env = ExtEnv {
+            now_ms: 0,
+            uptime_secs: 0,
+            clock: (0, false),
+            rng: &mut rng,
+            identity: &id,
+            board: RefCell::new(&mut board),
+            counters: FwdCounters::default(),
+            airtime: &|_| 0,
+        };
+        let msg = b"embermesh-fleet/status";
+        let sig = env.sign_reserved(msg).unwrap();
+        assert!(id.identity().verify(&sig, msg));
+        for other in [
+            &b""[..],
+            b"embermesh-fleet",
+            b"x embermesh-fleet/",
+            b"hello",
+        ] {
+            assert_eq!(env.sign_reserved(other), Err(NotReserved));
+        }
+        assert_eq!(std::format!("{env:?}"), "ExtEnv { now_ms: 0, .. }");
     }
 }

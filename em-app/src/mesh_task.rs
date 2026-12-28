@@ -233,6 +233,7 @@ pub async fn run_mesh<Ro: Role + Persist<S> + RoleInfo, S: Storage + PrepareHalt
         if let Some(h) = mesh_iteration(d, s, io, hooks, &MESH).await {
             // A halt the platform asked for (the UI's power-off, a phone's DFU request) did not
             // go through the role's own halt path: write what the role still holds back.
+            d.role_mut().note_halt(h);
             if !d.is_formatted()
                 && let Err(e) = d.role_mut().flush_pending(s).await
             {

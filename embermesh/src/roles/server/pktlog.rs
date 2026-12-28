@@ -151,6 +151,11 @@ impl PacketLog {
         self.last_rssi = rssi as i16;
     }
 
+    /// The RSSI of the frame last received ([`note_rssi`](Self::note_rssi)).
+    pub(crate) const fn last_rssi(&self) -> i16 {
+        self.last_rssi
+    }
+
     /// `log erase`: both segments go at the next save.
     pub fn request_erase(&mut self) {
         self.erase_pending = true;

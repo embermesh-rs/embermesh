@@ -21,15 +21,25 @@
 //! (no platform sleeps between radio events yet, so nothing calls it today).
 //! The default, [`NoBridge`], compiles all of that out.
 //!
+//! The extension is a hook `X` ([`RepeaterExt`], see [`crate::extension`]), only without an uplink
+//! and a bridge. The mesh gives it the datagrams of its channels, the adverts and each forward to
+//! judge; it gets the commands the bridge and the uplink leave; once a step it is polled and its
+//! packets are queued; it stores in the role's save step ([`SaveMask::EXT`]) and gets a last turn
+//! before a halt. `ext on|off` is the owner's switch for it. The default, [`NoExt`], compiles all
+//! of that out.
+//!
 //! Not in this role: mesh time sync, adaptive CAD, auto-shutdown and battery
 //! alert, GPS and the packet log file.
 
+mod ext_host;
 mod filter_store;
 pub mod flood_filter;
 mod handler;
 mod host;
 #[cfg(test)]
 mod tests;
+
+use core::cell::RefCell;
 
 use heapless::String;
 use meshcore::dispatcher::Wake;
@@ -41,24 +51,29 @@ use meshcore::time::TimeSource;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::roles::server::telemetry::build_telemetry;
+pub use ext_host::{ExtHost, HostSlot, NoHost};
 pub use handler::{
     CLI_REPLY_DELAY_MS, JOB_QUEUE_DEPTH, MAX_NEIGHBOURS, RepeaterMesh, SENSOR_READ_INTERVAL_SECS,
     SERVER_RESPONSE_DELAY_MS, TELEM_SUBSCRIBE_MAX_SECS, TXT_ACK_DELAY_MS,
 };
 
+use self::ext_host::{OwnPacket, REMOTE_MAY_SWITCH, SENDS_PER_STEP, Sends, SwitchCmd};
 use self::handler::JobKind;
 use self::host::Host;
 use crate::bridge::{self, BridgeHook, NoBridge};
-use crate::cli::{self, Role as CliRole};
+use crate::cli::{self, PacketStats, Role as CliRole};
 use crate::cli_console::{CliConsole, ConsoleInput, begin_reply, finish_reply};
 use crate::datastore::ServerStore;
 use crate::effects::{Effects, ModemConfig, RadioChange, RebootKind, SaveMask};
 use crate::ext::timesync::MeshTimeSync;
+use crate::extension::{
+    ExtCli, ExtEnv, FwdCounters, HaltCause, NoExt, RepeaterExt, SendResult, Sender,
+};
 use crate::policy::ZcPolicy;
 use crate::prefs::{NodePrefs, cstr_bytes};
 use crate::radio_ctl::CadVisit;
 use crate::role::{
-    BootCfg, BootInPlace, BootReport, DumpSink, MeshEvent, Persist, Role, RoleInfo, RoleKind,
+    BootCfg, BootInPlace, BootReport, DumpSink, Halt, MeshEvent, Persist, Role, RoleInfo, RoleKind,
     SaveFailed, Slot, Sys,
 };
 use crate::roles::radio_glue::{CadSync, boot_radio_policy};
@@ -90,11 +105,12 @@ const FILTER_SAVE_SOON_MS: u64 = 60 * 1000;
 const FILTER_SAVE_MS: u64 = 6 * 60 * 60 * 1000;
 
 /// A repeater; `A` is its uplink ([`NoUplink`] for none), `B` its bridge ([`NoBridge`] for none,
-/// a [`Bridge`](crate::bridge::Bridge) over the platform's port otherwise).
+/// a [`Bridge`](crate::bridge::Bridge) over the platform's port otherwise), `X` its extension
+/// ([`NoExt`] for none).
 #[derive(Debug)]
-pub struct RepeaterRole<R: Radio, A = NoUplink, B = NoBridge> {
+pub struct RepeaterRole<R: Radio, A = NoUplink, B = NoBridge, X: RepeaterExt = NoExt> {
     mesh: Mesh<R>,
-    zc: ZcPolicy<RepeaterMesh<A, B>>,
+    zc: ZcPolicy<RepeaterMesh<A, B, X>>,
     console: CliConsole,
     wake: Wake,
     last_ms: u32,
@@ -190,9 +206,35 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
     /// [`blank`](RepeaterRole::blank) with an uplink and a bridge: every byte zero but for what
     /// `radio`, `uplink` and `bridge` hold.
     pub const fn with_parts(radio: R, uplink: A, bridge: B) -> Self {
+        Self::assemble(radio, uplink, bridge, NoExt)
+    }
+}
+
+impl<R: Radio, X: RepeaterExt> RepeaterRole<R, NoUplink, NoBridge, X> {
+    /// [`blank`](RepeaterRole::blank) with an extension: every byte zero but for what `radio` and
+    /// `ext` hold. The state of an extension belongs in a static, so `ext` should be its own
+    /// all-zero blank, which [`RepeaterExt::boot`] fills in place.
+    pub const fn with_extension(radio: R, ext: X) -> Self {
+        Self::assemble(radio, NoUplink, NoBridge, ext)
+    }
+}
+
+impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, B, X> {
+    /// Every constructor ends here.
+    const fn assemble(radio: R, uplink: A, bridge: B, ext: X) -> Self {
+        const {
+            assert!(
+                !X::PRESENT || (!A::PRESENT && B::KIND.is_none()),
+                "an extension cannot be combined with an uplink or a bridge"
+            );
+            assert!(
+                X::PRESENT == X::Host::PRESENT,
+                "an extension needs `type Host = ExtHost`"
+            );
+        }
         Self {
             mesh: Mesh::blank(radio),
-            zc: ZcPolicy::new(RepeaterMesh::blank(uplink, bridge)),
+            zc: ZcPolicy::new(RepeaterMesh::blank(uplink, bridge, ext)),
             console: CliConsole::new(),
             wake: Wake::Now,
             last_ms: 0,
@@ -221,7 +263,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
     }
 
     /// The mesh handler (ACL, neighbours, regions, timers).
-    pub fn handler(&self) -> &RepeaterMesh<A, B> {
+    pub fn handler(&self) -> &RepeaterMesh<A, B, X> {
         self.zc.inner()
     }
 
@@ -245,6 +287,16 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
         &mut self.zc.inner_mut().bridge
     }
 
+    /// The extension.
+    pub fn extension(&self) -> &X {
+        &self.zc.inner().ext
+    }
+
+    /// The extension, mutably.
+    pub fn extension_mut(&mut self) -> &mut X {
+        &mut self.zc.inner_mut().ext
+    }
+
     /// Whether the node must stay out of power-save sleep for its bridge: true while a bridge
     /// link runs (upstream's `hasPendingWork`). Always false without a bridge.
     pub fn bridge_keeps_awake(&self) -> bool {
@@ -262,7 +314,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
     }
 
     /// The policy wrapper (contention tracker and handler).
-    pub fn policy(&self) -> &ZcPolicy<RepeaterMesh<A, B>> {
+    pub fn policy(&self) -> &ZcPolicy<RepeaterMesh<A, B, X>> {
         &self.zc
     }
 
@@ -358,6 +410,12 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
         }
         self.out_power_off |= fx.power_off;
         self.out_factory_reset |= fx.factory_reset;
+        if let Some(g) = self.zc.inner_mut().ext_host.get_mut() {
+            // What the extension asks for itself does not come through here: this is the CLI.
+            g.restart_asked |= fx.reboot.is_some();
+            g.power_off |= fx.power_off;
+            g.wiped |= fx.factory_reset;
+        }
 
         if let Some(a) = fx.advert {
             self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
@@ -473,6 +531,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
                     let fx = match self
                         .bridge_command(&line, &mut reply)
                         .or_else(|| self.uplink_command(&line, 0, &mut reply, sys))
+                        .or_else(|| self.ext_command(&line, Sender::Local, &mut reply, sys))
                     {
                         Some(fx) => fx,
                         None => {
@@ -485,6 +544,10 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
                 }
             };
             self.apply_fx(fx, sys);
+            if self.switch_waiting() {
+                // `ext on|off`: the next step answers it, and reads the lines after it.
+                break;
+            }
             // A `log` reply waits for the file, which is streamed after the saves.
             if self.zc.inner_mut().pktlog.hold_reply(&reply) {
                 self.out_dump_log = true;
@@ -661,7 +724,10 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
     }
 
     fn run_jobs(&mut self, sys: &mut Sys<'_>) {
-        while let Some(job) = self.zc.inner_mut().jobs.pop_front() {
+        // Behind an `ext on|off` that waits for its write the others wait too: one step.
+        while !self.switch_waiting()
+            && let Some(job) = self.zc.inner_mut().jobs.pop_front()
+        {
             match job.kind {
                 JobKind::Req => {
                     let uptime = self.uptime_secs();
@@ -704,6 +770,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
                     let fx = match self
                         .bridge_command(&job.data, &mut reply)
                         .or_else(|| self.uplink_command(&job.data, ts, &mut reply, sys))
+                        .or_else(|| self.ext_command(&job.data, Sender::Remote, &mut reply, sys))
                     {
                         Some(fx) => fx,
                         None => {
@@ -721,13 +788,263 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RepeaterRole<R, A, B> {
                         self.out_save |= SaveMask::ACL;
                     }
                     wipe(reply);
+                    if let Some(g) = self.zc.inner_mut().ext_host.get_mut()
+                        && let Some(cmd) = g.switch.as_mut()
+                    {
+                        // The next step answers it.
+                        cmd.job = Some(job);
+                    }
                 }
             }
         }
     }
+
+    // ---- extension -----------------------------------------------------------------------
+
+    /// Whether an `ext on|off` waits for its write, and its reply with it.
+    fn switch_waiting(&self) -> bool {
+        self.zc
+            .inner()
+            .ext_host
+            .get()
+            .is_some_and(|g| g.switch.as_ref().is_some())
+    }
+
+    /// Offers a command to the extension, after `ext`, `ext on` and `ext off`, which the role
+    /// answers itself so that they work whatever the extension does. Not during a region load,
+    /// which takes every line. The request tag is reflected as for every other command.
+    fn ext_command<const N: usize>(
+        &mut self,
+        cmd: &[u8],
+        from: Sender,
+        reply: &mut String<N>,
+        sys: &mut Sys<'_>,
+    ) -> Option<Effects> {
+        if !X::PRESENT || self.zc.inner().regions.load.is_active() {
+            return None;
+        }
+        let (tag, line) = server_uplink::split_tag(cmd)?;
+        let answer = |reply: &mut String<N>, text: &str| {
+            reply.clear();
+            for part in [tag, text] {
+                server_uplink::push_cut(reply, part);
+            }
+        };
+        let mut fx = Effects::NONE;
+        let off = match line {
+            b"ext" => {
+                let g = self.zc.inner().ext_host.get()?;
+                answer(
+                    reply,
+                    match (g.off, g.off_stored) {
+                        (false, _) => "> on",
+                        (true, true) => "> off",
+                        (true, false) => "> off until the restart",
+                    },
+                );
+                return Some(fx);
+            }
+            b"ext on" => false,
+            b"ext off" => true,
+            _ => {
+                if !self.zc.inner().ext_active() {
+                    return None;
+                }
+                let mut text = String::<{ cli::LOCAL_REPLY_MAX }>::new();
+                let done = self.zc.inner_mut().ext.cli(line, from, &mut text);
+                if let ExtCli::Done { persist, restart } = done {
+                    answer(reply, &text);
+                    if persist {
+                        fx.save = self.want_persist();
+                    }
+                    self.ext_restart(restart);
+                }
+                // It can echo a secret, as every reply.
+                wipe(text);
+                return (done != ExtCli::NotMine).then_some(fx);
+            }
+        };
+        if from == Sender::Remote && !REMOTE_MAY_SWITCH {
+            answer(reply, crate::uplink::broker_cli::LOCAL_ONLY);
+            return Some(fx);
+        }
+        if off {
+            self.ext_off(sys);
+        }
+        if let Some(g) = self.zc.inner_mut().ext_host.get_mut() {
+            g.switch = Slot::Full(SwitchCmd {
+                off,
+                stored: None,
+                // A tag has three bytes.
+                tag: String::try_from(tag).unwrap_or_default(),
+                job: None,
+            });
+        }
+        fx.save = SaveMask::EXT;
+        Some(fx)
+    }
+
+    /// The extension stops here and now: its hooks, its settings and the packets it has queued.
+    /// What it has not stored is dropped.
+    fn ext_off(&mut self, sys: &mut Sys<'_>) {
+        let now = sys.env.ms.millis();
+        self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
+            let h = zc.inner_mut();
+            if let Some(g) = h.ext_host.get_mut() {
+                g.off = true;
+                g.persisting = false;
+                g.drop_queued(ctx);
+            }
+            h.rearm_changed_adverts(now);
+        });
+    }
+
+    /// Answers the `ext on|off` of the last step, whose write was tried since. Without a write (a
+    /// factory reset drops them) it was not stored.
+    fn answer_switch(&mut self, sys: &mut Sys<'_>) {
+        let Some(g) = self.zc.inner_mut().ext_host.get_mut() else {
+            return;
+        };
+        let Some(cmd) = g.switch.take() else {
+            return;
+        };
+        let mut reply = String::<{ cli::REMOTE_REPLY_MAX }>::new();
+        for part in [cmd.tag.as_str(), cmd.reply(g.off)] {
+            server_uplink::push_cut(&mut reply, part);
+        }
+        match cmd.job {
+            None => finish_reply(&mut *sys.console, &reply),
+            Some(job) => {
+                self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
+                    zc.inner_mut().send_cli_reply(ctx, &job, &reply);
+                });
+                // As after every remote command.
+                if self.zc.inner().ts_flush.is_dirty() {
+                    self.out_save |= SaveMask::ACL;
+                }
+            }
+        }
+    }
+
+    /// The extension wants its `persist`: nothing more of it is sent before that has run.
+    fn want_persist(&mut self) -> SaveMask {
+        if let Some(g) = self.zc.inner_mut().ext_host.get_mut() {
+            g.persisting = true;
+        }
+        SaveMask::EXT
+    }
+
+    /// A restart the extension asks for, if any. The driver runs it after the reboot delay, so
+    /// after the saves of this step. One that was asked for before stays as it is.
+    fn ext_restart(&mut self, cause: Option<HaltCause>) {
+        let Some(cause) = cause else {
+            return;
+        };
+        if self.out_reboot.as_ref().is_none() {
+            self.out_reboot = Slot::Full(RebootKind::Normal);
+        }
+        if let Some(g) = self.zc.inner_mut().ext_host.get_mut() {
+            g.restart_asked |= cause == HaltCause::OnRequest;
+        }
+    }
+
+    /// The extension's turn in a step: polls it, and queues its packets unless it has to store
+    /// first.
+    fn service_ext(&mut self, sys: &mut Sys<'_>) {
+        if !X::PRESENT || !self.zc.inner().ext_active() {
+            return;
+        }
+        if self.zc.inner().ext_host.get().is_some_and(|g| g.persisting) {
+            self.out_save |= SaveMask::EXT;
+            return;
+        }
+        let now = sys.env.ms.millis();
+        let uptime_secs = self.uptime_secs();
+        let d = self.mesh.stats();
+        let radio = self.mesh.dispatcher().radio();
+        let rs = radio.stats();
+        let h = self.zc.inner_mut();
+        let mut env = ExtEnv {
+            now_ms: now,
+            uptime_secs,
+            clock: h.ext_clock(sys.env.rtc.now(), now),
+            rng: &mut *sys.env.rng,
+            identity: self.mesh.self_id(),
+            board: RefCell::new(&mut *sys.board),
+            counters: FwdCounters {
+                packets: PacketStats {
+                    recv: rs.recv,
+                    sent: rs.sent,
+                    flood_tx: d.sent_flood,
+                    direct_tx: d.sent_direct,
+                    flood_rx: d.recv_flood,
+                    direct_rx: d.recv_direct,
+                    recv_errors: rs.recv_errors,
+                },
+                drops: h.flood_filter.stats(),
+            },
+            airtime: &|len| radio.est_airtime_ms(len),
+        };
+        let r = h.ext.poll(&mut env);
+        if r.overlay_changed {
+            h.rearm_changed_adverts(now);
+        }
+        let mut sends = Sends::default();
+        if r.persist {
+            let save = self.want_persist();
+            self.out_save |= save;
+        } else {
+            sends = self.send_for_ext(sys);
+        }
+        self.ext_restart(r.restart);
+        if let Some(g) = self.zc.inner_mut().ext_host.get_mut() {
+            g.stored = false;
+            g.pace(now, r.persist, sends);
+        }
+    }
+
+    /// Queues what the extension wants sent, a few packets a step. They wait in the transmit
+    /// queue like every packet of the node: for the transmit gate, the duty cycle and a free
+    /// channel.
+    fn send_for_ext(&mut self, sys: &mut Sys<'_>) -> Sends {
+        let mut sends = Sends::default();
+        for _ in 0..SENDS_PER_STEP {
+            let Some(out) = self.zc.inner_mut().ext.next_send() else {
+                break;
+            };
+            let r = match OwnPacket::new(&out) {
+                None => SendResult::Invalid,
+                Some(p) => {
+                    let queued = self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
+                        let g = zc.inner_mut().ext_host.get_mut();
+                        g.is_some_and(|g| g.queue(ctx, &p))
+                    });
+                    if queued {
+                        SendResult::Queued
+                    } else {
+                        SendResult::NoBuffer
+                    }
+                }
+            };
+            sends.queued |= r == SendResult::Queued;
+            sends.no_buffer |= r == SendResult::NoBuffer;
+            self.zc.inner_mut().ext.on_sent(r);
+            if sends.no_buffer {
+                break;
+            }
+        }
+        sends
+    }
 }
 
-impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> BootInPlace<S> for RepeaterRole<R, A, B> {
+impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt, S: Storage> BootInPlace<S>
+    for RepeaterRole<R, A, B, X>
+{
+    async fn early_boot(&mut self, storage: &mut S) {
+        let h = self.zc.inner_mut();
+        h.ext_host.early_boot(&mut h.ext, storage).await;
+    }
+
     /// See [`RepeaterRole::boot`]. On an error the role is left half-filled and must not be run.
     async fn boot_in_place(
         &mut self,
@@ -779,6 +1096,20 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> BootInPlace<S> for Repe
             handler.dead_pair.mark_saved();
         }
 
+        if X::PRESENT {
+            // The extension's overlay must be known before the advert timers are armed.
+            handler
+                .ext_host
+                .boot(
+                    &mut handler.ext,
+                    &id,
+                    self.mesh.dispatcher().radio(),
+                    store.storage(),
+                    sys,
+                )
+                .await;
+        }
+
         let now = sys.env.ms.millis();
         handler.update_advert_timer(now);
         handler.update_flood_advert_timer(now);
@@ -826,7 +1157,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> BootInPlace<S> for Repe
     }
 }
 
-impl<R: Radio, A: UplinkHook, B: BridgeHook> RoleInfo for RepeaterRole<R, A, B> {
+impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RoleInfo for RepeaterRole<R, A, B, X> {
     const KIND: RoleKind = RoleKind::Repeater;
     fn identity(&self) -> &Identity {
         self.mesh.self_id().identity()
@@ -836,11 +1167,12 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> RoleInfo for RepeaterRole<R, A, B> 
     }
 }
 
-impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
+impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> Role for RepeaterRole<R, A, B, X> {
     fn on_event(&mut self, _ev: MeshEvent, sys: &mut Sys<'_>) -> Effects {
         let now = sys.env.ms.millis();
         self.tick_uptime(now);
         self.gps_step(sys);
+        self.answer_switch(sys);
         self.service_console(sys);
         self.poll(sys);
         self.run_timers(sys);
@@ -855,6 +1187,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
         self.service_uplink(sys);
         self.time_sync_tick(sys);
         self.dead_pair_tick();
+        self.service_ext(sys);
         // Start what the timers and replies queued.
         self.poll(sys);
         self.cad_step(sys);
@@ -905,6 +1238,12 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
         }
     }
 
+    fn note_halt(&mut self, halt: Halt) {
+        if let Some(g) = self.zc.inner_mut().ext_host.get_mut() {
+            g.power_off |= halt.is_power_off();
+        }
+    }
+
     fn next_deadline(&self, now_ms: u32) -> Option<u32> {
         let mut best: Option<u32> = None;
         let mut consider = |t: u32| {
@@ -941,6 +1280,16 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
         if !h.jobs.is_empty() {
             consider(now_ms);
         }
+        if let Some(g) = h.ext_host.get() {
+            let wish = if h.ext_active() {
+                h.ext.next_wake(now_ms)
+            } else {
+                None
+            };
+            if let Some(t) = g.deadline(now_ms, wish) {
+                consider(t);
+            }
+        }
         for at in [self.filter_tick_at, self.filter_save_at] {
             if let Some(t) = self.filter_deadline(now_ms, at) {
                 consider(t);
@@ -954,7 +1303,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook> Role for RepeaterRole<R, A, B> {
     }
 }
 
-impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> Persist<S> for RepeaterRole<R, A, B> {
+impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt, S: Storage> Persist<S>
+    for RepeaterRole<R, A, B, X>
+{
     async fn save(&mut self, mask: SaveMask, storage: &mut S) -> Result<(), SaveFailed> {
         let mut store = ServerStore::new(&mut *storage, self.zc.inner().caps().build)
             .with_radio_unset(self.tx.is_unset())
@@ -1010,6 +1361,12 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> Persist<S> for Repeater
             identity_saved = r.is_ok();
             note(SaveMask::IDENTITY, r);
         }
+        if mask.contains(SaveMask::EXT) {
+            // Through `store`, as the uplink. Nothing without an extension.
+            let h = self.zc.inner_mut();
+            let r = h.ext_host.save(&mut h.ext, store.storage()).await;
+            note(SaveMask::EXT, r);
+        }
         // Last, so the log never takes space a store above still needed.
         if mask.contains(SaveMask::PKTLOG) {
             note(
@@ -1032,6 +1389,12 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, S: Storage> Persist<S> for Repeater
             None => Ok(()),
             Some(error) => Err(SaveFailed { failed, error }),
         }
+    }
+
+    async fn flush_pending(&mut self, storage: &mut S) -> Result<(), SaveFailed> {
+        let h = self.zc.inner_mut();
+        h.ext_host.before_halt(&mut h.ext, storage).await;
+        Ok(())
     }
 
     async fn dump_log<K: DumpSink + ?Sized>(&mut self, storage: &mut S, out: &mut K) {
