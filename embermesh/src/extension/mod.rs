@@ -10,7 +10,8 @@
 //! The released images have none. An extension cannot be combined with an uplink or a bridge.
 //!
 //! The owner can switch an extension off (`ext off`, on the console or as a remote admin). Then
-//! none of its hooks runs, not even [`RepeaterExt::before_halt`], until `ext on` and a restart.
+//! none of its hooks runs, not even [`RepeaterExt::before_halt`], until `ext on` and a restart. The
+//! one exception is [`RepeaterExt::on_switched_off`], once, to wipe what must not stay in RAM.
 //! The role does the same for one start when the node failed at too many in a row, or when it starts
 //! only to take an update ([`crash`]).
 //!
@@ -25,6 +26,7 @@ use core::cell::RefCell;
 /// The version whose types the hooks take, for an extension that does not depend on it itself.
 pub use heapless;
 use heapless::{String, Vec};
+use meshcore::consts::{PATH_COUNT_MASK, PATH_SIZE_SHIFT};
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::MAX_HASH_MATCHES;
 use meshcore::packet::Packet;
@@ -39,7 +41,9 @@ use crate::sign_guard;
 use crate::storage::Storage;
 pub use crate::uplink::broker_cli::Sender;
 pub use overlay::{OutOfRange, OverlayKey, PrefsOverlay};
-pub use store::{CommitError, ExtStore, GROUPS_MAX, GuardRead, SECTIONS_MAX, Section};
+pub use store::{
+    CommitError, ExtStore, GROUPS_MAX, GuardRead, SECTIONS_MAX, Section, SectionSource,
+};
 
 /// What an extension implements. Every hook but the `async` ones must return quickly.
 #[allow(async_fn_in_trait)] // Single-core executors; no `Send` bound wanted (see `Storage`).
@@ -74,7 +78,15 @@ pub trait RepeaterExt {
 
     /// An advert whose signature the mesh verified, with its timestamp. That can be old: anyone
     /// can send a recorded advert again.
-    fn on_node_heard(&mut self, id: &Identity, ts: u32);
+    ///
+    /// The role calls only [`Self::on_advert`], which calls this one unless you implement it.
+    fn on_node_heard(&mut self, _id: &Identity, _ts: u32) {}
+
+    /// [`Self::on_node_heard`] with what the packet says about its way here. Implement one of the
+    /// two.
+    fn on_advert(&mut self, id: &Identity, rx: &AdvertRx) {
+        self.on_node_heard(id, rx.ts);
+    }
 
     /// False refuses to forward `p`. No side effects: a later rule may refuse it anyway.
     fn allow_forward(&self, p: &Packet) -> bool;
@@ -112,6 +124,19 @@ pub trait RepeaterExt {
     /// The last call before the node halts or restarts, after the reboot delay. Not called after
     /// a factory reset. If a [`Self::persist`] is outstanding, it runs first.
     async fn before_halt<S: Storage>(&mut self, st: &mut ExtStore<'_, S>, cause: HaltCause);
+
+    /// The owner switched the extension off (`ext off`): wipe the secrets from RAM. The last call
+    /// before the restart, and only for an extension that was running.
+    ///
+    /// The switch comes first: no other hook runs any more, the packets that waited are dropped,
+    /// and the role has tried to store the switch. So nothing in here can stop or undo it. It
+    /// gets no storage and returns nothing. A crash or a hang in here restarts the node, which
+    /// then starts without the extension, unless the switch could not be stored (`ext off` then
+    /// holds only until the restart, as its reply says). The files stay.
+    ///
+    /// Not called when a start goes without the extension ([`crash`]): none of its hooks ran in
+    /// that start, so its state is still the blank. Nor after a factory reset.
+    fn on_switched_off(&mut self) {}
 }
 
 /// The build without an extension: zero size, and every hook does nothing.
@@ -172,7 +197,8 @@ pub struct GroupRx<'a> {
     pub ty: u8,
     /// It came as a flood.
     pub flood: bool,
-    /// Hops of a flood so far. 0 for a direct packet, whose sender may still be far away.
+    /// Hops of a flood so far. 0 for a direct packet, whose sender may still be far away: see
+    /// [`Self::hop_info`].
     pub hops: u8,
     /// The path bytes of the packet.
     pub path: &'a [u8],
@@ -188,6 +214,84 @@ pub struct GroupRx<'a> {
     pub clock: u32,
     /// Whether `clock` comes from a trusted source.
     pub clock_trusted: bool,
+}
+
+impl GroupRx<'_> {
+    /// What the packet says about its way here.
+    pub const fn hop_info(&self) -> HopInfo {
+        HopInfo {
+            route: if self.flood {
+                RouteType::Flood
+            } else {
+                RouteType::Direct
+            },
+            path_len: self.path_len,
+        }
+    }
+}
+
+/// How an advert arrived.
+///
+/// Only the first copy of an advert is reported. So whoever gets a copy here first, also a recorded
+/// or altered one, decides the route, the path and the mark that are seen: all of it but `ts` is
+/// unsigned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdvertRx {
+    /// The timestamp in the advert. It can be old: anyone can send a recorded advert again.
+    pub ts: u32,
+    /// What the packet says about its way here.
+    pub hop: HopInfo,
+    /// It carries the mark (transport codes 0, 0) of a node that sends an advert from its memory,
+    /// as when a contact is shared: the node it names need not be near, even without a hop. False
+    /// proves nothing: a recorded advert can be sent again without the mark.
+    pub shared: bool,
+}
+
+/// How a packet is routed. With or without a region makes no difference here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteType {
+    /// Every repeater that forwards it adds itself to the path.
+    Flood,
+    /// Every repeater that forwards it takes itself off the path.
+    Direct,
+}
+
+/// What the header of a received packet says about its way here.
+///
+/// It is a hint and no proof: nothing of it is signed, so whoever sends or forwards a packet can
+/// write any route, hop count and hash size. The meanings below hold only if nobody lied. Nothing
+/// here says that a sender *is* a neighbour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HopInfo {
+    /// The route type.
+    pub route: RouteType,
+    /// The path length byte as received: the bytes per hop minus one in the top two bits, the
+    /// number of hops in the others.
+    pub path_len: u8,
+}
+
+impl HopInfo {
+    /// How many repeaters forwarded a flood, if nobody lied; 0 is one heard from its sender. `None` for a direct
+    /// packet, which does not say how far it has come.
+    ///
+    /// A direct packet reaches the extension only with an empty path. That is one from a
+    /// neighbour and one that repeaters have carried to the end of its path, and the two look the
+    /// same. Only one case stands out, see [`Self::hash_size`].
+    pub const fn flood_hops(self) -> Option<u8> {
+        match self.route {
+            RouteType::Flood => Some(self.path_len & PATH_COUNT_MASK),
+            RouteType::Direct => None,
+        }
+    }
+
+    /// Bytes per hop in the path, 1 to 4 (4 is not in use).
+    ///
+    /// Forwarding keeps it, also when the path is empty in the end. MeshCore sends a packet for
+    /// its neighbours with 1, so a direct packet with more was most likely sent along a path, if
+    /// nobody lied: a sender can set any size. With 1 it can be either.
+    pub const fn hash_size(self) -> u8 {
+        (self.path_len >> PATH_SIZE_SHIFT) + 1
+    }
 }
 
 /// What [`RepeaterExt::poll`] asks the role for.
@@ -335,10 +439,29 @@ impl ExtEnv<'_> {
         self.clock
     }
 
-    /// The firmware's running random number generator: for delays, nonces and the like. The
-    /// firmware does not vouch for it as a source of keys, so never make a long-term key with it.
+    /// The firmware's running random number generator, for delays and the like. Nothing checks
+    /// what it gives. For a nonce or anything else that must not be guessed or come twice, use
+    /// [`Self::tested_rng`]; never make a long-term key with it.
     pub fn rng(&mut self) -> &mut dyn Rng {
         self.rng
+    }
+
+    /// The firmware's tested random number generator, for nonces, padding and the like.
+    ///
+    /// The test is this and no more: the hardware source is read in blocks of 16 bytes, and a block
+    /// that repeats the one before it is never handed out. The node restarts instead. That finds
+    /// a source that is stuck, not one that is merely poor. (The boards of the firmware also run a
+    /// short startup test on the source before the role starts, and the first block is compared
+    /// with the last one of that test.)
+    ///
+    /// The last block drawn stays in RAM for the comparison, so do not take from here a secret
+    /// that must be wiped later. The firmware does not vouch for it as a source of long-term
+    /// keys (it is no [`CryptoRng`](meshcore::rng::CryptoRng)).
+    ///
+    /// `None` where the platform has none, as in most host tests. Then do without what needs it;
+    /// do not fall back to [`Self::rng`].
+    pub fn tested_rng(&mut self) -> Option<&mut dyn Rng> {
+        self.board.get_mut().tested_rng()
     }
 
     /// The node's public key.
@@ -435,6 +558,62 @@ mod tests {
         let mut reply = String::new();
         assert_eq!(x.cli(b"ver", Sender::Local, &mut reply), ExtCli::NotMine);
         assert!(reply.is_empty());
+    }
+
+    /// An extension from before `on_advert`.
+    #[derive(Default)]
+    struct Older(std::vec::Vec<([u8; 32], u32)>);
+
+    impl RepeaterExt for Older {
+        type Host = NoHost;
+        async fn early_boot<S: Storage>(&mut self, _: &mut ExtStore<'_, S>, _: u8) {}
+        async fn boot<S: Storage>(&mut self, _: &mut ExtStore<'_, S>, _: &mut ExtEnv<'_>) {}
+        fn channels(&mut self, _: u8, _: &mut Vec<GroupChannel, MAX_HASH_MATCHES>) {}
+        fn on_group_data(&mut self, _: &GroupRx<'_>, _: &[u8]) {}
+        fn on_node_heard(&mut self, id: &Identity, ts: u32) {
+            self.0.push((id.pub_key, ts));
+        }
+        fn allow_forward(&self, _: &Packet) -> bool {
+            true
+        }
+        fn overlay(&self) -> &PrefsOverlay {
+            &PrefsOverlay::EMPTY
+        }
+        fn cli(&mut self, _: &[u8], _: Sender, _: &mut String<LOCAL_REPLY_MAX>) -> ExtCli {
+            ExtCli::NotMine
+        }
+        fn poll(&mut self, _: &mut ExtEnv<'_>) -> ExtPoll {
+            ExtPoll::default()
+        }
+        fn next_wake(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn next_send(&mut self) -> Option<Outgoing<'_>> {
+            None
+        }
+        fn on_sent(&mut self, _: SendResult) {}
+        async fn persist<S: Storage>(&mut self, _: &mut ExtStore<'_, S>) {}
+        async fn before_halt<S: Storage>(&mut self, _: &mut ExtStore<'_, S>, _: HaltCause) {}
+    }
+
+    #[test]
+    fn an_advert_reaches_an_extension_that_only_knows_on_node_heard() {
+        let id = LocalIdentity::from_seed(&[3; 32]);
+        let mut x = Older::default();
+        let hop = HopInfo {
+            route: RouteType::Flood,
+            path_len: 2,
+        };
+        x.on_advert(
+            id.identity(),
+            &AdvertRx {
+                ts: 77,
+                hop,
+                shared: true,
+            },
+        );
+        assert_eq!(x.0, [(id.identity().pub_key, 77)]);
+        x.on_switched_off();
     }
 
     #[test]

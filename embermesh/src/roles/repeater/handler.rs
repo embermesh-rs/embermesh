@@ -58,7 +58,7 @@ use crate::ext::rate_limiter::RateLimiter;
 use crate::ext::req_limit::ReqLimit;
 use crate::ext::timesync::MeshTimeSync;
 use crate::ext::twin_guard::TwinGuard;
-use crate::extension::{GroupRx, NoExt, OverlayKey, RepeaterExt};
+use crate::extension::{AdvertRx, GroupRx, HopInfo, NoExt, OverlayKey, RepeaterExt, RouteType};
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_bytes};
 use crate::role::Slot;
@@ -1759,10 +1759,26 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> MeshHandler for RepeaterMesh<
         ts: u32,
         app_data: &[u8],
     ) {
-        if self.ext_active() {
-            self.ext.on_node_heard(id, ts);
-        }
         let share = p.has_transport_codes() && p.transport_codes == [0, 0];
+        if self.ext_active() {
+            let route = if p.is_route_flood() {
+                RouteType::Flood
+            } else {
+                RouteType::Direct
+            };
+            let hop = HopInfo {
+                route,
+                path_len: p.path_len,
+            };
+            self.ext.on_advert(
+                id,
+                &AdvertRx {
+                    ts,
+                    hop,
+                    shared: share,
+                },
+            );
+        }
         // The signature was verified before this hook. Share rebroadcasts replay stale stored
         // adverts and would churn the sender's tenure.
         if !share {

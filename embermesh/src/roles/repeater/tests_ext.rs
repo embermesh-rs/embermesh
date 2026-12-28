@@ -18,7 +18,8 @@ use crate::cli::{LOCAL_REPLY_MAX, REMOTE_REPLY_MAX};
 use crate::datastore::paths::SERVER_PREFS_JSON;
 use crate::extension::crash::{LEAVE_OUT_AT, Start};
 use crate::extension::{
-    ExtPoll, ExtStore, GroupRx, NotReserved, Outgoing, OverlayKey, PrefsOverlay, Route,
+    AdvertRx, ExtPoll, ExtStore, GroupRx, HopInfo, NotReserved, Outgoing, OverlayKey, PrefsOverlay,
+    Route, RouteType,
 };
 use crate::role::{Halt, REBOOT_DELAY_MS};
 use crate::storage::Storage;
@@ -66,6 +67,7 @@ struct Got {
     hops: u8,
     path: Vec<u8>,
     path_len: u8,
+    hop: HopInfo,
     snr_q4: i8,
     rssi: Option<i16>,
     clock: (u32, bool),
@@ -88,6 +90,13 @@ struct Script {
     log: Vec<StdString>,
     got: Vec<Got>,
     heard: Vec<([u8; 32], u32)>,
+    /// The same adverts, as they arrived.
+    adverts: Vec<AdvertRx>,
+    /// Crash when the owner switches the extension off.
+    crash_off: bool,
+    /// Draw this many bytes from the tested generator at `boot` and each poll.
+    draw: usize,
+    drawn: Vec<Option<Vec<u8>>>,
     /// The count `early_boot` got.
     unclean: Option<u8>,
     /// Calls of the reading hooks: `channels`, `allow_forward`.
@@ -126,6 +135,18 @@ struct Probe {
 }
 
 impl Probe {
+    fn draw(&self, env: &mut ExtEnv<'_>) {
+        let mut s = self.s.borrow_mut();
+        if s.draw > 0 {
+            let mut b = vec![0; s.draw];
+            let got = env.tested_rng().map(|r| {
+                r.fill_bytes(&mut b);
+                b
+            });
+            s.drawn.push(got);
+        }
+    }
+
     fn note(&self, what: &str) {
         self.s.borrow_mut().log.push(what.to_string());
     }
@@ -141,6 +162,7 @@ impl RepeaterExt for Probe {
     async fn boot<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>, env: &mut ExtEnv<'_>) {
         assert_eq!(env.uptime_secs(), 0);
         self.note("boot");
+        self.draw(env);
         self.ov = self.s.borrow().overlay;
     }
     fn channels(&mut self, hash: u8, out: &mut HVec<GroupChannel, MAX_HASH_MATCHES>) {
@@ -158,6 +180,7 @@ impl RepeaterExt for Probe {
             hops: rx.hops,
             path: rx.path.to_vec(),
             path_len: rx.path_len,
+            hop: rx.hop_info(),
             snr_q4: rx.snr_q4,
             rssi: rx.rssi,
             clock: (rx.clock, rx.clock_trusted),
@@ -166,6 +189,10 @@ impl RepeaterExt for Probe {
     }
     fn on_node_heard(&mut self, id: &Identity, ts: u32) {
         self.s.borrow_mut().heard.push((id.pub_key, ts));
+    }
+    fn on_advert(&mut self, id: &Identity, rx: &AdvertRx) {
+        self.s.borrow_mut().adverts.push(*rx);
+        self.on_node_heard(id, rx.ts);
     }
     fn allow_forward(&self, _p: &Packet) -> bool {
         self.s.borrow_mut().reads += 1;
@@ -201,6 +228,7 @@ impl RepeaterExt for Probe {
     }
     fn poll(&mut self, env: &mut ExtEnv<'_>) -> ExtPoll {
         self.note("poll");
+        self.draw(env);
         let mut s = self.s.borrow_mut();
         self.ov = s.overlay;
         s.env = Some(Env {
@@ -255,6 +283,10 @@ impl RepeaterExt for Probe {
     }
     async fn before_halt<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>, cause: HaltCause) {
         self.note(&format!("halt {cause:?}"));
+    }
+    fn on_switched_off(&mut self) {
+        self.note("off");
+        assert!(!self.s.borrow().crash_off, "crash asked for");
     }
 }
 
@@ -591,6 +623,10 @@ fn group_data_reaches_the_extension_once_and_texts_never() {
             hops: 2,
             path: vec![0x31, 0x32],
             path_len: 2,
+            hop: HopInfo {
+                route: RouteType::Flood,
+                path_len: 2,
+            },
             snr_q4: 32,
             rssi: Some(-70),
             clock: (T0_RTC, false),
@@ -613,6 +649,91 @@ fn only_verified_adverts_are_heard() {
     n.inject(&good);
     n.run(3);
     assert_eq!(n.s.borrow().heard, [(id.identity().pub_key, 77)]);
+}
+
+/// What the header says, and no more: a direct packet with an empty path can be a neighbour's or
+/// come from far away.
+#[test]
+fn hops_are_known_for_floods_only() {
+    let hop = |route, path_len| HopInfo { route, path_len };
+    let (flood, direct) = (RouteType::Flood, RouteType::Direct);
+    assert_eq!(hop(flood, 0x43).flood_hops(), Some(3));
+    assert_eq!(hop(direct, 0).flood_hops(), None);
+    assert_eq!(
+        [0, 0x40, 0x83].map(|n| hop(flood, n).hash_size()),
+        [1, 2, 3]
+    );
+
+    let mut n = XNode::new();
+    // A flood without a hop, and direct packets that ended their path of 1 and of 2 bytes a hop.
+    for (route, path_len, text) in [
+        (ROUTE_TYPE_FLOOD, 0, b"a"),
+        (ROUTE_TYPE_DIRECT, 0, b"b"),
+        (ROUTE_TYPE_DIRECT, 0x40, b"c"),
+    ] {
+        let mut f = group(route, PAYLOAD_TYPE_GRP_DATA, &[], text);
+        f[1] = path_len;
+        n.inject(&f);
+    }
+    // One that has hops to go is not for this node.
+    n.inject(&group(
+        ROUTE_TYPE_DIRECT,
+        PAYLOAD_TYPE_GRP_DATA,
+        &[0x99],
+        b"d",
+    ));
+    n.run(10);
+    let got: Vec<_> = n.s.borrow().got.iter().map(|g| (g.hops, g.hop)).collect();
+    let want = [hop(flood, 0), hop(direct, 0), hop(direct, 0x40)];
+    assert_eq!(got, want.map(|h| (0, h)));
+
+    // Adverts: three hops, a direct one, and one another node shares.
+    let mut n = XNode::new();
+    let id = LocalIdentity::from_seed(&[5; 32]);
+    let far = signed_advert_at(&id, ROUTE_TYPE_FLOOD, &[1, 2, 3], b"n", 1);
+    let near = signed_advert_at(&id, ROUTE_TYPE_DIRECT, &[], b"n", 2);
+    let shared = {
+        let f = signed_advert_at(&id, ROUTE_TYPE_DIRECT, &[], b"n", 3);
+        let p = parse(&f);
+        let payload = &p.payload[..usize::from(p.payload_len)];
+        build(
+            ROUTE_TYPE_TRANSPORT_DIRECT,
+            PAYLOAD_TYPE_ADVERT,
+            Some([0, 0]),
+            &[],
+            payload,
+        )
+    };
+    for f in [far, near, shared] {
+        n.inject(&f);
+    }
+    n.run(10);
+    let ad = |ts, hop, shared| AdvertRx { ts, hop, shared };
+    assert_eq!(
+        n.s.borrow().adverts,
+        [
+            ad(1, hop(flood, 3), false),
+            ad(2, hop(direct, 0), false),
+            ad(3, hop(direct, 0), true),
+        ]
+    );
+    assert_eq!(n.s.borrow().heard.len(), 3);
+}
+
+#[test]
+fn the_tested_generator_is_lent_where_there_is_one() {
+    let script = || Script {
+        draw: 16,
+        ..Script::default()
+    };
+    let mut n = XNode::boot(x_store(), script());
+    n.next();
+    assert_eq!(n.s.borrow().drawn, [None, None], "missing: it can tell");
+    n.rig.board.tested_rng = Some(XorShiftRng(99));
+    n.next();
+    let mut want = vec![0; 16];
+    XorShiftRng(99).fill_bytes(&mut want);
+    assert_eq!(n.s.borrow().drawn[2], Some(want));
 }
 
 #[test]
@@ -1296,6 +1417,69 @@ fn ext_off_stops_everything_at_once_and_over_a_restart() {
     assert_eq!(n.log(), ["early", "boot"]);
     assert_eq!(n.say("ext on"), "OK");
     assert_eq!(n.say("ext"), "> on");
+}
+
+#[test]
+fn the_extension_hears_of_the_switch_once_and_last() {
+    let mut n = XNode::new();
+    n.s.borrow_mut().polls.push_back(PERSIST);
+    n.rig.clock.set(1);
+    // A store is outstanding: the switch drops it.
+    let _ = n.d.step(MeshEvent::TIMER, &mut n.rig.sys());
+    n.clear_log();
+    assert_eq!(n.say("ext off"), "OK");
+    assert_eq!(n.log(), ["off"]);
+    assert_eq!(n.say("ext off"), "OK");
+    assert_eq!(n.say("ext on"), "OK - on after the restart");
+    assert_eq!(n.say("ext off"), "OK");
+    n.halt(Halt::PowerOff);
+    assert_eq!(n.log(), ["off"], "it ran once");
+}
+
+/// The switch is stored before the hook runs, so a hook that crashes cannot undo it.
+#[test]
+fn a_crash_in_the_switch_off_hook_leaves_the_extension_off() {
+    let mut n = XNode::new();
+    n.s.borrow_mut().crash_off = true;
+    let crashed = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| n.say("ext off")));
+    assert!(crashed.is_err());
+    assert_eq!(n.events().last().unwrap(), "off");
+    assert!(n.store.get(OFF_FILE).is_some());
+    let mut n = XNode::boot_after(1, n.store, Script::default());
+    assert_eq!(n.say("ext"), "> off");
+    assert!(n.log().is_empty());
+}
+
+#[test]
+fn the_switch_off_hook_runs_also_without_a_save() {
+    // The write fails: the extension is off all the same, until the restart.
+    let mut n = XNode::new();
+    n.clear_log();
+    n.store.fail_path = Some(OFF_FILE);
+    assert!(n.say("ext off").starts_with("Error: not saved"));
+    assert_eq!(n.log(), ["off"]);
+
+    // The platform halts before the save of the step: after the last try to store the switch.
+    let mut n = XNode::new();
+    n.clear_log();
+    n.rig.console.push_input(b"ext off\r");
+    n.rig.clock.set(n.t + 1);
+    let _ = n.d.step(MeshEvent::TIMER, &mut n.rig.sys());
+    assert!(n.log().is_empty(), "not before the write");
+    n.halt(Halt::PowerOff);
+    assert_eq!(n.log(), ["off"]);
+    assert!(n.store.get(OFF_FILE).is_some());
+}
+
+/// No hook ran in such a start, so there is nothing to wipe.
+#[test]
+fn an_extension_that_never_ran_does_not_hear_of_the_switch() {
+    let mut n = XNode::boot_after(LEAVE_OUT_AT, x_store(), Script::default());
+    assert_eq!(n.say("ext off"), "OK");
+    assert!(n.log().is_empty());
+    let mut n = n.restart(Script::default());
+    assert_eq!(n.say("ext off"), "OK");
+    assert!(n.log().is_empty());
 }
 
 /// The role remembers more packets than fit the queue only as long as they wait.

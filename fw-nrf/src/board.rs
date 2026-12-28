@@ -8,7 +8,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
-use em_app::{TX_LED, TX_LED_CHANGED};
+use em_app::{TX_LED, TX_LED_CHANGED, TestedRng};
 use em_radio::LoraHwCaps;
 use embassy_futures::select::select4;
 use embassy_nrf::Peri;
@@ -24,8 +24,10 @@ use embermesh::board::Board;
 use embermesh::cli::{OtaStart, OtaStop};
 use embermesh::storage::StorageUsage;
 use heapless::{String, Vec};
+use meshcore::rng::Rng;
 
 use crate::chip::ChipParts;
+use crate::chip::rng::NrfEntropy;
 use crate::chip::st7735::Panel;
 use crate::chip::temp;
 use crate::pure::blink::{
@@ -448,6 +450,8 @@ pub struct NrfBoard {
     shutdown_reason: &'static str,
     /// The UF2 bootloader's version token, scanned from flash once at boot.
     bootloader: Option<&'static str>,
+    /// The tested generator, for a role's extension.
+    tested_rng: TestedRng<NrfEntropy>,
     /// The roles' handle on the GPS task, when the board has a receiver.
     #[cfg(feature = "gps")]
     gps: Option<em_app::gps::GpsHandle>,
@@ -461,6 +465,7 @@ impl NrfBoard {
             spec,
             boot_mv: 0,
             reset_reason,
+            tested_rng: crate::RNG.tested_rng(),
             shutdown_reason: "None",
             bootloader: None,
             #[cfg(feature = "gps")]
@@ -492,6 +497,10 @@ impl NrfBoard {
 }
 
 impl Board for NrfBoard {
+    fn tested_rng(&mut self) -> Option<&mut dyn Rng> {
+        Some(&mut self.tested_rng)
+    }
+
     /// `start ota` reboots into the bootloader's OTA DFU mode where the chip has one
     /// (`soc::OTA_REBOOT`: the nRF52; the GDFU bootloader gets its own reply); the nRF54L15 has
     /// none.

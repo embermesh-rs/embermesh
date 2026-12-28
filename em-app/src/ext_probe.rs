@@ -12,8 +12,9 @@ use embermesh::cli::LOCAL_REPLY_MAX;
 use embermesh::extension::crash::{FAULT_CONSOLE_AT, LeftOut, Start};
 use embermesh::extension::heapless::{String, Vec};
 use embermesh::extension::{
-    CommitError, ExtCli, ExtEnv, ExtHost, ExtPoll, ExtStore, GroupRx, GuardRead, HaltCause,
-    Outgoing, OverlayKey, PrefsOverlay, RepeaterExt, Route, Section, SendResult, Sender,
+    AdvertRx, CommitError, ExtCli, ExtEnv, ExtHost, ExtPoll, ExtStore, GroupRx, GuardRead,
+    HaltCause, HopInfo, Outgoing, OverlayKey, PrefsOverlay, RepeaterExt, Route, RouteType, Section,
+    SectionSource, SendResult, Sender,
 };
 use embermesh::sign_guard::RESERVED_SIGN_PREFIX;
 use embermesh::storage::{Storage, StoreError};
@@ -63,6 +64,25 @@ enum Commit {
     Failed,
 }
 
+/// The counter as it is stored, given out byte by byte.
+struct Value([u8; 4]);
+
+impl SectionSource for Value {
+    fn len(&self, _id: u8) -> Option<usize> {
+        Some(self.0.len())
+    }
+
+    fn read(&mut self, _id: u8, at: usize, out: &mut [u8]) -> usize {
+        match (self.0.get(at), out.first_mut()) {
+            (Some(b), Some(to)) => {
+                *to = *b;
+                1
+            }
+            _ => 0,
+        }
+    }
+}
+
 /// The extension. All bytes are zero when blank, as a role static needs.
 #[derive(Debug)]
 pub struct ExtProbe {
@@ -98,6 +118,10 @@ pub struct ExtProbe {
     battery_mv: u16,
     airtime_ms: u32,
     signs: bool,
+    random: bool,
+    /// How the last advert or datagram came, and whether there was one.
+    last_rx: AdvertRx,
+    received_one: bool,
     uptime_secs: u32,
     clock: (u32, bool),
     received: u32,
@@ -132,6 +156,16 @@ impl ExtProbe {
             battery_mv: 0,
             airtime_ms: 0,
             signs: false,
+            random: false,
+            last_rx: AdvertRx {
+                ts: 0,
+                hop: HopInfo {
+                    route: RouteType::Flood,
+                    path_len: 0,
+                },
+                shared: false,
+            },
+            received_one: false,
             uptime_secs: 0,
             clock: (0, false),
             received: 0,
@@ -141,11 +175,13 @@ impl ExtProbe {
     /// Raises the stored counter, and reads it back.
     async fn store_value<S: Storage>(&mut self, st: &mut ExtStore<'_, S>) {
         let new = self.value.wrapping_add(1).to_le_bytes();
-        let dirty = [Section { id: 0, data: &new }];
-        self.commit = match st.commit(VALUE_GROUP, &dirty).await {
+        self.commit = match st.commit_from(VALUE_GROUP, &[0], &mut Value(new)).await {
             Ok(()) => {
-                let mut back = [0; 4];
-                if st.read_section(VALUE_GROUP, 0, &mut back).await == Ok(4) && back == new {
+                let (mut same, mut part) = (true, [0; 3]);
+                let read = st.read_section_parts(VALUE_GROUP, 0, &mut part, |at, part| {
+                    same &= new.get(at..at + part.len()) == Some(part);
+                });
+                if read.await == Ok(new.len()) && same {
                     self.value = u32::from_le_bytes(new);
                     Commit::Good
                 } else {
@@ -158,6 +194,20 @@ impl ExtProbe {
                 Commit::Failed
             }
         };
+    }
+
+    /// Adds how the last advert or datagram came.
+    fn last_path(&self, reply: &mut String<LOCAL_REPLY_MAX>) -> core::fmt::Result {
+        let AdvertRx { hop, shared, .. } = self.last_rx;
+        if !self.received_one {
+            return reply.write_str(", last path none");
+        }
+        write!(reply, ", last path {:#04x} ", hop.path_len)?;
+        match hop.flood_hops() {
+            Some(n) => write!(reply, "(flood, {n} hops"),
+            None => reply.write_str("(direct"),
+        }?;
+        reply.write_str(if shared { ", shared)" } else { ")" })
     }
 
     /// Runs one command, the line without `probe`; the reply is written.
@@ -198,21 +248,26 @@ impl ExtProbe {
                     _ => "unknown",
                 },
             ),
-            b"env" => write!(
-                reply,
-                "> up {} s, clock {} ({}), battery {} mV, airtime {} ms, signing {}, received {}",
-                self.uptime_secs,
-                self.clock.0,
-                if self.clock.1 {
-                    "trusted"
-                } else {
-                    "not trusted"
-                },
-                self.battery_mv,
-                self.airtime_ms,
-                if self.signs { "ok" } else { "failed" },
-                self.received,
-            ),
+            b"env" => {
+                let _ = write!(
+                    reply,
+                    "> up {} s, clock {} ({}), battery {} mV, airtime {} ms, signing {}, \
+                 random {}, received {}",
+                    self.uptime_secs,
+                    self.clock.0,
+                    if self.clock.1 {
+                        "trusted"
+                    } else {
+                        "not trusted"
+                    },
+                    self.battery_mv,
+                    self.airtime_ms,
+                    if self.signs { "ok" } else { "failed" },
+                    if self.random { "ok" } else { "none" },
+                    self.received,
+                );
+                self.last_path(reply)
+            }
             _ if from != Sender::Local => reply.write_str(LOCAL_ONLY),
             b"commit" => {
                 // The next poll asks for the store.
@@ -366,6 +421,11 @@ impl RepeaterExt for ExtProbe {
         self.battery_mv = env.battery_mv();
         let sig = env.sign_reserved(RESERVED_SIGN_PREFIX);
         self.signs = sig.is_ok_and(|s| env.identity().verify(&s, RESERVED_SIGN_PREFIX));
+        let mut block = [0; 16];
+        if let Some(rng) = env.tested_rng() {
+            rng.fill_bytes(&mut block);
+        }
+        self.random = block != [0; 16];
     }
 
     fn channels(&mut self, hash: u8, out: &mut Vec<GroupChannel, MAX_HASH_MATCHES>) {
@@ -376,12 +436,20 @@ impl RepeaterExt for ExtProbe {
         }
     }
 
-    fn on_group_data(&mut self, _rx: &GroupRx<'_>, _data: &[u8]) {
+    fn on_group_data(&mut self, rx: &GroupRx<'_>, _data: &[u8]) {
         self.data = self.data.wrapping_add(1);
+        self.last_rx = AdvertRx {
+            ts: 0,
+            hop: rx.hop_info(),
+            shared: false,
+        };
+        self.received_one = true;
     }
 
-    fn on_node_heard(&mut self, _id: &Identity, _ts: u32) {
+    fn on_advert(&mut self, _id: &Identity, rx: &AdvertRx) {
         self.heard = self.heard.wrapping_add(1);
+        self.last_rx = *rx;
+        self.received_one = true;
     }
 
     fn allow_forward(&self, _p: &Packet) -> bool {
@@ -469,7 +537,14 @@ impl RepeaterExt for ExtProbe {
             ::log::warn!("ext-probe: cause of the halt not stored");
         }
     }
+
+    fn on_switched_off(&mut self) {
+        ::log::warn!("ext-probe: switched off");
+        self.payload.fill(0);
+    }
 }
 
+#[cfg(test)]
+mod rng_tests;
 #[cfg(test)]
 mod tests;

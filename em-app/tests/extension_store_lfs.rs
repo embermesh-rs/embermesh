@@ -4,7 +4,7 @@
 
 use em_app::storage::{LfsStore, NoExt, RamBlockDevice};
 use embermesh::extension::store::{FILE_RESERVE_BLOCKS, GUARD_MAX, RESERVE_BLOCKS};
-use embermesh::extension::{CommitError, ExtStore, GuardRead, Section};
+use embermesh::extension::{CommitError, ExtStore, GuardRead, Section, SectionSource};
 use embermesh::storage::ram::block_on;
 use embermesh::storage::{SliceSource, Storage, StoreError};
 
@@ -42,6 +42,14 @@ fn read_in(s: &mut Lfs, group: u8, id: u8) -> Result<Vec<u8>, StoreError> {
     let n = block_on(ExtStore::new(s).read_section(group, id, &mut buf))?;
     buf.truncate(n);
     Ok(buf)
+}
+
+fn read_streamed(s: &mut Lfs, id: u8) -> Vec<u8> {
+    let (mut buf, mut got) = ([0; 512], Vec::new());
+    let mut st = ExtStore::new(s);
+    let read = st.read_section_parts(G, id, &mut buf, |_, part| got.extend_from_slice(part));
+    assert_eq!(block_on(read), Ok(got.len()));
+    got
 }
 
 fn free(s: &mut Lfs) -> u32 {
@@ -109,6 +117,38 @@ fn a_cut_at_every_flash_operation_keeps_the_old_or_the_new_state() {
 }
 
 fn a_cut_at_every_flash_operation_keeps_the_old_or_the_new_state_body() {
+    cut_everywhere(|s, a, b| {
+        let _ = commit(s, a, b);
+    });
+}
+
+#[test]
+fn a_cut_in_a_streamed_commit_keeps_the_old_or_the_new_state() {
+    on_big_stack(|| {
+        cut_everywhere(|s, a, b| {
+            let mut src = Parts([a, b]);
+            let _ = block_on(ExtStore::new(s).commit_from(G, &[2, 11], &mut src));
+        });
+    });
+}
+
+/// Sections 2 and 11, in parts of up to 100 bytes.
+struct Parts<'a>([&'a [u8]; 2]);
+
+impl SectionSource for Parts<'_> {
+    fn len(&self, id: u8) -> Option<usize> {
+        Some(self.0[usize::from(id == 11)].len())
+    }
+
+    fn read(&mut self, id: u8, at: usize, out: &mut [u8]) -> usize {
+        let rest = &self.0[usize::from(id == 11)][at..];
+        let n = rest.len().min(out.len()).min(100);
+        out[..n].copy_from_slice(&rest[..n]);
+        n
+    }
+}
+
+fn cut_everywhere(write: impl Fn(&mut Lfs, &[u8], &[u8])) {
     let (old_a, old_b) = ([1u8; 5000], [2u8; 50]);
     let (new_a, new_b) = ([3u8; 4500], [4u8; 700]);
     let mut s = open(Dev::new());
@@ -117,11 +157,9 @@ fn a_cut_at_every_flash_operation_keeps_the_old_or_the_new_state_body() {
     let base = s.into_devices().0;
 
     let (mut olds, mut news) = (0, 0);
-    let change = |s: &mut Lfs| {
-        let _ = commit(s, &new_a, &new_b);
-    };
+    let change = |s: &mut Lfs| write(s, &new_a, &new_b);
     sweep(&base, change, |s, at| {
-        let got = (read(s, 2).unwrap(), read(s, 11).unwrap());
+        let got = (read_streamed(s, 2), read(s, 11).unwrap());
         if got.0 == old_a {
             assert_eq!(got.1, old_b, "{at}");
             olds += 1;

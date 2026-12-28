@@ -8,7 +8,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use em_app::{TX_LED, TX_LED_CHANGED};
+use em_app::{TX_LED, TX_LED_CHANGED, TestedRng};
 use em_radio::LoraHwCaps;
 use embassy_futures::select::select4;
 use embassy_sync::blocking_mutex::Mutex;
@@ -27,9 +27,11 @@ use embermesh::role::RoleKind;
 use embermesh::storage::StorageUsage;
 use esp_hal::gpio::{AnyPin, Level, Output, OutputConfig};
 use heapless::String;
+use meshcore::rng::Rng;
 
 use crate::chip::ChipParts;
 use crate::chip::battery::BatteryHw;
+use crate::chip::rng::EspEntropy;
 use crate::chip::temp;
 use crate::pure::battery_adc::BatterySpec;
 use crate::pure::blink::{
@@ -381,6 +383,8 @@ pub struct EspBoard {
     kind: RoleKind,
     /// This boot runs the OTA mode (the hotspot instead of BLE).
     ota_mode: bool,
+    /// The tested generator, for a role's extension.
+    tested_rng: TestedRng<EspEntropy>,
     /// The roles' handle on the GPS task, when the board has a receiver (the T-Deck).
     #[cfg(feature = "tdeck-ui")]
     gps: Option<em_app::gps::GpsHandle>,
@@ -399,6 +403,7 @@ impl EspBoard {
         Self {
             spec,
             reset_reason,
+            tested_rng: crate::RNG.tested_rng(),
             shutdown_reason: "None",
             kind,
             ota_mode,
@@ -430,6 +435,10 @@ impl EspBoard {
 }
 
 impl Board for EspBoard {
+    fn tested_rng(&mut self) -> Option<&mut dyn Rng> {
+        Some(&mut self.tested_rng)
+    }
+
     fn manufacturer(&self) -> &str {
         self.spec.manufacturer
     }

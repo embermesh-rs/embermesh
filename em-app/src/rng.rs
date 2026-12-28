@@ -119,7 +119,8 @@ impl<E: EntropySource> RngCell<E> {
 
     /// Runs the startup test (64 bytes; rejects all-equal bytes and repeated 8-byte words) and
     /// returns a key-grade handle whose every fill passes the continuous test (no two
-    /// consecutive equal 16-byte fills).
+    /// consecutive equal 16-byte fills). [`fill_tested`](Self::fill_tested) compares its first
+    /// block with the end of the sample.
     ///
     /// # Errors
     ///
@@ -134,7 +135,13 @@ impl<E: EntropySource> RngCell<E> {
         last.copy_from_slice(&sample[STARTUP_BYTES - BLOCK..]);
         sample.zeroize();
         match verdict {
-            Ok(()) => Ok(CryptoHwRng { cell: self, last }),
+            Ok(()) => {
+                // The sample itself is never handed out, so keeping its end gives nothing away.
+                self.tested_last.lock(|l| {
+                    l.borrow_mut().get_or_insert(last);
+                });
+                Ok(CryptoHwRng { cell: self, last })
+            }
             Err(f) => {
                 last.zeroize();
                 Err(f)
@@ -211,6 +218,12 @@ impl<E: EntropySource> Rng for HwRng<E> {
 
 /// RNG whose every fill passes the continuous test of [`RngCell::fill_tested`].
 pub struct TestedRng<E: EntropySource + 'static>(&'static RngCell<E>);
+
+impl<E: EntropySource> core::fmt::Debug for TestedRng<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TestedRng").finish_non_exhaustive()
+    }
+}
 
 impl<E: EntropySource> Rng for TestedRng<E> {
     fn fill_bytes(&mut self, dest: &mut [u8]) {
@@ -467,6 +480,19 @@ mod tests {
         // The second block repeats the first: a fault, not output.
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             t.fill_bytes(&mut [0u8; 8]);
+        }));
+        assert!(caught.is_err());
+    }
+
+    #[test]
+    fn the_first_tested_block_is_compared_with_the_startup_sample() {
+        let mut sample = distinct(64);
+        sample.extend_from_within(48..);
+        let c = cell(&sample);
+        c.confirm().unwrap();
+        let mut t = c.tested_rng();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.fill_bytes(&mut [0u8; 16]);
         }));
         assert!(caught.is_err());
     }

@@ -465,6 +465,8 @@ pub struct FakeBoard {
     pub pm_set: Option<bool>,
     /// The UF2 bootloader version token the board reports.
     pub bootloader: Option<&'static str>,
+    /// What stands for the tested generator; `None`: the platform has none.
+    pub tested_rng: Option<XorShiftRng>,
 }
 
 impl Default for FakeBoard {
@@ -487,11 +489,15 @@ impl Default for FakeBoard {
             pm_window_s: 0,
             pm_set: None,
             bootloader: None,
+            tested_rng: None,
         }
     }
 }
 
 impl Board for FakeBoard {
+    fn tested_rng(&mut self) -> Option<&mut dyn Rng> {
+        self.tested_rng.as_mut().map(|r| r as &mut dyn Rng)
+    }
     fn manufacturer(&self) -> &str {
         self.manufacturer
     }
