@@ -278,6 +278,14 @@ class Collect(unittest.TestCase):
             self.assertEqual(hashlib.sha256(self.read(name)).hexdigest(), digest, name)
         return self.read("BUILD.txt").decode()
 
+    def test_a_commit_without_notices_gets_the_ones_of_the_workflow(self):
+        os.remove(os.path.join(self.repo, "THIRD_PARTY_NOTICES.txt"))
+        self.check("heltec-t1", ["heltec_t1_companion"],
+                   [f"fw-nrf/out/heltec_t1_companion{s}" for s in (".uf2", "-ota.zip")],
+                   ["heltec_t1_companion-abc1234.uf2", "heltec_t1_companion-abc1234-ota.zip"])
+        with open(os.path.join(HERE, "..", "..", "THIRD_PARTY_NOTICES.txt"), "rb") as f:
+            self.assertEqual(self.read("THIRD_PARTY_NOTICES.txt"), f.read())
+
     def test_nrf52840(self):
         text = self.check("heltec-t1", ["heltec_t1_companion"],
                           [f"fw-nrf/out/heltec_t1_companion{s}" for s in (".uf2", "-ota.zip", ".elf", ".bin")],

@@ -28,7 +28,11 @@ for bin in "$@"; do
     install -m 644 "$out/$bin$suffix" "$dist/$bin-$hash$suffix"
   done
 done
-install -m 644 "$repo/LICENSE" "$repo/THIRD_PARTY_NOTICES.txt" "$dist/"
+# A commit from before 24 December 2026 has no notices: then those of the workflow's
+# own commit. (The sparse checkout of the workflow has the files of the top folder.)
+notices="$repo/THIRD_PARTY_NOTICES.txt"
+[ -f "$notices" ] || notices="$(dirname -- "${BASH_SOURCE[0]}")/../../THIRD_PARTY_NOTICES.txt"
+install -m 644 "$repo/LICENSE" "$notices" "$dist/"
 # A commit from before the Lua apps has no Lua in its images.
 if [ -f "$repo/vendor/lua/LICENSE" ]; then
   install -m 644 "$repo/vendor/lua/LICENSE" "$dist/LICENSE-lua.txt"
