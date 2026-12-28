@@ -48,9 +48,18 @@ def boards_doc():
     return {"format": 1, "boards": boards, "images": images}
 
 
-GOOD = ["xiao_nrf52840_repeater.uf2", "xiao_nrf52840_repeater-ota.zip", "rak4631_companion.uf2",
-        "rak4631_companion-ota.zip", "xiao_nrf54l15_kiss.hex", "xiao_nrf54l15_kiss.elf",
-        "rak3112_observer-merged.bin", "rak3112_observer.ota", "rak3112_sensor-merged.bin",
+
+
+def pub(stem, suffix, tag=TAG):
+    """The name a release publishes an image under."""
+    return f"{stem}-{tag}{suffix}"
+
+
+GOOD = [pub("xiao_nrf52840_repeater", ".uf2"), pub("xiao_nrf52840_repeater", "-ota.zip"),
+        pub("rak4631_companion", ".uf2"), pub("rak4631_companion", "-ota.zip"),
+        pub("xiao_nrf54l15_kiss", ".hex"), pub("xiao_nrf54l15_kiss", ".elf"),
+        pub("rak3112_observer", "-merged.bin"), pub("rak3112_observer", ".ota"),
+        pub("rak3112_sensor", "-merged.bin"),
         "LICENSE", "THIRD_PARTY_NOTICES.txt", "LICENSE-lua.txt",
         f"embermesh-nrf54-tools-{TAG}.tar.gz", f"embermesh-tools-{TAG}.tar.gz"]
 
@@ -102,23 +111,41 @@ class Check(Base):
             self.assertTrue(any(needle in p for p in problems), problems)
 
     def test_unreleased_board_is_refused(self):
-        self.refused("ablabs_xiao_nrf54l15_lr2021_companion.hex")
+        self.refused(pub("ablabs_xiao_nrf54l15_lr2021_companion", ".hex"))
 
     def test_bridge_is_refused_even_if_the_table_releases_it(self):
-        self.refused("xiao_nrf52840_repeater_bridge_rs232.uf2")
+        self.refused(pub("xiao_nrf52840_repeater_bridge_rs232", ".uf2"))
 
     def test_tool_and_debug_images_are_refused(self):
-        for name in ("xiao_nrf52840_maint-ota.zip", "xiao_nrf52840_WIPE-identity-and-contacts.uf2",
-                     "xiao_nrf54l15_kiss-dev.hex", "p256_selftest.uf2", "rak3112_observer.bin",
-                     "rak3112_observer.elf", "manifest.json", "notes.md", "gdfu-LICENSE.txt"):
+        for name in (pub("xiao_nrf52840_maint", "-ota.zip"), "xiao_nrf52840_WIPE-identity-and-contacts.uf2",
+                     pub("xiao_nrf54l15_kiss-dev", ".hex"), pub("p256_selftest", ".uf2"),
+                     pub("rak3112_observer", ".bin"), pub("rak3112_observer", ".elf"),
+                     "manifest.json", "notes.md", "gdfu-LICENSE.txt"):
             with self.subTest(name=name):
                 self.refused(name)
                 os.remove(os.path.join(self.dist, name))
 
     def test_wrong_suffix_for_the_chip_is_refused(self):
-        self.refused("rak4631_companion.ota", "nrf52840")
-        os.remove(os.path.join(self.dist, "rak4631_companion.ota"))
-        self.refused("rak3112_observer.uf2", "esp32s3")
+        self.refused(pub("rak4631_companion", ".ota"), "nrf52840")
+        os.remove(os.path.join(self.dist, pub("rak4631_companion", ".ota")))
+        self.refused(pub("rak3112_observer", ".uf2"), "esp32s3")
+
+    def test_an_image_without_a_version_is_refused(self):
+        for name in ("rak4631_companion.uf2", "rak4631_companion-ota.zip", "rak3112_observer-merged.bin"):
+            with self.subTest(name=name):
+                self.refused(name, "carries its tag")
+                os.remove(os.path.join(self.dist, name))
+
+    def test_an_image_of_another_tag_is_refused(self):
+        # A final and its candidate are different releases, whichever is being published.
+        for tag in ("v1.19.0.1", "v1.19.0.1-rc.2", "v0.0.0.0"):
+            with self.subTest(tag=tag):
+                name = pub("rak4631_companion", ".uf2", tag)
+                self.refused(name, "carries its tag")
+                os.remove(os.path.join(self.dist, name))
+        releasable = crb.load_boards(self.boards)
+        rc = pub("rak4631_companion", ".uf2", "v1.19.0.1-rc.1")
+        self.assertIsNotNone(crb.check_name(rc, releasable, "v1.19.0.1"))
 
     def test_bundles_of_another_tag_are_refused(self):
         self.refused("embermesh-tools-v0.0.0.0-rc.1.tar.gz")
@@ -128,9 +155,9 @@ class Check(Base):
         self.assertTrue(any("tools/" in p for p in self.problems()))
 
     def test_sha256sums_naming_a_missing_or_refused_file(self):
-        self.make_dist(GOOD, GOOD + ["rak3112_kiss-merged.bin"])
+        self.make_dist(GOOD, GOOD + [pub("rak3112_kiss", "-merged.bin")])
         problems = self.problems()
-        self.assertTrue(any("rak3112_kiss-merged.bin" in p and "not a file" in p for p in problems), problems)
+        self.assertTrue(any(pub("rak3112_kiss", "-merged.bin") in p and "not a file" in p for p in problems), problems)
         self.assertTrue(any(p.startswith("in SHA256SUMS:") for p in problems), problems)
 
     def test_missing_sha256sums(self):
@@ -171,7 +198,7 @@ class Boards(Base):
         doc = boards_doc()
         doc["images"][0]["release"] = False
         self.write_boards(doc)
-        self.assertTrue(any("xiao_nrf52840_repeater.uf2" in p for p in self.problems()))
+        self.assertTrue(any(pub("xiao_nrf52840_repeater", ".uf2") in p for p in self.problems()))
 
 
 class Main(Base):
@@ -184,10 +211,10 @@ class Main(Base):
         self.assertNotIn("::error::", r.stdout)
 
     def test_failure_prints_errors_and_exits_1(self):
-        self.add("ablabs_xiao_nrf54l15_lr2021_companion.elf")
+        self.add(pub("ablabs_xiao_nrf54l15_lr2021_companion", ".elf"))
         r = self.run_script(self.boards, self.dist, TAG)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("::error::ablabs_xiao_nrf54l15_lr2021_companion.elf", r.stdout)
+        self.assertIn("::error::" + pub("ablabs_xiao_nrf54l15_lr2021_companion", ".elf"), r.stdout)
 
     def test_unknown_status_exits_1_with_an_error(self):
         doc = boards_doc()

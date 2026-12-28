@@ -9,6 +9,7 @@ updater packages the locks name and em-web.tar.gz), then
 release-manifest.py over what it collected, and checks that
   - every collected file is listed in the manifest, or is on the short list below of files that
     are published but deliberately not listed;
+  - every published image carries the tag before its suffix;
   - every listed file exists: directly in dist, or as a member of the tools bundle;
   - the manifest and SHA256SUMS cover the same files;
   - with --boards (the output of `cargo xtask list --json`), check-release-boards.py accepts the
@@ -175,6 +176,9 @@ def main():
                     failures.append(f"listed but not in the tools bundle: {p}")
             elif p not in collected:
                 failures.append(f"listed but not collected: {p}")
+        for c in collected:
+            if c.endswith((".uf2", ".zip", ".hex", ".elf", ".ota", ".bin")) and f"-{TAG}" not in c:
+                failures.append(f"an image without the tag in its name: {c}")
         for p in NOT_LISTED:
             if not any(fnmatch.fnmatchcase(c, p) for c in collected):
                 failures.append(f"on the not-listed list but not collected (stale entry): {p}")
