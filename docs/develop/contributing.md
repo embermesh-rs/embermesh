@@ -153,6 +153,48 @@ unmerged pull request from one is refused. Every job of
 the release builds with that commit, also when you re-run a failed job. The field
 `emberMeshcoreCommit` in `manifest.json` and the release notes name it.
 
+## Test builds
+
+To send a user the firmware of a commit that is not released, open Actions, then Test build, then Run
+workflow. GitHub shows the button only when the workflow file is on the default branch, `main`, which
+moves at a final release. "Use workflow from" chooses the branch whose workflow and scripts run; the
+input `commit` chooses what is built.
+
+| Input | Meaning |
+|---|---|
+| `commit` | A branch, a tag, or a short or full commit of this repository. Empty: the commit the workflow runs on. A commit of a fork is refused |
+| `boards` | Board names or aliases from `cargo xtask list --json`, separated by spaces or commas; `all` for every one |
+| `roles` | Role names, such as `companion` or `repeater`. Empty: every released role of the board |
+| `ember_meshcore_ref` | Empty: the ref in `.github/ember-meshcore-ref` of the built commit |
+
+Each board gets an artifact `embermesh-<board>-<hash>`, where `<hash>` is the short commit. It holds:
+
+- the images, named `<bin>-<hash><suffix>`: `.uf2` and `-ota.zip` (nRF52840), `.hex` and `.elf`
+  (nRF54L15), `-merged.bin` (ESP32-S3);
+- `BUILD.txt`: the commits, the version and how to flash;
+- `SHA256SUMS` and the licences.
+
+Downloading an artifact needs a GitHub login, and it is deleted after 30 days. So download the zip and
+send it to the tester.
+
+The tester needs no checkout. With the [web flasher](../flashing.md#web-flasher) they choose the board,
+Connect, save a backup, then on the Install tab open "Install my own EmberMesh build", then "Use a
+file from my computer", and choose the `-merged.bin` (ESP32-S3), `.uf2` (nRF52840) or `.hex`
+(nRF54L15). The page calls the file unverified. It keeps the identity and contacts, and refuses an
+ESP32-S3 file made for another EmberMesh board. On nRF52840 the tester can instead send the
+`-ota.zip` from a phone with the nRF Device Firmware Update app ([ota.md](../ota.md)).
+
+Limits:
+
+- A test build is not a release. Nothing is tagged, published or signed, and it does not count for
+  one.
+- The node reports the plain version, such as `v1.19.0.1`, not the commit.
+- ESP32-S3 images carry the release public key, so the node takes signed official updates later.
+  There is no `.ota` file, because an unsigned one is refused: the tester flashes over USB.
+- Boards with the status `unreleased`, and tool and debug images, are never built.
+- A size-gate warning does not stop a test build, although CI fails on it.
+- Commits from before the board table had release statuses cannot be built.
+
 ## Changes that span both repositories
 
 A change to the protocol library can break the firmware, and the firmware depends on the library
