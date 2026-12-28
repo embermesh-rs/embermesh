@@ -169,7 +169,10 @@ fn a_commit_is_read_back_and_outlives_a_restart() {
         "> value 0, last commit none, last halt unknown"
     );
     for value in 1..=2 {
-        assert_eq!(n.say("probe commit"), "OK - see probe store");
+        assert_eq!(
+            n.say("probe commit"),
+            "Trying, the result is in probe store"
+        );
         let got = n.say("probe store");
         assert!(got.starts_with(&format!("> value {value}, last commit ok")));
     }
@@ -185,8 +188,26 @@ fn a_commit_is_read_back_and_outlives_a_restart() {
     n.say("probe commit");
     let got = n.say("probe store");
     assert!(
-        got.starts_with("> value 2, last commit failed"),
+        got.starts_with("> value 2, last commit failed: "),
         "the old value stays: {got}"
+    );
+}
+
+#[test]
+fn a_refused_commit_says_why_and_how_much_room_there_is() {
+    let mut s = store();
+    s.volume_blocks = Some(20);
+    let mut n = start(&mut s, 0).unwrap();
+    let got = n.say("probe store");
+    assert!(got.ends_with(", free 18 of 20"), "before a commit: {got}");
+    n.store.volume_blocks = Some(6);
+    n.say("probe commit");
+    assert_eq!(
+        n.say("probe store"),
+        format!(
+            "> value 0, last commit failed: {}, last halt unknown, free 4 of 6",
+            StoreError::NoSpace
+        )
     );
 }
 
@@ -285,6 +306,12 @@ fn the_longest_replies_are_whole() {
     let mut reply = String::new();
     x.cli(b"probe", Sender::Local, &mut reply);
     assert!(reply.ends_with(&format!("refused {}", u32::MAX)), "{reply}");
+    x.value = u32::MAX;
+    x.commit = Commit::Failed(CommitError::Unknown(StoreError::NoSpace));
+    x.space = (u32::MAX, u32::MAX);
+    reply.clear();
+    x.cli(b"probe store", Sender::Local, &mut reply);
+    assert!(reply.ends_with(&format!(" of {}", u32::MAX)), "{reply}");
 }
 
 #[test]

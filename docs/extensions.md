@@ -442,7 +442,7 @@ a bench image: it is never released or signed. Do not flash it to a node in use.
 | Command | What it does |
 |---|---|
 | `probe` | Shows how often each hook ran, the starts, and the failed starts in a row before this one |
-| `probe store` | Shows the stored number, the result of the last commit and why the last run ended |
+| `probe store` | Shows the stored number, the result of the last commit with the reason if it failed, why the last run ended, and the free blocks |
 | `probe env` | Shows what the node lends: time, battery, airtime, signing, the tested generator, packets, and how the last advert or datagram came |
 | `probe commit` | Adds one to the stored number and reads it back |
 | `probe overlay on`, `probe overlay off` | Turns the node's local adverts off, and gives the setting back |

@@ -60,8 +60,21 @@ enum Commit {
     Good,
     /// Stored, but something else was read back.
     Differs,
-    /// Not stored, or the flash cannot tell.
-    Failed,
+    /// Not stored, or the flash cannot tell. With the reason.
+    Failed(CommitError),
+}
+
+impl core::fmt::Display for Commit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::Good => f.write_str("ok"),
+            Self::Differs => f.write_str("read back wrong"),
+            Self::Failed(CommitError::Unchanged(e)) => write!(f, "failed: {e}"),
+            Self::Failed(CommitError::Unknown(e)) => write!(f, "failed, old or new: {e}"),
+            Self::Failed(CommitError::IndexLost) => f.write_str("failed: index lost"),
+        }
+    }
 }
 
 /// The counter as it is stored, given out byte by byte.
@@ -104,6 +117,8 @@ pub struct ExtProbe {
     /// The stored counter.
     value: u32,
     commit: Commit,
+    /// Free blocks and all blocks of the volume, at the last look; no blocks: not known.
+    space: (u32, u32),
     /// Why the last run halted ([`HALT_ASKED`], [`HALT_OTHER`]); 0 when not known.
     last_halt: u8,
     overlay: PrefsOverlay,
@@ -145,6 +160,7 @@ impl ExtProbe {
             unclean: 0,
             value: 0,
             commit: Commit::None,
+            space: (0, 0),
             last_halt: 0,
             overlay: PrefsOverlay::EMPTY,
             overlay_changed: false,
@@ -172,6 +188,14 @@ impl ExtProbe {
         }
     }
 
+    /// Looks how full the volume is, for `probe store`.
+    async fn look<S: Storage>(&mut self, st: &mut ExtStore<'_, S>) {
+        self.space = match st.space().await {
+            Ok(Some(s)) => (s.free, s.total),
+            _ => (0, 0),
+        };
+    }
+
     /// Raises the stored counter, and reads it back.
     async fn store_value<S: Storage>(&mut self, st: &mut ExtStore<'_, S>) {
         let new = self.value.wrapping_add(1).to_le_bytes();
@@ -191,9 +215,10 @@ impl ExtProbe {
             Err(e) => {
                 // Only the next start can tell which state is stored.
                 self.want_restart |= matches!(e, CommitError::Unknown(_));
-                Commit::Failed
+                Commit::Failed(e)
             }
         };
+        self.look(st).await;
     }
 
     /// Adds how the last advert or datagram came.
@@ -232,22 +257,25 @@ impl ExtProbe {
                 self.queued,
                 self.refused,
             ),
-            b"store" => write!(
-                reply,
-                "> value {}, last commit {}, last halt {}",
-                self.value,
-                match self.commit {
-                    Commit::None => "none",
-                    Commit::Good => "ok",
-                    Commit::Differs => "read back wrong",
-                    Commit::Failed => "failed",
-                },
-                match self.last_halt {
-                    HALT_ASKED => "asked for",
-                    HALT_OTHER => "other",
-                    _ => "unknown",
-                },
-            ),
+            b"store" => {
+                let (free, total) = self.space;
+                let r = write!(
+                    reply,
+                    "> value {}, last commit {}, last halt {}",
+                    self.value,
+                    self.commit,
+                    match self.last_halt {
+                        HALT_ASKED => "asked for",
+                        HALT_OTHER => "other",
+                        _ => "unknown",
+                    },
+                );
+                if total > 0 {
+                    r.and_then(|()| write!(reply, ", free {free} of {total}"))
+                } else {
+                    r
+                }
+            }
             b"env" => {
                 let _ = write!(
                     reply,
@@ -272,7 +300,8 @@ impl ExtProbe {
             b"commit" => {
                 // The next poll asks for the store.
                 self.want_commit = true;
-                reply.write_str("OK - see probe store")
+                // Nothing is stored yet, so this promises nothing.
+                reply.write_str("Trying, the result is in probe store")
             }
             b"overlay on" => {
                 // Without its own local adverts the node only sends less.
@@ -458,6 +487,7 @@ impl RepeaterExt for ExtProbe {
         if let Err(e) = st.remove_files(|_| false).await {
             ::log::warn!("ext-probe: old files not removed: {e}");
         }
+        self.look(st).await;
         self.battery_mv = env.battery_mv();
         let sig = env.sign_reserved(RESERVED_SIGN_PREFIX);
         self.signs = sig.is_ok_and(|s| env.identity().verify(&s, RESERVED_SIGN_PREFIX));
