@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::string::{String as StdString, ToString};
 
 use heapless::Vec as HVec;
+use meshcore::crypto::hmac_sha256_into;
 use meshcore::envelope::Envelope;
 use meshcore::identity::GroupChannel;
 use meshcore::mesh::MAX_HASH_MATCHES;
@@ -126,6 +127,9 @@ struct Script {
     /// Sign these at the next poll.
     sign: Vec<Vec<u8>>,
     signed: Vec<Result<[u8; 64], NotReserved>>,
+    /// Ask for the key shared with these nodes at the next poll, each with a salt.
+    peers: Vec<([u8; 32], Vec<u8>)>,
+    prks: Vec<Option<zeroize::Zeroizing<[u8; 32]>>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -249,6 +253,9 @@ impl RepeaterExt for Probe {
         });
         for m in core::mem::take(&mut s.sign) {
             s.signed.push(env.sign_reserved(&m));
+        }
+        for (peer, salt) in core::mem::take(&mut s.peers) {
+            s.prks.push(env.shared_prk(&peer, &salt));
         }
         s.polls.pop_front().unwrap_or(s.always)
     }
@@ -797,6 +804,25 @@ fn repeat_off_wins_over_the_extension() {
     n.run(3000);
     assert!(n.air().is_empty());
     assert_eq!(n.s.borrow().reads, reads + 1, "its channels only");
+}
+
+/// Through the whole role: the key is made with the node's own identity, and only then.
+#[test]
+fn a_poll_gets_the_key_shared_with_another_node() {
+    let mut n = XNode::new();
+    let peer = LocalIdentity::from_seed(&[5; 32]);
+    let salt = b"embermesh-fleet/x".to_vec();
+    let own = n.d.role().identity().pub_key;
+    n.s.borrow_mut().peers = vec![
+        (peer.identity().pub_key, salt.clone()),
+        (peer.identity().pub_key, b"x".to_vec()),
+        (own, salt.clone()),
+    ];
+    n.next();
+    let secret = peer.shared_secret(&own).unwrap();
+    let mut want = zeroize::Zeroizing::new([0; 32]);
+    hmac_sha256_into(&mut want[..], &salt, &[secret.as_bytes()]);
+    assert_eq!(n.s.borrow().prks, [Some(want), None, None]);
 }
 
 #[test]

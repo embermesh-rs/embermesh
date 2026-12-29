@@ -15,6 +15,11 @@ pub fn is_reserved(msg: &[u8]) -> bool {
     msg.starts_with(RESERVED_SIGN_PREFIX)
 }
 
+/// Whether `label` starts with [`RESERVED_SIGN_PREFIX`] and says more after it.
+pub(crate) fn is_reserved_and_more(label: &[u8]) -> bool {
+    is_reserved(label) && label.len() > RESERVED_SIGN_PREFIX.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
