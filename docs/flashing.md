@@ -1327,7 +1327,8 @@ is in the slot and you allow it.
     backup first. Contacts in the node's own table, and the channels, stay and go into the new folder.
   - Messages from after the change wait (the newest 256 entries) until you allow the new folder. If
     the card is out at the change, the ones from before it that were not saved yet are lost for the
-    card.
+    card. A message that arrives in the very moment of the change can stay on the screen without being
+    saved: it may be for either identity.
   - If the card is out at the change, contacts that were only in memory, because they did not fit in
     the node's own table and were not saved yet, are forgotten. They do not come back with the old key.
   - The chats on the screen stay until the next restart; the new folder does not get them.
