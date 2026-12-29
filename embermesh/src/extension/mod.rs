@@ -33,6 +33,7 @@ use meshcore::mesh::MAX_HASH_MATCHES;
 use meshcore::packet::Packet;
 use meshcore::rng::Rng;
 use meshcore::transport_key::TransportKey;
+use zeroize::Zeroizing;
 
 use crate::board::Board;
 use crate::cli::{LOCAL_REPLY_MAX, PacketStats};
@@ -505,30 +506,51 @@ impl ExtEnv<'_> {
         }
     }
 
-    /// A key that only this node and the node with the public key `peer` can compute: the
-    /// HMAC-SHA256 of their MeshCore secret (X25519) under the key `salt`, which is the extract
-    /// step of HKDF. The secret itself never leaves this call, because MeshCore encrypts direct
-    /// messages under it.
+    /// A key this node shares with the node with the public key `peer`: the HMAC-SHA256 of their
+    /// MeshCore secret (X25519) under the key `salt`, which is the extract step of HKDF. The secret
+    /// itself is not handed out, because MeshCore encrypts direct messages under it.
     ///
-    /// `salt` must start with [`RESERVED_SIGN_PREFIX`](crate::sign_guard::RESERVED_SIGN_PREFIX)
-    /// and go on after it. Use another one for each purpose. The result is a secret: wipe it after
-    /// use, and derive the keys you use from it (HKDF expand), with **both public keys** in the
-    /// `info`. That is needed because the result does not depend on how `peer` is written: the key
-    /// with the other sign bit, and a few more that differ from it by a point of small order, give
-    /// the same one.
+    /// Only someone who holds the private key or the MeshCore shared secret of one of the two
+    /// nodes can compute it. Besides the nodes that can be the host of a KISS modem (which may ask
+    /// for the shared secret), an app that exports the private key, whoever types `get prv.key` on
+    /// the console, and whoever has a backup.
     ///
-    /// It proves nothing about who asked for it, and it is always the same for the same two nodes
-    /// and salt. An identity imported with a private key that is not clamped gets another result
-    /// than its peer.
+    /// `salt` must start with [`RESERVED_SIGN_PREFIX`](crate::sign_guard::RESERVED_SIGN_PREFIX),
+    /// go on after it and not end in a zero byte: HMAC pads a short key with zeros, so `a` and
+    /// `a\0` would give the same result. Use another salt for each purpose.
     ///
-    /// Slow: about as long as checking a signature, and nothing else runs meanwhile. Call it for
-    /// at most one peer in a [`RepeaterExt::poll`], and keep the result.
+    /// What an extension must do with it:
     ///
-    /// `None` if the salt is not as above, or `peer` is not the key of another node: it is not the
-    /// encoding of a curve point under RFC 8032 (`y` not below the field prime counts too), has
-    /// small order, or is this node's own key, with either sign.
-    pub fn shared_prk(&self, peer: &[u8; PUB_KEY_SIZE], salt: &[u8]) -> Option<[u8; 32]> {
+    /// - Derive the keys it uses from the result (HKDF expand), with **both public keys** in the
+    ///   `info`. The result does not depend on how `peer` is written: the key with the other sign
+    ///   bit, and those that differ from it by a point of small order, give the same one.
+    /// - Tell the directions apart. Both nodes get the same result, so a message can be sent back
+    ///   to the node that made it. Derive one key per direction, or authenticate the sender and the
+    ///   receiver in each message.
+    /// - Take only the answer to a fresh challenge as proof that the peer is there: the result is
+    ///   always the same for the same two nodes and salt.
+    /// - Wipe every copy it makes of the result. The value returned is wiped when it is dropped.
+    ///   Even so, copies of it and of the shared secret can stay in unused stack memory until
+    ///   something overwrites them.
+    ///
+    /// An identity whose private key is not clamped gets another result than its peer.
+    ///
+    /// Slow: about as long as checking a signature, and the role does nothing else meanwhile. Call
+    /// it for at most one peer in a [`RepeaterExt::poll`], never for a list of them in
+    /// [`RepeaterExt::boot`], and only for peers on a list that somebody with the right to do so
+    /// has authenticated.
+    ///
+    /// `None` if the salt is not as above, or `peer` is not a key to use: it is not the encoding
+    /// of a curve point under RFC 8032 (`y` not below the field prime counts too), has small order,
+    /// or is this node's own key, with either sign bit. A key that differs from the node's own by a
+    /// point of small order is not recognised as its own.
+    pub fn shared_prk(
+        &self,
+        peer: &[u8; PUB_KEY_SIZE],
+        salt: &[u8],
+    ) -> Option<Zeroizing<[u8; 32]>> {
         if !sign_guard::is_reserved_and_more(salt)
+            || salt.ends_with(&[0])
             || !is_canonical(peer)
             || same_y(peer, &self.identity().pub_key)
         {
@@ -538,8 +560,8 @@ impl ExtEnv<'_> {
         // a multiple of 8 and no multiple of the group's order, so the secret is zero for the keys
         // of small order and for no others.
         let secret = self.identity.shared_secret(peer)?;
-        let mut prk = [0; 32];
-        hmac_sha256_into(&mut prk, salt, &[secret.as_bytes()]);
+        let mut prk = Zeroizing::new([0; 32]);
+        hmac_sha256_into(&mut prk[..], salt, &[secret.as_bytes()]);
         Some(prk)
     }
 }
@@ -736,7 +758,7 @@ mod tests {
     const SALT: &[u8] = b"embermesh-fleet/test";
 
     /// What an extension on the node `id` gets.
-    fn prk(id: &LocalIdentity, peer: &[u8; 32], salt: &[u8]) -> Option<[u8; 32]> {
+    fn prk(id: &LocalIdentity, peer: &[u8; 32], salt: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
         let mut board = FakeBoard::default();
         let mut rng = XorShiftRng(1);
         let env = ExtEnv {
@@ -782,8 +804,9 @@ mod tests {
                 let secret: [u8; 32] = hex(&c["expect"]["secret"]);
                 // The same through another HKDF.
                 let (want, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(SALT), &secret);
-                assert_eq!(got.unwrap()[..], want[..], "{}", c["id"]);
-                assert_ne!(got, Some(secret));
+                let got = got.unwrap();
+                assert_eq!(got[..], want[..], "{}", c["id"]);
+                assert_ne!(*got, secret);
                 honest += 1;
             } else {
                 assert_eq!(got, None, "{}", c["id"]);
@@ -798,19 +821,20 @@ mod tests {
     fn both_nodes_get_the_same_prk_and_nobody_else() {
         let [a, b, c] = [1, 2, 3].map(|n| LocalIdentity::from_seed(&[n; 32]));
         let key = |id: &LocalIdentity| id.identity().pub_key;
-        let ab = prk(&a, &key(&b), SALT).unwrap();
-        assert_eq!(prk(&b, &key(&a), SALT), Some(ab));
-        assert_ne!(prk(&a, &key(&c), SALT), Some(ab));
-        assert_ne!(prk(&c, &key(&b), SALT), Some(ab));
-        assert_ne!(prk(&a, &key(&b), b"embermesh-fleet/other"), Some(ab));
+        let ab = prk(&a, &key(&b), SALT);
+        assert!(ab.is_some());
+        assert_eq!(prk(&b, &key(&a), SALT), ab);
+        assert_ne!(prk(&a, &key(&c), SALT), ab);
+        assert_ne!(prk(&c, &key(&b), SALT), ab);
+        assert_ne!(prk(&a, &key(&b), b"embermesh-fleet/other"), ab);
         // The documented limit: the sign of the peer's key makes no difference.
         let mut other_sign = key(&b);
         other_sign[31] ^= 0x80;
-        assert_eq!(prk(&a, &other_sign, SALT), Some(ab));
+        assert_eq!(prk(&a, &other_sign, SALT), ab);
         // A salt longer than a hash block works like any other.
         let long = [SALT, &[7; 100]].concat();
         assert_eq!(prk(&a, &key(&b), &long), prk(&b, &key(&a), &long));
-        assert_ne!(prk(&a, &key(&b), &long), Some(ab));
+        assert_ne!(prk(&a, &key(&b), &long), ab);
     }
 
     #[test]
@@ -824,10 +848,18 @@ mod tests {
             b"Embermesh-fleet/x",
             b" embermesh-fleet/x",
             b"hello",
+            // HMAC would take these two for the ones without the zeros.
+            b"embermesh-fleet/x\0",
+            b"embermesh-fleet/\0\0",
         ] {
             assert_eq!(prk(&a, &peer, salt), None, "{salt:?}");
         }
-        assert!(prk(&a, &peer, b"embermesh-fleet/x").is_some());
+        for salt in [&b"embermesh-fleet/x"[..], b"embermesh-fleet/\0x"] {
+            assert!(prk(&a, &peer, salt).is_some(), "{salt:?}");
+        }
+        // The zero bytes are refused in a salt longer than a hash block too, where they would count.
+        let long = [SALT, &[7; 100], &[0]].concat();
+        assert_eq!(prk(&a, &peer, &long), None);
 
         let mut own = a.identity().pub_key;
         assert_eq!(prk(&a, &own, SALT), None);

@@ -76,21 +76,45 @@ bootloader. After a factory reset (`erase`) no hook runs any more.
 
 ### A key shared with another node
 
-`shared_prk(peer, salt)` returns 32 bytes that only your node and the node with the public key `peer` can
-compute. Both get the same ones for the same salt. They are HMAC-SHA256 with `salt` as the key over the
-secret that MeshCore shares between the two nodes (X25519), which is the extract step of HKDF. You never
-get that secret itself, because MeshCore encrypts direct messages under it.
+`shared_prk(peer, salt)` returns 32 bytes that your node shares with the node that has the public key `peer`.
+Both get the same ones for the same salt. They are HMAC-SHA256 with `salt` as the key over the secret that
+MeshCore shares between the two nodes (X25519), which is the extract step of HKDF. You do not get that secret
+itself, because MeshCore encrypts direct messages under it.
 
-- The salt must start with `RESERVED_SIGN_PREFIX` and go on after it. Use another salt for each purpose.
-- **Put both public keys into what you derive from the result** (the `info` of HKDF expand), in an order both
-  nodes agree on. The same node's key can be written in a few ways, for example with the other sign bit, and
-  all of them give the same result.
-- The result is a secret. Do not log it, and wipe it when you no longer need it and in `on_switched_off`. It is
-  always the same for the same two nodes and salt, so do not use it as a one-time key.
-- It is `None` for a salt without the prefix or with nothing after it, for your node's own key, and for a
-  `peer` that is no valid key: not a curve point under RFC 8032, or of small order. Then there is no shared
-  key: do not go on with a fixed one.
-- An answer is no proof that the other node exists or agrees. That takes a message from it under the key.
+**Who can compute it:** only someone who holds the private key or the MeshCore shared secret of one of the two
+nodes. Besides the nodes themselves that can be:
+
+- the host of a KISS modem, which may ask for the shared secret (`HW_CMD_KEY_EXCHANGE`, part of the KISS
+  protocol)
+- an app that exports the private key
+- whoever types `get prv.key` on the console
+- whoever has a backup of the node
+
+**The salt** must start with `RESERVED_SIGN_PREFIX`, go on after it, and not end in a zero byte. HMAC pads a
+short key with zeros, so a salt with and one without the zero would give the same result. Use another salt for
+each purpose.
+
+**What you must do with the result:**
+
+- **Put both public keys into what you derive from it** (the `info` of HKDF expand), in an order both nodes
+  agree on. The same node's key can be written in a few ways: with the other sign bit, or changed by a point of
+  small order. All of them give the same result.
+- **Tell the two directions apart.** Both nodes have the same key, so anyone can send your own message back to
+  you, and it checks out. Derive one key per direction, or authenticate the sender and the receiver in each
+  message.
+- **Ask for proof with a fresh challenge.** The result is always the same for the same two nodes and salt, and
+  getting one does not show that the other node exists or agrees. An answer under the key to a random number you
+  just sent does. Do not use the result as a one-time key.
+- Do not log it. It is wiped when you drop it, but a copy you make is not: wipe that yourself, also in
+  `on_switched_off`. The wiping is not complete: copies of the result and of the MeshCore secret can stay in
+  unused stack memory until something overwrites them.
+
+**It is `None`** for any other salt, for your node's own key, and for a `peer` that is no valid key: not a curve
+point under RFC 8032, or of small order. Then there is no shared key: do not go on with a fixed one. Your own key
+is recognised as it is and with the other sign bit, not when it was changed by a point of small order.
+
+A node whose private key is not clamped gets a different result from its peer, so the two have no key in common.
+`set prv.key` and the app's key import refuse such a private key. Only a key file from elsewhere could hold one.
 
 **It is slow, and the repeater does nothing else meanwhile:**
 
@@ -99,10 +123,11 @@ get that secret itself, because MeshCore encrypts direct messages under it.
 | Time | About 55 ms, as long as checking one signature |
 | Stack | About 3.2 KB, less than checking a signature (7.3 KB) |
 
-- Ask for at most one key in a `poll`, and keep the result in RAM. With many neighbours, leave a second or so
-  between two.
-- Do not ask because a packet came whose sender you cannot check yet: anyone could keep the node busy that way.
-  Ask for nodes you already know, or limit how often a packet can make you ask.
+- Ask for at most one key in a `poll`, with a second or so between two. Do not go through your peers in `boot`.
+- Ask only for nodes on a list you have authenticated, never for any node you hear. A valid advert is no limit:
+  anyone can make as many keys as they like and sign an advert with each.
+- Keep the results in a cache of a fixed size, and limit how often you ask, also for nodes on the list. Else a
+  packet with a forged sender can keep the node busy.
 
 ### Commands you never get
 

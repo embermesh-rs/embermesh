@@ -129,7 +129,7 @@ struct Script {
     signed: Vec<Result<[u8; 64], NotReserved>>,
     /// Ask for the key shared with these nodes at the next poll, each with a salt.
     peers: Vec<([u8; 32], Vec<u8>)>,
-    prks: Vec<Option<[u8; 32]>>,
+    prks: Vec<Option<zeroize::Zeroizing<[u8; 32]>>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -820,8 +820,8 @@ fn a_poll_gets_the_key_shared_with_another_node() {
     ];
     n.next();
     let secret = peer.shared_secret(&own).unwrap();
-    let mut want = [0; 32];
-    hmac_sha256_into(&mut want, &salt, &[secret.as_bytes()]);
+    let mut want = zeroize::Zeroizing::new([0; 32]);
+    hmac_sha256_into(&mut want[..], &salt, &[secret.as_bytes()]);
     assert_eq!(n.s.borrow().prks, [Some(want), None, None]);
 }
 
