@@ -54,8 +54,9 @@ Rules:
 
 `boot` and `poll` get an `ExtEnv`: the time, two random number generators, the public key, the battery
 voltage, the packet counters and the airtime of a packet. `sign_reserved` signs a message with the
-node's key, but only a message that starts with the reserved prefix (`RESERVED_SIGN_PREFIX`). There
-is no other way to the private key.
+node's key, but only a message that starts with the reserved prefix (`RESERVED_SIGN_PREFIX`).
+`shared_prk` gives a key shared with another node ([below](#a-key-shared-with-another-node)). There is
+no other way to the private key.
 
 | Generator | For | If the hardware source fails |
 |---|---|---|
@@ -72,6 +73,36 @@ keys with either generator.
 `start dfu`, `start ota`, or your own restart with that cause. `Other` is everything else, such as a
 power-off, a low battery, the restart after an update was uploaded, or a phone's request for the
 bootloader. After a factory reset (`erase`) no hook runs any more.
+
+### A key shared with another node
+
+`shared_prk(peer, salt)` returns 32 bytes that only your node and the node with the public key `peer` can
+compute. Both get the same ones for the same salt. They are HMAC-SHA256 with `salt` as the key over the
+secret that MeshCore shares between the two nodes (X25519), which is the extract step of HKDF. You never
+get that secret itself, because MeshCore encrypts direct messages under it.
+
+- The salt must start with `RESERVED_SIGN_PREFIX` and go on after it. Use another salt for each purpose.
+- **Put both public keys into what you derive from the result** (the `info` of HKDF expand), in an order both
+  nodes agree on. The same node's key can be written in a few ways, for example with the other sign bit, and
+  all of them give the same result.
+- The result is a secret. Do not log it, and wipe it when you no longer need it and in `on_switched_off`. It is
+  always the same for the same two nodes and salt, so do not use it as a one-time key.
+- It is `None` for a salt without the prefix or with nothing after it, for your node's own key, and for a
+  `peer` that is no valid key: not a curve point under RFC 8032, or of small order. Then there is no shared
+  key: do not go on with a fixed one.
+- An answer is no proof that the other node exists or agrees. That takes a message from it under the key.
+
+**It is slow, and the repeater does nothing else meanwhile:**
+
+| | nRF52840, calculated from the machine code |
+|---|---|
+| Time | About 55 ms, as long as checking one signature |
+| Stack | About 3.2 KB, less than checking a signature (7.3 KB) |
+
+- Ask for at most one key in a `poll`, and keep the result in RAM. With many neighbours, leave a second or so
+  between two.
+- Do not ask because a packet came whose sender you cannot check yet: anyone could keep the node busy that way.
+  Ask for nodes you already know, or limit how often a packet can make you ask.
 
 ### Commands you never get
 

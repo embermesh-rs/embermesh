@@ -26,7 +26,8 @@ use core::cell::RefCell;
 /// The version whose types the hooks take, for an extension that does not depend on it itself.
 pub use heapless;
 use heapless::{String, Vec};
-use meshcore::consts::{PATH_COUNT_MASK, PATH_SIZE_SHIFT};
+use meshcore::consts::{PATH_COUNT_MASK, PATH_SIZE_SHIFT, PUB_KEY_SIZE};
+use meshcore::crypto::hmac_sha256_into;
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
 use meshcore::mesh::MAX_HASH_MATCHES;
 use meshcore::packet::Packet;
@@ -392,8 +393,8 @@ pub struct ExtEnv<'a> {
     pub(crate) uptime_secs: u32,
     pub(crate) clock: (u32, bool),
     pub(crate) rng: &'a mut dyn Rng,
-    /// Holds the private key: lent only through [`ExtEnv::identity`] and
-    /// [`ExtEnv::sign_reserved`].
+    /// Holds the private key: lent only through [`ExtEnv::identity`],
+    /// [`ExtEnv::sign_reserved`] and [`ExtEnv::shared_prk`].
     pub(crate) identity: &'a LocalIdentity,
     /// Asked only when the extension wants the battery: a reading can start a measurement.
     pub(crate) board: RefCell<&'a mut dyn Board>,
@@ -503,6 +504,56 @@ impl ExtEnv<'_> {
             Err(NotReserved)
         }
     }
+
+    /// A key that only this node and the node with the public key `peer` can compute: the
+    /// HMAC-SHA256 of their MeshCore secret (X25519) under the key `salt`, which is the extract
+    /// step of HKDF. The secret itself never leaves this call, because MeshCore encrypts direct
+    /// messages under it.
+    ///
+    /// `salt` must start with [`RESERVED_SIGN_PREFIX`](crate::sign_guard::RESERVED_SIGN_PREFIX)
+    /// and go on after it. Use another one for each purpose. The result is a secret: wipe it after
+    /// use, and derive the keys you use from it (HKDF expand), with **both public keys** in the
+    /// `info`. That is needed because the result does not depend on how `peer` is written: the key
+    /// with the other sign bit, and a few more that differ from it by a point of small order, give
+    /// the same one.
+    ///
+    /// It proves nothing about who asked for it, and it is always the same for the same two nodes
+    /// and salt. An identity imported with a private key that is not clamped gets another result
+    /// than its peer.
+    ///
+    /// Slow: about as long as checking a signature, and nothing else runs meanwhile. Call it for
+    /// at most one peer in a [`RepeaterExt::poll`], and keep the result.
+    ///
+    /// `None` if the salt is not as above, or `peer` is not the key of another node: it is not the
+    /// encoding of a curve point under RFC 8032 (`y` not below the field prime counts too), has
+    /// small order, or is this node's own key, with either sign.
+    pub fn shared_prk(&self, peer: &[u8; PUB_KEY_SIZE], salt: &[u8]) -> Option<[u8; 32]> {
+        if !sign_guard::is_reserved_and_more(salt)
+            || !is_canonical(peer)
+            || same_y(peer, &self.identity().pub_key)
+        {
+            return None;
+        }
+        // Refuses a key that is not on the curve, and an all-zero secret. The scalar is clamped,
+        // a multiple of 8 and no multiple of the group's order, so the secret is zero for the keys
+        // of small order and for no others.
+        let secret = self.identity.shared_secret(peer)?;
+        let mut prk = [0; 32];
+        hmac_sha256_into(&mut prk, salt, &[secret.as_bytes()]);
+        Some(prk)
+    }
+}
+
+/// Whether the `y` in a compressed Edwards point is below the field prime `2^255 - 19`. The curve
+/// library reduces a larger one, so that a point would have a second encoding.
+fn is_canonical(key: &[u8; PUB_KEY_SIZE]) -> bool {
+    let [low, middle @ .., high] = key;
+    *low < 0xED || high | 0x80 != 0xFF || middle.iter().any(|&b| b != 0xFF)
+}
+
+/// Whether two compressed Edwards points are the same but for the sign: X25519 looks at `y` only.
+fn same_y(a: &[u8; PUB_KEY_SIZE], b: &[u8; PUB_KEY_SIZE]) -> bool {
+    a[..31] == b[..31] && a[31] | 0x80 == b[31] | 0x80
 }
 
 #[cfg(test)]
@@ -680,5 +731,142 @@ mod tests {
             assert_eq!(env.sign_reserved(other), Err(NotReserved));
         }
         assert_eq!(std::format!("{env:?}"), "ExtEnv { now_ms: 0, .. }");
+    }
+
+    const SALT: &[u8] = b"embermesh-fleet/test";
+
+    /// What an extension on the node `id` gets.
+    fn prk(id: &LocalIdentity, peer: &[u8; 32], salt: &[u8]) -> Option<[u8; 32]> {
+        let mut board = FakeBoard::default();
+        let mut rng = XorShiftRng(1);
+        let env = ExtEnv {
+            now_ms: 0,
+            uptime_secs: 0,
+            clock: (0, false),
+            rng: &mut rng,
+            identity: id,
+            board: RefCell::new(&mut board),
+            counters: FwdCounters::default(),
+            airtime: &|_| 0,
+        };
+        env.shared_prk(peer, salt)
+    }
+
+    fn hex<const N: usize>(v: &serde_json::Value) -> [u8; N] {
+        let s = v.as_str().unwrap();
+        assert_eq!(s.len(), 2 * N);
+        core::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    /// MeshCore's own secrets, as its C++ code computes them: an honest peer gives the HMAC of the
+    /// recorded secret, and every other one is refused.
+    #[test]
+    fn shared_prk_is_the_hmac_of_the_recorded_secrets() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ember-meshcore/vectors/identity.json"
+        );
+        let text = std::fs::read_to_string(path).expect("vectors/identity.json");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let (mut honest, mut refused, mut only_not_canonical) = (0, 0, 0);
+        for c in doc["cases"].as_array().unwrap() {
+            if c["kind"] != "ecdh" {
+                continue;
+            }
+            let id = LocalIdentity::import(&hex::<64>(&c["input"]["prv"])).unwrap();
+            let peer = hex(&c["input"]["peer"]);
+            let got = prk(&id, &peer, SALT);
+            let usable =
+                c["input"]["peer_decodes_orlp"] == true && c["expect"]["secret_is_zero"] == false;
+            if usable && is_canonical(&peer) {
+                let secret: [u8; 32] = hex(&c["expect"]["secret"]);
+                // The same through another HKDF.
+                let (want, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(SALT), &secret);
+                assert_eq!(got.unwrap()[..], want[..], "{}", c["id"]);
+                assert_ne!(got, Some(secret));
+                honest += 1;
+            } else {
+                assert_eq!(got, None, "{}", c["id"]);
+                refused += 1;
+                only_not_canonical += u32::from(usable);
+            }
+        }
+        assert_eq!((honest, refused, only_not_canonical), (16, 76, 4));
+    }
+
+    #[test]
+    fn both_nodes_get_the_same_prk_and_nobody_else() {
+        let [a, b, c] = [1, 2, 3].map(|n| LocalIdentity::from_seed(&[n; 32]));
+        let key = |id: &LocalIdentity| id.identity().pub_key;
+        let ab = prk(&a, &key(&b), SALT).unwrap();
+        assert_eq!(prk(&b, &key(&a), SALT), Some(ab));
+        assert_ne!(prk(&a, &key(&c), SALT), Some(ab));
+        assert_ne!(prk(&c, &key(&b), SALT), Some(ab));
+        assert_ne!(prk(&a, &key(&b), b"embermesh-fleet/other"), Some(ab));
+        // The documented limit: the sign of the peer's key makes no difference.
+        let mut other_sign = key(&b);
+        other_sign[31] ^= 0x80;
+        assert_eq!(prk(&a, &other_sign, SALT), Some(ab));
+        // A salt longer than a hash block works like any other.
+        let long = [SALT, &[7; 100]].concat();
+        assert_eq!(prk(&a, &key(&b), &long), prk(&b, &key(&a), &long));
+        assert_ne!(prk(&a, &key(&b), &long), Some(ab));
+    }
+
+    #[test]
+    fn shared_prk_refuses_other_salts_and_keys_of_no_other_node() {
+        let [a, b] = [1, 2].map(|n| LocalIdentity::from_seed(&[n; 32]));
+        let peer = b.identity().pub_key;
+        for salt in [
+            &b""[..],
+            b"embermesh-fleet",
+            b"embermesh-fleet/",
+            b"Embermesh-fleet/x",
+            b" embermesh-fleet/x",
+            b"hello",
+        ] {
+            assert_eq!(prk(&a, &peer, salt), None, "{salt:?}");
+        }
+        assert!(prk(&a, &peer, b"embermesh-fleet/x").is_some());
+
+        let mut own = a.identity().pub_key;
+        assert_eq!(prk(&a, &own, SALT), None);
+        own[31] ^= 0x80;
+        assert_eq!(prk(&a, &own, SALT), None, "the other sign");
+
+        // Not on the curve, with either sign.
+        let mut off = [0; 32];
+        off[0] = 2;
+        assert_eq!(prk(&a, &off, SALT), None);
+        off[31] = 0x80;
+        assert_eq!(prk(&a, &off, SALT), None);
+    }
+
+    /// Every `y` from the prime on, and the largest ones below it.
+    #[test]
+    fn y_must_be_below_the_prime() {
+        let a = LocalIdentity::from_seed(&[1; 32]);
+        for sign in [0x7F, 0xFF] {
+            let mut key = [0xFF; 32];
+            key[31] = sign;
+            for low in 0..=0xFF {
+                key[0] = low;
+                assert_eq!(is_canonical(&key), low < 0xED, "{low:#x}");
+                if low >= 0xED {
+                    assert_eq!(prk(&a, &key, SALT), None, "{low:#x}");
+                }
+            }
+            for i in 1..31 {
+                let mut below = [0xFF; 32];
+                below[31] = sign;
+                below[i] = 0xFE;
+                assert!(is_canonical(&below), "byte {i}");
+            }
+            assert!(is_canonical(&core::array::from_fn(|i| if i == 31 {
+                sign ^ 1
+            } else {
+                0xFF
+            })));
+        }
     }
 }
