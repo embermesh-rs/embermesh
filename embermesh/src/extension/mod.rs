@@ -833,8 +833,10 @@ mod tests {
         assert_eq!(prk(&a, &other_sign, SALT), ab);
         // A salt longer than a hash block works like any other.
         let long = [SALT, &[7; 100]].concat();
-        assert_eq!(prk(&a, &key(&b), &long), prk(&b, &key(&a), &long));
-        assert_ne!(prk(&a, &key(&b), &long), ab);
+        let ab_long = prk(&a, &key(&b), &long);
+        assert!(ab_long.is_some());
+        assert_eq!(prk(&b, &key(&a), &long), ab_long);
+        assert_ne!(ab_long, ab);
     }
 
     #[test]
