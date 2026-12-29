@@ -706,14 +706,16 @@ impl Task {
             };
             let mut room = RoomSearch::new(card);
             let found = loop {
-                match room.step(FAT_STEP) {
-                    Ok(false) => embassy_futures::yield_now().await,
+                let step = room.step(FAT_STEP);
+                embassy_futures::yield_now().await;
+                if SD.identity_changed() {
+                    return End::Again;
+                }
+                match step {
+                    Ok(false) => {}
                     r => break r,
                 }
             };
-            if SD.identity_changed() {
-                return End::Again;
-            }
             opened = found.and_then(|_| open(room.into_card(), root, true));
         }
         let (mut store, rep) = match opened {
