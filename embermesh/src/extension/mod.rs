@@ -42,7 +42,7 @@ use crate::storage::Storage;
 pub use crate::uplink::broker_cli::Sender;
 pub use overlay::{OutOfRange, OverlayKey, PrefsOverlay};
 pub use store::{
-    CommitError, ExtStore, GROUPS_MAX, GuardRead, SECTIONS_MAX, Section, SectionSource,
+    CommitError, ExtStore, GROUPS_MAX, GuardRead, SECTIONS_MAX, Section, SectionSource, Space,
 };
 
 /// What an extension implements. Every hook but the `async` ones must return quickly.

@@ -88,6 +88,8 @@ struct Env {
 struct Script {
     /// The hooks that ran, in order (not the ones that only read).
     log: Vec<StdString>,
+    /// The storage type that each hook got.
+    stores: Vec<&'static str>,
     got: Vec<Got>,
     heard: Vec<([u8; 32], u32)>,
     /// The same adverts, as they arrived.
@@ -147,6 +149,11 @@ impl Probe {
         }
     }
 
+    fn note_store<S>(&self) {
+        let store = core::any::type_name::<S>();
+        self.s.borrow_mut().stores.push(store);
+    }
+
     fn note(&self, what: &str) {
         self.s.borrow_mut().log.push(what.to_string());
     }
@@ -156,10 +163,12 @@ impl RepeaterExt for Probe {
     type Host = ExtHost;
 
     async fn early_boot<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>, unclean: u8) {
+        self.note_store::<S>();
         self.s.borrow_mut().unclean = Some(unclean);
         self.note("early");
     }
     async fn boot<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>, env: &mut ExtEnv<'_>) {
+        self.note_store::<S>();
         assert_eq!(env.uptime_secs(), 0);
         self.note("boot");
         self.draw(env);
@@ -278,10 +287,12 @@ impl RepeaterExt for Probe {
         self.s.borrow_mut().results.push(r);
     }
     async fn persist<S: Storage>(&mut self, st: &mut ExtStore<'_, S>) {
+        self.note_store::<S>();
         self.note("persist");
         let _ = st.write_file("state", b"state").await;
     }
     async fn before_halt<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>, cause: HaltCause) {
+        self.note_store::<S>();
         self.note(&format!("halt {cause:?}"));
     }
     fn on_switched_off(&mut self) {
@@ -1948,6 +1959,21 @@ fn an_outstanding_store_runs_before_the_last_turn() {
     let _ = n.d.step(MeshEvent::TIMER, &mut n.rig.sys());
     n.halt(Halt::PowerOff);
     assert_eq!(n.events(), ["early", "boot", "persist", "halt Other"]);
+}
+
+/// Every hook gets the storage as one type. A second one, such as the borrow of it, would compile
+/// all store code of an extension into the image twice.
+#[test]
+fn every_hook_gets_the_same_type_of_storage() {
+    let mut n = XNode::new();
+    n.s.borrow_mut().polls.push_back(ExtPoll {
+        persist: true,
+        ..ExtPoll::default()
+    });
+    n.next();
+    n.halt(Halt::PowerOff);
+    assert_eq!(n.events(), ["early", "boot", "persist", "halt Other"]);
+    assert_eq!(n.s.borrow().stores, [core::any::type_name::<XStore>(); 4]);
 }
 
 #[test]

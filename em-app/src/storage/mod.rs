@@ -1107,6 +1107,16 @@ impl<I: BlockDevice, E: BlockDevice> Storage for LfsStore<I, E> {
         on_slot!(self, path, s => s.free_blocks())
     }
 
+    fn total_blocks(&self, path: &str) -> Option<u32> {
+        let on_ext = self.routes_ext(path) && self.ext.as_ref().is_some_and(Slot::usable);
+        let blocks = if on_ext {
+            E::BLOCK_COUNT
+        } else {
+            I::BLOCK_COUNT
+        };
+        u32::try_from(blocks).ok()
+    }
+
     #[cfg(feature = "lfs-cache")]
     async fn file_equals(&mut self, path: &str, want: &[u8]) -> Option<bool> {
         Some(on_slot!(self, path, s => s.file_equals(path, want)))

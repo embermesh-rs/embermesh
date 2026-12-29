@@ -662,10 +662,30 @@ fn a_volume_that_is_not_in_use_is_never_taken_for_an_empty_one() {
             assert_eq!(st.clean_up().await, io);
             assert_eq!(st.remove_files(|_| false).await, io);
             assert_eq!(st.write_file("a", b"x").await, io);
+            assert_eq!(st.write_file_keeping("a", b"x", 0).await, io);
             assert_eq!(st.read_file("a", 0, &mut b).await, Err(StoreError::Io));
             assert_eq!(st.remove_file("a").await, io);
+            assert_eq!(st.space().await, Err(StoreError::Io));
         });
         assert_eq!((r.ops, r.formats), (0, 0));
+    }
+}
+
+#[test]
+fn space_is_what_is_left_of_the_volume() {
+    let mut r = ram();
+    assert_eq!(block_on(ExtStore::new(&mut *r).space()), Ok(None));
+    for (total, room) in [(23, 15), (9, 1), (8, 0), (3, 0)] {
+        r.volume_blocks = Some(total);
+        let s = block_on(ExtStore::new(&mut *r).space()).unwrap().unwrap();
+        assert_eq!(
+            (s.block_size, s.total, s.free, s.reserve),
+            (4096, total, total, RESERVE_BLOCKS)
+        );
+        assert_eq!(s.for_sections(), room);
+        for (len, blocks) in [(0, 0), (1, 1), (4088, 1), (4089, 2), (2 * 4088, 2)] {
+            assert_eq!(s.blocks_for(len), blocks, "{len}");
+        }
     }
 }
 
@@ -721,6 +741,44 @@ fn plain_files_leave_room_for_a_commit() {
     // The check counts the metadata blocks a write may take, which this store never uses.
     assert_eq!((n, free), (2, FILE_RESERVE_BLOCKS + METADATA_BLOCKS));
     commit(&mut r, &three).unwrap();
+}
+
+#[test]
+fn a_file_leaves_the_reserve_and_what_the_caller_keeps() {
+    let write =
+        |r: &mut Ram, keep| block_on(ExtStore::new(r).write_file_keeping("f", &[1; 4088], keep));
+    for keep in [0, 1, 7, 12] {
+        let mut r = ram();
+        // One block of data, and the metadata.
+        let least = RESERVE_BLOCKS + keep + METADATA_BLOCKS + 1;
+        r.volume_blocks = Some(least - 1);
+        assert_eq!(write(&mut r, keep), Err(StoreError::NoSpace), "{keep}");
+        assert_eq!(r.file_count(), 0);
+        r.volume_blocks = Some(least);
+        write(&mut r, keep).unwrap();
+        // The old and the new content are held at once.
+        assert_eq!(write(&mut r, keep), Err(StoreError::NoSpace), "{keep}");
+        r.volume_blocks = Some(least + 1);
+        write(&mut r, keep).unwrap();
+    }
+
+    // `write_file` is the case that keeps 7.
+    for total in [13, 14] {
+        let [mut a, mut b] = [ram(), ram()];
+        a.volume_blocks = Some(total);
+        b.volume_blocks = Some(total);
+        let plain = block_on(ExtStore::new(&mut *a).write_file("f", &[1; 4088]));
+        assert_eq!(plain, write(&mut b, 7));
+        assert_eq!(plain.is_ok(), total == 14);
+    }
+
+    // The sum does not wrap to a small number.
+    let mut r = ram();
+    r.volume_blocks = Some(1000);
+    for keep in [u32::MAX, u32::MAX - RESERVE_BLOCKS, u32::MAX - 6] {
+        assert_eq!(write(&mut r, keep), Err(StoreError::NoSpace), "{keep}");
+    }
+    assert_eq!(r.file_count(), 0);
 }
 
 #[test]

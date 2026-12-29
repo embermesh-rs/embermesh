@@ -323,6 +323,13 @@ pub trait Storage {
         Ok(None)
     }
 
+    /// How many blocks the volume holding `path` has, or `None` when the backend has no block limit
+    /// (the default).
+    fn total_blocks(&self, path: &str) -> Option<u32> {
+        let _ = path;
+        None
+    }
+
     /// Whether the file holds exactly `want` (false if it cannot be read), from a backend with a
     /// cheaper way than a [`Storage::read`] per piece. `None` (the default): the caller reads it.
     #[cfg(feature = "one-mount-scans")]
@@ -428,6 +435,10 @@ impl<T: Storage> Storage for &mut T {
 
     async fn free_blocks(&mut self, path: &str) -> Result<Option<FreeBlocks>, StoreError> {
         (**self).free_blocks(path).await
+    }
+
+    fn total_blocks(&self, path: &str) -> Option<u32> {
+        (**self).total_blocks(path)
     }
 
     #[cfg(feature = "one-mount-scans")]

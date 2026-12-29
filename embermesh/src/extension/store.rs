@@ -20,7 +20,9 @@ use core::fmt;
 use heapless::{String, Vec};
 use zeroize::Zeroize;
 
-use crate::storage::{DEFAULT_BLOCK_SIZE, SliceSource, Storage, StoreError, WriteSource};
+use crate::storage::{
+    DEFAULT_BLOCK_SIZE, FreeBlocks, SliceSource, Storage, StoreError, WriteSource,
+};
 
 /// Groups of sections an extension can have; a group number is below this.
 pub const GROUPS_MAX: u8 = 8;
@@ -437,6 +439,34 @@ fn gone(r: Result<(), StoreError>) -> Result<(), StoreError> {
     }
 }
 
+/// How full the volume of the extension is ([`ExtStore::space`]), in blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    /// Bytes per block.
+    pub block_size: u32,
+    /// All blocks of the volume.
+    pub total: u32,
+    /// Blocks not in use.
+    pub free: u32,
+    /// Blocks a commit must leave free: [`RESERVE_BLOCKS`].
+    pub reserve: u32,
+}
+
+impl Space {
+    /// Blocks that the sections of one commit may take now, also if it is the first one of its
+    /// group. A commit writes the new sections next to the old ones, so to be able to replace a
+    /// state later, leave as much free as it takes.
+    pub const fn for_sections(&self) -> u32 {
+        self.free
+            .saturating_sub(self.reserve + METADATA_BLOCKS + FIRST_INDEX_COPIES as u32)
+    }
+
+    /// Most blocks a section or a plain file of `len` bytes takes. An empty one takes none.
+    pub fn blocks_for(&self, len: usize) -> u32 {
+        blocks_for(len, self.block_size)
+    }
+}
+
 /// An extension's view of the node's storage.
 ///
 /// Errors mean the same everywhere: [`StoreError::NotFound`] was never written,
@@ -462,6 +492,28 @@ impl<'a, S: Storage> ExtStore<'a, S> {
     /// The extension's files on `st`. Reads and writes nothing yet.
     pub fn new(st: &'a mut S) -> Self {
         Self { st, blank: 0 }
+    }
+
+    /// How much space there is, or `None` if the storage has no limit worth checking (a host
+    /// test). The owner's files are on the same volume, so it can shrink at any time. A commit or a
+    /// write that does not fit is refused in any case: this is for asking before starting on
+    /// something that needs more than one.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`].
+    pub async fn space(&mut self) -> Result<Option<Space>, StoreError> {
+        self.in_use()?;
+        let total = self.st.total_blocks(DIR);
+        Ok(match (self.st.free_blocks(DIR).await?, total) {
+            (Some(FreeBlocks { free, block_size }), Some(total)) => Some(Space {
+                block_size,
+                total,
+                free,
+                reserve: RESERVE_BLOCKS,
+            }),
+            _ => None,
+        })
     }
 
     /// Reads the guard record, with up to 3 tries. Never writes.
@@ -948,16 +1000,43 @@ impl<'a, S: Storage> ExtStore<'a, S> {
     /// `.` and `-`, not ending in `.tmp`. After a power cut the file is the old or the new one.
     ///
     /// Leaves [`FILE_RESERVE_BLOCKS`] free, more than a commit does, so that plain files do not
-    /// take the room the sections need.
+    /// take the room the sections need. [`Self::write_file_keeping`] leaves what you ask for.
     ///
     /// # Errors
     ///
     /// As [`ExtStore`].
     pub async fn write_file(&mut self, name: &str, data: &[u8]) -> Result<(), StoreError> {
+        self.write_file_keeping(name, data, FILE_RESERVE_BLOCKS - RESERVE_BLOCKS)
+            .await
+    }
+
+    /// As [`Self::write_file`], but leaves [`RESERVE_BLOCKS`] and `keep` more blocks free. The
+    /// [`RESERVE_BLOCKS`] are the owner's: no `keep` gives them away.
+    ///
+    /// For an extension that counts itself, with [`Self::space`], what its next commit needs. For
+    /// a commit whose sections take `n` blocks ([`Space::blocks_for`]), `keep` is `n + 4`: two for
+    /// the copies of the index and two of metadata. [`Space::for_sections`] is then at least `n`
+    /// after the write. Any other extension should use [`Self::write_file`].
+    ///
+    /// With a `keep` of 0 the file may take all the room there is for commits. They then fail with
+    /// [`StoreError::NoSpace`], and the state cannot be saved until a file is deleted.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`].
+    pub async fn write_file_keeping(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        keep: u32,
+    ) -> Result<(), StoreError> {
         let p = file_path(name, "")?;
         self.in_use()?;
-        self.make_room(FILE_RESERVE_BLOCKS, [data.len()].into_iter())
-            .await?;
+        self.make_room(
+            RESERVE_BLOCKS.saturating_add(keep),
+            [data.len()].into_iter(),
+        )
+        .await?;
         self.put(&p, data).await
     }
 
@@ -1173,7 +1252,7 @@ impl<'a, S: Storage> ExtStore<'a, S> {
         };
         let need = lens
             .map(|n| blocks_for(n, f.block_size))
-            .fold(METADATA_BLOCKS + reserve, u32::saturating_add);
+            .fold(METADATA_BLOCKS.saturating_add(reserve), u32::saturating_add);
         Ok(f.free >= need)
     }
 }
