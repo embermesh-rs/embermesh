@@ -761,9 +761,96 @@ fn a_card_that_takes_no_writes_is_asked_once_to_delete_a_file() {
     };
     let protected = cost(true);
     let writable = cost(false);
-    // Each one costs two searches of the folder of 512 blocks at most.
+    // Each one costs three searches of the folder of 512 blocks at most.
     assert!(protected < 5_000, "{protected}");
     assert!(writable > protected, "{writable} {protected}");
+}
+
+/// `img` with the longest folder, whose last `chains.len()` entries are files that an open deletes
+/// (they have no data): each has the clusters of one of the `chains`. The files before them stay.
+fn deletable_at_the_end(img: &Image, chains: &[Vec<u32>]) -> Image {
+    let n = fill_folder(&mut img.clone(), &|_| [0x41; 32]);
+    let mut img = img.clone();
+    let first = n - chains.len() as u32;
+    // Their ids are the lowest: they are looked at first.
+    fill_folder(&mut img, &|i| match i.checked_sub(first + 1) {
+        Some(k) => emb_entry(k + 1, chains[k as usize][0], 0),
+        None => emb_entry(0x4000_0000 + i, 0, 1 << 20),
+    });
+    for c in chains {
+        put_chain(&mut img, c, &[]);
+    }
+    img
+}
+
+/// `len` chains of `n` free clusters: each cluster of a chain is in another block of the FAT.
+fn spread_chains(img: &Image, len: usize, n: usize) -> Vec<Vec<u32>> {
+    (0..len as u32)
+        .map(|k| {
+            let c: Vec<u32> = (0..n as u32).map(|i| 128 * (160 + i) + 64 + k).collect();
+            assert!(c.iter().all(|&c| get_fat(img, c) == 0));
+            c
+        })
+        .collect()
+}
+
+/// A card of 64 MiB with a few records.
+fn store_with_clusters_of(bytes: u32) -> Image {
+    let card = Card::new(fat_image(64, fatfs::FatType::Fat32, bytes));
+    let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();
+    s.append(&(0..4).map(rec).collect::<Vec<_>>()).unwrap();
+    s.close().1.unwrap();
+    card.image()
+}
+
+/// What one delete may cost at most, by the count of blocks of the FAT that its clusters lie in: three
+/// searches of the folder of 512 blocks, with a block of the FAT for each of its clusters.
+fn delete_cost(fat_blocks: u64) -> u64 {
+    3 * 1024 + 16 + 3 * fat_blocks
+}
+
+#[test]
+fn a_delete_costs_no_more_than_is_set_aside_for_it() {
+    let base = store_with_clusters_of(512);
+    let cost = |n: usize| {
+        let card = Card::new(deletable_at_the_end(&base, &spread_chains(&base, 1, n)));
+        let (_, rep) = open(&card, 1, 3, false, 0, 16).unwrap();
+        let blocks = card.faults.reads.get() + card.faults.writes.get();
+        (blocks, rep.orphans_removed)
+    };
+    // A file in more than 800 blocks of the FAT stays, after 800 of them were read.
+    let (blocks, removed) = cost(801);
+    assert_eq!(removed, 0);
+    let without = blocks - 800;
+    for n in [1, 50, 256, 800] {
+        let (blocks, removed) = cost(n);
+        assert_eq!(removed, 1);
+        // The walk that counts the blocks of the FAT comes before the delete.
+        let one = blocks - without - n as u64;
+        let most = delete_cost(n as u64);
+        assert!(one <= most && one + 64 > most, "{n}: {one} of {most}");
+    }
+}
+
+#[test]
+fn an_open_deletes_a_file_whole_or_not_at_all() {
+    // Eight of them cost more than an open may, in blocks or in time. Whichever is the last one, no
+    // cluster of it is left in use without a file.
+    let base = store_with_clusters_of(512);
+    let (mut some, mut late) = (0, 0);
+    for n in (500..=800).step_by(20) {
+        let img = deletable_at_the_end(&base, &spread_chains(&base, 8, n));
+        assert_eq!(fat_check(&img).leaked, 0);
+        for us in [0, 600, 900, 1_300, 2_000, 4_000, 8_000] {
+            let card = Card::new(img.clone());
+            card.faults.block_us.set(us);
+            let (_, rep) = open(&card, 1, 3, false, 0, 16).unwrap();
+            assert_eq!(fat_check(&card.image()).leaked, 0, "{n} blocks, {us} us");
+            let part = u32::from((1..8).contains(&rep.orphans_removed));
+            *(if us == 0 { &mut some } else { &mut late }) += part;
+        }
+    }
+    assert!(some > 10 && late > 10, "{some} {late}");
 }
 
 /// A store of `segs` segments, the last one full but for a few slots and the next one ready, with the

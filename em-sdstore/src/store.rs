@@ -43,16 +43,19 @@ const OPEN_BLOCKS: u32 = 40_000;
 /// may be over when it begins. All but [`WRITES_US`] of it is for reading: the largest store can be
 /// rebuilt in that at up to 1.0 ms for a block, and opened with its manifests at up to 11 ms.
 const OPEN_US: u64 = 23_000_000;
+/// The most blocks that embedded-sdmmc reads to look through the folder for a name: with each cluster
+/// also its block of the FAT, and a cluster may be one block.
+const SEARCH_BLOCKS_MAX: u32 = 2 * FOLDER_BLOCKS_MAX;
 /// What must be left of both limits before an open changes the card: enough to write a header copy and
 /// a manifest, each of which looks through the folder twice and takes a cluster for each block.
-const WRITES_BLOCKS: u32 = 4 * FOLDER_BLOCKS_MAX + 16 * manifest::MAX_BLOCKS as u32;
+const WRITES_BLOCKS: u32 = 4 * SEARCH_BLOCKS_MAX + 16 * manifest::MAX_BLOCKS as u32;
 const WRITES_US: u64 = 3_000_000;
 /// The most blocks of the FAT that the clusters of an unlisted file may lie in to be deleted: to do it
 /// takes no more than [`WRITES_BLOCKS`] then. The largest snapshot takes 256 if it is in one piece.
 const DELETE_FAT_BLOCKS: u32 = 800;
 const _: () = assert!(delete_cost(DELETE_FAT_BLOCKS) <= WRITES_BLOCKS);
-/// Unlisted files that an open tries to delete at most. To find and delete one can read the whole
-/// folder twice: the rest goes with the next opens.
+/// Unlisted files that an open tries to delete at most. To delete one can read the whole folder three
+/// times: the rest goes with the next opens.
 const ORPHANS_REMOVED_MAX: usize = 8;
 /// Unlisted files without a header of this store that an open looks into, to delete the empty ones.
 const ORPHANS_LOOKED_AT: u16 = 64;
@@ -168,9 +171,10 @@ fn sd_err<E: core::error::Error>(e: embedded_sdmmc::Error<E>) -> SdError {
 }
 
 /// The blocks that it takes to delete a file whose clusters are in `fat_blocks` blocks of the FAT: its
-/// entry is searched for twice, and each FAT block is read, and written to both copies.
+/// entry is searched for three times (to find its clusters, and twice by embedded-sdmmc, which deletes
+/// it), and each FAT block is read, and written to both copies.
 const fn delete_cost(fat_blocks: u32) -> u32 {
-    2 * FOLDER_BLOCKS_MAX + 16 + 3 * fat_blocks
+    3 * SEARCH_BLOCKS_MAX + 16 + 3 * fat_blocks
 }
 
 /// Room in `v` for `n` more, or an error: the card says how many files there are.
@@ -1339,7 +1343,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
     }
 
     /// Deletes files that no manifest lists. One that the card does not let go stays for the next open,
-    /// and so do those after it: a card that takes no writes can still be read, and each try costs two
+    /// and so do those after it: a card that takes no writes can still be read, and each try costs three
     /// searches of the folder. Returns how many are gone.
     fn delete_needless(&mut self, files: &[EmbEntry]) -> Result<u16, SdError> {
         let mut removed = 0;
@@ -1363,7 +1367,7 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             .io
             .vm
             .device(|d| {
-                d.allows(DELETE_FAT_BLOCKS, WRITES_US)
+                d.allows_as_before(DELETE_FAT_BLOCKS, WRITES_US)
                     .then(|| fat::chain(d, &g, f.first, max, DELETE_FAT_BLOCKS))
                     .transpose()
             })
@@ -1374,7 +1378,8 @@ impl<D: BlockDevice, R: CryptoRng> SdStore<D, R> {
             None => return Ok(Some(false)),
         };
         let cost = delete_cost(fat_blocks);
-        if !self.io.vm.device(|d| d.allows(cost, WRITES_US)) {
+        // A delete that the limit ends has lost clusters: they are in use, and in no file.
+        if !self.io.vm.device(|d| d.allows_as_before(cost, WRITES_US)) {
             return Ok(Some(false));
         }
         self.io

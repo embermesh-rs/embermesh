@@ -16,7 +16,10 @@ pub trait Clock {
 struct Limit {
     /// Blocks that may still go through.
     blocks: u32,
-    /// When the time is over.
+    /// Blocks that went through.
+    used: u32,
+    /// When the time began, and when it is over.
+    since_us: u64,
     until_us: u64,
 }
 
@@ -68,9 +71,12 @@ impl<D> Metered<D> {
     /// Lets `blocks` more blocks through in the next `us` microseconds. After that every access
     /// fails.
     pub(crate) fn limit(&self, blocks: u32, us: u64) {
+        let now = (self.now_us)(&self.dev);
         self.meter.0.set(Some(Limit {
             blocks,
-            until_us: (self.now_us)(&self.dev).saturating_add(us),
+            used: 0,
+            since_us: now,
+            until_us: now.saturating_add(us),
         }));
     }
 
@@ -79,6 +85,16 @@ impl<D> Metered<D> {
         self.meter.0.get().is_none_or(|l| {
             l.blocks > blocks && (self.now_us)(&self.dev).saturating_add(us) < l.until_us
         })
+    }
+
+    /// As [`allows`](Self::allows), and the time is also enough if each of them takes as long as those
+    /// before did.
+    pub(crate) fn allows_as_before(&self, blocks: u32, us: u64) -> bool {
+        let as_before = self.meter.0.get().map_or(0, |l| {
+            let took = (self.now_us)(&self.dev).saturating_sub(l.since_us);
+            (took / u64::from(l.used.max(1))).saturating_mul(u64::from(blocks))
+        });
+        self.allows(blocks, us.max(as_before))
     }
 
     /// Before the first of some writes that belong together: whether `blocks` and `us` are left for
@@ -101,6 +117,9 @@ impl<D> Metered<D> {
             .filter(|_| (self.now_us)(&self.dev) < l.until_us);
         self.meter.0.set(Some(Limit {
             blocks: left.unwrap_or(0),
+            used: l
+                .used
+                .saturating_add(u32::try_from(blocks).unwrap_or(u32::MAX)),
             ..l
         }));
         left.is_some()
