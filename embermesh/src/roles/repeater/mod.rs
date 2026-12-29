@@ -1058,6 +1058,10 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
     /// Queues what the extension wants sent, a few packets a step. In the transmit queue they wait
     /// like every packet of the node for the duty cycle and a free channel. The transmit gate does
     /// not make them wait: without a radio preset the dispatcher drops each packet it would send.
+    ///
+    /// Not inlined: the packet that it builds would be in the frame of the caller, and so on the stack
+    /// under everything that the extension does in its own step.
+    #[inline(never)]
     fn send_for_ext(&mut self, sys: &mut Sys<'_>) -> Sends {
         let mut sends = Sends::default();
         for _ in 0..SENDS_PER_STEP {
