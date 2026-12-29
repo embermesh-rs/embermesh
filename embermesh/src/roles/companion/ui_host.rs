@@ -511,7 +511,21 @@ impl<R: Radio, const C: usize, const CH: usize> UiRole for CompanionRole<R, C, C
         Some(out)
     }
 
-    fn ui_overflow_restore(&mut self, records: &[u8]) -> usize {
+    fn sd_identity_gen(&self) -> u32 {
+        self.handler().identity_gen
+    }
+
+    fn ui_overflow_forget(&mut self) {
+        let h = self.h();
+        h.ov.forget();
+        h.ui_gen = h.ui_gen.wrapping_add(1);
+    }
+
+    fn ui_overflow_hold(&mut self) {
+        self.h().ov.hold();
+    }
+
+    fn ui_overflow_restore(&mut self, records: &[u8]) -> Option<usize> {
         let keys = self.table_keys();
         let h = self.h();
         let n = h.ov.restore(records, |k| keys.binary_search(k).is_ok());
@@ -1258,6 +1272,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nothing_goes_into_an_overflow_that_is_not_saved() {
+        let mut n = Node::new(3);
+        n.role.ui_set_overflow(true);
+        n.fill();
+        assert_eq!(n.role.ui_overflow_restore(&[]), Some(0));
+        n.role.ui_overflow_hold();
+        // As without a card: the table is full, and the user has not allowed to overwrite.
+        n.hear(&peer(100), T0_RTC, T0_RTC + 100);
+        assert!(!n.in_table(&peer(100)) && n.in_table(&peer(1)));
+        assert_eq!(n.role.ui_overflow_len(), 0);
+        // The next whole restore turns it on again.
+        assert_eq!(n.role.ui_overflow_restore(&[]), Some(0));
+        n.hear(&peer(101), T0_RTC, T0_RTC + 200);
+        assert!(n.in_table(&peer(101)));
+        assert_eq!(n.role.ui_overflow_len(), 1);
+    }
+
+    #[test]
+    fn the_overflow_is_forgotten_as_after_a_start() {
+        let mut n = Node::new(3);
+        n.role.ui_set_overflow(true);
+        let rec = ContactInfo::new(*peer(1).identity());
+        let mut rec = rec.to_record();
+        rec[crate::roles::companion::overflow::rec::KIND] = 1;
+        assert_eq!(n.role.ui_overflow_restore(&rec), Some(1));
+        assert!(n.role.ui_overflow_active());
+        let tables = n.role.ui_tables_gen();
+        n.role.ui_overflow_forget();
+        assert!(!n.role.ui_overflow_active() && n.role.ui_overflow_enabled());
+        assert_eq!(n.role.ui_overflow_len(), 0);
+        assert_ne!(n.role.ui_tables_gen(), tables);
+    }
+
     // ---- contact overflow ------------------------------------------------------------------
 
     /// Real (non-transient) contact slots of the test build.
@@ -1374,7 +1422,7 @@ mod tests {
         let mut n = Node::new(42);
         let g0 = n.role.ui_tables_gen();
         n.role.ui_set_overflow(true);
-        assert_eq!(n.role.ui_overflow_restore(&[]), 0);
+        assert_eq!(n.role.ui_overflow_restore(&[]), Some(0));
         assert!(n.role.ui_overflow_active());
         assert_ne!(
             n.role.ui_tables_gen(),
@@ -1477,7 +1525,7 @@ mod tests {
         let bytes: Vec<u8> = snap.iter().flatten().copied().collect();
         n.role.h().ov = super::super::overflow::Overflow::new(super::super::overflow::OVERFLOW_CAP);
         assert!(!n.role.ui_overflow_active());
-        assert_eq!(n.role.ui_overflow_restore(&bytes), 3);
+        assert_eq!(n.role.ui_overflow_restore(&bytes), Some(3));
         for i in 1..=3u16 {
             assert!(n.in_overflow(&peer(i)), "peer {i}");
         }
@@ -1538,7 +1586,7 @@ mod tests {
         let mut m = Node::new(48);
         m.fill();
         assert!(!m.role.ui_overflow_enabled());
-        assert_eq!(m.role.ui_overflow_restore(&bytes), 3);
+        assert_eq!(m.role.ui_overflow_restore(&bytes), Some(3));
         assert!(!m.role.ui_overflow_active());
         assert_eq!(m.snapshot().len(), REAL + 3, "nothing was dropped");
         m.hear(&peer(100), T0_RTC + 9, T0_RTC + 900);

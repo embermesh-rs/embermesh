@@ -524,6 +524,44 @@ fn unused_preallocation_is_removed_at_open() {
 }
 
 #[test]
+fn an_open_removes_a_few_unlisted_files_and_the_next_ones_the_rest() {
+    let (card, c) = card_with(40);
+    let mut img = card.image();
+    let left = |img: &Image| {
+        let junk = |f: &&(String, u64)| f.0.starts_with("4000");
+        folder(img).iter().filter(junk).count()
+    };
+    let files: Vec<(String, Vec<u8>)> = (0..20)
+        .map(|i| (in_folder(&img, &format!("4000{i:04X}.EMB")), Vec::new()))
+        .collect();
+    put_files(&mut img, &files);
+    let card = Card::new(img);
+    for (removed, kept) in [(8, 12), (8, 4), (4, 0), (0, 0)] {
+        let (mut s, rep) = open(&card, 1, 2, false, c, 16).unwrap();
+        assert_eq!((rep.orphans_removed, rep.orphans_kept), (removed, kept));
+        assert_eq!(all(&mut s).unwrap(), (0..40).collect::<Vec<_>>());
+        drop(s);
+        assert_eq!(left(&card.image()), usize::from(kept));
+    }
+}
+
+#[test]
+fn a_rebuild_does_not_read_every_slot_of_a_full_segment() {
+    let (card, _) = card_with(16 * 30 + 5);
+    let mut img = card.image();
+    for m in ["MANIFA.BIN", "MANIFB.BIN"] {
+        let path = in_folder(&img, m);
+        replace_file(&mut img, &path, &[0x5A; 512]);
+    }
+    let card = Card::new(img);
+    let (mut s, rep) = open(&card, 1, 2, false, 0, 16).unwrap();
+    assert!(rep.rebuilt);
+    let reads = card.faults.reads.get();
+    assert!(reads < 16 * 30, "{reads}");
+    assert_eq!(all(&mut s).unwrap(), (0..16 * 30 + 5).collect::<Vec<_>>());
+}
+
+#[test]
 fn a_card_that_takes_no_writes_opens_for_reading() {
     let card = Card::new(fat32_image(40));
     let (mut s, _) = open(&card, 1, 1, true, 0, 16).unwrap();

@@ -199,6 +199,8 @@ pub struct Faults {
     pub reads: Rc<Cell<u64>>,
     /// The card stops answering at this read.
     pub fail_read: Rc<Cell<Option<u64>>>,
+    /// The time that a block takes, in microseconds.
+    pub block_us: Rc<Cell<u64>>,
 }
 
 /// The in-memory card.
@@ -229,6 +231,12 @@ impl Card {
 
     pub fn image(&self) -> Image {
         self.img.borrow().clone()
+    }
+}
+
+impl em_sdstore::Clock for Card {
+    fn now_us(&self) -> u64 {
+        (self.faults.reads.get() + self.faults.writes.get()) * self.faults.block_us.get()
     }
 }
 

@@ -51,6 +51,19 @@ pub fn hash_files(files: &[FileBuf]) -> [u8; 32] {
     hash_sorted(sorted.into_iter())
 }
 
+/// An insertion sort: there are few files, and the standard library's sort costs about 2 KiB of flash
+/// more.
+fn sort_by_name(files: &mut [FileBuf]) {
+    for i in 1..files.len() {
+        for j in (1..=i).rev() {
+            if files[j - 1].name.as_bytes() <= files[j].name.as_bytes() {
+                break;
+            }
+            files.swap(j - 1, j);
+        }
+    }
+}
+
 /// [`hash_files`] for files in the order of their names.
 fn hash_sorted<'a>(files: impl ExactSizeIterator<Item = &'a FileBuf>) -> [u8; 32] {
     let mut h = hash_start(files.len());
@@ -182,7 +195,7 @@ impl Package {
     pub fn begin(folder: AppId, files: Vec<FileBuf>, served: Perms) -> Result<Hashing, Broken> {
         let mut files = files;
         files.retain(|f| f.name == CFG_NAME || is_source(&f.name));
-        files.sort_unstable_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+        sort_by_name(&mut files);
         if files.windows(2).any(|w| w[0].name == w[1].name) {
             return Err(Broken::DuplicateFile);
         }

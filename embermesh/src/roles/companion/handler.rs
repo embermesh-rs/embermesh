@@ -26,6 +26,8 @@ use meshcore::consts::{
     MAX_FRAME_SIZE, MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, PATH_COUNT_MASK, PAYLOAD_TYPE_ACK,
     PAYLOAD_TYPE_RESPONSE, PUB_KEY_SIZE,
 };
+#[cfg(any(test, feature = "ui-tap"))]
+use meshcore::identity::LocalIdentity;
 use meshcore::identity::{GroupChannel, Identity};
 use meshcore::lpp::CayenneLpp;
 use meshcore::mesh::{MeshCtx, MeshHandler};
@@ -533,6 +535,9 @@ pub struct CompanionHandler {
     /// Moves on every contact or channel table change, so the UI knows to copy them again.
     #[cfg(any(test, feature = "ui-tap"))]
     pub(crate) ui_gen: u32,
+    /// Moves when the node gets another identity (see [`Self::note_identity`]).
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) identity_gen: u32,
     /// Contacts evicted from the full table while a card holds the full list (see
     /// [`overflow`](super::overflow)). Inactive and empty unless the platform turned it on.
     #[cfg(any(test, feature = "ui-tap"))]
@@ -665,6 +670,8 @@ impl CompanionHandler {
             ui_trace_tag: 0,
             #[cfg(any(test, feature = "ui-tap"))]
             ui_gen: 0,
+            #[cfg(any(test, feature = "ui-tap"))]
+            identity_gen: 0,
             #[cfg(any(test, feature = "ui-tap"))]
             ov: super::overflow::Overflow::new(0),
             #[cfg(any(test, feature = "ui-tap"))]
@@ -828,6 +835,15 @@ impl CompanionHandler {
     /// Whether the contacts file could still be saved with `count + 1` contacts.
     pub(crate) fn contacts_room(&self, count: usize) -> bool {
         self.contacts_max.is_none_or(|m| count < m)
+    }
+
+    /// `new` takes the place of the identity `old`: a card's store belongs to one identity.
+    #[cfg(any(test, feature = "ui-tap"))]
+    pub(crate) fn note_identity(&mut self, old: &LocalIdentity, new: &LocalIdentity) {
+        // The whole private key, as in the store's root key.
+        if old.to_storage()[..] != new.to_storage()[..] {
+            self.identity_gen = self.identity_gen.wrapping_add(1);
+        }
     }
 
     /// Whether the contact overflow works: the preference is on and the card's contacts were

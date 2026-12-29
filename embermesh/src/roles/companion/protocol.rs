@@ -1331,6 +1331,11 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                 // Contact secrets belong to the old key; ChatMesh drops them when the mesh
                 // identity changes.
                 self.staged_identity = Some(duplicate_identity(&id));
+                #[cfg(any(test, feature = "ui-tap"))]
+                self.zc
+                    .inner_mut()
+                    .handler_mut()
+                    .note_identity(self.mesh.self_id(), &id);
                 self.mesh.set_self_id(id);
                 fx.save |= SaveMask::IDENTITY;
                 // Not activated: stamped and pushed now with a valid clock, else at the next

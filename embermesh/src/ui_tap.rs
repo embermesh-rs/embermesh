@@ -1208,6 +1208,12 @@ pub trait UiRole {
     /// Takes `&self`: it only reads the identity.
     fn sd_root_key(&self) -> zeroize::Zeroizing<[u8; 32]>;
 
+    /// Moves when the node gets another identity while it runs (a key import, `set prv.key`):
+    /// [`sd_root_key`](Self::sd_root_key) is another one then.
+    fn sd_identity_gen(&self) -> u32 {
+        0
+    }
+
     /// The 64-byte stored private key, for a card backup the user asked to include the node
     /// key in (and only then). Wiped on drop; never log it. The default (a role without an
     /// identity to export) is `None`.
@@ -1228,12 +1234,23 @@ pub trait UiRole {
     /// Turns the contact overflow on and loads the contacts of `records` (a card contacts
     /// snapshot: concatenated [`CONTACT_RECORD_SIZE`]-byte `contacts3` records; empty for a card
     /// without one) that are not in the internal table. Moves [`ui_tables_gen`](Self::ui_tables_gen).
-    /// Returns the contacts the overflow holds. The default (a role without an overflow) ignores
-    /// it and returns 0.
-    fn ui_overflow_restore(&mut self, records: &[u8]) -> usize {
+    /// Returns the contacts the overflow holds, or `None` when there was no memory for all of
+    /// `records`: a snapshot of the tables would then lack contacts that the card has, and must not
+    /// replace the card's. The default (a role without an overflow) ignores it and returns `Some(0)`.
+    fn ui_overflow_restore(&mut self, records: &[u8]) -> Option<usize> {
         let _ = records;
-        0
+        Some(0)
     }
+
+    /// Turns the overflow off until the next [`ui_overflow_restore`](Self::ui_overflow_restore) and
+    /// keeps what it has: the card's contacts could not be read, so there is no snapshot to save a
+    /// contact that would go into it.
+    fn ui_overflow_hold(&mut self) {}
+
+    /// Forgets the contacts in the overflow and turns it off, as after a start: they belong to the
+    /// store of an identity that the node no longer has. Moves
+    /// [`ui_tables_gen`](Self::ui_tables_gen).
+    fn ui_overflow_forget(&mut self) {}
 
     /// Whether the overflow works now: the setting is on and the card's contacts were loaded.
     fn ui_overflow_active(&self) -> bool {

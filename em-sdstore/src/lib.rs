@@ -50,6 +50,7 @@ mod fat;
 mod header;
 mod keys;
 mod manifest;
+mod meter;
 mod passphrase;
 mod record;
 pub mod sdspi;
@@ -58,6 +59,8 @@ mod store;
 mod walk;
 
 pub use export::{CHANNEL_ENTRY_LEN, CONTACT_RECORD_LEN, Export, ExportMeta};
+pub use fat::RoomSearch;
+pub use meter::Clock;
 pub use passphrase::{
     MAX_LEN as PASSPHRASE_MAX_LEN, Passphrase, WORDS as PASSPHRASE_WORDS, passphrase,
 };
