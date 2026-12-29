@@ -318,7 +318,8 @@ part of it that still reads as good. Call `delete_group` again: it finishes the 
 | Write | Free blocks (4 KiB) it leaves |
 |---|---|
 | Commit, first guard record | 4, so that the owner's settings can always be saved |
-| Plain file | 11, so that a commit of three sections of up to 4,088 bytes still fits, also the first one of a group |
+| Plain file, `write_file` | 11, so that a commit of three sections of up to 4,088 bytes still fits, also the first one of a group |
+| Plain file, `write_file_keeping` | 4, and as many more as you ask for with `keep` |
 | Guard record that replaces one | Any number. It takes no block |
 | The owner's `ext off` | Any number. It takes no block once `/x/` exists |
 
@@ -330,6 +331,13 @@ part of it that still reads as good. Call `delete_group` again: it finishes the 
 - `space` gives the free blocks, all blocks, and how many blocks the sections of a first commit may take
   now (`for_sections`). Ask it before you start on something that needs several commits. The owner's files
   can take the room at any time, so a commit can still be refused.
+- `write_file_keeping` is for an extension that counts the room for its next commit itself, with `space`.
+  Any other extension should use `write_file`.
+- The numbers fit together like this: `for_sections()` is `free` less `reserve` and 4 more blocks (two for
+  the index, two for the directory), so a file written with a `keep` of `n + 4` leaves `for_sections()` at
+  `n` or more.
+- With a `keep` of 0 a file may take all the room there is for commits. They are then refused with
+  `NoSpace`, and your state cannot be saved until you delete a file. The owner's 4 blocks stay free.
 - A section of more than 64 bytes takes at least one whole block, and so does the index of each
   group. A few large sections need less room than many small ones.
 - A commit needs room for a second copy of each section it changes. A commit of more than three

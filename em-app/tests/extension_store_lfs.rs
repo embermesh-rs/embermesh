@@ -543,6 +543,69 @@ fn space_tells_how_much_a_commit_may_take() {
     });
 }
 
+/// An extension counts what its next commit needs and has a file leave that much. On a volume with
+/// just enough room the file is written and the commit fits; with one block less it is refused.
+#[test]
+fn a_file_that_keeps_room_for_a_commit_leaves_it() {
+    on_big_stack(|| {
+        const SECTIONS: u32 = 2;
+        const KEEP: u32 = SECTIONS + 4;
+        let write =
+            |s: &mut Lfs| block_on(ExtStore::new(s).write_file_keeping("f", &[3; 4088], KEEP));
+        // One block for the file, two that a write may take for the directory.
+        let least = RESERVE_BLOCKS + KEEP + 3;
+        for (left, fits) in [(least, true), (least - 1, false)] {
+            let mut s = open(Dev::new());
+            let mut i = 0;
+            while free(&mut s) > left {
+                let mut src = SliceSource::new(&[1; 3000]);
+                block_on(s.write_atomic(&format!("/o{i}"), &mut src)).unwrap();
+                i += 1;
+            }
+            assert_eq!(free(&mut s), left);
+            if !fits {
+                assert_eq!(write(&mut s), Err(StoreError::NoSpace));
+                assert_eq!(free(&mut s), left);
+                continue;
+            }
+            write(&mut s).unwrap();
+            let sp = block_on(ExtStore::new(&mut s).space()).unwrap().unwrap();
+            assert!(sp.free >= RESERVE_BLOCKS + KEEP);
+            assert!(sp.for_sections() >= SECTIONS);
+            let data = &[4; SECTIONS as usize * 4088];
+            block_on(ExtStore::new(&mut s).commit(G, &[Section { id: 0, data }])).unwrap();
+            assert!(free(&mut s) >= RESERVE_BLOCKS);
+        }
+    });
+}
+
+#[test]
+fn a_cut_in_a_file_write_leaves_the_old_or_the_new_file() {
+    on_big_stack(|| {
+        let (old, new) = ([5u8; 500], [9u8; 5000]);
+        let base = two_groups(); // with `old` in the file `keep`
+        let (mut before, mut after) = (0, 0);
+        let change = |s: &mut Lfs| {
+            let _ = block_on(ExtStore::new(s).write_file_keeping("keep", &new, 0));
+        };
+        sweep(&base, change, |s, at| {
+            let mut buf = [0; 5001];
+            let n = block_on(ExtStore::new(s).read_file("keep", 0, &mut buf)).unwrap();
+            if buf[..n] == old {
+                before += 1;
+            } else {
+                assert!(buf[..n] == new, "{at}: a mix, {n} bytes");
+                after += 1;
+            }
+            assert_eq!(read(s, 2).unwrap(), [1; 3000], "{at}");
+            // The next write works, and nothing else has changed.
+            block_on(ExtStore::new(s).write_file_keeping("keep", &old, 0)).unwrap();
+            check_others(s, at);
+        });
+        assert!(before > 0 && after > 0, "{before} old, {after} new");
+    });
+}
+
 #[test]
 fn a_degraded_volume_reads_as_unreadable_and_refuses_every_change() {
     on_big_stack(|| {

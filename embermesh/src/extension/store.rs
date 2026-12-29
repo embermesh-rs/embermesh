@@ -1000,16 +1000,43 @@ impl<'a, S: Storage> ExtStore<'a, S> {
     /// `.` and `-`, not ending in `.tmp`. After a power cut the file is the old or the new one.
     ///
     /// Leaves [`FILE_RESERVE_BLOCKS`] free, more than a commit does, so that plain files do not
-    /// take the room the sections need.
+    /// take the room the sections need. [`Self::write_file_keeping`] leaves what you ask for.
     ///
     /// # Errors
     ///
     /// As [`ExtStore`].
     pub async fn write_file(&mut self, name: &str, data: &[u8]) -> Result<(), StoreError> {
+        self.write_file_keeping(name, data, FILE_RESERVE_BLOCKS - RESERVE_BLOCKS)
+            .await
+    }
+
+    /// As [`Self::write_file`], but leaves [`RESERVE_BLOCKS`] and `keep` more blocks free. The
+    /// [`RESERVE_BLOCKS`] are the owner's: no `keep` gives them away.
+    ///
+    /// For an extension that counts itself, with [`Self::space`], what its next commit needs. For
+    /// a commit whose sections take `n` blocks ([`Space::blocks_for`]), `keep` is `n + 4`: two for
+    /// the copies of the index and two of metadata. [`Space::for_sections`] is then at least `n`
+    /// after the write. Any other extension should use [`Self::write_file`].
+    ///
+    /// With a `keep` of 0 the file may take all the room there is for commits. They then fail with
+    /// [`StoreError::NoSpace`], and the state cannot be saved until a file is deleted.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtStore`].
+    pub async fn write_file_keeping(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        keep: u32,
+    ) -> Result<(), StoreError> {
         let p = file_path(name, "")?;
         self.in_use()?;
-        self.make_room(FILE_RESERVE_BLOCKS, [data.len()].into_iter())
-            .await?;
+        self.make_room(
+            RESERVE_BLOCKS.saturating_add(keep),
+            [data.len()].into_iter(),
+        )
+        .await?;
         self.put(&p, data).await
     }
 
@@ -1225,7 +1252,7 @@ impl<'a, S: Storage> ExtStore<'a, S> {
         };
         let need = lens
             .map(|n| blocks_for(n, f.block_size))
-            .fold(METADATA_BLOCKS + reserve, u32::saturating_add);
+            .fold(METADATA_BLOCKS.saturating_add(reserve), u32::saturating_add);
         Ok(f.free >= need)
     }
 }
