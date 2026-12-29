@@ -239,6 +239,23 @@ impl SdSmall {
         self.identity != self.session
     }
 
+    /// The node has another identity: nothing that is for the folder of the one before may go on.
+    /// Returns what the caller frees outside the lock. The snapshot is left: it may be the last one for
+    /// that folder.
+    #[must_use]
+    fn set_identity(&mut self, identity: u32) -> (Option<Zeroizing<Vec<u8>>>, Option<FolderList>) {
+        self.identity = identity;
+        self.commands.clear();
+        self.backup_deletable = false;
+        self.hold_overflow = false;
+        self.restored = false;
+        self.snap_gen = None;
+        self.snap_due = None;
+        self.snap_requested = true;
+        self.folder_req = self.folder_req.wrapping_add(1);
+        (self.restore.take(), self.folder.take())
+    }
+
     fn state(&self) -> StorageState {
         self.status.map(|s| s.state).unwrap_or_default()
     }
@@ -612,16 +629,8 @@ impl UiBridge {
         let last = if restored { build_snapshot(role) } else { None };
         role.ui_overflow_forget();
         let old = self.with_sd(|d| {
-            d.identity = identity;
-            d.commands.clear();
-            d.backup_deletable = false;
-            d.restored = false;
-            d.snap_gen = None;
-            d.snap_due = None;
-            d.snap_requested = true;
-            d.folder_req = d.folder_req.wrapping_add(1);
-            let old = last.map(|s| d.snapshot.replace(s));
-            (d.restore.take(), d.folder.take(), old)
+            let old = d.set_identity(identity);
+            (old, last.map(|s| d.snapshot.replace(s)))
         });
         // Wiped and freed here, outside the lock.
         drop(old);
@@ -1035,11 +1044,10 @@ impl SdShared {
             }
             d.session = identity;
             // Without a history there are no exchanges that would tell.
-            if (identity.wrapping_sub(d.identity) as i32) > 0 {
-                d.identity = identity;
-            }
+            let ahead = (identity.wrapping_sub(d.identity) as i32) > 0;
+            let old = ahead.then(|| d.set_identity(identity));
             d.commands.clear();
-            Some((d.identity == identity, d.snapshot.take()))
+            Some((d.identity == identity, (old, d.snapshot.take())))
         });
         let Some((now, old)) = started.flatten() else {
             return 0;

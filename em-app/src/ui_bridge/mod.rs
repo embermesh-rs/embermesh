@@ -2309,21 +2309,26 @@ mod tests {
         }
 
         fn with_cap(cap: usize) -> Self {
+            let mut t = Self::without_a_history(cap);
+            t.x();
+            t
+        }
+
+        /// Before the first exchange, which is also how it is while there is no memory for the history.
+        fn without_a_history(cap: usize) -> Self {
             let mesh: &'static MeshSignals = Box::leak(Box::new(MeshSignals::new()));
             let bridge: &'static UiBridge = Box::leak(Box::new(UiBridge::with_capacity(mesh, cap)));
             let mut rig = Rig::new();
             rig.rtc = embermesh::testkit::ManualRtc(RTC);
             rig.radio.gate = TxGate::Open;
-            let mut t = Self {
+            Self {
                 bridge,
                 ui: bridge.handle(),
                 role: Fake::new(),
                 rig,
                 t: 0,
                 revs: Vec::new(),
-            };
-            t.x();
-            t
+            }
         }
 
         /// One exchange at the current time, recording the revisions after it.
@@ -4735,6 +4740,49 @@ mod tests {
                 t.ui.storage_command(StorageCommand::DeleteOtherIds),
                 Err(StorageError::Unavailable)
             );
+        }
+
+        #[test]
+        fn a_new_identity_without_a_history_gets_nothing_of_the_one_before() {
+            type Opened = fn(&SdShared);
+            let opened: [Opened; 3] = [
+                |s| s.restore_contacts(zeroize::Zeroizing::new(vec![7; 152])),
+                |s| s.contacts_not_restored(),
+                |s| s.contacts_held(),
+            ];
+            for (i, opened) in opened.into_iter().enumerate() {
+                for change in [false, true] {
+                    let mut t = T::without_a_history(HISTORY_CAP);
+                    let s = ready(&t);
+                    opened(&s);
+                    if change {
+                        t.role.identity = 1;
+                        s.start_identity(1, false);
+                        assert!(!s.identity_changed());
+                    }
+                    assert_eq!(s.contacts_whole(), !change && i == 2, "{i}");
+                    // Now there is memory for the history.
+                    t.x();
+                    assert_eq!(t.role.restored.len(), usize::from(!change && i == 0));
+                    assert_eq!(t.role.held, u32::from(!change && i == 1));
+                    assert_eq!(s.contacts_whole(), !change && i != 1, "{i}");
+                    // The new folder's own contacts go on from there.
+                    s.restore_contacts(zeroize::Zeroizing::new(Vec::new()));
+                    t.x();
+                    assert_eq!(t.role.restored.last(), Some(&Vec::new()));
+                    assert!(s.contacts_whole());
+                }
+            }
+        }
+
+        #[test]
+        fn a_hold_of_the_overflow_is_not_for_the_next_identity() {
+            let mut t = T::new();
+            let s = ready(&t);
+            s.contacts_not_restored();
+            t.role.identity = 1;
+            t.x();
+            assert_eq!(t.role.held, 0);
         }
 
         #[test]
