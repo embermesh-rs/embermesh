@@ -239,6 +239,7 @@ fn the_device_page_shows_the_gps_state_and_position() {
         sats: 9,
         position_e6: Some((48_117_300, -11_516_667)),
         alt_m: Some(-3),
+        pos_at_ms: Some(0),
     };
     assert_eq!(
         device_rows(Some(fix)),
@@ -289,6 +290,7 @@ fn the_gps_rows_fit_their_columns() {
         sats: 255,
         position_e6: Some((-89_999_999, -179_999_999)),
         alt_m: Some(-12_345),
+        pos_at_ms: Some(0),
     });
     let rows = device_page(&s);
     let f = crate::text::Face::Body.font();

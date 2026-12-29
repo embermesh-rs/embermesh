@@ -294,6 +294,9 @@ pub struct GpsStatus {
     pub position_e6: Option<(i32, i32)>,
     /// Altitude of the last fix, metres.
     pub alt_m: Option<i32>,
+    /// When `position_e6` was measured, on the wrapping millisecond clock of the UI; `None` where
+    /// it is. An age would change every second, so the status carries the time instead.
+    pub pos_at_ms: Option<u32>,
 }
 
 // The position must not reach logs through `{:?}` (of this, or of a `NodeStatus` or the
@@ -311,6 +314,7 @@ impl core::fmt::Debug for GpsStatus {
                 &format_args!("{}", set(self.position_e6.is_some())),
             )
             .field("alt", &format_args!("{}", set(self.alt_m.is_some())))
+            .field("pos_at", &format_args!("{}", set(self.pos_at_ms.is_some())))
             .finish()
     }
 }
@@ -1052,6 +1056,9 @@ pub enum SettingId {
     Brightness,
     /// Wake the screen when a message arrives (while no phone app is connected).
     WakeOnMessage,
+    // Sound
+    /// How loud apps play sounds: 0 off, 1 low, 2 medium, 3 high.
+    AppVolume,
     // Storage
     /// Keep extra contacts on the card (`set contacts.overflow`).
     ContactOverflow,
@@ -1081,6 +1088,8 @@ pub enum SettingsPage {
     Location,
     /// Display.
     Display,
+    /// Sound.
+    Sound,
     /// Storage.
     Storage,
     /// Danger zone.
@@ -1519,6 +1528,29 @@ const ADVERT_LOC: &[EnumOption] = &[
     },
 ];
 
+const VOLUME: &[EnumOption] = &[
+    EnumOption {
+        value: 0,
+        label: "Off",
+        desc: "Apps make no sound.",
+    },
+    EnumOption {
+        value: 1,
+        label: "Low",
+        desc: "The default.",
+    },
+    EnumOption {
+        value: 2,
+        label: "Medium",
+        desc: "Louder.",
+    },
+    EnumOption {
+        value: 3,
+        label: "High",
+        desc: "The loudest.",
+    },
+];
+
 const AUTO_ADD_BITS: &[(u8, &str)] = &[
     (AUTO_ADD_CHAT, "Chat"),
     (AUTO_ADD_REPEATER, "Repeater"),
@@ -1574,6 +1606,7 @@ impl SettingId {
         SettingId::ScreenTimeout,
         SettingId::Brightness,
         SettingId::WakeOnMessage,
+        SettingId::AppVolume,
         SettingId::ContactOverflow,
         SettingId::Restart,
         SettingId::PowerOff,
@@ -1598,6 +1631,7 @@ impl SettingId {
             | TelemetryLocation | TelemetryEnvironment | Gps | GpsInterval | GpsFirstFix
             | GpsStandby => SettingsPage::Location,
             ScreenTimeout | Brightness | WakeOnMessage => SettingsPage::Display,
+            AppVolume => SettingsPage::Sound,
             ContactOverflow => SettingsPage::Storage,
             Restart | PowerOff | FactoryReset => SettingsPage::Danger,
         }
@@ -1744,6 +1778,7 @@ impl SettingId {
             ),
             ScreenTimeout => (int(5, 300, 5, 30, "s"), false, ConfirmClass::None),
             Brightness => (int(10, 100, 10, 0, "%"), false, ConfirmClass::None),
+            AppVolume => (SettingKind::Enum(VOLUME), false, ConfirmClass::None),
             Restart => (SettingKind::Action, false, ConfirmClass::Restart),
             PowerOff => (SettingKind::Action, false, ConfirmClass::PowerOff),
             FactoryReset => (SettingKind::Action, false, ConfirmClass::Erase),
@@ -2293,13 +2328,26 @@ pub enum Opening {
     Failed(OpenFail),
 }
 
+/// One run of an app. The next run of the same app has another number, so that what was meant for one
+/// never reaches the other.
+#[cfg(feature = "apps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppRun {
+    /// The app.
+    pub id: AppId,
+    /// Of this run only.
+    pub number: u32,
+}
+
 /// A request about apps.
 #[cfg(feature = "apps")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppCmd {
     /// Read the list again.
     Rescan,
-    /// Open an app of the card.
+    /// Open an app of the card. Another one that runs in the background goes on until this one is about to
+    /// start; it is closed and has saved before the data of this one is read. [`AppCmdErr::Busy`] for the
+    /// app that runs itself: that is for [`AppCmd::Show`].
     Open(AppId),
     /// Allow the app of [`Opening::Ask`] and open it. Refused in any other state.
     Allow {
@@ -2309,12 +2357,19 @@ pub enum AppCmd {
     },
     /// Do not open the app, or forget why it did not open.
     Cancel,
-    /// Stop allowing an app. Ends in [`AppResult::Revoked`].
+    /// Stop allowing an app. Ends in [`AppResult::Revoked`]. [`AppCmdErr::Busy`] while it runs in the
+    /// background.
     Revoke(AppId),
-    /// Delete what an app has saved. Ends in [`AppResult::DataDeleted`].
+    /// Delete what an app has saved. Ends in [`AppResult::DataDeleted`]. [`AppCmdErr::Busy`] while it runs
+    /// in the background: it would save it again.
     DeleteData(AppId),
     /// Find out [`AllowedApp::data_bytes`].
     DataSize(AppId),
+    /// Bring the app that runs in the background back to the front. [`AppCmdErr::NotFound`] when this run
+    /// is over.
+    Show(AppRun),
+    /// Close the app that runs in the background. [`AppCmdErr::NotFound`] when this run is over.
+    Close(AppRun),
 }
 
 /// Why a command about apps was refused.
@@ -2353,6 +2408,11 @@ pub enum AppResult {
     /// A backup did not begin: the card failed while it ended an app's save before. No command asks for
     /// this.
     BackupFailed,
+    /// There was no memory for the sample tone of a new [`SettingId::AppVolume`]. The level is set all
+    /// the same.
+    NoSample,
+    /// That tone could not be played for another reason.
+    SampleFailed,
 }
 
 #[cfg(test)]
@@ -2383,13 +2443,23 @@ mod tests {
             sats: 9,
             position_e6: Some((-33_854_667, 151_209_300)),
             alt_m: Some(-1_234),
+            pos_at_ms: Some(987_654),
         };
         let s = format!("{g:?}");
         assert_eq!(
             s,
-            "GpsStatus { found: true, on: true, fix: true, sats: 9, position: <set>, alt: <set> }"
+            "GpsStatus { found: true, on: true, fix: true, sats: 9, position: <set>, alt: <set>, \
+             pos_at: <set> }"
         );
-        for digits in ["33854667", "33", "151209300", "151", "1234"] {
+        for digits in [
+            "33854667",
+            "33",
+            "151209300",
+            "151",
+            "1234",
+            "987654",
+            "987",
+        ] {
             assert!(!s.contains(digits), "{s}");
         }
         // Pretty-printed too.

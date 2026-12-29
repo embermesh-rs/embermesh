@@ -26,8 +26,8 @@ fn the_libraries_are_there_and_nothing_else() {
     assert_eq!(
         log,
         "API _G _VERSION assert assets channels collectgarbage contacts coroutine error getmetatable \
-         gfx input ipairs log math messages next node pairs pcall print rawequal rawget rawlen \
-         rawset require select send setmetatable store string table timer tonumber tostring type ui \
+         gfx input ipairs location log math messages next node pairs pcall print rawequal rawget rawlen \
+         rawset require select send setmetatable sound store string table timer tonumber tostring type ui \
          utf8 warn xpcall\nnil\ttrue\tä\ttrue\n"
     );
     assert_eq!(

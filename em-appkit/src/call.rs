@@ -40,6 +40,13 @@ pub const MESSAGES_ON: u16 = 0x0703;
 /// `send.ask{chat=, text=, done=}`: true. It only asks: the user confirms each message on a page of
 /// the firmware.
 pub const SEND_ASK: u16 = 0x0801;
+/// `location.get()`: a map with `on`, `fix`, `sats` and, with the GPS on and a position, `lat`, `lon`
+/// (millionths of a degree) and `age` (seconds); or [`Status::NotFound`] without a GPS.
+pub const LOCATION_GET: u16 = 0x0901;
+/// `sound.play(notes)`: true. 1..=32 notes of `{Hz, ms}`.
+pub const SOUND_PLAY: u16 = 0x0A01;
+/// `sound.stop()`: true.
+pub const SOUND_STOP: u16 = 0x0A02;
 
 /// The permission an operation needs, [`Perms::NONE`] for none. `None`: there is no such operation,
 /// and the answer is [`Status::Unsupported`]. Ask this before anything of a request is read.
@@ -52,6 +59,8 @@ pub const fn permission(op: u16) -> Option<Perms> {
         CHANNELS_LIST => Perms::CHANNELS,
         MESSAGES_LIST | MESSAGES_SINCE | MESSAGES_ON => Perms::MSG_READ,
         SEND_ASK => Perms::MSG_SEND,
+        LOCATION_GET => Perms::LOCATION,
+        SOUND_PLAY | SOUND_STOP => Perms::SOUND,
         _ => return None,
     })
 }
@@ -135,6 +144,9 @@ mod tests {
             (0x0702, Perms::MSG_READ),
             (0x0703, Perms::MSG_READ),
             (0x0801, Perms::MSG_SEND),
+            (0x0901, Perms::LOCATION),
+            (0x0A01, Perms::SOUND),
+            (0x0A02, Perms::SOUND),
         ];
         for op in 0..=u16::MAX {
             let want = table.iter().find(|t| t.0 == op).map(|t| t.1);

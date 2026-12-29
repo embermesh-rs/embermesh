@@ -17,6 +17,16 @@
 //! then its [`Running`]: until the app has ended and its last changes are on the card. Every answer of
 //! the storage task goes to the running app first, and to the shelf if it is not its own.
 //!
+//! An app that the user has left stays there, and [`CardApps`] keeps in a [`Slot`] what the UI asks for it.
+//! The screen's part ([`super::app_screen`]) looks at that in every turn. The next app is checked and allowed
+//! meanwhile, and waits with its data until that one has ended ([`CardApps::wants_room`]).
+//!
+//! # A restart
+//!
+//! Before the node restarts or switches off, whoever wanted that, [`halt`] has the UI task close the app, in
+//! front or in the background: it does nothing more, and what it has changed is saved as at any end. The
+//! storage task waits for that ([`is_saved`]) as long as the halt gives it.
+//!
 //! # A factory reset
 //!
 //! [`forget`] is called on the mesh loop's task, which also writes the files: no write is on its way
@@ -34,11 +44,11 @@ use em_app::MESH;
 use em_app::mesh_task::PLATFORM_FILE_MAX;
 use em_app::ui_bridge::UI_BRIDGE;
 use em_appkit::approval::{Approvals, Check, RECORD, SLOTS, Written};
-use em_appkit::cfg::Perms;
+use em_appkit::cfg::{AppId, Perms};
 use em_appkit::shelf::OpenFail;
 use em_ui::model::{
-    AllowedApp, AppCmd, AppCmdErr, AppResult, CardApp, CardState, Opening, StorageState,
-    UiNode as _,
+    AllowedApp, AppCmd, AppCmdErr, AppResult, AppRun, CardApp, CardState, Opening, SetError,
+    SetOutcome, SettingState, SettingValue, StorageState, UiNode as _,
 };
 use em_ui::update_node::AppPort;
 use embassy_sync::blocking_mutex::Mutex;
@@ -52,18 +62,26 @@ use log::{info, warn};
 
 use super::app_card;
 use super::app_times::{self, What};
-use super::apps;
+use super::sound::{self, NotPlayed};
+use super::{app_volume, apps};
+use crate::pure::app_back::Slot;
 use crate::pure::app_gate::State;
 use crate::pure::app_jobs::{CardErr, Done, Request, Store};
 use crate::pure::app_run::{Card, Running};
 use crate::pure::app_shelf::{AppShelf, CardView, Platform, StartApp};
 
 /// The permissions this firmware can serve. An app that asks for another one needs a newer firmware.
-pub const SERVED: Perms = Perms::FULLSCREEN
+pub const SERVED: Perms = BUILT_IN.with(Perms::LOCATION).with(Perms::BACKGROUND);
+
+/// What the apps built into the bench image get when opened with `lua open`: [`SERVED`] without the
+/// position, because that image logs what they print, and without the background, because they have no row
+/// in the list of apps from which they could be brought back.
+pub const BUILT_IN: Perms = Perms::FULLSCREEN
     .with(Perms::CONTACTS)
     .with(Perms::CHANNELS)
     .with(Perms::MSG_READ)
-    .with(Perms::MSG_SEND);
+    .with(Perms::MSG_SEND)
+    .with(Perms::SOUND);
 
 /// The files of the approvals, by slot.
 const FILES: [&str; SLOTS] = [
@@ -163,7 +181,12 @@ pub async fn load<S: Storage>(s: &mut S) {
     shared(|s| s.approvals = Some(a));
 }
 
-async fn read<S: Storage>(s: &mut S, path: &str, buf: &mut [u8]) -> Result<usize, StoreError> {
+/// Reads as much of a small file as `buf` has room for.
+pub(super) async fn read<S: Storage>(
+    s: &mut S,
+    path: &str,
+    buf: &mut [u8],
+) -> Result<usize, StoreError> {
     let mut got = 0;
     while got < buf.len() {
         match s.read(path, got as u32, &mut buf[got..]).await? {
@@ -212,6 +235,34 @@ pub fn forget() {
     nudge();
 }
 
+// --- a restart --------------------------------------------------------------------------------------------
+
+/// An app runs, or what it has changed last is not on the card yet.
+static UNSAVED: AtomicBool = AtomicBool::new(false);
+
+/// The node is about to restart or to switch off. Never cleared: there is no way back from that.
+static HALTING: AtomicBool = AtomicBool::new(false);
+
+/// The node is about to restart or to switch off: the app that runs does nothing more, and the UI task closes
+/// it and has its last changes saved. No app opens any more. Call it on the mesh loop's task.
+pub fn halt() {
+    // First: an app that opens gets a new stop flag, and would not hear of the stop.
+    HALTING.store(true, Ordering::Release);
+    app_card::halt();
+    apps::stop();
+    nudge();
+}
+
+/// Whether [`halt`] was called: no app may start.
+pub(super) fn is_halting() -> bool {
+    HALTING.load(Ordering::Acquire)
+}
+
+/// Whether no app runs any more, and what the last one has changed is on the card or cannot get there.
+pub(super) fn is_saved() -> bool {
+    !UNSAVED.load(Ordering::Acquire)
+}
+
 // --- the UI ----------------------------------------------------------------------------------------------
 
 /// The storage task.
@@ -247,6 +298,7 @@ impl Card for Tasks {
 struct Tdeck<'a> {
     run: &'a mut Option<Running>,
     start: &'a mut Option<StartApp>,
+    back: &'a mut Slot,
 }
 
 impl Platform for Tdeck<'_> {
@@ -299,6 +351,22 @@ impl Platform for Tdeck<'_> {
         self.run.is_some() || self.start.is_some()
     }
 
+    fn kept(&self) -> Option<AppRun> {
+        self.back.run()
+    }
+
+    fn show(&mut self, run: AppRun) -> Result<(), AppCmdErr> {
+        self.back.show(run)?;
+        apps::nudge();
+        Ok(())
+    }
+
+    fn close(&mut self, run: AppRun) -> Result<(), AppCmdErr> {
+        self.back.close(run)?;
+        apps::nudge();
+        Ok(())
+    }
+
     fn wifi_on(&self) -> bool {
         apps::state() == State::Wifi
     }
@@ -335,6 +403,8 @@ pub struct CardApps {
     start: Option<StartApp>,
     /// The app that runs, or still saves what it has changed.
     run: Option<Running>,
+    /// That app, while it is in the background.
+    back: Slot,
     /// An app has ended, and its last changes are not on the card: the UI has to say so.
     changes_lost: bool,
     /// [`Shared::resets`] as of the last look.
@@ -351,6 +421,7 @@ impl Default for CardApps {
             shelf: AppShelf::new(SERVED),
             start: None,
             run: None,
+            back: Slot::default(),
             changes_lost: false,
             resets: 0,
             hashing: None,
@@ -373,6 +444,7 @@ impl CardApps {
             if let Some(run) = self.run.take() {
                 run.finish(&mut Tasks);
             }
+            UNSAVED.store(false, Ordering::Release);
         }
         self.poll_shelf();
         let Some(run) = self.run.as_mut() else {
@@ -383,6 +455,7 @@ impl CardApps {
         if let Some(run) = self.run.take_if(|r| r.is_over()) {
             self.changes_lost |= run.changes_lost();
             run.finish(&mut Tasks);
+            UNSAVED.store(false, Ordering::Release);
             info!("apps: the app is done with the card");
             // Another one may wait for that.
             self.poll_shelf();
@@ -404,9 +477,13 @@ impl CardApps {
         f: impl FnOnce(&mut AppShelf, &mut Approvals, &mut Tdeck<'_>) -> T,
     ) -> Option<T> {
         let Self {
-            shelf, start, run, ..
+            shelf,
+            start,
+            run,
+            back,
+            ..
         } = self;
-        with_approvals(|a| f(shelf, a, &mut Tdeck { run, start }))
+        with_approvals(|a| f(shelf, a, &mut Tdeck { run, start, back }))
     }
 
     /// When to call [`CardApps::poll`] at the latest, ms.
@@ -421,6 +498,11 @@ impl CardApps {
     /// [`CardApps::not_begun`].
     pub(super) fn take_start(&mut self) -> Option<StartApp> {
         let app = self.start.take()?;
+        if is_halting() {
+            info!("apps: no app opens any more before the restart");
+            self.not_begun();
+            return None;
+        }
         let allowed = with_approvals(|a| a.check(&app.package) == Check::Allowed(app.perms));
         if allowed != Some(true) {
             info!("apps: the app that was to open is not allowed any more");
@@ -433,6 +515,7 @@ impl CardApps {
     /// The app runs.
     pub(super) fn began(&mut self, run: Running) {
         self.run = Some(run);
+        UNSAVED.store(true, Ordering::Release);
     }
 
     /// The app that was to start does not run.
@@ -444,6 +527,23 @@ impl CardApps {
     /// The app that runs. `None` after a factory reset.
     pub(super) fn running(&mut self) -> Option<&mut Running> {
         self.run.as_mut()
+    }
+
+    /// The app in the background, for what the UI asks of it. The one who ends the app or brings it back clears
+    /// this.
+    pub(super) fn back(&mut self) -> &mut Slot {
+        &mut self.back
+    }
+
+    /// Whether the app in the background is to close, because another one is about to start.
+    pub(super) fn wants_room(&mut self) -> bool {
+        self.with_shelf(|shelf, _, p| shelf.wants_room(p))
+            .unwrap_or(false)
+    }
+
+    /// Whether the owner still allows the app `id` to run in the background.
+    pub(super) fn may_stay(id: AppId) -> bool {
+        with_approvals(|a| AppShelf::may_stay(id, a)).unwrap_or(true)
     }
 
     /// The app has ended: its last changes are saved, with [`CardApps::poll`].
@@ -497,6 +597,28 @@ impl AppPort for CardApps {
         if core::mem::take(&mut self.changes_lost) {
             return Some(AppResult::ChangesLost);
         }
+        if let Some(why) = sound::take_no_sample() {
+            return Some(match why {
+                NotPlayed::NoMemory => AppResult::NoSample,
+                NotPlayed::Hardware => AppResult::SampleFailed,
+            });
+        }
         self.shelf.take_result()
+    }
+
+    fn volume(&self) -> Option<SettingState> {
+        app_volume::setting()
+    }
+
+    fn set_volume(&mut self, value: &SettingValue) -> Result<(), SetError> {
+        app_volume::set(value)
+    }
+
+    fn take_volume_result(&mut self) -> Option<Result<SetOutcome, SetError>> {
+        app_volume::take_result()
+    }
+
+    fn volume_rev(&self) -> u32 {
+        app_volume::rev()
     }
 }

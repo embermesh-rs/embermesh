@@ -3,6 +3,9 @@
 //! An app runs only while the main thread is idle, and that thread can be busy for seconds (the
 //! microSD card). So the firmware adds up the main thread's time in a [`Meter`], notes it when a
 //! function of the app starts ([`Turn`]), and counts only the rest for the app.
+//!
+//! In the background the firmware makes an app wait before each call ([`Turn::rest`]). That is not the
+//! app's own time either. By the clock it counts, so that a function which calls without end still ends.
 
 /// The longest a function of the app may run without coming back, in its own time, ms.
 pub const OWN_MS: u64 = 5_000;
@@ -59,6 +62,20 @@ impl Meter {
 pub struct Turn {
     began: u64,
     busy: u64,
+    /// The time the firmware has made it rest.
+    rested: u64,
+    /// It rests.
+    rests: Option<Rest>,
+    /// What it has rested by the clock.
+    slept: u64,
+}
+
+/// A rest that is not over.
+#[derive(Clone, Copy, Debug)]
+struct Rest {
+    /// The time of its own before, with what it had rested.
+    own: u64,
+    since: u64,
 }
 
 impl Turn {
@@ -67,14 +84,45 @@ impl Turn {
         Self {
             began: now,
             busy: meter.busy(now),
+            rested: 0,
+            rests: None,
+            slept: 0,
         }
+    }
+
+    /// Its time without the main thread's.
+    fn own(&self, meter: &Meter, now: u64) -> u64 {
+        let clock = now.saturating_sub(self.began);
+        let taken = meter.busy(now).saturating_sub(self.busy);
+        clock.saturating_sub(taken)
+    }
+
+    /// The firmware makes it rest from now on. Within a rest this changes nothing.
+    pub fn rest(&mut self, meter: &Meter, now: u64) {
+        let own = self.own(meter, now);
+        self.rests.get_or_insert(Rest { own, since: now });
+    }
+
+    /// It goes on after a rest.
+    pub fn go_on(&mut self, meter: &Meter, now: u64) {
+        if let Some(rest) = self.rests.take() {
+            let rested = self.own(meter, now).saturating_sub(rest.own);
+            self.rested = self.rested.saturating_add(rested);
+            let slept = now.saturating_sub(rest.since);
+            self.slept = self.slept.saturating_add(slept);
+        }
+    }
+
+    /// How long it has rested by the clock, in the rests that are over, ms.
+    pub fn rested_ms(&self) -> u64 {
+        self.slept / 1000
     }
 
     /// Whether it has run for too long.
     pub fn overdue(&self, meter: &Meter, now: u64) -> bool {
         let clock = now.saturating_sub(self.began);
-        let taken = meter.busy(now).saturating_sub(self.busy);
-        clock.saturating_sub(taken) > OWN_MS * 1000 || clock > CLOCK_MS * 1000
+        let own = self.rests.map_or_else(|| self.own(meter, now), |r| r.own);
+        own.saturating_sub(self.rested) > OWN_MS * 1000 || clock > CLOCK_MS * 1000
     }
 }
 
@@ -139,6 +187,45 @@ mod tests {
             assert!(!t.overdue(&m, now), "{ms}");
         }
         assert!(t.overdue(&m, 10_002 * 1000));
+    }
+
+    #[test]
+    fn a_rest_is_not_the_apps_time() {
+        let mut m = Meter::new();
+        let mut t = Turn::start(&m, 0);
+        // Four seconds of its own, a rest of twenty, in which the main thread works for three.
+        t.rest(&m, 4 * S);
+        t.rest(&m, 6 * S);
+        m.begin(7 * S);
+        assert!(!t.overdue(&m, 9 * S));
+        m.end(10 * S);
+        assert!(!t.overdue(&m, 24 * S));
+        assert_eq!(t.rested_ms(), 0, "it is not over");
+        t.go_on(&m, 24 * S);
+        t.go_on(&m, 24 * S);
+        assert_eq!(t.rested_ms(), 20_000, "by the clock");
+        // One second is left.
+        assert!(!t.overdue(&m, 25 * S));
+        assert!(t.overdue(&m, 25 * S + 1));
+    }
+
+    #[test]
+    fn a_function_that_calls_without_end_ends_by_the_clock_or_by_its_own_time() {
+        let m = Meter::new();
+        // Each call: a rest of a tenth of a second, and then so much work.
+        let ends = |work: u64| {
+            let (mut t, mut now) = (Turn::start(&m, 0), 0);
+            while !t.overdue(&m, now) {
+                t.rest(&m, now);
+                now += 100_000;
+                t.go_on(&m, now);
+                now += work;
+            }
+            now
+        };
+        assert!((60 * S..61 * S).contains(&ends(1_000)));
+        // Fifty times a tenth of its own.
+        assert!((10 * S..11 * S).contains(&ends(100_000)));
     }
 
     #[test]

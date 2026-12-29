@@ -1360,7 +1360,36 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 903;
 /// Raised from 2,527 to 2,534 KiB for the radio health check: `lilygo_tdeck_companion` 2,591,840
 /// bytes keyed against 2,583,968 in CI before it (+7,872), and up to 2,593,504 with the other fixes
 /// of the 1.19.0.1 review.
-const ESP_TDECK_TARGET: u32 = 2534;
+/// Raised from 2,534 to 2,536 KiB for the Lua apps' api 2 (the permissions `background`, `sound` and
+/// `location`: their texts on the approval and details pages, three more calls, and `location.get`
+/// with the position's time in the UI status): `lilygo_tdeck_companion` 2,595,264 bytes unkeyed
+/// against 2,593,168 before (+2,096), built at the same path; 2,595,920 with the CI key (2,535
+/// KiB). The rest of the last KiB is for the spread between checkout paths.
+/// Raised from 2,536 to 2,551 KiB for the sounds of the Lua apps: the tone driver over I2S and DMA
+/// (`lilygo_tdeck_companion` 2,606,320 bytes keyed with it, against 2,595,920 before, +10,400), and
+/// `sound.play`, `sound.stop`, the volume with its file and the Settings page "Sound" (2,610,672 bytes
+/// keyed, +4,352; 2,610,048 unkeyed). The last KiB is for the spread between checkout paths.
+/// Raised from 2,551 to 2,552 KiB for the keys that close an app, Shift+$ and Alt+Backspace (the look at
+/// the keyboard's keys after a Backspace, and the texts that name them): `lilygo_tdeck_companion`
+/// 2,612,704 bytes keyed against 2,611,120 before (+1,584), built at the same path. The rest of the last
+/// KiB is for the spread between checkout paths.
+/// Raised from 2,552 to 2,562 KiB for the UI around an app that goes on in the background (the page about
+/// the held trackball, the row, the mark and the texts about it, the rules for saving and for a second
+/// app): `lilygo_tdeck_companion` 2,622,512 bytes keyed against 2,612,704 before (+9,808), built at the same
+/// path. The rest of the last KiB is for the spread between checkout paths.
+/// Raised from 2,562 to 2,570 KiB for apps that go on in the background (the second place of the running app
+/// in the UI task, the app thread's pace there, the trackball's long press, and saving an app's data before a
+/// restart): `lilygo_tdeck_companion` 2,630,352 bytes keyed against 2,622,512 before (+7,840), built at the
+/// same path. The last KiB is for the spread between checkout paths.
+/// Raised from 2,570 to 2,572 KiB for the end of an app in a restart (its data is loaded again if its last
+/// save needs that, and no other app opens then), the reason that is given for an end, and the rests of an app
+/// in the background, which do not count as its work: `lilygo_tdeck_companion` 2,632,736 bytes keyed against
+/// 2,630,928 before (+1,808), built at the same path; 2,632,128 unkeyed. The rest of the last KiB is for the
+/// spread between checkout paths.
+/// Still 2,572 KiB with the second strip buffer of the display (the next strip is prepared while one is
+/// sent): `lilygo_tdeck_companion` 2,633,168 bytes keyed against 2,632,736 before (+432), built at the same
+/// path; 2,632,560 unkeyed.
+const ESP_TDECK_TARGET: u32 = 2572;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration

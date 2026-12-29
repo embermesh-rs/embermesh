@@ -113,6 +113,8 @@ pub enum Turned {
     NotOpened,
     /// An app had the screen and is gone.
     Closed,
+    /// The user has left the app, which goes on without the screen.
+    Left,
 }
 
 impl Turned {
@@ -124,7 +126,7 @@ impl Turned {
     /// What is queued once the UI is painted was meant for the app. Never so if the UI had the
     /// screen all the time: then it is the UI's, a digit of a PIN or the lift of a finger.
     pub fn discard(self) -> bool {
-        self == Self::Closed
+        matches!(self, Self::Closed | Self::Left)
     }
 }
 
@@ -374,8 +376,8 @@ impl View {
         self.idle() && !self.stray(true, now_ms)
     }
 
-    /// The user sees the firmware's page, whatever is on it.
-    fn firmware(&self) -> bool {
+    /// The user sees the firmware's page as it is now, whatever is on it.
+    pub fn firmware(&self) -> bool {
         self.shown == Shown::Page && !self.page.pending() && self.lit
     }
 
@@ -598,6 +600,7 @@ mod tests {
         assert!(!Turned::Nothing.repaint() && !Turned::Nothing.discard());
         assert!(Turned::NotOpened.repaint() && !Turned::NotOpened.discard());
         assert!(Turned::Closed.repaint() && Turned::Closed.discard());
+        assert!(Turned::Left.repaint() && Turned::Left.discard());
     }
 
     /// Does all the steps that are due, each with success, and returns them.

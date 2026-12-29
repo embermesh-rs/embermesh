@@ -25,7 +25,10 @@ T-Deck and for a first app, see the [user guide](../guides/lua-apps.md).
 | `fw-esp/src/tdeck/app_screen.rs` | Pictures, pages, calls and input while an app has the screen |
 | `fw-esp/src/tdeck/app_shelf.rs` | The list of apps, the approvals in the flash, and the way from "open" to a start |
 | `fw-esp/src/tdeck/app_card.rs` | What apps need from the card, one step at a time between the message history's own work |
-| `fw-esp/src/pure/app_*.rs` | The decisions of the four files above, without hardware, tested on a PC |
+| `fw-esp/src/tdeck/input.rs`, `fw-esp/src/pure/close_keys.rs` | The keyboard, and the two keys that close an app |
+| `fw-esp/src/tdeck/sound.rs` | The loudspeaker: plays one sequence of notes at a time |
+| `fw-esp/src/tdeck/app_volume.rs` | The volume the user has set, and its file in the flash |
+| `fw-esp/src/pure/app_*.rs` | The decisions of the six files above, without hardware, tested on a PC |
 
 The firmware features are `lua-apps` (in the companion image) and `lua-bench` (that, and a console with
 test apps). A build with `lua-bench` is a bench image: it cannot be signed for a release. The update bench
@@ -83,7 +86,7 @@ answers them with the same code.
 
 | Function | What it does |
 |---|---|
-| `API` | A number, 1 now. It grows by one with every function or permission that is added |
+| `API` | A number, 2 now. It grows by one with every function or permission that is added |
 | `ui.page{items=, back=}` | Shows a page of items made by the four functions below. `back` is called when the user goes back |
 | `ui.label{text=, style=}` | A text; `style` is `"normal"`, `"small"` or `"bold"` |
 | `ui.field{id=, text=, max=, on_enter=}` | A line to type in |
@@ -102,6 +105,9 @@ answers them with the same code.
 | `messages.since([id])` | New messages, the `id` for the next call, and whether some are lost |
 | `messages.on(fn)` | Calls `fn()` when there are new messages; `messages.on(nil)` ends that |
 | `send.ask{chat=, text=, done=}` | Asks the user to send a message. `done` gets `"sent"`, `"failed"`, `"cancelled"` or `"timeout"` |
+| `location.get()` | Where the device is, from its GPS: a table with `on`, `fix`, `sats`, `lat`, `lon`, `age` (below) |
+| `sound.play(notes)` | Plays a list of notes `{hz, ms}` in place of what plays (below) |
+| `sound.stop()` | Ends what plays |
 
 - Without permission, or with a wrong argument, a call is an error. If it did not work for another
   reason it returns nil and a word: `"not found"`, `"too big"`, `"full"`, `"busy"`, `"no card"`,
@@ -109,6 +115,7 @@ answers them with the same code.
 - Arguments are nil, booleans, whole numbers, strings, and tables of these, up to 8 KiB together:
   more is `nil, "too big"`. A table is a list without holes or has only strings as keys, and a
   metatable has no effect on it.
+- `node.info()` never has the position; `location.get()` does, and only with the permission `location`.
 - `node.info()` has `name`, `battery` (percent; nil on USB), `battery_mv`, `charging`, `time` (Unix time),
   `uptime` (seconds) and `radio`, a table with `state` (`"starting"`, `"ok"`, `"tx off"`, `"fault"`),
   `freq_khz`, `bw_hz`, `sf`, `cr` and `tx_dbm`. What is not known is nil.
@@ -177,6 +184,77 @@ anything**, only ask the user to.
 - `contacts.list`, `channels.list`, `messages.list`, `messages.since` and `send.ask` wait when an app calls
   them all the time: together 20 times in a second, and 4 times at once.
 
+### Where the device is
+
+`location.get()` needs the permission `location` and has no arguments. It reads the GPS receiver's
+state that the UI already has. The node rebuilds that about once a second, and at once when the GPS is
+switched on or off or its module is found or lost, so a switch-off reaches an app within the next
+exchange of the node with the UI, normally well under a second. `location.get` switches nothing on. An
+app cannot turn the GPS on or off.
+
+```lua
+local p, why = location.get()
+-- p = { on = true, fix = true, sats = 9, lat = 48117300, lon = 11516667, age = 12 }
+```
+
+| Field | Meaning |
+|---|---|
+| `on` | The receiver is switched on: by the switch in Settings or the console's `gps on`, or for one window by `gps once` |
+| `fix` | Its last solution is a satellite fix. False when it is off |
+| `sats` | Satellites used in the last solution. 0 when it is off |
+| `lat`, `lon` | The position in millionths of a degree, exact: latitude north and longitude east are positive |
+| `age` | Whole seconds since that position was measured |
+
+- `lat`, `lon` and `age` are all there or all nil. They are nil **while the GPS is off**, although the
+  receiver keeps its last position: whoever switches the GPS off does not expect an app to read the last
+  place. They are nil too before the first position since the device started.
+- With the GPS on and no fix at the moment (`fix` false) the last position is given, with its growing
+  `age`, until a new fix replaces it.
+- A device without a GPS (or an image of another board) returns `nil, "not found"`. An app that was
+  not allowed `location` gets an error, as for any other call.
+- `age` is counted on a clock of 32 bits in milliseconds, which wraps after 49.7 days. A position
+  older than that reads as a younger one. The age is 0 where the position is newer than the clock the
+  app was served with, by at most a minute; any other difference counts as an age, up to 49.7 days
+  less that minute.
+- The position is exact, and it is the device's, which is usually its user's. Any app with `location`
+  can keep a track of it with `store`, which is written to the card; the approval page has the line
+  "See exactly where you are, or were last." and no line in colour for that. An app that may also
+  `messages.send` can offer a message that contains it, which the page says in colour ("A message it
+  offers can contain where you are."), and one with `background` as well gets "It can record where you
+  go while it runs." `node.info()` never has the position.
+
+### Sounds
+
+`sound.play` and `sound.stop` need the permission `sound`. A sequence is a list of notes, each a list of
+a pitch in Hz and a length in milliseconds. The pitch 0 is a pause.
+
+```lua
+sound.play({ { 660, 120 }, { 0, 40 }, { 880, 200 } })
+```
+
+| Limit | Value |
+|---|---|
+| Notes in a sequence | 1 to 32 |
+| Pitch | 100 to 4,000 Hz, or 0 for a pause. Whole numbers |
+| Length of a note | 10 to 2,000 ms |
+| Length of a sequence | 10,000 ms |
+
+- Anything else is an error ("bad argument"), and what plays goes on. A table too large for any call is
+  `nil, "too big"`.
+- Both return true at once. `sound.play` does not wait for the end, and nothing says when that is: use a
+  timer. A new sequence takes the place of the one that plays; they are not queued.
+- **Sound must never be the only signal.** The user may have set the volume to Off or to a level that is
+  not heard, and may not hear at all. The device plays nothing either when it has no memory for it at that
+  moment. An app is told none of this: `sound.play` returns true all the same. Show on the screen
+  whatever a sound says.
+- `sound.play` waits when an app calls it all the time: it may be called 10 times in a second, and 3 times
+  at once. A call that is refused counts too. The wait counts as the app's own time. Put a melody in one
+  sequence instead. `sound.stop` never waits.
+- The sound ends with the app, however the app ends. So an app that plays a last note has to wait for it,
+  with a timer, before it calls `ui.close()` or comes to its end.
+- A dark screen does not end it, nor does the page that asks about a message.
+- The user sets the volume in Settings, Sound. An app cannot read or change it.
+
 ### Asking to send a message
 
 `send.ask{chat=, text=, done=}` needs the permission `messages.send`. It returns true when the user is
@@ -223,6 +301,14 @@ The dispatcher, `AppApi`, has no thread and no hardware. The table at the start 
 | The node has changed | `AppApi::news` | True: the event `News` |
 | The app has ended, however that was | `AppApi::end`, `Ui::prompt_drop` | |
 
+For sound it calls `AppApi::take_sound` after each answer, asks once more whether the app has to be closed,
+and gives the command to the driver; a `Play` of an app that has to be closed is dropped. At the end of an
+app it sets the app's stop flag first, then drops what is left to play, then silences the driver, and
+then deletes the app. Closing goes on also when the driver does not say that it is silent. A loudspeaker
+that has failed once stays off until the next restart; "App volume" in Settings is grey then.
+
+More on messages:
+
 - To hold the app back: no event and no timer that is due gets to it. A finger that is down is lifted for
   it (`AppUi::let_go`, and an `Up` in its queue). Calls are still served, and `gfx.present` is answered as
   on a dark screen, with 0 pixels after 20 ms.
@@ -232,11 +318,90 @@ The dispatcher, `AppApi`, has no thread and no hardware. The table at the start 
 - The permissions are those of the user's approval. `AppApi` checks them before it looks at the request
   or at the node.
 
+### An app in the background
+
+An app with `background` goes on after the user left it, one app at a time, until it is closed, it ends,
+or the device needs its memory. The same thread goes on with the same memory; it loses the screen, the
+input, the loudspeaker and most of its time.
+
+| What | In the background |
+|---|---|
+| `gfx.present` | Shows nothing and returns 0. When the user is back the picture is sent again |
+| `ui.page`, `ui.dialog`, `ui.value` | Work, and are on the screen when the user is back |
+| `send.ask`, `sound.play` | `nil, "busy"`. Leaving ends what plays |
+| `store`, `node`, `contacts`, `channels`, `messages`, `location` | Work, `messages.on` too |
+| `assets.read` | Works, and counts 10 times as much against its rate: 4 KiB every 0.28 seconds. That wait is a rest, as the one before each call |
+| Timers and functions | One begins at most every second, after a rest of 9 times what the last one worked. The limit of 5 seconds stays |
+| Each call and each picture | Takes 100 ms. That does not count towards the 5 seconds, but towards the 60 seconds in all: a function with some 600 calls ends the app |
+| Input | None, and nothing the user did right before leaving |
+| Saving `store` | At most every 5 minutes; also when the user leaves, comes back, at the end and before a restart. A power cut can lose the last 5 minutes |
+
+So the app has at most a tenth of the time, and at most 10 calls and pictures a second. The rests that the
+device puts before its calls are not part of what a function worked; what the device then does for the call
+is. Functions of an app that always has something to do begin:
+
+| One function | The next begins after |
+|---|---|
+| Works 20 ms, 1 call | 1 second |
+| Works 20 ms, 10 calls | 1.2 seconds |
+| Works 20 ms, 100 calls | 10.2 seconds |
+| Works 500 ms, no call | 5 seconds |
+
+The user leaves an app
+
+- with a press of the trackball that lasts 0.8 to 2 seconds;
+- with Bksp on a page without `back`, or when the app shows nothing, where it closes another app;
+- with the box "Leave" at the top of a page.
+
+For every app a page of the device comes up once the trackball is held for 0.8 seconds: "Let go to leave",
+or "Keep holding to close" for an app that would not go on. It also comes over the notice before a
+full-screen app, which goes on after it. Letting go returns to such an app. Letting go leaves an app only
+while the page that says so is up, and not when the screen has gone dark under the press. In an app that can
+be left, a click counts when the trackball is let go, and not after 0.8 seconds. So it does in every app on
+the page about a message, and only when that page was up during the whole press: there no page about the
+trackball comes and the app cannot be left. Holding for 2 seconds closes the app there too, and sends
+nothing.
+
+Shift+$ and Alt+Backspace close an app and never leave it. They act only while an app has the screen: in the
+background these keys belong to the UI, and a Backspace in a text field is never looked at. There the
+trackball, held for 2 seconds on any screen, closes the app, and so do the box "Close" and X on its row.
+
+While an app is in the background the status bar has the mark `APP`; a tap on it brings the app back. The
+app is the first row of the Apps list. Its approval and its data cannot be changed until it is closed.
+Opening it brings it back, whatever the card has by now. Opening another app asks first; the first app is
+closed, and has saved, right before the other one starts. It also ends when the WiFi is turned on, or when
+the device needs a decision about an update, or when a phone is being paired. A line at the top says so, on a dark screen as soon as it is
+lit, and the row of the app keeps the reason until it is opened again.
+
+For the firmware, in this order:
+
+| When | Do |
+|---|---|
+| The trackball goes down, is still down, is let go | `Press::begin`, `held` (by `next_ms`), `release` in `em-ui/src/app/back_rules.rs`, each with `Ui::app_sight` |
+| They say `Held::Notice` | `Ui::app_held`; `Ui::app_hold_over` when the trackball is let go, and then the event `Redraw` |
+| The user leaves: `Held::Leave`, or `Outcome::Leave` of `AppUi` | `Ui::app_leave`, which does all of it in the one right order, with what the device adds (`LeftApp`) |
+| `AppCmd::Show` | Refused for an app that is to end. `AppUi::returned`, `Ui::app_returned`; once that page is on the panel `AppApi::set_background(false)`, and the event `Redraw` |
+| The app ends, wherever it is | `AppApi::end`, save, `Ui::app_ended` with its run; only then may another app load its data |
+| A restart comes | `AppApi::save_now` and wait for `AppApi::is_saved` for as long as that is possible, or end the app and wait until it is over. The T-Deck does the second, for an app in front too |
+
+`Show` and `Close` name one run of an app (`AppRun`). What was meant for another run is refused.
+
+On the T-Deck the UI task does all of that (`fw-esp/src/tdeck/app_screen.rs`): `turn` for an app that has the
+screen, `look_after` for one in the background, which it calls in every turn of its loop and at least once a
+second, also with a dark screen. The tasks that watch the trackball and the keyboard only say what has
+happened, and go by what the UI task has last said is before the user (`apps::see`). The app's own thread
+keeps the times in the table above, in sleeps of at most 100 ms, so the UI task has at most ten calls a
+second to answer. The rules without hardware are in `fw-esp/src/pure/app_back.rs`.
+
+Before any restart or power-off that the node does in an orderly way (from the UI, the CLI, a phone or an
+update, or because the battery is low) the app is closed and its data saved. That shares the 4 seconds that
+the card has then with the message history and the contacts, which come first. No app opens any more from then on, and nothing starts the app again.
+
 ## Limits
 
 | Limit | Value |
 |---|---|
-| Apps at a time | One, and none in the background. A request while one runs is dropped |
+| Apps at a time | One, in front or in the background |
 | Memory | One block of PSRAM per app for its sources and data: 256 KiB, or what the app asks for up to 1 MiB. The sources must leave 48 KiB. The picture is extra |
 | Time | `main.lua` or a handler must come back within 5 seconds. Time the firmware's main thread takes does not count, up to 60 seconds in all |
 | C stack | 24 KiB of internal memory, taken when the app opens and given back when it ends. If there is no such piece the app does not open, and a page says so. Nesting too deep is the error "C stack overflow" |
@@ -260,7 +425,11 @@ error instead.
 | Dialog text | 200 characters |
 | Dialog buttons | 1 to 3, each 1 to 16 characters |
 
-Holding the trackball for 2 seconds closes any app, whatever it does. Bksp also closes one that shows
+Holding the trackball for 2 seconds closes any app, whatever it does. So do Shift+$, and Alt+Backspace on
+newer keyboards (firmware of June 2025 or later). The firmware takes these keys before the app: Shift+$, the
+byte 4, never comes as an event, and Alt+Backspace comes as nothing. An older keyboard sends a plain
+Backspace for Alt+Backspace, and the app gets that. An app with `background` can also be left
+([above](#an-app-in-the-background)). Bksp closes one without it that shows
 nothing and may not use the whole screen, such as one that only waits for messages. For 0.7 seconds after
 the page that asks about a message, Bksp does nothing in any app: a second press there is not meant for
 the app. The device also closes one when
@@ -332,12 +501,23 @@ The rest is what happens, one step each, 100 ms apart:
 | `"tap X Y"` | Touches the screen |
 | `cancel`, `send` | Answers the page that asks whether to send a message, as soon as that takes it |
 | `"message CHAT TEXT"` | A message comes in. The chats are those of a made-up node: `#0` to `#3`, and `@025806112209` is one of its contacts |
+| `"gps off"`, `"gps nofix"`, `"gps cold"`, `"gps LAT LON"` | The made-up GPS is switched off; is on and searching, keeping its last position; is on and never had a position; or has a fix at that place in degrees, as `"gps 48.1173 11.5167"`. It starts with a fix at a sample place, 12 seconds old whenever the app asks |
 | `"wait MS"` | Lets time pass. A dialog ignores the first 400 ms, and after a minute the screen is dark |
 | `"shot NAME"` | Writes `NAME.png` and, three times as large, `NAME@3x.png` |
 | `"card out"`, `"card in"` | Takes the card out, puts it back |
-| `hold` | Closes the app, as holding the trackball does. So does the end of the steps |
+| `hold` | Holds the trackball for 2 seconds, which closes the app. So does the end of the steps |
+| `shift+$`, `alt+bksp` | One of the two keys that close the app that has the screen |
+| `"press MS"`, or `press` and later `release` | Holds the trackball for so long, from 200 ms |
+| `leave`, `return` | Leaves an app that may run in the background, as `"press 1000"`; taps on the mark `APP`, 1.5 seconds later |
+| `"wifi on"` | Switches the WiFi on, which ends the app |
 
-The last picture, or the page about an error, is `end.png`. The app's output and its end are printed.
+An app in the background goes on while the steps act on the UI. Further apps are put on the card with
+`+<folder>` before or between the steps; the user has allowed them already, and opens them from the Apps
+list.
+
+What the app plays is printed, not heard: the notes of each `sound.play`, and each `sound.stop`, with the
+time since the start. The last picture, or the page about an error, is `end.png`. The app's output and its
+end are printed.
 What it saves is in the same directory as `<ID>.DAT`, not encrypted, and the next run finds it.
 
 The folder is checked with the rules and limits of the card, goes through the same steps to its start,
@@ -403,12 +583,16 @@ input while the user is asked.
 | `lua list` | Lists the test apps (`fw-esp/src/tdeck/app_scripts`) |
 | `lua open <app> [KiB]` | Opens one, with everything allowed |
 | `lua deny <app>` | Opens one with nothing allowed |
-| `lua hold` | Closes the app, as holding the trackball does |
+| `lua hold` | Closes the app, in the background too, as holding the trackball does. The keys that close an app cannot be sent from here. Once Backspace was pressed in an app, the log says whether the keyboard has the mode that Alt+Backspace needs (`keyboard raw mode`) |
 | `lua key <c>`, `lua click`, `lua ball <dx> <dy>`, `lua touch <x> <y>` | An input |
 | `lua kill <app or all> <n>` | Opens an app and deletes its thread at a random moment, `n` times |
 | `lua keys` | How many keys went to the app, to the UI and to nobody |
 | `lua stat`, `lua reset` | Memory and stack figures; starts the counts anew |
 | `lua check` | How long one look takes whether the contacts and channels still say what the page that asks shows, as they are and as for 350 contacts |
+| `lua sound play <Hz> <ms> <level> [watch or stall]` | Plays one tone at level 0 (off) to 3; the level stays set. The log says whether the hardware was idle at the end, the clock dividers of the I2S while it played, and the free internal memory before, during and after. `watch` also says when the hardware ended the tone; so does `stall`, which holds up the main thread until then |
+| `lua sound seq <level> <Hz>:<ms> ... [watch or stall]` | Plays a sequence, and says the same of each tone; 0 Hz is a pause |
+| `lua sound cut <count>` | Plays a tone and silences it at a random point, that many times: how often the DMA channel came to rest, the longest time that took, and the free internal memory before and after (while no app is open) |
+| `lua sound stop`, `lua sound stat` | Stops it and logs how long that took (while no app is open); the state of the sound hardware |
 | `lua times` | The longest times since the last call: the main thread's turn, hashing, loading, a call, a save, a page |
 
 These apps ask to send, always to the first channel:
@@ -424,14 +608,19 @@ To press "Send": `lua ball 1 0` two seconds after the page came, and `lua click`
 `lua touch 240 208`, which taps the button as a finger does. `news` shows nothing and prints how
 many new messages there are.
 
+The built-in apps do not get `background`: they have no row in the list of apps. Test it with an app from the
+card.
+
 A new test app is a file in `app_scripts` and its name in the list in `app_bench.rs`.
 
 ## What is missing
 
 **Tests on a device.** Opening apps from the card, approving them, saving their data, and the page that
-asks before a message is sent are tested on a PC only. The permissions the firmware grants are `SERVED`
-in `fw-esp/src/tdeck/app_shelf.rs`; an app that asks for another one shows as one that needs a newer
-firmware.
+asks before a message is sent, `location.get`, sounds played by an app, the two keys that close an
+app, and apps in the background, are tested on a PC only.
+The permissions the firmware grants are `SERVED` in `fw-esp/src/tdeck/app_shelf.rs`; an app that asks for another one shows
+as one that needs a newer firmware. An app that asks
+for `location`, `background` or `sound` must say `api=2` or higher; with `api=1` its `APP.CFG` is broken.
 
 `em_lua::host::Host` has no function that sends, on purpose; an operation of `Host::call` may only ask.
 After a restart no message of an app can be retried or resent, because the card keeps only that an app

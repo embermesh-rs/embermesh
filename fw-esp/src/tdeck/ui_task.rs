@@ -230,6 +230,10 @@ mod normal {
 
     /// The longest wait without a deadline.
     const IDLE_MS: u32 = 60_000;
+    /// How often the UI task looks after the app in the background, at the least, ms: whether it has to end
+    /// does not always wake this task.
+    #[cfg(feature = "lua-apps")]
+    const LOOK_MS: u32 = 1_000;
     /// Bench builds log every frame time until this long after the boot.
     #[cfg(feature = "verbose-logs")]
     const FRAME_LOG_UNTIL_MS: u64 = 60_000;
@@ -281,6 +285,9 @@ mod normal {
         let mut settings_probe = super::probe::Probe::new();
         #[cfg(feature = "lua-apps")]
         let mut panel = UiPanel::default();
+        // The app that the user has left.
+        #[cfg(feature = "lua-apps")]
+        let mut kept = None;
         // The update bench's `ui shot`: the picture it holds and sends.
         #[cfg(feature = "ota-bench")]
         let mut shot = super::super::ota_shot::ShotTask::new();
@@ -288,19 +295,26 @@ mod normal {
             // An app has the screen until it is closed. Then the UI is painted before anything else:
             // nobody may act on a picture that is not the UI's any more.
             #[cfg(feature = "lua-apps")]
-            let turned;
+            let (ended, turned);
             #[cfg(feature = "lua-apps")]
             {
                 #[cfg(feature = "lua-bench")]
                 super::super::app_bench::turn().await;
-                (strips, turned) =
-                    match app_screen::turn(lcd, ui, node, strips, backlight, &mut panel.light) {
-                        Ok(app) => app.await,
-                        Err(strips) => (strips, Turned::Nothing),
-                    };
+                ended = match app_screen::look_after(&mut kept, ui, node) {
+                    Some(end) => {
+                        end.await;
+                        true
+                    }
+                    None => false,
+                };
+                let light = &mut panel.light;
+                match app_screen::turn(&mut kept, lcd, ui, node, strips, backlight, light) {
+                    Ok(app) => (strips, turned, kept) = app.await,
+                    Err(s) => (strips, turned) = (s, Turned::Nothing),
+                }
             }
             #[cfg(feature = "lua-apps")]
-            let repaint = turned.repaint();
+            let repaint = ended || turned.repaint();
             #[cfg(not(feature = "lua-apps"))]
             let repaint = false;
             // The update bench: the console's WiFi save, and what the UI shows for `ui state`.
@@ -383,6 +397,15 @@ mod normal {
             };
             #[cfg(feature = "lua-apps")]
             let wait_ms = wait_ms.min(node.port.apps.wait_ms().unwrap_or(IDLE_MS));
+            #[cfg(feature = "lua-apps")]
+            let wait_ms = if kept.is_some() {
+                wait_ms.min(LOOK_MS)
+            } else {
+                wait_ms
+            };
+            // What the trackball and the keys do goes by this.
+            #[cfg(feature = "lua-apps")]
+            super::super::apps::see(ui.app_sight());
             let timer = Timer::after_millis(u64::from(wait_ms));
             #[cfg(feature = "lua-apps")]
             let timer = select(
@@ -397,12 +420,19 @@ mod normal {
                         #[cfg(feature = "lua-apps")]
                         node.port.apps.poll();
                         sync_or_tick(ui, node, &UI_BRIDGE, now_ms());
+                        #[cfg(feature = "lua-apps")]
+                        if kept.is_some() {
+                            app_screen::tell_news(node);
+                        }
                     }
                     Either3::Third(_) => {
                         // The UI reads the apps on the card in every turn.
                         #[cfg(feature = "lua-apps")]
                         node.port.apps.poll();
                         ui.tick(node, now_ms());
+                        // The bridge does not say that the volume of apps was saved or is grey now.
+                        #[cfg(feature = "lua-apps")]
+                        let polling = polling || super::super::app_volume::has_news();
                         // Reads the update view (and so runs the controller's timeout).
                         if polling {
                             sync_or_tick(ui, node, &UI_BRIDGE, now_ms());

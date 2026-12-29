@@ -24,6 +24,20 @@
 //! [`Call`], and gives it back with the answer. What an app may ask is decided on the UI task
 //! ([`crate::pure::app_run`]). Waiting counts as the app's own time.
 //!
+//! # In the background
+//!
+//! When the user leaves an app that may go on, its session stays as it is and [`set_back`] tells its
+//! thread. From then on the thread lets time pass before each callback and each call
+//! ([`crate::pure::app_back::Pace`]), in short sleeps that end when the app has to stop or is in front
+//! again. A picture goes nowhere: the thread answers it itself. So an app that calls without pause wakes
+//! the UI task ten times a second at most. What it may still do is decided on the UI task, as in front.
+//!
+//! # The trackball and the keys
+//!
+//! They are watched in tasks of their own ([`super::input`]), which only say what has happened. They go by
+//! what the UI task has last said is before the user ([`see`]), and the UI task decides, between two of
+//! its turns, whether the app closes or is left.
+//!
 //! # Stopping
 //!
 //! Only the UI task stops an app ([`Session::close`]), and it is also the only reader of the app's
@@ -88,9 +102,12 @@ use esp_alloc::MemoryCapability;
 use log::{debug, error, info};
 use meshcore::rng::Rng as _;
 
+use super::app_shelf::is_halting;
 use super::app_times::{self, What};
 use super::main_load;
 use crate::handheld::wifi::GUARD_OFFSET;
+pub use crate::pure::app_back::Why;
+use crate::pure::app_back::{Ball, LogGap, Pace, Sight, rest_ms};
 use crate::pure::app_call::{Call, Line};
 use crate::pure::app_events::{Events, Lines};
 use crate::pure::app_gate::{Gate, State};
@@ -132,6 +149,8 @@ const APP_PRIO: u32 = 0;
 const GRACE_MS: u64 = 200;
 /// How often a waiting app looks for events, at the least.
 const WAIT_STEP_MS: u64 = 10;
+/// The same in the background, where nothing is urgent.
+const WAIT_BACK_MS: u64 = crate::pure::app_back::WAIT_STEP_MS;
 /// How often an app looks whether its picture was shown.
 const PRESENT_STEP_US: u32 = 200;
 /// The same for the answer to a call: at first, and at most. Most calls are answered at once; the card
@@ -187,23 +206,8 @@ pub enum OpenErr {
     NoMemory,
     /// Its sources cannot be loaded.
     Load(LoadErr),
-}
-
-/// Why an app is closed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Why {
-    /// It has ended.
-    Ended,
-    /// The user held the trackball.
-    Held,
-    /// `main.lua` or a handler ran for too long ([`crate::pure::app_limit`]).
-    TimeLimit,
-    /// The WiFi needs the memory.
-    Wifi,
-    /// The UI has something to ask that cannot wait.
-    Ui,
-    /// A phone is being paired.
-    Pairing,
+    /// The device is about to restart or to switch off.
+    Halting,
 }
 
 /// How an app's closing went.
@@ -221,8 +225,12 @@ pub struct Closed {
 static OPEN: Signal<CriticalSectionRawMutex, OpenRequest> = Signal::new();
 /// Something happened that the UI task has to look at. Raised on both threads.
 static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-/// The trackball was held.
+/// The trackball was held, or a key that does the same was pressed.
 static HELD: AtomicBool = AtomicBool::new(false);
+
+/// It was a key that did it. The press of the trackball is an input of its own, which lights a dark screen; a
+/// key that closes an app goes no further than here.
+static KEYED: AtomicBool = AtomicBool::new(false);
 
 /// Asks the UI task to open an app. A request it has not seen yet is replaced; one that comes while
 /// an app runs is dropped.
@@ -236,10 +244,48 @@ pub(super) fn take_open() -> Option<OpenRequest> {
     OPEN.try_take()
 }
 
-/// The user held the trackball: closes the app that runs, if any.
+/// The user held the trackball, or pressed a key that does the same: closes the app that runs, if any.
 pub fn hold() {
     HELD.store(true, Ordering::Release);
     WAKE.signal(());
+}
+
+/// [`hold`], for a key that does the same.
+pub(super) fn hold_by_key() {
+    KEYED.store(true, Ordering::Release);
+    hold();
+}
+
+/// Whether [`hold_by_key`] was called for this app, once.
+pub(super) fn take_keyed() -> bool {
+    KEYED.swap(false, Ordering::AcqRel)
+}
+
+/// What the user has before them, as the UI task has last said.
+static SIGHT: Mutex<CriticalSectionRawMutex, Cell<Sight>> = Mutex::new(Cell::new(Sight::NONE));
+/// What the held trackball asks of the UI task.
+static BALL: Mutex<CriticalSectionRawMutex, RefCell<Ball>> = Mutex::new(RefCell::new(Ball::new()));
+/// The user has left the app: its thread lets time pass.
+static BACK: AtomicBool = AtomicBool::new(false);
+
+/// The UI task says what the user has before them now. Nothing may wait between a change of that and this.
+pub(super) fn see(s: Sight) {
+    SIGHT.lock(|c| c.set(s));
+}
+
+/// What the user has before them, for the trackball and the keys.
+pub(super) fn sight() -> Sight {
+    SIGHT.lock(Cell::get)
+}
+
+/// Calls `f` with what the trackball asks. The UI task looks at it after a change.
+pub(super) fn ball<T>(f: impl FnOnce(&mut Ball) -> T) -> T {
+    BALL.lock(|b| f(&mut b.borrow_mut()))
+}
+
+/// The app is in the background from now on, or in front again.
+pub(super) fn set_back(on: bool) {
+    BACK.store(on, Ordering::Release);
 }
 
 /// Closes the app that runs, if any, and has it do nothing more until then. On the main thread.
@@ -464,9 +510,27 @@ fn turn_starts() {
     TURN.lock(|t| t.set(Some(turn)));
 }
 
-/// The app waits, or has ended.
-fn turn_ends() {
-    TURN.lock(|t| t.set(None));
+/// The app waits, or has ended. What the firmware has made it rest since [`turn_starts`], ms.
+fn turn_ends() -> u64 {
+    TURN.lock(Cell::take).map_or(0, |t| t.rested_ms())
+}
+
+/// The firmware makes the app rest, or lets it go on: that is not the app's own time. On either thread: the
+/// UI task says it of a call that is open.
+pub(super) fn turn_rests(on: bool) {
+    main_load::with(|meter, now| {
+        TURN.lock(|t| {
+            let mut turn = t.get();
+            if let Some(turn) = &mut turn {
+                if on {
+                    turn.rest(meter, now);
+                } else {
+                    turn.go_on(meter, now);
+                }
+            }
+            t.set(turn);
+        });
+    });
 }
 
 /// Whether the app has been at one thing for too long.
@@ -496,6 +560,17 @@ pub(super) fn take_request() -> Option<Request> {
     exchange(|x| x.request.take()).flatten()
 }
 
+/// The user has left the app: what they did last is not for it. `lift` ends the touch of a finger that is
+/// down.
+pub(super) fn leave(lift: Option<Event>) {
+    exchange(|x| {
+        x.events.leave();
+        if let Some(lift) = lift {
+            x.events.push(lift);
+        }
+    });
+}
+
 /// Answers a request: the pixels sent, `None` for a failure. Nobody reads the picture any more.
 pub(super) fn answer(request: &Request, sent: Option<u32>) {
     let sent = sent.map_or(-1, |n| i32::try_from(n).unwrap_or(i32::MAX));
@@ -522,14 +597,49 @@ pub(super) fn answer_call(call: Call, reply: Reply) {
 
 /// The device, as the app's thread sees it. Nothing here allocates, takes a lock outside a critical
 /// section or can panic.
-struct Device;
+struct Device {
+    pace: Pace,
+}
 
 impl Device {
+    /// The app's function has ended, or another one begins: what it rested was no work of its own.
+    fn turn_over(&mut self) {
+        self.pace.rested(turn_ends());
+    }
+
+    /// In the background, lets time pass until `until_ms`. Ends early when the app has to stop, or is in
+    /// front again. In front it does nothing.
+    fn rest(&mut self, until_ms: u64) {
+        while BACK.load(Ordering::Acquire)
+            && !STOP.flag().is_set()
+            && let Some(ms) = rest_ms(self.now_ms(), until_ms)
+        {
+            esp_radio_rtos_driver::usleep(ms as u32 * 1000);
+        }
+    }
+
+    /// The rest before a call or a picture in the background, which the app does not pay for.
+    fn rest_to_serve(&mut self) {
+        if BACK.load(Ordering::Acquire) {
+            let at = self.pace.serve(self.now_ms());
+            turn_rests(true);
+            self.rest(at);
+            turn_rests(false);
+        }
+    }
+
     fn next(&mut self, until_ms: Option<u64>) -> Wait {
         loop {
+            // Before an event is taken: what comes meanwhile waits with it, or is taken back.
+            self.rest(self.pace.next_ms());
             if STOP.flag().is_set() {
                 return Wait::Stop;
             }
+            let step = if BACK.load(Ordering::Acquire) {
+                WAIT_BACK_MS
+            } else {
+                WAIT_STEP_MS
+            };
             let (ev, held) =
                 exchange(|x| (x.events.pop(), x.events.held())).unwrap_or((None, false));
             if let Some(ev) = ev {
@@ -538,8 +648,8 @@ impl Device {
             let until_ms = until_ms.filter(|_| !held);
             let left = match until_ms.map(|t| t.saturating_sub(self.now_ms())) {
                 Some(0) => return Wait::Due,
-                Some(ms) => ms.min(WAIT_STEP_MS),
-                None => WAIT_STEP_MS,
+                Some(ms) => ms.min(step),
+                None => step,
             };
             esp_radio_rtos_driver::usleep(left as u32 * 1000);
         }
@@ -553,6 +663,11 @@ impl Host for Device {
 
     /// `main.lua` or a handler begins.
     fn callback_start(&mut self) {
+        self.turn_over();
+        if self.pace.another(self.now_ms()) {
+            self.rest(self.pace.next_ms());
+            self.pace.begins(self.now_ms());
+        }
         turn_starts();
     }
 
@@ -561,10 +676,12 @@ impl Host for Device {
     }
 
     fn wait(&mut self, until_ms: Option<u64>) -> Wait {
-        turn_ends();
+        self.turn_over();
+        self.pace.waits(self.now_ms());
         let what = self.next(until_ms);
+        self.pace.works(self.now_ms());
         // The runtime works on: it may collect garbage or send the picture.
-        self.callback_start();
+        turn_starts();
         what
     }
 
@@ -574,6 +691,15 @@ impl Host for Device {
     }
 
     fn present(&mut self, _: &[u8], full: bool, changed: &Changed) -> Result<u32, PresentErr> {
+        if BACK.load(Ordering::Acquire) {
+            // Nobody sees it, and the UI task does not hear of it.
+            self.rest_to_serve();
+            return if STOP.flag().is_set() {
+                Err(PresentErr::Stopped)
+            } else {
+                Ok(0)
+            };
+        }
         let id = ASKED.load(Ordering::Relaxed).wrapping_add(1);
         ASKED.store(id, Ordering::Relaxed);
         let request = Request {
@@ -597,6 +723,10 @@ impl Host for Device {
     }
 
     fn call(&mut self, op: u16, len: usize) -> Result<Reply, Stopped> {
+        self.rest_to_serve();
+        if STOP.flag().is_set() {
+            return Err(Stopped);
+        }
         let id = CALLS.ask(op, len);
         WAKE.signal(());
         let (mut step, most) = CALL_STEP_US;
@@ -667,14 +797,16 @@ fn run_job(low: usize) {
         hard: low + HARD_MARGIN,
     };
     let end = app.run(
-        &mut Device,
+        &mut Device {
+            pace: Pace::new(Instant::now().as_millis()),
+        },
         Some(picture),
         Some(mailbox),
         limits,
         STOP.flag(),
         None,
     );
-    turn_ends();
+    let _ = turn_ends();
     exchange(|x| x.end = Some(end));
     ENDED.signal(());
     WAKE.signal(());
@@ -766,6 +898,10 @@ pub struct Session {
     /// otherwise loses the memory with it: the thread may still use it.
     space: ManuallyDrop<Space>,
     lines: Lines,
+    /// What of its output was lost and is not in the log yet, bytes.
+    lost: u32,
+    /// How often the log hears of its output in the background.
+    gap: LogGap,
 }
 
 impl Session {
@@ -775,6 +911,10 @@ impl Session {
     ///
     /// See [`OpenErr`]. Everything is given back then.
     pub async fn open(request: OpenRequest) -> Result<Self, OpenErr> {
+        // Nothing may wait between this and the new stop flag in `make`: a halt sets the old one.
+        if is_halting() {
+            return Err(OpenErr::Halting);
+        }
         if !gate(Gate::app_open) {
             return Err(OpenErr::WifiOn);
         }
@@ -791,6 +931,9 @@ impl Session {
         unsafe { STOP.renew() };
         // From here on whatever ends an app ends this one, also before it runs.
         HELD.store(false, Ordering::Release);
+        KEYED.store(false, Ordering::Release);
+        set_back(false);
+        ball(|b| b.up(None));
         let size = match usize::from(request.block_kib) * 1024 {
             0 => DEFAULT_BLOCK,
             n => n.min(MAX_BLOCK),
@@ -827,6 +970,10 @@ impl Session {
         // app only `Session::mailbox` gives access to them, while a call waits for its answer.
         let mailbox_ptr = unsafe { Mailbox::new(mailbox.ptr) };
 
+        // From here on nothing waits until the UI task has the session. The halt does not know of this app.
+        if is_halting() {
+            return Err(OpenErr::Halting);
+        }
         forget_queues();
         EXCHANGE.lock(|x| *x.borrow_mut() = Some(handed));
         STACK_LOW.store(0, Ordering::Release);
@@ -858,16 +1005,18 @@ impl Session {
                 mailbox,
             }),
             lines: Lines::default(),
+            lost: 0,
+            gap: LogGap::default(),
         })
     }
 
     /// Why the app has to be closed, if it has to. The UI task asks before it does anything else for
-    /// the app.
+    /// the app. An app that was stopped has ended too, so the stop comes first.
     pub(super) fn over(&self) -> Option<Why> {
-        if ENDED.signaled() {
-            Some(Why::Ended)
-        } else if HELD.load(Ordering::Acquire) {
+        if HELD.load(Ordering::Acquire) {
             Some(Why::Held)
+        } else if ENDED.signaled() {
+            Some(Why::Ended)
         } else if state() == State::Closing {
             Some(Why::Wifi)
         } else if overdue() {
@@ -897,12 +1046,25 @@ impl Session {
 
     /// Moves at most `max` bytes of the app's output to the log.
     pub(super) fn drain(&mut self, max: usize) {
-        drain(self.prints.then_some(&mut self.lines), max);
+        // An app that runs for days must not fill the log.
+        let quiet = BACK.load(Ordering::Acquire) && !self.gap.take(Instant::now().as_millis());
+        self.lost = self.lost.saturating_add(take_lost());
+        let lost = if quiet {
+            0
+        } else {
+            core::mem::take(&mut self.lost)
+        };
+        drain(self.prints.then_some(&mut self.lines), max, lost, quiet);
+    }
+
+    /// The app does nothing more from now on. [`Session::close`] follows.
+    pub(super) fn stop(&self) {
+        STOP.flag().set();
     }
 
     /// Stops the app and gives its memory back.
     pub async fn close(self, why: Why) -> Closed {
-        STOP.flag().set();
+        self.stop();
         // If it does not end in time it is deleted where it is.
         let _ = with_timeout(Duration::from_millis(GRACE_MS), ENDED.wait()).await;
         self.delete(why)
@@ -923,6 +1085,8 @@ impl Session {
             thread,
             mut space,
             mut lines,
+            lost,
+            gap: _,
         } = self;
         let stack_left = thread.stack_left();
         let gone = thread.delete();
@@ -931,7 +1095,8 @@ impl Session {
         // An app whose thread never ran points into the block too.
         JOB.lock(|j| *j.borrow_mut() = None);
         // Not before: an app that prints without end would never let this finish.
-        drain(prints.then_some(&mut lines), LOG);
+        let lost = lost.saturating_add(take_lost());
+        drain(prints.then_some(&mut lines), LOG, lost, false);
         forget_queues();
         lines.flush(log_line);
         if !gone {
@@ -968,10 +1133,14 @@ fn log_line(line: &str) {
     }
 }
 
-/// Takes at most `max` bytes of the app's output: to the log, or only counted without `lines`.
-fn drain(mut lines: Option<&mut Lines>, max: usize) {
-    // What was lost came before all that is left.
-    let lost = exchange(|x| x.output.take_lost()).unwrap_or(0);
+/// How much of the app's output was lost since the last call, bytes.
+fn take_lost() -> u32 {
+    exchange(|x| x.output.take_lost()).unwrap_or(0)
+}
+
+/// Takes at most `max` bytes of the app's output: to the log, or only counted without `lines`, and not even
+/// that when `quiet`. `lost` bytes came before all that is left.
+fn drain(mut lines: Option<&mut Lines>, max: usize, lost: u32, quiet: bool) {
     if lost > 0 {
         if let Some(lines) = &mut lines {
             lines.flush(log_line);
@@ -993,7 +1162,7 @@ fn drain(mut lines: Option<&mut Lines>, max: usize) {
             }
         }
     }
-    if lines.is_none() && left < max {
+    if !quiet && lines.is_none() && left < max {
         debug!("apps: {} bytes of output", max - left);
     }
 }

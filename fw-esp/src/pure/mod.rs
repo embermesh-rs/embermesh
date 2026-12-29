@@ -8,6 +8,8 @@
 
 // Apps against the WiFi (`lua-apps`), only in that build and the host tests (as `sd_policy` below).
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod app_back;
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_call;
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_events;
@@ -22,7 +24,11 @@ pub mod app_run;
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_shelf;
 #[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod app_tone;
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
 pub mod app_view;
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod app_volume;
 // The T-Beam Supreme's power chip, only in its build (feature `axp2101`) and the host tests.
 #[cfg(any(feature = "axp2101", not(target_os = "none")))]
 pub mod axp2101;
@@ -33,6 +39,9 @@ pub mod board_hw;
 #[path = "../../../fw-nrf/src/pure/bond_erase.rs"]
 pub mod bond_erase;
 pub mod build_num;
+// The keys that close an app, as `app_call`.
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+pub mod close_keys;
 pub mod dhcp;
 pub mod esp_reset;
 pub mod fan;
@@ -52,6 +61,9 @@ pub mod ota_path;
 #[path = "../../../fw-nrf/src/pure/panic_mark.rs"]
 pub mod panic_mark;
 pub mod partition;
+// The order of the T-Deck's small files, only in its `handheld-ota` build and the host tests.
+#[cfg(any(feature = "handheld-ota", not(target_os = "none")))]
+pub mod platform_file;
 pub mod power;
 #[path = "../../../fw-nrf/src/pure/reset.rs"]
 pub mod reset;

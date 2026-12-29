@@ -529,6 +529,23 @@ mod tests {
     }
 
     #[test]
+    fn a_record_keeps_every_permission_there_is() {
+        let mut all = approval("SNAKE", 1);
+        all.perms = Perms::ALL;
+        let file = encode(Some(&all));
+        let got = load(&[&file]);
+        assert_eq!(got.iter().next().map(|a| a.perms), Some(Perms::ALL));
+        // Only the bits above the last permission make a record unreadable.
+        for bit in 0..16 {
+            let mut bad = file;
+            bad[6..8].copy_from_slice(&(1u16 << bit).to_le_bytes());
+            let check = check_bytes(&bad);
+            bad[CHECKED..].copy_from_slice(&check);
+            assert_eq!(load(&[&bad]).iter().count(), usize::from(bit < 8), "{bit}");
+        }
+    }
+
+    #[test]
     fn any_change_of_a_record_empties_its_slot() {
         let good = encode(Some(&approval("SNAKE", 1)));
         assert_eq!(load(&[&good]).iter().count(), 1);
@@ -550,7 +567,7 @@ mod tests {
             (4, 2),
             (5, 0),
             (5, 2),
-            (6, 1 << 5),
+            (7, 1 << 7),
             (7, 1),
             (8, b's'),
             (8, 0),

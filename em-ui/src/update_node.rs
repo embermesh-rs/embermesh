@@ -20,7 +20,7 @@ use crate::model::{
 };
 #[cfg(feature = "apps")]
 use crate::model::{
-    AllowedApp, AppCmd, AppCmdErr, AppResult, CardApp, CardState, Opening, SendTarget,
+    AllowedApp, AppCmd, AppCmdErr, AppResult, CardApp, CardState, Opening, SendTarget, SetOutcome,
 };
 use crate::update::{UpdateCmd, UpdateErr, UpdateView};
 
@@ -43,6 +43,27 @@ pub trait AppPort {
     fn app_cmd(&mut self, c: AppCmd) -> Result<(), AppCmdErr>;
     /// See [`UiNode::take_app_result`].
     fn take_app_result(&mut self) -> Option<AppResult>;
+    /// The setting [`SettingId::AppVolume`]. `None` (the default): this port has no sound, and the
+    /// setting is the node's.
+    fn volume(&self) -> Option<SettingState> {
+        None
+    }
+    /// Changes it, to a value that its descriptor accepts; see [`UiNode::setting_set`].
+    ///
+    /// # Errors
+    ///
+    /// Why it was refused.
+    fn set_volume(&mut self, _value: &SettingValue) -> Result<(), SetError> {
+        Err(SetError::Unavailable)
+    }
+    /// What came of that, once; see [`UiNode::take_setting_result`].
+    fn take_volume_result(&mut self) -> Option<Result<SetOutcome, SetError>> {
+        None
+    }
+    /// Moves up whenever the volume may have changed.
+    fn volume_rev(&self) -> u32 {
+        0
+    }
 }
 
 /// The update flow of a [`WithUpdate`] node.
@@ -74,6 +95,17 @@ pub struct WithUpdate<N, P> {
     pub node: N,
     /// The update flow.
     pub port: P,
+}
+
+#[cfg(feature = "apps")]
+impl<N, P: UpdatePort> WithUpdate<N, P> {
+    /// The volume of apps, when `id` is that and the port has it.
+    fn volume(&self, id: SettingId) -> Option<SettingState> {
+        if id != SettingId::AppVolume {
+            return None;
+        }
+        self.port.apps()?.volume()
+    }
 }
 
 impl<N: UiNode, P: UpdatePort> UiNode for WithUpdate<N, P> {
@@ -150,12 +182,28 @@ impl<N: UiNode, P: UpdatePort> UiNode for WithUpdate<N, P> {
         self.node.settings_command(cmd)
     }
     fn setting(&self, id: SettingId) -> Option<SettingState> {
+        #[cfg(feature = "apps")]
+        if let Some(volume) = self.volume(id) {
+            return Some(volume);
+        }
         self.node.setting(id)
     }
     fn setting_check(&self, id: SettingId, value: &SettingValue) -> Result<(), SetError> {
+        #[cfg(feature = "apps")]
+        if let Some(volume) = self.volume(id) {
+            return volume.desc.check(value);
+        }
         self.node.setting_check(id, value)
     }
     fn setting_set(&mut self, id: SettingId, value: &SettingValue) -> Result<(), SetError> {
+        #[cfg(feature = "apps")]
+        if let Some(volume) = self.volume(id) {
+            volume.desc.check(value)?;
+            return match self.port.apps_mut() {
+                Some(p) => p.set_volume(value),
+                None => Err(SetError::Unavailable),
+            };
+        }
         self.node.setting_set(id, value)
     }
     fn setting_list_add(&mut self, id: SettingId, key: KeyPrefix) -> Result<(), SetError> {
@@ -165,12 +213,22 @@ impl<N: UiNode, P: UpdatePort> UiNode for WithUpdate<N, P> {
         self.node.setting_list_remove(id, key)
     }
     fn take_setting_result(&mut self) -> Option<SettingResult> {
+        #[cfg(feature = "apps")]
+        if let Some(result) = self.port.apps_mut().and_then(|p| p.take_volume_result()) {
+            let id = SettingId::AppVolume;
+            return Some(SettingResult { id, result });
+        }
         self.node.take_setting_result()
     }
     fn take_folder(&mut self) -> Option<FolderList> {
         self.node.take_folder()
     }
     fn settings_rev(&self) -> u32 {
+        // Neither goes back, so the sum moves with each.
+        #[cfg(feature = "apps")]
+        if let Some(p) = self.port.apps() {
+            return self.node.settings_rev().wrapping_add(p.volume_rev());
+        }
         self.node.settings_rev()
     }
     fn restart_pending(&self) -> bool {
@@ -336,6 +394,118 @@ mod tests {
 
     #[cfg(feature = "apps")]
     struct AppsToo(Apps);
+
+    /// Apps with a volume, and nothing else.
+    #[cfg(feature = "apps")]
+    #[derive(Default)]
+    struct Loud {
+        level: i32,
+        set: Vec<SettingValue>,
+        rev: u32,
+        mute: bool,
+    }
+
+    #[cfg(feature = "apps")]
+    impl AppPort for Loud {
+        fn card_apps(&self) -> Option<(u32, CardState)> {
+            None
+        }
+        fn for_each_card_app(&self, _f: &mut dyn FnMut(&CardApp)) {}
+        fn for_each_allowed_app(&self, _f: &mut dyn FnMut(&AllowedApp)) {}
+        fn opening(&self) -> Opening {
+            Opening::None
+        }
+        fn app_cmd(&mut self, _c: AppCmd) -> Result<(), AppCmdErr> {
+            Err(AppCmdErr::Unsupported)
+        }
+        fn take_app_result(&mut self) -> Option<AppResult> {
+            None
+        }
+        fn volume(&self) -> Option<SettingState> {
+            (!self.mute).then(|| SettingState {
+                desc: SettingId::AppVolume.base_desc(),
+                value: SettingValue::Int(self.level),
+                pending: None,
+            })
+        }
+        fn set_volume(&mut self, value: &SettingValue) -> Result<(), SetError> {
+            self.set.push(value.clone());
+            self.rev += 1;
+            Ok(())
+        }
+        fn take_volume_result(&mut self) -> Option<Result<SetOutcome, SetError>> {
+            let Some(SettingValue::Int(level)) = self.set.last() else {
+                return None;
+            };
+            (core::mem::replace(&mut self.level, *level) != *level)
+                .then_some(Ok(SetOutcome::Applied))
+        }
+        fn volume_rev(&self) -> u32 {
+            self.rev
+        }
+    }
+
+    #[cfg(feature = "apps")]
+    impl UpdatePort for Loud {
+        fn view(&self) -> Option<UpdateView> {
+            None
+        }
+        fn cmd(&mut self, _c: UpdateCmd) -> Result<(), UpdateErr> {
+            Err(UpdateErr::Busy)
+        }
+        fn apps(&self) -> Option<&dyn AppPort> {
+            Some(self)
+        }
+        fn apps_mut(&mut self) -> Option<&mut dyn AppPort> {
+            Some(self)
+        }
+    }
+
+    #[cfg(feature = "apps")]
+    #[test]
+    fn the_volume_is_the_ports_and_every_other_setting_the_nodes() {
+        use SettingId::{AppVolume, Brightness};
+        let mut n = WithUpdate {
+            node: FakeNode::sample(),
+            port: Loud {
+                level: 3,
+                ..Loud::default()
+            },
+        };
+        let is = |n: &dyn UiNode, id| n.setting(id).map(|s| s.value);
+        assert_eq!(is(&n, AppVolume), Some(SettingValue::Int(3)));
+        assert_eq!(is(&n, Brightness), n.node.value_of(Brightness));
+        // Checked before the port gets it.
+        for bad in [
+            SettingValue::Int(4),
+            SettingValue::Int(-1),
+            SettingValue::Bool(true),
+        ] {
+            assert!(n.setting_check(AppVolume, &bad).is_err());
+            assert!(n.setting_set(AppVolume, &bad).is_err());
+        }
+        assert!(n.port.set.is_empty());
+        let rev = n.settings_rev();
+        let quiet = SettingValue::Int(0);
+        assert_eq!(n.setting_check(AppVolume, &quiet), Ok(()));
+        assert_eq!(n.setting_set(AppVolume, &quiet), Ok(()));
+        assert_ne!(n.settings_rev(), rev);
+        let id = AppVolume;
+        let result = Ok(SetOutcome::Applied);
+        assert_eq!(n.take_setting_result(), Some(SettingResult { id, result }));
+        assert_eq!(n.take_setting_result(), None);
+        assert_eq!(is(&n, AppVolume), Some(quiet));
+        assert!(n.node.set_log.is_empty());
+        // The others get to the node, and back.
+        let dim = SettingValue::Int(50);
+        assert_eq!(n.setting_set(Brightness, &dim), Ok(()));
+        let id = Brightness;
+        assert_eq!(n.take_setting_result(), Some(SettingResult { id, result }));
+        assert_eq!(n.port.set.len(), 1);
+        // A port without sound leaves it to the node.
+        n.port.mute = true;
+        assert_eq!(is(&n, AppVolume), n.node.value_of(AppVolume));
+    }
 
     #[test]
     fn the_folder_lists_of_the_node_pass_through() {

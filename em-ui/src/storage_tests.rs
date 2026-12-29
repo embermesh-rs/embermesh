@@ -158,7 +158,7 @@ fn s_opens_storage_from_home_and_settings_and_back_returns_there() {
     assert!(ui.storage_open());
     ball(&mut ui, &mut n, -1, 0, T);
     assert_eq!(ui.section(), Some(Section::Settings));
-    for _ in 0..6 {
+    for _ in 0..7 {
         ball(&mut ui, &mut n, 0, 1, T);
     }
     assert_eq!(
@@ -190,8 +190,8 @@ fn tapping_the_storage_tile_or_the_settings_row_opens_storage() {
     assert_eq!(ui.screen(), Screen::Home);
     key(&mut ui, &mut n, b'e', T0 + 2000);
     let (x, y) = center(settings::menu_row(5));
-    drag(&mut ui, &mut n, (160, 200), (160, 170), T0 + 2500, 100);
-    assert_eq!(ui.menu_top, 1);
+    drag(&mut ui, &mut n, (160, 200), (160, 140), T0 + 2500, 100);
+    assert_eq!(ui.menu_top, 2);
     tap(&mut ui, &mut n, x, y, T0 + 3000);
     assert!(ui.storage_open());
     tap(&mut ui, &mut n, 20, 18, T0 + 4000); // the target reaches into the status bar

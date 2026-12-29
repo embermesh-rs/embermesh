@@ -1034,6 +1034,7 @@ fn settings_is_split_into_pages() {
     assert_eq!(sum(Page::Device).as_str(), "ZDeck01 \u{b7} v1.19.0.1");
     assert_eq!(sum(Page::Bluetooth).as_str(), "Connected \u{b7} Paired");
     assert_eq!(sum(Page::Display).as_str(), "60 s \u{b7} 100 %");
+    assert_eq!(sum(Page::Sound).as_str(), "App volume: Low");
     assert_eq!(sum(Page::Mesh).as_str(), "Auto-add: Chat, Repeater");
 }
 

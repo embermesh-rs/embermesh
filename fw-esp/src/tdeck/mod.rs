@@ -26,6 +26,8 @@ pub mod app_shelf;
 #[cfg(feature = "lua-apps")]
 pub mod app_times;
 #[cfg(feature = "lua-apps")]
+pub mod app_volume;
+#[cfg(feature = "lua-apps")]
 pub mod apps;
 pub mod backlight;
 pub mod battery;
@@ -48,6 +50,9 @@ pub mod ota_shot;
 #[cfg(any(feature = "verbose-logs", feature = "sd-bench"))]
 pub mod sd_console;
 pub mod sd_task;
+// The loudspeaker, for apps and the sample of their volume (`lua-apps`).
+#[cfg(feature = "lua-apps")]
+pub mod sound;
 pub mod st7789;
 pub mod strips;
 pub mod sysinfo;
@@ -281,7 +286,7 @@ pub fn start_display(spawner: Spawner) {
     INPUT_HW.lock(|c| *c.borrow_mut() = Some(inputs));
 }
 
-/// Starts the input task, the storage task, the battery task and the bus statistics. Call after [`power_settled`]
+/// Starts the input task, the storage task, the battery task, the sound task and the bus statistics. Call after [`power_settled`]
 /// and [`wake_card_once`], with the radio service. Does nothing when [`start_display`] found no
 /// hardware.
 pub fn start(spawner: Spawner) {
@@ -301,6 +306,8 @@ pub fn start(spawner: Spawner) {
         Ok(t) => spawner.spawn(t),
         Err(e) => error!("cannot spawn the battery task: {e:?}"),
     }
+    #[cfg(feature = "lua-apps")]
+    sound::start(spawner);
     #[cfg(feature = "lua-bench")]
     if em_radio::TX_LOCKED {
         log::warn!("apps: BENCH IMAGE: this node never transmits");

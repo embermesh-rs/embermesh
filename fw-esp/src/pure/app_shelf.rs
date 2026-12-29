@@ -15,6 +15,10 @@
 //! - The saved data is loaded before a start, and not before the last app has saved its own. An app that
 //!   was allowed when there was none does not start when there is some: the owner is asked again. When the
 //!   card cannot say, no app starts.
+//! - While an app runs in the background ([`Platform::kept`]) another one can be opened, checked and
+//!   allowed. Only when it is about to start does the first one have to close
+//!   ([`AppShelf::wants_room`]). What belongs to the one that runs is not touched meanwhile: it cannot
+//!   be opened a second time, its approval cannot be withdrawn and its data not be deleted.
 //! - Right before a start the approvals and the WiFi are looked at once more.
 //! - After a factory reset of the approvals nothing from before goes on.
 //! - The list follows the card: it is read again after every opening of the store. Not when reading it
@@ -33,10 +37,11 @@ use em_appkit::shelf::{
     OldData, OpenFail, ReadApp, ReadFail, Shelf, ShelfIn, ShelfOut, ShelfState,
 };
 use em_ui::model::{
-    AllowedApp, AppCmd, AppCmdErr, AppResult, AskInfo, CARD_APPS_MAX, CardApp, CardAppState,
-    CardState, Opening,
+    AllowedApp, AppCmd, AppCmdErr, AppResult, AppRun, AskInfo, CARD_APPS_MAX, CardApp,
+    CardAppState, CardState, Opening,
 };
 
+use super::app_back::{Room, room};
 use super::app_jobs::{Answer, CardErr, CardId, Done, Listed, Loaded, Request, SecretBytes, Store};
 
 /// How often [`AppShelf::poll`] wants to be called while an approval is being written, ms.
@@ -125,6 +130,29 @@ pub trait Platform {
     fn app_closed(&mut self);
     /// The last app is still there, or saves what it has changed: no data may be loaded for another.
     fn app_busy(&self) -> bool;
+    /// The app that runs in the background, until it has ended. What it has changed last may still be on its
+    /// way to the card then: [`Platform::app_busy`] says that.
+    fn kept(&self) -> Option<AppRun> {
+        None
+    }
+    /// Brings that app back to the front.
+    ///
+    /// # Errors
+    ///
+    /// Why not: [`AppCmdErr::NotFound`] also when it is to end already.
+    fn show(&mut self, run: AppRun) -> Result<(), AppCmdErr> {
+        let _ = run;
+        Err(AppCmdErr::NotFound)
+    }
+    /// Closes that app, because the user wants it.
+    ///
+    /// # Errors
+    ///
+    /// Why not.
+    fn close(&mut self, run: AppRun) -> Result<(), AppCmdErr> {
+        let _ = run;
+        Err(AppCmdErr::NotFound)
+    }
     /// The WiFi has the memory that an app needs.
     fn wifi_on(&self) -> bool;
     /// An approval has to be written: whoever writes the flash should look.
@@ -242,6 +270,20 @@ impl AppShelf {
             return Some(0);
         }
         matches!(self.shelf.state(), ShelfState::Saving(_)).then_some(SAVE_POLL_MS)
+    }
+
+    /// Whether an app that the owner has opened and allowed waits for the end of the one in the
+    /// background, which is to be closed now. [`AppShelf::poll`] goes on when that is over.
+    pub fn wants_room(&self, p: &dyn Platform) -> bool {
+        let waits = self.starting.as_ref().is_some_and(|s| s.ticket.is_none());
+        waits && room(p.kept(), p.app_busy()) == Room::CloseFirst
+    }
+
+    /// Whether the owner's approval still lets the app `id` run in the background. It cannot be withdrawn
+    /// while the app does, but a factory reset forgets all.
+    pub fn may_stay(id: AppId, a: &Approvals) -> bool {
+        a.iter()
+            .any(|x| x.id == id && x.perms.has(Perms::BACKGROUND))
     }
 
     /// An app is being hashed: every [`AppShelf::poll`] does a piece of it.
@@ -429,7 +471,7 @@ impl AppShelf {
         let Some(s) = self.starting.as_mut().filter(|s| s.ticket.is_none()) else {
             return;
         };
-        if p.app_busy() {
+        if room(p.kept(), p.app_busy()) != Room::Free {
             return;
         }
         match p.ask(Request::Load(s.package.cfg().id)) {
@@ -575,7 +617,18 @@ impl AppShelf {
     ) -> Result<(), AppCmdErr> {
         self.follow_reset(a, p);
         self.follow_card(p.card());
+        let kept = p.kept();
         match c {
+            AppCmd::Open(id) | AppCmd::Revoke(id) | AppCmd::DeleteData(id)
+                if kept.is_some_and(|k| k.id == id) =>
+            {
+                return Err(AppCmdErr::Busy);
+            }
+            AppCmd::Show(run) | AppCmd::Close(run) if kept != Some(run) => {
+                return Err(AppCmdErr::NotFound);
+            }
+            AppCmd::Show(run) => p.show(run)?,
+            AppCmd::Close(run) => p.close(run)?,
             AppCmd::Rescan => {
                 self.list.used = true;
                 self.list.wanted = true;

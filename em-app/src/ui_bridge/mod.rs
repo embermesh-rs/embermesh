@@ -1020,7 +1020,13 @@ fn refusal(r: UiRefusal) -> SendError {
 /// The receiver as the screen shows it, from `available` (a module answered, or was not
 /// switched on yet: [`GpsLink::available`](embermesh::gps::GpsLink::available)) and the GPS
 /// snapshot. The position is only there after a real fix (a receiver reports 0, 0 before one).
-pub fn gps_status(available: bool, s: &embermesh::gps::GpsState) -> GpsStatus {
+/// `pos_at_ms` is when the position was measured ([`crate::gps::UiSnapshot`]); it is kept only
+/// with a position. The time, not an age: an age would change the status every second.
+pub fn gps_status(
+    available: bool,
+    s: &embermesh::gps::GpsState,
+    pos_at_ms: Option<u32>,
+) -> GpsStatus {
     let known = s.lat_e6 != 0 || s.lon_e6 != 0;
     GpsStatus {
         found: available,
@@ -1029,6 +1035,7 @@ pub fn gps_status(available: bool, s: &embermesh::gps::GpsState) -> GpsStatus {
         sats: s.sats,
         position_e6: known.then_some((s.lat_e6, s.lon_e6)),
         alt_m: known.then_some(s.alt_cm / 100),
+        pos_at_ms: pos_at_ms.filter(|_| known),
     }
 }
 
@@ -1312,6 +1319,12 @@ impl UiBridge {
                     || s.status
                         .as_ref()
                         .is_some_and(|st| st.battery != facts.battery)
+                    // The GPS switch and the receiver's answer are read by apps (`location.get`):
+                    // a switch-off shows at once, not at the next period.
+                    || s.status.as_ref().is_some_and(|st| {
+                        let switch = |g: &Option<GpsStatus>| g.map(|g| (g.found, g.on));
+                        switch(&st.gps) != switch(&facts.gps)
+                    })
             })
             .unwrap_or(false);
         if due {
@@ -2407,7 +2420,7 @@ mod tests {
     fn gps_status_shows_a_position_only_after_a_fix() {
         use embermesh::gps::GpsState;
         // Never switched on yet: found (no probe ran), off, nothing known.
-        let g = gps_status(true, &GpsState::default());
+        let g = gps_status(true, &GpsState::default(), Some(5));
         assert_eq!(
             g,
             GpsStatus {
@@ -2422,9 +2435,9 @@ mod tests {
             alt_cm: 999,
             ..GpsState::default()
         };
-        let g = gps_status(true, &s);
+        let g = gps_status(true, &s, Some(5));
         assert!(g.on && !g.fix && g.sats == 3);
-        assert_eq!((g.position_e6, g.alt_m), (None, None));
+        assert_eq!((g.position_e6, g.alt_m, g.pos_at_ms), (None, None, None));
         // A fix: position and altitude in metres (truncated).
         let s = GpsState {
             on: true,
@@ -2435,23 +2448,28 @@ mod tests {
             alt_cm: 1_299,
             utc: 7,
         };
-        let g = gps_status(true, &s);
+        let g = gps_status(true, &s, Some(4_000_000_000));
         assert_eq!(g.position_e6, Some((-33_854_667, 151_209_300)));
         assert_eq!(g.alt_m, Some(12));
+        assert_eq!(g.pos_at_ms, Some(4_000_000_000), "the time goes with it");
+        assert_eq!(gps_status(true, &s, None).pos_at_ms, None);
         // On the equator or the prime meridian a position is still a position.
-        let g = gps_status(true, &GpsState { lat_e6: 0, ..s });
+        let g = gps_status(true, &GpsState { lat_e6: 0, ..s }, Some(1));
         assert_eq!(g.position_e6, Some((0, 151_209_300)));
         // No module answered: not found, and never "on", whatever the switch says.
-        let g = gps_status(false, &s);
+        let g = gps_status(false, &s, Some(1));
         assert!(!g.found && !g.on);
         // The platform facts carry the position; their Debug does not print it.
         let facts = PlatformFacts {
-            gps: Some(gps_status(true, &s)),
+            gps: Some(gps_status(true, &s, Some(987_654))),
             ..FACTS
         };
         let d = alloc::format!("{facts:?}");
         assert!(
-            d.contains("position: <set>") && !d.contains("33854667") && !d.contains("151209300"),
+            d.contains("position: <set>")
+                && !d.contains("33854667")
+                && !d.contains("151209300")
+                && !d.contains("987654"),
             "{d}"
         );
     }
@@ -2510,6 +2528,41 @@ mod tests {
         t.bridge.exchange(&mut t.role, &mut sys, &facts);
         assert_eq!(t.ui.status().gps, Some(gps));
         assert!(t.ui.revisions().status > rev);
+    }
+
+    #[test]
+    fn a_gps_switched_off_shows_in_the_status_at_once() {
+        let mut t = T::new();
+        let on = GpsStatus {
+            found: true,
+            on: true,
+            fix: true,
+            sats: 7,
+            ..GpsStatus::default()
+        };
+        let exchange = |t: &mut T, gps: GpsStatus, dt: u32| {
+            let facts = PlatformFacts {
+                gps: Some(gps),
+                ..FACTS
+            };
+            t.t += dt;
+            t.rig.clock.set(t.t);
+            let mut sys = t.rig.sys();
+            t.bridge.exchange(&mut t.role, &mut sys, &facts);
+            t.ui.status().gps
+        };
+        assert_eq!(exchange(&mut t, on, STATUS_PERIOD_MS), Some(on));
+        // Less than a second later: the switch is seen in the same exchange.
+        let off = GpsStatus { on: false, ..on };
+        assert_eq!(exchange(&mut t, off, 10), Some(off));
+        // And back on, as well as a receiver that stops answering.
+        assert_eq!(exchange(&mut t, on, 10), Some(on));
+        let gone = GpsStatus { found: false, ..on };
+        assert_eq!(exchange(&mut t, gone, 10), Some(gone));
+        // Anything else waits for the period: a new satellite count is not worth a refresh.
+        let more = GpsStatus { sats: 8, ..gone };
+        assert_eq!(exchange(&mut t, more, 10), Some(gone));
+        assert_eq!(exchange(&mut t, more, STATUS_PERIOD_MS), Some(more));
     }
 
     #[test]
@@ -5017,7 +5070,10 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for (i, &id) in SettingId::ALL.iter().enumerate() {
             assert_eq!(id as usize, i, "slots are indexed by the id");
-            assert!(seen.insert(settings::pref_of(id)), "{id:?}");
+            match settings::pref_of(id) {
+                Some(pref) => assert!(seen.insert(pref), "{id:?}"),
+                None => assert_eq!(id, SettingId::AppVolume),
+            }
         }
         for v in [
             SettingValue::Action,

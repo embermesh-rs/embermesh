@@ -12,9 +12,13 @@ use em_lua::vm::End;
 
 use super::card::Card;
 use super::device::{Play, Played, Step, play};
+use crate::app::app_api::{Note, SoundCmd};
 use crate::geom::WIDTH;
 use crate::model::ConvId;
 use crate::theme::HEADER;
+
+#[path = "back_tests.rs"]
+mod back;
 
 /// A directory of its own that is removed at the end of the test.
 struct Dir(PathBuf);
@@ -31,7 +35,16 @@ impl Dir {
     fn app(&self, perms: &str, main: &str) -> PathBuf {
         let app = self.0.join("TEST");
         std::fs::create_dir_all(&app).expect("a directory");
-        let mut cfg = String::from("api=1\nid=TEST\nname=Test\nversion=1\n");
+        // The permissions of `api=2` need it; the others keep what the apps of the card have.
+        let api = if perms.contains("location")
+            || perms.contains("sound")
+            || perms.contains("background")
+        {
+            2
+        } else {
+            1
+        };
+        let mut cfg = format!("api={api}\nid=TEST\nname=Test\nversion=1\n");
         if !perms.is_empty() {
             cfg.push_str(&format!("permissions={perms}\n"));
         }
@@ -161,7 +174,7 @@ fn snake_is_played_and_its_best_score_is_there_the_next_time() {
 #[test]
 fn snake_closed_in_the_middle_of_a_game_keeps_its_best_score() {
     let dir = Dir::new("snake-hold");
-    let p = dir.sample("SNAKE", &[&EATS[..], &["hold"]].concat());
+    let p = dir.sample("SNAKE", &[&EATS[..], &["shift+$"]].concat());
     assert_eq!(p.end, End::Stopped);
     assert_eq!(dir.saved("SNAKE"), [pair("best", "3")]);
 }
@@ -644,9 +657,9 @@ fn an_app_that_ends_while_the_user_is_asked_sends_nothing() {
     }
     // The user closes it. Once the user has pressed "Send" the message goes out all the same.
     let press = ["click", "wait 1500", "right", "wait 700"];
-    let p = dir.run_all(ASKS, &[&press[..], &["hold"]].concat());
+    let p = dir.run_all(ASKS, &[&press[..], &["shift+$"]].concat());
     assert_eq!((p.end, p.sent.len()), (End::Stopped, 0));
-    let p = dir.run_all(ASKS, &[&press[..], &["enter", "hold"]].concat());
+    let p = dir.run_all(ASKS, &[&press[..], &["enter", "shift+$"]].concat());
     assert_eq!((p.end, p.sent.len()), (End::Stopped, 1));
     assert!(!p.log.contains("sent"), "nobody is there to be told");
     // Without the card it is the same as with it.
@@ -761,7 +774,7 @@ fn a_slow_card_does_not_hold_an_app() {
             .expect("it opens");
         assert_eq!((p.end, p.log.as_str()), (End::Stopped, want));
         // Closed while it waits for the card: it never hears of it.
-        let p = dir.play(app.clone(), &["hold"], how).expect("it opens");
+        let p = dir.play(app.clone(), &["shift+$"], how).expect("it opens");
         assert_eq!((p.end, p.log.as_str()), (End::Stopped, ""));
     }
 }
@@ -831,7 +844,7 @@ fn an_app_gets_only_what_was_allowed() {
     assert_eq!(p.log, "false\nfalse\nfalse\nfalse\ntrue\ttrue\n");
     // One made for a newer firmware does not open at all.
     let app = dir.app("", main);
-    let cfg = "api=2\nid=TEST\nname=Test\nversion=1\n";
+    let cfg = "api=3\nid=TEST\nname=Test\nversion=1\n";
     std::fs::write(app.join("app.cfg"), cfg).expect("written");
     let e = dir.play(app, &[], Play::default()).expect_err("too new");
     assert!(e.contains("NeedsNewer"), "{e}");
@@ -890,4 +903,182 @@ fn steps_are_read_from_words() {
     assert_eq!(steps_of(&["message #12 hi there"]), [want]);
     let long = format!("message #0 {}", "x".repeat(161));
     assert!(Step::parse(&long).is_err());
+}
+
+// ---- location ----
+
+/// An app that prints what `location.get` says whenever a message comes in.
+const WHERE: &str = r#"
+    messages.on(function()
+      local l, why = location.get()
+      if not l then print(why) return end
+      print(l.on, l.fix, l.sats, l.lat, l.lon, l.age)
+    end)
+"#;
+
+#[test]
+fn an_app_with_location_sees_what_the_simulated_gps_does() {
+    let dir = Dir::new("where");
+    let app = dir.app("location,messages.read", WHERE);
+    let steps = [
+        "message #0 a",
+        "gps off",
+        "message #0 b",
+        "gps nofix",
+        "message #0 c",
+        "gps cold",
+        "message #0 d",
+        "gps 48.1173 -11.5167",
+        "message #0 e",
+        "wait 5000",
+        "message #0 f",
+    ];
+    let p = dir.play(app, &steps, Play::default()).expect("it opens");
+    assert_eq!(p.end, End::Stopped);
+    let fixed = "true\ttrue\t9\t48117300\t11516667\t12";
+    let want = [
+        fixed,
+        "false\tfalse\t0\tnil\tnil\tnil",
+        "true\tfalse\t2\t48117300\t11516667\t12",
+        "true\tfalse\t0\tnil\tnil\tnil",
+        "true\ttrue\t9\t48117300\t-11516700\t12",
+        // The age of the simulated position does not depend on how long the run took.
+        "true\ttrue\t9\t48117300\t-11516700\t12",
+    ];
+    assert_eq!(p.log, want.join("\n") + "\n");
+}
+
+#[test]
+fn an_app_without_the_permission_gets_an_error_not_a_position() {
+    let dir = Dir::new("where-denied");
+    let main = "print(pcall(location.get))";
+    let p = dir.run(main, &["wait 1"]);
+    assert!(p.log.starts_with("false\t"), "{}", p.log);
+    assert!(!p.log.contains("48117300"), "{}", p.log);
+}
+
+#[test]
+fn location_needs_api_2_in_the_description() {
+    let dir = Dir::new("where-api");
+    let app = dir.app("location", "print(1)");
+    let cfg = "api=1\nid=TEST\nname=Test\nversion=1\npermissions=location\n";
+    std::fs::write(app.join("app.cfg"), cfg).expect("written");
+    let e = dir.play(app, &[], Play::default()).expect_err("api 1");
+    assert!(e.contains("BadCfg"), "{e}");
+}
+
+// ---- sound ----
+
+#[test]
+fn what_an_app_plays_is_there_to_see() {
+    let dir = Dir::new("sound");
+    let main = r#"
+        print(sound.play({ { 440, 200 }, { 0, 50 }, { 880, 200 } }))
+        timer.after(1000, function() print(sound.stop()) end)
+        input.on(function() end)
+    "#;
+    let p = dir
+        .play(
+            dir.app("fullscreen,sound", main),
+            &["wait 2000"],
+            Play::default(),
+        )
+        .expect("it opens");
+    assert_eq!(p.log, "true\ntrue\n");
+    let note = |hz, ms| Note { hz, ms };
+    let notes = [note(440, 200), note(0, 50), note(880, 200)];
+    let play = SoundCmd::Play(notes.into_iter().collect());
+    assert_eq!(p.sounds, [(0, play), (1000, SoundCmd::Stop)]);
+}
+
+#[test]
+fn what_cannot_be_played_is_an_error() {
+    let dir = Dir::new("sound-bad");
+    // Each of them as an app might write it.
+    let main = r#"
+        local big, long = {}, {}
+        for i = 1, 33 do big[i] = { 440, 10 } end
+        for i = 1, 6 do long[i] = { 440, 2000 } end
+        local bad = {
+          {}, { 440, 200 }, { {} }, { { 440 } }, { { 440, 200, 1 } }, { { hz = 440, ms = 200 } },
+          { { "440", 200 } }, { { 99, 200 } }, { { 4001, 200 } }, { { 440, 9 } }, { { 440, 2001 } },
+          { { -1, 200 } }, { { 440.5, 200 } }, "440", 440, true, big, long,
+        }
+        local n = 0
+        for _, notes in ipairs(bad) do
+          local ok = pcall(sound.play, notes)
+          if not ok then n = n + 1 end
+        end
+        print(n == #bad, pcall(sound.play), pcall(sound.play, nil))
+        local huge = {}
+        for i = 1, 1000 do huge[i] = { 440, 10 } end
+        print(sound.play(huge))
+    "#;
+    let app = dir.app("fullscreen,sound", main);
+    let p = dir
+        .play(app, &["wait 5000"], Play::default())
+        .expect("it opens");
+    assert_eq!(p.end, End::Finished, "{}", p.log);
+    let mut lines = p.log.lines();
+    let first = lines.next().unwrap_or_default();
+    assert!(first.starts_with("true\tfalse\t"), "{first}");
+    assert_eq!(lines.next(), Some("nil\ttoo big"));
+    assert_eq!(p.sounds, []);
+}
+
+#[test]
+fn an_app_without_the_permission_plays_nothing() {
+    let dir = Dir::new("sound-denied");
+    let main = "print(pcall(sound.play, {{440, 100}})) print(pcall(sound.stop))";
+    let p = dir.run(main, &["wait 1"]);
+    assert_eq!(p.log.matches("false\t").count(), 2, "{}", p.log);
+    assert_eq!(p.sounds, []);
+}
+
+#[test]
+fn an_app_that_plays_in_a_loop_is_slowed_down() {
+    let dir = Dir::new("sound-loop");
+    let main = "for i = 1, 23 do sound.play({{440, 10}}) end print(timer.now())";
+    let app = dir.app("fullscreen,sound", main);
+    let p = dir
+        .play(app, &["wait 9000"], Play::default())
+        .expect("it opens");
+    assert_eq!(p.end, End::Finished);
+    // Three at once, then one in 100 ms.
+    let at: Vec<u64> = p.sounds.iter().map(|(at, _)| *at).collect();
+    assert_eq!(at[..5], [0, 0, 0, 100, 200]);
+    assert_eq!((at.len(), at[22]), (23, 2_000));
+}
+
+#[test]
+fn the_gps_step_reads_off_nofix_cold_and_a_place() {
+    use super::device::Gps;
+    let one = |s: &str| steps_of(&[s]);
+    assert_eq!(one("gps off"), [Step::Gps(Gps::Off)]);
+    assert_eq!(one("gps nofix"), [Step::Gps(Gps::NoFix)]);
+    assert_eq!(one("gps cold"), [Step::Gps(Gps::Cold)]);
+    assert_eq!(
+        one("gps 48.1173 -11.5167"),
+        [Step::Gps(Gps::At(48_117_300, -11_516_700))]
+    );
+    assert_eq!(
+        one("gps 90 180"),
+        [Step::Gps(Gps::At(90_000_000, 180_000_000))]
+    );
+    assert_eq!(one("gps -0.000001 0"), [Step::Gps(Gps::At(-1, 0))]);
+    for bad in [
+        "gps",
+        "gps on",
+        "gps 1",
+        "gps 1 2 3",
+        "gps a b",
+        "gps 90.1 0",
+        "gps 0 180.5",
+        "gps nan 0",
+        "gps 0 inf",
+        "gps OFF",
+        "gps  off",
+    ] {
+        assert!(Step::parse(bad).is_err(), "{bad:?}");
+    }
 }

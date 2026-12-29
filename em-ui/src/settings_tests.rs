@@ -387,6 +387,145 @@ fn cancel_reverts_and_saves_nothing() {
     assert_eq!(number(&ui).value, 60, "it opens at the saved value again");
 }
 
+// ---- sound: the volume of apps ----------------------------------------------------------------
+
+#[test]
+fn a_new_volume_is_saved_and_heard_once_it_is_confirmed() {
+    let mut n = FakeNode::sample();
+    let mut ui = open_setting(&mut n, Page::Sound, SettingId::AppVolume, T);
+    // Moving over the levels plays nothing.
+    down(&mut ui, &mut n);
+    down(&mut ui, &mut n);
+    assert!(n.samples.is_empty() && n.set_log.is_empty());
+    enter(&mut ui, &mut n);
+    settle(&mut ui, &mut n, T + 10);
+    assert_eq!(n.value_of(SettingId::AppVolume), Some(SettingValue::Int(3)));
+    assert_eq!(n.samples, [3]);
+    assert!(ui.editor().is_none());
+    // Off is silent, and is kept.
+    let mut ui = open_setting(&mut n, Page::Sound, SettingId::AppVolume, T);
+    for _ in 0..3 {
+        up(&mut ui, &mut n);
+    }
+    enter(&mut ui, &mut n);
+    settle(&mut ui, &mut n, T + 10);
+    assert_eq!(n.value_of(SettingId::AppVolume), Some(SettingValue::Int(0)));
+    assert_eq!(n.samples, [3]);
+}
+
+/// Chooses the row `steps` above the one with the focus, and has the node refuse it.
+fn refused_volume(steps: usize, why: &'static str) -> (FakeNode, Ui) {
+    let mut n = FakeNode::sample();
+    n.refuse = Some((SettingId::AppVolume, why));
+    let mut ui = open_setting(&mut n, Page::Sound, SettingId::AppVolume, T);
+    if steps == 0 {
+        down(&mut ui, &mut n);
+    }
+    for _ in 0..steps {
+        up(&mut ui, &mut n);
+    }
+    enter(&mut ui, &mut n);
+    (n, ui)
+}
+
+/// What the row on the Sound page says.
+fn volume_row(n: &mut FakeNode) -> Option<SettingValue> {
+    let ui = open_page(n, Page::Sound, T);
+    let state = settings::state(&ui.settings_states, SettingId::AppVolume);
+    state.map(|st| st.value.clone())
+}
+
+#[test]
+fn a_volume_the_flash_did_not_take_is_said_and_can_be_tried_again() {
+    use crate::setting::{VOLUME_HELD, VOLUME_LOST};
+    // A step up: nothing has changed.
+    let (mut n, mut ui) = refused_volume(0, VOLUME_LOST);
+    ui.sync(&mut n, T + 10);
+    assert_eq!(refusal(&ui).as_deref(), Some(VOLUME_LOST));
+    let said = std::format!("Not saved: {VOLUME_LOST}");
+    assert_eq!(ui.flash_ref(), Some((said.as_str(), true)));
+    assert_eq!(volume_row(&mut n), Some(SettingValue::Int(1)));
+    n.refuse = None;
+    enter(&mut ui, &mut n);
+    settle(&mut ui, &mut n, T + 20);
+    assert!(ui.editor().is_none());
+    assert_eq!(ui.flash_ref(), Some(("Saved", false)));
+    assert_eq!(volume_row(&mut n), Some(SettingValue::Int(2)));
+    // Off: it holds all the same, and the row says so.
+    let (mut n, mut ui) = refused_volume(1, VOLUME_HELD);
+    n.put(SettingId::AppVolume, SettingValue::Int(0));
+    ui.sync(&mut n, T + 10);
+    assert_eq!(refusal(&ui).as_deref(), Some(VOLUME_HELD));
+    assert_eq!(volume_row(&mut n), Some(SettingValue::Int(0)));
+    n.refuse = None;
+    enter(&mut ui, &mut n);
+    settle(&mut ui, &mut n, T + 20);
+    assert!(ui.editor().is_none());
+    assert_eq!(
+        n.set_log.last().map(|(id, _)| *id),
+        Some(SettingId::AppVolume)
+    );
+    // Both lines fit.
+    let font = crate::text::Face::Small.font();
+    for why in [VOLUME_HELD, VOLUME_LOST] {
+        let line = std::format!("Not saved: {why}");
+        assert!(crate::text::width(&font, &line) <= 304, "{line}");
+    }
+}
+
+#[cfg(feature = "apps")]
+#[test]
+fn a_sample_without_memory_is_said_and_the_level_kept() {
+    let mut n = FakeNode::sample();
+    n.shelf_on = true;
+    n.no_sample = true;
+    let mut ui = open_setting(&mut n, Page::Sound, SettingId::AppVolume, T);
+    down(&mut ui, &mut n);
+    enter(&mut ui, &mut n);
+    settle(&mut ui, &mut n, T + 10);
+    let toast = ui.toast.as_ref().expect("a toast");
+    assert_eq!(toast.title.as_str(), "No sample");
+    assert_eq!(toast.text.as_str(), "Not enough memory now.");
+    assert_eq!(n.value_of(SettingId::AppVolume), Some(SettingValue::Int(2)));
+}
+
+#[test]
+fn a_node_without_sound_has_no_sound_page() {
+    let mut n = FakeNode::sample();
+    n.missing.push(SettingId::AppVolume);
+    let mut ui = booted(&mut n);
+    key(&mut ui, &mut n, b'e', T);
+    assert!(!ui.menu.contains(&settings::Entry::Page(Page::Sound)));
+    assert!(ui.menu.contains(&settings::Entry::Page(Page::Display)));
+}
+
+#[test]
+fn a_volume_that_cannot_be_set_now_says_why() {
+    let mut n = FakeNode::sample();
+    n.off_now
+        .push((SettingId::AppVolume, "Sound is not available now."));
+    let mut ui = open_page(&mut n, Page::Sound, T);
+    let row = &ui.info_rows[0];
+    assert_eq!(row.help(), Some("Sound is not available now."));
+    enter(&mut ui, &mut n);
+    assert!(ui.editor().is_none());
+}
+
+#[test]
+fn a_volume_alone_does_not_make_a_node_with_settings() {
+    // A node of the older kind, which offers only its name, radio and power, beside a platform with a
+    // loudspeaker.
+    let mut n = FakeNode::sample();
+    let keep = SettingId::AppVolume;
+    n.missing = SettingId::ALL
+        .iter()
+        .copied()
+        .filter(|id| *id != keep)
+        .collect();
+    let ui = open_page(&mut n, Page::Radio, T);
+    assert!(settings::state(&ui.settings_states, SettingId::TxPower).is_some());
+}
+
 // ---- display: brightness preview and the screen timeout -----------------------------------------
 
 #[test]
@@ -1310,6 +1449,7 @@ fn every_setting_the_node_offers_has_a_row() {
         Page::Mesh,
         Page::Location,
         Page::Display,
+        Page::Sound,
         Page::Danger,
     ] {
         let ui = open_page(&mut n, page, T);

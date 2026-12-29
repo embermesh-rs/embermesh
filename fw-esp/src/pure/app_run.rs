@@ -15,6 +15,9 @@
 //! - While the card fails in a request of an app, the message history cannot be written. After
 //!   [`LOSSES_MAX`] such failures in a run the app gets nothing more from the card, and nothing is saved.
 //!   A success in between changes nothing about that: the app would go on to the same bad place.
+//! - An app that the user has left goes on being served and saved here, by the rules of
+//!   [`super::app_back`]. While one is kept, [`Running::is_over`] is as far away as in front, so no other
+//!   app starts.
 //! - Every answer of the storage task is known by its ticket ([`Running::answer`]). One that nobody
 //!   waits for any more changes nothing.
 
@@ -24,8 +27,9 @@ use alloc::vec::Vec;
 
 use em_appkit::cfg::{AppId, Perms};
 use em_lua::host::Reply;
-use em_ui::app::app_api::{self, AppApi, AssetErr, AssetRead, DataState, Served, Ticket};
-use em_ui::model::UiNode;
+use em_ui::app::app_api::{self, AppApi, AssetErr, AssetRead, DataState, Served, SoundCmd, Ticket};
+use em_ui::app::app_page::Shown;
+use em_ui::model::{AppRun, UiNode};
 use em_ui::screens::appui::AppUi;
 use em_ui::screens::sendpage::{PromptEnd, SendDraft};
 
@@ -70,6 +74,8 @@ enum Open {
     None,
     /// To be served at this time.
     At(u64),
+    /// The same, and only the background is why it waits.
+    Rest(u64),
     /// An asset is being read for it.
     Asset,
 }
@@ -191,6 +197,40 @@ impl Running {
         card.losses().wrapping_sub(self.losses) >= LOSSES_MAX
     }
 
+    // ---- in the background -----------------------------------------------------------------------
+
+    /// Which run this is, as the UI knows it.
+    pub fn run(&self) -> AppRun {
+        self.shown().run
+    }
+
+    /// What the UI, the keys and the trackball go by ([`AppApi::shown`]).
+    pub fn shown(&self) -> Shown {
+        self.api.shown()
+    }
+
+    /// The user leaves the app, or is back. Whether it is so now: `false` when it has to stay in front
+    /// ([`AppApi::set_background`]). Then [`Running::take_sound`] has the end of what it plays.
+    #[must_use = "the app may have to stay in front"]
+    pub fn set_background(&mut self, on: bool) -> bool {
+        self.api.set_background(on)
+    }
+
+    /// Whether the user has left the app.
+    pub fn in_background(&self) -> bool {
+        self.api.in_background()
+    }
+
+    /// The device is about to restart: what is unsaved is saved with the next [`Running::keep`].
+    pub fn save_now(&mut self) {
+        self.api.save_now();
+    }
+
+    /// Whether everything the app has changed is on the card, or there is none to wait for.
+    pub fn is_saved(&self) -> bool {
+        self.api.is_saved()
+    }
+
     // ---- calls -----------------------------------------------------------------------------------
 
     /// The app has made a call: the next [`Running::serve`] is for it.
@@ -198,11 +238,17 @@ impl Running {
         self.open = Open::At(0);
     }
 
+    /// Whether the open call is put off only because the app is in the background. That is a rest, not the
+    /// app's own time.
+    pub fn rests(&self) -> bool {
+        matches!(self.open, Open::Rest(_))
+    }
+
     /// Whether [`Running::serve`] has something to do for the open call.
     pub fn due(&self, now_ms: u64) -> bool {
         match self.open {
             Open::None => false,
-            Open::At(at) => now_ms >= at,
+            Open::At(at) | Open::Rest(at) => now_ms >= at,
             Open::Asset => {
                 self.asset.as_ref().is_some_and(|a| a.got.is_some())
                     || self.api.next_due(now_ms).is_some_and(|at| now_ms >= at)
@@ -225,11 +271,15 @@ impl Running {
             reply: out,
         } = mail;
         let done = match self.open {
-            Open::At(at) if now_ms >= at => {
+            Open::At(at) | Open::Rest(at) if now_ms >= at => {
                 match self.api.serve(op, request, out, node, ui, now_ms) {
                     Served::Done(a) => Some(a),
-                    Served::Again { at_ms } => {
-                        self.open = Open::At(at_ms);
+                    Served::Again { at_ms, rest } => {
+                        self.open = if rest {
+                            Open::Rest(at_ms)
+                        } else {
+                            Open::At(at_ms)
+                        };
                         None
                     }
                     Served::Read(r) => self.read(r, out, card),
@@ -240,7 +290,7 @@ impl Running {
                 }
             }
             Open::Asset => self.asset_answer(out, card, now_ms),
-            Open::None | Open::At(_) => None,
+            Open::None | Open::At(_) | Open::Rest(_) => None,
         }?;
         self.open = Open::None;
         Some(Reply {
@@ -257,6 +307,14 @@ impl Running {
     /// The page about that message has ended: the code the app gets. `None` when the app has ended.
     pub fn prompt_ended(&mut self, end: PromptEnd, now_ms: u64) -> Option<u8> {
         self.api.prompt_ended(end, now_ms)
+    }
+
+    /// What the sound driver is to do for the app, once, after its call was answered. From an app that is
+    /// `closing` nothing is played any more, and what it asked for is forgotten.
+    pub fn take_sound(&mut self, closing: bool) -> Option<SoundCmd> {
+        self.api
+            .take_sound()
+            .filter(|c| !closing || *c == SoundCmd::Stop)
     }
 
     /// Whether the app is to be told about new messages. For each change of the node.
@@ -454,7 +512,7 @@ impl Running {
     /// When to call [`Running::serve`] and [`Running::keep`] at the latest, if nothing comes.
     pub fn next_due(&self, now_ms: u64) -> Option<u64> {
         let call = match self.open {
-            Open::At(at) => Some(at),
+            Open::At(at) | Open::Rest(at) => Some(at),
             Open::None | Open::Asset => None,
         };
         call.into_iter().chain(self.api.next_due(now_ms)).min()

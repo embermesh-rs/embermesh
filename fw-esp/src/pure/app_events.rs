@@ -3,6 +3,7 @@
 use core::fmt::Write as _;
 
 use em_lua::host::{Event, Phase};
+use em_ui::screens::appui::ITEM_DIALOG;
 use em_ui::{InputEvent, Key, TouchPhase};
 
 /// Events that wait for the app.
@@ -116,6 +117,20 @@ impl Events {
             return Some(Event::News);
         }
         self.queue.pop_front()
+    }
+
+    /// The user has left the app: what they did last is not for it any more. The choice of a button in a
+    /// dialog stays, for which the app waits, and so does what does not come from the user. The lift of a
+    /// finger that is down is to be pushed after this ([`Input::cancel`]).
+    pub fn leave(&mut self) {
+        let mut kept = heapless::Deque::new();
+        while let Some(ev) = self.queue.pop_front() {
+            if matches!(ev, Event::Ui { item, .. } if item == ITEM_DIALOG) {
+                // It has the length of the one it came from.
+                let _ = kept.push_back(ev);
+            }
+        }
+        self.queue = kept;
     }
 
     /// Forgets everything. Nobody is held back any more.
@@ -295,6 +310,33 @@ mod tests {
         q.push(Event::Answer { code: 0 });
         q.clear();
         assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn what_the_user_did_before_leaving_is_not_for_the_app() {
+        let ev = |phase| Event::Touch { x: 1, y: 1, phase };
+        let ui = |item| Event::Ui {
+            page: 1,
+            item,
+            arg: 1,
+        };
+        let mut q = Events::new();
+        q.push(ev(Phase::Down));
+        for e in [ui(3), ui(ITEM_DIALOG), Event::Click, Event::Key(1)] {
+            q.push(e);
+        }
+        q.push(Event::News);
+        q.push(Event::Answer { code: 1 });
+        q.leave();
+        // The lift that the firmware puts there: the app has seen the finger before it was left.
+        q.push(ev(Phase::Up));
+        let want = [
+            Event::Answer { code: 1 },
+            Event::News,
+            ui(ITEM_DIALOG),
+            ev(Phase::Up),
+        ];
+        assert_eq!(drain(&mut q), want);
     }
 
     #[test]

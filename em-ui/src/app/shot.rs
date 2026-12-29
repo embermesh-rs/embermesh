@@ -150,6 +150,7 @@ fn settings_page(page: Page) -> Result<&'static str, Refusal> {
         Page::Mesh => Ok("settings/mesh"),
         Page::Location => Ok("settings/location"),
         Page::Display => Ok("settings/display"),
+        Page::Sound => Ok("settings/sound"),
         Page::Storage => Ok("settings/storage"),
         Page::Keys => Ok("settings/keys"),
         Page::Danger => Ok("settings/danger"),

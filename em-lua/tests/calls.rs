@@ -313,6 +313,17 @@ fn every_function_asks_for_its_operation() {
             call::SEND_ASK,
             vec![s("#0"), s("hi")],
         ),
+        ("location.get(1)", call::LOCATION_GET, vec![]),
+        (
+            "sound.play({{440, 200}, {0, 50}})",
+            call::SOUND_PLAY,
+            vec![V::Array(vec![
+                V::Array(vec![int(440), int(200)]),
+                V::Array(vec![int(0), int(50)]),
+            ])],
+        ),
+        ("sound.play()", call::SOUND_PLAY, vec![nil()]),
+        ("sound.stop(1)", call::SOUND_STOP, vec![]),
         (
             "ui.dialog{text = 'Sure?', buttons = {'Yes', 'No'}, on_pick = log}",
             call::UI_DIALOG,
@@ -468,10 +479,11 @@ fn several_results_come_one_by_one() {
 fn without_a_mailbox_every_call_is_unsupported() {
     let src = format!(
         "{SHOW} try(node.info) try(store.set, 'k', print) try(ui.page, {{items = {{}}}})
-         try(ui.dialog, {{}}) try(messages.on, log) try(send.ask, {{}})"
+         try(ui.dialog, {{}}) try(messages.on, log) try(send.ask, {{}})
+         try(location.get) try(sound.play, {{}}) try(sound.stop)"
     );
     let log = common::output(&src);
-    assert_eq!(log, "true nil \"unsupported\"\n".repeat(6), "and it ends");
+    assert_eq!(log, "true nil \"unsupported\"\n".repeat(9), "and it ends");
 }
 
 // --- limits --------------------------------------------------------------------------------------

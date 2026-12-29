@@ -464,6 +464,51 @@ fn the_card_comes_back_while_the_app_ends() {
 }
 
 #[test]
+fn a_halt_while_the_data_is_loaded_again_loses_nothing() {
+    // The load waits, or runs already.
+    for runs in [false, true] {
+        let mut b = Bench::new();
+        b.set(b"one");
+        b.eject();
+        b.turn(0);
+        b.card.jobs.opened(CARD);
+        b.turn(0);
+        let running = runs.then(|| b.card.jobs.next(true).expect("the load"));
+        b.card.jobs.halt();
+        b.end();
+        b.turn(0);
+        assert!(b.run.is_some() && b.saves.is_empty());
+        if running.is_some() {
+            assert!(b.card.jobs.halt_goes_on());
+            let store = b.card.jobs.store().unwrap().0;
+            b.card
+                .jobs
+                .finish(Ok(Answer::Loaded(Loaded::Nothing, store)));
+        }
+        b.settle();
+        assert!(b.run.is_none(), "it is over");
+        assert_eq!((b.saves.len(), b.told), (1, false));
+        // Without the halt's leave nothing else starts.
+        assert_eq!(b.card.ask(Request::Load(id())), Err(CardErr::Busy));
+    }
+}
+
+#[test]
+fn a_store_that_opens_during_a_halt_still_gets_the_last_changes() {
+    let mut b = Bench::new();
+    b.set(b"one");
+    b.eject();
+    b.turn(0);
+    b.card.jobs.halt();
+    b.card.jobs.opened(CARD);
+    b.turn(0);
+    b.end();
+    b.settle();
+    assert!(b.run.is_none());
+    assert_eq!(b.saves.len(), 1);
+}
+
+#[test]
 fn without_a_card_the_end_waits_for_nothing() {
     let mut b = Bench::new();
     b.set(b"one");
@@ -720,6 +765,55 @@ fn an_app_that_asks_too_fast_waits_in_its_call() {
 }
 
 #[test]
+fn waiting_for_a_file_in_the_background_is_a_rest() {
+    let mut b = left();
+    let mut waits = 0;
+    for _ in 0..10 {
+        b.run().called();
+        assert!(!b.run().rests(), "it has just asked");
+        while b.serve(call::ASSETS_READ, &asset()).is_none() {
+            if b.run().rests() {
+                waits += 1;
+                let now = b.now;
+                b.now = b.run().next_due(now).unwrap();
+                assert!(b.run().rests(), "until it is served");
+            } else {
+                b.settle();
+            }
+        }
+        assert!(!b.run().rests());
+    }
+    assert!(waits > 5, "{waits}");
+    // In front, and with any other call, the wait is the app's own time.
+    let mut b = Bench::new();
+    let mut waits = 0;
+    for _ in 0..10 {
+        b.run().called();
+        while b.serve(call::ASSETS_READ, &asset()).is_none() {
+            assert!(!b.run().rests());
+            if b.run().open == Open::Asset {
+                b.settle();
+            } else {
+                waits += 1;
+                let now = b.now;
+                b.now = b.run().next_due(now).unwrap();
+            }
+        }
+    }
+    assert!(waits > 5, "{waits}");
+    let mut b = left();
+    let page = request(&[]);
+    for _ in 0..6 {
+        b.run().called();
+        while b.serve(call::UI_PAGE, &page).is_none() {
+            assert!(!b.run().rests());
+            let now = b.now;
+            b.now = b.run().next_due(now).unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_dead_call_is_never_answered() {
     let mut b = Bench::new();
     b.run().called();
@@ -768,4 +862,150 @@ fn answers_for_somebody_else_come_back() {
     let done = (t, Ok(Answer::Apps(Vec::new(), false)));
     let now = b.now;
     assert!(b.run().answer(done, now).is_some_and(|d| d.0 == t));
+}
+
+// ---- sound --------------------------------------------------------------------------------------
+
+/// `sound.play({{440, 100}})`.
+fn play() -> Vec<u8> {
+    let mut buf = vec![0; 64];
+    let mut w = Writer::new(&mut buf);
+    for v in [
+        Value::Array(1),
+        Value::Array(1),
+        Value::Array(2),
+        Value::Int(440),
+        Value::Int(100),
+    ] {
+        w.value(v).unwrap();
+    }
+    w.written().to_vec()
+}
+
+/// An app whose first sound was served, and is not at the driver yet.
+fn with_sound() -> Bench {
+    let mut b = Bench::new();
+    b.run = Some(Running::new(id(), Perms::SOUND, None, 0));
+    b.run().called();
+    let reply = b.serve(call::SOUND_PLAY, &play()).expect("an answer");
+    assert_eq!(reply.status, OK);
+    b
+}
+
+#[test]
+fn what_an_app_plays_gets_to_the_driver_once() {
+    let mut b = with_sound();
+    assert!(matches!(b.run().take_sound(false), Some(SoundCmd::Play(_))));
+    assert_eq!(b.run().take_sound(false), None);
+}
+
+#[test]
+fn an_app_that_is_being_closed_plays_nothing() {
+    // It is noticed after the call was served.
+    let mut b = with_sound();
+    assert_eq!(b.run().take_sound(true), None);
+    assert_eq!(b.run().take_sound(false), None, "it does not come later");
+    // To stop is no harm.
+    assert_eq!(b.call(call::SOUND_STOP, &[]), OK);
+    assert_eq!(b.run().take_sound(true), Some(SoundCmd::Stop));
+    // The app has ended before anybody asked.
+    let mut b = with_sound();
+    b.end();
+    assert_eq!(b.run().take_sound(false), None);
+}
+
+#[test]
+fn a_play_that_is_put_off_is_dropped_with_the_app() {
+    let mut b = with_sound();
+    loop {
+        b.run().called();
+        if b.serve(call::SOUND_PLAY, &play()).is_none() {
+            break;
+        }
+    }
+    let _ = b.run().take_sound(false);
+    let now = b.now;
+    let at = b.run().next_due(now).expect("it waits");
+    assert!(at > now && !b.run().due(now) && b.run().due(at));
+    b.end();
+    b.now = at;
+    assert!(!b.run().due(at));
+    assert_eq!(b.serve(call::SOUND_PLAY, &play()), None);
+    assert_eq!(b.run().take_sound(false), None);
+}
+
+/// An app that may run in the background, with sound, and was left.
+fn left() -> Bench {
+    let mut b = Bench::new();
+    let store = b.card.jobs.store().unwrap().0;
+    let saved = Saved {
+        data: DataState::loaded(None),
+        store,
+    };
+    let perms = Perms::BACKGROUND.with(Perms::SOUND);
+    b.run = Some(Running::new(id(), perms, Some(saved), 0));
+    assert!(b.run().set_background(true));
+    b
+}
+
+#[test]
+fn an_app_in_the_background_is_served_and_saved_but_not_heard() {
+    let mut b = left();
+    assert!(b.run().in_background());
+    assert_eq!(b.run().take_sound(false), Some(SoundCmd::Stop));
+    b.run().called();
+    let reply = b.serve(call::SOUND_PLAY, &play()).expect("an answer");
+    assert_eq!(reply.status, BUSY);
+    assert_eq!(b.run().take_sound(false), None);
+    // For an hour it changes its data every second.
+    for i in 0..3600u32 {
+        b.set(&i.to_be_bytes());
+        b.turn(1000);
+        b.work();
+        b.turn(0);
+    }
+    assert!((11..=13).contains(&b.saves.len()), "{}", b.saves.len());
+    // Before a restart, and when the user is back: at once.
+    for back in [false, true] {
+        let n = b.saves.len();
+        b.set(&[1, u8::from(back)]);
+        assert!(!b.run().is_saved());
+        if back {
+            assert!(b.run().set_background(false));
+        } else {
+            b.run().save_now();
+        }
+        b.settle();
+        assert!(b.run().is_saved());
+        assert_eq!(b.saves.len(), n + 1);
+    }
+}
+
+#[test]
+fn an_app_without_the_permission_is_not_left() {
+    let mut b = with_sound();
+    assert!(!b.run().set_background(true) && !b.run().in_background());
+    assert!(matches!(b.run().take_sound(false), Some(SoundCmd::Play(_))));
+}
+
+#[test]
+fn an_app_that_ends_in_the_background_saves_what_is_left() {
+    let mut b = left();
+    b.set(b"1");
+    b.settle();
+    let n = b.saves.len();
+    b.set(b"2");
+    b.end();
+    assert!(b.run.is_some());
+    b.settle();
+    assert!(b.run.is_none() && !b.told);
+    assert_eq!((b.saves.len(), b.card.closed), (n + 1, 1));
+}
+
+#[test]
+fn runs_are_told_apart() {
+    let (mut a, mut b) = (left(), left());
+    let (a, b) = (a.run().run(), b.run().run());
+    assert_eq!(a.id, b.id);
+    assert_ne!(a.number, b.number);
 }

@@ -6,7 +6,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use crate::app::Ui;
-use crate::app::app_page::AppEnd;
+use crate::app::app_page::{AppEnd, EndCause, Shown};
 use crate::canvas::Canvas;
 use crate::dirty::{DirtyList, StripPlan};
 use crate::geom::{HEIGHT, Rect, WIDTH};
@@ -144,6 +144,12 @@ pub struct FakeNode {
     /// The node opens apps from a card (off: the Apps list is as it was without the feature).
     #[cfg(feature = "apps")]
     pub shelf_on: bool,
+    /// The sample tones asked for with a new volume, by level.
+    pub samples: Vec<i32>,
+    /// There is no memory for one.
+    pub no_sample: bool,
+    /// Settings that cannot be used now, and why.
+    pub off_now: Vec<(SettingId, &'static str)>,
     /// Full keys of contacts by 6-byte prefix; a contact without an entry has the key made of its
     /// 8 shown bytes, repeated.
     #[cfg(feature = "apps")]
@@ -287,6 +293,9 @@ impl FakeNode {
             shelf: crate::sim_shelf::SimShelf::new(),
             #[cfg(feature = "apps")]
             shelf_on: false,
+            samples: Vec::new(),
+            no_sample: false,
+            off_now: Vec::new(),
             #[cfg(feature = "apps")]
             keys: Vec::new(),
             #[cfg(feature = "apps")]
@@ -863,6 +872,10 @@ impl FakeNode {
                 log_steps: &[],
             });
         }
+        if let Some((_, why)) = self.off_now.iter().find(|(i, _)| *i == id) {
+            d.supported = false;
+            d.reason = why;
+        }
         d
     }
 
@@ -1015,6 +1028,7 @@ fn sample_values() -> Vec<(SettingId, SettingValue)> {
         (ScreenTimeout, Int(60)),
         (Brightness, Int(100)),
         (WakeOnMessage, Bool(true)),
+        (AppVolume, Int(1)),
         (ContactOverflow, Bool(false)),
         (Restart, Action),
         (PowerOff, Action),
@@ -1536,6 +1550,18 @@ impl UiNode for FakeNode {
                     self.status.ble.enabled = *on;
                     self.status.ble.connected &= *on;
                     self.revs.status += 1;
+                    Ok(SetOutcome::Applied)
+                }
+                (SettingId::AppVolume, SettingValue::Int(level)) => {
+                    self.put(id, value.clone());
+                    // As the T-Deck does: the new level is heard at once.
+                    if *level != 0 {
+                        self.samples.push(*level);
+                        #[cfg(feature = "apps")]
+                        if self.no_sample {
+                            self.shelf.results.push_back(AppResult::NoSample);
+                        }
+                    }
                     Ok(SetOutcome::Applied)
                 }
                 (SettingId::Restart, _) => {
@@ -2481,6 +2507,7 @@ pub const SAMPLE_GPS_FIX: GpsStatus = GpsStatus {
     sats: 9,
     position_e6: Some((48_117_300, 11_516_667)),
     alt_m: Some(545),
+    pos_at_ms: Some(0),
 };
 
 /// A synced UI on the Settings page `page` of `n` (Advanced through the Radio page's link).
@@ -2561,12 +2588,31 @@ fn settings_scenarios(out: &mut Vec<(&'static str, Ui)>) {
         ("settings-bluetooth", Page::Bluetooth),
         ("settings-mesh", Page::Mesh),
         ("settings-display", Page::Display),
+        ("settings-sound", Page::Sound),
         ("settings-keys", Page::Keys),
         ("settings-danger", Page::Danger),
     ] {
         let mut n = FakeNode::sample();
         out.push((name, open_page(&mut n, page, t)));
     }
+    // The volume: its picker, the page while there is no output, and Off that the flash did not take.
+    let mut n = FakeNode::sample();
+    out.push((
+        "settings-sound-picker",
+        open_setting(&mut n, Page::Sound, SettingId::AppVolume, t),
+    ));
+    let mut n = FakeNode::sample();
+    n.off_now
+        .push((SettingId::AppVolume, "Sound is not available now."));
+    out.push(("settings-sound-not-now", open_page(&mut n, Page::Sound, t)));
+    let mut n = FakeNode::sample();
+    n.refuse = Some((SettingId::AppVolume, crate::setting::VOLUME_HELD));
+    let mut ui = open_setting(&mut n, Page::Sound, SettingId::AppVolume, t);
+    ball(&mut ui, &mut n, 0, -1, t);
+    key(&mut ui, &mut n, 13, t);
+    n.put(SettingId::AppVolume, SettingValue::Int(0));
+    ui.sync(&mut n, t + 10);
+    out.push(("settings-sound-not-saved", ui));
     // The Mesh page further down, the retry wait greyed while flood retries are Off.
     let mut n = FakeNode::sample();
     let mut ui = open_page(&mut n, Page::Mesh, t);
@@ -2645,6 +2691,7 @@ fn settings_scenarios(out: &mut Vec<(&'static str, Ui)>) {
                 sats: 3,
                 position_e6: Some((-33_854_667, 151_209_300)),
                 alt_m: Some(12),
+                pos_at_ms: Some(0),
             },
         ),
         (
@@ -3446,14 +3493,14 @@ fn shade_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     let mut n = FakeNode::sample();
     let mut ui = booted(&mut n);
     let error = crate::sim_app::sample_error();
-    ui.app_ended("Bouncer", AppEnd::Error(&error), t);
+    ui.app_front_ended("Bouncer", AppEnd::Error(&error), t);
     out.push(("app-error", ui));
     let mut ui = booted(&mut n);
-    ui.app_ended("Bouncer", AppEnd::Ended("It was busy for too long."), t);
+    ui.app_front_ended("Bouncer", AppEnd::Cause(EndCause::TooLong), t);
     out.push(("app-closed", ui));
     // One that has the screen and has not drawn yet.
     let mut ui = booted(&mut n);
-    ui.app_started("Bouncer", t);
+    ui.app_started("Bouncer", Shown::plain(), t);
     out.push(("app-waiting", ui));
 
     // No battery reading or clock yet, the radio in TX-off (no advert tile).
@@ -3465,6 +3512,20 @@ fn shade_scenarios(out: &mut Vec<(&'static str, Ui)>) {
     let mut ui = booted(&mut n);
     key(&mut ui, &mut n, b'q', t);
     out.push(("shade-no-battery-no-advert", ui));
+}
+
+/// The Sound page after a level was chosen whose sample could not be played.
+#[cfg(feature = "apps")]
+fn no_sample_picture() -> Vec<u8> {
+    let t = 1_000;
+    let mut n = FakeNode::sample();
+    n.shelf_on = true;
+    n.no_sample = true;
+    let mut ui = open_setting(&mut n, Page::Sound, SettingId::AppVolume, t);
+    ball(&mut ui, &mut n, 0, 1, t);
+    key(&mut ui, &mut n, 13, t);
+    ui.sync(&mut n, t + 10);
+    render_full(&ui)
 }
 
 /// Renders every scenario into `dir` as `<name>.png` (1x) and `<name>@3x.png` when `big`.
@@ -3482,6 +3543,16 @@ pub fn write_all(dir: &std::path::Path, big: bool) -> std::io::Result<Vec<String
     // The apps of the card.
     #[cfg(feature = "apps")]
     for (name, px) in crate::sim_shelf::captures() {
+        std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
+        if big {
+            std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;
+        }
+        names.push(String::from(name));
+    }
+    // No memory for the sample of a new volume. The answer comes with the results of the apps.
+    #[cfg(feature = "apps")]
+    {
+        let (name, px) = ("settings-sound-no-sample", no_sample_picture());
         std::fs::write(dir.join(std::format!("{name}.png")), to_png(&px, 1))?;
         if big {
             std::fs::write(dir.join(std::format!("{name}@3x.png")), to_png(&px, 3))?;

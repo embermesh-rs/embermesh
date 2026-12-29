@@ -89,6 +89,9 @@ impl Open {
 pub enum Row {
     /// A built-in app.
     Built(BuiltIn),
+    /// The app that runs in the background: the first row of all, in place of its row further down.
+    #[cfg(feature = "apps")]
+    Kept,
     /// "Allowed apps": the approvals, also those of apps that are not on the card.
     #[cfg(feature = "apps")]
     Allowed,
@@ -108,7 +111,7 @@ pub enum RowKey {
     /// "Allowed apps".
     #[cfg(feature = "apps")]
     Allowed,
-    /// The app of the card with this id.
+    /// The app of the card with this id, also while it runs in the background.
     #[cfg(feature = "apps")]
     Card(heapless::String<8>),
     /// A word about the card.
@@ -122,7 +125,7 @@ impl Row {
         match self {
             Row::Built(_) => true,
             #[cfg(feature = "apps")]
-            Row::Allowed | Row::Card(_) => true,
+            Row::Kept | Row::Allowed | Row::Card(_) => true,
             #[cfg(feature = "apps")]
             Row::Status(s) => s.focusable(),
         }
@@ -167,6 +170,11 @@ impl AppsView {
     pub fn key(&self, i: usize) -> Option<RowKey> {
         Some(match self.row(i)? {
             Row::Built(b) => RowKey::Built(b),
+            #[cfg(feature = "apps")]
+            Row::Kept => {
+                let id = self.card.kept.as_ref()?.run().id;
+                RowKey::Card(heapless::String::try_from(id.as_str()).ok()?)
+            }
             #[cfg(feature = "apps")]
             Row::Allowed => RowKey::Allowed,
             #[cfg(feature = "apps")]
@@ -252,6 +260,10 @@ impl AppsView {
     pub fn rebuild_from(&mut self, was: Option<RowKey>) {
         #[allow(unused_mut)]
         let mut rows: Vec<Row> = self.offered.iter().map(|&b| Row::Built(b)).collect();
+        #[cfg(feature = "apps")]
+        if self.card.supported && self.card.kept.is_some() {
+            rows.insert(0, Row::Kept);
+        }
         #[cfg(feature = "apps")]
         self.card.rows_into(&mut rows);
         self.rows = rows;

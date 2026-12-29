@@ -48,6 +48,10 @@ struct Fake {
     start_fails: Option<OpenFail>,
     /// The last app is still there.
     busy: bool,
+    /// The app in the background.
+    kept: Option<AppRun>,
+    /// What was asked for it.
+    asked: Vec<&'static str>,
     /// Requests that ran.
     ran: Vec<&'static str>,
 }
@@ -70,6 +74,19 @@ impl Platform for Fake {
     }
     fn app_busy(&self) -> bool {
         self.busy
+    }
+    fn kept(&self) -> Option<AppRun> {
+        self.kept
+    }
+    fn show(&mut self, run: AppRun) -> Result<(), AppCmdErr> {
+        assert_eq!(self.kept, Some(run));
+        self.asked.push("show");
+        Ok(())
+    }
+    fn close(&mut self, run: AppRun) -> Result<(), AppCmdErr> {
+        assert_eq!(self.kept, Some(run));
+        self.asked.push("close");
+        Ok(())
     }
     fn wifi_on(&self) -> bool {
         self.wifi
@@ -211,6 +228,8 @@ impl Bench {
             started: Vec::new(),
             start_fails: None,
             busy: false,
+            kept: None,
+            asked: Vec::new(),
             ran: Vec::new(),
         };
         for (i, name) in [("SNAKE", "snake"), ("DICE", "Dice")] {
@@ -1096,4 +1115,113 @@ fn a_start_waits_until_the_last_app_has_saved() {
     b.settle();
     assert_eq!(b.s.opening(), Opening::Failed(OpenFail::CardStopped));
     assert!(b.p.started.is_empty());
+}
+
+fn dice_run(number: u32) -> AppRun {
+    let id = id("DICE");
+    AppRun { id, number }
+}
+
+#[test]
+fn the_app_in_the_background_closes_only_when_another_is_about_to_start() {
+    let mut b = Bench::allowed();
+    // As the firmware does: kept, and so there.
+    b.p.kept = Some(dice_run(3));
+    b.p.busy = true;
+    b.open("SNAKE");
+    // Read and asked about, with the first one running.
+    assert!(!b.s.wants_room(&b.p));
+    b.allow(false);
+    b.settle();
+    assert!(b.s.wants_room(&b.p));
+    assert_ne!(b.p.ran.last(), Some(&"load"), "no data before the end");
+    // It has ended and still saves: nobody is to be closed, and nothing is loaded.
+    b.p.kept = None;
+    b.settle();
+    assert!(!b.s.wants_room(&b.p) && b.p.started.is_empty());
+    b.p.busy = false;
+    b.settle();
+    assert_eq!(b.p.started.len(), 1);
+}
+
+#[test]
+fn an_app_that_is_not_opened_in_the_end_leaves_the_kept_one_alone() {
+    let mut b = Bench::allowed();
+    b.p.kept = Some(dice_run(3));
+    b.p.busy = true;
+    // The owner says no.
+    b.open("SNAKE");
+    b.cmd(AppCmd::Cancel).unwrap();
+    b.settle();
+    assert!(!b.s.wants_room(&b.p));
+    // Or changes their mind while it waits.
+    b.open("SNAKE");
+    b.allow(false);
+    b.settle();
+    assert!(b.s.wants_room(&b.p));
+    b.cmd(AppCmd::Cancel).unwrap();
+    assert!(!b.s.wants_room(&b.p));
+    b.settle();
+    assert!(b.p.started.is_empty());
+    assert_eq!(b.p.kept, Some(dice_run(3)));
+}
+
+#[test]
+fn what_belongs_to_the_app_in_the_background_is_not_touched() {
+    let mut b = Bench::allowed();
+    b.p.saved.push((id("DICE"), Saved::Good(5)));
+    b.p.kept = Some(dice_run(3));
+    let ran = b.p.ran.len();
+    // Other code on the card changes nothing about that.
+    b.p.folders[1].2 = "-- 2".to_string();
+    for c in [
+        AppCmd::Open(id("DICE")),
+        AppCmd::Revoke(id("DICE")),
+        AppCmd::DeleteData(id("DICE")),
+    ] {
+        assert_eq!(b.cmd(c), Err(AppCmdErr::Busy), "{c:?}");
+    }
+    b.settle();
+    assert_eq!(b.p.ran.len(), ran, "nothing was read or deleted");
+    assert_eq!(b.allowed_apps().len(), 1);
+    // Another app's can be.
+    assert_eq!(b.cmd(AppCmd::DeleteData(id("SNAKE"))), Ok(()));
+    b.settle();
+    b.p.kept = None;
+    assert_eq!(b.cmd(AppCmd::Revoke(id("DICE"))), Ok(()));
+}
+
+#[test]
+fn show_and_close_are_for_one_run() {
+    let mut b = Bench::allowed();
+    for c in [AppCmd::Show(dice_run(3)), AppCmd::Close(dice_run(3))] {
+        assert_eq!(b.cmd(c), Err(AppCmdErr::NotFound), "none runs");
+    }
+    b.p.kept = Some(dice_run(3));
+    let other = AppRun {
+        id: id("SNAKE"),
+        number: 3,
+    };
+    for run in [dice_run(2), dice_run(4), other] {
+        for c in [AppCmd::Show(run), AppCmd::Close(run)] {
+            assert_eq!(b.cmd(c), Err(AppCmdErr::NotFound), "{c:?}");
+        }
+    }
+    assert!(b.p.asked.is_empty());
+    assert_eq!(b.cmd(AppCmd::Show(dice_run(3))), Ok(()));
+    assert_eq!(b.cmd(AppCmd::Close(dice_run(3))), Ok(()));
+    assert_eq!(b.p.asked, ["show", "close"]);
+}
+
+#[test]
+fn an_app_stays_in_the_background_only_with_its_approval() {
+    let mut b = Bench::allowed();
+    assert!(!AppShelf::may_stay(id("DICE"), &b.a), "not for that");
+    let mut x = b.a.iter().next().unwrap().clone();
+    x.perms = Perms::BACKGROUND;
+    b.a.put(x).unwrap();
+    assert!(AppShelf::may_stay(id("DICE"), &b.a));
+    assert!(!AppShelf::may_stay(id("SNAKE"), &b.a));
+    b.a.forget();
+    assert!(!AppShelf::may_stay(id("DICE"), &b.a));
 }

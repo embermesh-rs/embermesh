@@ -28,6 +28,41 @@ pub const fn poll_ms(screen_on: bool) -> u64 {
     if screen_on { POLL_ON_MS } else { POLL_OFF_MS }
 }
 
+/// So many polls in a row that failed on the bus itself mean that somebody holds it.
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+const STUCK_POLLS: u8 = 5;
+
+/// Whether the bus of the keyboard and the touch controller is stuck. Each transfer then takes its whole
+/// time limit, and the thread with it, so while it is the bus is polled every [`POLL_OFF_MS`] and the touch
+/// controller is left out.
+///
+/// Every error of a poll of the keyboard counts, except a missing acknowledgement: a line that is held does
+/// not always end in the time limit, but may also look like another master that has won the bus. Only an
+/// answer shows that the bus works, or the missing acknowledgement of a keyboard that is not there: the
+/// touch controller may be.
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BusWatch {
+    failures: u8,
+}
+
+#[cfg(any(feature = "lua-apps", not(target_os = "none")))]
+impl BusWatch {
+    /// The keyboard was polled. `failed`: with an error that is not a missing acknowledgement.
+    pub fn polled(&mut self, failed: bool) {
+        self.failures = if failed {
+            self.failures.saturating_add(1)
+        } else {
+            0
+        };
+    }
+
+    /// Whether the bus is taken for stuck.
+    pub fn is_stuck(self) -> bool {
+        self.failures >= STUCK_POLLS
+    }
+}
+
 /// What the input task does when the screen changed since its last look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScreenEdge {
@@ -523,6 +558,36 @@ mod tests {
         let n = f.len();
         let (a, b) = ubx_checksum(f, n - 2);
         f[n - 2] == a && f[n - 1] == b
+    }
+
+    #[test]
+    fn a_bus_is_stuck_after_some_failures_in_a_row_until_it_works() {
+        let mut bus = BusWatch::default();
+        assert!(!bus.is_stuck());
+        for _ in 0..3 {
+            for _ in 1..STUCK_POLLS {
+                bus.polled(true);
+                assert!(!bus.is_stuck());
+            }
+            // One that works in between, and it starts anew.
+            bus.polled(false);
+        }
+        // For far longer than the counter goes.
+        for n in 1..=1_000u32 {
+            bus.polled(true);
+            assert_eq!(bus.is_stuck(), n >= u32::from(STUCK_POLLS));
+        }
+        bus.polled(false);
+        assert!(!bus.is_stuck());
+    }
+
+    #[test]
+    fn an_absent_keyboard_is_no_stuck_bus() {
+        let mut bus = BusWatch::default();
+        for _ in 0..1_000 {
+            bus.polled(false);
+            assert!(!bus.is_stuck());
+        }
     }
 
     #[test]

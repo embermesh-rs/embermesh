@@ -235,6 +235,8 @@ pub fn tile_summary(ui: &Ui, s: Section) -> (HString<24>, Rgb565) {
             ),
             TEXT2,
         ),
+        #[cfg(feature = "apps")]
+        Section::Apps if ui.apps.card.kept.is_some() => (fmt!(24, "App running"), TEXT2),
         Section::Apps => match ui.apps.offered.len() {
             0 => (fmt!(24, "No apps"), DIM),
             1 => (fmt!(24, "1 app"), TEXT2),

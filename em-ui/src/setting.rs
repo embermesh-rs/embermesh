@@ -25,6 +25,11 @@ pub const PIN_RULE: &str = "PIN must be 6 digits, not starting with 0, or 0";
 /// The PIN the node uses when 0 is set.
 pub const DEFAULT_PIN: u32 = 123_456;
 
+/// Why a new volume of apps was not saved, which holds all the same until the restart.
+pub const VOLUME_HELD: &str = "flash error. It holds until the restart.";
+/// Why a new volume of apps was not saved, and does not hold either.
+pub const VOLUME_LOST: &str = "flash error. Try again.";
+
 /// Row label.
 pub fn label(id: SettingId) -> &'static str {
     use SettingId::*;
@@ -74,6 +79,7 @@ pub fn label(id: SettingId) -> &'static str {
         ScreenTimeout => "Screen timeout",
         Brightness => "Brightness",
         WakeOnMessage => "Wake on message",
+        AppVolume => "App volume",
         ContactOverflow => "Keep extra contacts",
         Restart => "Restart",
         PowerOff => "Power off",
@@ -144,6 +150,7 @@ pub fn help(id: SettingId) -> Option<&'static str> {
         ScreenTimeout => "How long the screen stays lit with no input.",
         Brightness => "Dimmer saves battery. Lowest is 10 %.",
         WakeOnMessage => "Light the screen when a message arrives and no phone is connected.",
+        AppVolume => "How loud apps play sounds. Off mutes them.",
         ContactOverflow | Restart | PowerOff | FactoryReset => return None,
     })
 }

@@ -60,6 +60,12 @@ pub struct SimShelf {
     pub rev: u32,
     served_perms: Perms,
     pending: Option<ShelfOut>,
+    /// The app that runs in the background.
+    kept: Option<AppRun>,
+    /// That one is to end.
+    closing: bool,
+    /// [`AppCmd::Show`] and [`AppCmd::Close`] for it, oldest first, until [`SimShelf::take_asked`].
+    asked: VecDeque<AppCmd>,
 }
 
 fn text<const N: usize>(s: &str) -> heapless::String<N> {
@@ -83,7 +89,14 @@ pub fn app_id(s: &str) -> AppId {
 
 /// The files of a small app: `APP.CFG` with these values and a `MAIN.LUA` that says `main`.
 pub fn app_files(id: &str, name: &str, version: &str, perms: &str, main: &str) -> Vec<FileBuf> {
-    let mut cfg = std::format!("api=1\nid={id}\nname={name}\nversion={version}\n");
+    // The permissions of `api=2` need it; the others keep what the apps of the card have.
+    let new = ["background", "sound", "location"];
+    let api = if new.iter().any(|p| perms.contains(p)) {
+        2
+    } else {
+        1
+    };
+    let mut cfg = std::format!("api={api}\nid={id}\nname={name}\nversion={version}\n");
     if !perms.is_empty() {
         cfg.push_str(&std::format!("permissions={perms}\n"));
     }
@@ -123,7 +136,36 @@ impl SimShelf {
             rev: 1,
             served_perms: Perms::FULLSCREEN,
             pending: None,
+            kept: None,
+            closing: false,
+            asked: VecDeque::new(),
         }
+    }
+
+    /// Says which app runs in the background now. When none does any more, the app that waited for its
+    /// end starts.
+    pub fn set_kept(&mut self, run: Option<AppRun>) {
+        self.kept = run;
+        self.closing = false;
+        self.asked.clear();
+        self.rev += 1;
+        self.settle();
+    }
+
+    /// The app in the background is to end, and cannot come back.
+    pub fn kept_closes(&mut self) {
+        self.closing = self.kept.is_some();
+        self.asked.retain(|c| !matches!(c, AppCmd::Show(_)));
+    }
+
+    /// Whether another app is about to start and waits for the end of the one in the background.
+    pub fn wants_slot(&self) -> bool {
+        self.kept.is_some() && matches!(self.pending, Some(ShelfOut::Start(..)))
+    }
+
+    /// What the user wants of the app in the background, once.
+    pub fn take_asked(&mut self) -> Option<AppCmd> {
+        self.asked.pop_front()
     }
 
     /// Serves these permissions from now on.
@@ -205,7 +247,7 @@ impl SimShelf {
         self.rev += 1;
     }
 
-    fn package(&self, id: AppId) -> Result<Package, Broken> {
+    pub(crate) fn package(&self, id: AppId) -> Result<Package, Broken> {
         match self.folders.iter().find(|(i, _)| *i == id) {
             Some((_, Folder::Files(f))) => Package::build(id, f.clone(), self.served_perms),
             Some((_, Folder::Broken(b))) => Err(*b),
@@ -231,7 +273,7 @@ impl SimShelf {
     }
 
     fn settle(&mut self) {
-        while !self.hold {
+        while !self.hold && !self.wants_slot() {
             let Some(out) = self.pending.take() else {
                 break;
             };
@@ -428,7 +470,17 @@ impl SimShelf {
         if self.busy {
             return Err(AppCmdErr::Busy);
         }
+        let kept = self.kept.map(|k| k.id);
         match c {
+            AppCmd::Open(id) | AppCmd::Revoke(id) | AppCmd::DeleteData(id) if kept == Some(id) => {
+                return Err(AppCmdErr::Busy);
+            }
+            AppCmd::Show(run) | AppCmd::Close(run) => {
+                if self.kept != Some(run) || (self.closing && matches!(c, AppCmd::Show(_))) {
+                    return Err(AppCmdErr::NotFound);
+                }
+                self.asked.push_back(c);
+            }
             AppCmd::Rescan => self.rev += 1,
             AppCmd::Open(id) => {
                 if !self.folders.iter().any(|(i, _)| *i == id) {
@@ -659,6 +711,43 @@ pub fn captures() -> Vec<(&'static str, Vec<u8>)> {
     key(&mut ui, &mut n, enter, t);
     out.push(("shelf-ask-five-perms-more", render_full(&ui)));
 
+    // An app that asks for all eight permissions: the first page as far as it scrolls, the second
+    // page, and Details of the same app once it is allowed.
+    let eight =
+        "fullscreen,contacts,channels,messages.read,messages.send,background,sound,location";
+    let mut n = sample_node();
+    n.shelf.serve(Perms::ALL);
+    n.shelf.add("EIGHT", "Everything", "1.0", eight, "-- all");
+    let mut ui = on_apps(&mut n, t);
+    focus_app(&mut ui, &mut n, "EIGHT", t);
+    key(&mut ui, &mut n, enter, t);
+    out.push(("shelf-ask-eight-perms", render_full(&ui)));
+    ball(&mut ui, &mut n, 1, 0, t);
+    for name in ["shelf-ask-eight-perms-more", "shelf-ask-eight-perms-more2"] {
+        key(&mut ui, &mut n, enter, t);
+        out.push((name, render_full(&ui)));
+    }
+    key(&mut ui, &mut n, enter, t);
+    ui.tick(&mut n, t + 3000);
+    out.push(("shelf-ask-eight-perms-warn", render_full(&ui)));
+    if let crate::screens::card_apps::Page::Ask(a) = &mut ui.apps.card.page {
+        a.scroll(200, t);
+    }
+    out.push(("shelf-ask-eight-perms-warn-scrolled", render_full(&ui)));
+    let mut n = sample_node();
+    n.shelf.serve(Perms::ALL);
+    n.shelf.add("EIGHT", "Everything", "1.0", eight, "-- all");
+    n.shelf.allow("EIGHT");
+    let mut ui = on_apps(&mut n, t);
+    focus_app(&mut ui, &mut n, "EIGHT", t);
+    key(&mut ui, &mut n, b'd', t);
+    ui.sync(&mut n, t);
+    out.push(("shelf-details-eight-perms", render_full(&ui)));
+    for _ in 0..12 {
+        ball(&mut ui, &mut n, 0, 1, t);
+    }
+    out.push(("shelf-details-eight-perms-scrolled", render_full(&ui)));
+
     let mut n = sample_node();
     n.shelf.add("SNAKE", "Snake", "1.2", "", "-- first");
     n.shelf.allow("SNAKE");
@@ -756,7 +845,7 @@ pub fn captures() -> Vec<(&'static str, Vec<u8>)> {
     out.push(("shelf-list-full", render_full(&ui)));
     let mut n = sample_node();
     let mut ui = on_apps(&mut n, t);
-    ui.app_started_with("Snake", true, t);
+    ui.app_started("Snake", shown("SNAKE", Perms::FULLSCREEN), t);
     out.push(("shelf-opening", render_full(&ui)));
     for (name, c) in [
         ("shelf-ended-toolong", EndCause::TooLong),
@@ -764,7 +853,8 @@ pub fn captures() -> Vec<(&'static str, Vec<u8>)> {
     ] {
         let mut n = sample_node();
         let mut ui = on_apps(&mut n, t);
-        ui.app_ended("Snake", AppEnd::Cause(c), t);
+        ui.app_started("Snake", shown("SNAKE", Perms::NONE), t);
+        ui.app_ended(app_run("SNAKE"), AppEnd::Cause(c), t);
         out.push((name, render_full(&ui)));
     }
 
@@ -835,5 +925,178 @@ pub fn captures() -> Vec<(&'static str, Vec<u8>)> {
     key(&mut ui, &mut n, enter, t);
     ui.tick(&mut n, t + 100);
     out.push(("shelf-toast-revoked", render_full(&ui)));
+    back_captures(&mut out);
     out
+}
+
+/// A run of the app `id` of [`back_node`].
+pub fn app_run(id: &str) -> AppRun {
+    AppRun {
+        id: app_id(id),
+        number: 7,
+    }
+}
+
+/// How the UI gets the first run of an app with these permissions.
+pub(crate) fn shown(id: &str, perms: Perms) -> crate::app::app_page::Shown {
+    crate::app::app_page::Shown::new(app_run(id), perms)
+}
+
+/// A node whose card has the app TRACK, "Tracker", which may run in the background, and Dice, both
+/// allowed.
+pub fn back_node() -> FakeNode {
+    let mut n = sample_node();
+    n.shelf.serve(Perms::ALL);
+    n.shelf
+        .add("TRACK", "Tracker", "1.0", "background,location", "-- t");
+    n.shelf.allow("TRACK");
+    n
+}
+
+/// The user has left Tracker at `now` and is on the Apps list.
+pub fn left_app(n: &mut FakeNode, now: u32) -> crate::app::Ui {
+    let mut ui = on_apps(n, now);
+    let perms = Perms::BACKGROUND.with(Perms::LOCATION);
+    ui.app_started("Tracker", shown("TRACK", perms), now);
+    n.shelf.set_kept(Some(app_run("TRACK")));
+    ui.app_left(now);
+    ui.sync(n, now);
+    ui.seen_after_app(now);
+    ui
+}
+
+/// The pictures of an app that may run in the background: held, left, found again, and closed.
+fn back_captures(out: &mut Vec<(&'static str, Vec<u8>)>) {
+    use crate::app::app_page::{AppEnd, EndCause, Shown};
+    use crate::sim::{ball, key, render_full};
+    let (t, later, enter) = (2000, 8000, 13);
+    let perms = Perms::BACKGROUND.with(Perms::FULLSCREEN);
+
+    // In front: the notice, and the trackball held, with the permission and without.
+    let mut n = back_node();
+    let mut ui = on_apps(&mut n, t);
+    ui.app_started("Tracker", shown("TRACK", perms), t);
+    out.push(("shelf-back-opening", render_full(&ui)));
+    ui.app_held(true, later);
+    out.push(("shelf-back-hold-leaves", render_full(&ui)));
+    ui.app_started("Weather Station Dash Pro", Shown::plain(), t);
+    ui.app_held(true, later);
+    out.push(("shelf-back-hold-closes", render_full(&ui)));
+
+    // Left: the toast, the list, the details and Home.
+    let mut ui = left_app(&mut n, t);
+    out.push(("shelf-back-left", render_full(&ui)));
+    ui.tick(&mut n, later);
+    out.push(("shelf-back-list", render_full(&ui)));
+    key(&mut ui, &mut n, b'd', later);
+    ui.sync(&mut n, later);
+    out.push(("shelf-back-details", render_full(&ui)));
+    ball(&mut ui, &mut n, 0, 1, later);
+    for _ in 0..12 {
+        ball(&mut ui, &mut n, 0, 1, later);
+    }
+    out.push(("shelf-back-details-end", render_full(&ui)));
+    key(&mut ui, &mut n, 8, later);
+    key(&mut ui, &mut n, 8, later);
+    out.push(("shelf-back-home", render_full(&ui)));
+
+    // Another app.
+    let mut ui = left_app(&mut n, t);
+    ui.tick(&mut n, later);
+    focus_app(&mut ui, &mut n, "DICE", later);
+    key(&mut ui, &mut n, enter, later);
+    out.push(("shelf-back-replace", render_full(&ui)));
+
+    // The card is out.
+    let mut m = back_node();
+    let mut ui = left_app(&mut m, t);
+    m.shelf.set_state(CardState::NoCard);
+    ui.sync(&mut m, later);
+    out.push(("shelf-back-no-card", render_full(&ui)));
+
+    // Back in front.
+    let mut ui = on_apps(&mut n, t);
+    ui.app_started("Tracker", shown("TRACK", perms), t);
+    ui.app_left(t);
+    ui.app_returned(app_run("TRACK"), later);
+    out.push(("shelf-back-returning", render_full(&ui)));
+
+    // A node name of 20 characters beside the mark.
+    let mut m = back_node();
+    m.status.name = "Weather Station West".try_into().unwrap_or_default();
+    m.touch_status();
+    let mut ui = left_app(&mut m, t);
+    ui.tick(&mut m, later);
+    out.push(("shelf-back-long-node-name", render_full(&ui)));
+
+    // The app's own page, with the box that leaves it. Bksp leaves it too.
+    ui.app_returned(app_run("TRACK"), later);
+    let mut pic = render_full(&ui);
+    let mut page = crate::screens::appui::AppUi::new("Weather Station Dash Pro", false);
+    page.set_leaves(true);
+    {
+        use em_appkit::value::{Value, Writer};
+        let mut room = [0; 128];
+        let mut w = Writer::new(&mut room);
+        // Page 1 without a `back`, and one label on it.
+        for v in [
+            Value::Array(3),
+            Value::Int(1),
+            Value::Bool(false),
+            Value::Array(1),
+            Value::Map(2),
+        ] {
+            w.value(v).expect("room for a page");
+        }
+        for (key, text) in [("kind", "label"), ("text", "Recording your way.")] {
+            w.key(key.as_bytes()).expect("room");
+            w.value(Value::Str(text.as_bytes())).expect("room");
+        }
+        page.set_page(w.written()).expect("a page");
+    }
+    let mut c = crate::canvas::Canvas::new(crate::geom::Rect::SCREEN, &mut pic);
+    page.paint(&mut crate::paint::Paint::Draw(&mut c));
+    out.push(("shelf-back-app-bar", pic));
+
+    // Over, for each kind of reason, and the row that says why.
+    for (name, end) in [
+        ("shelf-back-closed", AppEnd::User),
+        ("shelf-back-error", AppEnd::Error("not shown")),
+        ("shelf-back-toolong", AppEnd::Cause(EndCause::TooLong)),
+        ("shelf-back-wifi", AppEnd::Cause(EndCause::WifiOn)),
+    ] {
+        let mut ui = left_app(&mut n, t);
+        ui.tick(&mut n, later);
+        ui.app_ended(app_run("TRACK"), end, later);
+        out.push((name, render_full(&ui)));
+        if end == AppEnd::Cause(EndCause::TooLong) {
+            ui.tick(&mut n, later + 9000);
+            out.push(("shelf-back-trace", render_full(&ui)));
+        }
+    }
+
+    // The last page of the approval with all lines it can have: the warnings do not fit.
+    let mut n = sample_node();
+    n.shelf.serve(Perms::ALL);
+    n.shelf.add(
+        "TRACK",
+        "Weather Station Dash Pro",
+        "1.0",
+        "background",
+        "-- t",
+    );
+    n.shelf.save_bytes("TRACK", 4096);
+    let mut ui = on_apps(&mut n, t);
+    focus_app(&mut ui, &mut n, "TRACK", t);
+    key(&mut ui, &mut n, enter, t);
+    ball(&mut ui, &mut n, 1, 0, t);
+    key(&mut ui, &mut n, enter, t);
+    ui.tick(&mut n, t + 3000);
+    key(&mut ui, &mut n, enter, t + 3000);
+    ui.tick(&mut n, t + 6000);
+    out.push(("shelf-back-ask", render_full(&ui)));
+    ball(&mut ui, &mut n, 1, 0, t + 6000);
+    key(&mut ui, &mut n, enter, t + 7000);
+    ui.tick(&mut n, t + 10_000);
+    out.push(("shelf-back-ask-more", render_full(&ui)));
 }

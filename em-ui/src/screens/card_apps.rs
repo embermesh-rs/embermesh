@@ -16,10 +16,11 @@ use embedded_graphics_core::prelude::IntoStorage;
 use heapless::String as HString;
 
 use crate::app::Ui;
+use crate::app::back::{BackEnd, BackNotice, Kept};
 use crate::format::{self, fmt};
 use crate::geom::Rect;
 use crate::model::{
-    AllowedApp, AppCmd, Broken, CardApp, CardAppState, CardState, OpenFail, Opening, Perms,
+    AllowedApp, AppCmd, AppId, Broken, CardApp, CardAppState, CardState, OpenFail, Opening, Perms,
 };
 use crate::paint::Paint;
 use crate::screens::approve::{self, Ask};
@@ -32,6 +33,10 @@ use crate::widgets::{self, rect};
 pub const INFO_W: u16 = 36;
 /// Where the "i" box starts.
 const INFO_X: u16 = 264;
+/// The touch target of the "Close" box of the app that runs in the background.
+pub const CLOSE_W: u16 = 56;
+/// Where the "Close" box starts: it ends where an "i" box does.
+const CLOSE_X: u16 = INFO_X + INFO_W - CLOSE_W;
 /// The title of the list of approvals.
 pub const ALLOWED_TITLE: &str = "Allowed apps";
 /// Height of an action row on the details page: also its touch target.
@@ -42,9 +47,41 @@ const TEXT_W: u32 = 296;
 /// Said when an app can both read messages and offer to send them.
 pub const READ_AND_SEND: &str = "A message it offers can contain what it read.";
 
-/// Whether an app with these permissions can read messages and offer to send them.
-pub fn reads_and_sends(p: Perms) -> bool {
-    p.has(Perms::MSG_READ) && p.has(Perms::MSG_SEND)
+/// Said when an app can offer to send messages and see where the device is.
+pub const LOCATION_AND_SEND: &str = "A message it offers can contain where you are.";
+/// Said when an app can read messages, see where the device is and offer to send messages: one
+/// line in place of [`READ_AND_SEND`] and [`LOCATION_AND_SEND`].
+pub const READ_LOCATION_AND_SEND: &str =
+    "A message it offers can contain what it read or where you are.";
+/// Said when an app can go on running and record the position.
+pub const BACKGROUND_AND_LOCATION: &str = "It can record where you go while it runs.";
+/// Said when an app can go on running and read messages.
+pub const BACKGROUND_AND_READ: &str = "It can read and keep every new message.";
+
+/// The lines about what permissions mean together, in the order they are shown, with their colour.
+/// All of them are warnings: a page shows them before the point that enables Allow.
+pub fn combo_lines(p: Perms) -> heapless::Vec<(&'static str, Rgb565), 3> {
+    let (read, send, loc) = (
+        p.has(Perms::MSG_READ),
+        p.has(Perms::MSG_SEND),
+        p.has(Perms::LOCATION),
+    );
+    let bg = p.has(Perms::BACKGROUND);
+    let candidates = [
+        (read && send && loc, READ_LOCATION_AND_SEND),
+        (read && send && !loc, READ_AND_SEND),
+        (loc && send && !read, LOCATION_AND_SEND),
+        (bg && loc, BACKGROUND_AND_LOCATION),
+        (bg && read, BACKGROUND_AND_READ),
+    ];
+    let mut v = heapless::Vec::new();
+    for (on, text) in candidates {
+        if on {
+            // Three at most: the first three are never true together.
+            let _ = v.push((text, CONTACTS));
+        }
+    }
+    v
 }
 
 /// What an app always may, whatever it was allowed (see the approval pages).
@@ -121,6 +158,12 @@ pub struct CardView {
     pub cancel_on_close: bool,
     /// Ask the node to read the card again at the end of the event.
     pub rescan: bool,
+    /// The app that runs in the background, if one does.
+    pub kept: Option<Kept>,
+    /// Why apps ended there that were not opened since, the oldest first.
+    pub(crate) ends: Vec<(AppId, BackEnd)>,
+    /// What is still to be said about the app in the background, when the user can see it.
+    pub(crate) notice: Option<BackNotice>,
 }
 
 /// What lies over the list.
@@ -161,6 +204,10 @@ pub enum Act {
         /// The app is not allowed yet: the row says so.
         allow: bool,
     },
+    /// Bring it back to the front: it runs in the background.
+    Return,
+    /// Close it: it runs in the background.
+    Shut,
     /// Stop allowing it.
     Stop,
     /// Delete what it saved.
@@ -292,10 +339,12 @@ pub fn fail_text(f: OpenFail) -> &'static str {
 }
 
 /// What a permission lets an app do, in plain words. The messages come first: they matter most.
-pub fn perm_words(p: Perms) -> heapless::Vec<(Perms, &'static str), 5> {
+pub fn perm_words(p: Perms) -> heapless::Vec<(Perms, &'static str), 8> {
     let all = [
         (Perms::MSG_READ, "Read your messages, old and new."),
         (Perms::MSG_SEND, "Offer to send messages. You OK each one."),
+        (Perms::LOCATION, "See exactly where you are, or were last."),
+        (Perms::BACKGROUND, "Keep running after you leave it."),
         (
             Perms::FULLSCREEN,
             "Use the whole screen. It can look like a page of this device.",
@@ -305,6 +354,7 @@ pub fn perm_words(p: Perms) -> heapless::Vec<(Perms, &'static str), 5> {
             "See your contacts: names, when last heard, hops.",
         ),
         (Perms::CHANNELS, "See the names of your channels."),
+        (Perms::SOUND, "Play sounds. Volume is in Settings."),
     ];
     let mut v = heapless::Vec::new();
     for (bit, words) in all {
@@ -341,7 +391,8 @@ impl CardView {
             Some(CardState::NoCard) => rows.push(Row::Status(Status::NoCard)),
             Some(CardState::Unreadable) => rows.push(Row::Status(Status::Unreadable)),
             Some(CardState::Ready { more }) => {
-                rows.extend((0..self.apps.len()).map(Row::Card));
+                let shown = |i: &usize| !self.is_kept(&self.apps[*i].id);
+                rows.extend((0..self.apps.len()).filter(shown).map(Row::Card));
                 if more {
                     rows.push(Row::Status(Status::More));
                 } else if self.apps.is_empty() {
@@ -361,6 +412,28 @@ impl CardView {
         self.allowed.iter().find(|a| a.id == id)
     }
 
+    /// Whether the app with this id runs in the background.
+    pub fn is_kept(&self, id: &str) -> bool {
+        self.kept
+            .as_ref()
+            .is_some_and(|k| k.run().id.as_str() == id)
+    }
+
+    /// Whether the card certainly does not have the app with this id now.
+    fn is_off_card(&self, id: &str) -> bool {
+        match self.state {
+            Some(CardState::Ready { more }) => !more && self.app(id).is_none(),
+            Some(CardState::NoCard) => true,
+            _ => false,
+        }
+    }
+
+    /// Why the app with this id ended in the background, until it is opened again.
+    fn trace(&self, id: &str) -> Option<HString<48>> {
+        let end = self.ends.iter().rev().find(|(i, _)| i.as_str() == id)?.1;
+        end.trace()
+    }
+
     /// Whether the page over the list is one the user is deciding on.
     pub fn asking(&self) -> bool {
         matches!(self.page, Page::Ask(_))
@@ -370,6 +443,11 @@ impl CardView {
 /// The "i" box of a row.
 pub fn info_rect(row: Rect) -> Rect {
     Rect::new(INFO_X, row.y, INFO_W, row.h)
+}
+
+/// The "Close" box of the row of the app that runs in the background.
+pub fn close_rect(row: Rect) -> Rect {
+    Rect::new(CLOSE_X, row.y, CLOSE_W, row.h)
 }
 
 /// Whether row `i` of the list has an "i" box: an app that can be opened.
@@ -382,6 +460,12 @@ pub fn paint_row(ui: &Ui, p: &mut Paint<'_, '_>, r: Rect, row: Row, focused: boo
     let card = &ui.apps.card;
     match row {
         Row::Built(_) => {}
+        Row::Kept => {
+            if let Some(k) = &card.kept {
+                let off = card.is_off_card(k.run().id.as_str());
+                paint_kept_row(p, r, &k.name, off, focused);
+            }
+        }
         Row::Allowed => {
             let n = card.allowed.len();
             let blurb = fmt!(24, "{n} allowed");
@@ -404,9 +488,43 @@ pub fn paint_row(ui: &Ui, p: &mut Paint<'_, '_>, r: Rect, row: Row, focused: boo
             let Some(app) = card.apps.get(n) else {
                 return;
             };
-            paint_app_row(p, r, app, card.wifi, focused);
+            let trace = card
+                .trace(&app.id)
+                .filter(|_| app.state == CardAppState::Allowed && !card.wifi);
+            paint_app_row(p, r, app, trace.as_deref(), card.wifi, focused);
         }
     }
+}
+
+/// The second line of the app that runs in the background.
+pub(crate) fn kept_blurb(off_card: bool) -> &'static str {
+    if off_card {
+        "Running. Not on the card"
+    } else {
+        "Running. Enter to return"
+    }
+}
+
+fn paint_kept_row(p: &mut Paint<'_, '_>, r: Rect, name: &str, off_card: bool, focused: bool) {
+    let blurb = kept_blurb(off_card);
+    p.cell(
+        r,
+        |h| {
+            h.bool(focused).str(name).str(blurb).u8(0xA4);
+        },
+        |c| {
+            widgets::row_frame(c, r, focused, theme::APPS);
+            let y = r.y as i32;
+            let w = i32::from(CLOSE_X) - 12 - 4;
+            widgets::label_at(c, Face::Body, 12, y + 15, w, name, TEXT);
+            widgets::label_at(c, Face::Small, 12, y + 31, w, blurb, TEXT2);
+            let b = close_rect(r);
+            let box_ = rect(b.x as i32 + 3, y + 6, b.w as i32 - 6, 24);
+            widgets::outline(c, box_, theme::APPS);
+            widgets::label_center(c, Face::Small, box_, "Close", TEXT);
+            paint_arrow(c, r, focused);
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)] // A row is its text, colours and focus.
@@ -454,9 +572,16 @@ fn paint_arrow(c: &mut crate::canvas::Canvas<'_>, r: Rect, focused: bool) {
     );
 }
 
-fn paint_app_row(p: &mut Paint<'_, '_>, r: Rect, app: &CardApp, wifi: bool, focused: bool) {
+fn paint_app_row(
+    p: &mut Paint<'_, '_>,
+    r: Rect,
+    app: &CardApp,
+    trace: Option<&str>,
+    wifi: bool,
+    focused: bool,
+) {
     let name = display_name(app);
-    let blurb = blurb(app, wifi);
+    let blurb = trace.unwrap_or_else(|| blurb(app, wifi));
     let info = has_info(app);
     let color = match app.state {
         CardAppState::Changed if !wifi => CONTACTS,
@@ -549,7 +674,9 @@ pub fn layout_details(card: &CardView, id: &str) -> (Vec<Line>, i32) {
         (TEXT_X, TEXT_W),
         &ids,
     );
+    let kept = card.is_kept(id);
     let (status, color) = match (app.map(|a| a.state), appr) {
+        _ if kept => ("Running in the background", TEXT),
         (Some(CardAppState::Broken(b)), _) => (broken_blurb(b), TEXT),
         (Some(CardAppState::Changed), _) => ("Changed: asks again", CONTACTS),
         (Some(CardAppState::Allowed), _) => ("Allowed", TEXT),
@@ -617,13 +744,13 @@ pub fn layout_details(card: &CardView, id: &str) -> (Vec<Line>, i32) {
         for (_, words) in perms {
             bullet(&mut lines, &mut y, words);
         }
-        if reads_and_sends(a.perms) {
+        for (text, color) in combo_lines(a.perms) {
             push_text(
                 &mut lines,
                 &mut y,
-                (Face::Small, CONTACTS),
+                (Face::Small, color),
                 (TEXT_X, TEXT_W),
-                READ_AND_SEND,
+                text,
             );
         }
         push_text(
@@ -662,10 +789,19 @@ pub fn layout_details(card: &CardView, id: &str) -> (Vec<Line>, i32) {
             "What it asks for is shown when you open it.",
         );
     }
+    if kept {
+        push_text(
+            &mut lines,
+            &mut y,
+            (Face::Small, TEXT2),
+            (TEXT_X, TEXT_W),
+            CLOSE_FIRST,
+        );
+    }
     (lines, y)
 }
 
-fn card_perms(p: Perms) -> heapless::Vec<(Perms, &'static str), 5> {
+fn card_perms(p: Perms) -> heapless::Vec<(Perms, &'static str), 8> {
     perm_words(p)
 }
 
@@ -689,9 +825,17 @@ fn bullet(lines: &mut Vec<Line>, y: &mut i32, words: &str) {
     }
 }
 
+/// Why the details page of an app that runs offers less.
+pub(crate) const CLOSE_FIRST: &str = "Close the app to stop allowing it or delete its data.";
+
 /// The actions the details page offers for this app.
 pub fn actions(card: &CardView, id: &str) -> heapless::Vec<(Act, &'static str), 3> {
     let mut v = heapless::Vec::new();
+    if card.is_kept(id) {
+        let _ = v.push((Act::Return, "Return to it"));
+        let _ = v.push((Act::Shut, "Close it"));
+        return v;
+    }
     let app = card.app(id);
     let appr = card.approval(id);
     if let Some(a) = app
@@ -1052,6 +1196,15 @@ pub enum CardDialog {
         /// How much.
         bytes: u32,
     },
+    /// Close the app that runs in the background and open another?
+    Replace {
+        /// The app to open.
+        id: HString<8>,
+        /// The name of the one that runs.
+        first: HString<24>,
+        /// The name of the one to open.
+        name: HString<24>,
+    },
 }
 
 /// What a button of a [`CardDialog`] does.
@@ -1065,6 +1218,8 @@ pub enum CardAct {
     Stop,
     /// Delete what the app saved.
     Delete,
+    /// Open the app, in place of the one that runs.
+    Replace,
 }
 
 impl CardDialog {
@@ -1084,6 +1239,7 @@ impl CardDialog {
             CardDialog::ListFull => fmt!(32, "Allowed list is full"),
             CardDialog::Stop { .. } => fmt!(32, "Stop allowing?"),
             CardDialog::Delete { .. } => fmt!(32, "Delete saved data?"),
+            CardDialog::Replace { .. } => fmt!(32, "Another app is running"),
         }
     }
 
@@ -1106,6 +1262,12 @@ impl CardDialog {
                 "This removes everything {} saved. This cannot be undone.",
                 crate::app::app_page::quoted(name)
             ),
+            CardDialog::Replace { first, name, .. } => fmt!(
+                208,
+                "Only one app can run at a time. Close {} and open {}?",
+                crate::app::app_page::quoted(first),
+                crate::app::app_page::quoted(name)
+            ),
         }
     }
 
@@ -1126,6 +1288,7 @@ impl CardDialog {
             CardDialog::ListFull => &["Open Allowed apps", "Close"],
             CardDialog::Stop { .. } => &["Stop allowing", "Cancel"],
             CardDialog::Delete { .. } => &["Delete", "Cancel"],
+            CardDialog::Replace { .. } => &["Close and open", "Cancel"],
         }
     }
 
@@ -1140,6 +1303,7 @@ impl CardDialog {
             (CardDialog::ListFull, 0) => CardAct::OpenAllowed,
             (CardDialog::Stop { .. }, 0) => CardAct::Stop,
             (CardDialog::Delete { .. }, 0) => CardAct::Delete,
+            (CardDialog::Replace { .. }, 0) => CardAct::Replace,
             _ => CardAct::Close,
         }
     }
@@ -1148,7 +1312,9 @@ impl CardDialog {
     pub fn accent(&self) -> Rgb565 {
         match self {
             CardDialog::Stop { .. } | CardDialog::Delete { .. } => ERROR,
-            CardDialog::Explain { .. } | CardDialog::ListFull => CONTACTS,
+            CardDialog::Explain { .. } | CardDialog::ListFull | CardDialog::Replace { .. } => {
+                CONTACTS
+            }
             CardDialog::WifiOn => theme::INFO,
         }
     }
@@ -1182,6 +1348,7 @@ pub fn header(ui: &Ui) -> Option<(&'static str, HString<32>, HString<24>)> {
 /// The hint line of the list, for the row the focus rests on.
 pub fn list_hint(ui: &Ui) -> &'static str {
     match ui.apps.focused() {
+        Some(Row::Kept) => "Enter return   X close   D details   Bksp home",
         Some(Row::Card(n)) => match ui.apps.card.apps.get(n).map(|a| a.state) {
             Some(CardAppState::Broken(_)) => "Enter see why   D details   Bksp home",
             _ => "Enter open   D details   Bksp home",

@@ -1,6 +1,6 @@
 /*
 ** The functions an app reaches the firmware with: `ui`, `store`, `assets`, `node`, `contacts`,
-** `channels`, `messages` and `send`. Each writes its arguments into the mailbox, asks the firmware
+** `channels`, `messages`, `send`, `location` and `sound`. Each writes its arguments into the mailbox, asks the firmware
 ** and turns the reply into its results.
 **
 ** Nothing here decides whether an app may do something: the firmware does, for every call. Nothing
@@ -367,6 +367,9 @@ static const struct op ops[] = {
   {"messages.since", plain, 0x0702, 1, 3},
   {"messages.on", messages_on, 0x0703, 0, 1},
   {"send.ask", send_ask, 0x0801, 0, 1},
+  {"location.get", plain, 0x0901, 0, 1},
+  {"sound.play", plain, 0x0A01, 1, 1},
+  {"sound.stop", plain, 0x0A02, 0, 1},
 };
 
 /* Opens the module whose name is the argument. */
@@ -386,7 +389,8 @@ static int open_module (lua_State *L) {
 
 void emlua_open_api (lua_State *L) {
   static const char *const modules[] = {
-    "ui", "store", "assets", "node", "contacts", "channels", "messages", "send"
+    "ui", "store", "assets", "node", "contacts", "channels", "messages", "send",
+    "location", "sound"
   };
   size_t i;
   for (i = 0; i < sizeof(modules) / sizeof(modules[0]); i++) {

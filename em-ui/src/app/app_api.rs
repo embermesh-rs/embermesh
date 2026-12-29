@@ -1,6 +1,6 @@
 //! Answers what a running app asks the firmware: pages, saved data, files of its folder, what the node
-//! says of itself, contacts, channels and messages, and the request to send one. It knows neither the interpreter nor the card nor any thread: bytes come
-//! in, bytes and requests to the caller go out.
+//! says of itself, contacts, channels and messages, the request to send one, and sounds. It knows neither
+//! the interpreter nor the card nor any thread: bytes come in, bytes and requests to the caller go out.
 //!
 //! Everything in a request is the app's, and so untrusted. Whether an operation is allowed comes from
 //! [`em_appkit::call::permission`] and the permissions the owner gave ([`AppApi::new`]), and is asked
@@ -15,6 +15,7 @@
 //! | the shelf says `Start` and the saved data was loaded | [`AppApi::new`], with the `card_id` of the store it came from | start the app |
 //! | the app has made a call, also while a [prompt](#asking-to-send) is up | [`AppApi::serve`], one call in a turn | [`Served::Done`]: answer it now. [`Served::Again`]: leave it open, and serve the same call again at that time. [`Served::Read`]: leave it open, and read that from the card. [`Served::Drop`]: the app has ended; answer nothing |
 //! | a call was answered | [`AppApi::take_prompt`] | a draft: [show the prompt](#asking-to-send) |
+//! | a call was answered | [`AppApi::take_sound`] | a command for the sound driver. Do not pass on a [`SoundCmd::Play`] of an app that is being closed |
 //! | the prompt has ended ([`Ui::prompt_poll`]) | [`AppApi::prompt_ended`] | a code: go on with the app, then give it the events `Redraw` and `Answer` with this code. `None`: the app has ended |
 //! | the node has changed | [`AppApi::news`] | `true`: give the app the event `News`. The place kept for it holds one, however many come |
 //! | the card has read an asset, or failed | [`AppApi::asset_done`] | an [`Answer`]: answer the open call. `None`: it came too late, drop it |
@@ -27,6 +28,8 @@
 //! | a picture of the app was accepted | [`AppUi::clear`] | |
 //! | the app has ended or was killed, however that was | [`AppApi::end`] and [`Ui::prompt_drop`], at once | forget its open call with any [`Served::Again`] or [`Served::Read`]: a dead call is never answered. Go on with `take_save` and `save_done` until [`AppApi::is_over`], then ask [`AppApi::changes_lost`] and drop this. **Start no app before that**: it could load data that is about to be replaced |
 //! | before sleeping | [`AppApi::next_due`] | wake up then |
+//! | the user leaves the app, or comes back | [`AppApi::set_background`] | see [below](#in-the-background) |
+//! | the device is about to restart | [`AppApi::save_now`] | go on with `take_save` and `save_done`, for as long as the restart can wait |
 //!
 //! The input and the painting of pages are between the firmware and [`AppUi`].
 //!
@@ -59,6 +62,19 @@
 //! [`Ui::prompt_deadline`]: super::Ui::prompt_deadline
 //! [`Ui::prompt_drop`]: super::Ui::prompt_drop
 //!
+//! # In the background
+//!
+//! An app that the owner allowed [`Perms::BACKGROUND`] goes on when the user leaves it. Whoever holds the
+//! app says so with [`AppApi::set_background`]: first of all when the user leaves, and last of all when
+//! they come back, once the firmware's page is on the panel. In between:
+//!
+//! - `send.ask` and `sound.play` are `"busy"`. That comes right after the question whether the app may do
+//!   it at all, so it tells nothing about chats, and does not count as a request to send.
+//! - `ui.page`, `ui.dialog` and `ui.value` work on [`AppUi`], which nobody sees until the user is back.
+//! - Everything else works, `messages.on` too. `assets.read` counts [`BACK_ASSET_FACTOR`] times as much.
+//! - `store` is saved at most every [`BACK_SAVE_MS`], however often it changes: an app that writes all day
+//!   would wear out the card. It is also saved when the user leaves and comes back, and at the end.
+//!
 //! # Answers that come late
 //!
 //! A read and a save carry a [`Ticket`] that the answer must bring back. A ticket is good once, for one
@@ -78,7 +94,8 @@
 //! - An app that is closed, stopped or fails loses nothing: the table is the firmware's, not the app's.
 //! - When the device loses its power or restarts, what the app changed since the last finished save is
 //!   lost: at most the last 10 seconds and the time of one save, for an app that rests in between the
-//!   last 2 seconds. The card then has the table as it was at that save, whole.
+//!   last 2 seconds. In the background it can be the last 5 minutes. The card then has the table as it was
+//!   at that save, whole.
 //! - Without the card, `store` goes on in memory and `store.saved()` is false. Another card is no card:
 //!   it may hold data of the same app, which this table must not replace.
 //! - Damaged data is never overwritten: every function of `store` is `"failed"` for the whole run. When
@@ -98,6 +115,7 @@
 //! | `messages.list` | passes the whole history, 1,000 messages, copies 8 |
 //! | `messages.since` | looks up 32 messages, copies 8 |
 //! | `send.ask` | passes all contacts twice, checks a text of 160 bytes; reads 8 KiB when it is refused |
+//! | `sound.play` | reads up to 32 notes. The driver then takes memory and sets up its hardware |
 //! | others | a few KiB at most |
 //!
 //! So these have a limited rate:
@@ -114,9 +132,16 @@
 //! - `contacts.list`, `channels.list`, `messages.list`, `messages.since` and `send.ask` together: one in
 //!   [`LIST_COST_MS`] ms, and [`LIST_BURST_MS`] ms of that at once. One that is refused counts too.
 //!
+//! - `sound.play`: one in [`PLAY_COST_MS`] ms, and [`PLAY_BURST_MS`] ms of that at once. One that is refused
+//!   counts too. Each one that plays makes the driver take its buffer and set up the hardware anew, and
+//!   more than ten beginnings in a second are no melody: that is one sequence. `sound.stop` is free: it only
+//!   takes something away, and any number of them between two turns of the driver are one.
+//!
 //! Beyond that `serve` says [`Served::Again`], for at most [`SET_WAIT_MAX_MS`], [`PAGE_COST_MS`],
-//! [`ASSET_WAIT_MAX_MS`] and [`LIST_COST_MS`] ms.
-//! The app does not notice; it waits, and the wait is to count as its own time.
+//! [`ASSET_WAIT_MAX_MS`], [`LIST_COST_MS`] and [`PLAY_COST_MS`] ms.
+//! The app does not notice; it waits, and the wait is to count as its own time. In the background an
+//! `assets.read` counts [`BACK_ASSET_FACTOR`] times as much and waits as much longer. That is the device's
+//! doing: `rest` in [`Served::Again`] says so, and that wait is a rest, not the app's own time.
 //! [`AppApi::take_save`] copies the table, at most once in 2 seconds.
 
 use alloc::vec::Vec;
@@ -130,17 +155,23 @@ use em_appkit::send_gate::{GateErr, SendGate};
 use em_appkit::value::{BadValue, REQUEST_MAX, Reader, TooBig, Value, Writer};
 use zeroize::Zeroizing;
 
-use crate::model::{BatterySource, ConvId, NodeStatus, RadioState, UiNode};
+use crate::app::app_page::Shown;
+use crate::model::{AppRun, BatterySource, ConvId, NodeStatus, RadioState, UiNode};
 use crate::screens::appui::{AppUi, Refused};
 use crate::screens::sendpage::{DraftErr, PromptEnd, SendDraft, draft};
 
+mod location;
 mod mesh;
+mod sound;
 #[cfg(test)]
 mod tests;
 
 pub use mesh::{CONTACTS_MAX, MESSAGES_MAX};
 #[cfg(any(test, feature = "sim"))]
 pub(crate) use mesh::{chat_id, parse_chat};
+pub use sound::{
+    BadNotes, NOTE_HZ, NOTE_MS, NOTES_MAX, NOTES_TOTAL_MS, Note, Notes, SoundCmd, check_notes,
+};
 
 /// The most bytes of an asset in one answer, and as many as an app gets that names no number.
 pub const ASSET_READ_MAX: u16 = 16_384;
@@ -150,6 +181,10 @@ pub const ASSET_WAIT_MS: u64 = 2_000;
 pub const SAVE_RETRY_MS: u64 = 10_000;
 /// The card has this long to save, ms. Then the save has failed, and its answer is one too late.
 pub const SAVE_WAIT_MS: u64 = 30_000;
+/// In the background the table is saved at most this often, ms.
+pub const BACK_SAVE_MS: u64 = 5 * 60 * 1000;
+/// In the background an `assets.read` counts so many times as much.
+pub const BACK_ASSET_FACTOR: u64 = 10;
 /// How often [`AppApi::next_due`] looks whether a save is due, while something is not saved, ms.
 const SAVE_LOOK_MS: u64 = 250;
 
@@ -167,11 +202,16 @@ pub const PAGE_BURST_MS: u64 = 300;
 pub const LIST_COST_MS: u64 = 50;
 /// So much of that may be used at once, ms.
 pub const LIST_BURST_MS: u64 = 200;
+/// What a `sound.play` counts, ms.
+pub const PLAY_COST_MS: u64 = 100;
+/// So much of that may be used at once, ms.
+pub const PLAY_BURST_MS: u64 = 300;
 /// What an `assets.read` counts at least, ms.
 const ASSET_COST_MIN_MS: u64 = 20;
 /// So much of that may be used at once, ms.
 pub const ASSET_BURST_MS: u64 = 60;
-/// The longest an `assets.read` is put off, ms: what the largest one costs.
+/// The longest an `assets.read` is put off, ms: what the largest one costs. In the background it is
+/// [`BACK_ASSET_FACTOR`] times that.
 pub const ASSET_WAIT_MAX_MS: u64 = asset_cost_ms(ASSET_READ_MAX);
 /// The longest a `store.set` is put off, ms: what the most expensive one costs.
 pub const SET_WAIT_MAX_MS: u64 = set_cost_ms(TABLE_MAX, REQUEST_MAX);
@@ -244,6 +284,8 @@ pub enum Served {
     Again {
         /// The time.
         at_ms: u64,
+        /// The app waits so long because it is in the background: not its own time.
+        rest: bool,
     },
     /// The app has ended: forget the call, and answer nothing.
     Drop,
@@ -355,6 +397,8 @@ struct OpenSave {
     ticket: Ticket,
     /// Of the table that it saves.
     revision: u32,
+    /// By [`AppApi::save_now`].
+    wanted: bool,
     /// When it has failed; `None` while the card has not begun.
     until_ms: Option<u64>,
 }
@@ -370,6 +414,27 @@ struct Saving {
     no_card: bool,
     /// The one try after the end of the app was made.
     tried_last: bool,
+    /// When the last one worked.
+    last_ms: Option<u64>,
+    /// What is unsaved is saved from this time on, whatever else there is to wait for.
+    now: Option<u64>,
+}
+
+impl Saving {
+    /// A save has failed; `wanted` by [`AppApi::save_now`], it still is.
+    fn failed(&mut self, wanted: bool, now_ms: u64) {
+        self.not_before = now_ms.saturating_add(SAVE_RETRY_MS);
+        if wanted {
+            self.now.get_or_insert(self.not_before);
+        }
+    }
+
+    /// Nobody waits for the save under way any more. One that [`AppApi::save_now`] wanted is wanted still.
+    fn forget(&mut self) {
+        if self.open.take().is_some_and(|open| open.wanted) {
+            self.now.get_or_insert(0);
+        }
+    }
 }
 
 /// The firmware's side of one run of an app. See the [module documentation](self).
@@ -380,7 +445,6 @@ pub struct AppApi {
     data: DataState,
     /// The card the app and its data came from.
     card: [u8; 16],
-    run: u32,
     /// Tickets given out.
     tickets: u32,
     read: Option<OpenRead>,
@@ -389,6 +453,9 @@ pub struct AppApi {
     pages: Share,
     assets: Share,
     lists: Share,
+    plays: Share,
+    /// What the driver was not given yet. The newest takes the place of one before it.
+    sound: Option<SoundCmd>,
     /// The app has a function for new messages, and this was the newest one's id when it was last
     /// called, or set.
     news: Option<u32>,
@@ -397,6 +464,10 @@ pub struct AppApi {
     asking: bool,
     /// The message it is about, until the page about it is shown.
     draft: Option<SendDraft>,
+    /// What the rest of the device goes by.
+    shown: Shown,
+    /// The user has left the app.
+    background: bool,
     ended: bool,
 }
 
@@ -554,18 +625,21 @@ enum Did {
     Reply,
     Read(AssetRead),
     Again(u64),
+    /// The same, for being in the background.
+    Rest(u64),
 }
 
 impl AppApi {
     /// For a run of `app` that may do what is in `perms`, which must come from the owner's approval.
     /// `card` is the `card_id` of the store that `data` came from.
     pub fn new(app: AppId, perms: Perms, data: DataState, card: [u8; 16]) -> Self {
+        let number = RUNS.fetch_add(1, Ordering::Relaxed);
         Self {
             app,
             perms,
             data,
             card,
-            run: RUNS.fetch_add(1, Ordering::Relaxed),
+            shown: Shown::new(AppRun { id: app, number }, perms),
             tickets: 0,
             read: None,
             saving: Saving::default(),
@@ -573,12 +647,57 @@ impl AppApi {
             pages: Share::default(),
             assets: Share::default(),
             lists: Share::default(),
+            plays: Share::default(),
+            sound: None,
             news: None,
             gate: SendGate::new(),
             asking: false,
             draft: None,
+            background: false,
             ended: false,
         }
+    }
+
+    /// The number of this run: no other has it.
+    pub fn run(&self) -> u32 {
+        self.shown.run.number
+    }
+
+    /// What the UI, the keys and the trackball go by: which run this is, and whether it may take the whole
+    /// screen or go on in the background. Nothing else on the device decides that.
+    pub fn shown(&self) -> Shown {
+        self.shown
+    }
+
+    /// The user leaves the app, or is back (see the [module documentation](self#in-the-background)).
+    /// Returns whether it is so now. An app without [`Perms::BACKGROUND`] cannot be left, and neither can
+    /// one with a request to send that is open: it stays in front, and nothing has changed.
+    ///
+    /// Leaving puts [`SoundCmd::Stop`] in place of what waits for [`AppApi::take_sound`], and nothing else
+    /// comes from there until the user is back.
+    #[must_use = "the app may have to stay in front"]
+    pub fn set_background(&mut self, on: bool) -> bool {
+        if self.ended || (on && (self.asking || !self.shown.background)) {
+            return false;
+        }
+        if self.background != on {
+            self.background = on;
+            if on && self.perms.has(Perms::SOUND) {
+                self.sound = Some(SoundCmd::Stop);
+            }
+            self.save_now();
+        }
+        true
+    }
+
+    /// Whether the user has left the app.
+    pub fn in_background(&self) -> bool {
+        self.background
+    }
+
+    /// Whether a request to send is open, from `send.ask` to [`AppApi::prompt_ended`].
+    pub fn is_asking(&self) -> bool {
+        self.asking
     }
 
     /// Does the operation `op` the app asks for. `reply` gets the bytes of the answer. `now_ms` is
@@ -605,7 +724,8 @@ impl AppApi {
                 len: w.written().len(),
             }),
             Ok(Did::Read(read)) => Served::Read(read),
-            Ok(Did::Again(at_ms)) => Served::Again { at_ms },
+            Ok(Did::Again(at_ms)) => Served::Again { at_ms, rest: false },
+            Ok(Did::Rest(at_ms)) => Served::Again { at_ms, rest: true },
             Err(No(status)) => Served::Done(Answer::without_reply(status)),
         }
     }
@@ -641,6 +761,15 @@ impl AppApi {
                 if let Some(at) = self.lists.take(LIST_COST_MS, LIST_BURST_MS, now_ms) =>
             {
                 return Ok(Did::Again(at));
+            }
+            call::SOUND_PLAY
+                if let Some(at) = self.plays.take(PLAY_COST_MS, PLAY_BURST_MS, now_ms) =>
+            {
+                return Ok(Did::Again(at));
+            }
+            // Nobody is there to ask, and an app that is out of sight makes no noise.
+            call::SEND_ASK | call::SOUND_PLAY if self.background => {
+                return Err(Status::Busy.into());
             }
             call::UI_PAGE => {
                 ui.set_page(request)?;
@@ -745,6 +874,23 @@ impl AppApi {
                 self.ask(request, node, now_ms)?;
                 w.value(Value::Bool(true))?;
             }
+            call::LOCATION_GET => {
+                let [] = args(request)?;
+                location::write(w, &node.status(), now_ms)?;
+            }
+            // Whether the user hears it is not said: the volume may be off.
+            call::SOUND_PLAY => {
+                self.sound = Some(SoundCmd::Play(sound::notes(request)?));
+                w.value(Value::Bool(true))?;
+            }
+            call::SOUND_STOP => {
+                let [] = args(request)?;
+                // In the background nothing plays.
+                if !self.background {
+                    self.sound = Some(SoundCmd::Stop);
+                }
+                w.value(Value::Bool(true))?;
+            }
             _ => return Err(Status::Unsupported.into()),
         }
         Ok(Did::Reply)
@@ -761,7 +907,7 @@ impl AppApi {
     fn ticket(&mut self) -> Ticket {
         self.tickets = self.tickets.wrapping_add(1);
         Ticket {
-            run: self.run,
+            run: self.run(),
             number: self.tickets,
         }
     }
@@ -825,6 +971,14 @@ impl AppApi {
         })
     }
 
+    // ---- sound -----------------------------------------------------------------------------------
+
+    /// What the sound driver is to do, once, after the call that asked for it was answered. Only the
+    /// last of several is left, and none after the end of the app.
+    pub fn take_sound(&mut self) -> Option<SoundCmd> {
+        self.sound.take()
+    }
+
     // ---- assets ----------------------------------------------------------------------------------
 
     fn asset(&mut self, request: &[u8], now_ms: u64) -> Result<Did, No> {
@@ -846,9 +1000,18 @@ impl AppApi {
             _ => return Err(BAD),
         };
         let name = asset_name(name).ok_or(Status::NotFound)?;
-        let cost = asset_cost_ms(len);
+        let factor = if self.background {
+            BACK_ASSET_FACTOR
+        } else {
+            1
+        };
+        let cost = asset_cost_ms(len) * factor;
         if let Some(at) = self.assets.take(cost, ASSET_BURST_MS, now_ms) {
-            return Ok(Did::Again(at));
+            return Ok(if self.background {
+                Did::Rest(at)
+            } else {
+                Did::Again(at)
+            });
         }
         let ticket = self.ticket();
         self.read = Some(OpenRead {
@@ -901,6 +1064,23 @@ impl AppApi {
 
     // ---- saving ----------------------------------------------------------------------------------
 
+    /// What is unsaved is saved with the next [`AppApi::take_save`], however short ago the last save was
+    /// or failed: for a restart that comes. A card that is gone, or a save under way, still comes first. When
+    /// the card fails, it stays wanted, and is tried again after [`SAVE_RETRY_MS`]. So one call is enough;
+    /// another one does not wait for that.
+    pub fn save_now(&mut self) {
+        self.saving.now = Some(0);
+    }
+
+    /// When the table may be saved, by how the last saves went and how often that may be. Whether it has
+    /// rested is another matter.
+    fn save_from(&self) -> u64 {
+        let s = &self.saving;
+        let last = s.last_ms.filter(|_| self.background);
+        let pause = last.map_or(0, |at| at.saturating_add(BACK_SAVE_MS));
+        s.not_before.max(pause)
+    }
+
     /// The table, when it is to be saved now. The next one comes only after [`AppApi::save_done`] for
     /// this one, after [`AppApi::card_gone`], or [`SAVE_WAIT_MS`] after [`AppApi::save_began`]: cancel this
     /// one then, if it is still at the card.
@@ -909,24 +1089,29 @@ impl AppApi {
         if let Some(open) = self.saving.open.filter(late) {
             self.save_done(open.ticket, false, now_ms);
         }
+        let from = self.save_from();
         let DataState::Ready(kv) = &self.data else {
             return None;
         };
         let s = &mut self.saving;
+        // With nothing to save there is nothing to hurry for.
+        s.now.take_if(|_| kv.is_saved());
+        let hurry = s.now.is_some_and(|at| now_ms >= at);
         let due = if self.ended {
             !kv.is_saved() && !s.tried_last
         } else {
-            kv.save_due(now_ms) && now_ms >= s.not_before
+            hurry || (kv.save_due(now_ms) && now_ms >= from)
         };
         if !due || s.no_card || s.open.is_some() {
             return None;
         }
         s.tried_last = self.ended;
+        let wanted = s.now.take().is_some();
         let revision = kv.revision();
         let mut table = Zeroizing::new(Vec::new());
         if table.try_reserve_exact(kv.encoded().len()).is_err() {
             // As when the card fails.
-            s.not_before = now_ms.saturating_add(SAVE_RETRY_MS);
+            s.failed(wanted, now_ms);
             return None;
         }
         table.extend_from_slice(kv.encoded());
@@ -934,6 +1119,7 @@ impl AppApi {
         self.saving.open = Some(OpenSave {
             ticket,
             revision,
+            wanted,
             until_ms: None,
         });
         Some(Save { ticket, table })
@@ -954,8 +1140,11 @@ impl AppApi {
             return;
         };
         match &mut self.data {
-            DataState::Ready(kv) if ok => kv.saved(open.revision),
-            _ => self.saving.not_before = now_ms.saturating_add(SAVE_RETRY_MS),
+            DataState::Ready(kv) if ok => {
+                kv.saved(open.revision);
+                self.saving.last_ms = Some(now_ms);
+            }
+            _ => self.saving.failed(open.wanted, now_ms),
         }
     }
 
@@ -963,7 +1152,7 @@ impl AppApi {
     /// An answer to the save that was under way does not count any more.
     pub fn card_gone(&mut self) {
         self.saving.no_card = true;
-        self.saving.open = None;
+        self.saving.forget();
     }
 
     /// A store was opened, and the app's data loaded: the one with this `card_id`. When it is that of
@@ -973,7 +1162,7 @@ impl AppApi {
     pub fn card_back(&mut self, card: [u8; 16]) {
         self.saving.no_card = card != self.card;
         // It was for the store as it was open before.
-        self.saving.open = None;
+        self.saving.forget();
     }
 
     /// The app has ended. No call of it is open any more, and nothing here answers one from now on. What
@@ -984,6 +1173,15 @@ impl AppApi {
         self.news = None;
         self.asking = false;
         self.draft = None;
+        self.background = false;
+        self.sound = None;
+    }
+
+    /// Whether nothing waits to be saved, or nothing can be saved now: for a restart, after
+    /// [`AppApi::save_now`].
+    pub fn is_saved(&self) -> bool {
+        let s = &self.saving;
+        s.no_card || (s.open.is_none() && !self.is_unsaved())
     }
 
     fn is_unsaved(&self) -> bool {
@@ -1014,12 +1212,12 @@ impl AppApi {
         // One that waits at the card: whether that has begun.
         let saving = s.open.map(|open| open.until_ms.unwrap_or(look));
         let save =
-            (self.is_unsaved() && s.open.is_none() && !s.no_card && !s.tried_last).then(|| {
-                if self.ended {
-                    now_ms
-                } else {
-                    s.not_before.max(look)
-                }
+            (self.is_unsaved() && s.open.is_none() && !s.no_card && !s.tried_last).then(|| match s
+                .now
+            {
+                _ if self.ended => now_ms,
+                Some(at) => at.max(now_ms),
+                None => self.save_from().max(look),
             });
         read.into_iter().chain(saving).chain(save).min()
     }

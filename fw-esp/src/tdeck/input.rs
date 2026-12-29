@@ -9,6 +9,15 @@
 //! direction and every [`BALL_EDGES_PER_STEP`] of them make one step. The click (GPIO0) is
 //! debounced for [`CLICK_DEBOUNCE_MS`].
 //!
+//! With Lua apps a press of the trackball has more meanings, by its length and by where the app is: a click,
+//! leaving the app, closing it ([`crate::pure::app_back::Press`]). [`press_task`] follows it, and the UI task
+//! does what comes of it.
+//!
+//! While an app has the screen, two keys do what holding the trackball for two seconds does: Shift+$, and
+//! Alt+Backspace on newer keyboards ([`crate::pure::close_keys`]). Shift+$ then goes neither to the app
+//! nor to the UI. Like the hold, both light a dark screen. With the app in the background both are
+//! ordinary keys of the UI.
+//!
 //! The touch controller on the same bus is read on the same tick ([`super::touch`]).
 //!
 //! The events go to the UI task through [`INPUT`] (dropped when it is full). Key bytes are
@@ -25,13 +34,21 @@ use embassy_time::Timer;
 use esp_hal::Blocking;
 use esp_hal::gpio::{AnyPin, Input, InputConfig, Pull};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+#[cfg(feature = "lua-apps")]
+use esp_hal::i2c::master::{Error as I2cError, SoftwareTimeout};
 use esp_hal::peripherals::I2C0;
 use esp_hal::time::Rate;
 use log::{debug, error, info, warn};
 
 use super::touch::{self, Touch};
 #[cfg(feature = "lua-apps")]
+use crate::pure::app_back::{Held, Place, Press};
+#[cfg(feature = "lua-apps")]
 use crate::pure::app_events::waits_since;
+#[cfg(feature = "lua-apps")]
+use crate::pure::close_keys::{CloseKeys, Keyboard};
+#[cfg(feature = "lua-apps")]
+use crate::pure::tdeck_power::BusWatch;
 use crate::pure::tdeck_power::{
     KB_LIGHT_OFF, KbLightOff, POLL_OFF_MS, ScreenEdge, ScreenEdges, poll_ms,
 };
@@ -45,9 +62,12 @@ pub const BALL_EDGES_PER_STEP: u32 = 3;
 /// How long the click must stay low to count.
 pub const CLICK_DEBOUNCE_MS: u64 = 8;
 
-/// Holding the trackball for this long closes a running app.
+/// The longest a transfer on the bus may take. The longest one there is needs less than 1 ms, but a
+/// keyboard that is asked for more bytes than it has may hold the clock, and this thread with it.
+/// While the bus is held, `esp-hal` may add up to 50 ms before the transfer and 50 ms after it, in which it
+/// tries to clear the bus. [`BusWatch`] keeps that from taking all of the thread's time.
 #[cfg(feature = "lua-apps")]
-const APP_HOLD: embassy_time::Duration = embassy_time::Duration::from_secs(2);
+const TRANSFER_MAX: esp_hal::time::Duration = esp_hal::time::Duration::from_millis(20);
 
 /// The input events for the UI task.
 pub static INPUT: Channel<CriticalSectionRawMutex, InputEvent, 32> = Channel::new();
@@ -171,11 +191,17 @@ pub fn start(spawner: Spawner, parts: InputParts) {
             Err(e) => error!("cannot spawn a trackball task: {e:?}"),
         }
     }
-    match click_task(up(click)) {
+    #[cfg(feature = "lua-apps")]
+    let click = press_task(up(click));
+    #[cfg(not(feature = "lua-apps"))]
+    let click = click_task(up(click));
+    match click {
         Ok(t) => spawner.spawn(t),
         Err(e) => error!("cannot spawn the click task: {e:?}"),
     }
     let cfg = I2cConfig::default().with_frequency(Rate::from_khz(100));
+    #[cfg(feature = "lua-apps")]
+    let cfg = cfg.with_software_timeout(SoftwareTimeout::Transaction(TRANSFER_MAX));
     match I2c::new(i2c, cfg) {
         Ok(bus) => match keyboard_task(bus.with_sda(sda).with_scl(scl), touch_int) {
             Ok(t) => spawner.spawn(t),
@@ -195,34 +221,144 @@ async fn ball_edge_task(mut pin: Input<'static>, dir: usize) -> ! {
 }
 
 /// Watches the click: low for [`CLICK_DEBOUNCE_MS`] is one click; then waits for the release.
+#[cfg(not(feature = "lua-apps"))]
 #[embassy_executor::task]
 async fn click_task(mut pin: Input<'static>) -> ! {
     loop {
         pin.wait_for_falling_edge().await;
         Timer::after_millis(CLICK_DEBOUNCE_MS).await;
         if pin.is_low() {
-            // While the user is asked about a message of an app, a click counts when it ends: holding
-            // the trackball closes the app, and must not press "Send" before that.
-            #[cfg(feature = "lua-apps")]
-            let asked = super::apps::paused();
-            #[cfg(not(feature = "lua-apps"))]
-            let asked = false;
-            if !asked {
-                emit(InputEvent::Click);
-            }
-            // Holding it closes the app that runs, whatever the app does: this task runs above it.
-            #[cfg(feature = "lua-apps")]
-            if embassy_time::with_timeout(APP_HOLD, pin.wait_for_high())
-                .await
-                .is_err()
-            {
-                super::apps::hold();
-            } else if asked && super::apps::paused() {
-                emit(InputEvent::Click);
-            }
+            emit(InputEvent::Click);
             pin.wait_for_high().await;
             Timer::after_millis(CLICK_DEBOUNCE_MS).await;
         }
+    }
+}
+
+/// Watches the trackball's click in an image with apps: low for [`CLICK_DEBOUNCE_MS`] is a press, high for as
+/// long its end. This task runs above an app, whatever that does. It only says what the press means; the
+/// UI task leaves or closes the app between two of its turns.
+#[cfg(feature = "lua-apps")]
+#[embassy_executor::task]
+async fn press_task(mut pin: Input<'static>) -> ! {
+    use super::apps;
+    use super::ui_task::now_ms;
+    loop {
+        pin.wait_for_falling_edge().await;
+        Timer::after_millis(CLICK_DEBOUNCE_MS).await;
+        if pin.is_high() {
+            continue;
+        }
+        let began = apps::sight();
+        let (mut press, click) = Press::begin(began, now_ms());
+        held(click, began.place);
+        let up_ms = loop {
+            if let Some(at) = press.next_ms() {
+                let left = at.wrapping_sub(now_ms());
+                // One that has passed is now.
+                let left = if left > u32::MAX / 2 { 0 } else { left };
+                let wait = embassy_time::Duration::from_millis(left.into());
+                if embassy_time::with_timeout(wait, pin.wait_for_high())
+                    .await
+                    .is_err()
+                {
+                    held(press.held(apps::sight(), now_ms()), began.place);
+                    continue;
+                }
+            } else {
+                pin.wait_for_high().await;
+            }
+            let up = now_ms();
+            // A contact that bounces has not let go: that would leave the app.
+            Timer::after_millis(CLICK_DEBOUNCE_MS).await;
+            if pin.is_high() {
+                break up;
+            }
+        };
+        let what = press.release(apps::sight(), up_ms);
+        // The page about the held trackball goes with this, or the app does.
+        let run = run_of(began.place).filter(|_| what == Some(Held::Leave));
+        apps::ball(|b| b.up(run));
+        apps::nudge();
+        held(what, began.place);
+    }
+}
+
+/// The app that is there, wherever it is.
+#[cfg(feature = "lua-apps")]
+fn run_of(place: Place) -> Option<em_ui::model::AppRun> {
+    match place {
+        Place::None => None,
+        Place::Front { run, .. } | Place::Behind(run) => Some(run),
+    }
+}
+
+/// Passes on what a press means that began with the app in `place`. Leaving goes with the release.
+#[cfg(feature = "lua-apps")]
+fn held(what: Option<Held>, place: Place) {
+    use super::apps;
+    match what {
+        Some(Held::Click) => emit(InputEvent::Click),
+        Some(Held::Notice { leaves }) => {
+            if let Some(run) = run_of(place) {
+                apps::ball(|b| b.notice(run, leaves));
+                apps::nudge();
+            }
+        }
+        Some(Held::Close) => apps::hold(),
+        Some(Held::Leave) | None => {}
+    }
+}
+
+/// The keyboard on the bus it shares.
+#[cfg(feature = "lua-apps")]
+struct OnBus<'a>(&'a mut I2c<'static, Blocking>);
+
+#[cfg(feature = "lua-apps")]
+impl Keyboard for OnBus<'_> {
+    type Error = I2cError;
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), I2cError> {
+        self.0.write(KEYBOARD_ADDR, bytes)
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<(), I2cError> {
+        self.0.read(KEYBOARD_ADDR, buf)
+    }
+}
+
+/// Reads the keyboard once: the bytes of the keys, 0 for none. The keys that close an app close it here.
+#[cfg(feature = "lua-apps")]
+fn read_keys(
+    bus: &mut I2c<'static, Blocking>,
+    keys: &mut CloseKeys,
+    bytes: &mut [u8; 2],
+) -> Result<(), I2cError> {
+    // Not while the app is in the background: what is typed then is the UI's.
+    let open = matches!(super::apps::sight().place, Place::Front { .. });
+    let pressed = keys.poll(&mut OnBus(bus), open)?;
+    #[cfg(feature = "lua-bench")]
+    log_raw_mode(keys);
+    if pressed.close {
+        super::apps::hold_by_key();
+    }
+    *bytes = pressed.keys;
+    Ok(())
+}
+
+/// Logs once whether the keyboard can say which keys are down. Never which ones are.
+#[cfg(feature = "lua-bench")]
+fn log_raw_mode(keys: &CloseKeys) {
+    use crate::pure::close_keys::RawMode;
+    use core::sync::atomic::AtomicBool;
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    let has = match keys.raw_mode() {
+        RawMode::Unknown(_) => return,
+        RawMode::Yes => true,
+        RawMode::No => false,
+    };
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        info!("input: keyboard raw mode (for Alt+Backspace): {has}");
     }
 }
 
@@ -240,7 +376,16 @@ async fn keyboard_task(mut bus: I2c<'static, Blocking>, touch_int: Input<'static
     let mut light = KbLightOff::default();
     let mut ball = BallSteps::default();
     let (mut ok, mut errors) = (false, 0u32);
+    #[cfg(feature = "lua-apps")]
+    let mut keys = CloseKeys::new();
+    #[cfg(feature = "lua-apps")]
+    let mut watch = BusWatch::default();
     loop {
+        // Without a limit on the transfers it cannot be told.
+        #[cfg(not(feature = "lua-apps"))]
+        let stuck = false;
+        #[cfg(feature = "lua-apps")]
+        let stuck = watch.is_stuck();
         let on = super::screen_on();
         let now_ms = embassy_time::Instant::now().as_millis();
         let edge = screen.update(on);
@@ -254,22 +399,44 @@ async fn keyboard_task(mut bus: I2c<'static, Blocking>, touch_int: Input<'static
                 Err(e) => debug!("input: keyboard light off failed: {e:?}"),
             }
         }
-        if on {
+        if stuck {
+            // Both are caught up on when the bus works again.
+        } else if on {
             touch.wake(now_ms);
         } else {
             touch.sleep(&mut bus, now_ms);
         }
         // A screen that comes on is seen at the next slow tick at the latest (the key that woke
         // it was read already).
-        Timer::after_millis(poll_ms(on)).await;
+        Timer::after_millis(poll_ms(on && !stuck)).await;
+        // Two ways to read, so that images without apps stay as they were.
+        #[cfg(not(feature = "lua-apps"))]
         let mut byte = [0u8; 1];
-        match bus.read(KEYBOARD_ADDR, &mut byte) {
+        #[cfg(not(feature = "lua-apps"))]
+        let read = bus.read(KEYBOARD_ADDR, &mut byte);
+        #[cfg(feature = "lua-apps")]
+        let mut byte = [0u8; 2];
+        #[cfg(feature = "lua-apps")]
+        let read = read_keys(&mut bus, &mut keys, &mut byte);
+        #[cfg(feature = "lua-apps")]
+        watch.polled(matches!(read, Err(e) if !matches!(e, I2cError::AcknowledgeCheckFailed(_))));
+        // Again, and not kept over the wait: images without apps stay as they were.
+        #[cfg(not(feature = "lua-apps"))]
+        let stuck = false;
+        #[cfg(feature = "lua-apps")]
+        let stuck = watch.is_stuck();
+        match read {
             Ok(()) => {
                 if !ok {
                     ok = true;
                     info!("input: keyboard answers");
                 }
                 if let Some(key) = Key::from_keyboard_byte(byte[0]) {
+                    emit(InputEvent::Key(key));
+                }
+                // One that was typed while the firmware looked at the keys.
+                #[cfg(feature = "lua-apps")]
+                if let Some(key) = Key::from_keyboard_byte(byte[1]) {
                     emit(InputEvent::Key(key));
                 }
             }
@@ -284,7 +451,7 @@ async fn keyboard_task(mut bus: I2c<'static, Blocking>, touch_int: Input<'static
                 }
             }
         }
-        if let Some(ev) = touch.poll(&mut bus, embassy_time::Instant::now().as_millis()) {
+        if !stuck && let Some(ev) = touch.poll(&mut bus, embassy_time::Instant::now().as_millis()) {
             touch::emit(ev).await;
         }
         #[cfg(feature = "lua-bench")]

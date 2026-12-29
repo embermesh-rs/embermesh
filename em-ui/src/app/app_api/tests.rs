@@ -13,18 +13,17 @@ use crate::input::{InputEvent, Key};
 use crate::model::Battery;
 use crate::sim::FakeNode;
 
+mod background;
+mod location;
 mod mesh;
+mod sound;
 
 const T: u64 = 100_000;
 const CARD: [u8; 16] = [7; 16];
 
-const ALL: Perms = Perms::FULLSCREEN
-    .with(Perms::CONTACTS)
-    .with(Perms::CHANNELS)
-    .with(Perms::MSG_READ)
-    .with(Perms::MSG_SEND);
+const ALL: Perms = Perms::ALL;
 
-const OPS: [u16; 15] = [
+const OPS: [u16; 18] = [
     call::UI_PAGE,
     call::UI_DIALOG,
     call::UI_VALUE,
@@ -40,6 +39,9 @@ const OPS: [u16; 15] = [
     call::MESSAGES_SINCE,
     call::MESSAGES_ON,
     call::SEND_ASK,
+    call::LOCATION_GET,
+    call::SOUND_PLAY,
+    call::SOUND_STOP,
 ];
 
 /// An app, its pages and the node.
@@ -84,8 +86,8 @@ impl Bench {
         loop {
             match self.raw(op, &request) {
                 Served::Done(a) => return (a.status, self.reply[..a.len].to_vec()),
-                Served::Again { at_ms } => {
-                    assert!(at_ms > self.now && at_ms - self.now <= SET_WAIT_MAX_MS);
+                Served::Again { at_ms, rest } => {
+                    assert!(!rest && at_ms > self.now && at_ms - self.now <= SET_WAIT_MAX_MS);
                     self.now = at_ms;
                 }
                 other => panic!("not answered: {other:?}"),
@@ -97,8 +99,14 @@ impl Bench {
         loop {
             match self.raw(call::ASSETS_READ, &array(values)) {
                 Served::Read(r) => return r,
-                Served::Again { at_ms } => {
-                    assert!(at_ms > self.now && at_ms - self.now <= ASSET_WAIT_MAX_MS);
+                Served::Again { at_ms, rest } => {
+                    assert_eq!(rest, self.api.in_background());
+                    let most = if self.api.in_background() {
+                        ASSET_WAIT_MAX_MS * BACK_ASSET_FACTOR
+                    } else {
+                        ASSET_WAIT_MAX_MS
+                    };
+                    assert!(at_ms > self.now && at_ms - self.now <= most);
                     self.now = at_ms;
                 }
                 other => panic!("no read: {other:?}"),
@@ -158,14 +166,10 @@ fn what_the_owner_did_not_allow_is_refused_before_anything_is_read() {
         assert_eq!(refused, needs != Perms::NONE, "{op:#06x}");
         // All the other permissions are no help.
         let mut others = Perms::NONE;
-        for p in [
-            Perms::FULLSCREEN,
-            Perms::CONTACTS,
-            Perms::CHANNELS,
-            Perms::MSG_READ,
-            Perms::MSG_SEND,
-        ] {
-            if p != needs {
+        for bit in 0..16 {
+            if let Some(p) = Perms::from_bits(1 << bit)
+                && p != needs
+            {
                 others = others.with(p);
             }
         }
@@ -184,6 +188,24 @@ fn only_unknown_operations_are_unsupported() {
         let unsupported = answer == Served::Done(Answer::without_reply(Status::Unsupported));
         assert_eq!(unsupported, !there, "{op:#06x}");
     }
+}
+
+#[test]
+fn the_operations_of_api_2_need_their_permissions() {
+    for (op, needs) in [
+        (call::LOCATION_GET, Perms::LOCATION),
+        (call::SOUND_PLAY, Perms::SOUND),
+        (call::SOUND_STOP, Perms::SOUND),
+    ] {
+        assert_eq!(call::permission(op), Some(needs));
+        for given in [Perms::NONE, Perms::BACKGROUND, Perms::ALL.added(needs)] {
+            let mut b = Bench::with(given, DataState::loaded(None));
+            let denied = Served::Done(Answer::without_reply(Status::Denied));
+            assert_eq!(b.raw(op, &array(&[])), denied, "{op:#06x} with {given:?}");
+        }
+    }
+    // `background` has no call of its own.
+    assert!((0..=u16::MAX).all(|op| call::permission(op) != Some(Perms::BACKGROUND)));
 }
 
 // ---- pages ------------------------------------------------------------------------------------
@@ -375,7 +397,7 @@ fn a_call_that_was_put_off_has_changed_nothing_yet() {
     let other = array(&[S(b"other"), S(&[2; VALUE_MAX])]);
     while matches!(b.raw(call::STORE_SET, &other), Served::Done(_)) {}
     let request = array(&[S(b"k"), S(&[1; VALUE_MAX])]);
-    let Served::Again { at_ms: again } = b.raw(call::STORE_SET, &request) else {
+    let Served::Again { at_ms: again, .. } = b.raw(call::STORE_SET, &request) else {
         panic!("there is nothing left of the share");
     };
     assert_eq!(b.get(b"k"), ok(Value::Nil));
@@ -1002,7 +1024,7 @@ fn pages_and_dialogs_share_one_limit_and_refused_ones_pay() {
             break;
         }
         match b.raw(*op, request) {
-            Served::Again { at_ms } => {
+            Served::Again { at_ms, .. } => {
                 assert!(at_ms > b.now && at_ms - b.now <= PAGE_COST_MS);
                 b.now = at_ms;
                 assert!(matches!(b.raw(*op, request), Served::Done(_)), "it is time");

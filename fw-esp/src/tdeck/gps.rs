@@ -139,9 +139,10 @@ pub fn wired() -> bool {
 
 /// The receiver as the UI shows it: `None` on a board without one.
 pub fn ui_status() -> Option<em_ui::model::GpsStatus> {
-    use embermesh::gps::GpsLink as _;
     wired().then(|| {
-        em_app::ui_bridge::gps_status(em_app::gps::GpsHandle.available(), &em_app::gps::state())
+        // One read: position, its time and the switch belong together.
+        let s = em_app::gps::ui_snapshot();
+        em_app::ui_bridge::gps_status(s.available, &s.state, s.pos_at_ms)
     })
 }
 

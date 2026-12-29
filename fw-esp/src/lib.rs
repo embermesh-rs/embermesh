@@ -175,6 +175,8 @@ use chip::wdt::Dog;
 use chip::{ChipParts, boot, radio, retained, wdt, wired};
 use pure::esp_reset::ESP32S3_LABELS;
 use pure::panic_mark::PanicSource;
+#[cfg(feature = "handheld-ota")]
+use pure::platform_file::PlatformFile;
 use pure::reset::{REASON_LEN, reset_reason_text_por};
 
 pub use em_app::PortRadio;
@@ -996,21 +998,6 @@ struct Hooks {
     platform_file: Option<PlatformFile>,
 }
 
-/// The handheld's platform files.
-#[cfg(feature = "handheld-ota")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlatformFile {
-    /// The card rollback counters (`/sd_ctr`).
-    Counters,
-    /// The update settings (`/handheld_ota`).
-    Settings,
-    /// The bonds trusted for Bluetooth updates (`/ble_ota_trust`).
-    Trust,
-    /// An app the owner has allowed (`/lua_ok0` to `/lua_okf`).
-    #[cfg(feature = "lua-apps")]
-    Approval,
-}
-
 impl MeshHooks for Hooks {
     fn after_step(&mut self, prefs: &NodePrefs, now_secs: u32, slew_lead_secs: u32) {
         wdt::beat();
@@ -1095,44 +1082,52 @@ impl MeshHooks for Hooks {
         tdeck::sd_task::counters_written(ok);
     }
 
-    /// The card rollback counters (`/sd_ctr`) first, then the handheld's update settings
-    /// (`/handheld_ota`), then the bonds trusted for Bluetooth updates (`/ble_ota_trust`), when
-    /// one waits; the result goes back to the one written.
+    /// The first of the handheld's small files that waits, in the order of [`PlatformFile::next`]; the
+    /// result goes back to the one written.
     #[cfg(feature = "handheld-ota")]
     fn take_platform_file(
         &mut self,
         buf: &mut [u8; em_app::mesh_task::PLATFORM_FILE_MAX],
     ) -> Option<(&'static str, usize)> {
-        if let Some(f) = tdeck::sd_task::take_counters(buf) {
-            self.platform_file = Some(PlatformFile::Counters);
-            return Some(f);
-        }
-        if let Some(n) = handheld::ota::take_settings_file(buf) {
-            self.platform_file = Some(PlatformFile::Settings);
-            return Some((pure::handheld_ota::config_file::PATH, n));
-        }
-        #[cfg(not(feature = "lua-apps"))]
-        let n = handheld::ble_ota::take_trust_file(buf)?;
-        #[cfg(feature = "lua-apps")]
-        let Some(n) = handheld::ble_ota::take_trust_file(buf) else {
-            // The approvals of apps come last.
-            let f = tdeck::app_shelf::take_file(buf)?;
-            self.platform_file = Some(PlatformFile::Approval);
-            return Some(f);
-        };
-        self.platform_file = Some(PlatformFile::Trust);
-        Some((pure::handheld_ota::ble::TRUST_PATH, n))
+        let (file, taken) = PlatformFile::next(|f| match f {
+            PlatformFile::Counters => tdeck::sd_task::take_counters(buf),
+            PlatformFile::Settings => {
+                let n = handheld::ota::take_settings_file(buf)?;
+                Some((pure::handheld_ota::config_file::PATH, n))
+            }
+            PlatformFile::Trust => {
+                let n = handheld::ble_ota::take_trust_file(buf)?;
+                Some((pure::handheld_ota::ble::TRUST_PATH, n))
+            }
+            #[cfg(feature = "lua-apps")]
+            PlatformFile::Approval => tdeck::app_shelf::take_file(buf),
+            #[cfg(feature = "lua-apps")]
+            PlatformFile::Sound => tdeck::app_volume::take_file(buf),
+            #[cfg(not(feature = "lua-apps"))]
+            PlatformFile::Approval | PlatformFile::Sound => None,
+        })?;
+        self.platform_file = Some(file);
+        Some(taken)
     }
 
     #[cfg(feature = "handheld-ota")]
     fn platform_file_written(&mut self, ok: bool) {
-        match self.platform_file.take() {
-            Some(PlatformFile::Settings) => handheld::ota::settings_file_written(ok),
-            Some(PlatformFile::Counters) => tdeck::sd_task::counters_written(ok),
-            Some(PlatformFile::Trust) => handheld::ble_ota::trust_file_written(ok),
+        let Some(file) = self.platform_file.take() else {
+            return;
+        };
+        match file {
+            PlatformFile::Counters => tdeck::sd_task::counters_written(ok),
+            PlatformFile::Settings => handheld::ota::settings_file_written(ok),
+            PlatformFile::Trust => handheld::ble_ota::trust_file_written(ok),
             #[cfg(feature = "lua-apps")]
-            Some(PlatformFile::Approval) => tdeck::app_shelf::file_written(ok),
-            None => {}
+            PlatformFile::Approval => tdeck::app_shelf::file_written(ok),
+            #[cfg(feature = "lua-apps")]
+            PlatformFile::Sound => tdeck::app_volume::file_written(ok),
+            #[cfg(not(feature = "lua-apps"))]
+            PlatformFile::Approval | PlatformFile::Sound => {}
+        }
+        if file.turn_again(ok) {
+            em_app::MESH.raise(embermesh::role::MeshEvent::TIMER);
         }
     }
 
@@ -1149,9 +1144,12 @@ impl MeshHooks for Hooks {
     }
 
     /// The T-Deck: the storage task stops a backup, writes its waiting journal records, commits,
-    /// and writes the last snapshot before the halt (at most `HALT_HOLD_MS`).
+    /// and writes the last snapshot before the halt (at most `HALT_HOLD_MS`). An app that runs is closed,
+    /// and what it has changed is saved in that time.
     #[cfg(feature = "tdeck-ui")]
     fn announce_halt(&mut self, _h: Halt) -> u32 {
+        #[cfg(feature = "lua-apps")]
+        tdeck::app_shelf::halt();
         tdeck::sd_task::prepare_halt()
     }
 
@@ -1176,9 +1174,12 @@ impl MeshHooks for Hooks {
     }
 
     fn on_factory_reset(&mut self) {
-        // Before anything is erased. This task writes the approvals too, so none is on its way.
+        // Before anything is erased. This task writes their files too, so none is on its way.
         #[cfg(feature = "lua-apps")]
-        tdeck::app_shelf::forget();
+        {
+            tdeck::app_shelf::forget();
+            tdeck::app_volume::forget();
+        }
         // The bonds go before the halt/reboot, with or without a BLE task.
         match chip::flash::erase_bond_region() {
             Ok(()) => info!("factory reset: bond region erased"),
@@ -1480,9 +1481,12 @@ where
     // The T-Deck's card rollback counters, for the storage task.
     #[cfg(feature = "tdeck-ui")]
     tdeck::sd_task::load_counters(&mut store).await;
-    // The apps the owner has allowed, for the UI task.
+    // The apps the owner has allowed, for the UI task, and how loud they are.
     #[cfg(feature = "lua-apps")]
-    tdeck::app_shelf::load(&mut store).await;
+    {
+        tdeck::app_shelf::load(&mut store).await;
+        tdeck::app_volume::load(&mut store).await;
+    }
     // The Bluetooth update gate from its retained word (first: nothing may run on the update
     // controller before it), the handheld's update URL and expected hash (`/handheld_ota`), and
     // the Bluetooth upload's port with the bonds trusted for updates (`/ble_ota_trust`), before
