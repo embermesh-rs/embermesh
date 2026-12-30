@@ -49,10 +49,10 @@ pub const SPEC: BoardSpec = BoardSpec {
     manufacturer: "Station G2",
     lora: LoraHwCaps {
         chip: LoraChipKind::Sx1262,
-        // `dio3-tcxo-voltage = <SX126X_DIO3_TCXO_1V8>`, `tcxo-power-startup-delay-ms = <10>`.
+        // `dio3-tcxo-voltage = <SX126X_DIO3_TCXO_1V8>`, `tcxo-power-startup-delay-ms = <5>`.
         tcxo: Some(Tcxo {
             mv: 1800,
-            startup_us: 10_000,
+            startup_us: 5_000,
         }),
         dio2_rf_switch: true,
         rx_tx_enable_pins: false,

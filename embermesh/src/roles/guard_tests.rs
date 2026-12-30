@@ -765,7 +765,7 @@ mod cad_duty {
         let slots = if matches!(kind, Kind::Companion) {
             "> slots (est=-1.0 win=0)"
         } else {
-            "> slots (est=0.0 win=10)"
+            "> slots (est=0.0 win=16)"
         };
         assert_eq!(n.say("get txdelay"), slots, "{kind:?}");
 

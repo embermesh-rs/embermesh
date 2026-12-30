@@ -89,9 +89,10 @@ pub use handler::{
 use handler::{TELEM_PERM_ENVIRONMENT, cli_line, is_due};
 use vcontact::{VC_CONFIRM_DELAY_MS, VC_SHUTDOWN_GRACE_MS, VContact};
 
-/// Contact slots of the default build: ZephCore's `CONFIG_ZEPHCORE_MAX_CONTACTS` (350) plus
-/// the [`MAX_ANON_CONTACTS`] transient slots ZephCore keeps beside them. `C` counts every slot
-/// (as [`ChatMesh`] does), so a companion holds `C - MAX_ANON_CONTACTS` real contacts.
+/// Contact slots of the default build: 350 (the `CONFIG_ZEPHCORE_MAX_CONTACTS` default up to
+/// ZephCore 1.19.1; 1.19.2 lowered it to 250) plus the
+/// [`MAX_ANON_CONTACTS`] transient slots ZephCore keeps beside them. `C` counts every slot (as
+/// [`ChatMesh`] does), so a companion holds `C - MAX_ANON_CONTACTS` real contacts.
 pub const DEFAULT_MAX_CONTACTS: usize = 350 + MAX_ANON_CONTACTS;
 
 /// ZephCore's `CONFIG_ZEPHCORE_MAX_CHANNELS` default (`MAX_GROUP_CHANNELS`, `Kconfig`).

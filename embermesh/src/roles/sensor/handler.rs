@@ -57,8 +57,9 @@ use crate::roles::server::{
 
 /// Seconds between sensor readings (`SENSOR_READ_INTERVAL_SECS`).
 pub const SENSOR_READ_INTERVAL_SECS: u32 = 60;
-/// Delay of a CLI reply (`CLI_REPLY_DELAY_MILLIS`).
-pub const SENSOR_CLI_REPLY_DELAY_MS: u32 = 1000;
+/// Delay of a CLI reply (`CLI_REPLY_DELAY_MILLIS`). None: the dispatcher's channel access decides
+/// when it goes on air (ZephCore 1.19.2).
+pub const SENSOR_CLI_REPLY_DELAY_MS: u32 = 0;
 /// Remote requests and commands queued between two polls.
 pub const JOB_QUEUE_DEPTH: usize = 4;
 /// Slots of the battery time series: 24 hours at 5 minutes.
@@ -69,8 +70,8 @@ pub const BATTERY_SERIES_INTERVAL_SECS: u32 = 300;
 pub const ALERT_CRITICAL_V: f32 = 3.4;
 /// Below this the battery is low (low-priority alert), volts.
 pub const ALERT_LOW_V: f32 = 3.6;
-/// Delay of a reply to a request (`SERVER_RESPONSE_DELAY`).
-pub const SERVER_RESPONSE_DELAY_MS: u32 = 300;
+/// Delay of a reply to a request (`SERVER_RESPONSE_DELAY`); none, as for a CLI reply.
+pub const SERVER_RESPONSE_DELAY_MS: u32 = 0;
 /// How long after a change the ACL is written (`LAZY_CONTACTS_WRITE_DELAY`).
 pub const LAZY_ACL_WRITE_DELAY_MS: u32 = 5000;
 /// `FIRMWARE_VER_LEVEL` in the login reply (the upstream sensor's).
@@ -936,8 +937,7 @@ impl SensorMesh {
         }
     }
 
-    /// Sends the reply text of a CLI job (`TXT_TYPE_CLI_DATA`), after
-    /// [`SENSOR_CLI_REPLY_DELAY_MS`].
+    /// Sends the reply text of a CLI job (`TXT_TYPE_CLI_DATA`).
     pub(crate) fn send_cli_reply(&mut self, ctx: &mut MeshCtx<'_>, job: &Job, text: &str) {
         if text.is_empty() {
             return;

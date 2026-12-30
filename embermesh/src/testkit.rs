@@ -612,8 +612,6 @@ pub struct RecordingRadioCtl {
     pub restarts: Option<(u32, &'static str)>,
     /// What `image_cal_supported` reports.
     pub image_cal: bool,
-    /// What `last_tx_start_ms` reports.
-    pub last_tx_ms: Option<u32>,
     /// Every `request_recalibrate` call as `(from_c, to_c)`, oldest first.
     pub recal_requests: Vec<(i16, i16), 4>,
     /// Whether the fake radio can capture damaged frames; `set_damaged_capture` reports it and
@@ -748,9 +746,6 @@ impl RadioCtl for RecordingRadioCtl {
     }
     fn image_cal_supported(&self) -> bool {
         self.image_cal
-    }
-    fn last_tx_start_ms(&self) -> Option<u32> {
-        self.last_tx_ms
     }
     fn request_recalibrate(&mut self, from_c: i16, to_c: i16) {
         let _ = self.recal_requests.push((from_c, to_c));

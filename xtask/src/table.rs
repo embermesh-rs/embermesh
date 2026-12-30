@@ -4271,6 +4271,24 @@ mod tests {
         }
     }
 
+    /// The start-up time of the radio's TCXO: ZephCore's 5 ms, but 10 ms on the T-Echo Lite,
+    /// which ZephCore does not have.
+    #[test]
+    fn the_tcxo_start_up_time_is_the_reference_one() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for (file, us) in [
+            ("fw-nrf/src/boards/lilygo_techo.rs", "5_000"),
+            ("fw-nrf/src/boards/elecrow_thinknode_m1.rs", "5_000"),
+            ("fw-nrf/src/boards/xiao_nrf54l15.rs", "5_000"),
+            ("fw-esp/src/boards/xiao_esp32s3.rs", "5_000"),
+            ("fw-esp/src/boards/station_g2.rs", "5_000"),
+            ("fw-nrf/src/boards/lilygo_techo_lite.rs", "10_000"),
+        ] {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            assert!(text.contains(&format!("startup_us: {us},")), "{file}");
+        }
+    }
+
     /// The smallest app slot of one partition table in `fw-esp/partitions`.
     fn smallest_slot(file: &str) -> u32 {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fw-esp/partitions");

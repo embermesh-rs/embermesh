@@ -183,6 +183,7 @@ fn build(args: &BuildArgs) -> Result<()> {
         ota_bench: args.ota_bench,
         lua_bench: args.lua_bench,
         ext_probe: args.ext_probe,
+        rx_fix_8b5: args.rx_fix_8b5,
     };
     let steps = match &args.selection {
         Selection::All => {

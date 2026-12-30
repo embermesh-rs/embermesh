@@ -5,7 +5,7 @@
 use std::boxed::Box;
 use std::collections::VecDeque;
 use std::format;
-use std::string::String;
+use std::string::{String, ToString};
 use std::vec;
 use std::vec::Vec;
 
@@ -482,16 +482,34 @@ fn utc_parts_edges() {
 
 #[test]
 fn name_is_escaped_and_nothing_else_is() {
-    let mut p = pj(&[1], b"a\"b\\c\nd\re\tf\x08g\x0ch\x01i\x1f\x7f\xc3\xa9");
+    let mut p = pj(&[1], b"a\"b\\c\nd\re\tf");
     p.origin_id = b"ab\"cd";
     let s = packet(&p);
     assert!(
-        s.contains(
-            "\"origin\":\"a\\\"b\\\\c\\nd\\re\\tf\\bg\\fh\\u0001i\\u001f\u{7f}\u{e9}\",\
-             \"origin_id\":\"ab\"cd\""
-        ),
+        s.contains("\"origin\":\"a\\\"b\\\\c\\u000ad\\u000de\\u0009f\",\"origin_id\":\"ab\"cd\""),
         "{s}"
     );
+}
+
+#[test]
+fn an_escaped_name_is_cut_at_63_bytes_between_characters() {
+    let origin = |name: &[u8]| {
+        let s = packet(&pj(&[1], name));
+        let at = s.find("\"origin\":\"").unwrap() + 10;
+        s[at..s.find("\",\"origin_id\"").unwrap()].to_string()
+    };
+    // Ten escapes of six bytes, then room for three more.
+    let ten = "\\u0001".repeat(10);
+    assert_eq!(origin(&[1; 31]), ten);
+    let tail = |rest: &[u8]| origin(&[&[1; 10][..], rest].concat());
+    assert_eq!(tail(b"abcd"), format!("{ten}abc"));
+    assert_eq!(tail(b"ab\"c"), format!("{ten}ab"), "nothing after the cut");
+    assert_eq!(tail(b"a\"b"), format!("{ten}a\\\""));
+    // A character of more bytes, and a byte that is not UTF-8, are not split either.
+    assert_eq!(tail("ab\u{e9}".as_bytes()), format!("{ten}ab"));
+    assert_eq!(tail("a\u{e9}b".as_bytes()), format!("{ten}a\u{e9}"));
+    assert_eq!(tail(b"\xff"), ten);
+    assert_eq!(origin(b"\x1f\x7f \xc3\xa9"), "\\u001f\u{7f} \u{e9}");
 }
 
 #[test]
@@ -522,18 +540,14 @@ fn the_longest_packet_json_fits_the_payload_limit() {
     p.rssi = -32768;
     p.score_x1000 = -1_000_000;
     assert!(write_packet_json(&mut out, &p).is_ok());
-    // A name of 31 control bytes grows by 5 bytes each when escaped; such a message is
-    // dropped, never cut.
-    let ctl = [1u8; 31];
-    p.origin = &ctl;
-    if let Err(t) = write_packet_json(&mut out, &p) {
-        assert!(t.needed >= PUB_PAYLOAD_MAX);
-    }
+    // A name of 31 control bytes is cut at 63 bytes when escaped.
+    p.origin = &[1; 31];
+    assert!(write_packet_json(&mut out, &p).is_ok());
 }
 
 #[test]
 fn the_longest_status_json_of_a_candidate_fits_the_payload_limit() {
-    // A status over the limit is not sent at all. The name is 31 bytes that each grow to six.
+    // A status over the limit is not sent at all. The name is one that fills its 63 bytes.
     let s = StatusJson {
         status: "online",
         epoch: u32::MAX,
@@ -998,17 +1012,17 @@ fn set_freq_follows_atof_and_the_load_range() {
         ("869.618", "freq=869.618 MHz"),
         ("915000000", "freq=915.000 MHz"),
         ("868100000", "freq=868.100 MHz"),
-        ("1000000", "ERR freq must be 300-1000 MHz"),
-        ("1000001", "ERR freq must be 300-1000 MHz"),
-        ("300", "freq=300.000 MHz"),
-        ("299.999", "ERR freq must be 300-1000 MHz"),
+        ("1000000", "ERR freq must be 150-2500 MHz"),
+        ("1000001", "ERR freq must be 150-2500 MHz"),
+        ("150", "freq=150.000 MHz"),
+        ("149.999", "ERR freq must be 150-2500 MHz"),
         ("960", "freq=960.000 MHz"),
         // In the command's range, above the radio's.
-        ("960.5", "ERR freq must be 300-960 MHz"),
-        ("1000", "ERR freq must be 300-960 MHz"),
-        ("1000.001", "ERR freq must be 300-1000 MHz"),
-        ("abc", "ERR freq must be 300-1000 MHz"),
-        ("nan", "ERR freq must be 300-1000 MHz"),
+        ("960.5", "ERR freq must be 150-960 MHz"),
+        ("2500", "ERR freq must be 150-960 MHz"),
+        ("2500.001", "ERR freq must be 150-2500 MHz"),
+        ("abc", "ERR freq must be 150-2500 MHz"),
+        ("nan", "ERR freq must be 150-2500 MHz"),
         ("4.33e2", "freq=433.000 MHz"),
         ("915.5MHz", "freq=915.500 MHz"),
         ("  433.175", "freq=433.175 MHz"),
@@ -1026,12 +1040,13 @@ fn set_sf_cr_and_bw() {
     let mut n = Node::new();
     for (cmd, want) in [
         ("set sf 12", "sf=12"),
-        ("set sf 6", "ERR sf must be 7-12"),
-        ("set sf 13", "ERR sf must be 7-12"),
-        ("set sf abc", "ERR sf must be 7-12"),
+        ("set sf 5", "sf=5"),
+        ("set sf 4", "ERR sf must be 5-12"),
+        ("set sf 13", "ERR sf must be 5-12"),
+        ("set sf abc", "ERR sf must be 5-12"),
         ("set sf 7.9", "sf=7"),
         ("set sf +9", "sf=9"),
-        ("set sf 4294967303", "ERR sf must be 7-12"),
+        ("set sf 4294967303", "ERR sf must be 5-12"),
         ("set cr 8", "cr=8"),
         ("set cr 4", "ERR cr must be 5-8"),
         ("set cr 07", "cr=7"),

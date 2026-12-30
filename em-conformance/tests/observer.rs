@@ -7,8 +7,6 @@
 //!
 //! Accepted differences (each is a recorded difference of the observer, re-proved per case):
 //!
-//! * `ESCAPE`: the node name is escaped in the JSON (`"`, `\`, control bytes); ZephCore copies
-//!   it raw. The expected JSON is compared after escaping its `origin` value.
 //! * `TITLE`: the banner title says EmberMesh Observer.
 //! * `TLS2`: `set mqtt.tls 2` keeps 2 (TLS with a CA check); ZephCore stores 1.
 //! * `CA`: `set mqtt.ca begin|clear` and `get mqtt.ca` are new; ZephCore answers
@@ -31,8 +29,9 @@
 //! * `IATA`: `set mqtt.iata` takes letters and digits only; the oracle stores anything, so its
 //!   topics and creds file are not compared until the next valid code.
 //! * `FREQ`: the board's SX1262 stops at 960 MHz, so `set freq` above it is refused where
-//!   ZephCore takes up to 1000 MHz (its prefs keep the oracle's value until the next accepted
+//!   ZephCore takes up to 2500 MHz (its prefs keep the oracle's value until the next accepted
 //!   one), and a saved frequency above it is replaced by the default preset at boot.
+//! * `SSID`: an empty `set wifi.ssid ` clears the name and turns WiFi off; ZephCore refuses it.
 //! * `HELP`: the banner lists TLS mode 2, the CA commands and `help brokers` (the extra
 //!   brokers' commands, which ZephCore does not have).
 //! * `CLIENT_ID`, `SNTP`: the client id (name plus key prefix) and the network time policy
@@ -50,7 +49,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -116,40 +114,6 @@ fn i(v: &Value) -> i64 {
 
 fn f(v: &Value) -> f32 {
     v.as_f64().unwrap_or_else(|| panic!("number: {v}")) as f32
-}
-
-/// The JSON string body of `name`, escaped as the role escapes it.
-fn escape(name: &str) -> String {
-    let mut o = String::new();
-    for c in name.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            '\u{8}' => o.push_str("\\b"),
-            '\u{c}' => o.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(o, "\\u{:04x}", c as u32);
-            }
-            c => o.push(c),
-        }
-    }
-    o
-}
-
-/// ESCAPE: the expected JSON with its `origin` value escaped.
-fn escape_origin(json: &str, name: &str) -> String {
-    let raw = format!("\"origin\":\"{name}\",\"origin_id\"");
-    if !json.contains(&raw) {
-        return json.to_string();
-    }
-    json.replacen(
-        &raw,
-        &format!("\"origin\":\"{}\",\"origin_id\"", escape(name)),
-        1,
-    )
 }
 
 // ---- doubles ------------------------------------------------------------------------------------
@@ -476,21 +440,14 @@ impl Obs {
     }
 }
 
-/// Compares published messages, with ESCAPE applied to the expected JSON (`name` is the node
-/// name when they were published) and HARNESS (`unnamed`: the oracle's node has an empty name
+/// Compares published messages, with HARNESS (`unnamed`: the oracle's node has an empty name
 /// where the role has `Observer-XXXXXXXX`).
-fn check_published(
-    id: &str,
-    want: &Value,
-    got: &[(u64, String)],
-    name: &str,
-    unnamed: Option<&str>,
-) {
+fn check_published(id: &str, want: &Value, got: &[(u64, String)], unnamed: Option<&str>) {
     let want = want.as_array().expect("published");
     assert_eq!(want.len(), got.len(), "{id}: published count: {got:?}");
     for (w, (topic, json)) in want.iter().zip(got) {
         assert_eq!(u(&w["topic"]), *topic, "{id}: topic");
-        let mut exp = escape_origin(s(&w["json"]), name);
+        let mut exp = s(&w["json"]).to_string();
         if let Some(def) = unnamed {
             exp = exp.replacen("\"origin\":\"\"", &format!("\"origin\":\"{def}\""), 1);
         }
@@ -515,36 +472,8 @@ const PACKET_JSON_SKIPS: usize = 6;
 /// Cases with a noise floor outside `i16` (the counters and `repeat` are compared).
 const STATUS_JSON_SKIPS: usize = 2;
 
-/// ESCAPE, by hand: the test's own `escape` matches a literal expected string, so the
-/// replay does not compare the role with itself.
-fn escape_is_what_the_role_writes() {
-    let name = "q\"a\\b\nc\u{1}";
-    assert_eq!(escape(name), r#"q\"a\\b\nc\u0001"#);
-    let p = PacketJson {
-        origin: name.as_bytes(),
-        origin_id: b"AB",
-        epoch: 0,
-        raw: &[],
-        packet_type: 4,
-        route_direct: false,
-        payload_len: 0,
-        snr: 0,
-        rssi: 0,
-        score_x1000: 0,
-        hash: None,
-    };
-    let mut out = [0u8; 512];
-    let n = write_packet_json(&mut out, &p).unwrap();
-    assert!(
-        std::str::from_utf8(&out[..n])
-            .unwrap()
-            .starts_with(r#"{"type":"PACKET","origin":"q\"a\\b\nc\u0001","origin_id":"AB","#)
-    );
-}
-
 #[test]
 fn packet_json() {
-    escape_is_what_the_role_writes();
     let (mut run, mut skipped) = (0, 0);
     for c in cases("packet_json.json") {
         let id = s(&c["id"]);
@@ -576,9 +505,8 @@ fn packet_json() {
         let cap = u(&inp["cap"]) as usize;
         let mut out = vec![0u8; cap];
         let got = write_packet_json(&mut out, &p);
-        let exp = escape_origin(s(&c["expect"]["json"]), origin);
-        let full = i(&c["expect"]["ret"]) as usize + exp.len() - s(&c["expect"]["json"]).len();
-        // The escaped text is longer, so it needs room of its own (`needed` counts it).
+        let exp = s(&c["expect"]["json"]);
+        let full = i(&c["expect"]["ret"]) as usize;
         if full >= cap {
             assert_eq!(got, Err(Truncated { needed: full }), "{id}");
         } else {
@@ -646,9 +574,8 @@ fn status_json() {
         let cap = u(&inp["cap"]) as usize;
         let mut out = vec![0u8; cap];
         let got = write_status_json(&mut out, &st);
-        let raw = s(&c["expect"]["json"]);
-        let exp = escape_origin(raw, origin);
-        let full = i(&c["expect"]["ret"]) as usize + exp.len() - raw.len();
+        let exp = s(&c["expect"]["json"]);
+        let full = i(&c["expect"]["ret"]) as usize;
         if full >= cap {
             assert_eq!(got, Err(Truncated { needed: full }), "{id}");
         } else {
@@ -690,7 +617,6 @@ fn status_publish(id: &str, inp: &Value, exp: &Value) {
     }
     o.with(|r, sys| r.publish_status(sys));
     let got = o.published();
-    let name = o.name();
     // The topics carry the role's own key (the oracle's is fixed): compare the shape only.
     let pt = o.role.packets_topic();
     assert!(
@@ -714,7 +640,7 @@ fn status_publish(id: &str, inp: &Value, exp: &Value) {
         }
         w["json"] = Value::String(j);
     }
-    check_published(id, &want, &got, &name, None);
+    check_published(id, &want, &got, None);
 }
 
 // ---- creds.json ---------------------------------------------------------------------------------
@@ -887,8 +813,7 @@ fn rx() {
             for w in want.as_array_mut().unwrap() {
                 w["json"] = Value::String(s(&w["json"]).replace(&want_key, &key));
             }
-            let name = o.name();
-            check_published(&format!("{id} frame {k}"), &want, &got, &name, None);
+            check_published(&format!("{id} frame {k}"), &want, &got, None);
         }
     }
 }
@@ -928,7 +853,7 @@ fn advert() {
             continue;
         }
         assert_eq!(s(&exp["node_name"]), o.name(), "{id}");
-        check_published(id, &exp["published"], &got, &o.name(), None);
+        check_published(id, &exp["published"], &got, None);
     }
 }
 
@@ -999,21 +924,11 @@ fn reply_of(line: &[u8], out: &[u8]) -> Option<Vec<u8>> {
 /// The highest frequency of the observer board's SX1262 (`FREQ`).
 const SX1262_MAX_MHZ: f64 = 960.0;
 
-/// `WIFI`: ZephCore 1.19.2's reply when it refuses a WiFi name or password `line` sets
-/// (docs/differences.md). The vectors are 1.19.1's, which cut the value to the field.
-fn refused_wifi(line: &str) -> Option<&'static str> {
-    if let Some(v) = line.strip_prefix("set wifi.ssid ") {
-        return (v.len() > 32).then_some("ERR SSID must be 1-32 characters");
-    }
-    let v = line.strip_prefix("set wifi.psk ")?;
-    (!matches!(v.len(), 0 | 8..=63)).then_some("ERR password must be 8-63 characters")
-}
-
-/// `WIFI`: the `set wifi.*` steps of `cli.json` the replay expects the role to refuse.
-const WIFI_CLI_REFUSALS: usize = 3;
+/// `SSID`: the steps of `cli.json` that clear the WiFi name.
+const SSID_CLEARED: usize = 1;
 
 /// `FREQ`: the `set freq` steps and saved presets the replay expects the role to refuse.
-const FREQ_CLI_REFUSALS: usize = 2;
+const FREQ_CLI_REFUSALS: usize = 4;
 
 /// Parses `freq=%.9g bw=%.9g sf=%u cr=%u tx=%d mts=%u` and compares it with the role's prefs.
 /// `held` is the frequency the role keeps while the oracle holds one it refused (`FREQ`).
@@ -1041,7 +956,7 @@ fn check_prefs(id: &str, want: &str, p: &NodePrefs, held: Option<f32>) {
 #[test]
 fn cli() {
     let mut freq_refused = 0;
-    let mut wifi_refused = 0;
+    let mut ssid_cleared = 0;
     for c in cases("cli.json") {
         let id = s(&c["id"]);
         let inp = &c["input"];
@@ -1083,8 +998,8 @@ fn cli() {
         let mut timer_at = st.t_start.wrapping_add(STATUS_PERIOD_MS);
         let mut iata_bad = false;
         let mut held_freq = None;
-        // `WIFI`: whether the role still holds another name or password than the oracle.
-        let (mut held_ssid, mut held_psk) = (false, false);
+        // `SSID`: the role's name is empty and the oracle kept its own.
+        let mut ssid_empty = false;
         let mut counters = [0u64; 5];
         for (k, (step, want)) in inp["steps"]
             .as_array()
@@ -1114,7 +1029,6 @@ fn cli() {
             let freq_before = o.role.prefs().freq;
             if let Some(line) = step.get("cli") {
                 let line = s(line);
-                let creds_before = o.role.creds().to_bytes().to_vec();
                 let (out, sv) = o.step(format!("{line}\r").as_bytes());
                 saves = sv;
                 let mut reply = reply_of(line.as_bytes(), &out);
@@ -1144,21 +1058,19 @@ fn cli() {
                     assert_eq!(r, "ERR iata must be letters and digits", "{sid}");
                     iata_bad = true;
                     compare_counts = false;
-                } else if let Some(refusal) = refused_wifi(line) {
-                    // WIFI: refused; nothing is saved or reconnected.
+                } else if line == "set wifi.ssid " {
+                    // SSID.
+                    assert_eq!(want_reply, "ERR SSID must be 1-32 characters", "{sid}");
                     let r = String::from_utf8(reply.unwrap()).unwrap();
-                    assert_eq!(r, refusal, "{sid}");
-                    assert_eq!(&o.role.creds().to_bytes()[..], creds_before, "{sid}");
-                    assert!(saves == embermesh::effects::SaveMask::NONE, "{sid}");
-                    assert_eq!(o.net.borrow().configs.len(), configs_before, "{sid}");
-                    held_ssid |= line.starts_with("set wifi.ssid ");
-                    held_psk |= line.starts_with("set wifi.psk ");
-                    wifi_refused += 1;
+                    assert_eq!(r, "wifi.ssid= (reconnecting)", "{sid}");
+                    assert_eq!(o.role.creds().wifi_ssid, [0; 64], "{sid}");
+                    ssid_empty = true;
+                    ssid_cleared += 1;
                     compare_counts = false;
                 } else if let Some(mhz) = refused_freq(want_reply) {
                     // FREQ.
                     let r = String::from_utf8(reply.unwrap()).unwrap();
-                    assert_eq!(r, "ERR freq must be 300-960 MHz", "{sid}: {mhz}");
+                    assert_eq!(r, "ERR freq must be 150-960 MHz", "{sid}: {mhz}");
                     held_freq = Some(freq_before);
                     freq_refused += 1;
                     compare_counts = false;
@@ -1166,6 +1078,9 @@ fn cli() {
                     // IATA.
                 } else {
                     let mut want_reply = want_reply.to_string();
+                    if line == "get wifi.ssid" && ssid_empty {
+                        want_reply = "(not set)".to_string();
+                    }
                     if line.starts_with("set mqtt.tls") {
                         tls2 = line == "set mqtt.tls 2";
                         if tls2 {
@@ -1173,14 +1088,11 @@ fn cli() {
                             want_reply = want_reply.replace("mqtt.tls=1", "mqtt.tls=2");
                         }
                     }
+                    if want_reply.starts_with("wifi.ssid=") {
+                        ssid_empty = false;
+                    }
                     if line == "get mqtt.tls" && tls2 {
                         want_reply = "2".into();
-                    }
-                    held_ssid &= !line.starts_with("set wifi.ssid ");
-                    held_psk &= !line.starts_with("set wifi.psk ");
-                    if line == "get wifi.ssid" && held_ssid {
-                        let kept = embermesh::prefs::cstr_bytes(&o.role.creds().wifi_ssid);
-                        want_reply = String::from_utf8_lossy(kept).into_owned();
                     }
                     if unnamed && let Some(r) = reply.as_mut() {
                         let t = String::from_utf8_lossy(r).replace(&default_name, "");
@@ -1273,22 +1185,12 @@ fn cli() {
             if let Some(cr) = want.get("creds")
                 && !iata_bad
             {
-                // WIFI: a refused value writes no file, so a node may have none yet.
-                let mut file = o.store.get(CREDS_PATH).map_or_else(
-                    || {
-                        assert!(held_ssid || held_psk, "{sid}: creds file");
-                        o.role.creds().to_bytes().to_vec()
-                    },
-                    |f| f.to_vec(),
-                );
+                let mut file = o.store.get(CREDS_PATH).expect("creds file").to_vec();
                 if tls2 {
                     file[258] = 1; // TLS2
                 }
-                if held_ssid {
-                    file[..64].copy_from_slice(&unhex(s(cr))[..64]); // WIFI
-                }
-                if held_psk {
-                    file[64..128].copy_from_slice(&unhex(s(cr))[64..128]); // WIFI
+                if ssid_empty {
+                    file[..64].copy_from_slice(&unhex(s(cr))[..64]); // SSID
                 }
                 assert_eq!(unhex(s(cr)), file, "{sid}: creds file");
             }
@@ -1308,11 +1210,11 @@ fn cli() {
                 assert!(got.is_empty(), "{sid}");
                 continue;
             }
-            check_published(&sid, want_pub, &got, &o.name(), unnamed_def);
+            check_published(&sid, want_pub, &got, unnamed_def);
         }
     }
     assert_eq!(freq_refused, FREQ_CLI_REFUSALS, "FREQ refusals");
-    assert_eq!(wifi_refused, WIFI_CLI_REFUSALS, "WIFI refusals");
+    assert_eq!(ssid_cleared, SSID_CLEARED, "SSID cleared");
 }
 
 // ---- console.json -------------------------------------------------------------------------------
@@ -1356,10 +1258,6 @@ fn console() {
                             &String::from_utf8_lossy(&echo),
                             1,
                         );
-                    }
-                    // WIFI: a password too short or long is refused.
-                    if let Some(refusal) = core::str::from_utf8(line).ok().and_then(refused_wifi) {
-                        want = want.replacen("wifi.psk=*** (saved, reconnecting)", refusal, 1);
                     }
                     assert_eq!(String::from_utf8_lossy(&out), want, "{id} chunk {k}");
                 }

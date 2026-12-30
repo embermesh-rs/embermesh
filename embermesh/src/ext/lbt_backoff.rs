@@ -10,8 +10,10 @@ use core::fmt;
 use meshcore::dispatcher::LbtStats;
 use meshcore::rng::Rng;
 
-/// Smallest window in slots, also the one in use before the estimate has warmed up.
-pub const LBT_BACKOFF_SLOTS: u32 = 10;
+/// Smallest window in slots, also the one in use before the estimate has warmed up. Two forwarders
+/// of the same packet that draw the same slot send at once and lose it for a node that hears only
+/// them: 1 time in 16 (ZephCore 1.19.2; it was 10 slots).
+pub const LBT_BACKOFF_SLOTS: u32 = 16;
 /// Largest window in slots, for dense sites.
 pub const LBT_BACKOFF_SLOTS_MAX: u32 = 64;
 /// Slot width in ms when the radio cannot tell (no symbol time known).
@@ -40,9 +42,13 @@ pub fn lbt_backoff_delay_ms(window_ms: u32, slot_ms: u32, rnd: u32) -> u32 {
 /// One slot draw for a window of `window_slots` slots (`Mesh::getCADFailRetryDelay`): exactly one
 /// `next_int` call, over the whole `u32` range.
 pub fn lbt_draw_ms(rng: &mut dyn Rng, slot_ms: u32, window_slots: u32) -> u32 {
-    let slot_ms = slot_or_fallback(slot_ms);
     let rnd = rng.next_int(0, u32::MAX);
-    lbt_backoff_delay_ms(slot_ms.wrapping_mul(window_slots), slot_ms, rnd)
+    lbt_backoff_delay_ms(lbt_window_ms(slot_ms, window_slots), slot_ms, rnd)
+}
+
+/// Length in ms of a window of `window_slots` slots, the widest [`lbt_draw_ms`] (`getLbtWindowMs`).
+pub const fn lbt_window_ms(slot_ms: u32, window_slots: u32) -> u32 {
+    slot_or_fallback(slot_ms).wrapping_mul(window_slots)
 }
 
 /// What is left of a forward's draw `lag_ms` after the reception that carried it ended
@@ -89,14 +95,17 @@ mod tests {
     #[test]
     fn window_follows_the_estimate_within_its_bounds() {
         for (est, want) in [
-            (None, 10),
-            (Some(-1.0), 10),
-            (Some(0.0), 10),
-            (Some(f32::NAN), 10),
-            (Some(0.5), 10),
-            (Some(4.0), 10),
-            (Some(4.49), 10),
-            (Some(4.5), 11),
+            (None, 16),
+            (Some(-1.0), 16),
+            (Some(0.0), 16),
+            (Some(f32::NAN), 16),
+            (Some(0.5), 16),
+            (Some(4.0), 16),
+            (Some(4.49), 16),
+            (Some(4.5), 16),
+            (Some(7.0), 16),
+            (Some(7.49), 16),
+            (Some(7.5), 17),
             (Some(10.0), 22),
             (Some(30.9), 63),
             (Some(31.0), 64),
@@ -132,13 +141,13 @@ mod tests {
             }
         }
         let mut rng = Counting(XorShiftRng(5), 0);
-        let mut seen = [false; 10];
+        let mut seen = [false; LBT_BACKOFF_SLOTS as usize];
         for _ in 0..500 {
-            let d = lbt_draw_ms(&mut rng, 12, 10);
-            assert!(d.is_multiple_of(12) && (12..=120).contains(&d), "{d}");
+            let d = lbt_draw_ms(&mut rng, 12, lbt_backoff_slots(None));
+            assert!(d.is_multiple_of(12) && (12..=192).contains(&d), "{d}");
             seen[(d / 12 - 1) as usize] = true;
         }
-        assert_eq!(seen, [true; 10]);
+        assert_eq!(seen, [true; 16]);
         assert_eq!(rng.1, 500 * 4);
         let d = lbt_draw_ms(&mut rng, 0, 10);
         assert!(d.is_multiple_of(10) && (10..=100).contains(&d), "{d}");

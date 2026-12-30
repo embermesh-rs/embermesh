@@ -627,7 +627,7 @@ fn admin_login_gets_the_alert_bits_and_the_upstream_reply() {
     let r = replies_to(&w, 0, &c, t);
     assert_eq!(r.len(), 1);
     let (at, body) = &r[0];
-    assert!(*at - t >= SERVER_RESPONSE_DELAY, "reply delay {}", *at - t);
+    assert!(*at - t <= AT_ONCE_MS, "reply after {} ms", *at - t);
     let want_perms = PERM_ACL_ADMIN | PERM_RECV_ALERTS_HI | PERM_RECV_ALERTS_LO;
     assert_eq!(
         (body[4], body[5], body[6], body[7], body[12]),
@@ -645,7 +645,8 @@ fn admin_login_gets_the_alert_bits_and_the_upstream_reply() {
     assert_eq!(e.shared_secret, c.secret(&rep));
 }
 
-const SERVER_RESPONSE_DELAY: u32 = super::handler::SERVER_RESPONSE_DELAY_MS;
+/// A reply has no delay of its own: it leaves within a few polls.
+const AT_ONCE_MS: u32 = 20;
 
 #[test]
 fn login_replay_blank_password_and_unknown_sender() {
@@ -888,7 +889,7 @@ fn telemetry_request_is_voltage_then_mcu_temperature() {
     let r = replies_to(&w, 0, &c, t);
     assert_eq!(r.len(), 1);
     let (at, b) = &r[0];
-    assert!(*at - t >= SERVER_RESPONSE_DELAY);
+    assert!(*at - t <= AT_ONCE_MS);
     assert_eq!(&b[..4], &200u32.to_le_bytes(), "the timestamp is reflected");
     let mut want = lpp_voltage(4000).to_vec();
     want.extend_from_slice(&[1, LPP_TEMPERATURE, 0x00, 0xFA]); // 25.0 C is 250
@@ -1795,7 +1796,7 @@ fn setperm_takes_both_formats_and_get_acl_lists_the_entries() {
 }
 
 #[test]
-fn remote_cli_is_admin_only_delayed_and_strictly_newer() {
+fn remote_cli_is_admin_only_and_strictly_newer() {
     let (mut w, c) = world_with_client();
     let rep = w.nodes[0].pub_key();
     admin_login(&mut w, 0, &c, 100);
@@ -1806,11 +1807,7 @@ fn remote_cli_is_admin_only_delayed_and_strictly_newer() {
     w.run(1_600);
     let r = replies_to(&w, 0, &c, t);
     assert_eq!(r.len(), 1);
-    assert!(
-        r[0].0 - t >= SENSOR_CLI_REPLY_DELAY_MS,
-        "delay {}",
-        r[0].0 - t
-    );
+    assert!(r[0].0 - t <= AT_ONCE_MS, "after {} ms", r[0].0 - t);
     assert_eq!(r[0].1[4] >> 2, TXT_TYPE_CLI_DATA);
     assert_eq!(c_str(&r[0].1[5..]), b"> sensor");
     assert_ne!(

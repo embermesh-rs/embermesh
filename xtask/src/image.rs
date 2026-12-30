@@ -165,6 +165,9 @@ pub struct Options {
     /// Bench only: add the `ext-probe` feature and write `<stem>-ext-probe` files. Set only for
     /// the images of [`has_ext_probe`]; [`features`] never adds it.
     pub ext_probe: bool,
+    /// Bench only: add the `rx-fix-8b5` feature and write `<stem>-rx-fix-8b5` files. Set only for
+    /// the images of [`has_rx_fix_8b5`]; [`features`] never adds it.
+    pub rx_fix_8b5: bool,
 }
 
 /// The file-name suffix of a companion that corrupts received frames.
@@ -179,6 +182,7 @@ pub fn bench_warning(file: &std::path::Path) -> Option<&'static str> {
     let stem = file.file_stem()?.to_str()?;
     [
         (EXT_PROBE_SUFFIX, EXT_PROBE_WARNING),
+        (RX_FIX_8B5_SUFFIX, RX_FIX_8B5_WARNING),
         (LUA_BENCH_SUFFIX, LUA_BENCH_WARNING),
         (OTA_BENCH_SUFFIX, OTA_BENCH_WARNING),
         (SETTINGS_PROBE_SUFFIX, SETTINGS_PROBE_WARNING),
@@ -187,6 +191,20 @@ pub fn bench_warning(file: &std::path::Path) -> Option<&'static str> {
     ]
     .into_iter()
     .find_map(|(suffix, warning)| stem.ends_with(suffix).then_some(warning))
+}
+
+/// The file-name suffix of an image with the SX1262's earlier strong-signal receive fix.
+pub const RX_FIX_8B5_SUFFIX: &str = "-rx-fix-8b5";
+/// Printed whenever such an image is built or flashed.
+pub const RX_FIX_8B5_WARNING: &str = "BENCH IMAGE (rx-fix-8b5): it has the SX1262's earlier \
+     strong-signal receive fix, for a comparison; never flash it to a node in use";
+
+/// Whether `img` exists with the earlier receive fix: the nRF52840 companions and repeaters with
+/// an SX1262.
+pub fn has_rx_fix_8b5(img: &Image) -> bool {
+    img.chip == Chip::Nrf52840
+        && matches!(img.role, Role::Companion | Role::Repeater)
+        && !features(img, false, false).contains(&"lr1110")
 }
 
 /// The file-name suffix of a repeater with the test extension.
@@ -469,6 +487,18 @@ pub fn build(tools: &Tools, img: &Image, dev: bool, opts: &Options) -> Result<Bu
     if opts.ext_probe {
         name_ext_probe(img, &mut stem)?;
         feats.push_str(",ext-probe");
+    }
+    if opts.rx_fix_8b5 {
+        if !has_rx_fix_8b5(img) {
+            return Err(Error::from(format!(
+                "--rx-fix-8b5 only exists for nRF52840 companion and repeater images with an \
+                 SX1262, not {}",
+                img.bin
+            )));
+        }
+        feats.push_str(",rx-fix-8b5");
+        stem.push_str(RX_FIX_8B5_SUFFIX);
+        println!("    {RX_FIX_8B5_WARNING}");
     }
     match chip {
         Chip::Nrf52840 => println!("==> {} (base {:#x})", stem, img.base),
@@ -1765,6 +1795,26 @@ mod tests {
     }
 
     #[test]
+    fn no_image_gets_the_earlier_receive_fix_from_the_table() {
+        for i in table::IMAGES {
+            for dev in [false, true] {
+                for verbose in [false, true] {
+                    assert!(
+                        !features(&i, dev, verbose).contains(&"rx-fix-8b5"),
+                        "{}",
+                        i.bin
+                    );
+                }
+            }
+        }
+        let has = |b, r| has_rx_fix_8b5(table::find(b, r).unwrap());
+        assert!(has(Board::Rak4631, Role::Repeater) && has(Board::Techo, Role::Companion));
+        assert!(!has(Board::Rak4631, Role::RoomServer));
+        assert!(!has(Board::SeeedT1000e, Role::Repeater));
+        assert!(!has(Board::XiaoEsp32s3, Role::Repeater));
+    }
+
+    #[test]
     fn the_test_extension_is_in_three_repeaters_under_their_own_name() {
         let with: Vec<_> = table::IMAGES.iter().filter(|i| has_ext_probe(i)).collect();
         assert_eq!(
@@ -1810,6 +1860,7 @@ mod tests {
     fn a_bench_file_is_known_by_its_name() {
         for (file, word) in [
             ("a/xiao_esp32s3_repeater-ext-probe.elf", "(ext-probe)"),
+            ("rak4631_repeater-rx-fix-8b5.uf2", "(rx-fix-8b5)"),
             ("lilygo_tdeck_companion-lua-bench.elf", "(lua-bench)"),
             ("lilygo_tdeck_companion-ota-bench.elf", "(ota-bench)"),
             (

@@ -180,6 +180,7 @@ struct NodeState {
     /// Receptions ended, and the wrapped clock at the last one (0: none).
     rx_end_seq: u32,
     rx_end_ms: u32,
+    rx_start_ms: u32,
     /// The channel check always reads busy ([`Medium::set_cad_jammed`]).
     cad_jammed: bool,
 }
@@ -208,6 +209,7 @@ impl NodeState {
             dmg_dropped: 0,
             rx_end_seq: 0,
             rx_end_ms: 0,
+            rx_start_ms: 0,
             cad_jammed: false,
         }
     }
@@ -291,6 +293,7 @@ impl Medium {
             n.wake = 0;
             n.rx_end_seq = 0;
             n.rx_end_ms = 0;
+            n.rx_start_ms = 0;
             // The new boot owns a fresh radio. A frame the old boot had on air still finishes
             // for the listeners, but reports no outcome to anybody.
             n.tx = None;
@@ -535,7 +538,7 @@ impl Medium {
                 }
             }
             if matches!(fate, Fate::Delivered | Fate::Damaged | Fate::Collided) {
-                self.note_rx_end(dst, end);
+                self.note_rx_end(dst, (fate == Fate::Delivered).then_some(start), end);
             }
             heard.push((dst, fate));
         }
@@ -556,11 +559,13 @@ impl Medium {
     }
 
     /// A reception ended at `end` (elapsed ms), with a frame or an error: a deferred send waits
-    /// for it, so the node wakes either way.
-    fn note_rx_end(&mut self, dst: NodeId, end: u64) {
+    /// for it, so the node wakes either way. `start` is known for a decoded frame only.
+    fn note_rx_end(&mut self, dst: NodeId, start: Option<u64>, end: u64) {
         let at = self.clock.wrap(end).max(1);
+        let from = start.map_or(0, |ms| self.clock.wrap(ms).max(1));
         let n = &mut self.nodes[dst];
         n.rx_end_ms = at;
+        n.rx_start_ms = from;
         n.rx_end_seq = n.rx_end_seq.wrapping_add(1);
         n.wake |= WAKE_RX;
     }
@@ -775,6 +780,10 @@ impl Radio for SimRadio {
 
     fn last_rx_end_ms(&self) -> u32 {
         self.medium.borrow().nodes[self.id].rx_end_ms
+    }
+
+    fn last_rx_start_ms(&self) -> u32 {
+        self.medium.borrow().nodes[self.id].rx_start_ms
     }
 
     fn take_send_outcome(&mut self) -> Option<TxOutcome> {

@@ -294,14 +294,10 @@ impl RadioCtl for RadioCtlAdapter {
         self.ctl.image_cal_supported()
     }
 
-    fn last_tx_start_ms(&self) -> Option<u32> {
-        self.ctl.last_tx_start_ms()
-    }
-
     /// Logs the drift (ZephCore's line) and asks the radio service to recalibrate.
     fn request_recalibrate(&mut self, from_c: i16, to_c: i16) {
         ::log::info!(
-            "imagecal: chip temp moved {} C ({} -> {}) - recalibrating",
+            "imagecal: board temp moved {} C ({} -> {}) - recalibrating",
             (i32::from(to_c) - i32::from(from_c)).abs(),
             from_c,
             to_c

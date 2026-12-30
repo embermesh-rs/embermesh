@@ -60,7 +60,7 @@
 //!   Probes never transmit. LBT uses `base + effective offset`.
 //! - **Image recalibration**: the mesh task decides from the board temperature and sets
 //!   `Request::RECALIBRATE`; the service runs [`LoRaChip::recalibrate`] once it is configured
-//!   and not receiving a frame, and keeps the request pending until then.
+//!   and neither receiving a frame nor probing, and keeps the request pending until then.
 
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
@@ -543,10 +543,10 @@ impl<C: LoRaChip> RadioService<C> {
         }
     }
 
-    /// Runs a pending recalibration if the radio is configured, the chip wants it and no frame
-    /// is arriving; otherwise it stays pending and the next request (maintenance comes about
-    /// every 15 s) retries. The chip ends in standby; a failure re-applies the configuration,
-    /// as recovery does.
+    /// Runs a pending recalibration if the radio is configured, the chip wants it, no frame is
+    /// arriving and no CAD probe waits for its outcome (a transmit has ended by now); otherwise it
+    /// stays pending and the next request (maintenance comes about every 15 s) retries. The chip
+    /// ends in standby; a failure re-applies the configuration, as recovery does.
     async fn try_recalibrate(&mut self) {
         if self.stage != Stage::Configured {
             return;
@@ -556,7 +556,7 @@ impl<C: LoRaChip> RadioService<C> {
             self.recal_pending = false;
             return;
         }
-        if self.receiving_now().await {
+        if self.probe_deadline.is_some() || self.receiving_now().await {
             return;
         }
         self.leave_rx();
@@ -737,10 +737,12 @@ impl<C: LoRaChip> RadioService<C> {
         self.misses.empty = 0;
         let now = now_ms();
         self.gate.on_irq(irq, now);
-        // Every end of a reception, good or bad, before the frame reaches the RX queue. A header
-        // error next to a valid header is left over from an earlier frame.
+        // Every end of a reception, good or bad. A header error next to a valid header is left over
+        // from an earlier frame.
         let rx_ended = irq.intersects(Irq::RX_DONE | Irq::CRC_ERR)
             || (irq.contains(Irq::HEADER_ERR) && !irq.contains(Irq::HEADER_VALID));
+        // Before the frame is read: the gate no longer holds a transmit, so one asked for meanwhile
+        // must see that a reception has just ended. `receive` adds when it began.
         if rx_ended {
             self.shared.note_rx_end(now);
         }
@@ -758,7 +760,7 @@ impl<C: LoRaChip> RadioService<C> {
             self.resolve_probe(PendingOutcome::Timeout);
         }
         if irq.contains(Irq::RX_DONE) {
-            self.receive().await;
+            self.receive(now).await;
         }
         // Not after a probe's RX, which has ended: the chip is not receiving then.
         self.misses.events = self.misses.events.saturating_add(1);
@@ -796,7 +798,9 @@ impl<C: LoRaChip> RadioService<C> {
         }
     }
 
-    async fn receive(&mut self) {
+    /// Reads the frame whose reception ended at `now`. Its start is noted before a clean frame
+    /// reaches the RX queue, so the mesh sees both.
+    async fn receive(&mut self, now: u32) {
         let s = self.shared;
         let mut frame = RxFrame {
             data: [0; MAX_TRANS_UNIT],
@@ -852,6 +856,7 @@ impl<C: LoRaChip> RadioService<C> {
                     s.mesh.wake(RadioEvent::RX);
                     return;
                 }
+                s.note_rx_start(now, meta.len);
                 // Full queue: the new frame is dropped (ZephCore's ring keeps
                 // the producer off the consumer's index).
                 let counter = if s.bufs.rx.try_send(frame).is_ok() {
@@ -1159,10 +1164,6 @@ impl<C: LoRaChip> RadioService<C> {
             return self.finish(outcome, true).await;
         }
         self.gate.reset();
-        // 0 means "never", so a real stamp of 0 is stored as 1.
-        self.shared
-            .last_tx_start_ms
-            .store(now_ms().max(1), Ordering::Relaxed);
         self.shared.mesh.wake(RadioEvent::TX_START);
         let started = Instant::now();
         let budget = u64::from(tx_wait_budget_ms(&self.cfg, len));

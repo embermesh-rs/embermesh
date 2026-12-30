@@ -1,9 +1,10 @@
 //! The meshcoretomqtt JSON the observer publishes (ZephCore `helpers/MeshcoreJson.h`).
 //!
-//! Byte for byte what `meshcore_build_packet_json` and `meshcore_build_status_json` print, with
-//! one difference: the node name (`origin`) is escaped as a JSON string (`"`, `\`, control
-//! bytes, and bytes that are not UTF-8 as `\u00XX`), where ZephCore copies it raw and so emits
-//! invalid JSON for such names. Every other text field is copied as it is, as ZephCore does.
+//! Byte for byte what `meshcore_build_packet_json` and `meshcore_build_status_json` print, for a
+//! node name that is valid UTF-8. The name (`origin`) is escaped as a JSON string and cut at
+//! [`ORIGIN_MAX`] bytes, as ZephCore does since 1.19.2; a byte that is not UTF-8 becomes `\u00XX`,
+//! and a cut keeps characters whole, where ZephCore copies such bytes and emits invalid JSON. Every
+//! other text field is copied as it is, as ZephCore does.
 //!
 //! The writers follow `snprintf`'s capacity rule: the text must fit in `out.len() - 1` bytes
 //! (room for the terminator ZephCore writes), otherwise the result is [`Truncated`] and the
@@ -12,6 +13,9 @@
 use core::fmt::{self, Write};
 
 use crate::cli::util::{gmtime, write_fixed};
+
+/// Most bytes of the escaped node name (ZephCore's 64-byte buffer, less the terminator).
+const ORIGIN_MAX: usize = 63;
 
 /// The JSON did not fit the output buffer. `needed` is its full length (what `snprintf`
 /// returns), without the terminator.
@@ -146,45 +150,39 @@ impl<'a> Out<'a> {
         }
     }
 
-    /// `\u00XX` for byte `c`.
-    fn u_escape(&mut self, c: u8) {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        self.bytes(&[
-            b'\\',
-            b'u',
-            b'0',
-            b'0',
-            HEX[usize::from(c >> 4)],
-            HEX[usize::from(c & 15)],
-        ]);
-    }
-
-    /// A JSON string body: `"` and `\` get a backslash, control bytes the usual short
-    /// escapes or `\u00XX`. Valid UTF-8 is copied; a byte that is not valid UTF-8 is written
-    /// as `\u00XX`, so the result is always valid JSON.
-    fn escaped(&mut self, s: &[u8]) {
-        for chunk in s.utf8_chunks() {
-            self.escaped_str(chunk.valid().as_bytes());
+    /// The node name as a JSON string body (ZephCore `meshcore_json_escape`): `"` and `\` get a
+    /// backslash, control bytes become `\u00XX`. A byte that is not valid UTF-8 is written that
+    /// way too, so the result is always valid JSON. It ends before the first character that would
+    /// take it past [`ORIGIN_MAX`] bytes.
+    fn origin(&mut self, name: &[u8]) {
+        let end = self.len + ORIGIN_MAX;
+        for chunk in name.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                let fits = match c {
+                    '"' => self.bytes_to(end, b"\\\""),
+                    '\\' => self.bytes_to(end, b"\\\\"),
+                    '\0'..='\x1f' => self.bytes_to(end, &u_escape(c as u8)),
+                    _ => self.bytes_to(end, c.encode_utf8(&mut [0; 4]).as_bytes()),
+                };
+                if !fits {
+                    return;
+                }
+            }
             for &b in chunk.invalid() {
-                self.u_escape(b);
+                if !self.bytes_to(end, &u_escape(b)) {
+                    return;
+                }
             }
         }
     }
 
-    fn escaped_str(&mut self, s: &[u8]) {
-        for &c in s {
-            match c {
-                b'"' => self.bytes(b"\\\""),
-                b'\\' => self.bytes(b"\\\\"),
-                b'\n' => self.bytes(b"\\n"),
-                b'\r' => self.bytes(b"\\r"),
-                b'\t' => self.bytes(b"\\t"),
-                0x08 => self.bytes(b"\\b"),
-                0x0C => self.bytes(b"\\f"),
-                0..=0x1F => self.u_escape(c),
-                _ => self.bytes(&[c]),
-            }
+    /// Writes `b` unless the text would then be longer than `end`; false if so.
+    fn bytes_to(&mut self, end: usize, b: &[u8]) -> bool {
+        let fits = self.len + b.len() <= end;
+        if fits {
+            self.bytes(b);
         }
+        fits
     }
 
     fn finish(self) -> Result<usize, Truncated> {
@@ -194,6 +192,19 @@ impl<'a> Out<'a> {
             Err(Truncated { needed: self.len })
         }
     }
+}
+
+/// `\u00XX` for byte `c`.
+fn u_escape(c: u8) -> [u8; 6] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    [
+        b'\\',
+        b'u',
+        b'0',
+        b'0',
+        HEX[usize::from(c >> 4)],
+        HEX[usize::from(c & 15)],
+    ]
 }
 
 impl Write for Out<'_> {
@@ -209,8 +220,7 @@ fn write_timestamp(o: &mut Out<'_>, epoch: u32) {
     let _ = write!(o, "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.000000");
 }
 
-/// Writes the packet JSON into `out`; byte-identical to `meshcore_build_packet_json` apart
-/// from the escaped name.
+/// Writes the packet JSON into `out` (`meshcore_build_packet_json`).
 ///
 /// # Errors
 ///
@@ -219,7 +229,7 @@ pub fn write_packet_json(out: &mut [u8], p: &PacketJson<'_>) -> Result<usize, Tr
     let mut o = Out::new(out);
     let (y, mo, d, h, mi, s) = utc_parts(p.epoch);
     o.bytes(b"{\"type\":\"PACKET\",\"origin\":\"");
-    o.escaped(p.origin);
+    o.origin(p.origin);
     o.bytes(b"\",\"origin_id\":\"");
     o.bytes(p.origin_id);
     o.bytes(b"\",\"timestamp\":\"");
@@ -247,8 +257,7 @@ pub fn write_packet_json(out: &mut [u8], p: &PacketJson<'_>) -> Result<usize, Tr
     o.finish()
 }
 
-/// Writes the status JSON into `out`; byte-identical to `meshcore_build_status_json` apart from
-/// the escaped name.
+/// Writes the status JSON into `out` (`meshcore_build_status_json`).
 ///
 /// # Errors
 ///
@@ -260,7 +269,7 @@ pub fn write_status_json(out: &mut [u8], s: &StatusJson<'_>) -> Result<usize, Tr
     o.bytes(b"\",\"timestamp\":\"");
     write_timestamp(&mut o, s.epoch);
     o.bytes(b"\",\"origin\":\"");
-    o.escaped(s.origin);
+    o.origin(s.origin);
     o.bytes(b"\",\"origin_id\":\"");
     o.bytes(s.origin_id);
     o.bytes(b"\",\"radio\":\"");

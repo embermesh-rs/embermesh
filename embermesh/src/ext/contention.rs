@@ -247,7 +247,7 @@ mod tests {
             c.track_retransmit(hash, 100);
             assert_eq!(c.extract_dupe_count(hash), Some(0));
         }
-        assert!(c.is_warmed_up() && c.window_slots() == 10);
+        assert!(c.is_warmed_up() && c.window_slots() == 16);
         let mut d = ContentionTracker::new();
         d.track_retransmit(100, 100);
         for _ in 0..8 {
@@ -315,7 +315,7 @@ mod tests {
     fn window_grows_with_the_estimate_once_warmed_up() {
         let mut c = ContentionTracker::new();
         for hash in 0..4 {
-            assert_eq!(c.window_slots(), 10, "{hash} samples");
+            assert_eq!(c.window_slots(), 16, "{hash} samples");
             c.track_retransmit(hash, 100);
             for _ in 0..12 {
                 assert!(c.record_dupe_if_tracked(hash, 101));

@@ -657,13 +657,22 @@ fn init_sequence() {
     assert_eq!(u16::from_be_bytes([irq[3], irq[4]]), DIO1_MASK);
     assert_eq!(DIO1_MASK & (IRQ_PREAMBLE_DETECTED | IRQ_HEADER_ERR), 0);
     assert_eq!(fk.reg(REG_OCP), OCP_SX1262);
-    // Retention list, full: 0x08AC, 0x0889, 0x08B5 (SX1262 only) and OCP.
+    // Retention list, full: 0x08AC, 0x0889, the strong-signal register (SX1262 only) and OCP.
     assert_eq!(fk.reg(REG_RETENTION_LIST), 4);
     assert_eq!(
         (1..=8)
             .map(|i| fk.reg(REG_RETENTION_LIST + i))
             .collect::<Vec<_>>(),
-        [0x08, 0xAC, 0x08, 0x89, 0x08, 0xB5, 0x08, 0xE7]
+        [
+            0x08,
+            0xAC,
+            0x08,
+            0x89,
+            STRONG_SIGNAL[0],
+            STRONG_SIGNAL[1],
+            0x08,
+            0xE7
+        ]
     );
 }
 
@@ -688,74 +697,187 @@ fn a_wrong_retention_list_is_replaced_at_init_and_by_an_agc_reset() {
                 (0..9)
                     .map(|i| f.borrow().reg(REG_RETENTION_LIST + i))
                     .collect::<Vec<_>>(),
-                [4, 0x08, 0xAC, 0x08, 0x89, 0x08, 0xB5, 0x08, 0xE7],
+                [
+                    4,
+                    0x08,
+                    0xAC,
+                    0x08,
+                    0x89,
+                    STRONG_SIGNAL[0],
+                    STRONG_SIGNAL[1],
+                    0x08,
+                    0xE7
+                ],
                 "count {count}, AGC reset {agc_reset}"
             );
         }
     }
 }
 
-/// The 0x08B5 accesses in the SPI log, in order: `true` for a write.
+/// The address of the strong-signal register, as it goes over SPI.
+const STRONG_SIGNAL: [u8; 2] = REG_RX_STRONG_SIGNAL.to_be_bytes();
+
+/// The accesses to it in the SPI log, in order: `true` for a write.
 fn strong_signal_accesses(fk: &Fake) -> Vec<(bool, Vec<u8>)> {
     fk.log
         .iter()
-        .filter(|w| (w[0] == READ_REGISTER || w[0] == WRITE_REGISTER) && w[1..3] == [0x08, 0xB5])
+        .filter(|w| (w[0] == READ_REGISTER || w[0] == WRITE_REGISTER) && w[1..3] == STRONG_SIGNAL)
         .map(|w| (w[0] == WRITE_REGISTER, w[3..].to_vec()))
         .collect()
 }
 
+/// Whether `acc` is the fix applied once to a register that held `was`, and it now holds `now`.
+/// 0x08A3 is cleared without a read.
+#[cfg(not(feature = "rx-fix-8b5"))]
+fn is_one_fix(acc: &[(bool, Vec<u8>)], _was: u8, now: u8) -> bool {
+    now == 0 && *acc == [(true, std::vec![0x00])]
+}
+
+/// The bench setting: bit 0 of 0x08B5 is set and the others are kept.
+#[cfg(feature = "rx-fix-8b5")]
+fn is_one_fix(acc: &[(bool, Vec<u8>)], was: u8, now: u8) -> bool {
+    now == was | 1 && acc.len() == 2 && !acc[0].0 && acc[1] == (true, std::vec![now])
+}
+
+/// The addresses are the point of the change, so they are spelled out here.
 #[test]
-fn init_sets_the_strong_signal_bit_and_keeps_the_others() {
+fn the_strong_signal_fix_is_the_one_of_the_build() {
+    let want = if cfg!(feature = "rx-fix-8b5") {
+        0x08B5
+    } else {
+        0x08A3
+    };
+    assert_eq!(REG_RX_STRONG_SIGNAL, want);
+}
+
+#[test]
+fn init_applies_the_strong_signal_fix() {
     let f = Fake::sx1262();
-    f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0xA0);
+    f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0x20);
     let mut d = dut(&f);
     block_on(d.probe()).unwrap();
     block_on(d.init(&HW)).unwrap();
     let fk = f.borrow();
-    assert_eq!(fk.reg(REG_RX_STRONG_SIGNAL), 0xA1);
-    // One read then one write of the byte read with bit 0 set; the retention list entry is a
-    // write to 0x029F, not to the register.
+    // The retention list entry is a write to 0x029F, not to the register.
     let acc = strong_signal_accesses(&fk);
-    assert_eq!(acc.len(), 2, "{acc:?}");
-    assert!(!acc[0].0 && acc[1] == (true, std::vec![0xA1]));
+    assert!(
+        is_one_fix(&acc, 0x20, fk.reg(REG_RX_STRONG_SIGNAL)),
+        "{acc:?}"
+    );
 }
 
 #[test]
-fn configure_applies_the_strong_signal_bit_last() {
+fn configure_applies_the_strong_signal_fix_last() {
     let f = Fake::sx1262();
     let mut d = dut(&f);
     block_on(d.probe()).unwrap();
     block_on(d.init(&HW)).unwrap();
-    // Something cleared it since init (a cold chip, a calibration).
-    f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0x40);
+    // Something changed it since init (a cold chip, a calibration).
+    f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0x20);
     f.borrow_mut().log.clear();
     block_on(d.configure(&modem())).unwrap();
     let fk = f.borrow();
-    assert_eq!(fk.reg(REG_RX_STRONG_SIGNAL), 0x41);
     let acc = strong_signal_accesses(&fk);
-    assert_eq!(acc.len(), 2, "{acc:?}");
-    assert!(!acc[0].0 && acc[1] == (true, std::vec![0x41]));
+    assert!(
+        is_one_fix(&acc, 0x20, fk.reg(REG_RX_STRONG_SIGNAL)),
+        "{acc:?}"
+    );
     // After the RX gain, so before the sleep that follows configuration.
     let last_write = fk.log.iter().rposition(|w| w[0] == WRITE_REGISTER).unwrap();
-    assert_eq!(fk.log[last_write][1..3], [0x08, 0xB5]);
+    assert_eq!(fk.log[last_write][1..3], STRONG_SIGNAL);
+}
+
+/// What a calibration may reset, put to other values, is back after the AGC reset and after the
+/// recalibration for temperature.
+#[test]
+fn a_calibration_is_followed_by_the_registers_it_may_reset() {
+    for agc_reset in [true, false] {
+        let f = Fake::sx1262();
+        let mut d = ready(&f);
+        let kept: Vec<u16> = [
+            REG_AGC_RSSI_MEAS_CAL_H,
+            REG_AGC_RSSI_MEAS_CAL_L,
+            REG_AGC_GFORST_POWTHR,
+            REG_AGC_GAIN_TUNE_1_2,
+            REG_AGC_GAIN_TUNE_1_2 + 1,
+            REG_RX_GAIN,
+        ]
+        .into_iter()
+        .chain((0..9).map(|i| REG_RETENTION_LIST + i))
+        .collect();
+        let before: Vec<u8> = kept.iter().map(|r| f.borrow().reg(*r)).collect();
+        for r in &kept {
+            let v = f.borrow().reg(*r);
+            f.borrow_mut().regs.insert(*r, v ^ 0x15);
+        }
+        f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0x20);
+        f.borrow_mut().log.clear();
+        if agc_reset {
+            block_on(d.agc_reset()).unwrap();
+        } else {
+            block_on(d.recalibrate()).unwrap();
+        }
+        let fk = f.borrow();
+        let after: Vec<u8> = kept.iter().map(|r| fk.reg(*r)).collect();
+        assert_eq!(after, before, "AGC reset {agc_reset}");
+        let acc = strong_signal_accesses(&fk);
+        assert!(
+            is_one_fix(&acc, 0x20, fk.reg(REG_RX_STRONG_SIGNAL)),
+            "{acc:?}"
+        );
+        // Behind both calibrations.
+        let image = fk.log.iter().rposition(|w| w[0] == CALIBRATE_IMAGE);
+        let fix = fk
+            .log
+            .iter()
+            .position(|w| w[0] == WRITE_REGISTER && w[1..3] == STRONG_SIGNAL);
+        assert!(image.unwrap() < fix.unwrap());
+        assert!(fk.find(SET_DIO2_AS_RF_SWITCH_CTRL).is_some());
+    }
+}
+
+/// Only the 64 kHz oscillator and the image, from STDBY_RC, with no sleep and the RF path off.
+#[test]
+fn recalibrate_sequence() {
+    let f = Fake::sx1262();
+    let mut d = dut(&f);
+    assert_eq!(block_on(d.recalibrate()), Err(Error::NotProbed));
+    let mut d = ready(&f);
+    block_on(d.start_rx_continuous()).unwrap();
+    f.borrow_mut().log.clear();
+    block_on(d.recalibrate()).unwrap();
+    {
+        let fk = f.borrow();
+        assert_eq!(fk.log[0], [SET_STANDBY, STANDBY_RC]);
+        assert_eq!(fk.log[1], [CALIBRATE, CALIBRATE_RC64K]);
+        let band = tables::image_cal_band(modem().freq_hz);
+        assert_eq!(
+            fk.find(CALIBRATE_IMAGE).unwrap(),
+            [CALIBRATE_IMAGE, band[0], band[1]]
+        );
+        let ops = fk.opcodes();
+        assert!(!ops.contains(&SET_SLEEP));
+        assert_eq!(ops.iter().filter(|o| **o == CALIBRATE).count(), 1);
+        assert_eq!(fk.rx_en_log.last(), Some(&false));
+    }
+    assert_eq!(d.mode(), Mode::Standby);
+    // The configuration still stands: RX starts without another.
+    assert_eq!(d.config(), Some(&modem()));
+    block_on(d.start_rx_continuous()).unwrap();
 }
 
 #[test]
-fn agc_reset_reapplies_the_strong_signal_bit_after_calibration() {
+fn a_recalibration_finds_a_reset_or_silent_chip() {
     let f = Fake::sx1262();
     let mut d = ready(&f);
-    f.borrow_mut().regs.insert(REG_RX_STRONG_SIGNAL, 0x00);
-    block_on(d.agc_reset()).unwrap();
-    let fk = f.borrow();
-    assert_eq!(fk.reg(REG_RX_STRONG_SIGNAL), 0x01);
-    let cal = fk.log.iter().position(|w| w[0] == CALIBRATE).unwrap();
-    let wr = fk
-        .log
-        .iter()
-        .position(|w| w[0] == WRITE_REGISTER && w[1..3] == [0x08, 0xB5])
-        .unwrap();
-    assert!(cal < wr);
-    assert_eq!(strong_signal_accesses(&fk).len(), 2);
+    f.borrow_mut().packet_type = PACKET_TYPE_GFSK;
+    assert_eq!(
+        block_on(d.recalibrate()),
+        Err(Error::SettingsLost(PACKET_TYPE_GFSK))
+    );
+    let mut d = ready(&f);
+    f.borrow_mut().silent = Some(0xFF);
+    assert_eq!(block_on(d.recalibrate()), Err(Error::NoAnswer(0xFF)));
 }
 
 #[test]
@@ -879,6 +1001,7 @@ fn configure_programs_modem() {
     // Longer CADs take the lower peak.
     assert_eq!([4, 8, 16].map(|n| d.cad_base_peak(n)), [22, 21, 21]);
     assert!(d.caps().needs_agc_reset);
+    assert!(d.caps().image_cal_on_temp);
 }
 
 #[test]
@@ -2023,6 +2146,7 @@ fn every_entry_point_wakes_first() {
     check!("cad_then_tx", STBY, |d| d.cad_then_tx(&p, &[1]).await);
     check!("cad_probe", STBY, |d| d.cad_probe(&p, 100).await);
     check!("agc_reset", STBY, |d| d.agc_reset().await);
+    check!("recalibrate", STBY, |d| d.recalibrate().await);
     check!("sleep", STBY, |d| d.sleep().await);
     check!("rssi_inst", WAKE, |d| d.rssi_inst().await);
     check!("clear_irq", WAKE, |d| d.clear_irq(Irq::all()).await);

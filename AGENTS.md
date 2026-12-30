@@ -159,6 +159,7 @@ Run these from the repo root. They are the CI commands. All must pass.
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo clippy --locked -p em-radio --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64-unknown-linux-gnu --features epd
@@ -418,7 +419,11 @@ A mistake here can brick a board or flash someone else's.
   a release or a signed image. Its `probe send` transmits, so the rules of Radio testing apply. The same
   goes for `dmg-test` on nRF52840: only
   `cargo xtask build <board> companion --dmg-test` builds it (a `-dmg-test` image, never in
-  `build all`), for the bench. The experimental `crypto-v2` companion is kept out the same way:
+  `build all`), for the bench. The same goes for `rx-fix-8b5` (the SX1262's
+  earlier strong-signal receive fix, for a comparison): only
+  `cargo xtask build <board> <companion|repeater> --rx-fix-8b5` builds it (nRF52840 boards with an
+  SX1262; a `-rx-fix-8b5` image, flashed with `--image`, never in `build all`, a release or a signed
+  image). The experimental `crypto-v2` companion is kept out the same way:
   only `cargo xtask build <board> companion --crypto-v2` builds it (a `-cryptov2` image, nRF52840
   companions, never in `build all`, a release or a signed image). The `radio_test_esp` bin needs `--features radio-test` and `EM_TEST_RADIO`, which
   the user gives (see Radio testing).

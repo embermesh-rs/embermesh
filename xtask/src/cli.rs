@@ -93,6 +93,8 @@ a node in use.
 console opens built-in test apps, hostile ones among them
 (fw-esp/out/lilygo_tdeck_companion-lua-bench.*); never in `build all` or a
 signed image, never on a node in use.
+--rx-fix-8b5 (build only, one nRF52840 companion or repeater with an SX1262) builds a BENCH image,
+<bin>-rx-fix-8b5, with the earlier strong-signal receive fix; flash it with --image.
 --ext-probe (build and flash, the repeater of xiao-nrf52840, xiao-nrf54l15 and xiao-esp32s3 only)
 is a bench image: a repeater with a test extension that crashes the node on command
 (<bin>-ext-probe.*; docs/extensions.md); never in `build all`, a release or a signed image, never
@@ -302,6 +304,10 @@ pub struct BuildArgs {
     /// Bench only: a XIAO repeater with the `ext-probe` feature (a test extension that crashes the
     /// node on command), written under an `-ext-probe` name. Never part of `build all`.
     pub ext_probe: bool,
+    /// Bench only: an nRF52840 companion or repeater with the SX1262's earlier strong-signal
+    /// receive fix, written under an `-rx-fix-8b5` name. Never part of `build all`. `flash` takes
+    /// the file with `--image`.
+    pub rx_fix_8b5: bool,
 }
 
 /// Arguments of `flash`.
@@ -648,6 +654,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
     let (mut dev, mut target_kib, mut fail_kib, mut no_esp) = (false, None, None, false);
     let (mut dmg_test, mut crypto_v2, mut settings_probe) = (false, false, false);
     let (mut ota_bench, mut lua_bench, mut ext_probe) = (false, false, false);
+    let mut rx_fix_8b5 = false;
     let mut extras = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -659,6 +666,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
             "--ota-bench" => ota_bench = true,
             "--lua-bench" => lua_bench = true,
             "--ext-probe" => ext_probe = true,
+            "--rx-fix-8b5" => rx_fix_8b5 = true,
             "--target-kib" => target_kib = Some(kib("--target-kib", it.next())?),
             "--fail-kib" => fail_kib = Some(kib("--fail-kib", it.next())?),
             "--bringup" => push_once(&mut extras, extra(Board::Xiao, Role::Bringup)),
@@ -719,6 +727,11 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
                     .into(),
             );
         }
+        if rx_fix_8b5 {
+            return Err(
+                "--rx-fix-8b5 is a bench option: it builds one image, never `build all`".into(),
+            );
+        }
         Selection::All
     } else {
         if no_esp {
@@ -748,6 +761,13 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         check_tdeck_companion("--lua-bench", lua_bench, image)?;
         check_one_bench(settings_probe, ota_bench, lua_bench)?;
         check_ext_probe(ext_probe, image)?;
+        if rx_fix_8b5 && !crate::image::has_rx_fix_8b5(image) {
+            return Err(format!(
+                "--rx-fix-8b5 only exists for nRF52840 companion and repeater images with an \
+                 SX1262, not {}",
+                image.bin
+            ));
+        }
         Selection::One(image, dev)
     };
     Ok(Command::Build(BuildArgs {
@@ -762,6 +782,7 @@ fn parse_build(mut it: impl Iterator<Item = String>) -> Result<Command, String> 
         ota_bench,
         lua_bench,
         ext_probe,
+        rx_fix_8b5,
     }))
 }
 
@@ -1651,6 +1672,30 @@ mod tests {
             "flash xiao --image x.elf --ext-probe",
         ] {
             assert!(p(bad).unwrap_err().contains("--ext-probe"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_earlier_receive_fix_is_a_bench_option_for_one_sx1262_image() {
+        for ok in ["build rak4631 repeater", "build techo companion"] {
+            match p(&format!("{ok} --rx-fix-8b5")).unwrap() {
+                Command::Build(a) => assert!(a.rx_fix_8b5, "{ok}"),
+                c => panic!("{c:?}"),
+            }
+            match p(ok).unwrap() {
+                Command::Build(a) => assert!(!a.rx_fix_8b5, "{ok}"),
+                c => panic!("{c:?}"),
+            }
+        }
+        for bad in [
+            "build all --rx-fix-8b5",
+            "build t1000e companion --rx-fix-8b5",
+            "build rak4631 room-server --rx-fix-8b5",
+            "build xiao54 repeater --rx-fix-8b5",
+            "build xiaos3 repeater --rx-fix-8b5",
+            "flash rak4631 repeater --rx-fix-8b5 --serial S1",
+        ] {
+            assert!(p(bad).unwrap_err().contains("--rx-fix-8b5"), "{bad}");
         }
     }
 

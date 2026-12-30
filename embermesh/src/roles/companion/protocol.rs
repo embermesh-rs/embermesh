@@ -3,6 +3,7 @@
 
 use zeroize::Zeroizing;
 
+use crate::prefs::sane_bool;
 use meshcore::advert::ADV_TYPE_NONE;
 use meshcore::chat::contact::CONTACT_FLAG_REMOTE_CLI;
 use meshcore::chat::{
@@ -250,7 +251,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
                         if d.len() >= 4 {
                             p.advert_loc_policy = d[3];
                             if d.len() >= 5 {
-                                p.multi_acks = d[4];
+                                p.multi_acks = sane_bool(d[4], 0);
                             }
                         }
                     }

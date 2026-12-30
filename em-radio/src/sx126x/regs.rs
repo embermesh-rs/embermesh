@@ -47,6 +47,8 @@ pub const PACKET_TYPE_GFSK: u8 = 0x00;
 pub const REGULATOR_LDO: u8 = 0x00;
 pub const REGULATOR_DCDC: u8 = 0x01;
 pub const CALIBRATE_ALL: u8 = 0x7F;
+/// Only the 64 kHz RC oscillator, which times the sleep of the RX duty cycle.
+pub const CALIBRATE_RC64K: u8 = 0x01;
 pub const FALLBACK_FS: u8 = 0x40;
 pub const SLEEP_WARM_START: u8 = 0x04;
 pub const SLEEP_COLD_START: u8 = 0x00;
@@ -83,9 +85,13 @@ pub const REG_TX_MODULATION: u16 = 0x0889;
 pub const REG_AGC_RSSI_MEAS_CAL_H: u16 = 0x089C;
 pub const REG_AGC_RSSI_MEAS_CAL_L: u16 = 0x089D;
 pub const REG_RX_GAIN: u16 = 0x08AC;
-/// Undocumented receive register; bit 0 is the strong-signal fix (see `RX_STRONG_SIGNAL_FIX`).
+/// Undocumented receive register: how far the level must move before the AGC gain follows
+/// (0x20 after a reset). The strong-signal fix clears it.
+#[cfg(not(feature = "rx-fix-8b5"))]
+pub const REG_RX_STRONG_SIGNAL: u16 = 0x08A3;
+/// Bench only: the register of the earlier strong-signal fix, which sets its bit 0.
+#[cfg(feature = "rx-fix-8b5")]
 pub const REG_RX_STRONG_SIGNAL: u16 = 0x08B5;
-pub const RX_STRONG_SIGNAL_FIX: u8 = 0x01;
 pub const REG_AGC_GFORST_POWTHR: u16 = 0x08B9;
 pub const REG_TX_CLAMP_CFG: u16 = 0x08D8;
 pub const REG_OCP: u16 = 0x08E7;

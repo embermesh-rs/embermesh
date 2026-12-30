@@ -212,6 +212,7 @@ impl Core {
             (0x0889, 0x01),
             (0x08D8, 0xC8),
             (0x08AC, 0x94),
+            (0x08A3, 0x20),
             (0x076B, 0x10),
         ] {
             self.regs.insert(a, v);
@@ -355,7 +356,10 @@ impl Core {
             .map(|i| u16::from_be_bytes([at(1 + 2 * i), at(2 + 2 * i)]))
             .collect();
         self.regs
-            .retain(|a, _| listed.contains(a) || !matches!(a, 0x08AC | 0x0889 | 0x08B5));
+            .retain(|a, _| listed.contains(a) || !matches!(a, 0x08AC | 0x0889));
+        if !listed.contains(&0x08A3) {
+            self.regs.insert(0x08A3, 0x20);
+        }
     }
 
     fn locked(&self) -> bool {
@@ -591,7 +595,7 @@ impl Core {
         }
         if self.kind == SX {
             for a in [
-                0x08E7, 0x0740, 0x0741, 0x0736, 0x0889, 0x08AC, 0x08B5, 0x089C, 0x089D, 0x08B9,
+                0x08E7, 0x0740, 0x0741, 0x0736, 0x0889, 0x08AC, 0x08A3, 0x089C, 0x089D, 0x08B9,
                 0x08F5, 0x08F6,
             ] {
                 let r = *self.regs.get(&a).unwrap_or(&0);

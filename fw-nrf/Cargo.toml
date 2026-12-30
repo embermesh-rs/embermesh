@@ -839,6 +839,9 @@ qspi = []
 # --dmg-test`): with damaged-frame capture on, a share of clean received frames is corrupted and
 # diverted to the damaged-frame slot, to test recovery on hardware.
 dmg-test = ["em-radio/dmg-test"]
+# Bench only, never in a shipped image (`cargo xtask build <board> <companion|repeater>
+# --rx-fix-8b5`): the SX1262's earlier strong-signal receive fix, to compare it with the present one.
+rx-fix-8b5 = ["em-radio/rx-fix-8b5"]
 # Bench only, never shipped (`cargo xtask build <board> repeater --ext-probe`, on the two XIAO
 # boards): the repeater with an extension that tries every hook and crashes on command
 # (`em_app::ext_probe`). The other binaries are not changed by it.

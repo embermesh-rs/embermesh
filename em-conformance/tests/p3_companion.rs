@@ -40,7 +40,9 @@ use meshcore::time::{ClockError, MillisClock, RtcClock, TimeSource};
 use serde_json::Value;
 
 type Store = RamStorage<12, 65536>;
-type Comp = CompanionRole<HostRadio, 358, 40>;
+/// The oracle's 250 contacts and the 8 transient slots. The firmware's own number is larger
+/// (docs/differences.md, Taken from ZephCore 1.19.2).
+type Comp = CompanionRole<HostRadio, 258, 40>;
 
 // ---- doubles mirroring the oracle -------------------------------------------------------------
 
@@ -697,14 +699,14 @@ const ALLOW: &[(&str, &[usize], &str, &str, Check)] = &[
     ),
     (
         "companion/session/messages",
-        &[48],
+        &[47],
         "tx",
         "remote CLI replay refused",
         cli_reply_refused,
     ),
     (
         "companion/session/messages",
-        &[49],
+        &[48],
         "tx",
         "remote CLI ts=0 dropped",
         cli_reply_refused,
@@ -725,24 +727,38 @@ const ALLOW: &[(&str, &[usize], &str, &str, Check)] = &[
     ),
     (
         "companion/session/queue_full",
+        &[267],
+        "app",
+        "the offline queue holds 256 messages of any length (ZephCore 1.19.2 counts bytes)",
+        queue_of_256,
+    ),
+    (
+        "companion/session/queue_full",
+        &[268],
+        "app",
+        "the offline queue holds 256 messages of any length (ZephCore 1.19.2 counts bytes)",
+        queue_of_256,
+    ),
+    (
+        "companion/session/queue_full",
         &[525],
         "app",
-        "full queue drops the unconfirmed head (ZephCore 1.19.2): no second message is lost",
-        one_message_earlier,
+        "the offline queue holds 256 messages of any length (ZephCore 1.19.2 counts bytes)",
+        queue_of_256,
     ),
     (
         "companion/session/queue_full",
         &[526],
         "app",
-        "full queue drops the unconfirmed head (ZephCore 1.19.2): no second message is lost",
-        one_message_earlier,
+        "the offline queue holds 256 messages of any length (ZephCore 1.19.2 counts bytes)",
+        queue_of_256,
     ),
     (
         "companion/session/queue_full",
         &[527],
         "app",
-        "full queue drops the unconfirmed head (ZephCore 1.19.2): no second message is lost",
-        one_message_earlier,
+        "the offline queue holds 256 messages of any length (ZephCore 1.19.2 counts bytes)",
+        queue_of_256,
     ),
 ];
 
@@ -795,23 +811,37 @@ fn full_v3_message(_c: &Value, d: &Diff) -> Result<(), String> {
         .ok_or_else(|| "not the 172-byte cut of a 160-byte v3 message".into())
 }
 
-/// The oracle (ZephCore 1.19.1) dropped the message the app had been handed from a full queue,
-/// and then confirmed the next one unseen. EmberMesh hands out that one: the v3 contact message
-/// `dm N` where the oracle already has `dm N+1`, one second apart and from the same sender.
-fn one_message_earlier(_c: &Value, d: &Diff) -> Result<(), String> {
+/// 262 short messages overflow EmberMesh's 256 places and not ZephCore's ring of 256 x 173 bytes, so
+/// the oldest channel messages are gone: `(step, ZephCore's message, EmberMesh's)`. The full-length
+/// messages of `queue_full_frames` fit 256 times in both, and match without an entry.
+const QUEUE_FULL: [(usize, &str, &str); 5] = [
+    (267, "Alice: ch 0", "Alice: ch 6"),
+    (268, "Alice: ch 1", "Alice: ch 7"),
+    // 256 direct messages later no channel message is left here.
+    (525, "Alice: ch 2", "dm 0"),
+    (526, "Alice: ch 3", "dm 1"),
+    (527, "Alice: ch 4", "dm 2"),
+];
+
+fn queue_of_256(_c: &Value, d: &Diff) -> Result<(), String> {
     let (o, r) = (one(&d.oracle)?, one(&d.rust)?);
-    let parts = |f: &[u8]| -> Option<(u32, u32)> {
-        let ts = u32::from_le_bytes(f.get(12..16)?.try_into().ok()?);
-        let n = std::str::from_utf8(f.get(16..)?).ok()?;
-        Some((ts, n.strip_prefix("dm ")?.parse().ok()?))
+    // The text follows 11 bytes in a channel message and 16 in a contact message.
+    let text = |f: &[u8]| -> Option<String> {
+        let at = match f.first()? {
+            0x11 => 11,
+            0x10 => 16,
+            _ => return None,
+        };
+        String::from_utf8(f.get(at..)?.to_vec()).ok()
     };
-    let ok = o[0] == 0x10
-        && o.get(..12) == r.get(..12)
-        && parts(&o)
-            .zip(parts(&r))
-            .is_some_and(|((ot, on), (rt, rn))| ot == rt + 1 && on == rn + 1);
-    ok.then_some(())
-        .ok_or_else(|| format!("not the message before the oracle's: {o:02x?} / {r:02x?}"))
+    let got = (text(&o), text(&r));
+    QUEUE_FULL
+        .iter()
+        .any(|&(k, eo, er)| {
+            d.steps == [k] && got.0.as_deref() == Some(eo) && got.1.as_deref() == Some(er)
+        })
+        .then_some(())
+        .ok_or_else(|| format!("not the expected messages: {got:?}"))
 }
 
 /// The inbound frame of step `k` (1-based) decrypted as a datagram from a contact to us:
@@ -843,7 +873,7 @@ fn session_peers(c: &Value) -> Vec<[u8; 32]> {
 }
 
 /// ZephCore sends a CLI reply (a TXT_MSG datagram) that the Rust does not, and the command it
-/// answers (the previous step: replies wait `CLI_REPLY_DELAY_MILLIS`) is a remote CLI_COMMAND with
+/// answers (the same step: replies have no delay) is a remote CLI_COMMAND with
 /// timestamp 0 or with a timestamp not newer than an earlier command from the same contact.
 fn cli_reply_refused(c: &Value, d: &Diff) -> Result<(), String> {
     if !d.rust.is_empty() || d.oracle.len() != 1 {
@@ -853,11 +883,11 @@ fn cli_reply_refused(c: &Value, d: &Diff) -> Result<(), String> {
     if (o[0] >> 2) & 15 != 2 {
         return Err("not a TXT_MSG".into());
     }
-    let k = d.steps[0] - 1;
+    let k = d.steps[0];
     let peers = session_peers(c);
-    let (peer, plain) = decrypt_in(c, k, &peers).ok_or("previous step does not decrypt")?;
+    let (peer, plain) = decrypt_in(c, k, &peers).ok_or("the step does not decrypt")?;
     if plain[4] >> 2 != 3 {
-        return Err("previous step is not a CLI_COMMAND".into());
+        return Err("the step is not a CLI_COMMAND".into());
     }
     let ts = u32::from_le_bytes(plain[..4].try_into().unwrap());
     let earlier = (1..k)

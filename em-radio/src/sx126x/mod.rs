@@ -823,9 +823,29 @@ where
         Ok(())
     }
 
-    async fn calibrate_all(&mut self) -> Res<(), SPI::Error> {
-        self.command(CALIBRATE, &[CALIBRATE_ALL]).await?;
+    /// Calibrates the blocks in `blocks`. From STDBY_RC only (DS §13.1.12).
+    async fn calibrate(&mut self, blocks: u8) -> Res<(), SPI::Error> {
+        self.command(CALIBRATE, &[blocks]).await?;
         self.wait_busy().await
+    }
+
+    /// Calibrates `blocks` and, once configured, the image rejection, then writes again what a
+    /// calibration may reset: the AGC band tunes, the retention list with the strong-signal fix,
+    /// the DIO2 switch role and the RX gain.
+    async fn calibrate_and_restore(&mut self, blocks: u8) -> Res<(), SPI::Error> {
+        let (_, hw) = self.ensure_init()?;
+        self.calibrate(blocks).await?;
+        // The writes below succeed on a silent bus and on a reset chip too.
+        self.verify_packet_type().await?;
+        if let Some(cfg) = self.cfg {
+            self.calibrate_image(cfg.freq_hz).await?;
+            self.apply_agc_band_cal(cfg.freq_hz).await?;
+        }
+        self.install_retention_list().await?;
+        if hw.dio2_rf_switch {
+            self.command(SET_DIO2_AS_RF_SWITCH_CTRL, &[0x01]).await?;
+        }
+        self.write_rx_gain().await
     }
 
     async fn calibrate_image(&mut self, freq_hz: u32) -> Res<(), SPI::Error> {
@@ -863,16 +883,23 @@ where
         self.apply_rx_strong_signal_fix().await
     }
 
-    /// SX1262 receive fix for strong nearby signals: set bit 0 of the undocumented register
-    /// 0x08B5, other bits untouched (ZephCore 1.19.0, upstream MeshCore `SX126X_REGISTER_PATCH`).
-    /// Applied with the retention list at init and after the AGC reset's calibration, and at
-    /// the end of `configure`, while awake and before the warm sleep.
+    /// SX1262 receive fix for strong nearby signals: clear the undocumented register 0x08A3
+    /// (ZephCore 1.19.2 `sx126x_apply_heltec_rx_patch`). The gain then steps down next to a strong
+    /// transmitter and recovers, instead of locking at its minimum or overloading the receiver.
+    /// Applied with the retention list at init and after a calibration, and at the end of
+    /// `configure`, while awake and before the warm sleep.
+    ///
+    /// The bench feature `rx-fix-8b5` has the earlier fix instead, to compare the two: bit 0 of
+    /// 0x08B5 set, its other bits untouched (ZephCore 1.19.0, upstream MeshCore
+    /// `SX126X_REGISTER_PATCH`).
     async fn apply_rx_strong_signal_fix(&mut self) -> Res<(), SPI::Error> {
         if self.expected != LoraChipKind::Sx1262 {
             return Ok(());
         }
-        self.update_register(REG_RX_STRONG_SIGNAL, 0, RX_STRONG_SIGNAL_FIX)
-            .await
+        #[cfg(not(feature = "rx-fix-8b5"))]
+        return self.write_register(REG_RX_STRONG_SIGNAL, 0x00).await;
+        #[cfg(feature = "rx-fix-8b5")]
+        return self.update_register(REG_RX_STRONG_SIGNAL, 0, 0x01).await;
     }
 
     async fn apply_agc_band_cal(&mut self, freq_hz: u32) -> Res<(), SPI::Error> {
@@ -1269,7 +1296,7 @@ where
                 (SET_DIO3_AS_TCXO_CTRL, &[code, s2, s1, s0]),
             ])
             .await?;
-            self.calibrate_all().await?;
+            self.calibrate(CALIBRATE_ALL).await?;
             let errors = self.device_errors().await?;
             if errors & ERR_XOSC_START != 0 {
                 return Err(Error::OscillatorFailed(errors));
@@ -1579,7 +1606,7 @@ where
     /// band tunes for the configured frequency, the retention list, the DIO2
     /// switch role and the RX gain. Leaves the chip in standby.
     async fn agc_reset(&mut self) -> Result<(), Self::Error> {
-        let (_, hw) = self.ensure_init()?;
+        self.ensure_init()?;
         self.dc_wake(true).await?;
         self.set_rf_path(RfPath::Off)?;
         self.command(SET_SLEEP, &[SLEEP_WARM_START]).await?;
@@ -1594,16 +1621,17 @@ where
         self.wait_busy().await?;
         self.mode = Mode::Standby;
         self.header_seen = false;
-        self.calibrate_all().await?;
-        if let Some(cfg) = self.cfg {
-            self.calibrate_image(cfg.freq_hz).await?;
-            self.apply_agc_band_cal(cfg.freq_hz).await?;
-        }
-        self.install_retention_list().await?;
-        if hw.dio2_rf_switch {
-            self.command(SET_DIO2_AS_RF_SWITCH_CTRL, &[0x01]).await?;
-        }
-        self.write_rx_gain().await
+        self.calibrate_and_restore(CALIBRATE_ALL).await
+    }
+
+    /// ZephCore `sx126x_recalibrate`: the 64 kHz RC oscillator (the duty-cycle sleep timer) and the
+    /// image rejection, both of which drift with temperature. No sleep. Leaves the chip in standby.
+    async fn recalibrate(&mut self) -> Result<(), Self::Error> {
+        self.ensure_configured()?;
+        self.dc_wake(true).await?;
+        self.set_rf_path(RfPath::Off)?;
+        self.standby_rc().await?;
+        self.calibrate_and_restore(CALIBRATE_RC64K).await
     }
 
     async fn set_rx_boosted(&mut self, on: bool) -> Result<(), Self::Error> {
@@ -1683,7 +1711,7 @@ where
     fn caps(&self) -> ChipCaps {
         ChipCaps {
             needs_agc_reset: true,
-            image_cal_on_temp: false,
+            image_cal_on_temp: true,
             cad_base_peak: self.cad_base_peak(DEFAULT_CAD_SYMBOLS),
             // SX126X_CAD_PEAK_MIN / SX126X_CAD_PEAK_MAX (ZephCore patch 0003).
             cad_peak_min: 12,

@@ -97,6 +97,9 @@ impl Radio for PortRadio {
     fn last_rx_end_ms(&self) -> u32 {
         with_port(0, |p| p.last_rx_end_ms())
     }
+    fn last_rx_start_ms(&self) -> u32 {
+        with_port(0, |p| p.last_rx_start_ms())
+    }
     fn start_send_raw_no_lbt(&mut self, frame: &[u8]) -> Result<(), TxStartError> {
         with_port(Err(TxStartError::NotReady), |p| {
             p.start_send_raw_no_lbt(frame)
@@ -385,7 +388,8 @@ mod tests {
             assert_eq!(r.recv_raw(&mut buf), None);
             // SF8 at 62.5 kHz: a 4-symbol channel check plus the turnaround.
             assert_eq!(r.lbt_slot_ms(), 20);
-            // A reception that ends, even in an error, is reported with its time.
+            // A reception that ends, even in an error, is reported with its time. Where a damaged
+            // frame began is not known.
             fake.st().irqs.push_back(Irq::CRC_ERR);
             fake.until("the interrupt", |s| s.irqs.is_empty()).await;
             for _ in 0..50 {
@@ -393,6 +397,7 @@ mod tests {
             }
             assert_eq!(r.rx_end_seq(), 1);
             assert_ne!(r.last_rx_end_ms(), 0);
+            assert_eq!(r.last_rx_start_ms(), 0);
             // A send without listen-before-talk reaches the chip without a channel check.
             assert_eq!(r.start_send_raw_no_lbt(&[1, 2, 3]), Ok(()));
             fake.until("the transmit", |s| s.txs == 1).await;

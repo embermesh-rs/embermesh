@@ -12,7 +12,7 @@
 //! | LED | none: the user LED shares GPIO21 with the button, so ZephCore deletes `led0` |
 //! | RS-232 bridge (UART1) | TX 43 (D6), RX 44 (D7); feature `rs232-bridge` |
 //!
-//! The SX1262 runs a 1.8 V TCXO on DIO3 (10 ms start-up) and its DC-DC regulator.
+//! The SX1262 runs a 1.8 V TCXO on DIO3 (5 ms start-up) and its DC-DC regulator.
 
 use em_radio::{LoraChipKind, LoraHwCaps, PaMode, Tcxo};
 use embermesh::ext::battery_curve::OCV_GENERIC;
@@ -36,10 +36,10 @@ pub const SPEC: BoardSpec = BoardSpec {
     manufacturer: "XIAO ESP32-S3",
     lora: LoraHwCaps {
         chip: LoraChipKind::Sx1262,
-        // dio3-tcxo-voltage 1.8 V, tcxo-power-startup-delay-ms = 10.
+        // dio3-tcxo-voltage 1.8 V, tcxo-power-startup-delay-ms = 5.
         tcxo: Some(Tcxo {
             mv: 1800,
-            startup_us: 10_000,
+            startup_us: 5_000,
         }),
         dio2_rf_switch: true,
         // RXEN only; the TX side is DIO2.

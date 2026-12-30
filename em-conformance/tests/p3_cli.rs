@@ -37,21 +37,8 @@ use meshcore::identity::LocalIdentity;
 use meshcore::time::{ClockError, TimeSource};
 use serde_json::Value;
 
-/// The oracle text with `fwd_sweep:1` added after `fwd_filter`, where a ZephCore older than 1.19.2
-/// wrote it: 1.19.2 always writes the key, and these vectors are from 1.19.1. Every other byte still
-/// has to match.
-fn with_fwd_sweep(oracle: &str) -> String {
-    if oracle.contains("fwd_sweep:") {
-        return oracle.to_string();
-    }
-    let after = oracle
-        .find(",fwd_filter:")
-        .and_then(|i| oracle[i + 1..].find(',').map(|j| i + 1 + j));
-    match after {
-        Some(at) => format!("{},fwd_sweep:1{}", &oracle[..at], &oracle[at..]),
-        None => oracle.to_string(),
-    }
-}
+#[path = "common/low_battery.rs"]
+mod low_battery;
 
 /// `ro_pass:""` as ZephCore 1.19.0 / MeshCore 1.19 write it (always, right after `guest`).
 const RO_PASS_EMPTY: &str = "ro_pass:\"\",";
@@ -128,13 +115,17 @@ impl Host {
         let i = &c["input"];
         let mut blob = unhex(i["self_prv"].as_str().unwrap());
         blob.extend(unhex(i["self_pub"].as_str().unwrap()));
+        let rtc = i["rtc"].as_u64().unwrap() as u32;
+        let uptime_ms = i["uptime_ms"].as_u64().unwrap() as u32;
         let neighbours = i["neighbours"]
             .as_array()
             .unwrap()
             .iter()
             .map(|n| Neighbor {
                 pub_key: unhex(n["pub"].as_str().unwrap()).try_into().unwrap(),
-                heard_timestamp: n["heard_ts"].as_u64().unwrap() as u32,
+                // ZephCore 1.19.2 keeps the uptime at which it heard a node; EmberMesh the clock's
+                // time, moved along when the clock is set. The age is the same.
+                heard_timestamp: rtc - (uptime_ms / 1000 - n["heard_ts"].as_u64().unwrap() as u32),
                 snr: n["snr"].as_i64().unwrap() as i8,
             })
             .collect();
@@ -143,8 +134,8 @@ impl Host {
             prefs: NodePrefs::repeater(&BuildDefaults::default()),
             id: LocalIdentity::import(&blob).unwrap(),
             staged: None,
-            rtc: i["rtc"].as_u64().unwrap() as u32,
-            uptime_ms: i["uptime_ms"].as_u64().unwrap() as u32,
+            rtc,
+            uptime_ms,
             adc_mult: 0.0,
             gps_poll: 172_800,
             neighbours,
@@ -471,38 +462,27 @@ fn txt(hexs: &Value) -> String {
     String::from_utf8_lossy(&unhex(hexs.as_str().unwrap())).into_owned()
 }
 
-/// ZephCore 1.19.2 refuses a position out of range (docs/differences.md); the vectors are
-/// 1.19.1's, which stores it. The commands of theirs that do so, with the reply now given and
-/// the prefs field the oracle changed.
-const REFUSED_POSITIONS: [(&str, &str, &str); 2] = [
-    (
-        "set lat 95",
-        "Error: range -90 to 90, or default",
-        "lat:95.000000,",
-    ),
-    (
-        "set lon -190",
-        "Error: range -180 to 180, or default",
-        "lon:-190.000000,",
-    ),
-];
+/// `prefs.json` texts the oracle wrote with the low-battery keys: one per step.
+const LOW_BATTERY_TEXTS: usize = 827;
 
-/// The steps of `cli.json` the replay expects to be refused that way.
-const POSITION_REFUSALS: usize = 2;
+/// EmberMesh keeps the periodic AGC reset, which ZephCore 1.19.2 took out, so these two commands
+/// answer with its text (docs/differences.md, Taken from ZephCore 1.19.2): `(case, step, command)`.
+const AGC_RESET: [(&str, usize, &str); 2] = [
+    ("cli/repeater/get-all", 28, "get agc.reset.interval"),
+    ("cli/repeater/set-routing", 42, "set agc.reset.interval 500"),
+];
 
 #[test]
 fn cli_vectors() {
     let doc = load("cli.json");
     let mut fails = vec![];
     let mut steps = 0;
-    let mut positions_refused = 0;
+    let (mut low_battery_texts, mut agc_resets) = (0, 0);
     for c in doc["cases"].as_array().unwrap() {
         let id = c["id"].as_str().unwrap();
         let mut h = Host::new(c);
         h.boot_guard();
         let guard_session = h.gps.is_some();
-        // The latitude and longitude the node had when it refused one the oracle stored.
-        let mut kept: [Option<f64>; 2] = [None, None];
         let results = c["expect"]["results"].as_array().unwrap();
         for (k, (st, want)) in c["input"]["steps"]
             .as_array()
@@ -516,7 +496,6 @@ fn cli_vectors() {
             let ts = st["sender_ts"].as_u64().unwrap() as u32;
             h.console.clear();
             let mut reply = heapless::String::<512>::new();
-            let before = [h.prefs.node_lat, h.prefs.node_lon];
             let fx = if let Some(r) = cmd
                 .starts_with('#')
                 .then(|| h.receiver_step(&cmd))
@@ -529,39 +508,27 @@ fn cli_vectors() {
             };
             let mut prefs: heapless::Vec<u8, 4096> = heapless::Vec::new();
             server_to_json(&h.prefs, &mut prefs, ServerJson { bridge: false }).unwrap();
-            let refused = REFUSED_POSITIONS.iter().position(|r| r.0 == cmd);
-            if let Some(i) = refused {
-                let now = [h.prefs.node_lat, h.prefs.node_lon];
+            let mut want_reply = txt(&want["reply"]);
+            if AGC_RESET.contains(&(id, k, cmd.as_str())) {
                 assert_eq!(
-                    now[i], before[i],
-                    "{id} step {k}: {cmd} changed the position"
+                    want_reply, "Removed - AGC reset not needed",
+                    "{id} step {k}"
                 );
-                kept[i] = Some(before[i]);
-                positions_refused += 1;
-            } else if cmd.starts_with("set lat ") {
-                kept[0] = None;
-            } else if cmd.starts_with("set lon ") {
-                kept[1] = None;
+                want_reply = "Removed - Automatic AGC reset is on".to_string();
+                agc_resets += 1;
             }
-            let want_reply = refused.map_or_else(
-                || txt(&want["reply"]),
-                |i| REFUSED_POSITIONS[i].1.to_string(),
-            );
             for (field, exp, act) in [
                 ("reply", want_reply, reply.as_str().to_string()),
                 ("console", txt(&want["console"]), h.console.clone()),
                 {
                     let act = String::from_utf8_lossy(&prefs).into_owned();
-                    let mut exp =
-                        without_empty_ro_pass(&with_fwd_sweep(&txt(&want["prefs"])), &act);
+                    let mut exp = low_battery::without_low_battery_keys(
+                        &txt(&want["prefs"]),
+                        &mut low_battery_texts,
+                    );
+                    exp = without_empty_ro_pass(&exp, &act);
                     if guard_session {
                         exp = without_default_guard_keys(&exp, &act);
-                    }
-                    // The position the node kept, where the oracle holds the refused one.
-                    for ((_, _, held), value) in REFUSED_POSITIONS.iter().zip(kept) {
-                        if let Some(value) = value {
-                            exp = exp.replace(held, &format!("{}{value:.6},", &held[..4]));
-                        }
                     }
                     ("prefs", exp, act)
                 },
@@ -599,7 +566,8 @@ fn cli_vectors() {
         println!("{f}");
     }
     assert!(fails.is_empty(), "{} CLI divergences", fails.len());
-    assert_eq!(positions_refused, POSITION_REFUSALS, "position refusals");
+    assert_eq!(low_battery_texts, LOW_BATTERY_TEXTS, "low-battery keys");
+    assert_eq!(agc_resets, AGC_RESET.len(), "AGC reset replies");
 }
 
 // ---- companion `autoshutdown` and the shutdown-reason strings against real C++ ----------------

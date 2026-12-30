@@ -12,6 +12,10 @@ use embermesh::prefs::json::{
 use embermesh::prefs::{BuildDefaults, NodePrefs};
 use serde_json::Value;
 
+#[path = "common/low_battery.rs"]
+mod low_battery;
+use low_battery::without_low_battery_keys;
+
 /// Deliberate divergences: `(case id, reason)`.
 const ALLOW: &[(&str, &str)] = &[
     (
@@ -72,22 +76,6 @@ fn without_default_guard_keys(oracle: &str, ours: &str) -> String {
     }
 }
 
-/// The oracle text with `fwd_sweep:1` added after `fwd_filter`, where a ZephCore older than 1.19.2
-/// wrote it: 1.19.2 always writes the key, and these vectors are from 1.19.1. Every other byte still
-/// has to match.
-fn with_fwd_sweep(oracle: &str) -> String {
-    if oracle.contains("fwd_sweep:") {
-        return oracle.to_string();
-    }
-    let after = oracle
-        .find(",fwd_filter:")
-        .and_then(|i| oracle[i + 1..].find(',').map(|j| i + 1 + j));
-    match after {
-        Some(at) => format!("{},fwd_sweep:1{}", &oracle[..at], &oracle[at..]),
-        None => oracle.to_string(),
-    }
-}
-
 /// `ro_pass:""` as ZephCore 1.19.0 / MeshCore 1.19 write it (always, right after `guest`).
 const RO_PASS_EMPTY: &str = "ro_pass:\"\",";
 
@@ -118,6 +106,9 @@ fn without_refused_preset(oracle: &str) -> String {
         .replacen(REFUSED_PRESET, "freq:869.6180,bw:62.5000,sf:7,cr:5,", 1)
         .replacen(",tx:14,", ",tx:22,", 1)
 }
+
+/// Texts the oracle wrote with the low-battery keys: every repeater and room server case.
+const LOW_BATTERY_TEXTS: usize = 112;
 
 /// Integer tokens of an input text.
 fn int_tokens(t: &str) -> Vec<i128> {
@@ -176,6 +167,7 @@ fn prefs_vectors() {
     let cases = doc["cases"].as_array().unwrap();
     let mut fails = vec![];
     let mut allowed: Vec<String> = vec![];
+    let mut low_battery_texts = 0;
     for c in cases {
         let id = c["id"].as_str().unwrap();
         let n_before = fails.len();
@@ -185,11 +177,12 @@ fn prefs_vectors() {
         let input = i.get("text").map(|t| unhex(t.as_str().unwrap()));
         let (ok, text) = run(role, input.as_deref());
         let want = unhex(e["text"].as_str().unwrap());
-        let want = without_refused_preset(&lossy(&want)).into_bytes();
+        let want = without_low_battery_keys(&lossy(&want), &mut low_battery_texts);
+        let want = without_refused_preset(&want).into_bytes();
         let want = if role == "companion" {
             want
         } else {
-            without_empty_ro_pass(&with_fwd_sweep(&lossy(&want)), &lossy(&text)).into_bytes()
+            without_empty_ro_pass(&lossy(&want), &lossy(&text)).into_bytes()
         };
         let want = if i["gps_guard"].as_bool() == Some(true) {
             without_default_guard_keys(&lossy(&want), &lossy(&text)).into_bytes()
@@ -238,6 +231,7 @@ fn prefs_vectors() {
         println!("{f}");
     }
     assert!(fails.is_empty(), "{} prefs divergences", fails.len());
+    assert_eq!(low_battery_texts, LOW_BATTERY_TEXTS, "low-battery keys");
 }
 
 /// Re-proves each allow-list reason from the data. For the `atol` entries: the input holds an
@@ -267,11 +261,8 @@ fn allow_list_rationales_hold() {
             !ours.contains("ro_pass"),
             "{id}: EmberMesh omits an empty ro_pass"
         );
-        assert_eq!(
-            without_empty_ro_pass(&with_fwd_sweep(&out), &ours),
-            ours,
-            "{id}"
-        );
+        let out = without_low_battery_keys(&out, &mut 0);
+        assert_eq!(without_empty_ro_pass(&out, &ours), ours, "{id}");
     }
     // The guard normalization: a guard build writes the default keys, EmberMesh does not.
     for role in ["companion", "repeater", "room"] {

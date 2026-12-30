@@ -79,7 +79,8 @@ pub static SPEC: BoardSpec = BoardSpec {
     manufacturer: "LilyGo T-Echo Lite",
     lora: LoraHwCaps {
         chip: LoraChipKind::Sx1262,
-        // LilyGo's `setTCXO(3.0)`; the T-Echo's start-up time.
+        // LilyGo's `setTCXO(3.0)`; no reference states the start-up time. ZephCore's 5 ms for
+        // the T-Echo is not taken over: this is another module, at another voltage.
         tcxo: Some(Tcxo {
             mv: 3000,
             startup_us: 10_000,

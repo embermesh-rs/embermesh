@@ -1378,7 +1378,8 @@ fn stir(n: &mut XNode) {
     let id = LocalIdentity::from_seed(&[5; 32]);
     n.inject(&signed_advert(&id, ROUTE_TYPE_FLOOD, &[], b"x"));
     n.say("mine");
-    n.run(20);
+    // Longer than the widest forward delay: 16 slots of 10 ms.
+    n.run(170);
 }
 
 /// No hook ran since the log was cleared.

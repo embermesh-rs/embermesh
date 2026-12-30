@@ -358,9 +358,10 @@ pub struct RadioShared {
     pub(crate) cad: Mutex<Cs, RefCell<CadState>>,
     /// Requested symbols of the pre-TX CAD (4, 8 or 16); `lbt_cad_symbols_for` caps it per SF.
     pub(crate) cad_symbols: AtomicU8,
-    /// Wrapping millisecond stamp of the last reception's end; 0 = none (a real 0 reads as 1).
-    /// Written before `rx_end_seq`.
-    pub(crate) rx_end_ms: AtomicU32,
+    /// The last reception that ended, written before `rx_end_seq`. One cell, so the pair in it is
+    /// always of one reception. `last_rx_start_ms` and `last_rx_end_ms` read it apart: when another
+    /// reception ends between the two calls, each answers for its own.
+    pub(crate) last_rx: Mutex<Cs, Cell<LastRx>>,
     /// Receptions ended, good or bad, wrapping.
     pub(crate) rx_end_seq: AtomicU32,
     pub(crate) lbt: Mutex<Cs, Cell<LbtCounters>>,
@@ -422,8 +423,6 @@ pub struct RadioShared {
     /// The configured chip recalibrates on temperature drift (`ChipCaps::image_cal_on_temp`),
     /// published by the service when it applies a configuration.
     pub(crate) image_cal: AtomicBool,
-    /// Wrapping millisecond stamp of the last TX start; 0 = never (a real 0 reads as 1).
-    pub(crate) last_tx_start_ms: AtomicU32,
     /// Recalibrations run since boot.
     pub(crate) recals: AtomicU32,
     /// Recalibration attempts the chip failed.
@@ -468,7 +467,10 @@ impl RadioShared {
             })),
             cad: Mutex::new(RefCell::new(CadState::new())),
             cad_symbols: AtomicU8::new(LBT_CAD_SYMBOLS_MIN),
-            rx_end_ms: AtomicU32::new(0),
+            last_rx: Mutex::new(Cell::new(LastRx {
+                start_ms: 0,
+                end_ms: 0,
+            })),
             rx_end_seq: AtomicU32::new(0),
             lbt: Mutex::new(Cell::new(LbtCounters {
                 clear: 0,
@@ -509,7 +511,6 @@ impl RadioShared {
             pkt_status_retries: AtomicU32::new(0),
             rssi_zero: AtomicU32::new(0),
             image_cal: AtomicBool::new(false),
-            last_tx_start_ms: AtomicU32::new(0),
             recals: AtomicU32::new(0),
             recal_failures: AtomicU32::new(0),
             dmg_slot: Mutex::new(Cell::new(None)),
@@ -543,7 +544,8 @@ impl RadioShared {
         });
     }
 
-    /// A reception ended at `now` (wrapping ms), with a packet or an error.
+    /// A reception ended at `now` (wrapping ms). Its start is not known yet; see
+    /// [`note_rx_start`](Self::note_rx_start).
     pub(crate) fn note_rx_end(&self, now: u32) {
         // Counted once per busy verdict, and only within its window.
         let until = self.lbt_busy_until.load(Ordering::Acquire);
@@ -557,8 +559,28 @@ impl RadioShared {
             self.count_lbt(|c| c.busy_rx = c.busy_rx.wrapping_add(1));
         }
         // Time before sequence: a reader that sees the new sequence sees its time.
-        self.rx_end_ms.store(now.max(1), Ordering::Release);
+        self.last_rx.lock(|c| {
+            c.set(LastRx {
+                start_ms: 0,
+                end_ms: now.max(1),
+            });
+        });
         self.rx_end_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The reception that ended at `now`, already noted, carried a clean frame of `len` bytes: it
+    /// began its airtime earlier. This is not another reception, so the sequence stays.
+    pub(crate) fn note_rx_start(&self, now: u32, len: u8) {
+        let Some(cfg) = self.modem().filter(|_| len != 0) else {
+            return;
+        };
+        let start = now.wrapping_sub(time_on_air_ms(&cfg, usize::from(len)));
+        self.last_rx.lock(|c| {
+            c.set(LastRx {
+                start_ms: start.max(1),
+                ..c.get()
+            });
+        });
     }
 
     /// The channel check found the channel busy: a reception ending within `window_ms` of `now`
@@ -717,6 +739,16 @@ fn until(now: u32, deadline: u32) -> u32 {
     if d > u32::MAX / 2 { 0 } else { d }
 }
 
+/// When the last reception began and ended, in wrapping milliseconds. 0 = not known; a time that
+/// falls on 0 is kept as 1.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LastRx {
+    /// The end less the airtime of the decoded frame; 0 until that frame has been read from the chip,
+    /// and after a CRC or header error.
+    pub(crate) start_ms: u32,
+    pub(crate) end_ms: u32,
+}
+
 /// Whether `now` is at or before `deadline` on a wrapping millisecond clock.
 fn not_after(now: u32, deadline: u32) -> bool {
     deadline.wrapping_sub(now) <= u32::MAX / 2
@@ -784,7 +816,11 @@ impl Radio for RadioPort {
     }
 
     fn last_rx_end_ms(&self) -> u32 {
-        self.shared.rx_end_ms.load(Ordering::Acquire)
+        self.shared.last_rx.lock(Cell::get).end_ms
+    }
+
+    fn last_rx_start_ms(&self) -> u32 {
+        self.shared.last_rx.lock(Cell::get).start_ms
     }
 
     fn take_send_outcome(&mut self) -> Option<TxOutcome> {
@@ -1211,14 +1247,6 @@ impl RadioControl {
         self.shared.request(Request::AGC_RESET);
     }
 
-    /// The millisecond stamp (wrapping) of the last TX start; `None` before the first.
-    pub fn last_tx_start_ms(&self) -> Option<u32> {
-        match self.shared.last_tx_start_ms.load(Ordering::Relaxed) {
-            0 => None,
-            ms => Some(ms),
-        }
-    }
-
     /// Recalibration attempts the chip failed since boot.
     pub fn recal_failures(&self) -> u32 {
         self.shared.recal_failures.load(Ordering::Relaxed)
@@ -1615,6 +1643,41 @@ mod tests {
         s.rx_end_seq.store(u32::MAX, Ordering::Release);
         s.note_rx_end(7);
         assert_eq!((p.last_rx_end_ms(), p.rx_end_seq()), (7, 0));
+    }
+
+    #[test]
+    fn reception_start_is_the_end_less_the_airtime() {
+        let p = port(Some(cfg(8)));
+        let s = p.shared;
+        let stamps = || (p.last_rx_start_ms(), p.last_rx_end_ms());
+        assert_eq!(stamps(), (0, 0));
+        let air = |len| p.est_airtime_ms(len);
+        s.note_rx_end(100_000);
+        s.note_rx_start(100_000, 40);
+        assert_eq!(stamps(), (100_000 - air(40), 100_000));
+        s.note_rx_end(200_000);
+        s.note_rx_start(200_000, 255);
+        assert_eq!(stamps(), (200_000 - air(255), 200_000));
+        // An error, or a frame of no length, replaces the start of the frame before it.
+        s.note_rx_end(200_100);
+        assert_eq!(stamps(), (0, 200_100));
+        s.note_rx_end(200_200);
+        s.note_rx_start(200_200, 40);
+        s.note_rx_end(200_300);
+        s.note_rx_start(200_300, 0);
+        assert_eq!(stamps(), (0, 200_300));
+        // A start on 0 reads 1, and one before the clock's wrap stays before it.
+        s.note_rx_end(air(40));
+        s.note_rx_start(air(40), 40);
+        assert_eq!(stamps(), (1, air(40)));
+        s.note_rx_end(0);
+        s.note_rx_start(0, 40);
+        assert_eq!(stamps(), (0u32.wrapping_sub(air(40)), 1));
+        // No modem, no airtime.
+        let p = port(None);
+        p.shared.note_rx_end(100_000);
+        p.shared.note_rx_start(100_000, 40);
+        assert_eq!((p.last_rx_start_ms(), p.last_rx_end_ms()), (0, 100_000));
     }
 
     #[test]

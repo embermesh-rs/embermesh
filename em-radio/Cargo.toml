@@ -23,6 +23,10 @@ dmg-test = []
 # Bench only, never in a shipped image: the transmit gate never opens, whatever the node asks for, so
 # every frame is refused and counted (`TX_LOCKED`). The T-Deck's `--lua-bench` image has it.
 tx-lock = []
+# Bench only, never in a shipped image: the SX1262's earlier strong-signal receive fix (bit 0 of
+# register 0x08B5) in place of the present one (0x08A3 cleared), to compare the two.
+# `cargo xtask build <board> <companion|repeater> --rx-fix-8b5` (nRF52840).
+rx-fix-8b5 = []
 # The external-PA setting (`PaMode::External`) for a board with a PA behind the SX126x. Off, a
 # board that asks for it gets the table, so images of other boards stay the same size.
 external-pa = []

@@ -587,7 +587,7 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 f /= 1_000_000.0;
             }
             // What the prefs loader accepts back at boot.
-            if (300.0..=1000.0).contains(&f) && radio_freq_valid(f, radio) {
+            if radio_freq_valid(f, radio) {
                 p.freq = f;
                 // A preset chosen: the save takes the marker away.
                 self.tx.mark_configured();
@@ -596,21 +596,21 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
                 r.bytes(b" MHz");
                 self.radio_changed(sys);
             } else {
-                if (300.0..=1000.0).contains(&f) {
+                if (150.0..=2500.0).contains(&f) {
                     // In the command's range, above what this radio has.
-                    r.bytes(b"ERR freq must be 300-960 MHz");
+                    r.bytes(b"ERR freq must be 150-960 MHz");
                 } else {
-                    r.bytes(b"ERR freq must be 300-1000 MHz");
+                    r.bytes(b"ERR freq must be 150-2500 MHz");
                 }
             }
         } else if let Some(val) = find_val(rest, b"sf") {
             let sf = atoi(val);
-            if (7..=12).contains(&sf) {
+            if (5..=12).contains(&sf) {
                 p.sf = sf as u8;
                 let _ = write!(r, "sf={sf}");
                 self.radio_changed(sys);
             } else {
-                r.bytes(b"ERR sf must be 7-12");
+                r.bytes(b"ERR sf must be 5-12");
             }
         } else if let Some(val) = find_val(rest, b"bw") {
             let idx = atoi(val);
@@ -886,8 +886,8 @@ const BANNER_HELP: &[&str] = &[
     "set meshtimesync <on|off>  Mesh clock consensus correction",
     "",
     "--- Configure: radio ---",
-    "set freq      <MHz|Hz>     300-1000 (e.g. 869.618 or 869618000)",
-    "set sf        <7-12>       Spreading factor",
+    "set freq      <MHz|Hz>     150-2500 (e.g. 869.618 or 869618000)",
+    "set sf        <5-12>       Spreading factor",
     "set bw        <idx|kHz>    0=125 1=250 2=500 3=62.5 4=41.7 5=31.25",
     "set cr        <5-8>        Coding rate",
     "",

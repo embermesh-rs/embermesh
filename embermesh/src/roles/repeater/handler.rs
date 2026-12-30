@@ -80,12 +80,14 @@ use crate::uplink::addon::{NoUplink, UplinkHook};
 pub const MAX_NEIGHBOURS: usize = 50;
 /// Remote requests and commands queued between two polls.
 pub const JOB_QUEUE_DEPTH: usize = 4;
-/// Delay of a reply to a request (`SERVER_RESPONSE_DELAY`).
-pub const SERVER_RESPONSE_DELAY_MS: u32 = 300;
+/// Delay of a reply to a request (`SERVER_RESPONSE_DELAY`). None, as with the two below: the
+/// dispatcher's channel access decides when a reply goes on air (ZephCore 1.19.2).
+pub const SERVER_RESPONSE_DELAY_MS: u32 = 0;
 /// Delay of the ACK of a legacy plain-text command (`TXT_ACK_DELAY`).
-pub const TXT_ACK_DELAY_MS: u32 = 200;
-/// Delay of a CLI reply (`CLI_REPLY_DELAY_MILLIS`).
-pub const CLI_REPLY_DELAY_MS: u32 = 600;
+pub const TXT_ACK_DELAY_MS: u32 = 0;
+/// Delay of a CLI reply (`CLI_REPLY_DELAY_MILLIS`). It is queued after its ACK, by the same route
+/// and so at the same priority, and equal priorities leave oldest first.
+pub const CLI_REPLY_DELAY_MS: u32 = 0;
 /// `FIRMWARE_VER_LEVEL` in the login reply.
 const FIRMWARE_VER_LEVEL: u8 = 2;
 
@@ -138,6 +140,9 @@ pub(crate) struct Job {
     pub(crate) hash_size: u8,
     pub(crate) path: [u8; MAX_PATH_SIZE],
     pub(crate) path_len: u8,
+    /// CLI: the command got a flood ACK. The reply then floods too, even if a path was learnt since:
+    /// a direct packet has a higher priority and would overtake the ACK.
+    pub(crate) flood_ack: bool,
     /// Most bytes the reply to a REQ may have ([`max_reply_len`] of the request).
     pub(crate) reply_max: usize,
     pub(crate) scope: ReplyScope,
@@ -1354,7 +1359,7 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
         }
     }
 
-    /// Sends the reply text of a CLI job (`TXT_TYPE_CLI_DATA`), after `CLI_REPLY_DELAY_MS`.
+    /// Sends the reply text of a CLI job (`TXT_TYPE_CLI_DATA`).
     pub(crate) fn send_cli_reply(&mut self, ctx: &mut MeshCtx<'_>, job: &Job, text: &str) {
         if text.is_empty() {
             return;
@@ -1363,7 +1368,8 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
             return;
         };
         let secret = Secret(c.shared_secret);
-        let out = (c.out_path_len != OUT_PATH_UNKNOWN).then_some((c.out_path, c.out_path_len));
+        let direct = c.out_path_len != OUT_PATH_UNKNOWN && !job.flood_ack;
+        let out = direct.then_some((c.out_path, c.out_path_len));
         let mut ts = self.unique.next(&*ctx.rtc());
         if ts == job.ts {
             ts = ts.wrapping_add(1); // the CLI view needs two different timestamps
@@ -1442,6 +1448,7 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
             hash_size: p.path_hash_size(),
             path: [0; MAX_PATH_SIZE],
             path_len: p.path_len,
+            flood_ack: false,
             reply_max: max_reply_len(p),
             scope,
             region_id,
@@ -1499,6 +1506,7 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
                 sha256_into(&mut hash, &[&data[..5 + text.len()], &id.pub_key]);
                 if let Some(h) = ctx.create_ack(u32::from_le_bytes(hash)) {
                     self.send_to_client(ctx, h, out, TXT_ACK_DELAY_MS, job.hash_size, &job.scope);
+                    job.flood_ack = out.is_none();
                 }
             }
             if !is_retry {

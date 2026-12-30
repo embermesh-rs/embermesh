@@ -13,8 +13,6 @@ pub const IMAGE_CAL_DELTA_C: i16 = 5;
 pub const IMAGE_CAL_POLL_MS: u32 = 3_600_000;
 /// Re-read delay before acting on a first large move, ms.
 pub const IMAGE_CAL_CONFIRM_MS: u32 = 15_000;
-/// No reading within this long of a TX start (PA self-heating), ms.
-pub const IMAGE_CAL_TX_QUIET_MS: u32 = 60_000;
 /// Retry delay after a missing reading, ms.
 pub const IMAGE_CAL_RETRY_MS: u32 = IMAGE_CAL_CONFIRM_MS;
 /// Missing readings in a row after which the retry slows to the routine interval.
@@ -65,28 +63,19 @@ impl ImageCal {
         }
     }
 
-    /// Whether to read the temperature now: the cadence has elapsed and no TX started within
-    /// [`IMAGE_CAL_TX_QUIET_MS`]. `last_tx_start_ms` is `None` before the first TX. Waiting out
-    /// the quiet window does not restart the cadence.
-    pub fn due(&self, now_ms: u32, last_tx_start_ms: Option<u32>) -> bool {
-        self.ms_until_due(now_ms) == 0 && tx_quiet_left(now_ms, last_tx_start_ms) == 0
+    /// Whether to read the temperature now: the cadence has elapsed. Own transmits do not hold it
+    /// back (ZephCore 1.19.2): a node that sends at least once a minute would never recalibrate.
+    pub fn due(&self, now_ms: u32) -> bool {
+        self.ms_until_due(now_ms) == 0
     }
 
-    /// Milliseconds until the cadence elapses; 0 when it has (the TX-quiet window is not
-    /// counted, see [`ms_until_ready`](Self::ms_until_ready)).
+    /// Milliseconds until [`due`](Self::due) holds; 0 when it does.
     pub fn ms_until_due(&self, now_ms: u32) -> u32 {
         if !self.started {
             return 0;
         }
         self.wait_ms
             .saturating_sub(now_ms.wrapping_sub(self.last_ms))
-    }
-
-    /// Milliseconds until [`due`](Self::due) holds: the later of the cadence and the TX-quiet
-    /// window.
-    pub fn ms_until_ready(&self, now_ms: u32, last_tx_start_ms: Option<u32>) -> u32 {
-        self.ms_until_due(now_ms)
-            .max(tx_quiet_left(now_ms, last_tx_start_ms))
     }
 
     /// Takes a reading made because [`due`](Self::due) held. `None` (no sensor yet) runs
@@ -134,13 +123,6 @@ impl ImageCal {
     }
 }
 
-/// Time left of the quiet window after a TX start; 0 once it has passed or no TX happened.
-fn tx_quiet_left(now_ms: u32, last_tx_start_ms: Option<u32>) -> u32 {
-    last_tx_start_ms.map_or(0, |t| {
-        IMAGE_CAL_TX_QUIET_MS.saturating_sub(now_ms.wrapping_sub(t))
-    })
-}
-
 /// Rounds half away from zero, as C `lroundf`, saturating at the `i16` range.
 fn round_c(t: f32) -> i16 {
     // `as` saturates for floats.
@@ -160,9 +142,9 @@ mod tests {
     #[test]
     fn first_reading_is_the_baseline() {
         let mut c = ImageCal::new();
-        assert!(c.due(0, None));
+        assert!(c.due(0));
         assert_eq!(c.on_reading(1000, Some(25.0)), R);
-        assert!(!c.due(1000, None));
+        assert!(!c.due(1000));
         assert_eq!(c.ms_until_due(1000), IMAGE_CAL_POLL_MS);
     }
 
@@ -183,9 +165,9 @@ mod tests {
         let t1 = IMAGE_CAL_POLL_MS;
         assert_eq!(c.on_reading(t1, Some(31.0)), R);
         assert_eq!(c.ms_until_due(t1), IMAGE_CAL_CONFIRM_MS);
-        assert!(!c.due(t1 + IMAGE_CAL_CONFIRM_MS - 1, None));
+        assert!(!c.due(t1 + IMAGE_CAL_CONFIRM_MS - 1));
         let t2 = t1 + IMAGE_CAL_CONFIRM_MS;
-        assert!(c.due(t2, None));
+        assert!(c.due(t2));
         assert_eq!(
             c.on_reading(t2, Some(32.0)),
             ImageCalStep::Recalibrate {
@@ -228,23 +210,6 @@ mod tests {
     }
 
     #[test]
-    fn tx_quiet_window_defers_without_resetting_the_timer() {
-        let mut c = ImageCal::new();
-        c.on_reading(0, Some(25.0));
-        let due = IMAGE_CAL_POLL_MS;
-        // A TX 10 s before the hour: not due, and ready only 50 s later.
-        let tx = Some(due - 10_000);
-        assert!(!c.due(due, tx));
-        assert_eq!(c.ms_until_ready(due, tx), 50_000);
-        // The cadence itself is unchanged (still elapsed).
-        assert_eq!(c.ms_until_due(due), 0);
-        assert!(c.due(due + 50_000, tx));
-        assert!(!c.due(due + 49_999, tx));
-        // A first reading is held back too.
-        assert!(!ImageCal::new().due(5_000, Some(1)));
-    }
-
-    #[test]
     fn missing_reading_runs_nothing_and_retries() {
         let mut c = ImageCal::new();
         assert_eq!(c.on_reading(100, None), R);
@@ -278,8 +243,8 @@ mod tests {
         let start = u32::MAX - 1_000;
         c.on_reading(start, Some(25.0));
         let at = start.wrapping_add(IMAGE_CAL_POLL_MS);
-        assert!(!c.due(at.wrapping_sub(1), None));
-        assert!(c.due(at, None));
+        assert!(!c.due(at.wrapping_sub(1)));
+        assert!(c.due(at));
         assert_eq!(
             c.ms_until_due(start.wrapping_add(1_000)),
             IMAGE_CAL_POLL_MS - 1_000

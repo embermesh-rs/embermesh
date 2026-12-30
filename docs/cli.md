@@ -141,7 +141,7 @@ replies `OK` but changes nothing. Changing the power in the phone app works at o
 | `get radio.rxgain`, `set radio.rxgain <on\|off\|0\|1>` | RX gain boost, applied live. `Error: unsupported` where the radio has none |
 | `get radio.fem.rxgain`, `set radio.fem.rxgain <..>` | External front-end LNA in the RX path: `on` (default) receives through the LNA, `off` bypasses it (about 17 dB less sensitive, less current). Applied at once and saved; transmit is unaffected. Only the Heltec T096, V4.3 and V4-R8 can switch it; every other board (the V4.2 too) answers `Error: unsupported` and the setting is saved anyway |
 | `get rxduty`, `set rxduty <0\|1\|on\|off>` | RX duty cycle. `OK - rxduty=<n> (reboot to apply)`. **(EM: only the companion and sensor honour it; a repeater, room server or KISS modem always listens continuously, and `get radio.active` shows `dc:forced-off`)** |
-| `get txdelay` | `> slots (est=<n> win=<n>)`: every forward and every retry after a busy channel waits a random number of listen-before-talk slots, 1 to `win`. `est` is the contention estimate (copies heard per forward) and `win` grows with it, from 10 to 64. A companion always shows `est=-1.0 win=0` |
+| `get txdelay` | `> slots (est=<n> win=<n>)`: every forward and every retry after a busy channel waits a random number of listen-before-talk slots, 1 to `win`. `est` is the contention estimate (copies heard per forward) and `win` grows with it, from 16 to 64. A companion always shows `est=-1.0 win=0` |
 | `get rxdelay`, `get direct.txdelay` | `> adaptive (...)`. Deprecated |
 | `set txdelay`, `set rxdelay`, `set direct.txdelay` | Accepted and ignored: `OK (ignored: ... is now adaptive)` |
 | `get agc.reset.interval`, `set agc.reset.interval` | `Removed - Automatic AGC reset is on` |
@@ -848,8 +848,8 @@ reconnect to the broker.
 | `set name <name>` | `name=<name>` |
 | `set lat <-90..90>`, `set lon <-180..180>` | `lat=<deg>` or `lon=<deg>`, to 6 places. Out of range, or `nan`: `ERR lat must be -90..90`, `ERR lon must be -180..180` |
 | `set meshtimesync <on\|off>` | `meshtimesync=<on\|off>`, or `ERR must be on or off` |
-| `set freq <MHz or Hz>` | 300-960: `freq=<MHz> MHz`, else `ERR freq must be 300-1000 MHz` (above 960 and up to 1000: `300-960 MHz`, the radio's limit). Applies at once |
-| `set sf <7-12>`, `set cr <5-8>` | `sf=<n>`, `cr=<n>`, or `ERR sf must be 7-12`, `ERR cr must be 5-8` |
+| `set freq <MHz or Hz>` | 150-960: `freq=<MHz> MHz`, else `ERR freq must be 150-2500 MHz` (above 960 and up to 2500: `150-960 MHz`, the radio's limit). Applies at once |
+| `set sf <5-12>`, `set cr <5-8>` | `sf=<n>`, `cr=<n>`, or `ERR sf must be 5-12`, `ERR cr must be 5-8` |
 | `set bw <index or kHz>` | Index 0-5 means 125, 250, 500, 62.5, 41.7, 31.25 kHz. `bw=<kHz> kHz`, or `ERR bw must be 7-500 kHz (or index 0-5)` |
 | `get role` | `observer` |
 | `get name`, `get public.key`, `get board`, `get version` | The name; the key in hex; the board name; `<version> (<build date>)` |

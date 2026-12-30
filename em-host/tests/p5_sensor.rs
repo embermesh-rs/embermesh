@@ -127,7 +127,7 @@ fn s1_login_and_telemetry() {
         let t = s.now();
         let r = s.login(&c, 101, PW);
         assert_eq!(r.len(), 1);
-        assert!(r[0].0 >= t + 300, "response delay");
+        assert_at_once(&s.sim, c.node, t, r[0].0);
         let want = PERM_ACL_ADMIN | PERM_RECV_ALERTS_HI | PERM_RECV_ALERTS_LO;
         let d = &r[0].1;
         assert_eq!((d[4], d[5], d[6], d[7], d[12]), (0, 0, 1, want, 1));
@@ -434,7 +434,7 @@ fn s6_never_forwards_even_with_repeat_on() {
 }
 
 #[test]
-fn remote_cli_is_admin_only_and_delayed_one_second() {
+fn remote_cli_is_admin_only_and_answered_at_once() {
     big_stack(|| {
         let mut s = S::new();
         let c = s.client("c", 50);
@@ -445,7 +445,7 @@ fn remote_cli_is_admin_only_and_delayed_one_second() {
         s.send(&c, &f, 2_000);
         let r = c.replies(&s.sim, s.sn, &s.sk, t);
         assert_eq!(r.len(), 1);
-        assert!(r[0].0 >= t + 1_000, "CLI reply delay is one second");
+        assert_at_once(&s.sim, c.node, t, r[0].0);
         let d = &r[0].1;
         let end = d.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
         assert_eq!(&d[5..end], b"> sensor");

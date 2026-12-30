@@ -7,7 +7,7 @@
 //! |---|---|
 //! | LoRa SPIM2 | SCK P0.19, MOSI P0.22, MISO P0.23 |
 //! | NSS / NRESET / BUSY / DIO1 | P0.24 / P0.25 / P0.17 / P0.20 (DIO1 pulled down) |
-//! | RF switch | none: DIO2 drives it; TCXO on DIO3, 1.8 V, 10 ms |
+//! | RF switch | none: DIO2 drives it; TCXO on DIO3, 1.8 V, 5 ms |
 //! | rails (active high, all on at boot) | board power P0.12, LoRa power P1.05 (also releases the GPS reset), TCXO enable P0.21 |
 //! | battery | AIN2 = P0.04, 150K + 150K divider, `mV = raw * 7236 / 4096`, no switch |
 //! | LEDs (active low) | green P0.15 = `lora-tx-led`, blue P0.14 = `led0`, red P0.13 (off) |
@@ -53,10 +53,10 @@ pub static SPEC: BoardSpec = BoardSpec {
     manufacturer: "LilyGo T-Echo",
     lora: LoraHwCaps {
         chip: LoraChipKind::Sx1262,
-        // dio3-tcxo-voltage = SX126X_DIO3_TCXO_1V8, tcxo-power-startup-delay-ms = 10.
+        // dio3-tcxo-voltage = SX126X_DIO3_TCXO_1V8, tcxo-power-startup-delay-ms = 5.
         tcxo: Some(Tcxo {
             mv: 1800,
-            startup_us: 10_000,
+            startup_us: 5_000,
         }),
         // dio2-tx-enable.
         dio2_rf_switch: true,

@@ -97,6 +97,8 @@ def stub_inputs(root):
     for name in ("xiao_nrf54l15_companion-dev.hex", "p256_selftest.uf2", "bringup.uf2", "bringup_t1000e.uf2",
                  "xiao_nrf52840_maint.uf2", "xiao_nrf52840_companion-dmg-test.uf2",
                  "xiao_nrf52840_repeater-ext-probe.uf2", "xiao_nrf52840_repeater-ext-probe-ota.zip",
+                 "xiao_nrf52840_companion-rx-fix-8b5.uf2", "xiao_nrf52840_companion-rx-fix-8b5-ota.zip",
+                 "xiao_nrf52840_repeater-rx-fix-8b5.uf2", "xiao_nrf52840_repeater-rx-fix-8b5-ota.zip",
                  "xiao_nrf54l15_repeater-ext-probe.hex", "xiao_nrf54l15_repeater-ext-probe.elf",
                  "xiao_nrf52840_wipe.uf2", "xiao_nrf52840_wipe-ota.zip",
                  "xiao_nrf52840_WIPE-identity-and-contacts.uf2"):
@@ -192,7 +194,8 @@ def main():
             failures.append("SHA256SUMS does not list exactly the collected files")
         for c in collected:
             if any(bad in c for bad in ("ablabs_xiao_nrf54l15_lr2021", "_bridge_", "_maint", "_wipe", "_WIPE",
-                                        "update-otafix", "update-gdfu", "gdfu-LICENSE", "-dev", "selftest", "bringup", "dmg", "ui_stress")):
+                                        "update-otafix", "update-gdfu", "gdfu-LICENSE", "-dev", "selftest", "bringup", "dmg", "ui_stress",
+                                        "ext-probe", "rx-fix-8b5")):
                 failures.append(f"a file that must not be published was collected: {c}")
 
         if args.boards:

@@ -1125,8 +1125,7 @@ impl<A: UplinkHook> RoomMesh<A> {
         }
     }
 
-    /// Sends the reply text of a CLI job (`TXT_TYPE_CLI_DATA`), after the response delay and
-    /// without an ACK.
+    /// Sends the reply text of a CLI job (`TXT_TYPE_CLI_DATA`). The command got no ACK.
     pub(crate) fn send_cli_reply(&mut self, ctx: &mut MeshCtx<'_>, job: &Job, text: &str) {
         if text.is_empty() {
             return;

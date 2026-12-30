@@ -816,6 +816,9 @@ fn transport_floods_follow_the_region_map() {
 // Login, requests, remote CLI
 // ---------------------------------------------------------------------------------------------
 
+/// A reply has no delay of its own: it leaves within a few polls.
+const AT_ONCE_MS: u32 = 20;
+
 fn world_with_client() -> (World, Client) {
     (World::new(vec![Node::new(7)]), Client::new(50))
 }
@@ -840,11 +843,7 @@ fn login_admin_and_guest_and_wrong_password() {
     let r = replies_to(&w, 0, &c, t);
     assert_eq!(r.len(), 1);
     let (at, body) = &r[0];
-    assert!(
-        *at - t >= SERVER_RESPONSE_DELAY_MS,
-        "reply delay {}",
-        *at - t
-    );
+    assert!(*at - t <= AT_ONCE_MS, "reply after {} ms", *at - t);
     assert_eq!(
         (body[4], body[5], body[6], body[7], body[12]),
         (0, 0, 1, PERM_ACL_ADMIN, 2)
@@ -1165,7 +1164,7 @@ fn guest_may_query_status_but_not_the_acl_or_the_cli() {
 }
 
 #[test]
-fn remote_cli_round_trip_after_the_poll_with_the_reply_delay() {
+fn remote_cli_round_trip_after_the_poll_without_a_delay() {
     let (mut w, c) = world_with_client();
     let rep = w.nodes[0].pub_key();
     w.run(2);
@@ -1176,7 +1175,7 @@ fn remote_cli_round_trip_after_the_poll_with_the_reply_delay() {
     let r = replies_to(&w, 0, &c, t);
     assert_eq!(r.len(), 1);
     let (at, d) = &r[0];
-    assert!(*at - t >= CLI_REPLY_DELAY_MS, "reply after {} ms", *at - t);
+    assert!(*at - t <= AT_ONCE_MS, "reply after {} ms", *at - t);
     assert_eq!(d[4], TXT_TYPE_CLI_DATA << 2);
     assert_eq!(c_str(&d[5..]), b"1.18.2-zephcore (Build: 2026 Nov 24)");
     assert_ne!(
@@ -1197,20 +1196,59 @@ fn remote_cli_round_trip_after_the_poll_with_the_reply_delay() {
     w.run(1_000);
     assert!(replies_to(&w, 0, &c, t).is_empty());
 
-    // Legacy plain text also gets an ACK 200 ms after, then the reply.
+    // Legacy plain text also gets an ACK, and the reply behind it.
     let t = w.t;
     w.inject(0, &c.txt(&rep, 301, TXT_TYPE_PLAIN, "board"));
     w.run(1_000);
-    let ack = w
-        .frames_from(0, t)
-        .into_iter()
-        .filter(|a| World::type_of(&a.2) == PAYLOAD_TYPE_ACK)
-        .count();
-    assert_eq!(ack, 1);
+    let types = |w: &World, t| -> Vec<u8> {
+        w.frames_from(0, t)
+            .iter()
+            .map(|a| World::type_of(&a.2))
+            .collect()
+    };
+    assert_eq!(types(&w, t), [PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_TXT_MSG]);
     assert_eq!(
         c_str(&replies_to(&w, 0, &c, t)[0].1[5..]),
         b"Seeed Xiao nRF52840"
     );
+}
+
+/// A path to the client learnt between the ACK and the reply does not change the reply's route: as a
+/// direct packet it would overtake the flood ACK.
+#[test]
+fn a_path_learnt_after_the_ack_does_not_move_the_reply_ahead_of_it() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    let known = |w: &World| {
+        let acl = w.nodes[0].role.handler().acl();
+        acl.get_client(&c.pubk()).unwrap().out_path_len != meshcore::chat::OUT_PATH_UNKNOWN
+    };
+    assert!(!known(&w));
+    let t = w.t;
+    // Both are read in one poll, before the command runs.
+    w.inject(0, &c.txt(&rep, 301, TXT_TYPE_PLAIN, "board"));
+    let path = c.datagram(
+        &rep,
+        PAYLOAD_TYPE_PATH,
+        &[1, 0x33, 0xFF, 0],
+        ROUTE_TYPE_DIRECT,
+    );
+    w.inject(0, &path);
+    w.run(1_000);
+    assert!(known(&w));
+    let sent = w.frames_from(0, t);
+    let types: Vec<u8> = sent.iter().map(|a| World::type_of(&a.2)).collect();
+    assert_eq!(types, [PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_TXT_MSG]);
+    assert!(sent.iter().all(|a| parse(&a.2).is_route_flood()));
+    // The next command goes by the path.
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 302, TXT_TYPE_PLAIN, "board"));
+    w.run(1_000);
+    let sent = w.frames_from(0, t);
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|a| parse(&a.2).is_route_direct()));
 }
 
 #[test]

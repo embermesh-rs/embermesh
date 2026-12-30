@@ -248,6 +248,7 @@ pub fn args_for(plan: &Plan) -> (BuildArgs, FlashArgs) {
             ota_bench: false,
             lua_bench: false,
             ext_probe: false,
+            rx_fix_8b5: false,
         },
         FlashArgs {
             image: plan.image,

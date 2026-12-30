@@ -473,8 +473,6 @@ pub struct Driver<Ro: Role> {
     image_cal: ImageCal,
     /// The radio supported it at the last step, so the rule's deadline counts.
     cal_armed: bool,
-    /// The radio's last TX start as of the last step (0 = never).
-    cal_last_tx: u32,
 }
 
 impl<Ro: Role> Driver<Ro> {
@@ -486,7 +484,6 @@ impl<Ro: Role> Driver<Ro> {
             formatted: false,
             image_cal: ImageCal::new(),
             cal_armed: false,
-            cal_last_tx: 0,
         }
     }
 
@@ -583,9 +580,7 @@ impl<Ro: Role> Driver<Ro> {
         if !self.cal_armed {
             return;
         }
-        let last_tx = sys.radio.last_tx_start_ms();
-        self.cal_last_tx = last_tx.unwrap_or(0);
-        if !self.image_cal.due(now, last_tx) {
+        if !self.image_cal.due(now) {
             return;
         }
         let temp = sys.board.mcu_temperature_c();
@@ -599,10 +594,9 @@ impl<Ro: Role> Driver<Ro> {
     pub fn next_wake(&self, now_ms: u32) -> Option<u32> {
         let role = self.role.next_deadline(now_ms);
         let halt = self.halt_at.as_ref().map(|&(at, _)| at);
-        let cal = self.cal_armed.then(|| {
-            let last_tx = (self.cal_last_tx != 0).then_some(self.cal_last_tx);
-            now_ms.wrapping_add(self.image_cal.ms_until_ready(now_ms, last_tx))
-        });
+        let cal = self
+            .cal_armed
+            .then(|| now_ms.wrapping_add(self.image_cal.ms_until_due(now_ms)));
         soonest(now_ms, role, soonest(now_ms, halt, cal))
     }
 }
@@ -782,22 +776,6 @@ mod tests {
     }
 
     #[test]
-    fn image_cal_waits_out_a_recent_tx() {
-        use crate::ext::image_cal::IMAGE_CAL_TX_QUIET_MS;
-        let mut rig = Rig::new();
-        let mut d = driver();
-        rig.radio.image_cal = true;
-        rig.radio.last_tx_ms = Some(500);
-        rig.clock.set(1000);
-        d.step(MeshEvent::TIMER, &mut rig.sys());
-        assert_eq!(rig.board.temp_reads, 0);
-        assert_eq!(d.next_wake(1000), Some(500 + IMAGE_CAL_TX_QUIET_MS));
-        rig.clock.set(500 + IMAGE_CAL_TX_QUIET_MS);
-        d.step(MeshEvent::TIMER, &mut rig.sys());
-        assert_eq!(rig.board.temp_reads, 1);
-    }
-
-    #[test]
     fn image_cal_without_a_sensor_retries_later() {
         let mut rig = Rig::new();
         let mut d = driver();
@@ -807,6 +785,14 @@ mod tests {
         assert_eq!(rig.board.temp_reads, 1);
         // Not a busy loop: the retry is seconds away.
         assert!(d.next_wake(0).unwrap() > 0);
+        // And nothing is ever asked of the radio.
+        for _ in 0..10 {
+            let at = d.next_wake(rig.sys().env.ms.millis()).unwrap();
+            rig.clock.set(at);
+            d.step(MeshEvent::TIMER, &mut rig.sys());
+        }
+        assert_eq!(rig.board.temp_reads, 11);
+        assert!(rig.radio.recal_requests.is_empty());
     }
 
     #[test]

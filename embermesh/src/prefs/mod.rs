@@ -530,7 +530,7 @@ fn sane_float64(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
     }
 }
 
-fn sane_bool(v: u8, fallback: u8) -> u8 {
+pub(crate) fn sane_bool(v: u8, fallback: u8) -> u8 {
     if v <= 1 { v } else { fallback }
 }
 

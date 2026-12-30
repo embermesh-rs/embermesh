@@ -553,6 +553,7 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `p256-selftest` | On-target P-256 known-answer test image. | never |
 | `dev-stats` | Log stack high-water and free RAM periodically. | never |
 | `dmg-test` | Bench: corrupts a share of clean received frames into the damaged-frame slot while `dmg` is on, to test recovery (`set dmg.test`, see [cli.md](cli.md#damaged-packets)). Only through `cargo xtask build <board> companion --dmg-test` (nRF52840 companions, one image, files named `<image>-dmg-test`); `build all` never builds it. | never |
+| `rx-fix-8b5` | Bench: the SX1262's earlier strong-signal receive fix (register 0x08B5), to compare it with the one in use (0x08A3). Only through `cargo xtask build <board> <companion\|repeater> --rx-fix-8b5` (nRF52840 boards with an SX1262, one image, files named `<image>-rx-fix-8b5`, flashed with `--image`); `build all` never builds it. | never |
 | `crypto-v2` | Experimental: the companion's crypto v2 policy over FluxCore-compatible AES-SIV. Only through `cargo xtask build <board> companion --crypto-v2` (nRF52840 companions, one image, files named `<image>-cryptov2`); `build all` never builds it. | never |
 | `ext-probe` | Bench: a repeater with the test extension ([extensions.md](extensions.md#the-test-extension)). Only through `cargo xtask build <board> repeater --ext-probe` (XIAO nRF52840 and XIAO nRF54L15). | never |
 | `hfxo-always-held` | Hold the high-frequency crystal for the whole run (fallback). | never |

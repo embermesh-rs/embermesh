@@ -67,7 +67,7 @@ set lat <degrees>
 set lon <degrees>
 set freq <MHz>
 set bw <index or kHz>
-set sf <7-12>
+set sf <5-12>
 set cr <5-8>
 ```
 
@@ -299,8 +299,9 @@ the clock, the observer sends no self-advert and no token.
 - **Receiver watchdog.** The radio service resets a stuck receiver (the SX1262's jammed AGC): after
   10 minutes without a frame, good or damaged, and 8 noise-floor samples in a row that read the
   same value (one sample every 15 seconds), and never while a frame is arriving. The reset
-  restarts reception and counts as activity. The SX1262 has no temperature recalibration, so
-  there is none on the observer.
+  restarts reception and counts as activity.
+- **Temperature.** When the board's temperature has moved by 5 °C, the radio is recalibrated, as on
+  the other roles. Reception pauses for a few hundredths of a second, never during a frame.
 - **Broker.** A failed connect, refused connection or dropped session waits 5 seconds, then 10, 20,
   and so on up to 300 seconds. The wait restarts from 5 seconds once a session has proven itself:
   a PINGRESP to the node's own PINGREQ, or 60 seconds up. A broker that accepts and then drops the

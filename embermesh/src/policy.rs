@@ -16,7 +16,7 @@ use meshcore::rng::Rng;
 use crate::ext::MAINTENANCE_IDLE;
 use crate::ext::contention::{ContentionTracker, packet_hash32};
 use crate::ext::flood_retry::FloodRetry;
-use crate::ext::lbt_backoff::{forward_delay_ms, lbt_draw_ms};
+use crate::ext::lbt_backoff::{forward_delay_ms, lbt_draw_ms, lbt_window_ms};
 use crate::prefs::NodePrefs;
 
 /// The prefs-derived values the policy reads on every hook call.
@@ -235,6 +235,9 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng, lbt_slot_ms: u32) -> u32 {
         lbt_draw_ms(rng, lbt_slot_ms, self.contention.window_slots())
     }
+    fn lbt_window_ms(&self, lbt_slot_ms: u32) -> u32 {
+        lbt_window_ms(lbt_slot_ms, self.contention.window_slots())
+    }
     fn cad_fail_max_duration_ms(&self) -> u32 {
         4_000
     }
@@ -251,8 +254,7 @@ impl<H: MeshHandler + ZcConfigSource> MeshHandler for ZcPolicy<H> {
     fn duty_cycle(&self) -> DutyCycle {
         DutyCycle::Percent {
             pct: self.inner.zc_config().duty_pct,
-            // Not ZephCore's `AnyDue`: there a repeated request, which anyone can send, opens the
-            // limit for the whole queue.
+            // As ZephCore since 1.19.2: a relayed request, which anyone can send, waits for budget.
             admin_exempt: AdminExempt::Local,
         }
     }
@@ -588,10 +590,10 @@ mod tests {
         let mut rng = XorShiftRng(5);
         for _ in 0..50 {
             let d = zc.cad_fail_retry_delay_ms(&mut rng, 12);
-            assert!(d.is_multiple_of(12) && (12..=120).contains(&d), "{d}");
+            assert!(d.is_multiple_of(12) && (12..=192).contains(&d), "{d}");
             // Unknown slot width: 10 ms slots.
             let d = zc.cad_fail_retry_delay_ms(&mut rng, 0);
-            assert!(d.is_multiple_of(10) && (10..=100).contains(&d), "{d}");
+            assert!(d.is_multiple_of(10) && (10..=160).contains(&d), "{d}");
         }
         assert_eq!(zc.rx_stuck_duration_ms(500), Some(10_000));
         assert_eq!(zc.rx_stuck_duration_ms(4_000), Some(12_000));
@@ -688,13 +690,26 @@ mod tests {
         };
         for _ in 0..50 {
             for d in draw(&mut zc, 0) {
-                assert!(d.is_multiple_of(12) && (12..=120).contains(&d), "{d}");
+                assert!(d.is_multiple_of(12) && (12..=192).contains(&d), "{d}");
             }
             // The reception ended 20 ms ago: that much of the draw has passed already.
             for d in draw(&mut zc, 4_980) {
                 assert!(d == 1 || (d + 20).is_multiple_of(12), "{d}");
-                assert!((1..=100).contains(&d), "{d}");
+                assert!((1..=172).contains(&d), "{d}");
             }
+        }
+    }
+
+    /// The dispatcher caps a paused backoff with this, so no draw may exceed it.
+    #[test]
+    fn lbt_window_is_the_widest_draw() {
+        let zc = ZcPolicy::new(Probe::default());
+        let mut rng = crate::testkit::XorShiftRng(3);
+        // An unknown slot counts 10 ms.
+        for (slot, window) in [(12, 192), (0, 160), (1, 16)] {
+            assert_eq!(MeshHandler::lbt_window_ms(&zc, slot), window);
+            let widest = (0..500).map(|_| zc.cad_fail_retry_delay_ms(&mut rng, slot));
+            assert_eq!(widest.max(), Some(window));
         }
     }
 

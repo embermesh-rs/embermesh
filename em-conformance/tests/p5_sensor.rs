@@ -730,7 +730,7 @@ fn login_after_request(c: &Case, d: &Diff) -> Result<(), String> {
     // The login answered: the last ANON_REQ before the reply.
     let li = rx
         .iter()
-        .rposition(|(t, f)| *t < at && ty(f) == 7)
+        .rposition(|(t, f)| *t <= at && ty(f) == 7)
         .ok_or("no login before the reply")?;
     let login = body(&rx[li].1);
     let sender: [u8; 32] = login[1..33].try_into().unwrap();

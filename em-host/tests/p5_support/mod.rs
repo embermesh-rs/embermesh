@@ -72,6 +72,21 @@ pub fn frames_from(sim: &Sim, src: NodeId, from_ms: u64) -> Vec<(u64, Vec<u8>)> 
         .collect()
 }
 
+/// Panics unless the answer that started at `at` left within 20 ms of the end of the first frame
+/// `client` sent at or after `from_ms`: there is no fixed wait before an answer.
+pub fn assert_at_once(sim: &Sim, client: NodeId, from_ms: u64, at: u64) {
+    let asked = sim
+        .air_log()
+        .into_iter()
+        .find(|f| f.src == client && f.start_ms >= from_ms)
+        .expect("the client sent a frame");
+    assert!(
+        (asked.end_ms..=asked.end_ms + 20).contains(&at),
+        "asked until {}, answered at {at}",
+        asked.end_ms
+    );
+}
+
 /// Payload type of a frame.
 pub fn ptype(frame: &[u8]) -> u8 {
     parse(frame).payload_type()

@@ -18,7 +18,7 @@
 //!
 //! The SX1262 runs a 1.8 V TCXO on DIO3, its DC-DC regulator, boosted RX gain and a 140 mA
 //! current limit (MeshCore `SX126X_CURRENT_LIMIT=140`), all of which the radio driver applies to
-//! every SX1262, as it does the 0x8B5 receive patch. TX power: the chip's 22 dBm at most (no
+//! every SX1262, as it does the 0x8A3 receive patch. TX power: the chip's 22 dBm at most (no
 //! FEM), ZephCore's default.
 //!
 //! The image halts at boot on a chip with octal PSRAM (`chip::efuse`): on a V4-R8 GPIO35 to

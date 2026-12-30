@@ -140,7 +140,7 @@ class Table(unittest.TestCase):
     def test_no_dev_or_unreleased_images(self):
         for p, *_ in rm.table(TAG):
             for bad in ("ablabs", "lr2021", "_bridge_", "_maint", "-dev", "selftest", "ui_stress",
-                        "bench", "settings-probe", "ext-probe"):
+                        "bench", "settings-probe", "ext-probe", "rx-fix-8b5"):
                 self.assertNotIn(bad, p)
 
     def test_untested_boards_are_listed(self):

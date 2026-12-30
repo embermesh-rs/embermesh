@@ -136,11 +136,11 @@ fn r1_logins_wrong_password_blank_password_and_replay() {
         w.run(2_000);
         w.set_guest_password("club");
 
-        // Admin: the 13-byte reply, after the 300 ms response delay.
+        // Admin: the 13-byte reply, sent at once.
         let t = w.now();
         let r = w.login(&a, 100, 0, PW);
         assert_eq!(r.len(), 1);
-        assert!(r[0].0 >= t + 300, "response delay, got {}", r[0].0 - t);
+        assert_at_once(&w.sim, a.node, t, r[0].0);
         let d = &r[0].1;
         assert!(d.len() >= 13);
         assert_eq!(
@@ -192,10 +192,10 @@ fn r2_post_is_acked_pushed_to_the_other_client_and_sync_since_advances() {
         let (mut w, a, b) = room_with_two();
         let t = w.now();
         w.send(&b, &b.txt(&w.rk, 200, TXT_TYPE_PLAIN, "hello"), 700);
-        // The ACK is the text hash, flooded (no path is known) 200 ms after the post.
+        // The ACK is the text hash, flooded (no path is known) at once.
         let acks = acks_from(&w.sim, w.room, t);
         assert_eq!(acks.len(), 1);
-        assert!(acks[0].0 >= t + 200);
+        assert_at_once(&w.sim, b.node, t, acks[0].0);
         let mut plain = 200u32.to_le_bytes().to_vec();
         plain.push(TXT_TYPE_PLAIN << 2);
         plain.extend_from_slice(b"hello");
@@ -362,7 +362,7 @@ fn r4_keep_alive_with_and_without_force_since_appends_the_unsynced_count() {
         );
         let acks = acks_from(&w.sim, w.room, t);
         assert_eq!(acks.len(), 1);
-        assert!(acks[0].0 >= t + 300);
+        assert_at_once(&w.sim, a.node, t, acks[0].0);
         let mut plain = 301u32.to_le_bytes().to_vec();
         plain.extend_from_slice(&body);
         assert_eq!(acks[0].2.len(), 5);

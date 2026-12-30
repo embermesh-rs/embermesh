@@ -147,6 +147,8 @@ struct State {
     /// The queued frames are CRC-failed: `read_rx` rejects them, `read_rx_any` returns them damaged.
     damaged: bool,
     read_rx_calls: u32,
+    /// `read_rx` does not end while this is set.
+    hold_read: bool,
     read_any_calls: u32,
     /// RSSI reads after an RX start answer as an SX126x: -127 for 2 ms, then a climb to `rssi`
     /// that ends after 8 ms.
@@ -209,6 +211,7 @@ impl Default for State {
             recal_reset: false,
             damaged: false,
             read_rx_calls: 0,
+            hold_read: false,
             read_any_calls: 0,
             slow_rssi: false,
             rx_at: Instant::from_ticks(0),
@@ -402,6 +405,9 @@ impl LoRaChip for Fake {
         Ok(())
     }
     async fn read_rx(&mut self, buf: &mut [u8; 255]) -> Result<RxMeta, FakeErr> {
+        while self.st().hold_read {
+            yield_now().await;
+        }
         let mut st = self.st();
         st.read_rx_calls += 1;
         let (data, meta) = st.frames.pop_front().ok_or(FakeErr::Bus)??;
@@ -3536,26 +3542,60 @@ fn recalibrate_is_skipped_without_the_capability() {
     assert_eq!(fake.count("recalibrate"), 0);
 }
 
+/// A CAD probe that heard something listens for a frame until its deadline. The recalibration must
+/// not cut that short, or the probe would have no outcome.
 #[test]
-fn last_tx_start_is_stamped() {
+fn recalibrate_waits_for_the_outcome_of_a_cad_probe() {
+    let _c = clock();
+    let Rig {
+        shared,
+        fake,
+        service,
+        mut port,
+        ..
+    } = probe_rig(|s| {
+        s.image_cal = true;
+        s.rssi = -112;
+        s.probe.push_back(Ok(CadProbe::Busy));
+    });
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        floor_sample(&fake, &mut port, 0).await;
+        until("pending", || pending(shared).is_some()).await;
+        let ctl = port.control();
+        ctl.recalibrate();
+        settle().await;
+        assert_eq!(fake.count("recalibrate"), 0);
+        assert!(pending(shared).is_some());
+        advance_ms(u64::from(max_payload_ms(8, 62_500)) + 110);
+        until("count", || ctl.recal_count() == 1).await;
+        assert!(pending(shared).is_none() && port.is_in_recv_mode());
+    });
+    assert_eq!(fake.count("recalibrate"), 1);
+}
+
+#[test]
+fn recalibrate_waits_for_the_end_of_a_transmit() {
     let _c = clock();
     let Rig {
         fake,
         service,
         mut port,
         ..
-    } = rig();
+    } = rig_with(|s| s.image_cal = true);
     drive(service, async {
         until("ready", || port.is_radio_ready()).await;
-        let ctl = port.control();
-        assert_eq!(ctl.last_tx_start_ms(), None);
-        advance_ms(1234);
         port.start_send_raw(&[1, 2, 3]).unwrap();
         until("on air", || fake.mode() == Mode::Tx).await;
-        assert_eq!(ctl.last_tx_start_ms(), Some(1234));
+        let ctl = port.control();
+        ctl.recalibrate();
+        settle().await;
+        assert_eq!(fake.count("recalibrate"), 0);
         fake.raise(Irq::TX_DONE);
-        until("tx end", || !port.is_tx_active()).await;
+        until("count", || ctl.recal_count() == 1).await;
+        assert!(port.is_in_recv_mode());
     });
+    assert_eq!(fake.count("recalibrate"), 1);
 }
 
 #[cfg(feature = "dmg-test")]
@@ -3809,14 +3849,53 @@ fn a_reception_end_in_duty_cycle_is_noted() {
         until("cycling", || port.control().rx_duty_cycle_active()).await;
         advance_ms(500);
         fake.deliver(&[1; 5], -80, 8);
-        until("frame", || port.rx_end_seq() == 1).await;
-        assert_eq!(port.last_rx_end_ms(), 500);
+        until("frame", || port.stats().recv == 1).await;
+        assert_eq!((port.rx_end_seq(), port.last_rx_end_ms()), (1, 500));
+        assert_eq!(port.last_rx_start_ms(), 500 - port.est_airtime_ms(5));
         until("re-entered", || fake.count("start_dc") == 2).await;
         advance_ms(500);
         fake.raise(Irq::RX_DONE | Irq::CRC_ERR);
         until("error", || port.rx_end_seq() == 2).await;
-        assert_eq!(port.last_rx_end_ms(), 1000);
+        assert_eq!((port.last_rx_start_ms(), port.last_rx_end_ms()), (0, 1000));
         let mut buf = [0u8; MAX_TRANS_UNIT];
+        assert!(port.recv_raw(&mut buf).is_some());
+    });
+}
+
+/// The end of a reception is known before its frame has been read, and its start only afterwards,
+/// as part of the same reception.
+#[test]
+fn a_reception_end_is_known_while_its_frame_is_read() {
+    let _c = clock();
+    let Rig {
+        fake,
+        wake,
+        service,
+        mut port,
+        ..
+    } = rig();
+    drive(service, async {
+        until("ready", || port.is_radio_ready()).await;
+        advance_ms(500);
+        fake.st().hold_read = true;
+        fake.deliver(&[1; 5], -80, 8);
+        until("the end", || port.rx_end_seq() == 1).await;
+        advance_ms(7);
+        settle().await;
+        assert_eq!((port.last_rx_start_ms(), port.last_rx_end_ms()), (0, 500));
+        let mut buf = [0u8; MAX_TRANS_UNIT];
+        assert!(port.recv_raw(&mut buf).is_none());
+
+        fake.st().hold_read = false;
+        until("the frame", || port.stats().recv == 1).await;
+        settle().await;
+        assert_eq!(port.rx_end_seq(), 1);
+        let start = 500 - port.est_airtime_ms(5);
+        assert_eq!(
+            (port.last_rx_start_ms(), port.last_rx_end_ms()),
+            (start, 500)
+        );
+        assert_eq!(wake.take(), RadioEvent::RX);
         assert!(port.recv_raw(&mut buf).is_some());
     });
 }

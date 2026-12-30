@@ -167,10 +167,6 @@ pub trait RadioCtl {
     fn image_cal_supported(&self) -> bool {
         false
     }
-    /// Millisecond stamp (wrapping) of the radio's last TX start; `None` before the first.
-    fn last_tx_start_ms(&self) -> Option<u32> {
-        None
-    }
     /// Asks for a recalibration because the board temperature moved from `from_c` to `to_c`
     /// (degrees Celsius; for the log). The radio runs it when it is idle, so it may come later.
     fn request_recalibrate(&mut self, _from_c: i16, _to_c: i16) {}

@@ -552,7 +552,7 @@ fn admin_login_replies_with_the_13_byte_login_ok_and_arms_the_lazy_acl_write() {
     let rep = r.replies_to(&a, t0);
     assert_eq!(rep.len(), 1);
     let (at, d) = (&rep[0].0, &rep[0].1);
-    assert!(*at >= t0 + 300, "SERVER_RESPONSE_DELAY, got {}", at - t0);
+    assert!(at - t0 <= 20, "sent at once, got {} ms", at - t0);
     // [now u32][0 = LOGIN_OK][0][is_admin][perms][rand 4][VER_LEVEL 2]
     assert_eq!(
         (d[4], d[5], d[6], d[7], d[12]),
@@ -725,7 +725,7 @@ fn flood_login_forgets_the_path_and_answers_with_a_path_return() {
     let p = parse(&frames[0].1);
     assert_eq!(p.payload_type(), PAYLOAD_TYPE_PATH);
     assert!(p.is_route_flood());
-    assert!(frames[0].0 >= t + 300);
+    assert!(frames[0].0 - t <= 20, "sent at once");
     assert_eq!(
         r.replies_to(&a, t).len(),
         1,
@@ -825,7 +825,7 @@ fn a_post_is_stored_and_acked_with_the_text_hash() {
     assert_eq!(r.handler().num_posted(), 1);
     let acks = r.acks_since(t);
     assert_eq!(acks.len(), 1, "no path known: one flood ACK");
-    assert!(acks[0].0 >= t + 200, "TXT_ACK_DELAY");
+    assert!(acks[0].0 - t <= 20, "sent at once");
     assert_eq!(
         acks[0].2,
         ack_of(&[&plain, &b.pubk()]).to_le_bytes().to_vec()
@@ -915,8 +915,8 @@ fn a_post_with_a_known_path_is_acked_direct_and_multi_acked_when_enabled() {
     assert_eq!(acks[0].1, PAYLOAD_TYPE_MULTIPART);
     assert_eq!(acks[1].1, PAYLOAD_TYPE_ACK);
     assert!(
-        acks[0].0 >= t + 200 && acks[1].0 >= t + 500,
-        "200 ms, then 500 ms"
+        acks[0].0 - t <= 20 && acks[1].0 >= t + 300,
+        "at once, and 300 ms later"
     );
     assert!(acks[1].0 > acks[0].0);
 }
@@ -1349,7 +1349,7 @@ fn keep_alive_resyncs_and_acks_with_the_unsynced_count() {
     assert_eq!((e.sync_since, e.pending_ack), (force, 0));
     let acks = r.acks_since(t);
     assert_eq!(acks.len(), 1);
-    assert!(acks[0].0 >= t + 300);
+    assert!(acks[0].0 - t <= 20, "sent at once");
     // sha256(ts(4) 0x02 forceSince(4), client pub) then the unsynced count (1 post > 1234).
     let mut plain = 300u32.to_le_bytes().to_vec();
     plain.extend_from_slice(&body);
@@ -1575,7 +1575,7 @@ fn an_admin_runs_a_cli_command_and_the_reply_is_text_without_an_ack() {
     assert!(r.acks_since(t).is_empty(), "CLI replies are not ACKed");
     let got = r.replies_to(&a, t);
     assert_eq!(got.len(), 1);
-    assert!(got[0].0 >= t + 300);
+    assert!(got[0].0 - t <= 20, "sent at once");
     let d = &got[0].1;
     assert_eq!(d[4] >> 2, TXT_TYPE_CLI_DATA);
     assert_ne!(

@@ -141,6 +141,7 @@ fn plain(img: &'static Image, dev: bool) -> BuildArgs {
         ota_bench: false,
         lua_bench: false,
         ext_probe: false,
+        rx_fix_8b5: false,
     }
 }
 

@@ -19,7 +19,14 @@ use serde_json::Value;
 use std::fmt::Write as _;
 
 /// Frames that match by content may differ in time by this much.
-const WINDOW_MS: u64 = 3000;
+const WINDOW_MS: u64 = 100;
+/// The same for a post push. ZephCore's push timer passes one millisecond after it is due
+/// (`millisHasNowPassed`), EmberMesh's when it is due. An idle tick, every 150 ms, serves the clients
+/// in turn, so the millisecond adds up until another client has its turn. Outside the `hot` ranges
+/// the replay ticks once a second, and there one turn is a second.
+const PUSH_WINDOW_MS: u64 = 1000;
+/// Pushes matched only within `PUSH_WINDOW_MS`.
+const LATE_PUSHES: usize = 8;
 
 #[derive(Clone, Debug)]
 struct Frame {
@@ -105,6 +112,17 @@ fn frame(t: u64, f: &[u8], me: &LocalIdentity, peers: &[[u8; 32]]) -> Frame {
     out
 }
 
+impl Frame {
+    /// A post pushed to a client: a signed text.
+    fn is_push(&self) -> bool {
+        self.ptype == 2
+            && self
+                .plain
+                .as_ref()
+                .is_some_and(|p| p.len() > 5 && p[4] >> 2 == 2)
+    }
+}
+
 /// A difference found by the comparison.
 #[derive(Debug)]
 struct Diff {
@@ -154,7 +172,8 @@ impl Case<'_> {
     }
 }
 
-fn compare(c: &Case) -> Vec<Diff> {
+/// `late_pushes` counts the pushes outside `WINDOW_MS`.
+fn compare(c: &Case, late_pushes: &mut usize) -> Vec<Diff> {
     let id = c.id().to_string();
     let oev = c.v["expect"]["out"].as_array().unwrap();
     let (of, rf) = (c.frames(oev), c.frames(&c.run.out));
@@ -183,13 +202,17 @@ fn compare(c: &Case) -> Vec<Diff> {
     let mut ro: Vec<Option<Frame>> = rb.into_iter().map(Some).collect();
     let mut o_left = Vec::new();
     for f in ob {
-        let hit = ro.iter().position(|x| {
-            x.as_ref()
-                .is_some_and(|x| x.canon == f.canon && x.t.abs_diff(f.t) <= WINDOW_MS)
-        });
-        match hit {
+        let hit = |window: u64| {
+            ro.iter().position(|x| {
+                x.as_ref()
+                    .is_some_and(|x| x.canon == f.canon && x.t.abs_diff(f.t) <= window)
+            })
+        };
+        let late = || f.is_push().then(|| hit(PUSH_WINDOW_MS)).flatten();
+        match hit(WINDOW_MS).or_else(late) {
             Some(k) => {
-                ro[k] = None;
+                let r = ro[k].take().expect("a frame not matched yet");
+                *late_pushes += usize::from(r.t.abs_diff(f.t) > WINDOW_MS);
             }
             None => o_left.push(f),
         }
@@ -512,7 +535,7 @@ fn admin_past_login_limit(c: &Case, d: &Diff) -> Result<(), String> {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|e| e["ev"] == "rx" && e["t"].as_u64().unwrap() < r.t)
+        .filter(|e| e["ev"] == "rx" && e["t"].as_u64().unwrap() <= r.t)
         .map(|e| (e["t"].as_u64().unwrap(), unhex(&e["frame"])))
         .filter(|(_, f)| (f[0] >> 2) & 15 == 7)
         .collect();
@@ -549,6 +572,7 @@ fn room_transcripts_against_zephcore() {
             let doc = vectors();
             let mut report = String::new();
             let (mut bad, mut cases) = (0, 0);
+            let mut late_pushes = 0;
             let mut used = vec![0usize; ALLOW.len()];
             let mut used_unlogged = vec![0usize; UNLOGGED.len()];
             for v in doc["cases"].as_array().unwrap() {
@@ -593,7 +617,7 @@ fn room_transcripts_against_zephcore() {
                         }
                     }
                 }
-                for d in compare(&case) {
+                for d in compare(&case, &mut late_pushes) {
                     // Every allow entry that matches is tried; the first whose check passes accepts the difference.
                     let mut verdict = None;
                     let mut errs = Vec::new();
@@ -657,6 +681,7 @@ fn room_transcripts_against_zephcore() {
                 );
             }
             assert_eq!(bad, 0, "{bad} differences outside the allow-lists");
+            assert_eq!(late_pushes, LATE_PUSHES, "pushes in another turn");
         })
         .unwrap()
         .join()

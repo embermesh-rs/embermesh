@@ -5,7 +5,7 @@ protocol, files and CLI replies. This page is the short list of what you can obs
 different. The full table, with a row for every difference and every hardening change, is
 kept by the maintainers.
 
-This page is for EmberMesh 1.19.0.1: based on MeshCore 1.19.0, and compared with ZephCore 1.19.1 (its conformance oracle) and, where a row says so, 1.18.3 or 1.19.2.
+This page is for EmberMesh 1.19.0.1: based on MeshCore 1.19.0, and compared with ZephCore 1.19.2 (its conformance oracle) and, where a row says so, 1.18.3 or 1.19.1.
 Where the two disagree, the rows below say which one EmberMesh follows.
 
 Many differences only reject malformed or hostile input that honest nodes never send. They are not
@@ -1339,8 +1339,9 @@ observer: the same topics, JSON and credentials file (`/repeater/obs_creds`). A 
 the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one too, marked Untested). Deliberate differences:
 
 1. **The node name is JSON-escaped** in `origin`: `"`, `\`, control bytes, and bytes that are not
-   UTF-8 (as `\u00XX`). ZephCore copies it raw and can publish invalid JSON. Other text is copied
-   raw. A message over 1023 bytes is dropped, never cut.
+   UTF-8 (as `\u00XX`), and the escaped name is cut at 63 bytes, never inside a character or an
+   escape. ZephCore 1.19.2 does the same, but copies bytes that are not UTF-8 raw and can cut inside
+   a character. Other text is copied raw. A message over 1023 bytes is dropped, never cut.
 2. **The banner title is `EmberMesh Observer`**, and its help lists TLS mode 2, `mqtt.ca` and
    `help brokers`.
 3. **`set mqtt.tls 2`** is TLS with the broker's certificate checked against a stored CA. Any other
@@ -1441,9 +1442,9 @@ the two in place. It is released for the XIAO ESP32-S3 (the RAK3112 one too, mar
     `raw`.
 27. **Receiver watchdog and temperature recalibration are the radio service's**, as in ZephCore
     1.18.3: the jammed-AGC reset after 10 minutes of silence and 8 frozen noise-floor samples (the
-    SX1262), and the board-temperature recalibration (5 C, read hourly, confirmed 15 s later; the
-    LR1110 and LR2021 only, never on an observer, whose SX1262 has none). The observer runs the
-    radio maintenance on its deadlines like the other roles.
+    SX1262; ZephCore 1.19.2 removed it), and the board-temperature recalibration (5 C, read hourly,
+    confirmed 15 s later; the SX1262 too, as ZephCore 1.19.2). The observer runs the radio
+    maintenance on its deadlines like the other roles.
 
 TRACE packets are published with ZephCore's hash. It matches ZephCore and differs from upstream
 MeshCore's.
@@ -2023,11 +2024,11 @@ that comes in needs a free place in the same pool.
   airtime left and the rest is not counted. Only a node whose send queue never empties gets near
   these numbers. The limit cannot be set below 10%, so if your region's law allows 10% in any hour,
   such an hour breaks it.
-- **Only the node's own admin packets pass a spent duty cycle.** ZephCore lets the queue out beyond
+- **Only the node's own admin packets pass a spent duty cycle.** ZephCore up to 1.19.1 lets the queue out beyond
   the limit while a request, response, login or control packet is due, so that the owner can still
   reach a node that has used up its airtime. It does not ask whose packet it is, and it may send
   another one first. So anyone can lift the limit by sending such packets for the node to repeat.
-  EmberMesh exempts only packets the node itself made, and then sends that packet and no other, also
+  EmberMesh exempts only packets the node itself made (ZephCore too since 1.19.2), and then sends that packet and no other, also
   when a busy channel keeps it waiting. A repeated admin packet waits for airtime like any forward.
 - **Answers to flooded logins and requests wait for airtime**, as in ZephCore. They go out inside a
   PATH packet, which also tells the client the way to the node, and PATH packets are not exempt. So
@@ -2097,11 +2098,13 @@ that comes in needs a free place in the same pool.
     the floor.
   - A dropped reading still counts for the check that finds a jammed receiver. Otherwise a receiver
     that reads nothing but the bottom of the scale would never be reset.
-- **LR2021 image recalibration** (LR2021 radios only). The baseline temperature is set when the
-  recalibration is requested, not after it runs. The radio service runs it only when the radio is
-  configured and not receiving. Until then it stays pending. If it fails, it is tried again, up to
-  3 times in all. A missing temperature reading is retried after 15 s, and after 3 misses in a
-  row the check falls back to hourly.
+- **Recalibration for temperature** (SX1261/SX1262, LR1110 and LR2021 radios). The baseline
+  temperature is set when the recalibration is requested, not after it runs. The radio service runs
+  it only when the radio is configured and not receiving, sending or probing the channel. Until then
+  it stays pending. If it fails, it is tried again, up to 3 times in all. A missing temperature
+  reading is retried after 15 s, and after 3 misses in a row the check falls back to hourly. On the
+  SX1261/SX1262 EmberMesh calibrates what ZephCore 1.19.2 does (the 64 kHz RC oscillator and the
+  image rejection), then also writes again every register a calibration may reset.
 - **LR2021 CAD then TX.** The chip does channel-activity detection and starts the transmission
   itself. This works while the frame's airtime plus 25% plus 50 ms fits the chip's 24-bit timeout
   (about 524 ms, so an airtime of up to about 379 ms). A longer frame uses the host CAD path: the
@@ -2109,10 +2112,10 @@ that comes in needs a free place in the same pool.
   channel.
 - **SX1261/SX1262: no second oscillator start after the CAD.** ZephCore runs a CAD that ends with
   the oscillator off, then starts the transmission. On a board whose radio module has a TCXO (most
-  do), the chip waits the TCXO's start-up time again, 5 or 10 ms. The listen-before-talk slot allows
-  3 ms, so a node in the next slot could still find the channel clear. EmberMesh loads the frame
-  first and lets the chip go from a clear CAD straight to transmit at its lowest power (-9 dBm, -17
-  on the SX1261), which keeps the oscillator running. It stops that start at once, sets the antenna
+  do), the chip waits the TCXO's start-up time again, 5 ms on most boards. The listen-before-talk
+  slot allows 3 ms, so a node in the next slot could still find the channel clear. EmberMesh loads
+  the frame first and lets the chip go from a clear CAD straight to transmit at its lowest power
+  (-9 dBm, -17 on the SX1261), which keeps the oscillator running. It stops that start at once, sets the antenna
   switch and the real power, and sends the frame from its beginning. The slot length is unchanged.
 
 ## ESP32-S3 light sleep
@@ -2259,8 +2262,9 @@ you move a node.
 
 ## Taken from ZephCore 1.19.2
 
-These fixes of ZephCore 1.19.2 are in EmberMesh. The rest of 1.19.2 is not, unless this page says
-so: the baseline stays 1.19.1.
+These changes of ZephCore 1.19.2 are in EmberMesh. What is left out is under
+[Not yet ported](#not-yet-ported-from-zephcore). Where upstream MeshCore 1.19.0 behaves differently
+(multipart ACKs, floods of 63 hops), EmberMesh follows ZephCore.
 
 | Fix | EmberMesh |
 |---|---|
@@ -2272,16 +2276,42 @@ so: the baseline stays 1.19.1.
 | A full offline message queue that drops the message the app was just handed and has not confirmed no longer makes the next request remove a second one | The same. A full queue drops its oldest channel message, else its oldest one; the queue size is EmberMesh's own |
 | A repeater does not answer a request for its regions, owner or clock whose reply path is badly encoded or longer than the request | The same |
 | A repeater, room server or sensor answers a request that came over a long flood path with what fits, where MeshCore sends nothing: fewer neighbours (the count says how many, so the app asks for the rest) or access list entries, fewer telemetry values, a shorter owner info. A region list too long for any reply is answered with the names that fit | The same |
+| SX1262: register 0x08A3 is cleared and kept across the chip's sleep, instead of bit 0 of 0x08B5 set, against a receiver that locks up or overloads next to a strong transmitter | The same register, value and moments. ZephCore then removed the AGC reset (`get agc.reset.interval` answers `Removed - AGC reset not needed`); EmberMesh still has it, with its old reply |
+| The SX1262 is recalibrated when the board's temperature has moved by 5 °C, and a node that sends at least once a minute no longer skips it (all radios) | The same rule; see "Recalibration for temperature" above |
+| The smallest listen-before-talk window is 16 slots, was 10, so two repeaters that forward the same packet pick the same slot less often | The same |
+| The radio's crystal oscillator (TCXO) gets 5 ms to start, was 10, on boards where that is enough | The same, on the T-Echo, ThinkNode M1, XIAO nRF54L15, XIAO ESP32-S3 and Station G2. The T-Echo Lite, which ZephCore does not have, keeps 10 ms |
 | A multipart ACK counts as the same packet as the plain ACK, so a node handles and repeats only one of them (upstream MeshCore 1.19.0 does not do this) | The same |
 | An ACK that finds the packet pool full counts as seen, so the copies that follow it are dropped | It counts as seen only if at least one copy could be queued |
 | Taking a packet back out of the list of packets already seen removes every copy of it (upstream MeshCore 1.19.0 removes one) | The same |
+| A backoff before a transmit pauses while a frame is received and then runs on, instead of being drawn again, so a node that has waited long goes first | The same. The start of a reception is its end less its airtime, and is not known after a damaged frame; then the wait is drawn again, as there |
+| A packet whose transmit fails is sent once more | The same. As in ZephCore, a transmit the radio did not finish uses none of the duty cycle, although part or all of it may have been on the air. So a node whose radio keeps failing can send up to two frames per packet that its duty cycle does not count, and go over the limit. The packet log shows such a transmit as failed; the airtime counters leave it out |
+| The fixed waits before a reply are gone: message ACKs, answers to logins and requests, and CLI replies are queued at once (were 200, 300, 600 and 1000 ms). The second of two ACKs (`multi.acks`) still follows 300 ms after the first | The same. A CLI reply leaves after the ACK of its command. If that ACK was flooded, the reply is flooded too, even when a path to the admin was learnt in between, because a direct packet would overtake the ACK; ZephCore sends it direct |
+| Only the node's own admin packets pass a spent duty cycle; a repeated one waits like any forward | The same; EmberMesh did this before. See [Send queue](#send-queue) |
+| A flood that has already gone 63 hops is not repeated (upstream MeshCore 1.19.0 repeats it) | The same |
+| The app's setting for extra ACKs is read as off unless it is 0 or 1 | The same |
+| The observer takes 150 to 2500 MHz and SF5 to SF12 (was 300 to 1000 MHz and SF7 to SF12) | The same, except that a frequency above 960 MHz is refused with `ERR freq must be 150-960 MHz`, because no observer board's radio can tune to it |
+| The observer writes `"`, `\` and control bytes of the node name as JSON escapes, and cuts the escaped name at 63 bytes | The same, with the two differences in [Observer](#observer), item 1 |
 
-## Not yet ported from ZephCore 1.19.1
+## Limits of its own
 
-EmberMesh follows ZephCore 1.19.1 (its conformance oracle) except for these, which are planned.
+- **Contacts.** A companion holds 350 contacts, 450 on the nRF54L15. ZephCore 1.19.2 lowered its
+  default from 350 to 250; EmberMesh did not, so that a longer list survives the move.
+- **Offline messages.** The companion keeps 256 messages for an app that is away, of any length.
+  ZephCore 1.19.2 counts bytes instead, so with short messages it keeps more of them.
+- **Neighbour ages.** Both show the time since a neighbour was heard. ZephCore 1.19.2 counts it on
+  the uptime, EmberMesh on the clock, and moves the entries along when the clock is set.
+- **Room server posts.** ZephCore's timer between two posts fires one millisecond after it is due,
+  EmberMesh's when it is due. With several clients a post can go to another client first.
 
-| ZephCore 1.19.1 | EmberMesh |
+## Not yet ported from ZephCore
+
+EmberMesh follows ZephCore 1.19.2 (its conformance oracle) except for these.
+
+| ZephCore | EmberMesh |
 |---|---|
+| Low-battery mode of the repeater, room server and sensor (1.19.2: `get/set lowbatt`, `set lowbatt.mv`, `get/set eco`; `lowbatt`, `lb_eco`, `lb_sleep`, `lb_resume` and `eco` in `prefs.json`) | Not available yet. The keys are not read or written, so a node moved from ZephCore starts with the mode off |
+| `start gdfu.proxy` (1.19.2) | Not available |
+| No AGC reset (1.19.2 answers `Removed - AGC reset not needed`) | The AGC reset stays until a bench test shows that it is not needed, with the reply of 1.19.1 |
 | `get cad.stats` prints two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | The 1.18.2 fields only (the second readings are made, but not counted). CAD is always 4 symbols, ZephCore's default (its `lbt.cadsym` exists only in LBT-logging trial builds) |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |
 | Forwarder role (two radios) | Not available |

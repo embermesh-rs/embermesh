@@ -10,7 +10,7 @@
 //!   `getAirtimeBudgetFactor`, `getDutyCycleWindowMs`). Upstream `recvRaw` is called once per
 //!   `loop()`, so the scripted radio hands out at most one frame per poll in this policy.
 //! * `@zephcore` cases run with [`Node`] in ZephCore policy: no RX delay, LBT requeue (+ 60 s
-//!   starvation), percentage duty cycle with admin exemption, computed airtime accounting,
+//!   starvation), percentage duty cycle with an exemption for the node's own admin packets, computed airtime accounting,
 //!   deadline maintenance, an LBT slot draw for every busy retry (`getCADFailRetryDelay`), and
 //!   embermesh's `ContentionTracker` behind `on_flood_heard` (`recordDupeIfTracked`),
 //!   `on_forward_queued` (`trackRetransmit`), the flood and direct forward delays when
@@ -21,14 +21,14 @@
 //! counterpart (the Rust mesh returns a `Wake` instead): they are dropped from the expected log.
 //! `maintenance` events are compared on their own (`maintenance` field).
 //!
-//! A mismatch fails unless `(case id, field)` is in [`ALLOW`] with an accepted reason;
-//! stale entries fail too. Run:
+//! A mismatch fails unless [`ALLOW`] names it with an accepted reason: the exact events the oracle
+//! has more, and the exact counters. An entry that no longer holds fails too. Run:
 //! `cargo test -p em-conformance --test p2_scenario -- --nocapture`
 //! One scenario with a full event diff: `SCENARIO=scenario/25-tx-timeout@upstream cargo test
 //! -p em-conformance --test p2_scenario one_scenario -- --nocapture`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -54,21 +54,137 @@ use serde_json::{Value, json};
 // Allow-list
 // ---------------------------------------------------------------------------------------------
 
-struct Allow {
-    name: &'static str,
-    reason: &'static str,
-    /// `(case id, field)`; field is `out`, `maintenance` or `final.<key>`.
-    entries: &'static [(&'static str, &'static str)],
+/// An event of the oracle's log that EmberMesh does not have.
+enum Extra {
+    /// A repeated packet: its `tx` at `t` and its `log_tx` at `done`.
+    Relay {
+        t: u32,
+        bytes: &'static str,
+        done: u32,
+        len: u32,
+    },
+    /// An ACK reported to the app.
+    Ack { t: u32, crc: u32 },
 }
 
-/// The traces in which ZephCore's admin exemption lets other packets out on a spent duty budget.
-/// Production exempts only the node's own admin packet (`AdminExempt::Local`), so these run with
-/// ZephCore's rule. `the_production_admin_exemption_sends_only_the_admin_packet` runs the same trace
-/// with the production rule. Every other trace runs with the production rule.
-const ADMIN_GATE_TRACES: &[&str] = &["scenario/21-duty-cycle-admin@zephcore"];
+impl Extra {
+    fn events(&self) -> Vec<Value> {
+        match *self {
+            Self::Relay {
+                t,
+                bytes,
+                done,
+                len,
+            } => vec![
+                json!({"t": t, "ev": "tx", "bytes": bytes}),
+                json!({"t": done, "ev": "log_tx", "len": len}),
+            ],
+            Self::Ack { t, crc } => vec![json!({"t": t, "ev": "ack", "crc": crc})],
+        }
+    }
+}
 
-/// Named, deliberate divergences (accepted differences only).
-const ALLOW: &[Allow] = &[];
+/// One case with a deliberate divergence. The rest of its log and counters must agree.
+struct Allow {
+    id: &'static str,
+    reason: &'static str,
+    /// Taken out of the oracle's log before the comparison; each must be there.
+    extra: &'static [Extra],
+    /// `(counter, oracle's value, ours)`, both exact.
+    finals: &'static [(&'static str, u32, u32)],
+}
+
+const MULTIPART_ACK: &str = "a multipart ACK and the plain ACK with the same checksum are one \
+                             packet, as in ZephCore 1.19.2: the second is a duplicate. MeshCore \
+                             forwards and reports both. docs/differences.md, Taken from ZephCore \
+                             1.19.2";
+const FLOOD_63_HOPS: &str = "a flood that took 63 hops is not relayed, as in ZephCore 1.19.2: \
+                             MeshCore appends its hash and the 6-bit hop count wraps to 0. \
+                             docs/differences.md, Taken from ZephCore 1.19.2";
+
+/// The deliberate divergences (accepted differences only).
+const ALLOW: &[Allow] = &[
+    Allow {
+        id: "scenario/41-multipart-ack-then-ack@upstream",
+        reason: MULTIPART_ACK,
+        extra: &[Extra::Relay {
+            t: 1400,
+            bytes: "0e012e04030201",
+            done: 1427,
+            len: 7,
+        }],
+        finals: &[
+            ("direct_dups", 0, 1),
+            ("sent_direct", 2, 1),
+            ("total_air_ms", 54, 27),
+        ],
+    },
+    Allow {
+        id: "scenario/42-ack-then-multipart-ack@upstream",
+        reason: MULTIPART_ACK,
+        extra: &[Extra::Relay {
+            t: 2000,
+            bytes: "0e012e04030201",
+            done: 2027,
+            len: 7,
+        }],
+        finals: &[
+            ("direct_dups", 0, 1),
+            ("sent_direct", 2, 1),
+            ("total_air_ms", 54, 27),
+        ],
+    },
+    Allow {
+        id: "scenario/43-multipart-ack-then-ack-extra@upstream",
+        reason: MULTIPART_ACK,
+        extra: &[
+            Extra::Relay {
+                t: 1400,
+                bytes: "2a012e1304030201",
+                done: 1428,
+                len: 8,
+            },
+            Extra::Relay {
+                t: 1729,
+                bytes: "0e012e04030201",
+                done: 1756,
+                len: 7,
+            },
+        ],
+        finals: &[
+            ("direct_dups", 0, 1),
+            ("sent_direct", 4, 2),
+            ("total_air_ms", 110, 55),
+        ],
+    },
+    Allow {
+        id: "scenario/44-multipart-ack-to-dut@upstream",
+        reason: MULTIPART_ACK,
+        extra: &[Extra::Ack {
+            t: 1400,
+            crc: 0x0102_0304,
+        }],
+        finals: &[("direct_dups", 0, 1)],
+    },
+    Allow {
+        id: "scenario/47-flood-63-hops@upstream",
+        reason: FLOOD_63_HOPS,
+        extra: &[Extra::Relay {
+            t: 1468,
+            bytes: "11400e510b74c645553835be463aadaffbeb851de34e535248368e28e170eda8966905f15365\
+                 1b3f53b6c8ee289aab18c8968738cd8093228aee51155c69d7e6577f9202c06ac430043e08d5\
+                 0fabd335fb54e569e385748a6b4a8ae8ec811cf94b5ab0cef003815065657241",
+            done: 1596,
+            len: 108,
+        }],
+        finals: &[
+            ("rng_consumed", 4, 0),
+            ("sent_flood", 1, 0),
+            ("total_air_ms", 128, 0),
+            ("tx_budget_ms", 1799872, 1800000),
+        ],
+    },
+];
 
 // ---------------------------------------------------------------------------------------------
 // Shared scripted environment
@@ -175,6 +291,8 @@ struct ScriptRadio {
     /// Moved by the `rx_end` events only.
     rx_end_seq: u32,
     rx_end_at: u32,
+    /// 0 when the event has no `start`.
+    rx_start_at: u32,
 }
 
 impl ScriptRadio {
@@ -265,6 +383,9 @@ impl Radio for ScriptRadio {
     fn last_rx_end_ms(&self) -> u32 {
         self.rx_end_at
     }
+    fn last_rx_start_ms(&self) -> u32 {
+        self.rx_start_at
+    }
     fn take_send_outcome(&mut self) -> Option<TxOutcome> {
         if let Some((outcome, at)) = self.refused_pending
             && self.now.0.get() >= at
@@ -328,8 +449,6 @@ struct Policy {
     up_airtime_budget_factor: f32,
     duty_window_ms: u32,
     zc_lbt_ceiling_ms: u32,
-    /// Run the production policy with ZephCore's admin exemption ([`ADMIN_GATE_TRACES`]).
-    zc_admin_gate: bool,
 }
 
 impl Policy {
@@ -357,15 +476,21 @@ impl Node {
         emit(&self.log, &self.now, ev, fields);
     }
 
-    /// `Mesh::getCADFailRetryDelay`, written out here rather than taken from `embermesh`.
+    /// `Mesh::getLbtWindowMs`, written out here rather than taken from `embermesh`, as the draw is.
+    fn window_ms(&self, lbt_slot_ms: u32) -> u32 {
+        let slot = if lbt_slot_ms == 0 { 10 } else { lbt_slot_ms };
+        let slots = if self.contention.is_warmed_up() {
+            ((2.0 * self.contention.contention_estimate()) as u32 + 2).clamp(16, 64)
+        } else {
+            16
+        };
+        slot * slots
+    }
+
+    /// `Mesh::getCADFailRetryDelay`.
     fn slot_draw(&self, rng: &mut dyn Rng, lbt_slot_ms: u32) -> u32 {
         let slot = if lbt_slot_ms == 0 { 10 } else { lbt_slot_ms };
-        let win = if self.contention.is_warmed_up() {
-            ((2.0 * self.contention.contention_estimate()) as u32 + 2).clamp(10, 64)
-        } else {
-            10
-        };
-        slot * (1 + rng.next_int(0, u32::MAX) % win)
+        slot * (1 + rng.next_int(0, u32::MAX) % (self.window_ms(slot) / slot))
     }
 
     /// `Mesh::computeForwardDelay`.
@@ -393,6 +518,13 @@ impl MeshHandler for Node {
             rng.next_int(1, 4) * 120
         }
     }
+    fn lbt_window_ms(&self, lbt_slot_ms: u32) -> u32 {
+        if self.zc {
+            self.window_ms(lbt_slot_ms)
+        } else {
+            0
+        }
+    }
     fn rx_stuck_duration_ms(&self, mtu_airtime_ms: u32) -> Option<u32> {
         // Dispatcher::getRxStuckDuration
         self.zc.then(|| (3 * mtu_airtime_ms).max(10_000))
@@ -404,7 +536,7 @@ impl MeshHandler for Node {
         if self.zc {
             DutyCycle::Percent {
                 pct: self.pol.zc_duty_pct,
-                admin_exempt: AdminExempt::AnyDue,
+                admin_exempt: AdminExempt::Local,
             }
         } else {
             DutyCycle::AirtimeBudgetFactor(self.pol.up_airtime_budget_factor)
@@ -680,6 +812,9 @@ impl MeshHandler for TracePolicy {
     fn cad_fail_retry_delay_ms(&self, rng: &mut dyn Rng, lbt_slot_ms: u32) -> u32 {
         self.0.cad_fail_retry_delay_ms(rng, lbt_slot_ms)
     }
+    fn lbt_window_ms(&self, lbt_slot_ms: u32) -> u32 {
+        self.0.lbt_window_ms(lbt_slot_ms)
+    }
     fn cad_fail_max_duration_ms(&self) -> u32 {
         self.0.cad_fail_max_duration_ms()
     }
@@ -693,13 +828,7 @@ impl MeshHandler for TracePolicy {
         self.0.interference_threshold()
     }
     fn duty_cycle(&self) -> DutyCycle {
-        match self.0.duty_cycle() {
-            DutyCycle::Percent { pct, .. } if self.pol().zc_admin_gate => DutyCycle::Percent {
-                pct,
-                admin_exempt: AdminExempt::AnyDue,
-            },
-            production => production,
-        }
+        self.0.duty_cycle()
     }
     fn duty_cycle_window_ms(&self) -> u32 {
         match self.pol().duty_window_ms {
@@ -1028,14 +1157,8 @@ fn replay(case: &Value) -> Outcome {
     replay_with(case, None, default_mode(case))
 }
 
-fn replay_with(case: &Value, drain_all: Option<bool>, mode: Mode) -> Outcome {
-    let id = case["id"].as_str().unwrap();
-    replay_gate(case, drain_all, mode, ADMIN_GATE_TRACES.contains(&id))
-}
-
 /// `drain_all`: override the upstream one-frame-per-poll radio (None = README model).
-/// `admin_gate`: ZephCore's admin exemption in place of the production one.
-fn replay_gate(case: &Value, drain_all: Option<bool>, mode: Mode, admin_gate: bool) -> Outcome {
+fn replay_with(case: &Value, drain_all: Option<bool>, mode: Mode) -> Outcome {
     let i = &case["input"];
     let zc = case["oracle"] == "zephcore";
     let p = &i["policy"];
@@ -1048,7 +1171,6 @@ fn replay_gate(case: &Value, drain_all: Option<bool>, mode: Mode, admin_gate: bo
         up_airtime_budget_factor: p["up_airtime_budget_factor"].as_f64().unwrap() as f32,
         duty_window_ms: p["duty_window_ms"].as_u64().unwrap() as u32,
         zc_lbt_ceiling_ms: p["zc_lbt_ceiling_ms"].as_u64().unwrap_or(0) as u32,
-        zc_admin_gate: admin_gate,
     };
     let t_start = i["t_start"].as_u64().unwrap() as u32;
     let now = Now(Rc::new(Cell::new(t_start)));
@@ -1085,6 +1207,7 @@ fn replay_gate(case: &Value, drain_all: Option<bool>, mode: Mode, admin_gate: bo
         lbt_slot: i["radio"]["lbt_slot_ms"].as_u64().unwrap_or(0) as u32,
         rx_end_seq: 0,
         rx_end_at: 0,
+        rx_start_at: 0,
     };
     let mut node = Node {
         // In production mode the policy is ZcPolicy's; the inner Node keeps upstream hooks.
@@ -1171,6 +1294,7 @@ fn drive<'r, H: Driven>(
                     let r = mesh.radio();
                     r.rx_end_seq = r.rx_end_seq.wrapping_add(1);
                     r.rx_end_at = e["at"].as_u64().unwrap() as u32;
+                    r.rx_start_at = e["start"].as_u64().unwrap_or(0) as u32;
                 }
                 "fail_tx" => mesh.radio().fail_next = e["count"].as_u64().unwrap() as u32,
                 "send" => {
@@ -1264,15 +1388,6 @@ fn hx(v: &Value) -> Vec<u8> {
         .collect()
 }
 
-fn allowed(id: &str, field: &str) -> Option<&'static str> {
-    ALLOW.iter().find_map(|a| {
-        a.entries
-            .iter()
-            .any(|(i, f)| *i == id && *f == field)
-            .then_some(a.name)
-    })
-}
-
 fn short(v: &Value) -> String {
     let s = v.to_string();
     if s.len() > 300 {
@@ -1310,8 +1425,8 @@ struct CaseResult {
     id: String,
     /// `(field, detail)` mismatches not allow-listed.
     fails: Vec<(String, String)>,
-    /// `(field, allow name)` mismatches covered by the allow-list.
-    allowed: Vec<(String, &'static str)>,
+    /// Its divergence is the one in the allow-list.
+    allowed: bool,
 }
 
 fn check_case(case: &Value) -> CaseResult {
@@ -1322,7 +1437,7 @@ fn check_case_mode(case: &Value, mode: Mode) -> CaseResult {
     let id = case["id"].as_str().unwrap().to_string();
     let got = replay_with(case, None, mode);
     let exp_all = case["expect"]["out"].as_array().unwrap();
-    let exp_out: Vec<Value> = exp_all
+    let mut exp_out: Vec<Value> = exp_all
         .iter()
         .filter(|e| e["ev"] != "wake_req" && e["ev"] != "maintenance")
         .cloned()
@@ -1332,15 +1447,19 @@ fn check_case_mode(case: &Value, mode: Mode) -> CaseResult {
         .filter(|e| e["ev"] == "maintenance")
         .cloned()
         .collect();
+    let allow = ALLOW.iter().find(|a| a.id == id);
     let mut r = CaseResult {
-        id: id.clone(),
+        id,
         fails: vec![],
-        allowed: vec![],
+        allowed: allow.is_some(),
     };
-    let mut note = |field: &str, detail: String| match allowed(&id, field) {
-        Some(a) => r.allowed.push((field.to_string(), a)),
-        None => r.fails.push((field.to_string(), detail)),
-    };
+    let mut note = |field: &str, detail: String| r.fails.push((field.to_string(), detail));
+    for e in allow.iter().flat_map(|a| a.extra).flat_map(Extra::events) {
+        match exp_out.iter().position(|x| *x == e) {
+            Some(at) => drop(exp_out.remove(at)),
+            None => note("out", format!("not in the oracle's log: {e}")),
+        }
+    }
     if let Some(d) = diff_events(&exp_out, &got.out) {
         note("out", d);
     }
@@ -1350,30 +1469,29 @@ fn check_case_mode(case: &Value, mode: Mode) -> CaseResult {
     let ef = case["expect"]["final"].as_object().unwrap();
     for (k, v) in ef {
         let a = got.finals.get(k).cloned().unwrap_or(Value::Null);
-        if &a != v {
-            note(&format!("final.{k}"), format!("expected {v}, actual {a}"));
+        let pinned = allow.and_then(|x| x.finals.iter().find(|f| f.0 == k));
+        let (oracle, ours) = match pinned {
+            Some(&(_, oracle, ours)) => (json!(oracle), json!(ours)),
+            None => (v.clone(), v.clone()),
+        };
+        if (v, &a) != (&oracle, &ours) {
+            note(
+                &format!("final.{k}"),
+                format!("expected {ours} (oracle {oracle}), actual {a} (oracle {v})"),
+            );
         }
     }
     r
 }
 
-static HITS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
-
 fn run_all() -> Vec<CaseResult> {
     let doc = load("scenario.json");
-    let res: Vec<CaseResult> = doc["cases"]
+    doc["cases"]
         .as_array()
         .unwrap()
         .iter()
         .map(check_case)
-        .collect();
-    let mut hits = HITS.lock().unwrap();
-    for r in &res {
-        for (f, _) in &r.allowed {
-            hits.push((r.id.clone(), f.clone()));
-        }
-    }
-    res
+        .collect()
 }
 
 #[test]
@@ -1385,24 +1503,17 @@ fn scenario_differential() {
         let status = if !r.fails.is_empty() {
             n_fail += 1;
             "FAIL"
-        } else if !r.allowed.is_empty() {
+        } else if r.allowed {
             "allow-listed"
         } else {
             "pass"
         };
         let fields: Vec<&str> = r.fails.iter().map(|(f, _)| f.as_str()).collect();
-        let allow: Vec<String> = r.allowed.iter().map(|(f, a)| format!("{f}:{a}")).collect();
-        table += &format!(
-            "  {:<45} {:<12} {} {}\n",
-            r.id,
-            status,
-            fields.join(","),
-            allow.join(",")
-        );
+        table += &format!("  {:<45} {:<12} {}\n", r.id, status, fields.join(","));
     }
     println!("== scenario: {} cases, {n_fail} FAILED\n{table}", res.len());
     for a in ALLOW {
-        println!("   allow [{}]: {}", a.name, a.reason);
+        println!("   allow [{}]: {}", a.id, a.reason);
     }
     for r in &res {
         for (f, d) in &r.fails {
@@ -1443,19 +1554,19 @@ fn one_scenario() {
     );
 }
 
+/// Every allow-listed case and counter exists: the differential itself pins their values.
 #[test]
 fn allow_list_has_no_stale_entries() {
-    let _ = run_all();
-    let hits: HashSet<(String, String)> = HITS.lock().unwrap().iter().cloned().collect();
-    let mut stale = vec![];
+    let doc = load("scenario.json");
     for a in ALLOW {
-        for (id, f) in a.entries {
-            if !hits.contains(&(id.to_string(), f.to_string())) {
-                stale.push(format!("[{}] {id} {f}", a.name));
-            }
+        let mut cases = doc["cases"].as_array().unwrap().iter();
+        let case = cases.find(|c| c["id"] == a.id);
+        let finals = &case.unwrap_or_else(|| panic!("no case {}", a.id))["expect"]["final"];
+        for (k, oracle, ours) in a.finals {
+            assert!(!finals[k].is_null(), "{} {k}", a.id);
+            assert_ne!(oracle, ours, "{} {k}", a.id);
         }
     }
-    assert!(stale.is_empty(), "stale entries:\n{}", stale.join("\n"));
 }
 
 /// Informational (never fails): which upstream-policy scenarios change if the radio hands the
@@ -1505,50 +1616,6 @@ fn zephcore_reference_handler() {
     );
 }
 
-/// The trace that needs ZephCore's admin exemption, with the production one. The budget is spent
-/// on raw packets and more of them wait when the node's own REQ is queued at 2500 ms. ZephCore then
-/// sends every raw packet and the REQ last; production sends the REQ at once and nothing else
-/// before the budget is back.
-#[test]
-fn the_production_admin_exemption_sends_only_the_admin_packet() {
-    let doc = load("scenario.json");
-    let [id] = ADMIN_GATE_TRACES else {
-        panic!("one trace expected");
-    };
-    let case = doc["cases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"] == *id)
-        .expect("the trace");
-    // `(time, is the REQ)` of every transmission from the REQ on.
-    let sent = |admin_gate: bool| -> Vec<(u64, bool)> {
-        replay_gate(case, None, Mode::ZcProduction, admin_gate)
-            .out
-            .iter()
-            .filter(|e| e["ev"] == "tx" && e["t"].as_u64().unwrap() >= 2500)
-            .map(|e| {
-                let header = &e["bytes"].as_str().unwrap()[..2];
-                (e["t"].as_u64().unwrap(), header == "01")
-            })
-            .collect()
-    };
-    let zephcore = sent(true);
-    assert_eq!(zephcore[0], (2500, false));
-    assert_eq!(zephcore.iter().position(|s| s.1), Some(10));
-
-    let production = sent(false);
-    assert_eq!(production[0], (2500, true));
-    assert_eq!(production.iter().filter(|s| s.1).count(), 1);
-    // The raw packets wait for budget: each takes 154 ms of airtime at 10 %. ZephCore sends
-    // them back to back.
-    assert!(production.len() > 2, "the others follow");
-    for w in production[1..].windows(2) {
-        assert!(w[1].0 - w[0].0 >= 1500, "{production:?}");
-    }
-    assert!(zephcore[1].0 - zephcore[0].0 < 200);
-}
-
 // ---------------------------------------------------------------------------------------------
 // Refusals reported in a later poll
 // ---------------------------------------------------------------------------------------------
@@ -1557,6 +1624,11 @@ fn the_production_admin_exemption_sends_only_the_admin_packet() {
 /// `delay` polls after its start. The LBT slot is 20 ms and the RNG gives zeros, so every retry
 /// draw is one slot. This has no oracle: C++ reports a refusal at once.
 fn late(delay: u32, t_end: u32, events: Value) -> Outcome {
+    late_with(delay, t_end, "", events)
+}
+
+/// As [`late`], with the RNG bytes `rng`.
+fn late_with(delay: u32, t_end: u32, rng: &str, events: Value) -> Outcome {
     let doc = load("scenario.json");
     let mut case = doc["cases"]
         .as_array()
@@ -1568,7 +1640,7 @@ fn late(delay: u32, t_end: u32, events: Value) -> Outcome {
     let i = &mut case["input"];
     i["t_start"] = json!(1000);
     i["t_end"] = json!(t_end);
-    i["rng"] = json!("");
+    i["rng"] = json!(rng);
     i["events"] = events;
     i["policy"]["zc_duty_pct"] = json!(100);
     i["policy"]["duty_window_ms"] = json!(3_600_000);
@@ -1646,6 +1718,32 @@ fn a_reception_that_ends_before_a_late_refusal_sets_the_retry() {
                 "{kind} {delay}"
             );
             assert_eq!((s[2].1, s[2].2), ("tx", "bb"), "{kind} {delay}");
+        }
+    }
+}
+
+/// The same with a reception whose start is known: the retry takes what was left of the backoff,
+/// one slot here, not a fresh draw, which would be 8 slots with these RNG bytes.
+#[test]
+fn a_late_refusal_resumes_the_backoff_the_reception_stopped() {
+    for (kind, ev) in [("refuse_tx", "tx_refused"), ("gate_tx", "tx_gated")] {
+        for delay in [0, 1, 5, 12] {
+            let o = late_with(
+                delay,
+                1500,
+                &"07000000".repeat(8),
+                json!([
+                    {"t": 1000, "ev": "rx_end", "at": 1000, "start": 900},
+                    {"t": 1010, "ev": kind, "count": 1},
+                    raw(1010, "aa"),
+                    {"t": 1013, "ev": "rx_end", "at": 1013, "start": 1001},
+                ]),
+            );
+            assert_eq!(
+                starts(&o),
+                [(1010, ev, "aa"), (1033, "tx", "aa")],
+                "{kind} {delay}"
+            );
         }
     }
 }
