@@ -68,6 +68,20 @@ pa-fan = []
 # images) stays out. The `gps.fence` and `gps.guard` keys of `prefs.json` are read, kept and
 # written either way. The unit tests always build it.
 gps-guard = []
+# Eco by hand (`get eco`, `set eco`) and the low-battery commands (`get lowbatt`, `set lowbatt`,
+# `set lowbatt.mv`) of the server roles (ZephCore 1.19.2). Alone it is for a board that cannot read
+# its battery: no reading is ever taken, and `set lowbatt on` is refused. Without it the lines are
+# unknown settings, as in a companion. The keys of `prefs.json` are read, kept and written either
+# way. Every repeater, room server and sensor image has it, by itself or through `low-battery`; no
+# companion, KISS modem or observer image has.
+eco = []
+# The low-battery mode of the server roles, on a board that reads its battery: eco and the
+# hibernation by the reading. The unit tests build it unless they are run with `eco` alone.
+low-battery = ["eco"]
+# `start gdfu.proxy` looks for the GDFU Companion Bootloader. Only the nRF52840 can have it (fw-nrf's
+# `nrf52840`); without the feature the command answers that there is none. The unit tests always
+# build it.
+gdfu-proxy = []
 # Two scans of a save that a backend can answer in one mount of its volume instead of one per 64
 # bytes or per contact chunk (`Storage::file_equals`, `Storage::contacts_chunk_count`). The answers
 # are the same without it; only the T-Deck image, whose screen stands still meanwhile, takes the

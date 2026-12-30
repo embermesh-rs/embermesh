@@ -63,6 +63,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang
       - name: clippy (lib and bins)
         run: cargo clippy --locked --lib --bins -- -D warnings
+      # The companion and KISS images are built without the low-battery mode of the server roles.
+      - name: clippy (lib and bins, without low-battery)
+        run: >
+          cargo clippy --locked --lib --bins --no-default-features
+          --features nrf52840,stack-logs,qspi -- -D warnings
       - name: clippy (lib and bins, p256-selftest)
         run: cargo clippy --locked --lib --bins --features p256-selftest -- -D warnings
       # The `*_repeater_bridge_rs232` bins need `rs232-bridge` (required-features).
@@ -105,6 +110,11 @@ jobs:
         run: >
           cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
           --no-default-features --features nrf54l15,ext-probe -- -D warnings
+      # The repeater, room-server and sensor images.
+      - name: clippy (nRF54L15, low-battery)
+        run: >
+          cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
+          --no-default-features --features nrf54l15,low-battery -- -D warnings
       - name: clippy (nRF54L15, LR2021 carrier)
         run: >
           cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf
@@ -179,6 +189,17 @@ jobs:
       # The XIAO ESP32-S3 and RAK3112 repeater, room-server and sensor images build with light sleep (and the OTA hotspot).
       - name: clippy (bins with light-sleep, for the repeater, room-server and sensor images)
         run: cargo clippy --locked --release --bins --features ota-ap,light-sleep -- -D warnings
+      # The default features have the low-battery mode (`low-battery`). These boards cannot read a
+      # battery, so their server images are built with `eco` instead, and the companion, KISS and
+      # observer images of all boards with neither.
+      - name: clippy (bins with eco, for the server images of the boards without a battery reading)
+        run: >
+          cargo clippy --locked --release --bins --no-default-features
+          --features esp32s3,stack-logs,ota-ap,light-sleep,eco -- -D warnings
+      - name: clippy (bins without the low-battery mode, for the companion images)
+        run: >
+          cargo clippy --locked --release --bins --no-default-features
+          --features esp32s3,stack-logs,ota-ap,companion-wifi -- -D warnings
       # Bench only, never shipped or signed (`cargo xtask build xiao-esp32s3 repeater --ext-probe`).
       - name: clippy (bins with ext-probe, the repeater with the test extension)
         run: cargo clippy --locked --release --bins --features ota-ap,light-sleep,ext-probe -- -D warnings
@@ -198,6 +219,11 @@ jobs:
       # image's feature set.
       - name: clippy (Station G2, repeater, room-server and sensor images)
         run: cargo clippy --locked --release --bins --features external-pa,ota-ap,light-sleep -- -D warnings
+      # As xtask builds them: the board cannot read a battery, so `eco` without `low-battery`.
+      - name: clippy (Station G2, server images with eco)
+        run: >
+          cargo clippy --locked --release --bins --no-default-features
+          --features esp32s3,stack-logs,external-pa,ota-ap,light-sleep,eco -- -D warnings
       - name: clippy (Station G2, companion image)
         run: cargo clippy --locked --release --bins --features external-pa,ota-ap,companion-wifi -- -D warnings
       - name: clippy (Station G2, observer and uplink images)
@@ -210,6 +236,10 @@ jobs:
         run: cargo clippy --locked --release --bins --features axp2101,ota-ap,light-sleep -- -D warnings
       - name: clippy (T-Beam Supreme, companion image)
         run: cargo clippy --locked --release --bins --features axp2101,ota-ap -- -D warnings
+      - name: clippy (T-Beam Supreme, companion image without the low-battery mode)
+        run: >
+          cargo clippy --locked --release --bins --no-default-features
+          --features esp32s3,stack-logs,axp2101,ota-ap -- -D warnings
       - name: clippy (T-Beam Supreme, observer image)
         run: cargo clippy --locked --release --bins --features axp2101,wifi -- -D warnings
       # The T-Deck companion bin needs `tdeck-ui` (required-features): the display, keyboard and

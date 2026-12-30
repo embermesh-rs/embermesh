@@ -70,6 +70,7 @@ pub mod fan;
 // The handheld's on-demand WiFi (the T-Deck).
 #[cfg(feature = "handheld-ota")]
 pub mod handheld;
+#[cfg(feature = "low-battery")]
 pub mod hibernate;
 #[cfg(feature = "net")]
 pub mod net;
@@ -159,6 +160,7 @@ use embassy_time::{Duration, Instant, Timer};
 use embermesh::cli::{CliCaps, DfuSupport, PowerSaving, Role as CliRole};
 use embermesh::clock::WallClock;
 use embermesh::effects::RebootKind;
+#[cfg(feature = "low-battery")]
 use embermesh::ext::low_batt::was_hibernating;
 use embermesh::extension::crash::Start;
 use embermesh::link::CompanionLink;
@@ -1220,8 +1222,9 @@ impl MeshHooks for Hooks {
         match h {
             Halt::Reboot(RebootKind::Normal | RebootKind::BleOta) => boot::reboot(),
             // A restart too: the boot check puts the chip to sleep. The retained mark also holds
-            // when the one in the flash could not be written.
+            // when the one in the flash could not be written. Only a server role asks for it.
             Halt::Hibernate => {
+                #[cfg(feature = "low-battery")]
                 retained::set_hibernating();
                 boot::reboot()
             }
@@ -1376,7 +1379,7 @@ where
         lora,
         leds,
         wake,
-        mut parked,
+        parked,
         uart0_pins,
         off_pin,
         battery,
@@ -1586,7 +1589,12 @@ where
         }
     };
     // While a node hibernates, the retained block keeps the reason instead of the file.
+    #[cfg(feature = "low-battery")]
     let was_hibernating = was_hibernating(shutdown, retained::take_hibernating());
+    // A build without the mode clears the mark too: it must not wait for a later image that has it.
+    #[cfg(not(feature = "low-battery"))]
+    retained::take_hibernating();
+    #[cfg(feature = "low-battery")]
     let shutdown = if was_hibernating {
         embermesh::datastore::SHUTDOWN_LOW_VOLTAGE
     } else {
@@ -1711,14 +1719,18 @@ where
 
     // The battery divider's reading, on a board whose spec has one (`B::SPEC` is a constant, so
     // the other boards' images do not carry it); the KISS modem has no use for it.
-    let mut battery = match (const { B::SPEC.battery }, battery) {
+    let battery = match (const { B::SPEC.battery }, battery) {
         (Some(bs), Some(hw)) if Ro::KIND != RoleKind::KissModem => {
             chip::battery::Reader::new(bs, hw)
         }
         _ => None,
     };
     // The low-battery mode of a server role: with a low battery the node sleeps here and restarts.
-    // Before the WiFi and the radio, which draw the most.
+    // Before the WiFi and the radio, which draw the most. The feature keeps the code out of the images
+    // of the other roles and of the boards without a battery reading.
+    #[cfg(feature = "low-battery")]
+    let (mut battery, mut parked) = (battery, parked);
+    #[cfg(feature = "low-battery")]
     if matches!(
         Ro::KIND,
         RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor
@@ -1730,16 +1742,12 @@ where
             button: boot::woken_by_button(),
             was_hibernating,
         };
-        hibernate::boot_check(
-            spec,
-            prefs,
-            facts,
-            cfg.cli_caps.battery_cells(),
-            battery.as_mut(),
-            &mut parked,
-            off_pin,
-        )
-        .await;
+        let cells = cfg.cli_caps.battery_cells();
+        if hibernate::must_sleep(spec, prefs, facts, cells, battery.as_mut()) {
+            // Let the log line out before the USB goes away.
+            Timer::after_millis(100).await;
+            hibernate::sleep(spec, &mut parked, off_pin);
+        }
         feed(&mut dog);
     }
 

@@ -4,9 +4,12 @@
 //! Eco lies over the settings and never changes them: the GPS and the LEDs go off, and a repeater
 //! stops repeating ([`LowBattery::eco_active`]). The radio still listens, so a remote admin can
 //! log in.
+//!
+//! In a build without the feature `low-battery` (a board that cannot read its battery) only eco by
+//! hand is left, and without `eco` nothing.
 
 use crate::board::Board;
-use crate::ext::low_batt::{LowBatt, per_cell};
+use crate::ext::low_batt::{ECO, LOW_BATTERY, LowBatt, per_cell};
 use crate::prefs::NodePrefs;
 
 /// What the role has to do after [`LowBattery::step`].
@@ -40,7 +43,27 @@ impl LowBattery {
     ///
     /// External power that the board cannot tell counts as none: the node is then judged by its
     /// battery, which a charger lifts.
+    #[inline(never)]
     pub(crate) fn step(
+        &mut self,
+        now_ms: u32,
+        cells: u8,
+        prefs: &mut NodePrefs,
+        board: &mut dyn Board,
+    ) -> LowBattStep {
+        let out = if LOW_BATTERY {
+            self.check(now_ms, cells, prefs, board)
+        } else {
+            LowBattStep::default()
+        };
+        if ECO {
+            self.apply(prefs, board);
+        }
+        out
+    }
+
+    /// Takes a reading when one is due, and decides by it.
+    fn check(
         &mut self,
         now_ms: u32,
         cells: u8,
@@ -67,6 +90,11 @@ impl LowBattery {
                 out.save_prefs = true;
             }
         }
+        out
+    }
+
+    /// Puts eco into force on the board, or ends it.
+    fn apply(&mut self, prefs: &NodePrefs, board: &mut dyn Board) {
         let eco = self.eco_active(prefs);
         if eco != self.eco_applied {
             self.eco_applied = eco;
@@ -82,21 +110,52 @@ impl LowBattery {
             // eco ends.
             gps.set_enabled(false);
         }
-        out
     }
 
     /// The node is in eco, by hand or because of a low battery.
     pub(crate) fn eco_active(&self, prefs: &NodePrefs) -> bool {
-        self.policy.auto_eco() || prefs.eco_on != 0
+        self.auto_eco() || (ECO && prefs.eco_on != 0)
     }
 
     /// The low battery holds the node in eco.
     pub(crate) fn auto_eco(&self) -> bool {
-        self.policy.auto_eco()
+        LOW_BATTERY && self.policy.auto_eco()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, all(feature = "eco", not(feature = "low-battery"))))]
+mod eco_tests {
+    use super::*;
+    use crate::ext::low_batt::CHECK_MS;
+    use crate::prefs::BuildDefaults;
+    use crate::testkit::FakeBoard;
+
+    /// Without a battery reading only eco by hand acts, also when the prefs come from a node that
+    /// had the mode on.
+    #[test]
+    fn only_eco_by_hand_acts_and_no_battery_is_read() {
+        let mut lb = LowBattery::new();
+        let mut prefs = NodePrefs::repeater(&BuildDefaults::default());
+        let mut board = FakeBoard {
+            battery_mv: Some(3100),
+            ..FakeBoard::default()
+        };
+        prefs.lowbatt_on = 1;
+        for (eco, leds_off) in [(0, None), (1, Some(true)), (0, Some(false))] {
+            prefs.eco_on = eco;
+            for i in 0..5 {
+                let r = lb.step(i * CHECK_MS, 1, &mut prefs, &mut board);
+                assert_eq!(r, LowBattStep::default());
+            }
+            assert_eq!(board.leds_off, leds_off);
+            assert_eq!(lb.eco_active(&prefs), eco != 0);
+            assert!(!lb.auto_eco());
+        }
+        assert_eq!(board.battery_reads, 0);
+    }
+}
+
+#[cfg(all(test, any(feature = "low-battery", not(feature = "eco"))))]
 mod tests {
     use super::*;
     use crate::ext::low_batt::CHECK_MS;

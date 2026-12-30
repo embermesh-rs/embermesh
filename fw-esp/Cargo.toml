@@ -537,7 +537,7 @@ required-features = ["esp32s3", "ota-test"]
 
 [features]
 # The chip is the only cfg; the board is picked by the binary.
-default = ["esp32s3", "stack-logs"]
+default = ["esp32s3", "stack-logs", "low-battery"]
 esp32s3 = [
     "esp-hal/esp32s3",
     "esp-rtos/esp32s3",
@@ -613,6 +613,15 @@ ota = ["net"]
 # companion, repeater and room-server images. The observer and the uplink images have none (their
 # upload page runs on their station), which saves about 19 KiB in each.
 ota-ap = ["ota"]
+# Eco by hand and the low-battery commands of the repeater, room server and sensor (and their uplink
+# and bridge images), on the boards that cannot read their battery: the XIAO ESP32-S3, the RAK3112
+# and the Station G2. There `set lowbatt on` is refused, and no battery is read.
+eco = ["embermesh/eco"]
+# The low-battery mode of the same roles on the other boards (`hibernate`: the check at boot and the
+# deep sleep). cargo xtask picks `eco` or this by the board, and neither for the companions, KISS
+# modems and observers. On by default so a plain `cargo build` of any role is complete; a repeater of
+# your own built with `default-features = false` has to name one of the two.
+low-battery = ["eco", "embermesh/low-battery"]
 # Automatic light sleep between events (the repeater, room server and sensor images of the XIAO
 # ESP32-S3, RAK3112, T-Beam 1W, Station G2 and T-Beam Supreme; the images that run the WiFi or Bluetooth radio never sleep, as esp-radio holds a wake lock for as
 # long as it runs). esp-rtos sleeps from its idle hook when no wake lock is held; `power` holds

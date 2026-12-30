@@ -822,7 +822,7 @@ p256-selftest = ["trouble-host/selftest"]
 # Fallback: hold the HFXO for the whole run (the default holds it only while VBUS is present or the GPS UART runs).
 hfxo-always-held = []
 # The chip is the only cfg; the board is picked by the binary.
-default = ["nrf52840", "stack-logs", "qspi"]
+default = ["nrf52840", "stack-logs", "qspi", "low-battery"]
 # The BLE stack crates (trouble-host, nrf-sdc, nrf-mpsl) log through `log`. Their records pull Debug
 # impls and format strings (AttReq, bt_hci::Error, u128 Display ...: several KB). Companion release
 # images drop it: the companion filters below WARN and its logs are not routed to USB (no
@@ -835,6 +835,14 @@ stack-logs = ["trouble-host/log", "nrf-mpsl/log", "nrf-sdc/log"]
 # external flash: cargo xtask builds them without it, and `Store` then has no `/ext` type at all.
 # On by default so a plain `cargo build` of any board is complete.
 qspi = []
+# The low-battery mode of the repeater, room server and sensor: the `lowbatt` and `eco` commands, and
+# the hibernation at boot. cargo xtask builds the images of these roles with it and the others (the
+# companions, KISS modems and tools) without. On by default so a plain `cargo build` of any role is
+# complete; a repeater of your own built with `default-features = false` has to name it.
+low-battery = ["eco", "embermesh/low-battery"]
+# Eco by hand and the low-battery commands of the same roles, without a battery reading: for a board
+# that cannot read its battery (none here so far; cargo xtask picks it by the board).
+eco = ["embermesh/eco"]
 # Bench only, never in a shipped image (cargo xtask sets it only for `build <board> companion
 # --dmg-test`): with damaged-frame capture on, a share of clean received frames is corrupted and
 # diverted to the damaged-frame slot, to test recovery on hardware.
@@ -916,6 +924,8 @@ nrf52840 = [
     "dep:embassy-usb",
     "em-app/usb",
     "em-app/ble-dfu",
+    # `start gdfu.proxy`: only this chip can have the GDFU Companion Bootloader.
+    "embermesh/gdfu-proxy",
 ]
 # nrf54l15 (the XIAO nRF54L15; no bootloader, SWD only; UARTE20 wired link; GRTC time driver
 # at 1 MHz, on CC[0] in the vendored embassy-nrf). Build with `--no-default-features` and

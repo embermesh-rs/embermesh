@@ -142,6 +142,10 @@ jobs:
       # with their features.
       - name: cargo test (handheld-pin, handheld-cli)
         run: cargo test --locked -p embermesh --features handheld-pin,handheld-cli
+      # The server roles of a board that cannot read its battery: eco by hand, and `set lowbatt on`
+      # refused.
+      - name: cargo test (eco without low-battery)
+        run: cargo test --locked -p embermesh --features eco
       # The storage tests (power cuts included) run once without the read cache, in Host tests, and
       # once with it, as the T-Deck image has it. `apps`: the messages that apps on the card of the
       # T-Deck propose, sent only to the recipient the owner confirmed.

@@ -551,6 +551,7 @@ impl Board for NrfBoard {
         crate::chip::soc::external_power()
     }
 
+    #[cfg(feature = "eco")]
     fn set_leds_off(&mut self, off: bool) {
         LEDS_OFF.store(off, Ordering::Relaxed);
     }

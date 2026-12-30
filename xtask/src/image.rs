@@ -363,6 +363,7 @@ fn check_esp_stack(img: &Image, elf: &[u8]) -> Result<()> {
 pub fn features(img: &Image, dev: bool, verbose: bool) -> Vec<&'static str> {
     let mut f = vec![img.chip.feature()];
     f.extend(img.features.iter().map(|f| f.name()));
+    f.extend(low_battery_feature(img));
     // Companions compile out every record; the other roles keep INFO for the console, except
     // the ESP32-S3 server, observer and KISS images, which keep WARN ([`esp_warn_logs`]).
     // The nRF54L15  images read their log over RTT and the UART, so a companion keeps the
@@ -386,6 +387,19 @@ pub fn features(img: &Image, dev: bool, verbose: bool) -> Vec<&'static str> {
         f.extend(["uart-companion", "debug-awake", "rtt", "hang-test"]);
     }
     f
+}
+
+/// The feature for the low-battery mode of a server image: the whole mode on a board that reads its
+/// battery, else eco by hand and the commands only. The other roles have none of it, and their
+/// images do not carry the code.
+fn low_battery_feature(img: &Image) -> Option<&'static str> {
+    if !img.role.is_server() {
+        None
+    } else if img.board.reads_battery() {
+        Some("low-battery")
+    } else {
+        Some("eco")
+    }
 }
 
 /// Whether a release image keeps only WARN and ERROR records (`fw-esp` feature `warn-logs`):
@@ -1325,11 +1339,11 @@ mod tests {
         );
         assert_eq!(
             feats(Board::Xiao, Role::Repeater, false, false),
-            "nrf52840,qspi,stack-logs,info-logs"
+            "nrf52840,qspi,low-battery,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::Rak3401, Role::RepeaterBridgeRs232, false, false),
-            "nrf52840,rs232-bridge,stack-logs,info-logs"
+            "nrf52840,rs232-bridge,low-battery,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::HeltecT1, Role::Companion, false, false),
@@ -1357,7 +1371,7 @@ mod tests {
         );
         assert_eq!(
             feats(Board::SeeedT1000e, Role::Repeater, false, false),
-            "nrf52840,lr1110,gps,stack-logs,info-logs"
+            "nrf52840,lr1110,gps,low-battery,stack-logs,info-logs"
         );
         // The tool images take no extra feature.
         assert_eq!(
@@ -1378,7 +1392,7 @@ mod tests {
         );
         assert_eq!(
             feats(Board::SeeedSensecapSolar, Role::Repeater, false, false),
-            "nrf52840,qspi,gps,stack-logs,info-logs"
+            "nrf52840,qspi,gps,low-battery,stack-logs,info-logs"
         );
         // KISS and the tool images: the external flash only, as on the XIAO.
         for role in [Role::Kiss, Role::Maint, Role::Wipe] {
@@ -1418,7 +1432,7 @@ mod tests {
         );
         assert_eq!(
             feats(Board::SeeedWioTrackerL1, Role::Sensor, false, false),
-            "nrf52840,qspi,gps,env-sensors,stack-logs,info-logs"
+            "nrf52840,qspi,gps,env-sensors,low-battery,stack-logs,info-logs"
         );
         // KISS has no GPS.
         assert_eq!(
@@ -1446,7 +1460,7 @@ mod tests {
         for role in [Role::RoomServer, Role::Sensor] {
             assert_eq!(
                 feats(Board::ElecrowThinkNodeM3, role, false, false),
-                "nrf52840,lr1110,gps,stack-logs,info-logs",
+                "nrf52840,lr1110,gps,low-battery,stack-logs,info-logs",
                 "{role}"
             );
         }
@@ -1479,7 +1493,7 @@ mod tests {
         assert!(!lite.contains("qspi"), "{lite}");
         assert_eq!(
             feats(Board::LilygoTechoLite, Role::Sensor, false, false),
-            "nrf52840,gps,stack-logs,info-logs"
+            "nrf52840,gps,low-battery,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::LilygoTechoLite, Role::Kiss, false, false),
@@ -1514,7 +1528,7 @@ mod tests {
         );
         assert_eq!(
             feats(Board::Rak4631, Role::Repeater, false, false),
-            "nrf52840,env-sensors,stack-logs,info-logs"
+            "nrf52840,env-sensors,low-battery,stack-logs,info-logs"
         );
         // The tool images take no extra feature.
         assert_eq!(
@@ -1547,7 +1561,7 @@ mod tests {
     fn the_lr2021_carrier_adds_its_driver_feature() {
         assert_eq!(
             feats(Board::Xiao54Lr2021, Role::Repeater, false, false),
-            "nrf54l15,lr2021,stack-logs,info-logs"
+            "nrf54l15,lr2021,low-battery,stack-logs,info-logs"
         );
         let dev = feats(Board::Xiao54Lr2021, Role::Companion, true, false);
         assert!(dev.starts_with("nrf54l15,lr2021,"), "{dev}");
@@ -1846,7 +1860,7 @@ mod tests {
         };
         assert_eq!(
             esp_features(esp, &opts).join(","),
-            "esp32s3,ota-ap,light-sleep,stack-logs,warn-logs,ext-probe"
+            "esp32s3,ota-ap,light-sleep,eco,stack-logs,warn-logs,ext-probe"
         );
         // Its larger target is its own: the stock image keeps the one of the table.
         assert_eq!(
@@ -1981,6 +1995,49 @@ mod tests {
     }
 
     #[test]
+    fn the_low_battery_mode_is_in_the_server_images_only() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for i in table::IMAGES.iter() {
+            let f = features(i, false, false);
+            let has = |name| f.contains(&name);
+            let server = matches!(
+                i.role,
+                Role::Repeater
+                    | Role::RoomServer
+                    | Role::RepeaterUplink
+                    | Role::RoomServerUplink
+                    | Role::RepeaterBridgeRs232
+                    | Role::RepeaterBridgeEspnow
+                    | Role::Sensor
+            );
+            assert_eq!(has("low-battery") || has("eco"), server, "{}", i.bin);
+            if !server {
+                continue;
+            }
+            // The board's source says whether it reads its battery: a divider, or the power chip.
+            let fw = match i.chip {
+                Chip::Esp32s3 => "fw-esp",
+                Chip::Nrf52840 | Chip::Nrf54l15 => "fw-nrf",
+            };
+            let dir = root.join(fw).join("src/boards");
+            // The board module is the longest one whose name starts the bin's.
+            let module = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| {
+                    let name = e.unwrap().file_name().into_string().unwrap();
+                    Some(name.strip_suffix(".rs")?.to_string())
+                })
+                .filter(|m| i.bin.starts_with(&format!("{m}_")))
+                .max_by_key(String::len)
+                .unwrap_or_else(|| panic!("{}: no board module", i.bin));
+            let src = std::fs::read_to_string(dir.join(format!("{module}.rs"))).unwrap();
+            let reads = src.contains("battery: Some(") || has("axp2101");
+            assert_eq!(has("low-battery"), reads, "{}", i.bin);
+            assert_eq!(has("eco"), !reads, "{}", i.bin);
+        }
+    }
+
+    #[test]
     fn esp_features_and_partition_tables() {
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Companion, false, false),
@@ -1988,39 +2045,39 @@ mod tests {
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Repeater, false, false),
-            "esp32s3,ota-ap,light-sleep,stack-logs,warn-logs"
+            "esp32s3,ota-ap,light-sleep,eco,stack-logs,warn-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::RoomServer, false, false),
-            "esp32s3,ota-ap,light-sleep,stack-logs,warn-logs"
+            "esp32s3,ota-ap,light-sleep,eco,stack-logs,warn-logs"
         );
         // The uplink images are the plain ones with `wifi` (station and TLS) in place of the
         // hotspot: they update over the station.
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::RepeaterUplink, false, false),
-            "esp32s3,wifi,stack-logs,warn-logs"
+            "esp32s3,wifi,eco,stack-logs,warn-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::RoomServerUplink, false, false),
-            "esp32s3,wifi,stack-logs,warn-logs"
+            "esp32s3,wifi,eco,stack-logs,warn-logs"
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::Sensor, false, false),
-            "esp32s3,light-sleep,stack-logs,info-logs"
+            "esp32s3,light-sleep,eco,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::Rak3112, Role::Sensor, false, false),
-            "esp32s3,light-sleep,stack-logs,info-logs"
+            "esp32s3,light-sleep,eco,stack-logs,info-logs"
         );
         // The bridge images are the repeater with a bridge feature (`espnow-bridge` implies
         // `ota-ap`), with the repeater's log set.
         assert_eq!(
             feats(Board::Rak3112, Role::RepeaterBridgeRs232, false, false),
-            "esp32s3,ota-ap,rs232-bridge,stack-logs,warn-logs"
+            "esp32s3,ota-ap,rs232-bridge,eco,stack-logs,warn-logs"
         );
         assert_eq!(
             feats(Board::XiaoEsp32s3, Role::RepeaterBridgeEspnow, false, false),
-            "esp32s3,espnow-bridge,stack-logs,warn-logs"
+            "esp32s3,espnow-bridge,eco,stack-logs,warn-logs"
         );
         // The KISS modem filters at WARN at run time; the records below are compiled out.
         assert_eq!(
@@ -2088,11 +2145,11 @@ mod tests {
         );
         assert_eq!(
             feats(Board::LilygoTbeam1w, Role::Sensor, false, false),
-            "esp32s3,pa-fan,light-sleep,stack-logs,info-logs"
+            "esp32s3,pa-fan,light-sleep,low-battery,stack-logs,info-logs"
         );
         assert_eq!(
             feats(Board::HeltecV4, Role::Repeater, false, false),
-            "esp32s3,ota-ap,stack-logs,warn-logs"
+            "esp32s3,ota-ap,low-battery,stack-logs,warn-logs"
         );
         assert_eq!(
             feats(Board::HeltecV4, Role::Observer, false, false),
@@ -2108,7 +2165,7 @@ mod tests {
         );
         assert_eq!(
             feats(Board::LilygoTbeamSupreme, Role::Sensor, false, false),
-            "esp32s3,axp2101,light-sleep,stack-logs,info-logs"
+            "esp32s3,axp2101,light-sleep,low-battery,stack-logs,info-logs"
         );
         let i = table::find(Board::Rak3112, Role::Repeater).unwrap();
         assert!(

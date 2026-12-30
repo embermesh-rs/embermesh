@@ -11,7 +11,7 @@ pub(crate) mod server;
 
 #[cfg(test)]
 mod guard_tests;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "low-battery", not(feature = "eco"))))]
 mod low_batt_tests;
 #[cfg(test)]
 mod uplink_tests;

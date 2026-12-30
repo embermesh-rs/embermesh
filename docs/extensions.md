@@ -458,8 +458,8 @@ Dependencies, besides `embermesh` and `meshcore` (package `ember-meshcore`):
 
 | Chip | Crates |
 |---|---|
-| nRF | `fw-nrf`, `embassy-executor`, `cortex-m-rt`. For the nRF54L15, `fw-nrf` with `default-features = false` and the feature `nrf54l15` |
-| ESP32-S3 | `fw-esp` with the features `ota-ap`, `light-sleep` and `warn-logs`, `embassy-executor`, `esp-hal` |
+| nRF | `fw-nrf`, `embassy-executor`, `cortex-m-rt`. For the nRF54L15, `fw-nrf` with `default-features = false` and the features `nrf54l15` and `low-battery` (without the second a repeater has no [low-battery mode](cli.md)) |
+| ESP32-S3 | `fw-esp` with the features `ota-ap`, `light-sleep` and `warn-logs` (its default features include `low-battery`), `embassy-executor`, `esp-hal` |
 
 The macro names the crates after `fw-nrf` and `fw-esp` directly, so each must be a dependency of the project. Use
 the versions of `fw-nrf` or `fw-esp`. Do not turn on an uplink or a bridge feature: the build fails.

@@ -283,15 +283,22 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
         if refuse_halt(cx) {
             return;
         }
-        match cx.host.gdfu_bootloader() {
+        // Only the nRF52840 can have the bootloader.
+        let bootloader = if cfg!(any(test, feature = "gdfu-proxy")) {
+            cx.host.gdfu_bootloader()
+        } else {
+            GdfuBootloader::None
+        };
+        let text = match bootloader {
             GdfuBootloader::Proxy => {
-                say!(cx, "OK - rebooting to GDFU proxy");
                 // The Companion Bootloader's proxy starts where the others' BLE update does.
                 cx.fx.reboot = Some(RebootKind::BleOta);
+                "OK - rebooting to GDFU proxy"
             }
-            GdfuBootloader::Target => say!(cx, "Err: GDFU target bootloader - use start ota"),
-            GdfuBootloader::None => say!(cx, "Err: no GDFU Companion Bootloader"),
-        }
+            GdfuBootloader::Target => "Err: GDFU target bootloader - use start ota",
+            GdfuBootloader::None => "Err: no GDFU Companion Bootloader",
+        };
+        say!(cx, text);
     } else if command.starts_with(b"start ota") {
         let r = OtaReply::Start(cx.host.ota_start());
         ota_reply(cx, r);
@@ -925,7 +932,8 @@ fn gps_once(cx: &mut Cx<'_>, found: bool) {
         say!(cx, "Error, gps provider not found");
         return;
     }
-    if cx.host.caps().role != Role::Companion
+    if crate::ext::low_batt::ECO
+        && cx.host.caps().role != Role::Companion
         && (cx.host.prefs().eco_on != 0 || cx.host.low_battery_auto_eco())
     {
         // ZephCore's text for a switched-off GPS, from its `gps sync`.

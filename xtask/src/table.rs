@@ -186,6 +186,12 @@ pub enum Board {
 }
 
 impl Board {
+    /// Whether the firmware can read the board's battery. The server images of the others take no
+    /// part in the low-battery mode (see `image::features`).
+    pub const fn reads_battery(self) -> bool {
+        !matches!(self, Board::XiaoEsp32s3 | Board::Rak3112 | Board::StationG2)
+    }
+
     /// The board's own fail limit in bytes, in place of its chip's ([`Chip::fail_bytes`]); `None`
     /// for the chip's. The LilyGo T-Deck (16 MB flash, its own partition table) fails at its
     /// smaller OTA slot, `ota_1` (0x7BC000 in `fw-esp/partitions/lilygo_tdeck.csv`): its image
@@ -528,6 +534,15 @@ impl Role {
         }
     }
 
+    /// Whether the image runs a server role: a repeater, a room server (each with its uplink and
+    /// bridge images) or a sensor.
+    pub const fn is_server(self) -> bool {
+        matches!(
+            self.base(),
+            Role::Repeater | Role::RoomServer | Role::Sensor
+        )
+    }
+
     /// Whether the image is a repeater with a bridge (`repeater-bridge-*`).
     pub const fn is_bridge(self) -> bool {
         matches!(self, Role::RepeaterBridgeRs232 | Role::RepeaterBridgeEspnow)
@@ -561,7 +576,8 @@ impl fmt::Display for Role {
 }
 
 /// A per-image `fw-nrf` or `fw-esp` Cargo feature. This table is the only place that chooses them; `xtask` adds
-/// the chip and log features (see `image::features`) and nothing else. `off-after-unplug` is a
+/// the chip feature, the low-battery feature and the log features (see `image::features`) and nothing
+/// else. `off-after-unplug` is a
 /// bench feature that no row uses; add a variant here if a row ever needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Feature {

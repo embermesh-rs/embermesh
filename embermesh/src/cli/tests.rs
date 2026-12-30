@@ -597,6 +597,7 @@ fn system_commands() {
 }
 
 /// Every reply of the low-battery commands (`CC` 1.19.2), on each server role, local and remote.
+#[cfg(any(feature = "low-battery", not(feature = "eco")))]
 #[test]
 fn low_battery_commands() {
     const RANGE: &str = "Error: <eco> <sleep> <resume> mV, 2100-4200, sleep < eco < resume";
@@ -697,6 +698,7 @@ fn low_battery_commands() {
     }
 }
 
+#[cfg(any(feature = "low-battery", not(feature = "eco")))]
 #[test]
 fn low_battery_limits_are_per_cell() {
     let mut m = Mock::repeater();
@@ -707,6 +709,41 @@ fn low_battery_limits_are_per_cell() {
         "get lowbatt",
         "> off, eco 3300 sleep 3200 resume 3600 mV, now 3900 mV",
     );
+}
+
+/// The build for a board that cannot read its battery: the same replies as with a reading of 0,
+/// whatever the host says.
+#[cfg(all(feature = "eco", not(feature = "low-battery")))]
+#[test]
+fn low_battery_commands_without_a_battery_reading() {
+    for role in [Role::Repeater, Role::RoomServer, Role::Sensor] {
+        let mut m = Mock::new(role);
+        assert_eq!(m.battery, 3900);
+        for (cmd, want) in [
+            (
+                "get lowbatt",
+                "> off, eco 3300 sleep 3200 resume 3600 mV, now 0 mV",
+            ),
+            ("set lowbatt on", "Error: this board has no battery reading"),
+            ("set lowbatt x", "Error: must be on or off"),
+            ("set lowbatt off", "OK - lowbatt is now OFF"),
+            (
+                "set lowbatt.mv 3000 2900 3250",
+                "OK - eco 3000 sleep 2900 resume 3250 mV",
+            ),
+            (
+                "set lowbatt.mv default",
+                "OK - eco 3300 sleep 3200 resume 3600 mV",
+            ),
+            ("get eco", "> off"),
+            ("set eco on", "OK - eco is now ON"),
+            ("get eco", "> on"),
+            ("set eco off", "OK - eco is now OFF"),
+        ] {
+            eq(&mut m, cmd, want);
+        }
+        assert_eq!((m.prefs.lowbatt_on, m.prefs.eco_on), (0, 0));
+    }
 }
 
 #[test]

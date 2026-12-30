@@ -119,6 +119,11 @@ cargo xtask ota-keygen <dir>                      # a new OTA signing key, outsi
   `powersaving`, on by default for a new repeater or room server; `docs/differences.md`). Any new ESP32-S3 image that can sleep gets the feature (not the companion, KISS, observer, uplink or bridge images, which a radio or a cable link holds awake). `maint` and `wipe` are nRF52840 tool images (never
   nodes, published only in the tools bundle); `wipe` erases identity, contacts and bonds on boot, so
   never flash it to a node that was not backed up (`xtask flash` refuses it).
+- Every repeater, room-server and sensor image (uplink and bridge images too) has the low-battery mode
+  (feature `low-battery`, on by default in `fw-nrf` and `fw-esp`). xtask adds it by role and board, not
+  through the table's rows. A board that cannot read its battery (XIAO ESP32-S3, RAK3112, Station G2)
+  gets `eco` instead: name such a board in `Board::reads_battery` (`xtask/src/table.rs`). Companion,
+  KISS, observer and tool images have neither.
 - Output goes to `fw-nrf/out/` (ESP32-S3: `fw-esp/out/`). Details: `docs/building.md`,
   `docs/flashing.md`.
 - On the ESP32-S3 boards, `--serial` is required and is the board's MAC (`AA:BB:CC:DD:EE:FF`).
@@ -167,6 +172,7 @@ cargo test --locked --manifest-path fw-nrf/host-tests/Cargo.toml --target x86_64
 cargo test --locked --manifest-path fw-nrf/tools/p256-vectors/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo test --locked --manifest-path fw-esp/host-tests/Cargo.toml
 cargo test --locked -p embermesh --features handheld-pin,handheld-cli
+cargo test --locked -p embermesh --features eco
 cargo test --locked -p em-app --features ble,ble-ota,lfs-cache,apps
 python3 -I fw-nrf/tools/tests/test_tools.py
 python3 -I fw-esp/tools/hil/tdeck-ota/test_shot.py
@@ -193,6 +199,9 @@ cargo clippy --locked --lib --bins --features env-sensors -- -D warnings
 cargo clippy --locked --lib --bins --features gps,env-sensors -- -D warnings
 cargo clippy --locked --lib --bins --features nrf52840,lr1110,gps -- -D warnings
 cargo clippy --locked --lib --bins --features epd-192x176,gps -- -D warnings
+cargo clippy --locked --lib --bins --no-default-features --features nrf52840,stack-logs,qspi -- -D warnings
+cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
+  --features nrf54l15,low-battery -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
   --features nrf54l15,uart-companion,debug-awake -- -D warnings
 cargo clippy --locked --lib --bins --target thumbv8m.main-none-eabihf --no-default-features \
@@ -218,6 +227,8 @@ cargo clippy --locked --release --bins --features wifi,ota-ap -- -D warnings
 cargo clippy --locked --release --bins --features ota-ap,rs232-bridge -- -D warnings
 cargo clippy --locked --release --bins --features espnow-bridge -- -D warnings
 cargo clippy --locked --release --bins --features ota-ap,light-sleep -- -D warnings
+cargo clippy --locked --release --bins --no-default-features --features esp32s3,stack-logs,ota-ap,light-sleep,eco -- -D warnings
+cargo clippy --locked --release --bins --no-default-features --features esp32s3,stack-logs,ota-ap,companion-wifi -- -D warnings
 cargo clippy --locked --release --bins --features ota-ap,light-sleep,ext-probe -- -D warnings
 cargo clippy --locked --release --bins --features pa-fan,ota-ap,light-sleep -- -D warnings
 cargo clippy --locked --release --bins --features pa-fan,ota-ap,companion-wifi -- -D warnings
@@ -225,11 +236,13 @@ cargo clippy --locked --release --bins --features pa-fan,wifi -- -D warnings
 cargo clippy --locked --release --bins --features pa-fan,ota-ap,rs232-bridge -- -D warnings
 cargo clippy --locked --release --bins --features pa-fan,espnow-bridge -- -D warnings
 cargo clippy --locked --release --bins --features external-pa,ota-ap,light-sleep -- -D warnings
+cargo clippy --locked --release --bins --no-default-features --features esp32s3,stack-logs,external-pa,ota-ap,light-sleep,eco -- -D warnings
 cargo clippy --locked --release --bins --features external-pa,ota-ap,companion-wifi -- -D warnings
 cargo clippy --locked --release --bins --features external-pa,wifi -- -D warnings
 cargo clippy --locked --release --bins --features external-pa,espnow-bridge -- -D warnings
 cargo clippy --locked --release --bins --features axp2101,ota-ap,light-sleep -- -D warnings
 cargo clippy --locked --release --bins --features axp2101,ota-ap -- -D warnings
+cargo clippy --locked --release --bins --no-default-features --features esp32s3,stack-logs,axp2101,ota-ap -- -D warnings
 cargo clippy --locked --release --bins --features axp2101,wifi -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features tdeck-ui -- -D warnings
 cargo clippy --locked --release --bin lilygo_tdeck_companion --features handheld-ota -- -D warnings

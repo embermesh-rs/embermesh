@@ -193,12 +193,18 @@ impl Reader {
         })
     }
 
-    /// Switches the divider on, waits for it to settle, borrows ADC1 for the samples and caches
-    /// the result for [`mv`].
+    /// Switches the divider on, waits for it to settle and takes a reading.
     async fn read(&mut self) -> Result<Reading, ReadError> {
-        let mut raw = [0u16; SAMPLES];
         self.switch.set(true);
         Timer::after(Duration::from_millis(SETTLE_MS)).await;
+        self.sample()
+    }
+
+    /// With the divider on and settled: borrows ADC1 for the samples, switches the divider off and
+    /// caches the result for [`mv`]. One copy for the task and the boot reading.
+    #[inline(never)]
+    fn sample(&mut self) -> Result<Reading, ReadError> {
+        let mut raw = [0u16; SAMPLES];
         let result = read_channel(self.spec.channel, self.cal.init_code, &mut raw);
         self.switch.set(false);
         // A failed reading is no reading: the last one, kept, would count again as a new one.
@@ -216,9 +222,13 @@ impl Reader {
         })
     }
 
-    /// One reading at boot, in mV; `None` without a battery or when the reading failed.
-    pub async fn read_now(&mut self) -> Option<u16> {
-        match self.read().await {
+    /// One reading at boot, in mV; `None` without a battery or when the reading failed. Blocks for
+    /// [`SETTLE_MS`]: only for the boot, before the radio executor starts.
+    #[cfg(feature = "low-battery")]
+    pub fn read_now(&mut self) -> Option<u16> {
+        self.switch.set(true);
+        embassy_time::block_for(Duration::from_millis(SETTLE_MS));
+        match self.sample() {
             Ok(r) => r.mv,
             Err(e) => {
                 warn!("battery: no reading: {e:?}");

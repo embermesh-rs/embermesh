@@ -2,23 +2,28 @@
 //! `set lowbatt on|off`, `set lowbatt.mv <eco> <sleep> <resume>`, `get eco` and `set eco on|off`.
 //!
 //! The settings act from the next step of the role on (`roles::server::low_batt`). A companion
-//! answers these lines as any unknown setting. All voltages are per cell, so the
+//! answers these lines as any unknown setting, and so does a build without the feature `eco`. A build
+//! for a board without a battery reading (no feature `low-battery`) takes none. All voltages are per cell, so the
 //! limits mean the same on a board with two cells in series.
 
 use super::host::Role;
 use super::util::{cli_on_off, is_default, skip_space, strtol};
 use super::{Cx, reply, say};
-use crate::ext::low_batt::{LIMIT_MAX_MV, LIMIT_MIN_MV, Limits, per_cell};
+use crate::ext::low_batt::{ECO, LIMIT_MAX_MV, LIMIT_MIN_MV, LOW_BATTERY, Limits, per_cell};
 
 /// The battery in mV per cell, 0 on a board without a reading.
 fn cell_mv(cx: &mut Cx<'_>) -> u16 {
+    if !LOW_BATTERY {
+        return 0;
+    }
     let cells = cx.host.caps().battery_cells();
     per_cell(cx.host.battery_mv(), cells)
 }
 
 /// `get lowbatt` and `get eco` (`config` is the text after `get `). False for any other line.
+#[inline(never)]
 pub(crate) fn get(cx: &mut Cx<'_>, config: &[u8]) -> bool {
-    if cx.host.caps().role == Role::Companion {
+    if !ECO || cx.host.caps().role == Role::Companion {
         return false;
     }
     match config {
@@ -54,6 +59,7 @@ pub(crate) fn get(cx: &mut Cx<'_>, config: &[u8]) -> bool {
 
 /// The limits in `arg`: `default`, or three numbers and nothing after them. A number that is
 /// missing parses as 0, which the range refuses, as in C.
+#[inline(never)]
 fn parse_limits(arg: &[u8]) -> Option<Limits> {
     if is_default(arg) {
         return Some(Limits::DEFAULT);
@@ -72,8 +78,9 @@ fn parse_limits(arg: &[u8]) -> Option<Limits> {
 
 /// `set lowbatt ...`, `set lowbatt.mv ...` and `set eco ...` (`config` is the text after `set `).
 /// False for any other line.
+#[inline(never)]
 pub(crate) fn set(cx: &mut Cx<'_>, config: &[u8]) -> bool {
-    if cx.host.caps().role == Role::Companion {
+    if !ECO || cx.host.caps().role == Role::Companion {
         return false;
     }
     if let Some(arg) = config.strip_prefix(b"lowbatt ") {

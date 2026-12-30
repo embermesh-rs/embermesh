@@ -151,7 +151,9 @@ Binary names follow `<board prefix>_<role>`, with `_` in place of `-`: a test ch
 
 Choose the features per row. For example `Feature::Gps` for a board with a GPS, `Display` for a
 companion with a screen, `Qspi` for a board with an external flash. The table is the only place
-that chooses them. See [building.md](../building.md#features).
+that chooses them, except for the low-battery mode: xtask gives it to every repeater, room server and
+sensor image. A board that cannot read its battery has to be named in `Board::reads_battery`, so
+that its images get only eco by hand. See [building.md](../building.md#features).
 
 Check the result:
 

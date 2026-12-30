@@ -527,7 +527,8 @@ so you rarely set these by hand. Exactly one chip feature must be on.
 
 The hardware features (`qspi`, `display`, `epd`, `gps`) are chosen per board and role in one place,
 the `features` column of the table in `xtask/src/table.rs`. `cargo xtask build` passes the chip, that
-row, and a log feature set by the role (`quiet-logs` for companions, `stack-logs,info-logs` for the
+row, the low-battery feature of the server roles (`low-battery`, or `eco` on a board that cannot read
+its battery), and a log feature set by the role (`quiet-logs` for companions, `stack-logs,info-logs` for the
 other shipped roles); nothing else adds features. To change what an image carries, edit its row.
 
 | Feature | What it does | In shipped images |
@@ -549,6 +550,8 @@ other shipped roles); nothing else adds features. To change what an image carrie
 | `debug-awake` | A power-off ends in an awake loop so a probe can attach. | `-dev` images only |
 | `rtt` | nRF54L15 only: mirrors the log and the panic cause to RTT. | `-dev` images only |
 | `env-sensors` | Environment sensors on I2C (TWIM0): an SHTC3 (RAK1901) and a BME680 (RAK1906), sampled every 60 s. nRF52840 only. | the five `rak4631_*` and the five `seeed_wio_tracker_l1_*` role images (released) |
+| `low-battery` | The [low-battery mode](cli.md) of the server roles: the `lowbatt` and `eco` commands, and the hibernation at boot. Implies `eco`. Default. | repeater, room server, sensor |
+| `eco` | Eco by hand and the low-battery commands, for a board that cannot read its battery: `set lowbatt on` is refused. | as part of `low-battery` |
 | `rs232-bridge` | The repeater's RS232 bridge on the board's UART (uses UARTE0, so not with `gps`). | `repeater_bridge_rs232` images (XIAO nRF52840, RAK3401) |
 | `p256-selftest` | On-target P-256 known-answer test image. | never |
 | `dev-stats` | Log stack high-water and free RAM periodically. | never |
@@ -574,6 +577,8 @@ The nRF52-only features (`display`, `epd`, `gps`, `env-sensors`, `button-debug`,
 | `stack-logs`, `quiet-logs`, `info-logs`, `verbose-logs` | The same log sets as on nRF (companions `quiet-logs`; the sensor `stack-logs,info-logs`; `VERBOSE=1` gives `verbose-logs`). | by role |
 | `warn-logs` | Compile out INFO, DEBUG and TRACE records in release builds. The console shows warnings and errors, and on every boot the version line and the reset reason (logged at WARN for this), and an OTA activation. About 7.5 KiB smaller than `info-logs` on the repeater, 9 KiB on the uplink images and the observer. Build with `VERBOSE=1` for the full log. | repeater, room server, their `_uplink` and `_bridge_*` images, observer, KISS |
 | `light-sleep` | Automatic light sleep between events, gated by the stored `powersaving` setting (esp-rtos idle hook with a wake lock the firmware holds while a reason to stay awake stands; `get pm`). See [Light sleep](differences.md#esp32-s3-light-sleep). | XIAO ESP32-S3 and RAK3112 repeater, room server and sensor images |
+| `low-battery` | As on nRF, with the deep sleep of a hibernating node. Implies `eco`. Default. | repeater, room server and sensor, with their `_uplink` and `_bridge_*` images, on the boards that read their battery (Heltec V3, V4 and V4-R8, T-Beam 1W, T-Beam Supreme) |
+| `eco` | Eco by hand and the low-battery commands, without a battery reading: `set lowbatt on` is refused. | the same images of the XIAO ESP32-S3, RAK3112 and Station G2 |
 | `dev-stats` | Logs heap use and dropped USB chunks every 60 s. A companion with it uses its USB port as a console and works over BLE only. | never |
 | `fault-test` | Every boot panics until the fault console runs. | never |
 | `dmg-test` | As on nRF (the radio's `dmg-test`). A bench image: `sign` refuses it. | never |
@@ -606,7 +611,7 @@ refuses an ELF that holds the `fault-test` text. Dev-only bins `bringup_esp`, `c
 ```sh
 cd fw-nrf
 cargo build --release --bin xiao_nrf52840_repeater \
-  --no-default-features --features nrf52840,qspi,stack-logs,info-logs
+  --no-default-features --features nrf52840,qspi,low-battery,stack-logs,info-logs
 ```
 
 That gives an ELF in `target/thumbv7em-none-eabihf/release/`. Turning it into a UF2 needs

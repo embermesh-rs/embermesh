@@ -8,6 +8,15 @@
 //! All voltages are per cell. A reading below [`NO_CELL_MV`] is no reading, and never a reason to
 //! hibernate: a node that cannot measure its battery has to run.
 
+/// The build has eco and the low-battery commands (feature `eco`): the server images.
+pub const ECO: bool = cfg!(any(test, feature = "eco"));
+/// The build reads the battery for the mode (feature `low-battery`): the server images of the boards
+/// that can. A unit test build has it unless it was asked for `eco` alone.
+pub const LOW_BATTERY: bool = cfg!(any(
+    feature = "low-battery",
+    all(test, not(feature = "eco"))
+));
+
 /// Below this no cell is running the node: no battery (a board without one reads 0, or a
 /// floating divider), not a low one.
 pub const NO_CELL_MV: u16 = 2000;

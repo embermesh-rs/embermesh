@@ -51,6 +51,7 @@ pub mod chip;
 pub mod display;
 #[cfg(feature = "hang-test")]
 pub mod hang_test;
+#[cfg(feature = "low-battery")]
 pub mod hibernate;
 #[cfg(feature = "nrf52840")]
 pub mod maint;
@@ -79,6 +80,7 @@ use embedded_storage::nor_flash::NorFlash;
 use embermesh::cli::{CliCaps, DfuSupport, Role as CliRole};
 use embermesh::clock::WallClock;
 use embermesh::effects::RebootKind;
+#[cfg(feature = "low-battery")]
 use embermesh::ext::low_batt::was_hibernating;
 use embermesh::extension::crash::Start;
 use embermesh::link::CompanionLink;
@@ -695,8 +697,11 @@ impl MeshHooks for Hooks {
         match h {
             // WifiOta is ESP32-only: no nRF board asks for it.
             Halt::Reboot(RebootKind::Normal | RebootKind::WifiOta) => boot::reboot(),
-            // A restart too: the boot check does the waiting.
+            // A restart too: the boot check does the waiting. Only a server role asks for it.
+            #[cfg(feature = "low-battery")]
             Halt::Hibernate => boot::reboot_to_hibernate(),
+            #[cfg(not(feature = "low-battery"))]
+            Halt::Hibernate => boot::reboot(),
             Halt::Reboot(RebootKind::Bootloader) => boot::reboot_to_bootloader(),
             Halt::Reboot(RebootKind::BleOta) => boot::reboot_to_ota(),
             Halt::PowerOff | Halt::LowBattery | Halt::LowBatteryNotified => self.power_off(),
@@ -992,7 +997,9 @@ where
             embermesh::datastore::SHUTDOWN_NONE
         }
     };
+    #[cfg(feature = "low-battery")]
     let was_hibernating = was_hibernating(shutdown, reset.hibernating);
+    #[cfg(feature = "low-battery")]
     let shutdown = if was_hibernating {
         embermesh::datastore::SHUTDOWN_LOW_VOLTAGE
     } else {
@@ -1001,7 +1008,7 @@ where
     let shutdown = embermesh::datastore::shutdown_reason_str(shutdown);
     info!("last shutdown: {shutdown}");
     nrf_board.set_shutdown_reason(shutdown);
-    let mut sampler = match battery {
+    let sampler = match battery {
         Some(hw) => {
             let mut s = BatterySampler::new(saadc, hw).await;
             if let Some(mv) = s.sample_mv().await {
@@ -1075,6 +1082,11 @@ where
     }
 
     // The low-battery mode of a server role: with a low battery the node waits here and restarts.
+    // The feature keeps the code of the wait out of the other images: the state machine of this
+    // function has it even where the role rules it out.
+    #[cfg(feature = "low-battery")]
+    let mut sampler = sampler;
+    #[cfg(feature = "low-battery")]
     if matches!(
         Ro::KIND,
         RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor
