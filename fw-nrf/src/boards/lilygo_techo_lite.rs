@@ -136,7 +136,6 @@ pub static SPEC: BoardSpec = BoardSpec {
     }),
     // MeshCore's `NRF52BoardDCDC`.
     nrf_dcdc_reg1: true,
-    lfxo_ppm: 50,
     xtal: None,
     // NRESET P0.07.
     lora_nreset: (0, 7),

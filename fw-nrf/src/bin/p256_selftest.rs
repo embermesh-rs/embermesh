@@ -188,7 +188,7 @@ fn run(seed: [u8; 32]) -> Report {
 async fn selftest_task(spawner: Spawner, early: Early) -> ! {
     let Early { board, chip, .. } = early;
     info!("==== P-256 self-test (trouble-host LESC dh_key, p256-cortex-m4) ====");
-    let m = match mpsl::init(chip.mpsl, board.spec.lfxo_ppm) {
+    let m = match mpsl::init(chip.mpsl) {
         Ok(m) => m,
         Err(e) => {
             error!("MPSL init FAILED: {e:?}");

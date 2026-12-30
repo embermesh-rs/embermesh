@@ -53,7 +53,7 @@ async fn bringup_task(spawner: Spawner, early: Early) -> ! {
         ),
     }
 
-    let m = match mpsl::init(chip.mpsl, spec.lfxo_ppm) {
+    let m = match mpsl::init(chip.mpsl) {
         Ok(m) => m,
         Err(e) => {
             error!("MPSL init FAILED: {e:?}");

@@ -79,7 +79,6 @@ pub static SPEC: BoardSpec = BoardSpec {
     display: None,
     // `&reg1 { regulator-initial-mode = <NRF5X_REG_MODE_DCDC>; }` (xiao_nrf52840_nrf52840.dts).
     nrf_dcdc_reg1: true,
-    lfxo_ppm: 50,
     xtal: None,
     // NRESET P0.28.
     lora_nreset: (0, 28),

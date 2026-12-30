@@ -14,6 +14,7 @@ pub mod fault_guard;
 pub mod find_silence;
 pub mod font5x7;
 pub mod health;
+pub mod lfclk;
 pub mod light;
 pub mod logo;
 #[rustfmt::skip]
