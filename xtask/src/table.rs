@@ -805,7 +805,13 @@ const ESP_BASE: u32 = 0x10000;
 /// the 1.19.0.1 review.
 /// Raised from 1,273 to 1,274 KiB for the v1.19.0.1 release build: `rak3112_companion` 1,303,248
 /// bytes in CI, and a release build was 336 larger in v1.19.0.1-rc.8, which would be 32 over.
-const ESP_COMPANION_TARGET: u32 = 1274;
+/// Raised from 1,274 to 1,275 KiB for the fixes of ZephCore 1.19.2 (long-path and uncut replies,
+/// checked `set` values, the offline queue): `xiao_esp32s3_companion` 1,304,432 bytes keyed against
+/// 1,303,488 before (+944). A release build can be 400 bytes larger.
+/// Raised from 1,275 to 1,278 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `xiao_esp32s3_companion` 1,308,016 bytes keyed against
+/// 1,304,528 before (+3,488). A release build can be 400 bytes larger.
+const ESP_COMPANION_TARGET: u32 = 1278;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
 // larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
@@ -832,7 +838,13 @@ const ESP_COMPANION_TARGET: u32 = 1274;
 /// the 1.19.0.1 review.
 /// Raised from 1,238 to 1,239 KiB for the v1.19.0.1 release build: `heltec_v3_companion` 1,267,648
 /// bytes in CI, and a release build was 64 larger in v1.19.0.1-rc.8, which left nothing.
-const HELTEC_V3_COMPANION_TARGET: u32 = 1239;
+/// Raised from 1,239 to 1,240 KiB for the fixes of ZephCore 1.19.2 (long-path and uncut replies,
+/// checked `set` values, the offline queue): `heltec_v3_companion` 1,268,352 bytes keyed against
+/// 1,267,664 before (+688). A release build can be 400 bytes larger.
+/// Raised from 1,240 to 1,243 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `heltec_v3_companion` 1,272,064 bytes keyed against
+/// 1,268,416 before (+3,648). A release build can be 400 bytes larger.
+const HELTEC_V3_COMPANION_TARGET: u32 = 1243;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
 /// with the transmit-start signal and the fan prefs keys every board now carries.
@@ -854,7 +866,13 @@ const HELTEC_V3_COMPANION_TARGET: u32 = 1239;
 /// Raised from 1,225 to 1,232 KiB for the radio health check: `heltec_v4_companion` 1,259,184 bytes
 /// keyed against 1,251,216 in CI before it (+7,968), and up to 1,260,608 with the other fixes of
 /// the 1.19.0.1 review.
-const HELTEC_V4_COMPANION_TARGET: u32 = 1232;
+/// Raised from 1,232 to 1,233 KiB for the fixes of ZephCore 1.19.2 (long-path and uncut replies,
+/// checked `set` values, the offline queue): `heltec_v4_companion` 1,262,016 bytes keyed against
+/// 1,261,360 before (+656). A release build can be 400 bytes larger.
+/// Raised from 1,233 to 1,237 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `heltec_v4_companion` 1,265,760 bytes keyed against
+/// 1,262,096 before (+3,664). A release build can be 400 bytes larger.
+const HELTEC_V4_COMPANION_TARGET: u32 = 1237;
 /// Warn target (KiB) of the Heltec V4-R8 companion: the XIAO's companion (BLE, the OTA hotspot and
 /// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
 /// switching, the eFuse PSRAM guard, the battery reading). Measured 1,282,528 bytes (1252.5 KiB),
@@ -885,7 +903,13 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1232;
 /// of the 1.19.0.1 review.
 /// Raised from 1,278 to 1,279 KiB for release builds, which were up to 400 bytes larger than CI's in
 /// v1.19.0.1-rc.8: `heltec_v4r8_companion` 1,308,608 bytes there against 1,308,288 in CI (+320).
-const HELTEC_V4R8_COMPANION_TARGET: u32 = 1279;
+/// Raised from 1,279 to 1,280 KiB for the fixes of ZephCore 1.19.2 (long-path and uncut replies,
+/// checked `set` values, the offline queue): `heltec_v4r8_companion` 1,309,920 bytes keyed against
+/// 1,308,992 before (+928). A release build can be 400 bytes larger.
+/// Raised from 1,280 to 1,284 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `heltec_v4r8_companion` 1,313,696 bytes keyed against
+/// 1,310,016 before (+3,680). A release build can be 400 bytes larger.
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1284;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
 /// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
 /// server 870,592 bytes (850.2 KiB).
@@ -904,7 +928,13 @@ const HELTEC_V4R8_COMPANION_TARGET: u32 = 1279;
 /// Raised from 882 to 891 KiB for the radio health check: `heltec_v3_repeater` 909,184 bytes keyed
 /// against 900,752 in CI before it (+8,432), and up to 911,920 with the other fixes of the 1.19.0.1
 /// review.
-const HELTEC_V3_OTA_TARGET: u32 = 891;
+/// Raised from 891 to 893 KiB for ZephCore 1.19.2's request filter (sweepers, the seven-day rule,
+/// the new table file): `heltec_v3_repeater` 913,120 bytes keyed against 911,200 before (+1,920). A
+/// release build can be 400 bytes larger.
+/// Raised from 893 to 895 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `heltec_v3_repeater` 916,000 bytes keyed against 913,120
+/// before (+2,880). A release build can be 400 bytes larger.
+const HELTEC_V3_OTA_TARGET: u32 = 895;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 repeater and room server (WiFi OTA, as
 /// the plain OTA target, plus the FEM code). Measured: the repeaters 883,904 bytes (V4, 863.2 KiB,
 /// which sets it) and 883,520 bytes (V4-R8), the room servers 864,464 and 864,064 bytes.
@@ -925,7 +955,13 @@ const HELTEC_V3_OTA_TARGET: u32 = 891;
 /// Raised from 876 to 885 KiB for the radio health check: `heltec_v4_repeater` 902,960 bytes keyed
 /// against 894,592 in CI before it (+8,368), and up to 905,552 with the other fixes of the 1.19.0.1
 /// review.
-const HELTEC_V4_OTA_TARGET: u32 = 885;
+/// Raised from 885 to 887 KiB for ZephCore 1.19.2's request filter (sweepers, the seven-day rule,
+/// the new table file): `heltec_v4_repeater` 906,960 bytes keyed against 905,024 before (+1,936). A
+/// release build can be 400 bytes larger.
+/// Raised from 887 to 889 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `heltec_v4_repeater` 909,904 bytes keyed against 906,960
+/// before (+2,944). A release build can be 400 bytes larger.
+const HELTEC_V4_OTA_TARGET: u32 = 889;
 /// Warn target (KiB) of the Heltec V3 sensor and KISS modem (no WiFi, as [`ESP_TARGET`]).
 /// Measured: the sensor 455,088 bytes (444.4 KiB), which sets it, the KISS modem 308,944 bytes
 /// (301.7 KiB).
@@ -946,7 +982,10 @@ const HELTEC_V4_OTA_TARGET: u32 = 885;
 /// Raised from 456 to 466 KiB for the radio health check: `heltec_v3_sensor` 473,568 bytes keyed
 /// against 465,296 in CI before it (+8,272), and up to 476,144 with the other fixes of the 1.19.0.1
 /// review.
-const HELTEC_V3_TARGET: u32 = 466;
+/// Raised from 466 to 468 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `heltec_v3_sensor` 477,872 bytes keyed against 475,088
+/// before (+2,784). A release build can be 400 bytes larger.
+const HELTEC_V3_TARGET: u32 = 468;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 sensor and KISS modem (no WiFi, as
 /// [`ESP_TARGET`]). Measured: the sensors 449,296 bytes (V4, 438.8 KiB, which sets it) and
 /// 448,960 bytes (V4-R8), the KISS modems 303,760 and 303,504 bytes.
@@ -970,7 +1009,10 @@ const HELTEC_V3_TARGET: u32 = 466;
 /// Raised from 450 to 460 KiB for the radio health check: `heltec_v4_sensor` 467,632 bytes keyed
 /// against 459,376 in CI before it (+8,256), and up to 470,192 with the other fixes of the 1.19.0.1
 /// review.
-const HELTEC_V4_TARGET: u32 = 460;
+/// Raised from 460 to 462 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `heltec_v4_sensor` 471,840 bytes keyed against 469,088
+/// before (+2,752). A release build can be 400 bytes larger.
+const HELTEC_V4_TARGET: u32 = 462;
 /// Warn target (KiB) of the Heltec V3 observer (as [`ESP_OBSERVER_TARGET`]). Measured 1,027,424
 /// bytes (1003.3 KiB).
 /// Raised from 1004 to 1005 KiB for the retained clock marking a GPS time not vouched for across a warm reset: 1,028,224 bytes keyed
@@ -984,7 +1026,13 @@ const HELTEC_V4_TARGET: u32 = 460;
 /// Raised from 1,010 to 1,017 KiB for the radio health check: `heltec_v3_observer` 1,040,624 bytes
 /// keyed against 1,032,656 in CI before it (+7,968), and up to 1,040,624 with the other fixes of
 /// the 1.19.0.1 review.
-const HELTEC_V3_OBSERVER_TARGET: u32 = 1017;
+/// Raised from 1,017 to 1,018 KiB for ZephCore 1.19.2's request filter (sweepers, the seven-day
+/// rule, the new table file): `heltec_v3_observer` 1,041,168 bytes keyed against 1,040,960 before
+/// (+208). A release build can be 400 bytes larger.
+/// Raised from 1,018 to 1,019 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `heltec_v3_observer` 1,043,008 bytes keyed against
+/// 1,041,168 before (+1,840). A release build can be 400 bytes larger.
+const HELTEC_V3_OBSERVER_TARGET: u32 = 1019;
 /// Warn target (KiB) of the Heltec V4 and V4-R8 observers (as [`ESP_OBSERVER_TARGET`]). Measured
 /// 1,025,248 bytes (V4, 1001.2 KiB, which sets it) and 1,024,752 bytes (V4-R8).
 /// Raised from 1002 to 1003 KiB for the mesh time sync's admission cap and vouch cutoff: the V4
@@ -998,7 +1046,10 @@ const HELTEC_V3_OBSERVER_TARGET: u32 = 1017;
 /// Raised from 1,007 to 1,015 KiB for the radio health check: `heltec_v4_observer` 1,038,080 bytes
 /// keyed against 1,030,112 in CI before it (+7,968), and up to 1,038,080 with the other fixes of
 /// the 1.19.0.1 review.
-const HELTEC_V4_OBSERVER_TARGET: u32 = 1015;
+/// Raised from 1,015 to 1,017 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `heltec_v4_observer` 1,040,320 bytes keyed against
+/// 1,038,384 before (+1,936). A release build can be 400 bytes larger.
+const HELTEC_V4_OBSERVER_TARGET: u32 = 1017;
 /// History of the plain OTA target (`ESP_OTA_TARGET`, 857 KiB at the end; no image has it now that
 /// every ESP32-S3 repeater and room server that has the OTA hotspot also sleeps, so
 /// [`ESP_OTA_SLEEP_TARGET`] below is that target plus 5 KiB):
@@ -1068,7 +1119,13 @@ const HELTEC_V4_OBSERVER_TARGET: u32 = 1015;
 /// Raised from 874 to 883 KiB for the radio health check: `rak3112_repeater` 901,168 bytes keyed
 /// against 893,056 in CI before it (+8,112), and up to 903,712 with the other fixes of the 1.19.0.1
 /// review.
-const ESP_OTA_SLEEP_TARGET: u32 = 883;
+/// Raised from 883 to 885 KiB for ZephCore 1.19.2's request filter (sweepers, the seven-day rule,
+/// the new table file): `rak3112_repeater` 905,296 bytes keyed against 903,232 before (+2,064). A
+/// release build can be 400 bytes larger.
+/// Raised from 885 to 888 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `rak3112_repeater` 908,192 bytes keyed against 905,296
+/// before (+2,896). A release build can be 400 bytes larger.
+const ESP_OTA_SLEEP_TARGET: u32 = 888;
 /// Warn target (KiB) of the ESP32-S3 `*-uplink` repeater and room server: 1355 to 1356 KiB with
 /// the broker uplink (feature `wifi`, which includes WiFi OTA), up from 866 to 868 KiB with WiFi
 /// OTA alone. The WiFi station with DHCP and DNS, MbedTLS, the MQTT and WebSocket clients, the
@@ -1114,7 +1171,13 @@ const ESP_OTA_SLEEP_TARGET: u32 = 883;
 /// Raised from 1,135 to 1,144 KiB for the radio health check: `rak3112_repeater_uplink` 1,168,352
 /// bytes keyed against 1,160,000 in CI before it (+8,352), and up to 1,170,784 with the other fixes
 /// of the 1.19.0.1 review.
-const ESP_UPLINK_TARGET: u32 = 1144;
+/// Raised from 1,144 to 1,146 KiB for ZephCore 1.19.2's request filter (sweepers, the seven-day
+/// rule, the new table file): `rak3112_repeater_uplink` 1,172,592 bytes keyed against 1,170,464
+/// before (+2,128). A release build can be 400 bytes larger.
+/// Raised from 1,146 to 1,149 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `rak3112_repeater_uplink` 1,175,440 bytes keyed against
+/// 1,172,592 before (+2,848). A release build can be 400 bytes larger.
+const ESP_UPLINK_TARGET: u32 = 1149;
 /// Raised again from 1119 to 1121 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 repeater uplink 1,147,232 bytes (1120.3 KiB) keyed.
 /// Warn target (KiB) of the ESP32-S3 sensor and KISS modem (no WiFi): 291 to 414 KiB, the OTA
 /// boot check and confirmation (linked into every image) included. Lowered from 436 to 418 KiB
@@ -1157,7 +1220,10 @@ const ESP_TARGET: u32 = 431;
 /// Raised from 447 to 457 KiB for the radio health check: `rak3112_sensor` 464,560 bytes keyed
 /// against 456,224 in CI before it (+8,336), and up to 467,152 with the other fixes of the 1.19.0.1
 /// review.
-const ESP_SENSOR_SLEEP_TARGET: u32 = 457;
+/// Raised from 457 to 459 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `rak3112_sensor` 468,816 bytes keyed against 466,000
+/// before (+2,816). A release build can be 400 bytes larger.
+const ESP_SENSOR_SLEEP_TARGET: u32 = 459;
 /// Warn target (KiB) of the ESP32-S3 observers: 1004 KiB (XIAO and RAK3112; they were 1266 KiB
 /// before the from-C MbedTLS profile, `tls-min`, and the removal of the OTA hotspot, which the
 /// observer does not use: its upload page runs on its station). Up from 1241 KiB at that time with
@@ -1181,7 +1247,10 @@ const ESP_SENSOR_SLEEP_TARGET: u32 = 457;
 /// Raised from 1,001 to 1,008 KiB for the radio health check: `rak3112_observer` 1,031,312 bytes
 /// keyed against 1,023,264 in CI before it (+8,048), and up to 1,031,312 with the other fixes of
 /// the 1.19.0.1 review.
-const ESP_OBSERVER_TARGET: u32 = 1008;
+/// Raised from 1,008 to 1,010 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `rak3112_observer` 1,033,264 bytes keyed against
+/// 1,031,360 before (+1,904). A release build can be 400 bytes larger.
+const ESP_OBSERVER_TARGET: u32 = 1010;
 /// Whether the observer images go into the release assets. They passed the hardware tests and a
 /// 24 h soak (the XIAO one; the RAK3112 observer is released with it, marked untested).
 const OBSERVER_RELEASED: bool = true;
@@ -1231,7 +1300,13 @@ const BRIDGE_RELEASED: bool = true;
 /// Raised from 889 to 898 KiB for the radio health check: `rak3112_repeater_bridge_rs232` 915,920
 /// bytes keyed against 907,952 in CI before it (+7,968), and up to 918,464 with the other fixes of
 /// the 1.19.0.1 review.
-const ESP_BRIDGE_RS232_TARGET: u32 = 898;
+/// Raised from 898 to 899 KiB for ZephCore 1.19.2's request filter (sweepers, the seven-day rule,
+/// the new table file): `rak3112_repeater_bridge_rs232` 919,792 bytes keyed against 917,904 before
+/// (+1,888). A release build can be 400 bytes larger.
+/// Raised from 899 to 902 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `rak3112_repeater_bridge_rs232` 922,704 bytes keyed
+/// against 919,792 before (+2,912). A release build can be 400 bytes larger.
+const ESP_BRIDGE_RS232_TARGET: u32 = 902;
 /// Warn target (KiB) of the ESP32-S3 `repeater-bridge-espnow` images: 880 KiB. The first builds
 /// measured 860 KiB (880,832 to 881,008 bytes), 27 KiB above the plain repeater: the WiFi
 /// station start without an access point, the ESP-NOW driver and task, the bridge logic, its CLI
@@ -1268,7 +1343,13 @@ const ESP_BRIDGE_RS232_TARGET: u32 = 898;
 /// Raised from 893 to 903 KiB for the radio health check: `rak3112_repeater_bridge_espnow` 920,912
 /// bytes keyed against 912,720 in CI before it (+8,192), and up to 923,344 with the other fixes of
 /// the 1.19.0.1 review.
-const ESP_BRIDGE_ESPNOW_TARGET: u32 = 903;
+/// Raised from 903 to 904 KiB for ZephCore 1.19.2's request filter (sweepers, the seven-day rule,
+/// the new table file): `rak3112_repeater_bridge_espnow` 924,848 bytes keyed against 922,976 before
+/// (+1,872). A release build can be 400 bytes larger.
+/// Raised from 904 to 907 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `rak3112_repeater_bridge_espnow` 927,856 bytes keyed
+/// against 924,848 before (+3,008). A release build can be 400 bytes larger.
+const ESP_BRIDGE_ESPNOW_TARGET: u32 = 907;
 /// Raised again from 879 to 881 KiB for ZephCore 1.19.1's twin guard, as the plain repeater (about 1.9 KiB): the RAK3112 ESP-NOW bridge 901,200 bytes (880.1 KiB) keyed.
 /// Warn target (KiB) of the T-Deck companion (feature `tdeck-ui`, no OTA hotspot, no WiFi): the
 /// first build measured 863.6 KiB (884,352 bytes): the companion without the WiFi driver blobs
@@ -1405,7 +1486,10 @@ const ESP_BRIDGE_ESPNOW_TARGET: u32 = 903;
 /// Still 2,572 KiB with the second strip buffer of the display (the next strip is prepared while one is
 /// sent): `lilygo_tdeck_companion` 2,633,168 bytes keyed against 2,632,736 before (+432), built at the same
 /// path; 2,632,560 unkeyed.
-const ESP_TDECK_TARGET: u32 = 2572;
+/// Raised from 2,572 to 2,576 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `lilygo_tdeck_companion` 2,636,912 bytes keyed against
+/// 2,633,328 before (+3,584). A release build can be 400 bytes larger.
+const ESP_TDECK_TARGET: u32 = 2576;
 // The LilyGo T-Beam 1W targets (KiB): each is the first build of the image it covers (or the
 // larger of two), measured with the CI stand-in OTA key, rounded up to the next KiB. The board adds
 // to the RAK3112's images the PA fan task with the thermistor's ADC2 reading and its calibration
@@ -1441,7 +1525,13 @@ const ESP_TDECK_TARGET: u32 = 2572;
 /// 304 over the old target, which stopped that release.
 /// Raised from 1,286 to 1,287 KiB for the v1.19.0.1 release build: `lilygo_tbeam_1w_companion`
 /// 1,316,320 bytes in CI, and a release build was 400 larger in v1.19.0.1-rc.8, which left 144.
-const TBEAM_1W_COMPANION_TARGET: u32 = 1287;
+/// Raised from 1,287 to 1,288 KiB for the fixes of ZephCore 1.19.2 (long-path and uncut replies,
+/// checked `set` values, the offline queue): `lilygo_tbeam_1w_companion` 1,317,504 bytes keyed
+/// against 1,316,560 before (+944). A release build can be 400 bytes larger.
+/// Raised from 1,288 to 1,291 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `lilygo_tbeam_1w_companion` 1,321,184 bytes keyed
+/// against 1,317,488 before (+3,696). A release build can be 400 bytes larger.
+const TBEAM_1W_COMPANION_TARGET: u32 = 1291;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.
 /// Raised from 877 to 878 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the repeater 898,112 bytes keyed against 897,920 (+192).
@@ -1456,7 +1546,13 @@ const TBEAM_1W_COMPANION_TARGET: u32 = 1287;
 /// Raised from 888 to 898 KiB for the radio health check: `lilygo_tbeam_1w_repeater` 915,760 bytes
 /// keyed against 907,552 in CI before it (+8,208), and up to 918,480 with the other fixes of the
 /// 1.19.0.1 review.
-const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 898;
+/// Raised from 898 to 899 KiB for ZephCore 1.19.2's request filter (sweepers, the seven-day rule,
+/// the new table file): `lilygo_tbeam_1w_repeater` 919,568 bytes keyed against 917,776 before
+/// (+1,792). A release build can be 400 bytes larger.
+/// Raised from 899 to 902 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `lilygo_tbeam_1w_repeater` 922,592 bytes keyed against
+/// 919,568 before (+3,024). A release build can be 400 bytes larger.
+const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 902;
 /// Warn target (KiB) of the T-Beam 1W sensor (light sleep): measured 461,952 bytes (451.1 KiB).
 /// Raised from 452 to 453 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): 463,024 bytes keyed against 462,832 (+192).
 /// Raised from 453 to 456 KiB for the radio preset checks (each radio's own frequency range,
@@ -1470,7 +1566,10 @@ const TBEAM_1W_OTA_SLEEP_TARGET: u32 = 898;
 /// Raised from 464 to 473 KiB for the radio health check: `lilygo_tbeam_1w_sensor` 480,800 bytes
 /// keyed against 472,848 in CI before it (+7,952), and up to 483,328 with the other fixes of the
 /// 1.19.0.1 review.
-const TBEAM_1W_SENSOR_SLEEP_TARGET: u32 = 473;
+/// Raised from 473 to 474 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `lilygo_tbeam_1w_sensor` 484,832 bytes keyed against
+/// 482,288 before (+2,544). A release build can be 400 bytes larger.
+const TBEAM_1W_SENSOR_SLEEP_TARGET: u32 = 474;
 /// Warn target (KiB) of the T-Beam 1W KISS modem: measured 308,320 bytes (301.1 KiB).
 /// Raised from 302 to 303 KiB for the radio preset checks (each radio's own frequency range,
 /// transmit kept off after a refused preset): `lilygo_tbeam_1w_kiss` 309,680 bytes keyed
@@ -1481,7 +1580,10 @@ const TBEAM_1W_SENSOR_SLEEP_TARGET: u32 = 473;
 /// Raised from 305 to 311 KiB for the radio health check: `lilygo_tbeam_1w_kiss` 317,312 bytes
 /// keyed against 309,760 in CI before it (+7,552), and up to 317,312 with the other fixes of the
 /// 1.19.0.1 review.
-const TBEAM_1W_TARGET: u32 = 311;
+/// Raised from 311 to 312 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `lilygo_tbeam_1w_kiss` 318,576 bytes keyed against
+/// 317,152 before (+1,424). A release build can be 400 bytes larger.
+const TBEAM_1W_TARGET: u32 = 312;
 /// Warn target (KiB) of the T-Beam 1W observer: measured 1,029,216 bytes (1005.1 KiB).
 /// Raised from 1006 to 1007 KiB for the retained clock's unvouched GPS time marking in the shared
 /// clock code: CI measured 1,030,240 bytes at the warm-reset marking (96 bytes over), and keeping
@@ -1497,7 +1599,10 @@ const TBEAM_1W_TARGET: u32 = 311;
 /// Raised from 1,012 to 1,019 KiB for the radio health check: `lilygo_tbeam_1w_observer` 1,042,784
 /// bytes keyed against 1,034,704 in CI before it (+8,080), and up to 1,042,784 with the other fixes
 /// of the 1.19.0.1 review.
-const TBEAM_1W_OBSERVER_TARGET: u32 = 1019;
+/// Raised from 1,019 to 1,021 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `lilygo_tbeam_1w_observer` 1,044,880 bytes keyed against
+/// 1,043,008 before (+1,872). A release build can be 400 bytes larger.
+const TBEAM_1W_OBSERVER_TARGET: u32 = 1021;
 /// Warn target (KiB) of the T-Beam 1W uplink repeater and room server: measured the repeater
 /// 1,162,592 bytes (1135.3 KiB), which sets it, the room server 1,143,376. Raised 1 KiB for the
 /// GPS vouch's majority and tenure checks and the GPS signing ceiling (+32 bytes, the keyed
@@ -1516,7 +1621,13 @@ const TBEAM_1W_OBSERVER_TARGET: u32 = 1019;
 /// Raised from 1,149 to 1,159 KiB for the radio health check: `lilygo_tbeam_1w_repeater_uplink`
 /// 1,183,280 bytes keyed against 1,175,024 in CI before it (+8,256), and up to 1,185,552 with the
 /// other fixes of the 1.19.0.1 review.
-const TBEAM_1W_UPLINK_TARGET: u32 = 1159;
+/// Raised from 1,159 to 1,160 KiB for ZephCore 1.19.2's request filter (sweepers, the seven-day
+/// rule, the new table file): `lilygo_tbeam_1w_repeater_uplink` 1,187,424 bytes keyed against
+/// 1,185,312 before (+2,112). A release build can be 400 bytes larger.
+/// Raised from 1,160 to 1,163 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `lilygo_tbeam_1w_repeater_uplink` 1,190,208 bytes keyed
+/// against 1,187,424 before (+2,784). A release build can be 400 bytes larger.
+const TBEAM_1W_UPLINK_TARGET: u32 = 1163;
 /// Warn target (KiB) of the T-Beam 1W RS-232 bridge repeater: measured 911,616 bytes (890.3 KiB).
 /// Raised from 891 to 892 KiB for the retained clock marking a GPS time not vouched for across a warm reset (with the advert hold before it):
 /// 912,992 bytes keyed against 912,352 before (+640).
@@ -1534,7 +1645,13 @@ const TBEAM_1W_UPLINK_TARGET: u32 = 1159;
 /// Raised from 902 to 912 KiB for the radio health check: `lilygo_tbeam_1w_repeater_bridge_rs232`
 /// 930,240 bytes keyed against 922,096 in CI before it (+8,144), and up to 932,784 with the other
 /// fixes of the 1.19.0.1 review.
-const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 912;
+/// Raised from 912 to 913 KiB for ZephCore 1.19.2's request filter (sweepers, the seven-day rule,
+/// the new table file): `lilygo_tbeam_1w_repeater_bridge_rs232` 934,448 bytes keyed against 932,528
+/// before (+1,920). A release build can be 400 bytes larger.
+/// Raised from 913 to 916 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `lilygo_tbeam_1w_repeater_bridge_rs232` 937,440 bytes
+/// keyed against 934,448 before (+2,992). A release build can be 400 bytes larger.
+const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 916;
 /// Warn target (KiB) of the T-Beam 1W ESP-NOW bridge repeater: measured 916,752 bytes
 /// (895.3 KiB). Raised 1 KiB for the advert hold while a GPS time is not vouched for and the
 /// GPS window on an unset clock (+128 bytes, keyed 917,568 bytes, 896.06 KiB).
@@ -1554,7 +1671,13 @@ const TBEAM_1W_BRIDGE_RS232_TARGET: u32 = 912;
 /// Raised from 908 to 917 KiB for the radio health check: `lilygo_tbeam_1w_repeater_bridge_espnow`
 /// 935,280 bytes keyed against 927,296 in CI before it (+7,984), and up to 937,808 with the other
 /// fixes of the 1.19.0.1 review.
-const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 917;
+/// Raised from 917 to 918 KiB for ZephCore 1.19.2's request filter (sweepers, the seven-day rule,
+/// the new table file): `lilygo_tbeam_1w_repeater_bridge_espnow` 939,264 bytes keyed against
+/// 937,376 before (+1,888). A release build can be 400 bytes larger.
+/// Raised from 918 to 921 KiB for ZephCore 1.19.2's radio changes (recalibration on temperature
+/// drift, the paused backoff, one resend): `lilygo_tbeam_1w_repeater_bridge_espnow` 942,320 bytes
+/// keyed against 939,264 before (+3,056). A release build can be 400 bytes larger.
+const TBEAM_1W_BRIDGE_ESPNOW_TARGET: u32 = 921;
 
 // The Station G2 and T-Beam Supreme targets (KiB) are those of the closest older image. The first
 // keyed builds measured 3 to 32 KiB below them.
