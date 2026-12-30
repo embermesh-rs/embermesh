@@ -68,18 +68,22 @@ fn the_radio_supply_settles_before_the_radio_pins_are_taken() {
 }
 
 #[test]
-fn the_power_off_drops_the_supply_after_the_radio_lines_and_before_the_sleep() {
+fn both_sleeps_drop_the_supply_after_the_radio_lines() {
     for name in ["LORA_NSS_GPIO", "LORA_MOSI_GPIO", "LORA_SCK_GPIO"] {
         assert!(code(BOARD).contains(&std::format!("({name}, Level::Low)")));
     }
     let lib = code(LIB);
-    let body = &lib[lib.find("fn power_off(&mut self) -> !").expect("power_off")..];
-    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("no `{s}`"));
-    let nreset = at("chip::hold_pin(self.spec.lora_nreset, Level::Low)");
-    let pins = at("self.spec.off_pins");
-    let rail = at("chip::pmu::radio_rail_off()");
-    let sleep = at("boot::deep_sleep(");
-    assert!(nreset < pins && pins < rail && rail < sleep);
+    let at = |body: &str, s: &str| body.find(s).unwrap_or_else(|| panic!("no `{s}`"));
+    let hold = &lib[at(&lib, "fn hold_for_sleep(")..];
+    let nreset = at(hold, "chip::hold_pin(spec.lora_nreset, Level::Low)");
+    let pins = at(hold, "spec.off_pins");
+    let rail = at(hold, "chip::pmu::radio_rail_off()");
+    assert!(nreset < pins && pins < rail);
+    // The power-off and the hibernation hold the pins, and then sleep.
+    let off = &lib[at(&lib, "fn power_off(&mut self) -> !")..];
+    assert!(at(off, "hold_for_sleep(") < at(off, "boot::deep_sleep("));
+    let hibernate = code(include_str!("../../src/hibernate.rs"));
+    assert!(at(&hibernate, "hold_for_sleep(") < at(&hibernate, "boot::deep_sleep_for("));
 }
 
 #[test]

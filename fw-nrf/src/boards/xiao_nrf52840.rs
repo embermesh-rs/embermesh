@@ -86,6 +86,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     // red P0.26) go off (active low: the LED task cannot run once the executor halts, so a lit LED
     // would stay lit).
     off_pins: &[(0, 6, Level::High), (0, 26, Level::High)],
+    hibernate_keep: &[],
     // An SX1262 board.
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,

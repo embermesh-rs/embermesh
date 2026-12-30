@@ -129,6 +129,8 @@ pub static SPEC: BoardSpec = BoardSpec {
         (1, 3, Level::Low),
         (1, 4, Level::Low),
     ],
+    // P0.12 is the board power enable, and may feed the chip that waits.
+    hibernate_keep: &[(0, 12)],
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,
     // An SX1262 board.

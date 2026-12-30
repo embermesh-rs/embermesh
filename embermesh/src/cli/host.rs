@@ -15,6 +15,7 @@ use meshcore::time::{ClockError, TimeSource};
 
 use super::offgrid::OffgridResult;
 use super::region::RegionState;
+use crate::bootloader::GdfuBootloader;
 use crate::effects::ModemConfig;
 use crate::ext::flood_retry::FloodRetryStats;
 pub use crate::gps::guard::{AlertAccept, GpsGuard};
@@ -820,6 +821,14 @@ pub trait CliHost {
         0
     }
 
+    /// Which GDFU bootloader the chip has (`start gdfu.proxy`).
+    fn gdfu_bootloader(&mut self) -> GdfuBootloader {
+        GdfuBootloader::None
+    }
+    /// Server roles: the low battery holds the node in eco.
+    fn low_battery_auto_eco(&self) -> bool {
+        false
+    }
     /// `start ota`.
     fn ota_start(&mut self) -> OtaStart {
         OtaStart::Unavailable

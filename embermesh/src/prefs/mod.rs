@@ -11,6 +11,7 @@
 use core::ops::RangeInclusive;
 
 use crate::cli::offgrid::offgrid_active;
+use crate::ext::low_batt::Limits;
 
 pub mod json;
 pub mod legacy;
@@ -292,6 +293,17 @@ pub struct NodePrefs {
     /// Radiacode support. Defaults off and [`RC_DUTY_DEFAULT_SEC`].
     pub rad_on: u8,
     pub rad_duty: u32,
+    /// `zc.lowbatt` (ZephCore 1.19.2 `set lowbatt on|off`), default 0: the low-battery mode of the
+    /// server roles (see [`crate::ext::low_batt`]).
+    pub lowbatt_on: u8,
+    /// `zc.lb_eco`, `zc.lb_sleep` and `zc.lb_resume` (`set lowbatt.mv`), mV per cell: read them
+    /// together with [`lowbatt_limits`](Self::lowbatt_limits).
+    pub lowbatt_eco_mv: u16,
+    pub lowbatt_sleep_mv: u16,
+    pub lowbatt_resume_mv: u16,
+    /// `zc.eco` (`set eco on|off`), default 0: eco by hand; the node clears it when the battery
+    /// has recovered.
+    pub eco_on: u8,
     /// `zc.req_lim` (this port's `filter rate on|off`), default 1: the repeater refuses flood
     /// requests of a class that sends too many (see [`crate::ext::req_limit`]).
     pub req_limit: u8,
@@ -592,6 +604,11 @@ impl NodePrefs {
         fwd_sweep: 0,
         rad_on: 0,
         rad_duty: 0,
+        lowbatt_on: 0,
+        lowbatt_eco_mv: 0,
+        lowbatt_sleep_mv: 0,
+        lowbatt_resume_mv: 0,
+        eco_on: 0,
         req_limit: 0,
         ble_name: [0; 32],
         sf: 0,
@@ -681,6 +698,22 @@ impl NodePrefs {
         fan_hi: 0,
     };
 
+    /// The limits of the low-battery mode.
+    pub const fn lowbatt_limits(&self) -> Limits {
+        Limits {
+            eco: self.lowbatt_eco_mv,
+            sleep: self.lowbatt_sleep_mv,
+            resume: self.lowbatt_resume_mv,
+        }
+    }
+
+    /// Stores the limits of the low-battery mode.
+    pub const fn set_lowbatt_limits(&mut self, l: Limits) {
+        self.lowbatt_eco_mv = l.eco;
+        self.lowbatt_sleep_mv = l.sleep;
+        self.lowbatt_resume_mv = l.resume;
+    }
+
     /// `initNodePrefs()`: every field at ZephCore's default for `build`.
     pub fn new(build: &BuildDefaults) -> Self {
         let mut p = Self {
@@ -709,6 +742,11 @@ impl NodePrefs {
             fwd_sweep: 1,
             rad_on: 0,
             rad_duty: RC_DUTY_DEFAULT_SEC,
+            lowbatt_on: 0,
+            lowbatt_eco_mv: Limits::DEFAULT.eco,
+            lowbatt_sleep_mv: Limits::DEFAULT.sleep,
+            lowbatt_resume_mv: Limits::DEFAULT.resume,
+            eco_on: 0,
             req_limit: 1,
             ble_name: [0; 32],
             sf: DEFAULT_SPREADING_FACTOR,
@@ -1000,6 +1038,11 @@ impl NodePrefs {
         self.twin_guard = sane_bool(self.twin_guard, 1);
         self.rad_on = sane_bool(self.rad_on, 0);
         self.rad_duty = clamp_rad_duty(self.rad_duty);
+        self.lowbatt_on = sane_bool(self.lowbatt_on, 0);
+        self.eco_on = sane_bool(self.eco_on, 0);
+        if !self.lowbatt_limits().valid() {
+            self.set_lowbatt_limits(Limits::DEFAULT);
+        }
         if !(CAD_CEILING_MIN_S..=CAD_CEILING_MAX_S).contains(&self.cad_ceiling) {
             self.cad_ceiling = CAD_CEILING_DEFAULT_S;
         }

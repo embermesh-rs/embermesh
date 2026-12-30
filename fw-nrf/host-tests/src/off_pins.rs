@@ -228,6 +228,56 @@ fn the_rak_boards_drop_their_rails_and_the_leds_only() {
     );
 }
 
+/// The board's `hibernate_keep`.
+fn hibernate_keep(code: &str) -> Vec<(u8, u8)> {
+    let list = between(code, "hibernate_keep: &[", "]").expect("a `hibernate_keep` list");
+    list.split('(')
+        .skip(1)
+        .map(|t| {
+            let (port, pin) = t
+                .split(')')
+                .next()
+                .and_then(|t| t.split_once(','))
+                .expect("a pin");
+            (
+                port.trim().parse().expect("a port"),
+                pin.trim().parse().expect("a pin"),
+            )
+        })
+        .collect()
+}
+
+/// A divider that is on all the time is not raised for a reading. The hibernation reads the
+/// battery after the off pins, so without the divider it would never see it recover.
+#[test]
+fn the_hibernation_keeps_the_battery_divider_on() {
+    let mut dividers = 0;
+    for &(name, src, _) in BOARDS {
+        let code = code(src);
+        let off: Vec<(u8, u8)> = off_pins(&code).iter().map(|p| (p.0, p.1)).collect();
+        let keep = hibernate_keep(&code);
+        for pin in &keep {
+            assert!(off.contains(pin), "{name}: {pin:?} is no off pin");
+        }
+        if !code.contains("EnableMode::AlwaysOn") {
+            continue;
+        }
+        dividers += 1;
+        let pin = between(&code, "let vbat_enable = Output::new(p.P", ",").expect("the divider");
+        let (port, pin) = pin.split_once('_').expect("a pin");
+        let pin = (
+            port.parse().expect("a port"),
+            pin.parse().expect("a pin number"),
+        );
+        assert!(
+            !off.contains(&pin) || keep.contains(&pin),
+            "{name}: the divider {pin:?} goes off"
+        );
+    }
+    // The XIAO nRF52840 and the SenseCAP Solar, and the two nRF54L15 boards.
+    assert_eq!(dividers, 4);
+}
+
 #[test]
 fn every_board_module_is_covered() {
     let modules: Vec<&str> = MODULES

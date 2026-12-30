@@ -147,6 +147,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         (1, 2, Level::Low),
         (0, 7, Level::Low),
     ],
+    hibernate_keep: &[],
     default_tx_dbm: None,
     lr2021: None,
     // target.cpp's RF switch table and ZephCore's `rfsw-*`, DIO5 = bit 0, DIO6 = bit 1. RX

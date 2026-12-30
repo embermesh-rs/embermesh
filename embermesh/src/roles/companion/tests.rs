@@ -2426,11 +2426,12 @@ fn tcp_refuses_factory_reset() {
 }
 
 /// Over TCP the app's CLI cannot power the node off or put it in its flashing mode; `reboot` and
-/// `start ota` still run, and over a trusted link so do the three commands.
+/// `start ota` still run, and over a trusted link so do the others.
 #[test]
 fn tcp_refuses_dfu_and_power_off_only() {
     use crate::link::LinkTrust::{Trusted, Untrusted};
     let mut n = wifi_node(48);
+    n.rig.board.gdfu = crate::bootloader::GdfuBootloader::Proxy;
     let mut run = |trust, line: &str| {
         n.rig.link.trust = trust;
         n.drain();
@@ -2444,6 +2445,7 @@ fn tcp_refuses_dfu_and_power_off_only() {
     let refused = "Err - not available over WiFi, use USB or Bluetooth";
     for (line, reply) in [
         ("start dfu", "OK - rebooting to UF2 DFU"),
+        ("start gdfu.proxy", "OK - rebooting to GDFU proxy"),
         ("poweroff", "OK - powering off"),
         ("shutdown", "OK - powering off"),
         // Anything after the word is ignored, as in ZephCore.
@@ -2458,8 +2460,8 @@ fn tcp_refuses_dfu_and_power_off_only() {
             );
             let (reboot, power_off, text) = run(Trusted, &l);
             assert_eq!(text, std::format!("{tag}{reply}"), "{l}");
-            assert_eq!(power_off, line != "start dfu", "{l}");
-            assert_eq!(reboot.is_some(), line == "start dfu", "{l}");
+            assert_eq!(power_off, !line.starts_with("start"), "{l}");
+            assert_eq!(reboot.is_some(), line.starts_with("start"), "{l}");
         }
         // Commands are case-sensitive: in capitals they are no commands, over any link.
         for l in [
@@ -2487,12 +2489,15 @@ fn tcp_refuses_dfu_and_power_off_through_the_v_contact() {
     let mut build = cfg();
     build.cli_caps.companion_wifi = true;
     let mut n = Node::boot_with(49, vc_store(), 0, &build).0;
+    n.rig.board.gdfu = crate::bootloader::GdfuBootloader::Proxy;
     n.rig.link.connect();
     n.step();
     vc_session(&mut n);
     let lines = [
         "start dfu",
         "Start dfu",
+        "start gdfu.proxy",
+        "Start gdfu.proxy",
         "poweroff",
         "Poweroff",
         "Shutdown",

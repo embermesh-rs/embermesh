@@ -52,6 +52,7 @@ use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{NodePrefs, cstr_bytes};
 use crate::role::Slot;
 use crate::roles::repeater::{SERVER_RESPONSE_DELAY_MS, TXT_ACK_DELAY_MS};
+use crate::roles::server::low_batt::LowBattery;
 use crate::roles::server::owner::owner_info_reply;
 use crate::roles::server::pktlog::PacketLog;
 use crate::roles::server::scope::send_flood_scoped;
@@ -123,6 +124,8 @@ fn until(now: u32, deadline: u32) -> u32 {
 #[derive(Debug)]
 pub struct RoomMesh<A = NoUplink> {
     pub(crate) prefs: NodePrefs,
+    /// The low-battery mode; its eco lies over the prefs.
+    pub(crate) low_batt: LowBattery,
     /// Set by [`init`](Self::init); a [`Slot`] because `CliCaps` has niches.
     caps: Slot<CliCaps>,
     fw_version: Option<&'static str>,
@@ -198,6 +201,7 @@ impl<A: UplinkHook> RoomMesh<A> {
     pub(crate) const fn blank(uplink: A) -> Self {
         Self {
             prefs: NodePrefs::BLANK,
+            low_batt: LowBattery::new(),
             caps: Slot::Empty,
             fw_version: None,
             build_date: None,

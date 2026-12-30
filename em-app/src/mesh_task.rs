@@ -309,13 +309,14 @@ fn merge_halt(role: Option<Halt>, platform: Option<Halt>) -> Option<Halt> {
     }
 }
 
-/// Writes the shutdown reason before a power-off (`U` for the user, `L` for a low battery), so the
-/// next boot can say why. Best effort: a failed write is logged and the node still powers off. A
-/// reboot, and a low-battery power-off the app was already told about, record nothing.
+/// Writes the shutdown reason before a power-off or a hibernation (`U` for the user, `L` for a low
+/// battery), so the next boot can say why. Best effort: a failed write is logged and the node still
+/// goes down. A reboot, and a low-battery power-off the app was already told about, record nothing.
 async fn record_halt_reason<S: Storage>(s: &mut S, h: Halt) {
     let code = match h {
         Halt::PowerOff => SHUTDOWN_USER,
-        Halt::LowBattery => SHUTDOWN_LOW_VOLTAGE,
+        // A hibernation leaves the same mark: the next boot goes by it (`hibernate_at_boot`).
+        Halt::LowBattery | Halt::Hibernate => SHUTDOWN_LOW_VOLTAGE,
         // The app was told live; the next boot must not report it again (ZephCore).
         Halt::LowBatteryNotified | Halt::Reboot(_) => return,
     };
@@ -1251,6 +1252,11 @@ mod tests {
         assert_eq!(merge_halt(reboot, off), off);
         assert_eq!(merge_halt(reboot, low), low);
         assert_eq!(merge_halt(off, reboot), off);
+        // A hibernation is no power-off, and the role's own halt comes before a reboot.
+        let hib = Some(Halt::Hibernate);
+        assert_eq!(merge_halt(hib, reboot), hib);
+        assert_eq!(merge_halt(hib, off), off);
+        assert_eq!(merge_halt(off, hib), off);
         // Two power-offs: the role's reason stays.
         assert_eq!(merge_halt(low, off), low);
         assert_eq!(merge_halt(off, low), off);
@@ -1261,7 +1267,11 @@ mod tests {
         use embermesh::datastore::{SHUTDOWN_REASON, take_shutdown_reason};
         use embermesh::storage::Storage as _;
         use embermesh::storage::ram::block_on;
-        for (h, want) in [(Halt::PowerOff, 0x55), (Halt::LowBattery, 0x4C)] {
+        for (h, want) in [
+            (Halt::PowerOff, 0x55),
+            (Halt::LowBattery, 0x4C),
+            (Halt::Hibernate, 0x4C),
+        ] {
             let mut s = Store::new();
             block_on(record_halt_reason(&mut s, h));
             assert_eq!(block_on(take_shutdown_reason(&mut s)), Ok(want));
@@ -1277,6 +1287,26 @@ mod tests {
         s.fail_writes = 1;
         block_on(record_halt_reason(&mut s, Halt::LowBattery));
         assert_eq!(block_on(take_shutdown_reason(&mut s)), Ok(0));
+    }
+
+    /// The flash cannot be written: the mark in the retained RAM alone keeps a hibernating node
+    /// down when its cell recovers a little without the load.
+    #[test]
+    fn a_failing_store_does_not_start_a_hibernating_node_early() {
+        use embermesh::datastore::take_shutdown_reason;
+        use embermesh::ext::low_batt::{Limits, hibernate_at_boot, was_hibernating};
+        use embermesh::storage::ram::block_on;
+        let mut s = Store::new();
+        s.fail_writes = u32::MAX;
+        block_on(record_halt_reason(&mut s, Halt::Hibernate));
+        let code = block_on(take_shutdown_reason(&mut s)).unwrap_or(0);
+        assert_eq!(code, 0);
+        let lim = Limits::DEFAULT;
+        let rebound = lim.sleep + 100;
+        let down = |retained| hibernate_at_boot(rebound, &lim, was_hibernating(code, retained));
+        assert!(down(true) && !down(false));
+        // The mark in the flash alone does too, after a power loss.
+        assert!(was_hibernating(SHUTDOWN_LOW_VOLTAGE, false));
     }
 
     /// A role that only boots, to see the boot call path.

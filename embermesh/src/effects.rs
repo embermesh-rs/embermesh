@@ -153,6 +153,8 @@ pub struct Effects {
     /// With `low_battery`: the app was told live (the companion's v-contact notice), so the
     /// `Low Voltage` reason is not saved for the next boot to report again.
     pub low_battery_quiet: bool,
+    /// Restart to wait for the battery with the radio off (a server role's low-battery mode).
+    pub hibernate: bool,
     /// Erase the whole file system and the BLE bonds (`erase`); `reboot` is also set.
     pub factory_reset: bool,
     /// Send a self-advertisement.
@@ -181,6 +183,7 @@ impl Effects {
         power_off: false,
         low_battery: false,
         low_battery_quiet: false,
+        hibernate: false,
         factory_reset: false,
         advert: None,
         discover_neighbors: false,

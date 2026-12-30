@@ -50,6 +50,8 @@ pub struct ResetInfo {
     pub panic: Option<PanicMark>,
     /// Unclean boots in a row carried into this boot (0 after a deliberate reset).
     pub carried: u8,
+    /// The node was hibernating on a low battery, or went down to (the retained RAM's mark).
+    pub hibernating: bool,
 }
 
 impl ResetInfo {
@@ -71,6 +73,7 @@ pub fn take_reset_info() -> ResetInfo {
     // A watchdog reset clears `GPREGRET2` (measured on the Heltec T1), so fall back to the copy
     // kept in the retained RAM, which survives it. It can survive a short power dip too, which
     // clears the register: `carried_from` does not carry it across one.
+    let hibernating = retained::load_hibernating();
     let register = PanicMark::decode(soc::marker_read());
     let ram = retained::load_mark().and_then(PanicMark::decode);
     let panic = register.or(ram);
@@ -86,6 +89,7 @@ pub fn take_reset_info() -> ResetInfo {
         reason,
         panic,
         carried,
+        hibernating,
     }
 }
 
@@ -111,6 +115,14 @@ fn write_marker(raw: u8) {
 pub fn reboot() -> ! {
     retained::store_estimate();
     clear_marker();
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
+/// Resets into this firmware, whose boot check then waits for the battery.
+pub fn reboot_to_hibernate() -> ! {
+    retained::store_estimate();
+    clear_marker();
+    retained::store_hibernating();
     cortex_m::peripheral::SCB::sys_reset()
 }
 

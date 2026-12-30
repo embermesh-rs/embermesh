@@ -1975,6 +1975,10 @@ fn the_cause_of_a_halt_is_who_asked_for_it() {
     n.say("reboot");
     n.halt(Halt::LowBattery);
     assert_eq!(n.events().last().unwrap(), "halt Other");
+    let mut n = XNode::new();
+    n.say("reboot");
+    n.halt(Halt::Hibernate);
+    assert_eq!(n.events().last().unwrap(), "halt Other");
 }
 
 /// The platform halts between the step that staged something and its save.

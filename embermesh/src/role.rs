@@ -109,7 +109,7 @@ pub trait Role {
     /// Sync, never blocks. On any event, service everything due: link and console input,
     /// `mesh.poll`, `mesh.maintenance` when `ms_until_maintenance == Some(0)`, queued remote
     /// CLI, own timers. Spurious events are harmless. The returned [`Effects`] carries only
-    /// `save`, `reboot`, `power_off` and `factory_reset`.
+    /// `save`, `reboot`, `power_off`, `hibernate` and `factory_reset`.
     fn on_event(&mut self, ev: MeshEvent, sys: &mut Sys<'_>) -> Effects;
 
     /// Absolute wrapping-ms deadline: the soonest of the last `Wake::At` (`Wake::Now` is
@@ -426,6 +426,9 @@ pub enum Halt {
     /// companion's v-contact notice): no shutdown reason is saved, so the next boot does not
     /// report it again (ZephCore `PowerPolicy`).
     LowBatteryNotified,
+    /// Restart to wait for the battery (a server role's low-battery mode): the shutdown reason
+    /// `L` tells the next boot to stay down, before its radio starts, until the resume limit.
+    Hibernate,
 }
 
 impl Halt {
@@ -541,6 +544,8 @@ impl<Ro: Role> Driver<Ro> {
             Some(Halt::LowBattery)
         } else if fx.power_off {
             Some(Halt::PowerOff)
+        } else if fx.hibernate {
+            Some(Halt::Hibernate)
         } else {
             fx.reboot.map(Halt::Reboot)
         };
@@ -932,6 +937,49 @@ mod tests {
             rig.clock.set(REBOOT_DELAY_MS);
             assert_eq!(d.step(MeshEvent::NONE, &mut rig.sys()).halt, Some(first));
         }
+    }
+
+    #[test]
+    fn hibernate_ranks_between_reboot_and_power_off() {
+        let halted = |first: Effects, second: Effects| {
+            let mut rig = Rig::new();
+            let mut d = driver();
+            d.role_mut().fx = first;
+            assert_eq!(d.step(MeshEvent::TIMER, &mut rig.sys()).halt, None);
+            d.role_mut().fx = second;
+            assert_eq!(d.step(MeshEvent::TIMER, &mut rig.sys()).halt, None);
+            rig.clock.set(REBOOT_DELAY_MS);
+            d.step(MeshEvent::TIMER, &mut rig.sys()).halt
+        };
+        let hibernate = Effects {
+            hibernate: true,
+            ..Effects::NONE
+        };
+        let off = Effects {
+            power_off: true,
+            ..Effects::NONE
+        };
+        let reboot = Effects {
+            reboot: Some(RebootKind::Normal),
+            ..Effects::NONE
+        };
+        assert_eq!(halted(hibernate, Effects::NONE), Some(Halt::Hibernate));
+        // In one step: a power-off wins, a reboot loses.
+        let both = |fx: Effects| Effects {
+            hibernate: true,
+            ..fx
+        };
+        assert_eq!(halted(both(off), Effects::NONE), Some(Halt::PowerOff));
+        assert_eq!(halted(both(reboot), Effects::NONE), Some(Halt::Hibernate));
+        // One after the other: only a power-off replaces an armed halt.
+        assert_eq!(halted(hibernate, off), Some(Halt::PowerOff));
+        assert_eq!(halted(off, hibernate), Some(Halt::PowerOff));
+        assert_eq!(halted(hibernate, reboot), Some(Halt::Hibernate));
+        assert_eq!(
+            halted(reboot, hibernate),
+            Some(Halt::Reboot(RebootKind::Normal))
+        );
+        assert!(!Halt::Hibernate.is_power_off() && !Halt::Hibernate.is_low_battery());
     }
 
     #[test]

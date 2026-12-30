@@ -51,6 +51,7 @@ pub mod chip;
 pub mod display;
 #[cfg(feature = "hang-test")]
 pub mod hang_test;
+pub mod hibernate;
 #[cfg(feature = "nrf52840")]
 pub mod maint;
 #[cfg(feature = "dev-stats")]
@@ -78,6 +79,7 @@ use embedded_storage::nor_flash::NorFlash;
 use embermesh::cli::{CliCaps, DfuSupport, Role as CliRole};
 use embermesh::clock::WallClock;
 use embermesh::effects::RebootKind;
+use embermesh::ext::low_batt::was_hibernating;
 use embermesh::extension::crash::Start;
 use embermesh::link::CompanionLink;
 use embermesh::prefs::{BuildDefaults, NodePrefs, RadioKind};
@@ -507,8 +509,17 @@ pub async fn board_task(
     #[cfg(not(feature = "dev-stats"))]
     let _ = radio;
     loop {
+        // Up to the next reading, so that two readings are never much more than their period
+        // apart: the low-battery mode counts one every 31 s and must not count one twice.
+        let mut wait = FEED_PERIOD;
+        if sampler.is_some() {
+            let left = BATTERY_PERIOD
+                .as_ticks()
+                .saturating_sub(last_sample.elapsed().as_ticks());
+            wait = wait.min(Duration::from_ticks(left));
+        }
         let requested = matches!(
-            select(Timer::after(FEED_PERIOD), BATTERY_REQUEST.wait()).await,
+            select(Timer::after(wait), BATTERY_REQUEST.wait()).await,
             Either::Second(())
         );
         if health.observe(Instant::now().as_millis(), wdt::heartbeat()) {
@@ -532,9 +543,8 @@ pub async fn board_task(
             && ((requested && age >= BATTERY_MIN_AGE) || age >= BATTERY_PERIOD)
         {
             last_sample = Instant::now();
-            if let Some(mv) = s.sample_mv().await {
-                board::publish_battery_mv(mv);
-            }
+            // A failed reading is no reading: the last one, kept, would count again as a new one.
+            board::publish_battery_mv(s.sample_mv().await.unwrap_or(0));
         }
         #[cfg(feature = "dev-stats")]
         if last_stats.elapsed() >= STATS_PERIOD {
@@ -685,6 +695,8 @@ impl MeshHooks for Hooks {
         match h {
             // WifiOta is ESP32-only: no nRF board asks for it.
             Halt::Reboot(RebootKind::Normal | RebootKind::WifiOta) => boot::reboot(),
+            // A restart too: the boot check does the waiting.
+            Halt::Hibernate => boot::reboot_to_hibernate(),
             Halt::Reboot(RebootKind::Bootloader) => boot::reboot_to_bootloader(),
             Halt::Reboot(RebootKind::BleOta) => boot::reboot_to_ota(),
             Halt::PowerOff | Halt::LowBattery | Halt::LowBatteryNotified => self.power_off(),
@@ -974,15 +986,22 @@ where
     // Why the last run powered off: read once (the marker is removed), shown by `get
     // pwrmgt.bootreason`.
     let shutdown = match embermesh::datastore::take_shutdown_reason(&mut store).await {
-        Ok(code) => embermesh::datastore::shutdown_reason_str(code),
+        Ok(code) => code,
         Err(e) => {
             warn!("shutdown reason unreadable: {e}");
-            embermesh::datastore::shutdown_reason_str(embermesh::datastore::SHUTDOWN_NONE)
+            embermesh::datastore::SHUTDOWN_NONE
         }
     };
+    let was_hibernating = was_hibernating(shutdown, reset.hibernating);
+    let shutdown = if was_hibernating {
+        embermesh::datastore::SHUTDOWN_LOW_VOLTAGE
+    } else {
+        shutdown
+    };
+    let shutdown = embermesh::datastore::shutdown_reason_str(shutdown);
     info!("last shutdown: {shutdown}");
     nrf_board.set_shutdown_reason(shutdown);
-    let sampler = match battery {
+    let mut sampler = match battery {
         Some(hw) => {
             let mut s = BatterySampler::new(saadc, hw).await;
             if let Some(mv) = s.sample_mv().await {
@@ -1053,6 +1072,27 @@ where
         // A GPS time that was not vouched for before the reset anchors nothing now either.
         let gps = io.board.gps();
         em_app::clock::trust_restored(driver.role_mut(), gps, r, io.wall.now(), ms.millis());
+    }
+
+    // The low-battery mode of a server role: with a low battery the node waits here and restarts.
+    if matches!(
+        Ro::KIND,
+        RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor
+    ) {
+        hibernate::boot_check(
+            spec,
+            driver.role().prefs(),
+            hibernate::Boot {
+                battery_mv: io.board.boot_voltage_mv(),
+                cells: cfg.cli_caps.battery_cells(),
+                was_hibernating,
+                pin_reset: pure::reset::by_pin(reset.reason),
+            },
+            &mut sampler,
+            &wdt_p,
+            &mut store,
+        )
+        .await;
     }
 
     // (12) The radio service on the radio executor.

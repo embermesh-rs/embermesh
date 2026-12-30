@@ -1393,6 +1393,14 @@ impl Sim {
                     self.say(format!("error: {e}"));
                 }
             }
+            // The simulated battery does not recover by itself, so a hibernating node would stay
+            // down: it only restarts here.
+            Halt::Hibernate => {
+                self.say(format!("{name}: hibernating (restarted) at {t} ms"));
+                if let Err(e) = self.restart(id) {
+                    self.say(format!("error: {e}"));
+                }
+            }
             Halt::PowerOff | Halt::LowBattery | Halt::LowBatteryNotified => {
                 self.say(format!("{name}: powered off at {t} ms"));
                 self.power_off(id);

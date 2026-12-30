@@ -23,7 +23,7 @@ use esp_hal::gpio::{AnyPin, Flex, InputConfig, Level, OutputConfig, Pull};
 use esp_hal::peripherals::{ADC1, GPIO1, GPIO4};
 use log::{info, warn};
 
-use super::adc1_oneshot::{efuse_calibration, lend_faulted, read_channel};
+use super::adc1_oneshot::{Calibration, ReadError, efuse_calibration, lend_faulted, read_channel};
 use crate::pure::battery_adc::{
     AdcCtrl, BatterySpec, PERIOD_SECS, SAMPLES, SETTLE_MS, cell_mv, ctrl_level_high, mean_raw10,
     probe_active_high,
@@ -129,46 +129,118 @@ impl Switch {
     }
 }
 
-/// Reads the battery at start and every [`PERIOD_SECS`] s. Ends at once on a chip without the
-/// ADC calibration, or after a lend fault since the last power-on (no reading then).
-#[embassy_executor::task]
-pub async fn battery_task(spec: BatterySpec, hw: BatteryHw) {
-    let BatteryHw {
-        _gpio1,
-        _gpio4,
-        ctrl,
-    } = hw;
-    if lend_faulted() {
-        warn!("battery: off until the next power-on (ADC1 was not given back cleanly)");
-        return;
+/// One reading.
+struct Reading {
+    /// The battery in mV, `None` without one.
+    mv: Option<u16>,
+    /// The mean of the samples in 10 bits, for the log.
+    raw10: u16,
+    /// The calibrated pad voltage in mV, only for comparison with MeshCore's scale.
+    pad: u16,
+    /// How long ADC1 was borrowed, in µs.
+    lent_us: u32,
+}
+
+/// Reads a board's battery divider: once at boot for the low-battery mode ([`Reader::read_now`]),
+/// then for [`battery_task`].
+pub struct Reader {
+    spec: BatterySpec,
+    cal: Calibration,
+    switch: Switch,
+    /// Held so nothing else drives the pads, see [`BatteryHw`].
+    _gpio1: Option<AdcPin<GPIO1<'static>, ADC1<'static>>>,
+    _gpio4: Option<AdcPin<GPIO4<'static>, ADC1<'static>>>,
+}
+
+impl core::fmt::Debug for Reader {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Reader")
+            .field("spec", &self.spec)
+            .finish_non_exhaustive()
     }
-    let Some(cal) = efuse_calibration() else {
-        warn!("battery: no ADC calibration in eFuse; no battery reading");
-        return;
-    };
-    let mut switch = Switch::new(spec.ctrl, ctrl);
-    info!(
-        "battery: ADC1 init code {}, control line {:?}, active {}",
-        cal.init_code,
-        spec.ctrl,
-        if switch.active_high { "high" } else { "low" }
-    );
-    let mut raw = [0u16; SAMPLES];
+}
+
+impl Reader {
+    /// The reader of `hw`; `None` on a chip without the ADC calibration, or after a lend fault
+    /// since the last power-on (no reading then).
+    pub fn new(spec: BatterySpec, hw: BatteryHw) -> Option<Self> {
+        let BatteryHw {
+            _gpio1,
+            _gpio4,
+            ctrl,
+        } = hw;
+        if lend_faulted() {
+            warn!("battery: off until the next power-on (ADC1 was not given back cleanly)");
+            return None;
+        }
+        let Some(cal) = efuse_calibration() else {
+            warn!("battery: no ADC calibration in eFuse; no battery reading");
+            return None;
+        };
+        let switch = Switch::new(spec.ctrl, ctrl);
+        info!(
+            "battery: ADC1 init code {}, control line {:?}, active {}",
+            cal.init_code,
+            spec.ctrl,
+            if switch.active_high { "high" } else { "low" }
+        );
+        Some(Self {
+            spec,
+            cal,
+            switch,
+            _gpio1,
+            _gpio4,
+        })
+    }
+
+    /// Switches the divider on, waits for it to settle, borrows ADC1 for the samples and caches
+    /// the result for [`mv`].
+    async fn read(&mut self) -> Result<Reading, ReadError> {
+        let mut raw = [0u16; SAMPLES];
+        self.switch.set(true);
+        Timer::after(Duration::from_millis(SETTLE_MS)).await;
+        let result = read_channel(self.spec.channel, self.cal.init_code, &mut raw);
+        self.switch.set(false);
+        // A failed reading is no reading: the last one, kept, would count again as a new one.
+        let lent_us = result.inspect_err(|_| MV.store(0, Ordering::Relaxed))?;
+        let mv = cell_mv(&self.spec, &raw);
+        MV.store(mv.unwrap_or(0), Ordering::Relaxed);
+        let sum: u32 = raw.iter().map(|&r| u32::from(r)).sum();
+        Ok(Reading {
+            mv,
+            raw10: mean_raw10(&raw).unwrap_or(0),
+            pad: self
+                .cal
+                .pad_mv(u16::try_from(sum / SAMPLES as u32).unwrap_or(u16::MAX)),
+            lent_us,
+        })
+    }
+
+    /// One reading at boot, in mV; `None` without a battery or when the reading failed.
+    pub async fn read_now(&mut self) -> Option<u16> {
+        match self.read().await {
+            Ok(r) => r.mv,
+            Err(e) => {
+                warn!("battery: no reading: {e:?}");
+                None
+            }
+        }
+    }
+}
+
+/// Reads the battery at start and every [`PERIOD_SECS`] s.
+#[embassy_executor::task]
+pub async fn battery_task(mut reader: Reader) {
     // The value last logged at INFO (`None`: no battery, or nothing logged yet).
     let mut shown: Option<Option<u16>> = None;
     loop {
-        switch.set(true);
-        Timer::after(Duration::from_millis(SETTLE_MS)).await;
-        let result = read_channel(spec.channel, cal.init_code, &mut raw);
-        switch.set(false);
-        match result {
-            Ok(us) => {
-                let mv = cell_mv(&spec, &raw);
-                MV.store(mv.unwrap_or(0), Ordering::Relaxed);
-                let raw10 = mean_raw10(&raw).unwrap_or(0);
-                // The calibrated pad voltage, only for comparison with MeshCore's scale.
-                let sum: u32 = raw.iter().map(|&r| u32::from(r)).sum();
-                let pad = cal.pad_mv(u16::try_from(sum / SAMPLES as u32).unwrap_or(u16::MAX));
+        match reader.read().await {
+            Ok(Reading {
+                mv,
+                raw10,
+                pad,
+                lent_us: us,
+            }) => {
                 // INFO when the reading moved by 50 mV or more since the last one logged at
                 // INFO, or the battery came or went; every reading at DEBUG.
                 let moved = match (shown, mv) {

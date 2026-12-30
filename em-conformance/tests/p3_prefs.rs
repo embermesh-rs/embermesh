@@ -12,10 +12,6 @@ use embermesh::prefs::json::{
 use embermesh::prefs::{BuildDefaults, NodePrefs};
 use serde_json::Value;
 
-#[path = "common/low_battery.rs"]
-mod low_battery;
-use low_battery::without_low_battery_keys;
-
 /// Deliberate divergences: `(case id, reason)`.
 const ALLOW: &[(&str, &str)] = &[
     (
@@ -107,9 +103,6 @@ fn without_refused_preset(oracle: &str) -> String {
         .replacen(",tx:14,", ",tx:22,", 1)
 }
 
-/// Texts the oracle wrote with the low-battery keys: every repeater and room server case.
-const LOW_BATTERY_TEXTS: usize = 112;
-
 /// Integer tokens of an input text.
 fn int_tokens(t: &str) -> Vec<i128> {
     t.split([',', '{', '}', ':'])
@@ -167,7 +160,6 @@ fn prefs_vectors() {
     let cases = doc["cases"].as_array().unwrap();
     let mut fails = vec![];
     let mut allowed: Vec<String> = vec![];
-    let mut low_battery_texts = 0;
     for c in cases {
         let id = c["id"].as_str().unwrap();
         let n_before = fails.len();
@@ -177,8 +169,7 @@ fn prefs_vectors() {
         let input = i.get("text").map(|t| unhex(t.as_str().unwrap()));
         let (ok, text) = run(role, input.as_deref());
         let want = unhex(e["text"].as_str().unwrap());
-        let want = without_low_battery_keys(&lossy(&want), &mut low_battery_texts);
-        let want = without_refused_preset(&want).into_bytes();
+        let want = without_refused_preset(&lossy(&want)).into_bytes();
         let want = if role == "companion" {
             want
         } else {
@@ -231,7 +222,6 @@ fn prefs_vectors() {
         println!("{f}");
     }
     assert!(fails.is_empty(), "{} prefs divergences", fails.len());
-    assert_eq!(low_battery_texts, LOW_BATTERY_TEXTS, "low-battery keys");
 }
 
 /// Re-proves each allow-list reason from the data. For the `atol` entries: the input holds an
@@ -261,7 +251,6 @@ fn allow_list_rationales_hold() {
             !ours.contains("ro_pass"),
             "{id}: EmberMesh omits an empty ro_pass"
         );
-        let out = without_low_battery_keys(&out, &mut 0);
         assert_eq!(without_empty_ro_pass(&out, &ours), ours, "{id}");
     }
     // The guard normalization: a guard build writes the default keys, EmberMesh does not.

@@ -21,6 +21,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use embermesh::board::Board;
+use embermesh::bootloader::GdfuBootloader;
 use embermesh::cli::{OtaStart, OtaStop};
 use embermesh::storage::StorageUsage;
 use heapless::{String, Vec};
@@ -176,6 +177,10 @@ pub struct BoardSpec {
     /// rail left on keeps drawing and a lit LED stays lit). The GPS rail has its own
     /// path ([`crate::chip::gps::shutdown`]) and the LoRa NRESET is held by the radio's sleep.
     pub off_pins: &'static [(u8, u8, Level)],
+    /// The pins of [`off_pins`](Self::off_pins), as `(port, pin)`, that keep their level while the
+    /// node hibernates on a low battery: what the battery reading or the chip itself needs.
+    /// In System OFF, which reads nothing, they go off too.
+    pub hibernate_keep: &'static [(u8, u8)],
     /// The TX power a fresh node starts with, dBm, when the board sets one (ZephCore's
     /// `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in its `board.conf`); `None` is the SX1262's
     /// 22 dBm. Either way never above `lora.max_power_dbm`.
@@ -520,6 +525,10 @@ impl Board for NrfBoard {
         self.bootloader
     }
 
+    fn gdfu_bootloader(&mut self) -> GdfuBootloader {
+        crate::chip::soc::gdfu_bootloader()
+    }
+
     fn manufacturer(&self) -> &str {
         self.spec.manufacturer
     }
@@ -540,6 +549,10 @@ impl Board for NrfBoard {
 
     fn external_powered(&mut self) -> Option<bool> {
         crate::chip::soc::external_power()
+    }
+
+    fn set_leds_off(&mut self, off: bool) {
+        LEDS_OFF.store(off, Ordering::Relaxed);
     }
 
     fn reset_reason(&self) -> &str {

@@ -8,6 +8,7 @@ pub mod dead_pair;
 pub mod flood_retry;
 pub mod image_cal;
 pub mod lbt_backoff;
+pub mod low_batt;
 pub mod power_policy;
 pub mod rate_limiter;
 pub mod req_limit;

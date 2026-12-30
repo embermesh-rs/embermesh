@@ -93,6 +93,18 @@ pub const NRF54L_CLASSES: ResetClasses = ResetClasses {
     deliberate_over_unclean: nrf54l::SREQ,
 };
 
+// One bit for both chips, for [`by_pin`].
+const _: () = assert!(RESETPIN == nrf54l::RESETPIN);
+
+/// Whether a press of the reset button started this boot: the raw RESETREAS has the pin's bit. The
+/// bits beside it do not matter, because a pin reset can set others falsely (nRF52840 erratum 136,
+/// "Bits in RESETREAS are set when they should not be"; Nordic's start-up code clears them on both
+/// chips). Every boot clears the register, so the bit is never an earlier reset's. A watchdog or a
+/// soft reset does not set it, and a power-on or a brown-out leaves no bit at all.
+pub const fn by_pin(reasons: u32) -> bool {
+    reasons & RESETPIN != 0
+}
+
 /// Longest reset reason text (the labels plus a panic note).
 pub const REASON_LEN: usize = 112;
 
@@ -151,6 +163,18 @@ mod tests {
 
     fn text54(reasons: u32) -> String<REASON_LEN> {
         reset_reason_text_por::<false>(NRF54L_LABELS, reasons, None)
+    }
+
+    #[test]
+    fn the_pin_bit_is_the_button_whatever_is_beside_it() {
+        assert!(by_pin(RESETPIN) && by_pin(nrf54l::RESETPIN) && by_pin(u32::MAX));
+        // A power-on or a brown-out.
+        assert!(!by_pin(0));
+        for bit in 1..32 {
+            assert!(!by_pin(1 << bit), "bit {bit}");
+            assert!(by_pin(RESETPIN | 1 << bit), "pin and bit {bit}");
+        }
+        assert!(!by_pin(!RESETPIN));
     }
 
     #[test]

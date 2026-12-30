@@ -1,6 +1,6 @@
 //! The retained wall clock and boot marker in RTC fast memory.
 //!
-//! Eleven words (the tenth keeps the handheld's Bluetooth update lock and is unused elsewhere, the last holds the slew lead): three of clock (`em_app::clock::encode`: magic, time, check word), one of boot
+//! Twelve words (the tenth keeps the handheld's Bluetooth update lock and is unused elsewhere, the eleventh holds the slew lead, the last says that a node hibernates on a low battery): three of clock (`em_app::clock::encode`: magic, time, check word), one of boot
 //! marker (magic, check byte, marker byte), one OTA-mode request (magic, check byte, 1), which
 //! the next boot takes and clears, and four of the OTA hotspot's key seed (three random words and
 //! a check word), which the next boot takes and clears as well. The block is a `#[ram(unstable(rtc_fast, persistent))]`
@@ -18,8 +18,8 @@
 
 /// Words of the block: three of clock (`em_app::clock::encode_now`), one of boot marker, one of OTA
 /// request, four of OTA key seed, one of the handheld's Bluetooth update gate (unused on the
-/// other images), and one of slew lead.
-pub(crate) const WORDS: usize = 11;
+/// other images), one of slew lead and one of hibernation.
+pub(crate) const WORDS: usize = 12;
 /// Index of the handheld's Bluetooth update gate word (`BleGate::to_word`: its own magic and
 /// check byte; anything else, such as power-on zero, is a clean gate).
 #[cfg(feature = "handheld-ota")]
@@ -27,6 +27,8 @@ pub(crate) const BLE_GATE_WORD: usize = 9;
 /// Index of the slew-lead word (`em_app::clock::encode_lead`). Older images do not know it.
 /// Index 9 is the handheld's gate word, so this one sits after it on every image.
 pub(crate) const LEAD_WORD: usize = 10;
+/// Index of the hibernation word. Older images do not know it.
+pub(crate) const HIBERNATE_WORD: usize = 11;
 /// Index of the boot-marker word.
 pub(crate) const MARK_WORD: usize = 3;
 /// Index of the OTA-mode request word.
@@ -37,6 +39,9 @@ pub(crate) const MARK_MAGIC: u32 = 0xB007_0000;
 pub(crate) const OTA_MAGIC: u32 = 0x07A0_0000;
 /// The OTA request word: the magic, the check byte (complement of 1) and 1.
 pub(crate) const OTA_REQUEST: u32 = OTA_MAGIC | ((!1u8 as u32) << 8) | 1;
+
+/// The hibernation word: its own magic, the check byte (complement of 1) and 1.
+pub(crate) const HIBERNATING: u32 = 0x51EE_0000 | ((!1u8 as u32) << 8) | 1;
 
 /// Index of the first OTA key seed word (three words, then the check word).
 pub(crate) const KEY_WORD: usize = 5;
@@ -68,6 +73,12 @@ pub(crate) const fn is_ota_request(word: u32) -> bool {
     word == OTA_REQUEST
 }
 
+/// Whether `word` is exactly the hibernation word. Anything else (zero after a power-on, noise)
+/// is a node that was not hibernating.
+pub(crate) const fn is_hibernating(word: u32) -> bool {
+    word == HIBERNATING
+}
+
 /// The marker word for marker byte `byte`: the magic, the byte's complement, the byte.
 pub(crate) const fn mark_word(byte: u8) -> u32 {
     MARK_MAGIC | ((!byte as u32) << 8) | byte as u32
@@ -94,8 +105,8 @@ mod hw {
     use esp_hal::ram;
 
     use super::{
-        KEY_CHECK_WORD, KEY_WORD, MARK_WORD, OTA_REQUEST, OTA_WORD, WORDS, is_ota_request,
-        key_check, key_of, mark_of, mark_word,
+        HIBERNATE_WORD, HIBERNATING, KEY_CHECK_WORD, KEY_WORD, MARK_WORD, OTA_REQUEST, OTA_WORD,
+        WORDS, is_hibernating, is_ota_request, key_check, key_of, mark_of, mark_word,
     };
 
     /// The block. `static mut` because the volatile accesses in [`word`] are its only users; it is
@@ -165,6 +176,17 @@ mod hw {
     /// Asks the next boot to run the OTA mode. Call just before a deliberate reset.
     pub fn set_ota_request() {
         word(OTA_WORD, Some(OTA_REQUEST));
+    }
+
+    /// Whether the node was hibernating on a low battery until this boot. The word is cleared, so
+    /// a crash in this boot does not leave a stale one.
+    pub fn take_hibernating() -> bool {
+        is_hibernating(word(HIBERNATE_WORD, Some(0)))
+    }
+
+    /// Tells the next boot that the node hibernates. Call just before the deep sleep.
+    pub fn set_hibernating() {
+        word(HIBERNATE_WORD, Some(HIBERNATING));
     }
 
     /// Stores the seed of the OTA hotspot's one-session WPA2 key for the next boot (with
@@ -287,14 +309,16 @@ mod tests {
 
     #[test]
     fn layout_is_clock_marker_ota_request_then_key_seed() {
-        assert_eq!(WORDS, 11);
+        assert_eq!(WORDS, 12);
         assert_eq!(MARK_WORD, 3);
         assert_eq!(OTA_WORD, 4);
         assert_eq!(KEY_WORD, OTA_WORD + 1);
         assert_eq!(KEY_CHECK_WORD, KEY_WORD + 3);
         assert_eq!(KEY_CHECK_WORD, 8);
-        // The gate word (9) and the slew word come after the key seed.
-        assert_eq!(LEAD_WORD + 1, WORDS);
+        // The gate word (9), the slew word and the hibernation word come after the key seed.
+        assert_eq!(LEAD_WORD, 10);
+        assert_eq!(HIBERNATE_WORD, LEAD_WORD + 1);
+        assert_eq!(HIBERNATE_WORD + 1, WORDS);
         assert!(LEAD_WORD > KEY_CHECK_WORD + 1);
     }
 
@@ -331,6 +355,20 @@ mod tests {
         // No boot-marker word is a request.
         for b in 0..=u8::MAX {
             assert!(!is_ota_request(mark_word(b)), "marker {b:#x}");
+        }
+    }
+
+    #[test]
+    fn hibernation_word_is_exact() {
+        assert!(is_hibernating(HIBERNATING));
+        assert!(!is_hibernating(0) && !is_hibernating(u32::MAX));
+        for bit in 0..32 {
+            assert!(!is_hibernating(HIBERNATING ^ (1 << bit)), "bit {bit}");
+        }
+        // No other word of the block reads as one.
+        assert!(!is_hibernating(OTA_REQUEST) && !is_ota_request(HIBERNATING));
+        for b in 0..=u8::MAX {
+            assert!(!is_hibernating(mark_word(b)), "marker {b:#x}");
         }
     }
 }

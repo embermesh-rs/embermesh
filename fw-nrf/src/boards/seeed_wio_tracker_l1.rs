@@ -150,6 +150,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         (0, 4, Level::Low),
         (1, 9, Level::Low),
     ],
+    hibernate_keep: &[],
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,
     // An SX1262 board.

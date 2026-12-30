@@ -12,4 +12,6 @@ pub(crate) mod server;
 #[cfg(test)]
 mod guard_tests;
 #[cfg(test)]
+mod low_batt_tests;
+#[cfg(test)]
 mod uplink_tests;

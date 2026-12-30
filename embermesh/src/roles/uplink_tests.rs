@@ -474,6 +474,14 @@ fn the_repeater_status_follows_disable_fwd() {
     n.broker_up();
     let st = n.published(TopicKind::Status);
     assert!(st.last().unwrap().contains("\"repeat\":\"off\""));
+
+    // Eco of the low-battery mode stops repeating too, whatever the setting says.
+    n.say("set repeat on");
+    n.say("set eco on");
+    assert_eq!(n.d.role().prefs().disable_fwd, 0);
+    n.broker_up();
+    let st = n.published(TopicKind::Status);
+    assert!(st.last().unwrap().contains("\"repeat\":\"off\""));
 }
 
 #[test]

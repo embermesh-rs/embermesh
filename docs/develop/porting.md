@@ -79,6 +79,13 @@ is left for the chip layer.
 - `off_pins`: pins to drive to a fixed level before System OFF, so they do not draw current: the
   rails, and every LED at its off level (the LED task has stopped by then). A host test
   (`fw-nrf/host-tests/src/off_pins.rs`) checks the LEDs of every board: add the new board there.
+- `hibernate_keep`: the pins of `off_pins` that must keep their level while a repeater, room server
+  or sensor hibernates on a low battery. Every pin the battery reading needs must be here: the divider's
+  switch, and the rail that feeds the divider. Without it the node reads no battery, or a wrong
+  one, while it hibernates. The same host test checks a divider that is always on, but it cannot see
+  a rail: check that in the schematic. Check the reset pin there too. A press of the reset button
+  starts a hibernating node whatever its battery, and a voltage supervisor that pulls the same pin
+  looks like a press: on such a board every dip of a low battery would start the node again.
 - `default_tx_dbm`: the TX power of a fresh node, when the board sets one.
 
 Write the pin table as a comment at the top of the file, as the existing boards do, and note where

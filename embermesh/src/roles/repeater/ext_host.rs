@@ -445,17 +445,18 @@ pub(super) fn may_be_own_resend(p: &Packet) -> bool {
 }
 
 /// How the commands start that stay the owner's. The CLI matches them the same way: in lower case,
-/// by prefix. `start dfu` and `erase` it matches only as a whole, but it first cuts a line at a
+/// by prefix. `start dfu`, `start gdfu.proxy` and `erase` it matches only as a whole, but it first cuts a line at a
 /// byte that is not text, so a longer line can still be one of them. `set ro.password` is here for
 /// its form without a value, which clears that password. `set bridge.secret` is a secret that only
 /// some images know.
-const OWNER_COMMANDS: [&[u8]; 10] = [
+const OWNER_COMMANDS: [&[u8]; 11] = [
     b"reboot",
     b"clkreboot",
     b"erase",
     b"start ota",
     b"stop ota",
     b"start dfu",
+    b"start gdfu.proxy",
     b"poweroff",
     b"shutdown",
     b"set ro.password",

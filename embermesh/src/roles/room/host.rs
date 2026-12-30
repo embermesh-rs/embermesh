@@ -8,6 +8,7 @@ use meshcore::radio::Radio;
 use meshcore::time::{ClockError, TimeSource};
 
 use super::handler::RoomMesh;
+use crate::bootloader::GdfuBootloader;
 use crate::cli::{
     CliCaps, CliHost, CoreStats, OtaStart, OtaStop, PacketStats, RadioActive, RadioStats,
     RegionState,
@@ -90,6 +91,9 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     fn bootloader_version(&self) -> Option<&str> {
         self.sys.board.bootloader_version()
     }
+    fn gdfu_bootloader(&mut self) -> GdfuBootloader {
+        self.sys.board.gdfu_bootloader()
+    }
     fn ota_stop(&mut self) -> OtaStop {
         self.sys.board.ota_stop()
     }
@@ -157,6 +161,9 @@ impl<R: Radio, A: UplinkHook> CliHost for Host<'_, '_, R, A> {
     #[cfg(any(test, feature = "pa-fan"))]
     fn fan_status(&mut self) -> Option<crate::board::FanStatus> {
         self.sys.board.fan_status()
+    }
+    fn low_battery_auto_eco(&self) -> bool {
+        self.zc.inner().low_batt.auto_eco()
     }
     fn usb_powered(&self) -> Option<bool> {
         self.usb_power

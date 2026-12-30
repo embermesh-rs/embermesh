@@ -23,7 +23,7 @@
 //! Commands that [`handle`] refuses when `sender_ts != 0` (they fall through exactly as in
 //! ZephCore, so most reply `Unknown command`, `??: <key>` or `unknown config: ...`):
 //! `get acl`, `get prv.key`, `set freq`, `log` (dump), `stats-core`, `stats-radio`,
-//! `stats-packets`, `erase`.
+//! `stats-packets`, `erase`, `start gdfu.proxy`.
 //! On a companion also every ZephCore-only command (`start ota`, `erase`, `get/set prv.key`,
 //! `clkreboot`, `v.*`, `autoshutdown`, `help`, ...). `get public.key`, `set prv.key`,
 //! `password`, `reboot`, `poweroff` and the rest are open to a remote admin.
@@ -44,6 +44,7 @@ mod common;
 #[cfg(any(test, feature = "pa-fan"))]
 mod fan;
 pub mod host;
+mod low_batt;
 pub mod offgrid;
 mod region;
 mod roles;

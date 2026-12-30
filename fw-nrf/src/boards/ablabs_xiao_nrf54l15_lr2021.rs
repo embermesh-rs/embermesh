@@ -106,6 +106,8 @@ pub static SPEC: BoardSpec = BoardSpec {
         (1, 15, Level::Low),
         (0, 1, Level::Low),
     ],
+    // VBAT_EN P1.15 feeds the battery divider, which the hibernation reads.
+    hibernate_keep: &[(1, 15)],
     // ZephCore's default TX power, under the carrier's 17 dBm cap (no
     // `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,

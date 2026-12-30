@@ -70,6 +70,7 @@ pub mod fan;
 // The handheld's on-demand WiFi (the T-Deck).
 #[cfg(feature = "handheld-ota")]
 pub mod handheld;
+pub mod hibernate;
 #[cfg(feature = "net")]
 pub mod net;
 // Automatic light sleep (feature `light-sleep`).
@@ -158,6 +159,7 @@ use embassy_time::{Duration, Instant, Timer};
 use embermesh::cli::{CliCaps, DfuSupport, PowerSaving, Role as CliRole};
 use embermesh::clock::WallClock;
 use embermesh::effects::RebootKind;
+use embermesh::ext::low_batt::was_hibernating;
 use embermesh::extension::crash::Start;
 use embermesh::link::CompanionLink;
 use embermesh::prefs::{BuildDefaults, NodePrefs};
@@ -1217,6 +1219,12 @@ impl MeshHooks for Hooks {
         }
         match h {
             Halt::Reboot(RebootKind::Normal | RebootKind::BleOta) => boot::reboot(),
+            // A restart too: the boot check puts the chip to sleep. The retained mark also holds
+            // when the one in the flash could not be written.
+            Halt::Hibernate => {
+                retained::set_hibernating();
+                boot::reboot()
+            }
             // The next boot runs the OTA mode (the retained request, taken at boot).
             Halt::Reboot(RebootKind::WifiOta) => {
                 retained::set_ota_request();
@@ -1232,32 +1240,37 @@ impl Hooks {
     /// Deep sleep in ZephCore's order: the radio is already asleep (`halt` asked first), then its
     /// NRESET held low, the board's rails off, then deep sleep with the wake button armed
     /// ([`boot::deep_sleep`] waits for the confirming press to be released first).
-    ///
-    /// The digital pads lose their drivers in deep sleep, so every level that must stay is held
-    /// at the pad: NRESET (a floating NRESET could wake the radio into standby), the rails parked
-    /// for the whole run, and the board's `off_pins`. On a board whose radio hangs on a power chip
-    /// (feature `axp2101`) that rail goes off last, once no pad drives the radio high.
     fn power_off(&mut self) -> ! {
         // One critical section from the first hold to the sleep: the radio executor (interrupt
         // driven) cannot run in between and drive NRESET again.
         CriticalSectionMutex::new(()).lock(|_| {
-            chip::hold_pin(self.spec.lora_nreset, Level::Low);
-            for out in self.parked.iter_mut() {
-                out.set_pad_hold(true);
-            }
-            // The pin the board only knew at boot first (a FEM's control line), then the spec's
-            // (the FEM's enable and supply after it).
-            if let Some((gpio, level)) = self.off_pin {
-                chip::hold_pin(gpio, level);
-            }
-            for &(gpio, level) in self.spec.off_pins {
-                chip::hold_pin(gpio, level);
-            }
-            #[cfg(feature = "axp2101")]
-            chip::pmu::radio_rail_off();
+            hold_for_sleep(self.spec, &mut self.parked, self.off_pin);
             boot::deep_sleep(self.spec.wake_button)
         })
     }
+}
+
+/// Holds the board's pins for deep sleep. Call it in the critical section that ends in the sleep.
+///
+/// The digital pads lose their drivers in deep sleep, so every level that must stay is held
+/// at the pad: NRESET (a floating NRESET could wake the radio into standby), the rails parked
+/// for the whole run, and the board's `off_pins`. On a board whose radio hangs on a power chip
+/// (feature `axp2101`) that rail goes off last, once no pad drives the radio high.
+fn hold_for_sleep(spec: &BoardSpec, parked: &mut Parked, off_pin: Option<(u8, Level)>) {
+    chip::hold_pin(spec.lora_nreset, Level::Low);
+    for out in parked.iter_mut() {
+        out.set_pad_hold(true);
+    }
+    // The pin the board only knew at boot first (a FEM's control line), then the spec's (the
+    // FEM's enable and supply after it).
+    if let Some((gpio, level)) = off_pin {
+        chip::hold_pin(gpio, level);
+    }
+    for &(gpio, level) in spec.off_pins {
+        chip::hold_pin(gpio, level);
+    }
+    #[cfg(feature = "axp2101")]
+    chip::pmu::radio_rail_off();
 }
 
 // --- the run ----------------------------------------------------------------------------------
@@ -1363,7 +1376,7 @@ where
         lora,
         leds,
         wake,
-        parked,
+        mut parked,
         uart0_pins,
         off_pin,
         battery,
@@ -1566,12 +1579,20 @@ where
         &esp_board,
     ));
     let shutdown = match embermesh::datastore::take_shutdown_reason(&mut store).await {
-        Ok(code) => embermesh::datastore::shutdown_reason_str(code),
+        Ok(code) => code,
         Err(e) => {
             warn!("shutdown reason unreadable: {e}");
-            embermesh::datastore::shutdown_reason_str(embermesh::datastore::SHUTDOWN_NONE)
+            embermesh::datastore::SHUTDOWN_NONE
         }
     };
+    // While a node hibernates, the retained block keeps the reason instead of the file.
+    let was_hibernating = was_hibernating(shutdown, retained::take_hibernating());
+    let shutdown = if was_hibernating {
+        embermesh::datastore::SHUTDOWN_LOW_VOLTAGE
+    } else {
+        shutdown
+    };
+    let shutdown = embermesh::datastore::shutdown_reason_str(shutdown);
     info!("last shutdown: {shutdown}");
     esp_board.set_shutdown_reason(shutdown);
     // The T-Deck's GPS receiver: the roles reach it through the board (its task starts below).
@@ -1685,6 +1706,40 @@ where
     #[cfg(feature = "coex-spike")]
     if Ro::KIND == RoleKind::Companion {
         spike::load_uplink(&mut store, &driver.role().identity().pub_key).await;
+        feed(&mut dog);
+    }
+
+    // The battery divider's reading, on a board whose spec has one (`B::SPEC` is a constant, so
+    // the other boards' images do not carry it); the KISS modem has no use for it.
+    let mut battery = match (const { B::SPEC.battery }, battery) {
+        (Some(bs), Some(hw)) if Ro::KIND != RoleKind::KissModem => {
+            chip::battery::Reader::new(bs, hw)
+        }
+        _ => None,
+    };
+    // The low-battery mode of a server role: with a low battery the node sleeps here and restarts.
+    // Before the WiFi and the radio, which draw the most.
+    if matches!(
+        Ro::KIND,
+        RoleKind::Repeater | RoleKind::RoomServer | RoleKind::Sensor
+    ) {
+        let prefs = driver.role().prefs();
+        let facts = pure::hibernate::Facts {
+            on: prefs.lowbatt_on != 0,
+            ota_mode,
+            button: boot::woken_by_button(),
+            was_hibernating,
+        };
+        hibernate::boot_check(
+            spec,
+            prefs,
+            facts,
+            cfg.cli_caps.battery_cells(),
+            battery.as_mut(),
+            &mut parked,
+            off_pin,
+        )
+        .await;
         feed(&mut dog);
     }
 
@@ -1845,13 +1900,11 @@ where
     }
     #[cfg(not(feature = "light-sleep"))]
     let _ = wake;
-    // The battery divider's reading, on a board whose spec has one (`B::SPEC` is a constant, so
-    // the other boards' images do not carry the task); the KISS modem has no use for it.
-    if let Some(bs) = const { B::SPEC.battery }
-        && let Some(hw) = battery
-        && Ro::KIND != RoleKind::KissModem
+    // The battery divider's periodic reading.
+    if const { B::SPEC.battery.is_some() }
+        && let Some(reader) = battery
     {
-        spawn!(spawner, "battery", chip::battery::battery_task(bs, hw));
+        spawn!(spawner, "battery", chip::battery::battery_task(reader));
     }
     // The power chip's battery reading, if `BoardDef::take` found one; not for the KISS modem, as
     // above.

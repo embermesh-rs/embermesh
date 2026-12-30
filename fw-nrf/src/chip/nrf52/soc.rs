@@ -78,6 +78,18 @@ pub fn bootloader_version() -> Option<&'static str> {
     uf2_version(region)
 }
 
+/// Which GDFU bootloader is installed (`start gdfu.proxy`): scans the bootloader's 48 KB of flash,
+/// so only when the command asks.
+#[allow(unsafe_code)] // One bounded read of the bootloader's flash, see the SAFETY comment.
+pub fn gdfu_bootloader() -> embermesh::bootloader::GdfuBootloader {
+    use embermesh::bootloader::{BOOTLOADER_LEN, BOOTLOADER_START, gdfu_bootloader};
+    // SAFETY: as in `bootloader_version`: mapped, readable flash of an nRF52840, from 0xF4000 to
+    // its end at 0x100000, which nothing writes while the app runs, read as plain `u8`s.
+    let region =
+        unsafe { core::slice::from_raw_parts(BOOTLOADER_START as *const u8, BOOTLOADER_LEN) };
+    gdfu_bootloader(region)
+}
+
 /// `FICR.DEVICEADDR[0]`: the target ID the GDFU bootloader beacons (the low 32 bits of the BLE
 /// identity address).
 pub fn gdfu_target_id() -> u32 {

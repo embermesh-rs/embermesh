@@ -580,6 +580,12 @@ fn forwarding_rules() {
     n.role.zc.inner_mut().prefs.disable_fwd = 1;
     assert!(!forwards(n, &flood));
 
+    // Eco of the low-battery mode: the setting still says on.
+    let mut n = Node::new(1);
+    n.role.zc.inner_mut().prefs.eco_on = 1;
+    assert_eq!(n.role.prefs().disable_fwd, 0);
+    assert!(!forwards(n, &flood));
+
     // advert hop limit (default flood_max_advert 8): 8 hops are refused, 7 pass.
     let eight = signed_advert(&ext, ROUTE_TYPE_FLOOD, &[1, 2, 3, 4, 5, 6, 7, 8], b"x");
     let seven = signed_advert(&ext, ROUTE_TYPE_FLOOD, &[1, 2, 3, 4, 5, 6, 7], b"x");
@@ -1579,6 +1585,36 @@ fn discover_neighbors_sends_a_control_request_and_collects_answers() {
             .any(|n| n.pub_key == b.pub_key),
         "answered with the widened random delay"
     );
+}
+
+/// A node that does not repeat, by its setting or in eco, does not answer a discovery.
+#[test]
+fn a_node_that_does_not_repeat_is_not_discovered() {
+    for (disable_fwd, eco) in [(1, 0), (0, 1)] {
+        let mut w = World::new(vec![Node::new(1), Node::new(2)]);
+        w.link_both(0, 1);
+        w.nodes[1].role.zc.inner_mut().prefs.disable_fwd = disable_fwd;
+        w.nodes[1].role.zc.inner_mut().prefs.eco_on = eco;
+        w.run(2);
+        console(&mut w, 0, "discover.neighbors");
+        w.run(2_000);
+        assert!(w.frames_from(1, 2).is_empty(), "{disable_fwd} {eco}");
+    }
+}
+
+/// `get repeat` shows the setting; what the node tells others (the features byte) is what it does.
+#[test]
+fn eco_shows_in_the_features_and_not_in_the_setting() {
+    let mut w = World::new(vec![Node::new(1)]);
+    w.run(2);
+    assert!(!w.nodes[0].role.handler().repeat_off());
+    console(&mut w, 0, "set eco on");
+    assert!(w.nodes[0].role.handler().repeat_off());
+    assert!(console(&mut w, 0, "get repeat").contains("> on"));
+    console(&mut w, 0, "set eco off");
+    assert!(!w.nodes[0].role.handler().repeat_off());
+    console(&mut w, 0, "set repeat off");
+    assert!(w.nodes[0].role.handler().repeat_off());
 }
 
 #[test]

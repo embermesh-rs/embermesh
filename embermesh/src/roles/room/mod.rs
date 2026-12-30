@@ -113,6 +113,8 @@ pub struct RoomServerRole<R: Radio, A = NoUplink> {
     out_save: SaveMask,
     out_reboot: Slot<RebootKind>,
     out_power_off: bool,
+    /// Restart to wait for the battery (the low-battery mode).
+    out_hibernate: bool,
     out_factory_reset: bool,
     /// Stream the packet log after the saves (a local `log`).
     out_dump_log: bool,
@@ -204,6 +206,7 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
             out_save: SaveMask::NONE,
             out_reboot: Slot::Empty,
             out_power_off: false,
+            out_hibernate: false,
             out_factory_reset: false,
             out_dump_log: false,
             tx: TxGuard::new(),
@@ -367,6 +370,23 @@ impl<R: Radio, A: UplinkHook> RoomServerRole<R, A> {
             h.prefs.gps_enabled = u8::from(on);
             self.out_save |= SaveMask::PREFS;
         }
+    }
+
+    /// The low-battery mode, at the end of a step.
+    fn low_batt_step(&mut self, sys: &mut Sys<'_>) {
+        let now = sys.env.ms.millis();
+        let h = self.zc.inner_mut();
+        let cells = h.caps().battery_cells();
+        let r = h.low_batt.step(now, cells, &mut h.prefs, &mut *sys.board);
+        if r.save_prefs {
+            h.pending_save |= SaveMask::PREFS;
+        }
+        self.out_hibernate |= r.hibernate;
+    }
+
+    /// The node goes down on purpose after this step: what is saved lazily is saved now.
+    fn halting(&self) -> bool {
+        self.out_reboot.as_ref().is_some() || self.out_power_off || self.out_hibernate
     }
 
     fn service_console(&mut self, sys: &mut Sys<'_>) {
@@ -698,12 +718,13 @@ impl<R: Radio, A: UplinkHook> Role for RoomServerRole<R, A> {
         // Start what the push engine, the timers and replies queued.
         self.poll(sys);
         self.cad_step(sys);
+        self.low_batt_step(sys);
 
         self.last_rtc = sys.env.rtc.now();
         let mut pending = core::mem::replace(&mut self.zc.inner_mut().pending_save, SaveMask::NONE);
         // The admin timestamps and a `setperm` go to flash lazily, and before a deliberate reboot
         // or halt.
-        let halting = self.out_reboot.as_ref().is_some() || self.out_power_off;
+        let halting = self.halting();
         let h = self.zc.inner_mut();
         if h.ts_flush.take_due(now) || (halting && h.acl_owed()) {
             pending |= SaveMask::ACL;
@@ -718,6 +739,7 @@ impl<R: Radio, A: UplinkHook> Role for RoomServerRole<R, A> {
             save: core::mem::replace(&mut self.out_save, SaveMask::NONE),
             reboot: self.out_reboot.take(),
             power_off: core::mem::take(&mut self.out_power_off),
+            hibernate: core::mem::take(&mut self.out_hibernate),
             factory_reset: core::mem::take(&mut self.out_factory_reset),
             dump_log: core::mem::take(&mut self.out_dump_log),
             ..Effects::NONE

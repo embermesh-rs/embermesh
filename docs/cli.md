@@ -80,6 +80,7 @@ the BLE PIN from the app. The `wifi.*` commands exist on companions with WiFi on
 | `clkreboot` | Set the clock to 15 May 2024 and reboot: `OK - clock reset, rebooting`. That time is not kept, and neither is the old one: after the reboot the clock is unset until it is set again (admin or app time sync, GPS, mesh time sync or network time, whichever the node has) |
 | `start dfu` | nRF52840: `OK - rebooting to UF2 DFU`. nRF54L15: `Err: no DFU bootloader on this chip - flash over SWD`, no reboot. ESP32-S3: `OK - rebooting to ESP32 download mode`; the chip then stays in its ROM loader until EN/RESET, a power cycle, or an xtask flash or reset (see [flashing.md](flashing.md#download-mode-and-power-off)). **(EM)** Refused from an app connected over WiFi, as `poweroff` |
 | `start ota` | **(EM)** Starts an over-the-air update; steps in [ota.md](ota.md). nRF52840: `OK - rebooting to BLE OTA DFU`, then the bootloader waits for a DFU package over BLE. With the GDFU bootloader (version starting `gdfu-`; tested on one board) the reply is `OK: 0x<8 hex digits>`, the node's target ID, and the bootloader waits for a radio update (see [ota.md](ota.md#nrf52840-with-the-gdfu-bootloader)). ESP32-S3 companion and plain repeater and room server: `Started: http://192.168.100.1/update`, then the node reboots into OTA mode (hotspot `EmberMesh-OTA`). With `ota.ap password` the reply ends ` (WPA2 key <16 characters>)`; on a dev build with an open hotspot it ends ` (WARNING: dev build, unsigned updates accepted)`. In OTA mode: `OTA already active`. ESP32-S3 observer: `Started: http://<its network address>/update`, no reboot (its console shows `-> ` before the reply). ESP32-S3 `repeater_uplink` and `room_server_uplink` (no hotspot): the same on their WiFi station, no reboot; with the uplink off this boot `Error starting OTA: WiFi is off - set uplink.wifi.ssid, uplink.wifi.psk, uplink.enable on, then reboot`, without a network address yet `Error starting OTA: WiFi not connected - check uplink.wifi.ssid, uplink.wifi.psk and get uplink.status` (see [ota.md](ota.md#uplink-images)). `Error starting OTA: <n>` if the hotspot or page is not running or the observer has no address yet. ESP32-S3 sensor and KISS, and the nRF54L15: `Err: no OTA in this build - flash over USB` |
+| `start gdfu.proxy` | nRF52840, every role. **(EM)** Only on the local console, or from the companion app over USB or Bluetooth. With the GDFU Companion bootloader: `OK - rebooting to GDFU proxy`, then the bootloader passes updates from the GDFU app on to other nodes over the radio. It returns to EmberMesh by itself. With the GDFU bootloader of a target node: `Err: GDFU target bootloader - use start ota`. With any other bootloader, and on other chips: `Err: no GDFU Companion Bootloader`. Over the mesh, also from an admin: `Unknown command`. From an app connected over WiFi: refused, as `poweroff` |
 | `stop ota` | ESP32-S3 in OTA mode: `OTA stopped`, then a reboot to normal operation. ESP32-S3 observer and uplink images, with the upload page open: `OTA stopped`, no reboot. Otherwise on those roles: `OTA not active`. Everywhere else: `Not supported` |
 | `powersaving`, `powersaving on`, `powersaving off` | `on` / `off`. On nRF boards, and on the ESP32-S3 images with no light sleep (on the XIAO ESP32-S3 and the RAK3112 the companion, KISS, observer, uplink and bridge images, and every Heltec WiFi LoRa 32 image), the setting is stored and replies `on - Immediate effect`; nothing changes. On the XIAO ESP32-S3 and RAK3112 repeater, room server and sensor images (light sleep) it takes effect at once, and `powersaving on` replies `on - After <n> s (console window)` while the awake window after boot or a user action is still open, else `on - Immediate effect` (ZephCore's replies). It is on by default on a new XIAO ESP32-S3 or RAK3112 repeater or room server and off on a sensor, as in ZephCore (see [Light sleep](differences.md#esp32-s3-light-sleep)) |
 | `get pm` | XIAO ESP32-S3 and RAK3112 repeater, room server and sensor (the RAK3112 is an untested board): `> on asleep 87.3% awake 12s of 98s`, with ` win <n>s` appended while the awake window is open (`off` in place of `on` with `powersaving off`). The first two fields are ZephCore's; it then prints sleep and wake-cause counts, which esp-rtos does not expose, so this reply has the time awake and the time covered instead **(EM)**. Every other image: `Error: no light sleep on this build` |
@@ -199,6 +200,10 @@ answered it (and whose pair is not dead) still pass. A reply to it from one of t
 ends this at once; a reply from any other node, such as traffic to another node with the same
 1-byte hash, does not. 16 requesters are followed, in RAM only: a restart forgets them, and one not
 heard for 24 hours is forgotten.
+
+The filter knows a requester only by the bytes in the packet (1 byte of a request's sender, 4 of a
+login's), and anyone can forge those. So a sender nearby can make somebody else look like a sweeper
+and hold that requester back to one request per hour. `filter sweepers off` ends it.
 
 Direct messages, channel messages, ACKs, path returns, adverts, direct-routed packets and requests
 addressed to this repeater are never refused. Requests are matched on what the packet shows: a
@@ -403,12 +408,56 @@ Repeater, room server and sensor roles with a region table.
 | `get pwrmgt.source` | `> external` or `> battery` |
 | `get pwrmgt.bootmv` | `> <mV> mV` |
 | `get pwrmgt.bootreason` | `> Reset: <cause>; Shutdown: <reason>`. A release panic shows as `SOFTWARE (panic: fault)`; the MPSL assert, SDC fault, bond erase and entropy failure have their own labels **(EM)** |
+| `get lowbatt`, `set lowbatt <on\|off>` | Repeater, room server and sensor. [Low-battery mode](#low-battery-mode): `> off, eco 3300 sleep 3200 resume 3600 mV, now 3912 mV`, with `, eco` at the end while a low battery holds the node in eco. `OK - lowbatt is now ON`; `Error: must be on or off`; `Error: this board has no battery reading` |
+| `set lowbatt.mv <eco> <sleep> <resume>`, `set lowbatt.mv default` | The limits, in mV **per cell**: `OK - eco 3300 sleep 3200 resume 3600 mV`, or `Error: <eco> <sleep> <resume> mV, 2100-4200, sleep < eco < resume` |
+| `get eco`, `set eco <on\|off>` | Eco by hand: `> on`, `> off` or `> on (low battery)`. `OK - eco is now ON`, `OK - eco is now OFF`, or `OK - eco stays on: low battery` |
 | `get adc.multiplier`, `set adc.multiplier <0\|100-30000>` | Battery ADC multiplier. `0` uses the board default. **Companion** (MeshCore 1.19): `> <x.xxx>`, `set adc.multiplier <0-10>` replies `OK - multiplier set to <x.xxx>`, `OK - using default board multiplier`, `Error, must be from 0 to 10` or `Error: unsupported`. **No board applies a multiplier yet:** these commands, `target` and `full` included, answer with an error and change no reading |
 | `set adc.multiplier target <mV>` | Calibrate against a voltage you measured, 3000-4400 mV |
 | `set adc.multiplier full` | Calibrate against the 100% point on a full charge |
 | `get fan` | LilyGo T-Beam 1W only: `> <mode> <temp>C fan=<on\|off> cd=<s>s`, for example `> auto 31.4C fan=off cd=0s`. `<temp>` is the PA thermistor's reading, `n/a` while there is no plausible one; `cd` is the seconds of fan run left after a transmission. Other boards answer as for an unknown setting |
 | `set fan <on\|off\|auto>` | T-Beam 1W only: the PA fan always on, always off, or by temperature (`auto`, the default). Saved. `OK - fan <mode>`, or `Error: fan must be on, off, or auto`. From 65 °C (until 60 °C) the fan runs in every mode, `off` included |
 | `set fan.lo <C>`, `set fan.hi <C>` | T-Beam 1W only: in `auto`, the fan starts at `fan.hi` (default 36) and stops below `fan.lo` (default 30); a transmission runs it only when the PA is at `fan.lo` or above, then for 15 s more. Saved. `OK - fan.lo <C>`, `Error: fan.lo must be 0..100 and < fan.hi`; `OK - fan.hi <C>`, `Error: fan.hi must be > fan.lo and <= 120`. There are no getters for `fan.lo` and `fan.hi` (as in MeshCore): `get fan` shows the mode, the temperature, the fan state and the cooldown |
+
+### Low-battery mode
+
+For a repeater, room server or sensor on a battery, such as one with a solar panel. Off by default;
+switch it on with `set lowbatt on`. The node reads its battery every 31 seconds, and three readings
+in a row make a change. All limits are for one cell, also on a board with two cells in series.
+
+- **Eco**, below 3300 mV: the LEDs and the GPS are off, and a repeater stops repeating. The radio
+  still listens, so you can log in and send commands. No setting is changed. The node is back to
+  normal from 3600 mV. `gps on` and `gps period` in eco are saved and act when eco ends; `gps once`
+  replies `Error, gps is off`.
+- **Hibernate**, below 3200 mV: the node restarts and stays down with its radio off. **It cannot be
+  reached over the air.** It reads the battery every 10 minutes and starts again from 3600 mV. You
+  can start it on the spot:
+  - nRF52840: connect USB power, or press the reset button.
+  - nRF54L15: press the reset button. USB power does not start it: this chip cannot see it.
+  - ESP32-S3: press its button (GPIO0, often marked BOOT or USER).
+
+  A button starts the node once, whatever the battery. If the battery is still low, the node goes
+  down again after about a minute; `set lowbatt off` in that time keeps it up.
+- The node does not hibernate while an ESP32-S3 is in OTA mode or takes an upload.
+- With external power the mode does nothing, on a board that can see it. An nRF52840 can. An
+  nRF54L15 cannot: it goes by its battery, also with USB connected. An ESP32-S3 sees only a USB host,
+  such as a computer, not a charger. The Heltec V3 does not see that either.
+- `set eco on` puts the node in eco by hand, on every board. It ends with `set eco off`, or by itself
+  once the battery has been below the resume limit and has recovered.
+
+**Choose the limits with care.** Anyone with admin rights can set them. With a resume limit near
+4200 mV a node that hibernates stays silent until its cell is almost full, and with a worn cell or a
+charger that stops earlier it may never get there. After such a mistake, start the node on the spot
+as above and correct the limits.
+
+**Set the clock of an ESP32-S3 after a hibernation.** Its clock stands still while it sleeps, so it
+is behind afterwards. Until the clock is right, somebody who recorded an admin command in that time
+could send it again and the node could take it.
+
+A node that cannot read its battery, or reads less than 2000 mV per cell, never hibernates. The mode
+needs a battery reading: the XIAO ESP32-S3, the RAK3112 and the Station G2 have none.
+
+Do not update an ESP32-S3 node on a low battery: a new version has to run for a minute before the
+node keeps it, and one that hibernates before that goes back to the version before.
 
 ## Statistics and logging
 
@@ -926,3 +975,5 @@ avoid having two servers whose public keys start with the same byte.
 | Repeater `filter`, `filter sweepers`, `filter rate`, `twin.guard` | on, on, on, on |
 | `cad.auto`, `cad.offset`, `cad.busycap`, `cad.ceiling`, `probe.interval` | on, 0, 15, 15, 15 |
 | `rxduty`, `meshtimesync` | 0, off |
+| `lowbatt`, `eco` | off, off |
+| `lowbatt.mv` (eco, sleep, resume) | 3300, 3200, 3600 mV per cell |

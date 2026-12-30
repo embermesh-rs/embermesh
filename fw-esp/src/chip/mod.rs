@@ -134,18 +134,19 @@ pub(crate) use chip_parts;
 /// the next boot configures the pin (esp-hal releases a pad's hold then), so the radio comes back
 /// after the wake.
 ///
-/// For the power-off path only, after the driver that owned the pin (the radio's NRESET) has
-/// stopped for good.
+/// For the way into deep sleep only (the power-off, and the hibernation on a low battery), after
+/// the driver that owned the pin (the radio's NRESET) has stopped for good or before it has run.
 ///
 /// # Panics
 ///
 /// If the chip has no GPIO `gpio` (a board-description bug).
 #[allow(unsafe_code)] // Takes the pin back from its stopped driver, see the SAFETY comment.
 pub fn hold_pin(gpio: u8, level: Level) {
-    // SAFETY: only the power-off calls this, after the radio confirmed its sleep (or the wait for
-    // it ran out) and with the thread executor blocked in the halt for good; the next step is
-    // deep sleep. The pin's old driver (the radio's, on the radio executor) is never used again,
-    // and if the radio executor still ran, the held pad would ignore it.
+    // SAFETY: only `hold_for_sleep` calls this, with the thread executor blocked for good and deep
+    // sleep as the next step. In the power-off the radio has confirmed its sleep (or the wait for
+    // it ran out); in the hibernation, at boot, the radio executor has not been started. The pin's
+    // old driver (the radio's) is never used again, and if the radio executor still ran, the
+    // held pad would ignore it.
     let pin = unsafe { AnyPin::steal(gpio) };
     let mut out = Output::new(pin, level, OutputConfig::default());
     out.set_pad_hold(true);

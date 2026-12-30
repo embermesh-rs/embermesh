@@ -17,6 +17,7 @@ use super::util::{
     write_utc,
 };
 use super::{Cx, region, reply, say};
+use crate::bootloader::GdfuBootloader;
 use crate::effects::{
     AdvertRequest, ModemConfig, RadioChange, RebootKind, SaveMask, TEMPRADIO_MAX_MINS,
 };
@@ -276,6 +277,20 @@ pub(crate) fn handle_command(cx: &mut Cx<'_>, command: &[u8]) {
                 )
             }
             DfuSupport::None => say!(cx, "Err: no DFU bootloader on this chip - flash over SWD"),
+        }
+    } else if ts == 0 && command == b"start gdfu.proxy" {
+        // Never over the mesh: the proxy waits for somebody at the node.
+        if refuse_halt(cx) {
+            return;
+        }
+        match cx.host.gdfu_bootloader() {
+            GdfuBootloader::Proxy => {
+                say!(cx, "OK - rebooting to GDFU proxy");
+                // The Companion Bootloader's proxy starts where the others' BLE update does.
+                cx.fx.reboot = Some(RebootKind::BleOta);
+            }
+            GdfuBootloader::Target => say!(cx, "Err: GDFU target bootloader - use start ota"),
+            GdfuBootloader::None => say!(cx, "Err: no GDFU Companion Bootloader"),
         }
     } else if command.starts_with(b"start ota") {
         let r = OtaReply::Start(cx.host.ota_start());
@@ -908,6 +923,13 @@ fn first_fix_secs(pref: i32) -> u32 {
 fn gps_once(cx: &mut Cx<'_>, found: bool) {
     if !found {
         say!(cx, "Error, gps provider not found");
+        return;
+    }
+    if cx.host.caps().role != Role::Companion
+        && (cx.host.prefs().eco_on != 0 || cx.host.low_battery_auto_eco())
+    {
+        // ZephCore's text for a switched-off GPS, from its `gps sync`.
+        say!(cx, "Error, gps is off");
         return;
     }
     let state = if !cx.host.gps_enabled() {
@@ -1548,6 +1570,9 @@ pub(crate) fn handle_get_cmd(cx: &mut Cx<'_>, config: &[u8]) {
     if caps.role == Role::Companion && companion_get(cx, config) {
         return;
     }
+    if super::low_batt::get(cx, config) {
+        return;
+    }
     if config == b"pm" {
         let cap = 256;
         cx.r.truncate(cx.base);
@@ -2084,6 +2109,9 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
     }
     let companion = caps.role == Role::Companion;
     if companion && companion_set(cx, config) {
+        return;
+    }
+    if super::low_batt::set(cx, config) {
         return;
     }
     if let Some(arg) = config.strip_prefix(b"leds.radio ") {

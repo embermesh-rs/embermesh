@@ -21,6 +21,7 @@ use embassy_sync::blocking_mutex::CriticalSectionMutex;
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{AnyPin, Event, Input, InputConfig, Pull, WakeupConfig};
 use esp_hal::peripherals::LPWR;
+use esp_hal::rtc_cntl::WakeupSource;
 use esp_hal::rtc_cntl::sleep::{LowPower, RtcSleepConfig};
 
 use super::retained;
@@ -193,11 +194,53 @@ pub fn deep_sleep(wake: Option<u8>) -> ! {
     })
 }
 
+/// Deep sleep for `secs` seconds, for a node that hibernates on a low battery. The timer is always
+/// armed, so no state of the wake button can keep the node asleep. GPIO `wake` (as in
+/// [`deep_sleep`]) wakes it earlier; a button that is down right now is not armed, as it would end
+/// the sleep at once, every time.
+///
+/// A new OTA image is not confirmed by this. The clock estimate is stored as before any reset; it
+/// does not know how long the sleep lasts.
+#[allow(unsafe_code)] // Takes the LPWR peripheral and the wake pin back, see the SAFETY comment.
+pub fn deep_sleep_for(secs: u32, wake: Option<u8>) -> ! {
+    prepare_deliberate_reset();
+    CriticalSectionMutex::new(()).lock(|_| {
+        // SAFETY: as in `deep_sleep`. This is the last code the firmware runs: it is called in the
+        // boot, before the radio executor runs, on the thread executor, which never gets control
+        // back, and interrupts are off for the rest of the function. No driver has LPWR but the
+        // idle hook of the light sleep, which only runs when no task does. The board's driver of
+        // the wake pin (the button task) has not been started.
+        let (lpwr, pin) = unsafe { (LPWR::steal(), wake.map(|n| AnyPin::steal(n))) };
+        let mut lp = LowPower::new(lpwr);
+        let _armed = pin.and_then(|pin| {
+            let input = wake_input(pin);
+            Delay::new().delay_millis(RELEASE_SETTLE_MS);
+            if input.is_low() { None } else { arm(input) }
+        });
+        let deadline =
+            esp_hal::time::Instant::now() + esp_hal::time::Duration::from_secs(u64::from(secs));
+        lp.set_wakeup_deadline(deadline);
+        lp.sleep_deep(RtcSleepConfig::deep())
+    })
+}
+
+/// Whether something other than the timer (the wake button) ended the deep sleep before this boot.
+/// False after any other reset. Call it at boot, before the first light sleep.
+pub fn woken_by_button() -> bool {
+    esp_hal::system::wakeup_cause()
+        .iter()
+        .any(|s| s != WakeupSource::Timer)
+}
+
+/// `pin` as an input with its pull-up on.
+fn wake_input(pin: AnyPin<'static>) -> Input<'static> {
+    Input::new(pin, InputConfig::default().with_pull(Pull::Up))
+}
+
 /// Configures `pin` as the pulled-up, active-low wake input: waits for it to be released, then
-/// arms a low level on its low-power path. `None` if the pin has no low-power path (not an RTC
-/// GPIO), so the caller falls back to the timer.
+/// arms it ([`arm`]).
 fn arm_wake_pin(pin: AnyPin<'static>) -> Option<Input<'static>> {
-    let mut input = Input::new(pin, InputConfig::default().with_pull(Pull::Up));
+    let input = wake_input(pin);
     let delay = Delay::new();
     let mut waited = 0;
     while waited < RELEASE_WAIT_MS && input.is_low() {
@@ -205,6 +248,12 @@ fn arm_wake_pin(pin: AnyPin<'static>) -> Option<Input<'static>> {
         waited += 10;
     }
     delay.delay_millis(RELEASE_SETTLE_MS);
+    arm(input)
+}
+
+/// Arms a low level of `input` on its low-power path. `None` if the pin has no low-power path (not
+/// an RTC GPIO), so only the timer wakes the chip.
+fn arm(mut input: Input<'static>) -> Option<Input<'static>> {
     input
         .apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true))
         .ok()?;

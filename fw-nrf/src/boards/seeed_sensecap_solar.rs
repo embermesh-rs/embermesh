@@ -149,6 +149,7 @@ pub static SPEC: BoardSpec = BoardSpec {
     // radio stopped mid-receive), and both LEDs off (active high: the LED task cannot run once
     // the executor halts, so a lit LED would stay lit), as MeshCore's `powerOff`.
     off_pins: &[(0, 5, Level::Low), (0, 15, Level::Low), (0, 19, Level::Low)],
+    hibernate_keep: &[],
     // ZephCore's default TX power (no `CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM` in `board.conf`).
     default_tx_dbm: None,
     // An SX1262 board.

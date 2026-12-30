@@ -160,6 +160,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         (1, 14, Level::High),
         (0, 30, Level::Low),
     ],
+    hibernate_keep: &[],
     // An SX1262 board.
     // The SX1262's 22 dBm, as MeshCore's `LORA_TX_POWER`.
     default_tx_dbm: None,

@@ -64,6 +64,7 @@ use crate::extension::{AdvertRx, GroupRx, HopInfo, NoExt, OverlayKey, RepeaterEx
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_bytes};
 use crate::role::Slot;
+use crate::roles::server::low_batt::LowBattery;
 use crate::roles::server::owner::owner_info_reply;
 use crate::roles::server::pktlog::PacketLog;
 use crate::roles::server::scope::send_flood_scoped;
@@ -165,6 +166,8 @@ pub struct RepeaterMesh<A = NoUplink, B = NoBridge, X: RepeaterExt = NoExt> {
     /// The owner's settings. What the extension overrides is read with [`eff`](Self::eff) and
     /// never written here, so it cannot reach `prefs.json`.
     pub(crate) prefs: NodePrefs,
+    /// The low-battery mode; its eco lies over the prefs.
+    pub(crate) low_batt: LowBattery,
     /// Set by [`init`](Self::init); a [`Slot`] because `CliCaps` has niches.
     caps: Slot<CliCaps>,
     fw_version: Option<&'static str>,
@@ -261,6 +264,7 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
     pub(crate) const fn blank(uplink: A, bridge: B, ext: X) -> Self {
         Self {
             prefs: NodePrefs::BLANK,
+            low_batt: LowBattery::new(),
             caps: Slot::Empty,
             fw_version: None,
             build_date: None,
@@ -385,6 +389,12 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
     /// Before [`init`](Self::init).
     pub(crate) fn caps(&self) -> &CliCaps {
         self.caps.get()
+    }
+
+    /// The node does not repeat: `set repeat off`, or eco of the low-battery mode. `get repeat`
+    /// shows the setting alone.
+    pub(crate) fn repeat_off(&self) -> bool {
+        self.prefs.disable_fwd != 0 || self.low_batt.eco_active(&self.prefs)
     }
 
     /// The firmware version string (empty before [`init`](Self::init)).
@@ -989,8 +999,7 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
                     }
                     _ => {
                         // The features byte: the bridge type, and 0x80 while forwarding is off.
-                        reply[8] =
-                            B::FEATURE_BITS | if self.prefs.disable_fwd != 0 { 0x80 } else { 0 };
+                        reply[8] = B::FEATURE_BITS | if self.repeat_off() { 0x80 } else { 0 };
                         9
                     }
                 }
@@ -1566,7 +1575,7 @@ fn path_has_self(me: &Identity, p: &Packet) -> bool {
 
 impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> MeshHandler for RepeaterMesh<A, B, X> {
     fn allow_packet_forward(&mut self, ctx: &mut MeshCtx<'_>, p: &Packet) -> bool {
-        if self.prefs.disable_fwd != 0 {
+        if self.repeat_off() {
             return false;
         }
         let flood = p.is_route_flood();
@@ -1837,7 +1846,7 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> MeshHandler for RepeaterMesh<
         let kind = p.payload[0] & 0xF0;
         if kind == CTL_TYPE_NODE_DISCOVER_REQ
             && len >= 6
-            && self.prefs.disable_fwd == 0
+            && !self.repeat_off()
             && self.discover_limiter.allow(ctx.rtc().now())
             && !self.hidden()
         {

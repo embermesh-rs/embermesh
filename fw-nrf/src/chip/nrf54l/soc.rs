@@ -36,6 +36,10 @@ pub const OTA_REBOOT: bool = false;
 pub fn bootloader_version() -> Option<&'static str> {
     None
 }
+/// The GDFU bootloader: there is no bootloader on this chip.
+pub fn gdfu_bootloader() -> embermesh::bootloader::GdfuBootloader {
+    embermesh::bootloader::GdfuBootloader::None
+}
 /// The GDFU target ID: unused, `start ota` is unavailable here (`OTA_REBOOT`).
 pub fn gdfu_target_id() -> u32 {
     0

@@ -10,6 +10,7 @@ use meshcore::time::{ClockError, TimeSource};
 
 use super::vcontact::VContact;
 use super::{Chat, apply_radio, duplicate_identity, vc_push_advert, vc_push_deleted};
+use crate::bootloader::GdfuBootloader;
 use crate::cli::offgrid::{OffgridResult, offgrid_set};
 use crate::cli::{
     CliCaps, CliHost, CoreStats, OtaStart, OtaStop, PacketStats, RadioActive, RadioStats,
@@ -125,6 +126,9 @@ impl<R: Radio, const C: usize, const CH: usize> CliHost for Host<'_, '_, '_, R, 
     }
     fn bootloader_version(&self) -> Option<&str> {
         self.sys.board.bootloader_version()
+    }
+    fn gdfu_bootloader(&mut self) -> GdfuBootloader {
+        self.sys.board.gdfu_bootloader()
     }
     fn ota_stop(&mut self) -> OtaStop {
         self.sys.board.ota_stop()

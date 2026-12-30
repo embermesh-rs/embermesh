@@ -2059,6 +2059,37 @@ that comes in needs a free place in the same pool.
   the unused IMU rail enable (P0.01) low. ZephCore leaves them as they ran. Boot restores them.
 - The adaptive CAD, RX duty-cycle and low-battery power-off policies are ZephCore's. Where
   EmberMesh differs, it is in how the radio chip is driven, not what you see.
+- **Low-battery mode** (ZephCore 1.19.2; repeater, room server and sensor, off by default; see the
+  [CLI reference](cli.md#low-battery-mode)). The limits, the replies and the settings in `prefs.json`
+  are ZephCore's. What differs:
+  - The commands exist on all three roles. ZephCore documents the mode for all three, but builds
+    the commands into its repeaters only, so a room server or sensor there cannot switch it on.
+  - All limits are per cell. ZephCore compares them with the whole pack. The two differ on a board
+    with two cells in series (the LilyGo T-Beam 1W) only.
+  - The battery is read every 31 s, not every 30 s, because EmberMesh samples it every 30 s and no
+    sample may count twice.
+  - A hibernating nRF board restarts at least every 6 hours and reads its battery with everything
+    switched on as at any boot, in case a board reads wrongly with its rails off. If the battery is
+    still low it goes on waiting.
+  - A press of the reset button (nRF52840, nRF54L15) or of the wake button (ESP32-S3) starts a
+    hibernating node once, whatever the battery. ZephCore has no such way in.
+  - External power ends a hibernation on the nRF52840 only. The nRF54L15 cannot see it (in ZephCore
+    neither), so USB does not start a hibernating XIAO nRF54L15.
+  - That the node hibernates is also kept in RAM across the restart, not only in the flash. A node
+    whose flash cannot be written then does not start too early, again and again.
+  - A hibernating ESP32-S3 is in deep sleep and wakes every 10 minutes, before its radio and WiFi
+    start. The clock does not count the time asleep: after a hibernation it is behind by that time
+    until it is set again. The check of admin messages against the clock is behind with it, so an
+    admin packet that somebody recorded in the meantime could be replayed until then. Set the clock
+    after a hibernation.
+  - An ESP32-S3 does not hibernate in OTA mode or during an upload. Both end by themselves.
+  - In eco, `gps on` and `gps period` are saved and act when eco ends, and `gps once` replies
+    `Error, gps is off` (the text of ZephCore's `gps sync`). In ZephCore all three switch the
+    receiver on in eco.
+  - No ESP32-S3 board can tell external power, so the node goes by its battery, but not while a USB
+    host is on the bus (not seen on the Heltec V3). ZephCore goes by an open USB console.
+    `get pwrmgt.source` does not change.
+  - An ESP32-S3 that hibernates before a new version is confirmed starts the version before.
 - **Refusals at the receive gate.** Before a transmit, ZephCore reads the chip for an arriving frame
   twice: in the dispatcher, where a hit only holds the packet, and again a moment later in the radio
   driver, where it counts as a listen-before-talk refusal. EmberMesh's dispatcher sees only the last
@@ -2280,10 +2311,12 @@ These changes of ZephCore 1.19.2 are in EmberMesh. What is left out is under
 | The SX1262 is recalibrated when the board's temperature has moved by 5 °C, and a node that sends at least once a minute no longer skips it (all radios) | The same rule; see "Recalibration for temperature" above |
 | The smallest listen-before-talk window is 16 slots, was 10, so two repeaters that forward the same packet pick the same slot less often | The same |
 | The radio's crystal oscillator (TCXO) gets 5 ms to start, was 10, on boards where that is enough | The same, on the T-Echo, ThinkNode M1, XIAO nRF54L15, XIAO ESP32-S3 and Station G2. The T-Echo Lite, which ZephCore does not have, keeps 10 ms |
+| Low-battery mode: `lowbatt`, `lowbatt.mv`, `eco` | The same commands and replies, with the differences in [Power and reliability](#power-and-reliability) |
+| `start gdfu.proxy` with the GDFU Companion bootloader | The same replies on the local console and from the app over USB or Bluetooth. Over the mesh it is an unknown command on every role, where ZephCore takes it from a remote admin. Refused from an app connected over WiFi, as `start dfu` |
 | A multipart ACK counts as the same packet as the plain ACK, so a node handles and repeats only one of them (upstream MeshCore 1.19.0 does not do this) | The same |
 | An ACK that finds the packet pool full counts as seen, so the copies that follow it are dropped | It counts as seen only if at least one copy could be queued |
 | Taking a packet back out of the list of packets already seen removes every copy of it (upstream MeshCore 1.19.0 removes one) | The same |
-| A backoff before a transmit pauses while a frame is received and then runs on, instead of being drawn again, so a node that has waited long goes first | The same. The start of a reception is its end less its airtime, and is not known after a damaged frame; then the wait is drawn again, as there |
+| A backoff before a transmit pauses while a frame is received and then runs on, instead of being drawn again, so a node that has waited long goes first | The same. The start of a reception is its end less its airtime. It is not known after a damaged frame, or while the frame is still being read from the radio; then the wait is drawn again, as there |
 | A packet whose transmit fails is sent once more | The same. As in ZephCore, a transmit the radio did not finish uses none of the duty cycle, although part or all of it may have been on the air. So a node whose radio keeps failing can send up to two frames per packet that its duty cycle does not count, and go over the limit. The packet log shows such a transmit as failed; the airtime counters leave it out |
 | The fixed waits before a reply are gone: message ACKs, answers to logins and requests, and CLI replies are queued at once (were 200, 300, 600 and 1000 ms). The second of two ACKs (`multi.acks`) still follows 300 ms after the first | The same. A CLI reply leaves after the ACK of its command. If that ACK was flooded, the reply is flooded too, even when a path to the admin was learnt in between, because a direct packet would overtake the ACK; ZephCore sends it direct |
 | Only the node's own admin packets pass a spent duty cycle; a repeated one waits like any forward | The same; EmberMesh did this before. See [Send queue](#send-queue) |
@@ -2309,8 +2342,6 @@ EmberMesh follows ZephCore 1.19.2 (its conformance oracle) except for these.
 
 | ZephCore | EmberMesh |
 |---|---|
-| Low-battery mode of the repeater, room server and sensor (1.19.2: `get/set lowbatt`, `set lowbatt.mv`, `get/set eco`; `lowbatt`, `lb_eco`, `lb_sleep`, `lb_resume` and `eco` in `prefs.json`) | Not available yet. The keys are not read or written, so a node moved from ZephCore starts with the mode off |
-| `start gdfu.proxy` (1.19.2) | Not available |
 | No AGC reset (1.19.2 answers `Removed - AGC reset not needed`) | The AGC reset stays until a bench test shows that it is not needed, with the reply of 1.19.1 |
 | `get cad.stats` prints two more burst counters (`/c<re-reads>/l<below floor>`) and per level the probes that saw a preamble but decoded nothing (`<n>u`) | The 1.18.2 fields only (the second readings are made, but not counted). CAD is always 4 symbols, ZephCore's default (its `lbt.cadsym` exists only in LBT-logging trial builds) |
 | Replay marks start at the boot clock less 10 s on every boot | Marks persist across reboots, and admin traffic must be within an hour of trusted time (see [Security and access](#security-and-access)) |

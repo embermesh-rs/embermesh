@@ -169,6 +169,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         (0, 26, Level::Low),
         (1, 12, Level::High),
     ],
+    hibernate_keep: &[],
     // CONFIG_ZEPHCORE_DEFAULT_TX_POWER_DBM=9: the FEM adds its gain to the chip's setting.
     default_tx_dbm: Some(DEFAULT_TX_DBM),
     // An SX1262 board.

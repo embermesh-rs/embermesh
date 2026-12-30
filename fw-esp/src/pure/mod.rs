@@ -1,5 +1,5 @@
 //! The firmware's pure logic: no hardware, no `unsafe`, nothing outside `core`, `heapless` and the
-//! plain types of the crates it serves (`em-app`, `em-ui`, `em-lua`, `em-appkit`). The firmware crate itself only builds for the chip, so these modules
+//! plain types of the crates it serves (`embermesh`, `em-app`, `em-ui`, `em-lua`, `em-appkit`). The firmware crate itself only builds for the chip, so these modules
 //! are also compiled into the host test crate (`fw-esp/host-tests`) with `#[path]`, which runs
 //! their unit tests. Do not `use crate::...` outside this directory from here.
 //!
@@ -54,6 +54,7 @@ pub mod gps_probe;
 pub mod handheld_ota;
 #[path = "../../../fw-nrf/src/pure/health.rs"]
 pub mod health;
+pub mod hibernate;
 pub mod http;
 pub mod memmap;
 pub mod net_limits;

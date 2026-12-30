@@ -168,6 +168,17 @@ fn read_battery() -> Option<Result<Option<u16>, I2cError>> {
     with_bus(|bus| axp2101::battery_mv(bus).or_else(|_| axp2101::battery_mv(bus)))
 }
 
+/// One reading at boot, in mV, for the low-battery mode; `None` without a battery or a PMU, when
+/// the PMU was not set up (its measurement may be off), or after bus errors.
+pub fn read_now() -> Option<u16> {
+    if !set_up_at_boot() {
+        return None;
+    }
+    let mv = read_battery()?.ok()??;
+    MV.store(mv, Ordering::Relaxed);
+    Some(mv)
+}
+
 /// Reads the battery at start and every [`PERIOD_SECS`] s. Without a battery, or when the PMU
 /// does not answer, there is no reading. After a set-up that failed at boot, the whole plan is
 /// applied again before each reading until it succeeds once; there is no reading before that.

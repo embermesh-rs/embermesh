@@ -85,6 +85,8 @@ pub struct SensorRole<R: Radio> {
     out_save: SaveMask,
     out_reboot: Slot<RebootKind>,
     out_power_off: bool,
+    /// Restart to wait for the battery (the low-battery mode).
+    out_hibernate: bool,
     out_factory_reset: bool,
     /// The transmit guard (\"no preset = no transmit\").
     tx: TxGuard,
@@ -120,6 +122,7 @@ impl<R: Radio> SensorRole<R> {
             out_save: SaveMask::NONE,
             out_reboot: Slot::Empty,
             out_power_off: false,
+            out_hibernate: false,
             out_factory_reset: false,
             tx: TxGuard::new(),
             cad: CadSync::new(),
@@ -277,6 +280,23 @@ impl<R: Radio> SensorRole<R> {
             h.prefs.gps_enabled = u8::from(on);
             self.out_save |= SaveMask::PREFS;
         }
+    }
+
+    /// The low-battery mode, at the end of a step.
+    fn low_batt_step(&mut self, sys: &mut Sys<'_>) {
+        let now = sys.env.ms.millis();
+        let h = self.zc.inner_mut();
+        let cells = h.caps().battery_cells();
+        let r = h.low_batt.step(now, cells, &mut h.prefs, &mut *sys.board);
+        if r.save_prefs {
+            h.pending_save |= SaveMask::PREFS;
+        }
+        self.out_hibernate |= r.hibernate;
+    }
+
+    /// The node goes down on purpose after this step: what is saved lazily is saved now.
+    fn halting(&self) -> bool {
+        self.out_reboot.as_ref().is_some() || self.out_power_off || self.out_hibernate
     }
 
     fn service_console(&mut self, sys: &mut Sys<'_>) {
@@ -544,12 +564,11 @@ impl<R: Radio> Role for SensorRole<R> {
         // Start what the timers and replies queued.
         self.poll(sys);
         self.cad_step(sys);
+        self.low_batt_step(sys);
 
         let mut pending = core::mem::replace(&mut self.zc.inner_mut().pending_save, SaveMask::NONE);
         // The client timestamps are also written before a deliberate reboot or halt.
-        if self.zc.inner().ts_flush.is_dirty()
-            && (self.out_reboot.as_ref().is_some() || self.out_power_off)
-        {
+        if self.zc.inner().ts_flush.is_dirty() && self.halting() {
             pending |= SaveMask::ACL;
         }
         self.apply_fx(
@@ -563,6 +582,7 @@ impl<R: Radio> Role for SensorRole<R> {
             save: core::mem::replace(&mut self.out_save, SaveMask::NONE),
             reboot: self.out_reboot.take(),
             power_off: core::mem::take(&mut self.out_power_off),
+            hibernate: core::mem::take(&mut self.out_hibernate),
             factory_reset: core::mem::take(&mut self.out_factory_reset),
             ..Effects::NONE
         }

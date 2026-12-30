@@ -135,6 +135,7 @@ pub static SPEC: BoardSpec = BoardSpec {
         (0, 25, Level::Low),
         (0, 24, Level::Low),
     ],
+    hibernate_keep: &[],
     default_tx_dbm: None,
     lr2021: None,
     // target.cpp's RF switch table, DIO5 = bit 0 .. DIO8 = bit 3: standby 0000, RX H L L H,

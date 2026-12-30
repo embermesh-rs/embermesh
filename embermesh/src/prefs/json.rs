@@ -164,6 +164,12 @@ impl ConfigSchema for Zc<'_> {
                 // The Radiacode settings, kept for the round trip (ZephCore 1.19.1 writes both).
                 v.def_u8("rad", &mut p.rad_on);
                 v.def_u32("rad_int", &mut p.rad_duty);
+                // The low-battery mode, always written (ZephCore 1.19.2).
+                v.def_u8("lowbatt", &mut p.lowbatt_on);
+                v.def_u16("lb_eco", &mut p.lowbatt_eco_mv);
+                v.def_u16("lb_sleep", &mut p.lowbatt_sleep_mv);
+                v.def_u16("lb_resume", &mut p.lowbatt_resume_mv);
+                v.def_u8("eco", &mut p.eco_on);
                 // This port's own key (the OTA hotspot's security), written only while it is on
                 // so that a file with it off is byte-identical to ZephCore's; always read.
                 if !saving || p.ota_ap != 0 {
@@ -524,6 +530,7 @@ mod tests {
     use std::string::String;
 
     use super::*;
+    use crate::ext::low_batt::Limits;
     use crate::prefs::golden::{
         self, build, companion_text, sample, sample_with_dmg, server_sample, server_text,
     };
@@ -1062,6 +1069,57 @@ mod tests {
         load_server(&mut s, "{zc:{dmg:3}}").unwrap();
         assert_eq!(s.dmg, 0, "servers do not read zc.dmg");
         assert_eq!(NodePrefs::BLANK.dmg, 0);
+    }
+
+    #[test]
+    fn the_low_battery_keys_are_written_always_and_read() {
+        // ZephCore 1.19.2's order, right after `rad_int` and before this port's own keys.
+        let mut p = NodePrefs::repeater(&build());
+        p.ota_ap = 1;
+        let text = server_text(&p);
+        assert!(
+            text.contains(
+                "rad_int:3600,lowbatt:0,lb_eco:3300,lb_sleep:3200,lb_resume:3600,eco:0,ota_ap:1"
+            ),
+            "{text}"
+        );
+        // A round trip.
+        p.lowbatt_on = 1;
+        p.eco_on = 1;
+        p.set_lowbatt_limits(Limits {
+            eco: 3000,
+            sleep: 2900,
+            resume: 3250,
+        });
+        let text = server_text(&p);
+        assert!(
+            text.contains("lowbatt:1,lb_eco:3000,lb_sleep:2900,lb_resume:3250,eco:1"),
+            "{text}"
+        );
+        let mut q = NodePrefs::repeater(&build());
+        load_server(&mut q, &text).unwrap();
+        assert_eq!(q, p);
+        // A file without the keys keeps the defaults.
+        let mut r = NodePrefs::repeater(&build());
+        load_server(&mut r, "{zc:{twin:0}}").unwrap();
+        assert_eq!((r.lowbatt_on, r.eco_on), (0, 0));
+        assert_eq!(r.lowbatt_limits(), Limits::DEFAULT);
+        // Junk switches are off, and one bad limit puts all three back.
+        load_server(&mut r, "{zc:{lowbatt:7,eco:255}}").unwrap();
+        assert_eq!((r.lowbatt_on, r.eco_on), (0, 0));
+        for bad in [
+            "lb_eco:3100",
+            "lb_sleep:2099",
+            "lb_resume:4201",
+            "lb_eco:0,lb_sleep:0,lb_resume:0",
+            "lb_sleep:3300",
+        ] {
+            let mut r = NodePrefs::repeater(&build());
+            load_server(&mut r, &format!("{{zc:{{{bad}}}}}")).unwrap();
+            assert_eq!(r.lowbatt_limits(), Limits::DEFAULT, "{bad}");
+        }
+        // The companion's file has none of them.
+        assert!(!companion_text(&NodePrefs::companion(&build())).contains("lowbatt"));
     }
 
     #[test]

@@ -8,6 +8,7 @@ use core::fmt;
 use meshcore::lpp::CayenneLpp;
 use meshcore::rng::Rng;
 
+use crate::bootloader::GdfuBootloader;
 use crate::cli::{OtaStart, OtaStop};
 use crate::storage::StorageUsage;
 
@@ -37,6 +38,18 @@ pub trait Board {
     fn mcu_temperature_c(&mut self) -> Option<f32>;
     /// Whether external power (VBUS) is present, if the board can tell.
     fn external_powered(&mut self) -> Option<bool>;
+    /// Whether a USB host is on the bus, on a board that cannot tell external power (no VBUS line)
+    /// but can see that. Only the low-battery mode asks: a host stops it, as external power does.
+    fn usb_host_present(&mut self) -> bool {
+        false
+    }
+    /// Whether the node takes an update right now. The low-battery mode does not hibernate then;
+    /// the platform bounds the time.
+    fn update_running(&mut self) -> bool {
+        false
+    }
+    /// Eco of the low-battery mode: switches every LED off, or back to the stored LED settings.
+    fn set_leds_off(&mut self, _off: bool) {}
     /// Why the MCU last reset, as text.
     fn reset_reason(&self) -> &str {
         "?"
@@ -82,6 +95,11 @@ pub trait Board {
     /// The UF2 bootloader version token (`0.9.2-OTAFIX2.3-BP1.4`, `gdfu-...`), if known.
     fn bootloader_version(&self) -> Option<&str> {
         None
+    }
+    /// Which GDFU bootloader the chip has. Called only when a command asks: it may read the whole
+    /// bootloader.
+    fn gdfu_bootloader(&mut self) -> GdfuBootloader {
+        GdfuBootloader::None
     }
     /// `stop ota`.
     fn ota_stop(&mut self) -> OtaStop {

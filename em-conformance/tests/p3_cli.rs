@@ -37,9 +37,6 @@ use meshcore::identity::LocalIdentity;
 use meshcore::time::{ClockError, TimeSource};
 use serde_json::Value;
 
-#[path = "common/low_battery.rs"]
-mod low_battery;
-
 /// `ro_pass:""` as ZephCore 1.19.0 / MeshCore 1.19 write it (always, right after `guest`).
 const RO_PASS_EMPTY: &str = "ro_pass:\"\",";
 
@@ -462,9 +459,6 @@ fn txt(hexs: &Value) -> String {
     String::from_utf8_lossy(&unhex(hexs.as_str().unwrap())).into_owned()
 }
 
-/// `prefs.json` texts the oracle wrote with the low-battery keys: one per step.
-const LOW_BATTERY_TEXTS: usize = 827;
-
 /// EmberMesh keeps the periodic AGC reset, which ZephCore 1.19.2 took out, so these two commands
 /// answer with its text (docs/differences.md, Taken from ZephCore 1.19.2): `(case, step, command)`.
 const AGC_RESET: [(&str, usize, &str); 2] = [
@@ -477,7 +471,7 @@ fn cli_vectors() {
     let doc = load("cli.json");
     let mut fails = vec![];
     let mut steps = 0;
-    let (mut low_battery_texts, mut agc_resets) = (0, 0);
+    let mut agc_resets = 0;
     for c in doc["cases"].as_array().unwrap() {
         let id = c["id"].as_str().unwrap();
         let mut h = Host::new(c);
@@ -522,11 +516,7 @@ fn cli_vectors() {
                 ("console", txt(&want["console"]), h.console.clone()),
                 {
                     let act = String::from_utf8_lossy(&prefs).into_owned();
-                    let mut exp = low_battery::without_low_battery_keys(
-                        &txt(&want["prefs"]),
-                        &mut low_battery_texts,
-                    );
-                    exp = without_empty_ro_pass(&exp, &act);
+                    let mut exp = without_empty_ro_pass(&txt(&want["prefs"]), &act);
                     if guard_session {
                         exp = without_default_guard_keys(&exp, &act);
                     }
@@ -566,7 +556,6 @@ fn cli_vectors() {
         println!("{f}");
     }
     assert!(fails.is_empty(), "{} CLI divergences", fails.len());
-    assert_eq!(low_battery_texts, LOW_BATTERY_TEXTS, "low-battery keys");
     assert_eq!(agc_resets, AGC_RESET.len(), "AGC reset replies");
 }
 

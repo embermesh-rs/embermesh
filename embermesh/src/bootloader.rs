@@ -4,8 +4,8 @@
 //! The Adafruit-derived UF2 bootloader keeps its `INFO_UF2.TXT` text (`UF2 Bootloader <version> ...`)
 //! in flash. ZephCore scans for it (`ZephyrBoard::getBootloaderVersion`) so that `get bootloader.ver`
 //! can answer, and so that `start ota` can tell the GDFU bootloader (version `gdfu-...`) from the
-//! stock BLE DFU one (`CommonCLI.cpp`). Both functions here are pure: the firmware passes in the
-//! flash bytes it read once at boot.
+//! stock BLE DFU one (`CommonCLI.cpp`). [`gdfu_bootloader`] tells the two GDFU bootloaders apart for
+//! `start gdfu.proxy`. The functions here are pure: the firmware passes in the flash bytes.
 
 use crate::cli::OtaStart;
 
@@ -54,6 +54,43 @@ pub fn nrf52_ota_start(bootloader_version: Option<&str>, target_id: u32) -> OtaS
     match bootloader_version {
         Some(v) if v.starts_with(GDFU_PREFIX) => OtaStart::RebootToGdfu { target_id },
         _ => OtaStart::RebootToDfu,
+    }
+}
+
+/// Where the bootloader's flash starts on the nRF52840.
+pub const BOOTLOADER_START: usize = 0x000F_4000;
+/// Length of the bootloader's flash.
+pub const BOOTLOADER_LEN: usize = 0xC000;
+
+/// Text that only the GDFU target bootloader holds: the marker of its radio band.
+const GDFU_TARGET_MARKER: &[u8] = b"GDFU-RF:";
+/// Text that the GDFU Companion Bootloader holds: the start of the Companion Bootloader's Bluetooth
+/// name.
+const GDFU_PROXY_MARKER: &[u8] = b"GDFU 0x";
+
+/// Which GDFU bootloader is installed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GdfuBootloader {
+    /// None, or this chip has no such bootloader.
+    #[default]
+    None,
+    /// The target bootloader: it takes an update over LoRa (`start ota`).
+    Target,
+    /// The Companion Bootloader: it passes an update from a phone on to a target
+    /// (`start gdfu.proxy`).
+    Proxy,
+}
+
+/// Looks for the GDFU markers in the bootloader's flash (`ZephyrBoard::gdfuBootloader`). The
+/// target's marker decides wherever both are present.
+pub fn gdfu_bootloader(region: &[u8]) -> GdfuBootloader {
+    let has = |marker: &[u8]| region.windows(marker.len()).any(|w| w == marker);
+    if has(GDFU_TARGET_MARKER) {
+        GdfuBootloader::Target
+    } else if has(GDFU_PROXY_MARKER) {
+        GdfuBootloader::Proxy
+    } else {
+        GdfuBootloader::None
     }
 }
 
@@ -200,6 +237,38 @@ mod tests {
         v[UF2_INFO_READ_LEN..UF2_INFO_READ_LEN + t.len().min(64)]
             .copy_from_slice(&t[..t.len().min(64)]);
         assert_eq!(uf2_version(&v), None);
+    }
+
+    #[test]
+    fn gdfu_markers_anywhere_in_the_bootloader() {
+        let with = |parts: &[(usize, &[u8])]| {
+            let mut v = vec![0xFF; BOOTLOADER_LEN];
+            for (at, text) in parts {
+                v[*at..at + text.len()].copy_from_slice(text);
+            }
+            gdfu_bootloader(&v)
+        };
+        let (t, p) = (GDFU_TARGET_MARKER, GDFU_PROXY_MARKER);
+        assert_eq!(with(&[]), GdfuBootloader::None);
+        // At both ends of the region, and in the middle.
+        for at in [0, 1, 0x5555, BOOTLOADER_LEN - t.len()] {
+            assert_eq!(with(&[(at, t)]), GdfuBootloader::Target, "{at:#x}");
+        }
+        for at in [0, 1, 0x5555, BOOTLOADER_LEN - p.len()] {
+            assert_eq!(with(&[(at, p)]), GdfuBootloader::Proxy, "{at:#x}");
+        }
+        // The target's marker decides, whichever comes first.
+        assert_eq!(with(&[(0, p), (100, t)]), GdfuBootloader::Target);
+        assert_eq!(with(&[(0, t), (100, p)]), GdfuBootloader::Target);
+        // A marker cut off by the end, or in other letters, is none.
+        assert_eq!(with(&[(BOOTLOADER_LEN - 6, &p[..6])]), GdfuBootloader::None);
+        assert_eq!(
+            with(&[(0, b"gdfu 0x GDFU-rf: GDFU_0x")]),
+            GdfuBootloader::None
+        );
+        for short in [&b""[..], b"G", b"GDFU 0"] {
+            assert_eq!(gdfu_bootloader(short), GdfuBootloader::None);
+        }
     }
 
     #[test]

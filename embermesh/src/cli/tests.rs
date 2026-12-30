@@ -21,6 +21,7 @@ use super::host::*;
 use super::offgrid::OffgridResult;
 use super::region::RegionState;
 use super::*;
+use crate::bootloader::GdfuBootloader;
 use crate::effects::{AdvertRequest, ModemConfig, RadioChange, RebootKind, SaveMask};
 use crate::prefs::{BATTERY_ALERT_BOARD_DEFAULT, NodePrefs, cstr_bytes, set_cstr};
 
@@ -57,6 +58,9 @@ struct Mock {
     adc: f32,
     adc_ok: bool,
     ota: Option<OtaStart>,
+    gdfu: GdfuBootloader,
+    /// The low battery holds the node in eco.
+    auto_eco: bool,
     /// `ota_start` and `ota_stop` calls.
     ota_calls: u32,
     /// The reply was marked secret (`note_secret_reply`).
@@ -135,6 +139,8 @@ impl Mock {
             adc: 0.0,
             adc_ok: false,
             ota: None,
+            gdfu: GdfuBootloader::None,
+            auto_eco: false,
             ota_calls: 0,
             secret: false,
             calls: Vec::new(),
@@ -225,6 +231,12 @@ impl CliHost for Mock {
     }
     fn usb_powered(&self) -> Option<bool> {
         Some(false)
+    }
+    fn gdfu_bootloader(&mut self) -> GdfuBootloader {
+        self.gdfu
+    }
+    fn low_battery_auto_eco(&self) -> bool {
+        self.auto_eco
     }
     fn adc_multiplier(&self) -> f32 {
         self.adc
@@ -582,6 +594,175 @@ fn system_commands() {
     // `erase` needs sender_timestamp == 0.
     let (r, fx) = run(&mut m, "erase", 5);
     assert_eq!((r.as_str(), fx.factory_reset), ("Unknown command", false));
+}
+
+/// Every reply of the low-battery commands (`CC` 1.19.2), on each server role, local and remote.
+#[test]
+fn low_battery_commands() {
+    const RANGE: &str = "Error: <eco> <sleep> <resume> mV, 2100-4200, sleep < eco < resume";
+    for role in [Role::Repeater, Role::RoomServer, Role::Sensor] {
+        let mut m = Mock::new(role);
+        for ts in [0, 1_715_770_400] {
+            let say = |m: &mut Mock, cmd: &str| {
+                let (r, fx) = run(m, cmd, ts);
+                (r, saved(&fx))
+            };
+            let ok = |s: &str| (s.to_string(), true);
+            let no = |s: &str| (s.to_string(), false);
+            assert_eq!(
+                say(&mut m, "get lowbatt"),
+                no("> off, eco 3300 sleep 3200 resume 3600 mV, now 3900 mV")
+            );
+            assert_eq!(say(&mut m, "set lowbatt on"), ok("OK - lowbatt is now ON"));
+            assert_eq!(m.prefs.lowbatt_on, 1);
+            m.auto_eco = true;
+            assert_eq!(
+                say(&mut m, "get lowbatt"),
+                no("> on, eco 3300 sleep 3200 resume 3600 mV, now 3900 mV, eco")
+            );
+            assert_eq!(say(&mut m, "get eco"), no("> on (low battery)"));
+            assert_eq!(say(&mut m, "set eco on"), ok("OK - eco is now ON"));
+            assert_eq!(say(&mut m, "get eco"), no("> on"));
+            assert_eq!(
+                say(&mut m, "set eco off"),
+                ok("OK - eco stays on: low battery")
+            );
+            m.auto_eco = false;
+            assert_eq!(say(&mut m, "set eco default"), ok("OK - eco is now OFF"));
+            assert_eq!(say(&mut m, "get eco"), no("> off"));
+            for bad in [
+                "set lowbatt maybe",
+                "set lowbatt ",
+                "set eco 2",
+                "set eco onn",
+            ] {
+                assert_eq!(say(&mut m, bad), no("Error: must be on or off"), "{bad}");
+            }
+            assert_eq!(
+                say(&mut m, "set lowbatt.mv 3000 2900 3250"),
+                ok("OK - eco 3000 sleep 2900 resume 3250 mV")
+            );
+            assert_eq!(m.prefs.lowbatt_limits().sleep, 2900);
+            // The edges of the range.
+            assert_eq!(
+                say(&mut m, "set lowbatt.mv 2101 2100 4200 "),
+                ok("OK - eco 2101 sleep 2100 resume 4200 mV")
+            );
+            for bad in [
+                "",
+                "3300",
+                "3300 3200",
+                "3300 3200 3600 1",
+                "3300 3200 3600x",
+                "3300,3200,3600",
+                "3200 3200 3600",
+                "3600 3200 3600",
+                "3300 2099 3600",
+                "3300 3200 4201",
+                "-3300 3200 3600",
+                "68836 3200 3600",
+                "99999999999 3200 3600",
+                "eco sleep resume",
+                "defaults",
+            ] {
+                let cmd = std::format!("set lowbatt.mv {bad}");
+                assert_eq!(say(&mut m, &cmd), no(RANGE), "{cmd}");
+            }
+            assert_eq!(m.prefs.lowbatt_limits().resume, 4200, "unchanged");
+            assert_eq!(
+                say(&mut m, "set lowbatt.mv default"),
+                ok("OK - eco 3300 sleep 3200 resume 3600 mV")
+            );
+            // No battery reading: it cannot be switched on, but off.
+            m.battery = 0;
+            assert_eq!(
+                say(&mut m, "set lowbatt on"),
+                no("Error: this board has no battery reading")
+            );
+            assert_eq!(
+                say(&mut m, "set lowbatt off"),
+                ok("OK - lowbatt is now OFF")
+            );
+            assert_eq!(
+                say(&mut m, "get lowbatt"),
+                no("> off, eco 3300 sleep 3200 resume 3600 mV, now 0 mV")
+            );
+            m.battery = 3900;
+        }
+        // Only these exact names.
+        eq(&mut m, "get lowbatty", "??: lowbatty");
+        eq(&mut m, "get ecox", "??: ecox");
+        eq(&mut m, "set lowbatt", "unknown config: lowbatt");
+        eq(&mut m, "set eco", "unknown config: eco");
+    }
+}
+
+#[test]
+fn low_battery_limits_are_per_cell() {
+    let mut m = Mock::repeater();
+    m.caps.battery_full_mv = 8400;
+    m.battery = 7800;
+    eq(
+        &mut m,
+        "get lowbatt",
+        "> off, eco 3300 sleep 3200 resume 3600 mV, now 3900 mV",
+    );
+}
+
+#[test]
+fn the_companion_has_no_low_battery_mode() {
+    let mut m = Mock::companion();
+    eq(&mut m, "get lowbatt", "??: lowbatt");
+    eq(&mut m, "get eco", "??: eco");
+    eq(&mut m, "set lowbatt on", "unknown config: lowbatt on");
+    eq(&mut m, "set eco on", "unknown config: eco on");
+    assert_eq!((m.prefs.lowbatt_on, m.prefs.eco_on), (0, 0));
+}
+
+#[test]
+fn start_gdfu_proxy() {
+    for mut m in [Mock::companion(), Mock::repeater()] {
+        for (gdfu, want, reboot) in [
+            (
+                GdfuBootloader::Proxy,
+                "OK - rebooting to GDFU proxy",
+                Some(RebootKind::BleOta),
+            ),
+            (
+                GdfuBootloader::Target,
+                "Err: GDFU target bootloader - use start ota",
+                None,
+            ),
+            (
+                GdfuBootloader::None,
+                "Err: no GDFU Companion Bootloader",
+                None,
+            ),
+        ] {
+            m.gdfu = gdfu;
+            let (r, fx) = run(&mut m, "start gdfu.proxy", 0);
+            assert_eq!((r.as_str(), fx.reboot), (want, reboot));
+        }
+        // The whole line only.
+        m.gdfu = GdfuBootloader::Proxy;
+        for line in ["start gdfu.proxy now", "start gdfu.prox", "start gdfu"] {
+            let (r, fx) = run(&mut m, line, 0);
+            assert_eq!((r.as_str(), fx.reboot), ("Unknown command", None), "{line}");
+        }
+    }
+    // Never over the mesh, in any role: the reply of an unknown command.
+    let mut room = Mock::repeater();
+    room.caps.role = Role::RoomServer;
+    let mut sensor = Mock::repeater();
+    sensor.caps.role = Role::Sensor;
+    for mut m in [Mock::companion(), Mock::repeater(), room, sensor] {
+        m.gdfu = GdfuBootloader::Proxy;
+        let (r, fx) = run(&mut m, "start gdfu.proxy", 5);
+        assert_eq!((r.as_str(), fx.reboot), ("Unknown command", None));
+        let (r, fx) = run(&mut m, "start gdfu.proxy", 0);
+        assert_eq!(r.as_str(), "OK - rebooting to GDFU proxy");
+        assert_eq!(fx.reboot, Some(RebootKind::BleOta));
+    }
 }
 
 #[test]

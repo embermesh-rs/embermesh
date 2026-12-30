@@ -380,6 +380,11 @@ mod hw {
             self.enabled.load(Ordering::Acquire)
         }
 
+        /// Whether an upload runs. It ends within its own time limit, whatever the client does.
+        pub fn is_uploading(&self) -> bool {
+            UPLOADING.load(Ordering::Acquire)
+        }
+
         /// Whether the listener tasks run (they were spawned).
         pub fn is_running(&self) -> bool {
             self.spawned.load(Ordering::Acquire)

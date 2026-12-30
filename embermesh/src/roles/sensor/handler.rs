@@ -46,6 +46,7 @@ use crate::ext::timesync::MeshTimeSync;
 use crate::policy::{ZcConfigSource, ZcPolicyConfig};
 use crate::prefs::{NodePrefs, cstr_bytes};
 use crate::role::Slot;
+use crate::roles::server::low_batt::LowBattery;
 use crate::roles::server::scope::send_flood_scoped;
 use crate::roles::server::telemetry::find_telem_value;
 use crate::roles::server::telemetry::{self, TELEM_SUBSCRIBE_MAX_SECS};
@@ -140,6 +141,8 @@ fn at(b: &[u8], i: usize) -> u8 {
 #[derive(Debug)]
 pub struct SensorMesh {
     pub(crate) prefs: NodePrefs,
+    /// The low-battery mode; its eco lies over the prefs.
+    pub(crate) low_batt: LowBattery,
     /// Set by [`init`](Self::init); a [`Slot`] because `CliCaps` has niches.
     caps: Slot<CliCaps>,
     fw_version: Option<&'static str>,
@@ -207,6 +210,7 @@ impl SensorMesh {
     pub(crate) const fn blank() -> Self {
         Self {
             prefs: NodePrefs::BLANK,
+            low_batt: LowBattery::new(),
             caps: Slot::Empty,
             fw_version: None,
             build_date: None,

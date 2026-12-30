@@ -433,12 +433,22 @@ pub struct FakeBoard {
     pub manufacturer: &'static str,
     /// Battery reading.
     pub battery_mv: Option<u16>,
+    /// Number of `battery_mv` calls.
+    pub battery_reads: u32,
     /// MCU temperature reading.
     pub temperature_c: Option<f32>,
     /// Number of `mcu_temperature_c` calls.
     pub temp_reads: u32,
     /// External power reading.
     pub external_powered: Option<bool>,
+    /// A USB host is on the bus.
+    pub usb_host: bool,
+    /// `update_running`.
+    pub updating: bool,
+    /// `gdfu_bootloader`.
+    pub gdfu: crate::bootloader::GdfuBootloader,
+    /// The last `set_leds_off` call.
+    pub leds_off: Option<bool>,
     /// Reset reason text.
     pub reset_reason: &'static str,
     /// Boot voltage.
@@ -477,9 +487,14 @@ impl Default for FakeBoard {
         Self {
             manufacturer: "Seeed Xiao nRF52840",
             battery_mv: Some(4000),
+            battery_reads: 0,
             temperature_c: Some(25.0),
             temp_reads: 0,
             external_powered: Some(false),
+            usb_host: false,
+            updating: false,
+            gdfu: crate::bootloader::GdfuBootloader::None,
+            leds_off: None,
             reset_reason: "power-on",
             boot_voltage_mv: 4000,
             shutdown_reason: "None",
@@ -506,6 +521,7 @@ impl Board for FakeBoard {
         self.manufacturer
     }
     fn battery_mv(&mut self) -> Option<u16> {
+        self.battery_reads += 1;
         self.battery_mv
     }
     fn mcu_temperature_c(&mut self) -> Option<f32> {
@@ -514,6 +530,18 @@ impl Board for FakeBoard {
     }
     fn external_powered(&mut self) -> Option<bool> {
         self.external_powered
+    }
+    fn usb_host_present(&mut self) -> bool {
+        self.usb_host
+    }
+    fn update_running(&mut self) -> bool {
+        self.updating
+    }
+    fn gdfu_bootloader(&mut self) -> crate::bootloader::GdfuBootloader {
+        self.gdfu
+    }
+    fn set_leds_off(&mut self, off: bool) {
+        self.leds_off = Some(off);
     }
     fn reset_reason(&self) -> &str {
         self.reset_reason

@@ -14,7 +14,7 @@ use embassy_futures::select::select4;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{Instant, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use embermesh::board::Board;
 #[cfg(any(
     feature = "ota-ap",
@@ -39,6 +39,7 @@ use crate::pure::blink::{
     heartbeat_lit,
 };
 use crate::pure::fan::NtcSpec;
+use crate::pure::hibernate::host_seen;
 use crate::pure::ota_path::{OtaBuild, OtaRole, hotspot_role, station_role};
 use crate::pure::reset::REASON_LEN;
 
@@ -372,6 +373,9 @@ pub const OTA_ERR_NOT_RUNNING: i32 = -5;
 
 // --- the roles' view -------------------------------------------------------------------------
 
+/// Milliseconds between two looks at the USB start-of-frame counter, which moves every one.
+const SOF_WAIT_MS: u64 = 3;
+
 /// The roles' view of the board (`embermesh::board::Board`).
 #[derive(Debug)]
 pub struct EspBoard {
@@ -475,6 +479,31 @@ impl Board for EspBoard {
         return crate::tdeck::battery::external();
         #[cfg(not(feature = "tdeck-ui"))]
         None
+    }
+
+    /// The start-of-frame counter moves while a USB host has the bus up. Not on a board behind a
+    /// USB-to-UART bridge (the Heltec V3), whose own USB port has no connector.
+    fn usb_host_present(&mut self) -> bool {
+        if self.spec.wired != WiredKind::UsbJtag {
+            return false;
+        }
+        let first = crate::chip::wired::sof_frame();
+        embassy_time::block_for(Duration::from_millis(SOF_WAIT_MS));
+        host_seen(first, crate::chip::wired::sof_frame())
+    }
+
+    /// The OTA mode ends by itself (`net::ota_http::OTA_LIMIT_S`), and so does an upload to the page
+    /// of the uplink images.
+    fn update_running(&mut self) -> bool {
+        #[cfg(feature = "ota")]
+        if crate::net::ota_http::OTA.is_uploading() {
+            return true;
+        }
+        self.ota_mode
+    }
+
+    fn set_leds_off(&mut self, off: bool) {
+        LEDS_OFF.store(off, Ordering::Relaxed);
     }
 
     fn reset_reason(&self) -> &str {

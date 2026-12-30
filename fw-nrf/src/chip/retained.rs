@@ -25,6 +25,8 @@ use core::mem::MaybeUninit;
 use em_app::clock::{Keeper, Kept, decode};
 use embassy_time::Instant;
 
+use crate::pure::hibernate::HIBERNATING_WORD;
+
 /// Words of the block: three of clock (`em_app::clock::encode_now`), one of boot marker, one of
 /// slew lead (`em_app::clock::encode_lead`; older images do not know it). The nRF54L's own
 /// retained words follow in the same 32-byte region, which leaves no room for a sixth.
@@ -96,6 +98,18 @@ pub fn store_mark(byte: u8) {
         MARK_WORD,
         Some(MARK_MAGIC | (u32::from(!byte) << 8) | u32::from(byte)),
     );
+}
+
+/// Marks in the marker word that the node hibernates on a low battery, or goes down to. The word
+/// then holds no boot marker; the next marker written replaces it, so it lasts for one boot. Unlike
+/// the shutdown marker it needs no working flash.
+pub fn store_hibernating() {
+    word(MARK_WORD, Some(HIBERNATING_WORD));
+}
+
+/// Whether [`store_hibernating`] was the last to write the marker word.
+pub fn load_hibernating() -> bool {
+    word(MARK_WORD, None) == HIBERNATING_WORD
 }
 
 /// The time saved before the last reset, if the retained block is intact and plausible.
