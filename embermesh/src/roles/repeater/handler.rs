@@ -1632,13 +1632,17 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> MeshHandler for RepeaterMesh<
         if limit && self.req_limit.take(p, self.req_limit_s, self_hash) {
             return false;
         }
-        // Last of all (ZephCore 1.19.1): a packet an earlier rule refused is not counted as a
+        // Last of all (ZephCore): a packet an earlier rule refused is not counted as a
         // request of its pair. Off still tracks, and only stops refusing.
-        let refused =
-            self.dead_pair
-                .on_request(p, self.dead_pair_min, self.prefs.fwd_filter != 0, self_hash);
+        let refused = self.dead_pair.on_request(
+            p,
+            self.dead_pair_min,
+            self.prefs.fwd_filter != 0,
+            self_hash,
+            self.prefs.fwd_sweep != 0,
+        );
         if refused && limit {
-            // A dead pair's refusal costs no token.
+            // A dead pair's or a sweeper's refusal costs no token.
             self.req_limit.refund();
         }
         if !refused && twin_guard {

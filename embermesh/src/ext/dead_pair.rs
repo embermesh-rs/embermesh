@@ -1,12 +1,20 @@
-//! The repeater's dead-pair filter (ZephCore 1.19.1 `helpers/FwdFilter.{h,cpp}`).
+//! The repeater's request filter (ZephCore 1.19.2 `helpers/FwdFilter.{h,cpp}`): dead pairs and
+//! sweepers.
 //!
 //! Automated pollers and login loops whose target never answers flood the mesh with requests.
 //! The filter tracks flood `REQ` by (source hash byte, destination hash byte) and flood
 //! `ANON_REQ` by (first 4 bytes of the sender key, destination hash byte). A pair whose requests
 //! go unanswered [`DEAD_AFTER`] times over at least [`SPAN_MIN`] minutes is dead: one request per
 //! [`HOLD_MIN`] minutes is forwarded and the rest are refused, until a reply from the target to
-//! the requester is heard. Nothing else is ever refused, and requests addressed to this node are
-//! not tracked at all.
+//! the requester is heard. A pair that has been answered is dead only after
+//! [`ANSWERED_SPAN_MIN`] minutes without a reply.
+//!
+//! A requester is also followed across all its targets. One with [`SWEEP_AFTER`] unanswered
+//! requests to [`SWEEP_TARGETS`] targets over [`SPAN_MIN`] is a sweeper: one of its requests per
+//! [`HOLD_MIN`] is forwarded, except to targets that have answered it, until a reply to it from
+//! one of the targets it asked is heard. The requester table is not stored.
+//!
+//! Nothing else is ever refused, and requests addressed to this node are not tracked at all.
 //!
 //! The logic is pure: the caller supplies a 16-bit minute clock (minutes of uptime, which wraps
 //! every 45 days; every comparison is a wrapping difference). The table is stored as ages, not
@@ -31,7 +39,10 @@ pub const SLOTS: usize = 128;
 pub const DEAD_AFTER: u8 = 8;
 /// The unanswered requests must be spread over at least this many minutes.
 pub const SPAN_MIN: u16 = 120;
-/// A dead pair: one forward per this many minutes.
+/// The span for a pair that has been answered (7 days): requests carry no proof of their sender,
+/// while the replies that renew this come from the target.
+pub const ANSWERED_SPAN_MIN: u16 = 7 * 24 * 60;
+/// A dead pair or a sweeper: one forward per this many minutes.
 pub const HOLD_MIN: u16 = 60;
 /// A pair unheard for this many minutes (7 days) is forgotten.
 pub const TIMEOUT_MIN: u16 = 7 * 24 * 60;
@@ -39,6 +50,14 @@ pub const TIMEOUT_MIN: u16 = 7 * 24 * 60;
 pub const KEEP_DEAD_MIN: u16 = 6 * 60;
 /// Most forwarded requests counted since the last reply.
 pub const STREAK_MAX: u8 = 31;
+/// Requesters followed for the sweeper rule.
+pub const RQ_SLOTS: usize = 16;
+/// Unanswered requests of one requester that, with the targets and the span, make it a sweeper.
+pub const SWEEP_AFTER: u8 = 16;
+/// A sweeper has asked at least this many targets (told apart by the low 5 bits of the hash).
+pub const SWEEP_TARGETS: u32 = 8;
+/// A requester unheard for this many minutes is forgotten.
+pub const RQ_IDLE_MIN: u16 = 24 * 60;
 
 /// Size of the stored table's header.
 pub const HDR_SIZE: usize = 4;
@@ -50,7 +69,7 @@ pub const BLOB_MAX: usize = HDR_SIZE + SLOTS * REC_SIZE;
 pub const REPLY_CAP: usize = 161;
 
 const BLOB_MAGIC: u8 = b'F';
-const BLOB_VERSION: u8 = 2;
+const BLOB_VERSION: u8 = 3;
 
 /// The slot is in use.
 pub const F_USED: u8 = 1;
@@ -58,8 +77,11 @@ pub const F_USED: u8 = 1;
 pub const F_ANON: u8 = 2;
 /// The pair is dead.
 pub const F_DEAD: u8 = 4;
-/// The unanswered requests have already spanned [`SPAN_MIN`] (latched before the clock wraps).
-pub const F_SPAN: u8 = 8;
+/// A reply has been heard. Stored with the pair.
+pub const F_ANSWERED: u8 = 8;
+/// The unanswered requests have already spanned the pair's time (latched before the clock
+/// wraps). Not stored: a dead pair has it, a live one meets its span again from the stored age.
+pub const F_SPAN: u8 = 16;
 
 /// One tracked pair. 16 bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,6 +107,50 @@ pub struct Slot {
 }
 
 const _: () = assert!(core::mem::size_of::<Slot>() == 16);
+
+/// One requester across all its targets, in RAM only.
+#[derive(Clone, Copy, Debug, Default)]
+struct Requester {
+    key: [u8; 4],
+    /// [`F_USED`], [`F_ANON`], [`F_SPAN`].
+    flags: u8,
+    /// Requests since the last reply to it.
+    streak: u8,
+    t_streak: u16,
+    t_fwd: u16,
+    t_use: u16,
+    /// Bit `target & 31`: targets asked since the last reply.
+    targets: [u8; 4],
+}
+
+impl Requester {
+    /// The byte and bit of `target` in the target set.
+    const fn target_bit(target: u8) -> (usize, u8) {
+        (((target >> 3) & 3) as usize, 1 << (target & 7))
+    }
+
+    fn sweeping(&self, now: u16) -> bool {
+        self.flags & F_USED != 0
+            && self.streak >= SWEEP_AFTER
+            && (self.flags & F_SPAN != 0 || age(now, self.t_streak) >= SPAN_MIN)
+            && u32::from_le_bytes(self.targets).count_ones() >= SWEEP_TARGETS
+    }
+}
+
+impl Slot {
+    /// The pair's unanswered requests are spread over long enough for it to die.
+    fn span_met(&self, now: u16) -> bool {
+        if self.flags & F_SPAN != 0 {
+            return true;
+        }
+        let span = if self.flags & F_ANSWERED != 0 {
+            ANSWERED_SPAN_MIN
+        } else {
+            SPAN_MIN
+        };
+        self.streak > 0 && age(now, self.t_streak) >= span
+    }
+}
 
 /// Changes reported to the optional hook (diagnostics): the slot is as it was before a reset or
 /// removal.
@@ -131,24 +197,33 @@ pub enum Cmd {
     On,
     /// Store the switch as off.
     Off,
+    /// Store the sweeper switch as on.
+    SweepOn,
+    /// Store the sweeper switch as off.
+    SweepOff,
 }
 
-/// The dead-pair table and its counters.
+/// The dead-pair and requester tables and their counters.
 #[derive(Clone, Debug)]
 pub struct DeadPairFilter {
     slots: [Slot; SLOTS],
+    requesters: [Requester; RQ_SLOTS],
     /// Slot of the last request plus one, 0 for none (kept zero-able for `.bss`).
     last: u8,
     /// The reply of the last `filter` command, kept here so the CLI can borrow it.
     reply: String<REPLY_CAP>,
     #[cfg(any(test, feature = "testkit"))]
     hook: Option<fn(Event, &Slot, u16)>,
+    /// The sweeper rule refused the last request.
+    #[cfg(any(test, feature = "testkit"))]
+    last_swept: bool,
     dirty: bool,
     urgent: bool,
     refused_req: u32,
     refused_anon: u32,
     probes: u32,
     timed_out: u32,
+    refused_sweep: u32,
 }
 
 impl Default for DeadPairFilter {
@@ -196,16 +271,28 @@ impl DeadPairFilter {
                 t_fwd: 0,
                 t_use: 0,
             }; SLOTS],
+            requesters: [Requester {
+                key: [0; 4],
+                flags: 0,
+                streak: 0,
+                t_streak: 0,
+                t_fwd: 0,
+                t_use: 0,
+                targets: [0; 4],
+            }; RQ_SLOTS],
             last: 0,
             reply: String::new(),
             #[cfg(any(test, feature = "testkit"))]
             hook: None,
+            #[cfg(any(test, feature = "testkit"))]
+            last_swept: false,
             dirty: false,
             urgent: false,
             refused_req: 0,
             refused_anon: 0,
             probes: 0,
             timed_out: 0,
+            refused_sweep: 0,
         }
     }
 
@@ -281,11 +368,57 @@ impl DeadPairFilter {
         victim
     }
 
-    /// A flood `REQ` or `ANON_REQ` this node would forward: tracks its pair and returns true if
-    /// it is refused (only when `enforce`). Requests addressed to this node are not tracked.
-    /// Call once per distinct packet.
-    pub fn on_request(&mut self, pkt: &Packet, now: u16, enforce: bool, self_hash: u8) -> bool {
+    /// The requester's entry, a free one, else the one with the shortest streak, then the
+    /// longest unheard.
+    fn requester_for(&mut self, anon: bool, key: &[u8; 4], now: u16) -> usize {
+        if let Some(i) = self
+            .requesters
+            .iter()
+            .position(|r| r.flags & F_USED != 0 && (r.flags & F_ANON != 0) == anon && r.key == *key)
+        {
+            return i;
+        }
+        let mut victim = 0;
+        for (i, r) in self.requesters.iter().enumerate() {
+            if r.flags & F_USED == 0 {
+                victim = i;
+                break;
+            }
+            let v = &self.requesters[victim];
+            if r.streak < v.streak
+                || (r.streak == v.streak && age(now, r.t_use) > age(now, v.t_use))
+            {
+                victim = i;
+            }
+        }
+        self.requesters[victim] = Requester {
+            key: *key,
+            flags: F_USED | if anon { F_ANON } else { 0 },
+            t_use: now,
+            // Never forwarded: the first hold is open.
+            t_fwd: now.wrapping_sub(HOLD_MIN),
+            ..Requester::default()
+        };
+        victim
+    }
+
+    /// A flood `REQ` or `ANON_REQ` this node would forward: tracks its pair and its requester
+    /// and returns true if it is refused (only when `enforce`; by the sweeper rule only when
+    /// `sweep` too). Requests addressed to this node are not tracked. Call once per distinct
+    /// packet.
+    pub fn on_request(
+        &mut self,
+        pkt: &Packet,
+        now: u16,
+        enforce: bool,
+        self_hash: u8,
+        sweep: bool,
+    ) -> bool {
         self.last = 0;
+        #[cfg(any(test, feature = "testkit"))]
+        {
+            self.last_swept = false;
+        }
         if !pkt.is_route_flood() {
             return false;
         }
@@ -318,8 +451,26 @@ impl DeadPairFilter {
         let s = &mut self.slots[i];
         s.t_use = now;
         s.rate = s.rate.saturating_add(1);
+        // A target that has answered this requester, on a pair that is not dead.
+        let answers = s.flags & (F_ANSWERED | F_DEAD) == F_ANSWERED;
 
-        let span = s.flags & F_SPAN != 0 || (s.streak > 0 && age(now, s.t_streak) >= SPAN_MIN);
+        // The sweeper rule judges the requester as it was before this request.
+        let ri = self.requester_for(anon, &key, now);
+        let r = &mut self.requesters[ri];
+        let swept = enforce && sweep && r.sweeping(now) && !answers && age(now, r.t_fwd) < HOLD_MIN;
+        if r.streak == 0 {
+            r.t_streak = now;
+            r.flags &= !F_SPAN;
+        } else if age(now, r.t_streak) >= SPAN_MIN {
+            r.flags |= F_SPAN;
+        }
+        r.streak = r.streak.saturating_add(1);
+        let (byte, bit) = Requester::target_bit(dst);
+        r.targets[byte] |= bit;
+        r.t_use = now;
+
+        let s = &mut self.slots[i];
+        let span = s.span_met(now);
         if span {
             // Latched before the minute clock can wrap past it.
             s.flags |= F_SPAN;
@@ -341,12 +492,21 @@ impl DeadPairFilter {
                 }
                 return true;
             }
-            if enforce {
+            if enforce && !swept {
                 self.probes = self.probes.wrapping_add(1);
                 let copy = *s;
                 self.emit(Event::Probe, &copy, now);
             }
         }
+        if swept {
+            self.refused_sweep = self.refused_sweep.wrapping_add(1);
+            #[cfg(any(test, feature = "testkit"))]
+            {
+                self.last_swept = true;
+            }
+            return true;
+        }
+        self.requesters[ri].t_fwd = now;
         let s = &mut self.slots[i];
         s.t_fwd = now;
         if s.streak == 0 {
@@ -360,7 +520,8 @@ impl DeadPairFilter {
     }
 
     /// Any received `RESPONSE`, `PATH` or `TXT_MSG` (flood or direct, for anyone): a reply from
-    /// the target to the requester revives their pairs.
+    /// the target to the requester revives their pairs, and clears every requester with that
+    /// first key byte that has asked the replying target.
     pub fn note_reply(&mut self, pkt: &Packet, now: u16) {
         let ty = pkt.payload_type();
         if !matches!(
@@ -388,13 +549,24 @@ impl DeadPairFilter {
                 h(Event::Answer, s, now);
             }
             s.flags &= !(F_DEAD | F_SPAN);
+            s.flags |= F_ANSWERED;
             s.streak = 0;
             s.t_use = now;
             self.dirty = true;
         }
+        let (byte, bit) = Requester::target_bit(target);
+        for r in &mut self.requesters {
+            // Only a target it asked: another node with the same hash may be talking.
+            if r.flags & F_USED != 0 && r.key[0] == requester && r.targets[byte] & bit != 0 {
+                r.flags &= !F_SPAN;
+                r.streak = 0;
+                r.targets = [0; 4];
+            }
+        }
     }
 
-    /// Once an hour: forget pairs unheard for [`TIMEOUT_MIN`], halve the rates, latch spans.
+    /// Once an hour: forget pairs unheard for [`TIMEOUT_MIN`] and requesters unheard for
+    /// [`RQ_IDLE_MIN`], halve the rates, latch spans.
     pub fn hourly(&mut self, now: u16) {
         let hook = self.hook();
         for s in &mut self.slots {
@@ -418,18 +590,33 @@ impl DeadPairFilter {
                 self.dirty = true;
             }
             // Latch the span before the minute clock can wrap past it.
-            if s.streak > 0 && s.flags & F_SPAN == 0 && age(now, s.t_streak) >= SPAN_MIN {
+            if s.flags & F_SPAN == 0 && s.span_met(now) {
                 s.flags |= F_SPAN;
                 self.dirty = true;
+            }
+        }
+        for r in &mut self.requesters {
+            if r.flags & F_USED == 0 {
+                continue;
+            }
+            if age(now, r.t_use) >= RQ_IDLE_MIN {
+                *r = Requester::default();
+            } else if r.streak > 0 && age(now, r.t_streak) >= SPAN_MIN {
+                r.flags |= F_SPAN;
             }
         }
         self.last = 0;
     }
 
-    /// Forgets every pair and zeroes the counters.
+    /// Forgets every pair and requester and zeroes the counters.
     pub fn clear(&mut self) {
         self.slots = [Slot::default(); SLOTS];
+        self.requesters = [Requester::default(); RQ_SLOTS];
         self.last = 0;
+        #[cfg(any(test, feature = "testkit"))]
+        {
+            self.last_swept = false;
+        }
         self.clear_counters();
         self.dirty = false;
         self.urgent = false;
@@ -441,6 +628,7 @@ impl DeadPairFilter {
         self.refused_anon = 0;
         self.probes = 0;
         self.timed_out = 0;
+        self.refused_sweep = 0;
     }
 
     /// Unsaved changes.
@@ -497,6 +685,22 @@ impl DeadPairFilter {
         self.timed_out
     }
 
+    /// Requests refused by the sweeper rule.
+    pub fn refused_sweep(&self) -> u32 {
+        self.refused_sweep
+    }
+
+    /// Requesters that are sweepers at `now`.
+    pub fn num_sweepers(&self, now: u16) -> usize {
+        self.requesters.iter().filter(|r| r.sweeping(now)).count()
+    }
+
+    /// Whether the sweeper rule refused the last [`on_request`](Self::on_request) call.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn last_swept(&self) -> bool {
+        self.last_swept
+    }
+
     /// The pair of the last [`on_request`](Self::on_request) call, `None` if it was not tracked.
     #[cfg(any(test, feature = "testkit"))]
     pub fn last_slot(&self) -> Option<&Slot> {
@@ -507,7 +711,7 @@ impl DeadPairFilter {
 
     // ---- storage ----
 
-    /// A source of the stored table (see the module notes: version 2, ages, little-endian), for
+    /// A source of the stored table (see the module notes: version 3, ages, little-endian), for
     /// `Storage::write_atomic`. Streams the table record by record.
     pub fn save_source(&self, now: u16) -> SaveSource<'_> {
         SaveSource {
@@ -538,7 +742,7 @@ impl DeadPairFilter {
     }
 
     /// Checks a stored table's header and returns the number of records that follow, or `None`
-    /// if it is not a valid version 2 table of `total_len` bytes. Empties the table first, as a
+    /// if it is not a valid version 3 table of `total_len` bytes. Empties the table first, as a
     /// load does.
     pub fn load_begin(&mut self, hdr: &[u8; HDR_SIZE], total_len: usize) -> Option<usize> {
         self.clear();
@@ -577,6 +781,10 @@ impl DeadPairFilter {
             t_fwd: now.wrapping_sub(u16::from_le_bytes([r[11], r[12]])),
             t_use: now.wrapping_sub(use_age),
         };
+        // The span is not stored: a dead pair has met it, however young its ages look.
+        if s.flags & F_DEAD != 0 {
+            s.flags |= F_SPAN;
+        }
     }
 
     /// Replaces the table with a stored one held in `bytes`. False if it is not a valid table;
@@ -626,15 +834,19 @@ impl DeadPairFilter {
         let mut res = limit.command_arg(arg, &mut out, prefs.req_limit != 0);
         let mut switch = &mut prefs.req_limit;
         if res == Cmd::NotOurs {
-            res = self.command_arg(arg, &mut out, cap, now, prefs.fwd_filter != 0);
-            switch = &mut prefs.fwd_filter;
+            let (on, sweep) = (prefs.fwd_filter != 0, prefs.fwd_sweep != 0);
+            res = self.command_arg(arg, &mut out, cap, now, on, sweep);
+            switch = match res {
+                Cmd::SweepOn | Cmd::SweepOff => &mut prefs.fwd_sweep,
+                _ => &mut prefs.fwd_filter,
+            };
         }
         self.reply = out;
         let mut save = crate::effects::SaveMask::NONE;
         match res {
             Cmd::NotOurs => return None,
-            Cmd::On | Cmd::Off => {
-                let on = u8::from(res == Cmd::On);
+            Cmd::On | Cmd::Off | Cmd::SweepOn | Cmd::SweepOff => {
+                let on = u8::from(matches!(res, Cmd::On | Cmd::SweepOn));
                 if *switch != on {
                     *switch = on;
                     save |= crate::effects::SaveMask::PREFS;
@@ -647,8 +859,9 @@ impl DeadPairFilter {
     }
 
     /// Runs `filter ...`. [`Cmd::NotOurs`] if the line is not a filter command; the reply goes
-    /// to `out` (at most `cap - 1` characters). [`Cmd::On`] and [`Cmd::Off`] ask the caller to
-    /// store the switch, [`Cmd::Cleared`] to store the empty table.
+    /// to `out` (at most `cap - 1` characters). [`Cmd::On`] and [`Cmd::Off`], and
+    /// [`Cmd::SweepOn`] and [`Cmd::SweepOff`], ask the caller to store a switch,
+    /// [`Cmd::Cleared`] to store the empty table. `enabled` and `sweep` are the two switches.
     pub fn command<const N: usize>(
         &mut self,
         line: &[u8],
@@ -656,9 +869,10 @@ impl DeadPairFilter {
         cap: usize,
         now: u16,
         enabled: bool,
+        sweep: bool,
     ) -> Cmd {
         match filter_arg(line) {
-            Some(arg) => self.command_arg(arg, out, cap, now, enabled),
+            Some(arg) => self.command_arg(arg, out, cap, now, enabled, sweep),
             None => Cmd::NotOurs,
         }
     }
@@ -671,13 +885,15 @@ impl DeadPairFilter {
         cap: usize,
         now: u16,
         enabled: bool,
+        sweep: bool,
     ) -> Cmd {
         out.clear();
         match arg {
             b"" | b"status" => {
                 let _ = write!(
                     out,
-                    "> {}, pairs {}/{}, dead {}, refused req:{} anon:{}, probes {}, timed out {}",
+                    "> {}, pairs {}/{}, dead {}, refused req:{} anon:{}, probes {}, timed out {}, \
+                     sweepers {} {}, refused {}",
                     if enabled { "on" } else { "off" },
                     self.num_used(),
                     SLOTS,
@@ -685,10 +901,21 @@ impl DeadPairFilter {
                     self.refused_req,
                     self.refused_anon,
                     self.probes,
-                    self.timed_out
+                    self.timed_out,
+                    if sweep { "on" } else { "off" },
+                    self.num_sweepers(now),
+                    self.refused_sweep
                 );
                 truncate(out, cap);
                 Cmd::Done
+            }
+            b"sweepers on" => {
+                let _ = out.push_str("OK - sweepers on");
+                Cmd::SweepOn
+            }
+            b"sweepers off" => {
+                let _ = out.push_str("OK - sweepers off");
+                Cmd::SweepOff
             }
             b"on" => {
                 let _ = out.push_str("OK - filter on");
@@ -712,18 +939,39 @@ impl DeadPairFilter {
                 Cmd::Cleared
             }
             _ => {
-                let _ = out.push_str("Err - filter [on|off|status|dead|top|clear]");
+                let _ = out.push_str("Err - filter [on|off|status|dead|top|clear|sweepers on|off]");
                 Cmd::Done
             }
         }
     }
 
-    /// Dead pairs, most refused first: `b1>80 r47 5m` (refused, last heard).
+    /// Sweepers, `bf>* u212 3m` (unanswered, last heard), then dead pairs, most refused first:
+    /// `b1>80 r47 5m` (refused, last heard).
     fn list_dead<const N: usize>(&self, out: &mut String<N>, cap: usize, now: u16) {
+        let _ = out.push('>');
+        let mut listed = 0;
+        for r in self.requesters.iter().filter(|r| r.sweeping(now)) {
+            let mut item = String::<32>::new();
+            let _ = write!(
+                item,
+                "{}>* u{} ",
+                KeyFmt {
+                    anon: r.flags & F_ANON != 0,
+                    key: r.key
+                },
+                r.streak
+            );
+            fmt_age(&mut item, age(now, r.t_use));
+            if !append_item(out, cap, &item) {
+                return;
+            }
+            listed += 1;
+        }
         self.list(
             out,
             cap,
             now,
+            listed,
             |s| (s.flags & (F_USED | F_DEAD) == (F_USED | F_DEAD)).then_some(s.refused),
             |item, s, now| {
                 let _ = write!(item, "{} r{} ", PairFmt(s), s.refused);
@@ -735,9 +983,11 @@ impl DeadPairFilter {
     /// Busiest pairs first: `22>67 40/h dead`, `ec>bc 12/h`, `5f>80 2/h u5`. The rate is the
     /// hourly-halved count over two.
     fn list_top<const N: usize>(&self, out: &mut String<N>, cap: usize) {
+        let _ = out.push('>');
         self.list(
             out,
             cap,
+            0,
             0,
             |s| (s.flags & F_USED != 0).then_some(u16::from(s.rate)),
             |item, s, _| {
@@ -757,19 +1007,19 @@ impl DeadPairFilter {
         );
     }
 
-    /// The pairs `key` picks, the largest key first (the first of equals), each as the text
-    /// `item` writes, in the reply `out` of room `cap`; `> (none)` if there are none.
+    /// Appends the pairs `key` picks, the largest key first (the first of equals), each as the
+    /// text `item` writes, to the reply `out` of room `cap`, which already holds `listed` items;
+    /// `> (none)` if there is nothing at all.
     fn list<const N: usize>(
         &self,
         out: &mut String<N>,
         cap: usize,
         now: u16,
+        mut listed: usize,
         key: fn(&Slot) -> Option<u16>,
         item: fn(&mut String<32>, &Slot, u16),
     ) {
         let mut shown = [false; SLOTS];
-        let _ = out.push('>');
-        let mut listed = 0;
         loop {
             let mut best: Option<(usize, u16)> = None;
             for (i, s) in self.slots.iter().enumerate() {
@@ -803,14 +1053,27 @@ pub struct PairFmt<'a>(pub &'a Slot);
 impl core::fmt::Display for PairFmt<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let s = self.0;
-        if s.flags & F_ANON != 0 {
-            write!(
-                f,
-                "{:02x}{:02x}{:02x}{:02x}>{:02x}",
-                s.key[0], s.key[1], s.key[2], s.key[3], s.dst
-            )
+        let requester = KeyFmt {
+            anon: s.flags & F_ANON != 0,
+            key: s.key,
+        };
+        write!(f, "{requester}>{:02x}", s.dst)
+    }
+}
+
+/// The text of a requester: its source byte, or 4 bytes of its key for a login.
+struct KeyFmt {
+    anon: bool,
+    key: [u8; 4],
+}
+
+impl core::fmt::Display for KeyFmt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let [a, b, c, d] = self.key;
+        if self.anon {
+            write!(f, "{a:02x}{b:02x}{c:02x}{d:02x}")
         } else {
-            write!(f, "{:02x}>{:02x}", s.key[0], s.dst)
+            write!(f, "{a:02x}")
         }
     }
 }
@@ -879,7 +1142,7 @@ pub struct SaveSource<'a> {
 }
 
 impl SaveSource<'_> {
-    /// Record: key[4], dst, flags (bits of ANON, DEAD, SPAN) | streak << 3, rate, refused, then
+    /// Record: key[4], dst, flags (bits of ANON, DEAD, ANSWERED) | streak << 3, rate, refused, then
     /// the ages of the three times, all little-endian.
     fn record(&self, s: &Slot) -> [u8; REC_SIZE] {
         let mut r = [0u8; REC_SIZE];

@@ -1,4 +1,4 @@
-//! The dead-pair table on flash: `/repeater/filter`, ZephCore 1.19.1's file and format (see
+//! The dead-pair table on flash: `/repeater/filter`, ZephCore 1.19.2's file and format (see
 //! [`crate::ext::dead_pair`]). Streamed in and out record by record, so the 1,924 bytes of the
 //! largest table are never held twice.
 

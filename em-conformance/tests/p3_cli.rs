@@ -37,6 +37,22 @@ use meshcore::identity::LocalIdentity;
 use meshcore::time::{ClockError, TimeSource};
 use serde_json::Value;
 
+/// The oracle text with `fwd_sweep:1` added after `fwd_filter`, where a ZephCore older than 1.19.2
+/// wrote it: 1.19.2 always writes the key, and these vectors are from 1.19.1. Every other byte still
+/// has to match.
+fn with_fwd_sweep(oracle: &str) -> String {
+    if oracle.contains("fwd_sweep:") {
+        return oracle.to_string();
+    }
+    let after = oracle
+        .find(",fwd_filter:")
+        .and_then(|i| oracle[i + 1..].find(',').map(|j| i + 1 + j));
+    match after {
+        Some(at) => format!("{},fwd_sweep:1{}", &oracle[..at], &oracle[at..]),
+        None => oracle.to_string(),
+    }
+}
+
 /// `ro_pass:""` as ZephCore 1.19.0 / MeshCore 1.19 write it (always, right after `guest`).
 const RO_PASS_EMPTY: &str = "ro_pass:\"\",";
 
@@ -536,7 +552,8 @@ fn cli_vectors() {
                 ("console", txt(&want["console"]), h.console.clone()),
                 {
                     let act = String::from_utf8_lossy(&prefs).into_owned();
-                    let mut exp = without_empty_ro_pass(&txt(&want["prefs"]), &act);
+                    let mut exp =
+                        without_empty_ro_pass(&with_fwd_sweep(&txt(&want["prefs"])), &act);
                     if guard_session {
                         exp = without_default_guard_keys(&exp, &act);
                     }

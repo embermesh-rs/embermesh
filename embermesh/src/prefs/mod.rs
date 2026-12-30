@@ -284,6 +284,9 @@ pub struct NodePrefs {
     /// requests of dead pairs (see [`crate::ext::dead_pair`]). Off keeps learning. Any non-zero
     /// value is on (ZephCore's `saneBool` maps junk to 1), so it is not sanitised on load.
     pub fwd_filter: u8,
+    /// `zc.fwd_sweep` (ZephCore 1.19.2 `filter sweepers on|off`), default 1: the repeater also
+    /// holds requesters that many targets leave unanswered. Read like `fwd_filter`.
+    pub fwd_sweep: u8,
     /// `zc.rad` and `zc.rad_int` (ZephCore 1.19.1 `set rad` and `set rad duty`, the Radiacode
     /// reads): kept and saved for the round trip, like `cad_ceiling`; not used, EmberMesh has no
     /// Radiacode support. Defaults off and [`RC_DUTY_DEFAULT_SEC`].
@@ -586,6 +589,7 @@ impl NodePrefs {
         cad_ceiling: 0,
         twin_guard: 0,
         fwd_filter: 0,
+        fwd_sweep: 0,
         rad_on: 0,
         rad_duty: 0,
         req_limit: 0,
@@ -702,6 +706,7 @@ impl NodePrefs {
             cad_ceiling: CAD_CEILING_DEFAULT_S,
             twin_guard: 1,
             fwd_filter: 1,
+            fwd_sweep: 1,
             rad_on: 0,
             rad_duty: RC_DUTY_DEFAULT_SEC,
             req_limit: 1,

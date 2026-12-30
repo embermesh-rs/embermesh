@@ -160,6 +160,7 @@ impl ConfigSchema for Zc<'_> {
                 v.def_u8("gps_set", &mut p.gps_enabled_set);
                 v.def_u8("twin", &mut p.twin_guard);
                 v.def_u8("fwd_filter", &mut p.fwd_filter);
+                v.def_u8("fwd_sweep", &mut p.fwd_sweep);
                 // The Radiacode settings, kept for the round trip (ZephCore 1.19.1 writes both).
                 v.def_u8("rad", &mut p.rad_on);
                 v.def_u32("rad_int", &mut p.rad_duty);
@@ -1065,18 +1066,22 @@ mod tests {
 
     #[test]
     fn fwd_filter_and_rad_are_written_always_and_read() {
-        // ZephCore 1.19.1 writes `fwd_filter`, `rad` and `rad_int` after `twin`, on or off.
+        // ZephCore 1.19.2 writes `fwd_filter`, `fwd_sweep`, `rad` and `rad_int` after `twin`, on
+        // or off.
         let mut p = NodePrefs::repeater(&build());
         assert_eq!(p.fwd_filter, 1);
         let on = server_text(&p);
         assert!(
-            on.contains("twin:1,fwd_filter:1,rad:0,rad_int:3600"),
+            on.contains("twin:1,fwd_filter:1,fwd_sweep:1,rad:0,rad_int:3600"),
             "{on}"
         );
         // Off: the key reads back.
         p.fwd_filter = 0;
         let text = server_text(&p);
-        assert!(text.contains("twin:1,fwd_filter:0,rad:0"), "{text}");
+        assert!(
+            text.contains("twin:1,fwd_filter:0,fwd_sweep:1,rad:0"),
+            "{text}"
+        );
         let mut q = NodePrefs::repeater(&build());
         load_server(&mut q, &text).unwrap();
         assert_eq!(q.fwd_filter, 0);
@@ -1084,10 +1089,17 @@ mod tests {
         // Any non-zero value counts as on, as ZephCore's `saneBool` makes it.
         load_server(&mut q, "{zc:{fwd_filter:7}}").unwrap();
         assert_ne!(q.fwd_filter, 0, "out of range: on");
-        // A file without the key leaves the default on.
+        // The sweeper switch is its own key.
+        q.fwd_sweep = 0;
+        let text = server_text(&q);
+        assert!(text.contains(",fwd_sweep:0,rad:0"), "{text}");
+        let mut s = NodePrefs::repeater(&build());
+        load_server(&mut s, &text).unwrap();
+        assert_eq!(s.fwd_sweep, 0);
+        // A file without the keys leaves the defaults on.
         let mut r = NodePrefs::repeater(&build());
         load_server(&mut r, "{zc:{twin:0}}").unwrap();
-        assert_eq!(r.fwd_filter, 1);
+        assert_eq!((r.fwd_filter, r.fwd_sweep), (1, 1));
         // The Radiacode settings are kept for the round trip, with ZephCore's clamps: 0 stays 0,
         // 1..29 s become 30, more than a week becomes a week, junk `rad` falls back to off.
         load_server(&mut r, "{zc:{rad:1,rad_int:900}}").unwrap();

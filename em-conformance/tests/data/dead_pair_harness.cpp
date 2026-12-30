@@ -1,14 +1,14 @@
 // Drives ZephCore's own helpers/FwdFilter.cpp from stdin, one operation per line, and prints what
 // it does, so em-conformance can replay the same operations into the Rust port and compare.
 //
-//   Q <route> <type> <len> <hexpayload|-> <now> <enforce>   on_request:       "Q <refused>"
+//   Q <route> <type> <len> <hexpayload|-> <now> <enforce> <sweep>   on_request: "Q <refused>"
 //   P <route> <type> <len> <hexpayload|-> <now>             note_reply:       "P"
 //   H <now>                                                 hourly:           "H"
-//   C <now> <enabled> <line>                                command:          "C <cmd> <reply>"
+//   C <now> <enabled> <sweep> <line>                        command:          "C <cmd> <reply>"
 //   S <now>                                                 save:             "S <ok> <hex>"
 //   L <now> <hex>                                           load:             "L <ok>"
 //   Z                                                       clear_counters + mark_saved: "Z"
-// After every operation: "= used dead dirty urgent req anon probes timed_out last".
+// After every operation: "= used dead dirty urgent req anon probes timed_out last swept last_swept".
 #include <FwdFilter.h>
 #include <iostream>
 #include <sstream>
@@ -54,9 +54,10 @@ static mesh::Packet mk(int route, int type, int len, const std::vector<uint8_t>&
 
 static void state(const FwdFilter& f) {
     const FwdFilter::Slot* l = f.lastSlot();
-    printf("= %d %d %d %d %u %u %u %u %d\n", f.numUsed(), f.numDead(), f.dirty(), f.urgent(),
+    printf("= %d %d %d %d %u %u %u %u %d %u %d\n", f.numUsed(), f.numDead(), f.dirty(), f.urgent(),
            (unsigned)f.refusedReq(), (unsigned)f.refusedAnon(), (unsigned)f.probes(),
-           (unsigned)f.timedOut(), l ? (int)(l - &f.slot(0)) : -1);
+           (unsigned)f.timedOut(), l ? (int)(l - &f.slot(0)) : -1,
+           (unsigned)f.refusedSweep(), f.lastSwept() ? 1 : 0);
 }
 
 int main() {
@@ -71,8 +72,8 @@ int main() {
             in >> route >> type >> len >> hex >> now;
             mesh::Packet p = mk(route, type, len, unhex(hex));
             if (op == 'Q') {
-                int enforce; in >> enforce;
-                printf("Q %d\n", f.onRequest(&p, (uint16_t)now, enforce != 0, SELF) ? 1 : 0);
+                int enforce, sweep; in >> enforce >> sweep;
+                printf("Q %d\n", f.onRequest(&p, (uint16_t)now, enforce != 0, SELF, sweep != 0) ? 1 : 0);
             } else {
                 f.noteReply(&p, (uint16_t)now);
                 printf("P\n");
@@ -82,12 +83,12 @@ int main() {
             f.hourly((uint16_t)now);
             printf("H\n");
         } else if (op == 'C') {
-            unsigned now; int en; in >> now >> en;
+            unsigned now; int en, sweep; in >> now >> en >> sweep;
             std::string rest;
             std::getline(in, rest);
             if (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
             char r[161]; r[0] = 0;
-            int c = f.command(rest.c_str(), r, sizeof(r), (uint16_t)now, en != 0);
+            int c = f.command(rest.c_str(), r, sizeof(r), (uint16_t)now, en != 0, sweep != 0);
             printf("C %d %s\n", c, r);
         } else if (op == 'S') {
             unsigned now; in >> now;
