@@ -789,7 +789,10 @@ const ESP_BASE: u32 = 0x10000;
 /// the 1.19.0.1 review.
 /// Raised from 1,273 to 1,274 KiB for the v1.19.0.1 release build: `rak3112_companion` 1,303,248
 /// bytes in CI, and a release build was 336 larger in v1.19.0.1-rc.8, which would be 32 over.
-const ESP_COMPANION_TARGET: u32 = 1274;
+/// Raised from 1,274 to 1,275 KiB for the fixes of ZephCore 1.19.2 (long-path and uncut replies,
+/// checked `set` values, the offline queue): `xiao_esp32s3_companion` 1,304,432 bytes keyed against
+/// 1,303,488 before (+944). A release build can be 400 bytes larger.
+const ESP_COMPANION_TARGET: u32 = 1275;
 // The Heltec WiFi LoRa 32 targets (KiB): each is the largest image it covers, measured with the
 // battery reading in and the CI stand-in OTA key, rounded up to the next KiB. The V3's images are
 // larger than the V4's, so the two boards have targets of their own; the V4-R8 shares the V4's but
@@ -816,7 +819,10 @@ const ESP_COMPANION_TARGET: u32 = 1274;
 /// the 1.19.0.1 review.
 /// Raised from 1,238 to 1,239 KiB for the v1.19.0.1 release build: `heltec_v3_companion` 1,267,648
 /// bytes in CI, and a release build was 64 larger in v1.19.0.1-rc.8, which left nothing.
-const HELTEC_V3_COMPANION_TARGET: u32 = 1239;
+/// Raised from 1,239 to 1,240 KiB for the fixes of ZephCore 1.19.2 (long-path and uncut replies,
+/// checked `set` values, the offline queue): `heltec_v3_companion` 1,268,352 bytes keyed against
+/// 1,267,664 before (+688). A release build can be 400 bytes larger.
+const HELTEC_V3_COMPANION_TARGET: u32 = 1240;
 /// Warn target (KiB) of the Heltec V4 companion: BLE and the OTA hotspot, without the companion's
 /// WiFi (the V4's 2 MB quad PSRAM is too small for it). Measured 1,241,152 bytes (1212.1 KiB)
 /// with the transmit-start signal and the fan prefs keys every board now carries.
@@ -838,7 +844,10 @@ const HELTEC_V3_COMPANION_TARGET: u32 = 1239;
 /// Raised from 1,225 to 1,232 KiB for the radio health check: `heltec_v4_companion` 1,259,184 bytes
 /// keyed against 1,251,216 in CI before it (+7,968), and up to 1,260,608 with the other fixes of
 /// the 1.19.0.1 review.
-const HELTEC_V4_COMPANION_TARGET: u32 = 1232;
+/// Raised from 1,232 to 1,233 KiB for the fixes of ZephCore 1.19.2 (long-path and uncut replies,
+/// checked `set` values, the offline queue): `heltec_v4_companion` 1,262,016 bytes keyed against
+/// 1,261,360 before (+656). A release build can be 400 bytes larger.
+const HELTEC_V4_COMPANION_TARGET: u32 = 1233;
 /// Warn target (KiB) of the Heltec V4-R8 companion: the XIAO's companion (BLE, the OTA hotspot and
 /// the companion's WiFi on the 8 MB octal PSRAM) with the Heltec board code (the FEM probe and
 /// switching, the eFuse PSRAM guard, the battery reading). Measured 1,282,528 bytes (1252.5 KiB),
@@ -869,7 +878,10 @@ const HELTEC_V4_COMPANION_TARGET: u32 = 1232;
 /// of the 1.19.0.1 review.
 /// Raised from 1,278 to 1,279 KiB for release builds, which were up to 400 bytes larger than CI's in
 /// v1.19.0.1-rc.8: `heltec_v4r8_companion` 1,308,608 bytes there against 1,308,288 in CI (+320).
-const HELTEC_V4R8_COMPANION_TARGET: u32 = 1279;
+/// Raised from 1,279 to 1,280 KiB for the fixes of ZephCore 1.19.2 (long-path and uncut replies,
+/// checked `set` values, the offline queue): `heltec_v4r8_companion` 1,309,920 bytes keyed against
+/// 1,308,992 before (+928). A release build can be 400 bytes larger.
+const HELTEC_V4R8_COMPANION_TARGET: u32 = 1280;
 /// Warn target (KiB) of the Heltec V3 repeater and room server (WiFi OTA, as
 /// the plain OTA target). Measured: the repeater 890,080 bytes (869.2 KiB), which sets it, the room
 /// server 870,592 bytes (850.2 KiB).
@@ -1425,7 +1437,10 @@ const ESP_TDECK_TARGET: u32 = 2572;
 /// 304 over the old target, which stopped that release.
 /// Raised from 1,286 to 1,287 KiB for the v1.19.0.1 release build: `lilygo_tbeam_1w_companion`
 /// 1,316,320 bytes in CI, and a release build was 400 larger in v1.19.0.1-rc.8, which left 144.
-const TBEAM_1W_COMPANION_TARGET: u32 = 1287;
+/// Raised from 1,287 to 1,288 KiB for the fixes of ZephCore 1.19.2 (long-path and uncut replies,
+/// checked `set` values, the offline queue): `lilygo_tbeam_1w_companion` 1,317,504 bytes keyed
+/// against 1,316,560 before (+944). A release build can be 400 bytes larger.
+const TBEAM_1W_COMPANION_TARGET: u32 = 1288;
 /// Warn target (KiB) of the T-Beam 1W repeater and room server (the OTA hotspot, light sleep):
 /// measured the repeater 897,424 bytes (876.4 KiB), which sets it, the room server 877,520.
 /// Raised from 877 to 878 KiB for the retained clock keeping a restored GPS time unvouched through boot (the mark recorded before the clock is set, and the sink told each set's source): the repeater 898,112 bytes keyed against 897,920 (+192).
