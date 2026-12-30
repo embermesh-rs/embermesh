@@ -226,7 +226,10 @@ After the downgrade:
 - **ZephCore 1.19.2 holds fewer contacts.** Its companions store at most 250 on most boards
   (nRF54L boards keep their higher limits, and small boards their lower ones). If there are more, it
   keeps the favourites and the most recently changed contacts on the first boot and drops the rest.
-  Mark the ones you must keep as favourites, or export them in the app, before you go back.
+  Before you go back, export the ones you must keep in the app: restoring a backup puts back the
+  contact list of the backup, and favourites you marked since then are lost with the rest. If you
+  only install ZephCore over EmberMesh, without restoring a backup, marking them as favourites is
+  enough.
 - **The repeater's request filter starts empty on ZephCore 1.19.2.** Its table has a new file
   version, so it does not read the one EmberMesh (or ZephCore 1.19.1) wrote, and learns the pairs
   again.
