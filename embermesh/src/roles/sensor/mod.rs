@@ -378,7 +378,7 @@ impl<R: Radio> SensorRole<R> {
             return;
         }
         h.next_read_ms = Some(now_ms.wrapping_add(SENSOR_READ_INTERVAL_SECS * 1000));
-        build_telemetry(&mut *sys.board, 0xFF, &mut h.telemetry);
+        build_telemetry(&mut *sys.board, 0xFF, usize::MAX, &mut h.telemetry);
         self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
             zc.inner_mut().push_subscriptions(ctx, curr);
         });
@@ -397,7 +397,8 @@ impl<R: Radio> SensorRole<R> {
                     let mut telemetry = None;
                     if let Some(mask) = self.zc.inner().telemetry_mask(&job) {
                         let mut lpp = TelemetryLpp::new();
-                        build_telemetry(&mut *sys.board, mask, &mut lpp);
+                        let max = job.reply_max.saturating_sub(4); // after the timestamp
+                        build_telemetry(&mut *sys.board, mask, max, &mut lpp);
                         telemetry = Some(lpp);
                     }
                     let mut reply = Zeroizing::new([0u8; meshcore::consts::MAX_PACKET_PAYLOAD]);

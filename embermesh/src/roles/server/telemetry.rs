@@ -191,9 +191,15 @@ pub(crate) fn push_subscriptions(
 
 /// The telemetry of `SensorMesh::handleRequest` and `loop` (and of the repeater pushes): the battery voltage on channel 1
 /// (when the board can measure it), the board's sensors allowed by `perm_mask`, then the MCU
-/// temperature on channel 1. A full buffer drops what does not fit.
-pub(crate) fn build_telemetry(board: &mut dyn Board, perm_mask: u8, out: &mut TelemetryLpp) {
-    out.reset();
+/// temperature on channel 1. `out` is emptied and holds at most `max` bytes (and never more than
+/// [`TelemetryLpp`] does): a record that does not fit is left out whole.
+pub(crate) fn build_telemetry(
+    board: &mut dyn Board,
+    perm_mask: u8,
+    max: usize,
+    out: &mut TelemetryLpp,
+) {
+    *out = TelemetryLpp::with_max(max);
     if let Some(mv) = board.battery_mv() {
         let _ = out.add_voltage(TELEM_CHANNEL_SELF, f32::from(mv) / 1000.0);
     }

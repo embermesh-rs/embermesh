@@ -684,33 +684,33 @@ fn secrets_echo_as_stars<Ro: WithUplink>(make: fn() -> Ro, is_room: bool) {
     let mut n = Node::boot(make(), store_with(is_room, Some(&creds(true))));
     for (line, reply) in [
         (
-            "set uplink.wifi.psk hunter2",
+            "set uplink.wifi.psk hunter22",
             "  -> OK - reboot to apply\r\n",
         ),
         (
-            "set uplink.mqtt.password hunter2",
+            "set uplink.mqtt.password hunter22",
             "  -> OK - reboot to apply\r\n",
         ),
         // Not a key of these roles (ZephCore's reply quotes the line), but still masked as
         // typed.
-        ("set mqtt.password hunter2", ""),
+        ("set mqtt.password hunter22", ""),
         (
-            "set mqtt1.password hunter2",
+            "set mqtt1.password hunter22",
             "  -> mqtt1.password=*** (saved, reboot to apply)\r\n",
         ),
     ] {
         let out = n.type_raw(std::format!("{line}\r").as_bytes());
-        let key = line.trim_end_matches("hunter2");
+        let key = line.trim_end_matches("hunter22");
         let (echo, rest) = out.split_once("\r\n").expect("echo line");
-        assert_eq!(echo, std::format!("{key}*******"), "{out:?}");
+        assert_eq!(echo, std::format!("{key}********"), "{out:?}");
         if !reply.is_empty() {
             assert_eq!(rest, reply, "{line}: {out:?}");
         }
     }
-    assert_eq!(cstr_bytes(&n.d.role().hook().creds().wifi_psk), b"hunter2");
+    assert_eq!(cstr_bytes(&n.d.role().hook().creds().wifi_psk), b"hunter22");
     assert_eq!(
         cstr_bytes(&n.d.role().hook().creds().mqtt_password),
-        b"hunter2"
+        b"hunter22"
     );
 }
 

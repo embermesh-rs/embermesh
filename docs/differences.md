@@ -5,7 +5,7 @@ protocol, files and CLI replies. This page is the short list of what you can obs
 different. The full table, with a row for every difference and every hardening change, is
 kept by the maintainers.
 
-This page is for EmberMesh 1.19.0.1: based on MeshCore 1.19.0, and compared with ZephCore 1.19.1 (its conformance oracle) and, where a row says so, 1.18.3.
+This page is for EmberMesh 1.19.0.1: based on MeshCore 1.19.0, and compared with ZephCore 1.19.1 (its conformance oracle) and, where a row says so, 1.18.3 or 1.19.2.
 Where the two disagree, the rows below say which one EmberMesh follows.
 
 Many differences only reject malformed or hostile input that honest nodes never send. They are not
@@ -293,11 +293,11 @@ Replies match ZephCore's, with these exceptions. Details are in [cli.md](cli.md)
   number to the version, `EmberMesh v1.19.0.1-rc.8`, here and wherever the node reports it. In the
   answer to the app's device query the version has 20 bytes, so a pre-release leaves out the name
   there: `v1.19.0.1-rc.8`. The version is also in a repeater's or room server's answer to a request
-  for its owner info, which has a size limit. On `v1.19.0.1` the node name and the owner info
-  together can have at most 142 bytes when the request came over a known path, and 136 when it
-  came as a flood, less the bytes of the path it took. With more, no answer is sent. Where its
-  longer version would not fit (from 138 and 132 bytes on `v1.19.0.1-rc.8`), a pre-release leaves
-  out the name here too, so it answers whenever the final release does.
+  for its owner info, which has a size limit: the version, node name and owner info together
+  (not counting the two line breaks between them) can have at most 161 bytes when the request
+  came over a known path, and 155 when it came as a flood, less the bytes of the path it took. A longer answer is cut there, not inside a character, as
+  ZephCore 1.19.2 does. A pre-release first leaves out the name in front of its version, so less
+  of the owner info is cut.
 - Flood auto-resend and repeater spam rules are new: `get/set flood.retry`, `flood.retry.wait`,
   `flood.advert.gap` and `flood.rate`, `get flood.retry.stats` and `get flood.drop.stats`. They are
   EmberMesh additions, not in ZephCore. FluxCore has `flood.retry` with the same command names;
@@ -2249,6 +2249,25 @@ you move a node.
 | Boards beyond XIAO nRF52840, Heltec T1, Heltec T096, RAK3401 1 W, LilyGo T-Echo, RAK4631, Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, WisMesh Tag, ThinkNode M3, ThinkNode M1 and LilyGo T-Echo Lite (the last seven not yet tested), XIAO nRF54L15, AB Labs XIAO LR2021 carrier, XIAO ESP32-S3, RAK3112, LilyGo T-Deck, Heltec WiFi LoRa 32 V3, V4 and V4-R8, LilyGo T-Beam 1W, B&Q Station G2 and LilyGo T-Beam Supreme | Not supported |
 | Radiacode radiation meter over Bluetooth (ZephCore 1.19.1 `get/set rad`, `set rad duty`, repeater and room server) | Not available. The settings a ZephCore 1.19.1 `prefs.json` holds for it (`rad`, `rad_int`) are kept, clamped as ZephCore does, and saved, so a node moved from ZephCore and back loses none; EmberMesh does not act on them |
 | Native Linux target | Out of scope |
+
+## Taken from ZephCore 1.19.2
+
+These fixes of ZephCore 1.19.2 are in EmberMesh. The rest of 1.19.2 is not, unless this page says
+so: the baseline stays 1.19.1.
+
+| Fix | EmberMesh |
+|---|---|
+| Bluetooth sleep clock accuracy of 500 ppm, for crystals that are far off (nRF52840, nRF54L15) | The same |
+| Status and telemetry answers of other nodes reach the app whole (up to 168 bytes, were cut at 120) | The same |
+| `cad.auto` counts its statistics down by probes (every 1440), not by time, so it also works at long `probe.interval`s | The same |
+| `set lat`, `set lon` and `set int.thresh` refuse what is not a number in range | The same replies |
+| A WiFi name over 32 bytes, or a password that is not 8 to 63 bytes, is refused (`set wifi.*`, `set uplink.wifi.*`, the observer's `set wifi.*`) | The same replies, with one difference: an empty WiFi name is still accepted and clears the field, where ZephCore 1.19.2 refuses it. An empty password means an open network in both |
+| A full offline message queue that drops the message the app was just handed and has not confirmed no longer makes the next request remove a second one | The same. A full queue drops its oldest channel message, else its oldest one; the queue size is EmberMesh's own |
+| A repeater does not answer a request for its regions, owner or clock whose reply path is badly encoded or longer than the request | The same |
+| A repeater, room server or sensor answers a request that came over a long flood path with what fits, where MeshCore sends nothing: fewer neighbours (the count says how many, so the app asks for the rest) or access list entries, fewer telemetry values, a shorter owner info. A region list too long for any reply is answered with the names that fit | The same |
+| A multipart ACK counts as the same packet as the plain ACK, so a node handles and repeats only one of them (upstream MeshCore 1.19.0 does not do this) | The same |
+| An ACK that finds the packet pool full counts as seen, so the copies that follow it are dropped | It counts as seen only if at least one copy could be queued |
+| Taking a packet back out of the list of packets already seen removes every copy of it (upstream MeshCore 1.19.0 removes one) | The same |
 
 ## Not yet ported from ZephCore 1.19.1
 

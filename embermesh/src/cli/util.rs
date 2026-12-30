@@ -331,6 +331,35 @@ pub(crate) fn cli_float(arg: &[u8], def: f32) -> Option<f32> {
     Some(v)
 }
 
+/// `cliDouble`: [`cli_float`] in double precision.
+pub(crate) fn cli_double(arg: &[u8], def: f64) -> Option<f64> {
+    let s = skip_space(c_str(arg));
+    if is_default(s) {
+        return Some(def);
+    }
+    let (v, used) = strtod(s);
+    if used == 0 || !skip_space(&s[used..]).is_empty() || v.is_nan() {
+        return None;
+    }
+    Some(v)
+}
+
+/// What a WiFi network name ZephCore refuses is answered with, after the role's error word.
+pub(crate) const WIFI_SSID_RANGE: &str = "SSID must be 1-32 characters";
+/// The same for a password.
+pub(crate) const WIFI_PSK_RANGE: &str = "password must be 8-63 characters";
+
+/// Whether a WiFi network name fits 802.11's 32 bytes. An empty one passes: it clears the field.
+pub(crate) fn wifi_ssid_ok(ssid: &[u8]) -> bool {
+    c_str(ssid).len() <= 32
+}
+
+/// Whether a WiFi password can work (`zc_wifi_psk_valid`): empty (an open network), or 8 to 63
+/// bytes.
+pub(crate) fn wifi_psk_ok(psk: &[u8]) -> bool {
+    matches!(c_str(psk).len(), 0 | 8..=63)
+}
+
 /// `cliOnOff`: on/1 gives 1, off/0 gives 0, `default` gives `def`, anything else -1.
 pub(crate) fn cli_on_off(arg: &[u8], def: i32) -> i32 {
     let s = skip_space(arg);

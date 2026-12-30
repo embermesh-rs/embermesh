@@ -398,7 +398,7 @@ impl<R: Radio, const C: usize, const CH: usize> CompanionRole<R, C, CH> {
         let mut frame = Zeroizing::new([0u8; MAX_FRAME_SIZE]);
         match msg.encode(&mut frame[..]) {
             Some(n) => {
-                h.offline.push_quiet(&frame[..n], h.sync_pending);
+                h.offline.push_quiet(&frame[..n], &mut h.sync_pending);
                 h.push_msg_waiting(now);
             }
             // Not expected (the text always fits the frame), but if it happens the message was

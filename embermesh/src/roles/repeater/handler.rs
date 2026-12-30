@@ -32,7 +32,9 @@ use meshcore::crypto::sha256_into;
 use meshcore::dispatcher::ERR_EVENT_DIAG1;
 use meshcore::envelope::Envelope;
 use meshcore::identity::{GroupChannel, Identity, LocalIdentity};
-use meshcore::mesh::{MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
+use meshcore::mesh::{
+    MAX_DATAGRAM_DATA, MAX_HASH_MATCHES, MAX_SEARCH_RESULTS, MeshCtx, MeshHandler, max_reply_len,
+};
 use meshcore::packet::Packet;
 use meshcore::pool::PacketHandle;
 use meshcore::region::{MAX_REGION_ENTRIES, REGION_DENY_FLOOD, RegionEntry, RegionMap};
@@ -136,6 +138,8 @@ pub(crate) struct Job {
     pub(crate) hash_size: u8,
     pub(crate) path: [u8; MAX_PATH_SIZE],
     pub(crate) path_len: u8,
+    /// Most bytes the reply to a REQ may have ([`max_reply_len`] of the request).
+    pub(crate) reply_max: usize,
     pub(crate) scope: ReplyScope,
     /// The id of the request's region when it arrived in a non-wildcard one, else 0.
     pub(crate) region_id: u16,
@@ -901,7 +905,8 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
     }
 
     /// The reply header shared by the three anonymous requests: the reply path, the echoed
-    /// timestamp and the clock. Returns the path, or `None` if the request is too short.
+    /// timestamp and the clock. Returns the path, or `None` (no reply at all) if the request is
+    /// too short or its path length is badly encoded or runs past the received bytes.
     fn anon_header(
         ctx: &mut MeshCtx<'_>,
         sender_ts: u32,
@@ -910,13 +915,13 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
     ) -> Option<([u8; MAX_PATH_SIZE], u8)> {
         let (&len, rest) = args.split_first()?;
         let mut path = [0u8; MAX_PATH_SIZE];
-        let mut path_len = len;
-        if path_len != 0 && copy_path(&mut path, rest, path_len) == 0 {
-            path_len = OUT_PATH_UNKNOWN;
+        // `copy_path` also returns 0 for a length byte of 0, which is a valid empty path.
+        if len != 0 && copy_path(&mut path, rest, len) == 0 {
+            return None;
         }
         reply[..4].copy_from_slice(&sender_ts.to_le_bytes());
         reply[4..8].copy_from_slice(&ctx.rtc().now().to_le_bytes());
-        Some((path, path_len))
+        Some((path, len))
     }
 
     fn handle_anon(
@@ -957,7 +962,8 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
                 reply_path_len = pl;
                 match kind {
                     ANON_REQ_TYPE_REGIONS => {
-                        let room = MAX_PACKET_PAYLOAD - 12;
+                        // Only a direct request gets here, answered in a datagram.
+                        let room = MAX_DATAGRAM_DATA - 8;
                         8 + self.regions.map.export_names_to(
                             &mut reply[8..8 + room],
                             REGION_DENY_FLOOD,
@@ -1155,7 +1161,7 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
                 }
                 let mut ofs = 4;
                 for c in self.acl.iter() {
-                    if ofs + 7 > MAX_PACKET_PAYLOAD - 4 {
+                    if ofs + 7 > job.reply_max {
                         break;
                     }
                     if c.permissions == 0 {
@@ -1168,14 +1174,12 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
                 }
                 ofs
             }
-            REQ_TYPE_GET_NEIGHBOURS => self.neighbours_reply(payload, rtc_now, reply),
-            REQ_TYPE_GET_OWNER_INFO => owner_info_reply(
-                self.fw_version(),
-                &self.prefs,
-                job.is_flood,
-                job.path_len,
-                reply,
-            ),
+            REQ_TYPE_GET_NEIGHBOURS => {
+                self.neighbours_reply(payload, rtc_now, job.reply_max, reply)
+            }
+            REQ_TYPE_GET_OWNER_INFO => {
+                owner_info_reply(self.fw_version(), &self.prefs, job.reply_max, reply)
+            }
             REQ_TYPE_SUBSCRIBE => self.subscribe(job, rtc_now, &payload[1..], reply),
             REQ_TYPE_UNSUBSCRIBE => {
                 if let Some(c) = self.acl.get_client_mut(&job.client.pub_key) {
@@ -1245,6 +1249,7 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
         &self,
         payload: &[u8],
         rtc_now: u32,
+        reply_max: usize,
         reply: &mut [u8; MAX_PACKET_PAYLOAD],
     ) -> usize {
         if payload.get(1) != Some(&0) || payload.len() < 7 {
@@ -1283,12 +1288,15 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
         }
 
         let mut results = [0u8; 130];
+        // Whole entries only, after the 8 bytes of timestamp and counts; the client pages on
+        // from the count sent.
+        let results_max = results.len().min(reply_max.saturating_sub(8));
         let mut results_len = 0;
         let mut results_count = 0u16;
         let mut index = 0;
         while index < count && index + offset < total {
             let entry = prefix + 5;
-            if results_len + entry > results.len() {
+            if results_len + entry > results_max {
                 break;
             }
             let n = &nb[sorted[index + offset]];
@@ -1434,6 +1442,7 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
             hash_size: p.path_hash_size(),
             path: [0; MAX_PATH_SIZE],
             path_len: p.path_len,
+            reply_max: max_reply_len(p),
             scope,
             region_id,
             data: Vec::new(),

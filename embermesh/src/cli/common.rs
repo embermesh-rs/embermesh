@@ -12,8 +12,9 @@ use meshcore::time::TimeSource;
 use super::host::{DfuSupport, GpsInfo, GpsState, OtaReply, PowerSaving, Role, RotateError};
 use super::offgrid::{OffgridResult, offgrid_freq_edited};
 use super::util::{
-    Buf, Capped, atof, atoi, atoi_u32, c_str, cli_float, cli_num, cli_on_off, from_hex, is_default,
-    parse_text_parts, skip_space, strtof, strtol, utf8_prefix, write_fixed, write_hex, write_utc,
+    Buf, Capped, atof, atoi, atoi_u32, c_str, cli_double, cli_float, cli_num, cli_on_off, from_hex,
+    is_default, parse_text_parts, skip_space, strtof, strtol, utf8_prefix, write_fixed, write_hex,
+    write_utc,
 };
 use super::{Cx, region, reply, say};
 use crate::effects::{
@@ -1228,13 +1229,13 @@ fn radio_set(cx: &mut Cx<'_>, config: &[u8]) -> bool {
             say!(cx, "Error: not supported on companion");
         } else {
             let d = defaults(cx);
-            match cli_num(arg, i64::from(d.interference_threshold)) {
-                None => say!(cx, "Error: expected a number or default"),
-                Some(v) => {
-                    cx.host.prefs_mut().interference_threshold = v as u8;
+            match cli_num(arg, i64::from(d.interference_threshold)).map(u8::try_from) {
+                Some(Ok(v)) => {
+                    cx.host.prefs_mut().interference_threshold = v;
                     cx.save_prefs();
                     say!(cx, "OK");
                 }
+                _ => say!(cx, "Error: range 0-255, or default"),
             }
         }
     } else if config.starts_with(b"agc.reset.interval ") {
@@ -2336,25 +2337,25 @@ pub(crate) fn handle_set_cmd(cx: &mut Cx<'_>, config: &[u8]) {
     } else if let Some(arg) = config.strip_prefix(b"repeat ") {
         set_repeat(cx, arg, ts);
     } else if let Some(arg) = config.strip_prefix(b"lat ") {
-        let d = defaults(cx);
-        cx.host.prefs_mut().node_lat = if is_default(arg) {
-            d.node_lat
-        } else {
-            atof(arg)
-        };
-        gps_guard_reference(cx);
-        cx.save_prefs();
-        say!(cx, "OK");
+        match cli_double(arg, defaults(cx).node_lat) {
+            Some(v) if (-90.0..=90.0).contains(&v) => {
+                cx.host.prefs_mut().node_lat = v;
+                gps_guard_reference(cx);
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+            _ => say!(cx, "Error: range -90 to 90, or default"),
+        }
     } else if let Some(arg) = config.strip_prefix(b"lon ") {
-        let d = defaults(cx);
-        cx.host.prefs_mut().node_lon = if is_default(arg) {
-            d.node_lon
-        } else {
-            atof(arg)
-        };
-        gps_guard_reference(cx);
-        cx.save_prefs();
-        say!(cx, "OK");
+        match cli_double(arg, defaults(cx).node_lon) {
+            Some(v) if (-180.0..=180.0).contains(&v) => {
+                cx.host.prefs_mut().node_lon = v;
+                gps_guard_reference(cx);
+                cx.save_prefs();
+                say!(cx, "OK");
+            }
+            _ => say!(cx, "Error: range -180 to 180, or default"),
+        }
     } else if let Some(arg) = config.strip_prefix(b"flood.max.advert ") {
         set_flood_max(cx, arg, 0);
     } else if let Some(arg) = config.strip_prefix(b"flood.max.unscoped ") {

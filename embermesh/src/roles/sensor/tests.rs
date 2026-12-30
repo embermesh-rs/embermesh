@@ -7,6 +7,7 @@ use std::boxed::Box;
 use std::vec;
 use std::vec::Vec;
 
+use crate::roles::server::longpath::{PATHS, as_flood, direct_max};
 use meshcore::acl::{
     OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_ONLY, PERM_RECV_ALERTS_HI,
     PERM_RECV_ALERTS_LO, SensorExtra,
@@ -75,6 +76,8 @@ struct TBoard {
     gps: Option<crate::testkit::FakeGps>,
     /// Adds a GPS record (lat, lon, alt) on channel 1 when the mask allows the location bit.
     location: Option<(f32, f32, f32)>,
+    /// Further temperature records, on channels 2 and up.
+    extra: u8,
 }
 
 impl Default for TBoard {
@@ -89,6 +92,7 @@ impl Default for TBoard {
             gpio_writes: 0,
             gps: None,
             location: None,
+            extra: 0,
         }
     }
 }
@@ -124,6 +128,9 @@ impl crate::board::Board for TBoard {
         }
         if let Some(env) = &self.env {
             any |= crate::environment::append_environment(env, perm_mask, 0, out);
+        }
+        for i in 0..self.extra {
+            any |= out.add_temperature(2 + i, 20.0).is_ok();
         }
         any
     }
@@ -2971,4 +2978,53 @@ fn set_repeat_on_is_refused() {
     assert_eq!(w.nodes[0].role.handler().prefs.disable_fwd, 1);
     let out = console(&mut w, 0, "set repeat off");
     assert!(out.ends_with("-> OK - repeat is now OFF\r\n"), "{out:?}");
+}
+
+/// The access list and telemetry hold what fits behind the path the request took.
+#[test]
+fn lists_are_cut_to_what_a_long_path_leaves() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    admin_login(&mut w, 0, &c, 100);
+    for seed in 100..129 {
+        let id = Client::new(seed).id;
+        let acl = &mut w.nodes[0].h().acl;
+        acl.put_client(id.identity(), 0).expect("room").permissions = PERM_ACL_ADMIN;
+    }
+    let acl: Vec<u8> = w.nodes[0]
+        .h()
+        .acl()
+        .iter()
+        .flat_map(|e| [&e.id.pub_key[..6], &[e.permissions]].concat())
+        .collect();
+    w.nodes[0].board.extra = 50;
+    let paths = PATHS.map(|(h, n, max)| (Some((h, n)), max));
+    let paths = paths.into_iter().chain([(None, direct_max())]);
+    for (ts, (path, max)) in (200..).step_by(10).zip(paths) {
+        for (k, body) in [&[0x05, 0, 0][..], &[0x03, 0]].into_iter().enumerate() {
+            let mut f = c.req(&rep, ts + k as u32, body);
+            if let Some((hash_size, hops)) = path {
+                f = as_flood(&f, hash_size, hops);
+            }
+            let t = w.t;
+            w.inject(0, &f);
+            w.run(2500);
+            let got = replies_to(&w, 0, &c, t);
+            assert_eq!(got.len(), 1, "{body:?} over {path:?}");
+            let d = &got[0].1[4..];
+            let n = if body[0] == 0x05 {
+                let n = (max - 4) / 7 * 7;
+                assert_eq!(&d[..n], &acl[..n], "{path:?}");
+                n
+            } else {
+                let n = (max - 4) / 4 * 4;
+                assert_eq!(&d[..4], &lpp_voltage(4000));
+                for (i, rec) in d[4..n].chunks(4).enumerate() {
+                    assert_eq!(rec, [2 + i as u8, LPP_TEMPERATURE, 0, 200], "{path:?}");
+                }
+                n
+            };
+            assert!(d[n..].iter().all(|&b| b == 0), "{body:?} over {path:?}");
+        }
+    }
 }

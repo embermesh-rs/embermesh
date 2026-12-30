@@ -354,7 +354,7 @@ fn with_two_messages(n: &mut Node) {
         n.role
             .h()
             .offline
-            .push(&[RESP_CODE_CONTACT_MSG_RECV_V3, i], false);
+            .push(&[RESP_CODE_CONTACT_MSG_RECV_V3, i], &mut false);
     }
 }
 

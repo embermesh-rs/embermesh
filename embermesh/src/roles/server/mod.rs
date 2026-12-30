@@ -4,6 +4,8 @@
 
 pub(crate) mod boot;
 pub(crate) mod login;
+#[cfg(test)]
+pub(crate) mod longpath;
 pub(crate) mod owner;
 pub(crate) mod pktlog;
 pub(crate) mod replay;

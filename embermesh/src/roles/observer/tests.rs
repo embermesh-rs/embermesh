@@ -1079,6 +1079,32 @@ fn set_meshtimesync() {
 }
 
 #[test]
+fn a_wifi_name_or_password_that_cannot_work_is_refused() {
+    let mut n = Node::new();
+    let ssid = "s".repeat(32);
+    let psk = "p".repeat(63);
+    n.cmd(&format!("set wifi.ssid {ssid}"));
+    n.cmd(&format!("set wifi.psk {psk}"));
+    let applied = n.role.uplink().configs.len();
+    assert_eq!(
+        n.cmd(&format!("set wifi.ssid {ssid}s")),
+        "ERR SSID must be 1-32 characters"
+    );
+    for bad in ["1234567".into(), format!("{psk}p")] {
+        assert_eq!(
+            n.cmd(&format!("set wifi.psk {bad}")),
+            "ERR password must be 8-63 characters"
+        );
+    }
+    assert_eq!(n.cmd("get wifi.ssid"), ssid);
+    assert_eq!(n.role.uplink().configs.len(), applied);
+    // An empty value still clears the field (an empty password: an open network).
+    assert_eq!(n.cmd("set wifi.ssid "), "wifi.ssid= (reconnecting)");
+    assert_eq!(n.cmd("set wifi.psk "), "wifi.psk=*** (saved, reconnecting)");
+    assert_eq!(n.cmd("get wifi.ssid"), "(not set)");
+}
+
+#[test]
 fn wifi_and_mqtt_text_settings() {
     let mut n = Node::new();
     let hex = n.hex();
@@ -1131,8 +1157,6 @@ fn wifi_and_mqtt_text_settings() {
     assert_eq!(n.cmd("get mqtt.host"), "broker.example.org");
     assert_eq!(n.cmd("get mqtt.user"), "alice");
     // Truncation to the field size less one.
-    let r = n.cmd(&format!("set wifi.ssid {}", "a".repeat(70)));
-    assert_eq!(r, format!("wifi.ssid={} (reconnecting)", "a".repeat(63)));
     let r = n.cmd(&format!("set mqtt.host {}", "h".repeat(200)));
     assert_eq!(r, format!("mqtt.host={} (reconnecting)", "h".repeat(127)));
     assert_eq!(
@@ -1763,10 +1787,10 @@ fn trace_hash_is_zephcores() {
 #[test]
 fn secrets_are_not_echoed() {
     let mut n = Node::new();
-    let out = n.type_bytes(b"set wifi.psk hunter2\r");
+    let out = n.type_bytes(b"set wifi.psk hunter22\r");
     assert_eq!(
         out,
-        "set wifi.psk *******\r\n  -> wifi.psk=*** (saved, reconnecting)\r\n\r\n"
+        "set wifi.psk ********\r\n  -> wifi.psk=*** (saved, reconnecting)\r\n\r\n"
     );
     let out = n.type_bytes(b"set mqtt.password ab\x7fc\r");
     assert_eq!(

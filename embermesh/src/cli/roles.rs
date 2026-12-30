@@ -8,7 +8,10 @@ use core::fmt::Write;
 use super::common::handle_command;
 use super::host::Role;
 use super::region;
-use super::util::{atoi, from_hex, skip_space, strtol, utf8_prefix, write_hex};
+use super::util::{
+    WIFI_PSK_RANGE, WIFI_SSID_RANGE, atoi, from_hex, skip_space, strtol, utf8_prefix, wifi_psk_ok,
+    wifi_ssid_ok, write_hex,
+};
 use super::{Buf, Cx, is_blank_line, reply, say};
 use crate::effects::SaveMask;
 use crate::ext::power_policy::{
@@ -576,6 +579,10 @@ fn wifi_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
         return false;
     }
     if let Some(arg) = command.strip_prefix(b"set wifi.ssid ") {
+        if !wifi_ssid_ok(arg) {
+            reply!(cx, "Error: {WIFI_SSID_RANGE}");
+            return true;
+        }
         strncpy(&mut cx.host.prefs_mut().wifi_ssid, arg);
         cx.fx.save |= SaveMask::PREFS;
         cx.r.set_str(cx.base, "> wifi.ssid is now ");
@@ -583,6 +590,10 @@ fn wifi_cli(cx: &mut Cx<'_>, command: &[u8]) -> bool {
         cx.r.push_bytes(&s);
         cx.r.push_str(" (set wifi.pwd too, then reboot)");
     } else if let Some(arg) = command.strip_prefix(b"set wifi.pwd ") {
+        if !wifi_psk_ok(arg) {
+            reply!(cx, "Error: {WIFI_PSK_RANGE}");
+            return true;
+        }
         strncpy(&mut cx.host.prefs_mut().wifi_pwd, arg);
         cx.fx.save |= SaveMask::PREFS;
         say!(cx, "> wifi.pwd updated (reboot to apply)");

@@ -455,6 +455,9 @@ pub struct FakeBoard {
     pub env: Option<crate::environment::EnvSnapshot>,
     /// The clock (ms since boot) the environment readings are judged against.
     pub env_now_ms: u64,
+    /// Temperature records `query_sensors` adds after the others, on channels 2 and up (a
+    /// board with more sensors than a reply holds).
+    pub extra_temperatures: u8,
     /// The companion WiFi station's IPv4 address, when it has a lease.
     pub wifi_ip: Option<[u8; 4]>,
     /// The `get pm` reply of a light-sleep board; `None`: no light sleep.
@@ -484,6 +487,7 @@ impl Default for FakeBoard {
             location: None,
             env: None,
             env_now_ms: 0,
+            extra_temperatures: 0,
             wifi_ip: None,
             pm_text: None,
             pm_window_s: 0,
@@ -544,6 +548,9 @@ impl Board for FakeBoard {
         }
         if let Some(env) = &self.env {
             any |= crate::environment::append_environment(env, perm_mask, self.env_now_ms, out);
+        }
+        for i in 0..self.extra_temperatures {
+            any |= out.add_temperature(2 + i, 20.0).is_ok();
         }
         any
     }

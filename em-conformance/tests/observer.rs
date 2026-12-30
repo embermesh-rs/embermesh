@@ -999,6 +999,19 @@ fn reply_of(line: &[u8], out: &[u8]) -> Option<Vec<u8>> {
 /// The highest frequency of the observer board's SX1262 (`FREQ`).
 const SX1262_MAX_MHZ: f64 = 960.0;
 
+/// `WIFI`: ZephCore 1.19.2's reply when it refuses a WiFi name or password `line` sets
+/// (docs/differences.md). The vectors are 1.19.1's, which cut the value to the field.
+fn refused_wifi(line: &str) -> Option<&'static str> {
+    if let Some(v) = line.strip_prefix("set wifi.ssid ") {
+        return (v.len() > 32).then_some("ERR SSID must be 1-32 characters");
+    }
+    let v = line.strip_prefix("set wifi.psk ")?;
+    (!matches!(v.len(), 0 | 8..=63)).then_some("ERR password must be 8-63 characters")
+}
+
+/// `WIFI`: the `set wifi.*` steps of `cli.json` the replay expects the role to refuse.
+const WIFI_CLI_REFUSALS: usize = 3;
+
 /// `FREQ`: the `set freq` steps and saved presets the replay expects the role to refuse.
 const FREQ_CLI_REFUSALS: usize = 2;
 
@@ -1028,6 +1041,7 @@ fn check_prefs(id: &str, want: &str, p: &NodePrefs, held: Option<f32>) {
 #[test]
 fn cli() {
     let mut freq_refused = 0;
+    let mut wifi_refused = 0;
     for c in cases("cli.json") {
         let id = s(&c["id"]);
         let inp = &c["input"];
@@ -1069,6 +1083,8 @@ fn cli() {
         let mut timer_at = st.t_start.wrapping_add(STATUS_PERIOD_MS);
         let mut iata_bad = false;
         let mut held_freq = None;
+        // `WIFI`: whether the role still holds another name or password than the oracle.
+        let (mut held_ssid, mut held_psk) = (false, false);
         let mut counters = [0u64; 5];
         for (k, (step, want)) in inp["steps"]
             .as_array()
@@ -1098,6 +1114,7 @@ fn cli() {
             let freq_before = o.role.prefs().freq;
             if let Some(line) = step.get("cli") {
                 let line = s(line);
+                let creds_before = o.role.creds().to_bytes().to_vec();
                 let (out, sv) = o.step(format!("{line}\r").as_bytes());
                 saves = sv;
                 let mut reply = reply_of(line.as_bytes(), &out);
@@ -1127,6 +1144,17 @@ fn cli() {
                     assert_eq!(r, "ERR iata must be letters and digits", "{sid}");
                     iata_bad = true;
                     compare_counts = false;
+                } else if let Some(refusal) = refused_wifi(line) {
+                    // WIFI: refused; nothing is saved or reconnected.
+                    let r = String::from_utf8(reply.unwrap()).unwrap();
+                    assert_eq!(r, refusal, "{sid}");
+                    assert_eq!(&o.role.creds().to_bytes()[..], creds_before, "{sid}");
+                    assert!(saves == embermesh::effects::SaveMask::NONE, "{sid}");
+                    assert_eq!(o.net.borrow().configs.len(), configs_before, "{sid}");
+                    held_ssid |= line.starts_with("set wifi.ssid ");
+                    held_psk |= line.starts_with("set wifi.psk ");
+                    wifi_refused += 1;
+                    compare_counts = false;
                 } else if let Some(mhz) = refused_freq(want_reply) {
                     // FREQ.
                     let r = String::from_utf8(reply.unwrap()).unwrap();
@@ -1147,6 +1175,12 @@ fn cli() {
                     }
                     if line == "get mqtt.tls" && tls2 {
                         want_reply = "2".into();
+                    }
+                    held_ssid &= !line.starts_with("set wifi.ssid ");
+                    held_psk &= !line.starts_with("set wifi.psk ");
+                    if line == "get wifi.ssid" && held_ssid {
+                        let kept = embermesh::prefs::cstr_bytes(&o.role.creds().wifi_ssid);
+                        want_reply = String::from_utf8_lossy(kept).into_owned();
                     }
                     if unnamed && let Some(r) = reply.as_mut() {
                         let t = String::from_utf8_lossy(r).replace(&default_name, "");
@@ -1239,9 +1273,22 @@ fn cli() {
             if let Some(cr) = want.get("creds")
                 && !iata_bad
             {
-                let mut file = o.store.get(CREDS_PATH).expect("creds file").to_vec();
+                // WIFI: a refused value writes no file, so a node may have none yet.
+                let mut file = o.store.get(CREDS_PATH).map_or_else(
+                    || {
+                        assert!(held_ssid || held_psk, "{sid}: creds file");
+                        o.role.creds().to_bytes().to_vec()
+                    },
+                    |f| f.to_vec(),
+                );
                 if tls2 {
                     file[258] = 1; // TLS2
+                }
+                if held_ssid {
+                    file[..64].copy_from_slice(&unhex(s(cr))[..64]); // WIFI
+                }
+                if held_psk {
+                    file[64..128].copy_from_slice(&unhex(s(cr))[64..128]); // WIFI
                 }
                 assert_eq!(unhex(s(cr)), file, "{sid}: creds file");
             }
@@ -1265,6 +1312,7 @@ fn cli() {
         }
     }
     assert_eq!(freq_refused, FREQ_CLI_REFUSALS, "FREQ refusals");
+    assert_eq!(wifi_refused, WIFI_CLI_REFUSALS, "WIFI refusals");
 }
 
 // ---- console.json -------------------------------------------------------------------------------
@@ -1308,6 +1356,10 @@ fn console() {
                             &String::from_utf8_lossy(&echo),
                             1,
                         );
+                    }
+                    // WIFI: a password too short or long is refused.
+                    if let Some(refusal) = core::str::from_utf8(line).ok().and_then(refused_wifi) {
+                        want = want.replacen("wifi.psk=*** (saved, reconnecting)", refusal, 1);
                     }
                     assert_eq!(String::from_utf8_lossy(&out), want, "{id} chunk {k}");
                 }

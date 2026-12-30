@@ -723,6 +723,27 @@ const ALLOW: &[(&str, &[usize], &str, &str, Check)] = &[
         "adv_blobs rewrite cap: older copy of the same advert",
         older_same_advert,
     ),
+    (
+        "companion/session/queue_full",
+        &[525],
+        "app",
+        "full queue drops the unconfirmed head (ZephCore 1.19.2): no second message is lost",
+        one_message_earlier,
+    ),
+    (
+        "companion/session/queue_full",
+        &[526],
+        "app",
+        "full queue drops the unconfirmed head (ZephCore 1.19.2): no second message is lost",
+        one_message_earlier,
+    ),
+    (
+        "companion/session/queue_full",
+        &[527],
+        "app",
+        "full queue drops the unconfirmed head (ZephCore 1.19.2): no second message is lost",
+        one_message_earlier,
+    ),
 ];
 
 fn one(v: &[String]) -> Result<Vec<u8>, String> {
@@ -772,6 +793,25 @@ fn full_v3_message(_c: &Value, d: &Diff) -> Result<(), String> {
         && r.len() - 16 == 160;
     ok.then_some(())
         .ok_or_else(|| "not the 172-byte cut of a 160-byte v3 message".into())
+}
+
+/// The oracle (ZephCore 1.19.1) dropped the message the app had been handed from a full queue,
+/// and then confirmed the next one unseen. EmberMesh hands out that one: the v3 contact message
+/// `dm N` where the oracle already has `dm N+1`, one second apart and from the same sender.
+fn one_message_earlier(_c: &Value, d: &Diff) -> Result<(), String> {
+    let (o, r) = (one(&d.oracle)?, one(&d.rust)?);
+    let parts = |f: &[u8]| -> Option<(u32, u32)> {
+        let ts = u32::from_le_bytes(f.get(12..16)?.try_into().ok()?);
+        let n = std::str::from_utf8(f.get(16..)?).ok()?;
+        Some((ts, n.strip_prefix("dm ")?.parse().ok()?))
+    };
+    let ok = o[0] == 0x10
+        && o.get(..12) == r.get(..12)
+        && parts(&o)
+            .zip(parts(&r))
+            .is_some_and(|((ot, on), (rt, rn))| ot == rt + 1 && on == rn + 1);
+    ok.then_some(())
+        .ok_or_else(|| format!("not the message before the oracle's: {o:02x?} / {r:02x?}"))
 }
 
 /// The inbound frame of step `k` (1-based) decrypted as a datagram from a contact to us:

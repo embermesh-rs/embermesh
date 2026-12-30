@@ -16,7 +16,9 @@ use heapless::String as HString;
 
 use super::addon::CLI_REPLY_MAX;
 use super::{LinkState, ObserverCreds};
-use crate::cli::util::{atoi, utf8_prefix};
+use crate::cli::util::{
+    WIFI_PSK_RANGE, WIFI_SSID_RANGE, atoi, utf8_prefix, wifi_psk_ok, wifi_ssid_ok,
+};
 use crate::prefs::cstr_bytes;
 
 /// The help for these commands, one console line each.
@@ -109,7 +111,15 @@ pub fn run(
                 return NodeApplied::Shown;
             }
         },
+        b"wifi.ssid" if !wifi_ssid_ok(val) => {
+            let _ = write!(r, "Error: {WIFI_SSID_RANGE}");
+            return NodeApplied::Shown;
+        }
         b"wifi.ssid" => copy_field(&mut creds.wifi_ssid, val),
+        b"wifi.psk" if !wifi_psk_ok(val) => {
+            let _ = write!(r, "Error: {WIFI_PSK_RANGE}");
+            return NodeApplied::Shown;
+        }
         b"wifi.psk" => copy_field(&mut creds.wifi_psk, val),
         b"mqtt.host" => copy_field(&mut creds.mqtt_host, val),
         b"mqtt.port" => match u16::try_from(atoi(val)) {
@@ -245,8 +255,8 @@ mod tests {
         assert_eq!(run_line(&mut c, "get uplink.enable").1, "> on");
         assert_eq!(run_line(&mut c, "set uplink.wifi.ssid My Net"), ok);
         assert_eq!(cstr_bytes(&c.wifi_ssid), b"My Net");
-        assert_eq!(run_line(&mut c, "set uplink.wifi.psk p w"), ok);
-        assert_eq!(cstr_bytes(&c.wifi_psk), b"p w");
+        assert_eq!(run_line(&mut c, "set uplink.wifi.psk pass word"), ok);
+        assert_eq!(cstr_bytes(&c.wifi_psk), b"pass word");
         assert_eq!(run_line(&mut c, "set uplink.mqtt.host mqtt.example"), ok);
         assert_eq!(run_line(&mut c, "get uplink.mqtt.host").1, "> mqtt.example");
         assert_eq!(run_line(&mut c, "set uplink.mqtt.port 8883"), ok);
@@ -321,6 +331,42 @@ mod tests {
     }
 
     #[test]
+    fn a_wifi_name_or_password_that_cannot_work_is_refused() {
+        let mut c = ObserverCreds::BLANK;
+        let ok = (NodeApplied::Changed, String::from("OK - reboot to apply"));
+        let ssid = "s".repeat(32);
+        let psk = "p".repeat(63);
+        assert_eq!(
+            run_line(&mut c, &format!("set uplink.wifi.ssid {ssid}")),
+            ok
+        );
+        assert_eq!(run_line(&mut c, &format!("set uplink.wifi.psk {psk}")), ok);
+        let kept = (c.wifi_ssid, c.wifi_psk);
+        assert_eq!(
+            run_line(&mut c, &format!("set uplink.wifi.ssid {ssid}s")),
+            (
+                NodeApplied::Shown,
+                "Error: SSID must be 1-32 characters".into()
+            )
+        );
+        for bad in ["1234567".into(), format!("{psk}p")] {
+            assert_eq!(
+                run_line(&mut c, &format!("set uplink.wifi.psk {bad}")),
+                (
+                    NodeApplied::Shown,
+                    "Error: password must be 8-63 characters".into()
+                )
+            );
+        }
+        assert_eq!((c.wifi_ssid, c.wifi_psk), kept, "nothing changed");
+        assert_eq!(run_line(&mut c, "set uplink.wifi.psk 12345678"), ok);
+        // An empty value still clears the field (an empty password: an open network).
+        assert_eq!(run_line(&mut c, "set uplink.wifi.ssid "), ok);
+        assert_eq!(run_line(&mut c, "set uplink.wifi.psk "), ok);
+        assert_eq!((c.wifi_ssid[0], c.wifi_psk[0]), (0, 0));
+    }
+
+    #[test]
     fn values_are_stored_as_the_bytes_received() {
         let mut c = ObserverCreds::BLANK;
         let mut r = HString::new();
@@ -339,8 +385,14 @@ mod tests {
         run(b"get uplink.wifi.ssid", &mut c, DOWN, false, &mut r);
         assert_eq!(r.as_str(), "> caf");
         let mut r = HString::new();
-        run(b"set uplink.wifi.psk \xff\xfe", &mut c, DOWN, false, &mut r);
-        assert_eq!(cstr_bytes(&c.wifi_psk), b"\xff\xfe");
+        run(
+            b"set uplink.wifi.psk \xff\xfe\xff\xfe\xff\xfe\xff\xfe",
+            &mut c,
+            DOWN,
+            false,
+            &mut r,
+        );
+        assert_eq!(cstr_bytes(&c.wifi_psk), b"\xff\xfe".repeat(4));
         let mut r = HString::new();
         run(b"get uplink.\xffx", &mut c, DOWN, false, &mut r);
         assert_eq!(r.as_str(), "unknown config: uplink.");

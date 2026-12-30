@@ -1165,8 +1165,8 @@ pub trait UiRole {
     /// network; `None`: keep the stored one) in the prefs (`wifi.ssid`, `wifi.pwd`), written at
     /// the role's next step; `true` if it did. Only the platform calls it, with settings the
     /// user saved on the device's own screen: no CLI command, app command or web request
-    /// reaches it. The name must be 1 to 32 bytes and the password at most 63 (the fields'
-    /// sizes less the terminator the prefs file keeps), neither with a NUL. The old password is
+    /// reaches it. The name must be 1 to 32 bytes and the password empty or 8 to 63 (as
+    /// `set wifi.pwd`), neither with a NUL. The old password is
     /// wiped from the prefs before the new one is copied in, and nothing here logs. The default
     /// (a role without WiFi prefs) stores nothing.
     fn ui_set_wifi(&mut self, ssid: &[u8], pwd: Option<&[u8]>) -> bool {
