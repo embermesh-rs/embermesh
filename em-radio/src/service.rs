@@ -73,7 +73,7 @@ use meshcore::consts::MAX_TRANS_UNIT;
 use meshcore::radio::{RxMeta, TxOutcome};
 
 use crate::busy::RxBusyGate;
-use crate::cad::{CAD_STATS_DECAY_MS, PendingOutcome};
+use crate::cad::PendingOutcome;
 use crate::chip::LoRaChip;
 use crate::noise_floor::{self, NoiseFloorEstimator, SAMPLES_PER_TICK};
 use crate::port::{
@@ -527,7 +527,6 @@ impl<C: LoRaChip> RadioService<C> {
             self.sample_noise_floor().await;
         }
         if req.contains(Request::MAINTENANCE) {
-            self.cad_decay();
             self.maintenance().await;
         }
         if req.contains(Request::AGC_RESET) {
@@ -1802,26 +1801,6 @@ impl<C: LoRaChip> RadioService<C> {
     fn cad_worked(&mut self) {
         self.misses.cad = 0;
         self.cad_restarted = false;
-    }
-
-    /// Halve the CAD statistics every [`CAD_STATS_DECAY_MS`] (ZephCore
-    /// `cadMaintenance`, so only while probing and not visiting).
-    fn cad_decay(&self) {
-        let now = now_ms();
-        self.shared.cad.lock(|c| {
-            let mut c = c.borrow_mut();
-            if c.probe_interval_s == 0 || c.ctl.visiting() {
-                return;
-            }
-            match c.last_decay_ms {
-                None => c.last_decay_ms = Some(now),
-                Some(t) if now.wrapping_sub(t) > CAD_STATS_DECAY_MS => {
-                    c.ctl.decay_stats();
-                    c.last_decay_ms = Some(now);
-                }
-                Some(_) => {}
-            }
-        });
     }
 
     /// An AGC reset the port asked for ([`RadioControl::reset_agc`](crate::RadioControl::reset_agc)): skipped unless the radio

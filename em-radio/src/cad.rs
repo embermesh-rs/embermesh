@@ -30,8 +30,10 @@ pub const CAD_BUSY_DEFER_HYST_PCT: i32 = 40;
 pub const CAD_SAFETY_MIN_PROBES: u16 = 20;
 /// At least 90 % busy is the detector, not the channel.
 pub const CAD_SAFETY_PATHOLOGICAL_PERMILLE: i32 = 900;
-/// Halve the counters every 6 h (the caller schedules [`CadController::decay_stats`]).
-pub const CAD_STATS_DECAY_MS: u32 = 6 * 3600 * 1000;
+/// Probes, over all levels, between two halvings of the counters: 6 h at a 15 s probe interval.
+/// Counted in probes, not time: a neighbour level gets a quarter of them and has to pass
+/// [`CAD_STEP_MIN_PROBES`] in between, at any interval.
+pub const CAD_STATS_DECAY_PROBES: u16 = 1440;
 
 /// The detPeak side of the chip, as the controller sees it.
 pub trait CadHw {
@@ -87,6 +89,7 @@ pub struct CadController<H: CadHw> {
     visiting: bool,
     busycap_pct: u8,
     probe_rr: u8,
+    probes_since_decay: u16,
     pending: Option<Pending>,
 }
 
@@ -114,6 +117,7 @@ impl<H: CadHw> CadController<H> {
             visiting: false,
             busycap_pct: 0,
             probe_rr: 0,
+            probes_since_decay: 0,
             pending: None,
         }
     }
@@ -219,6 +223,7 @@ impl<H: CadHw> CadController<H> {
     pub fn reset_stats(&mut self) {
         self.stats = [LevelStats::default(); CAD_NUM_LEVELS];
         self.probe_rr = 0;
+        self.probes_since_decay = 0;
         self.pending = None;
     }
 
@@ -263,14 +268,18 @@ impl<H: CadHw> CadController<H> {
         }
     }
 
-    /// Books one probe verdict at `level`. Levels outside the static window are ignored.
+    /// Books one probe verdict at `level`, halving every counter first when
+    /// [`CAD_STATS_DECAY_PROBES`] were booked since the last halving. Levels outside the static
+    /// window are ignored.
     pub fn record_probe(&mut self, level: i8, busy: bool) {
         let Some(i) = slot(i32::from(level)) else {
             return;
         };
-        if self.stats[i].probes >= 0xFFF0 {
+        if self.probes_since_decay >= CAD_STATS_DECAY_PROBES {
             self.decay_stats();
+            self.probes_since_decay = 0;
         }
+        self.probes_since_decay += 1;
         let s = &mut self.stats[i];
         s.probes += 1;
         if busy {
@@ -488,8 +497,6 @@ pub struct CadState {
     pub probe_interval_s: u8,
     /// Last inputs, re-applied when the base changes.
     pub prefs: CadConfig,
-    /// Last stats decay (mesh clock), `None` until latched.
-    pub last_decay_ms: Option<u32>,
     /// RSSI burst counters.
     pub bursts: RssiBurstStats,
     /// The chip can run a CAD_RX calibration probe (ZephCore `hwCadRxTimeoutMs() != 0`).
@@ -518,7 +525,6 @@ impl CadState {
                 busycap_pct: 0,
                 stored_base: 0,
             },
-            last_decay_ms: None,
             bursts: RssiBurstStats {
                 bursts: 0,
                 spread_sum: 0,
@@ -922,14 +928,51 @@ mod tests {
         c.set_pending(0, 900);
         c.reset_stats();
         assert!(!c.has_pending() && c.pending_deadline() == 0 && c.stats(0).probes == 0);
-        for _ in 0..0xFFF0 {
+        for _ in 0..CAD_STATS_DECAY_PROBES {
             c.record_probe(3, false);
         }
-        assert_eq!(c.stats(3).probes, 0xFFF0);
+        assert_eq!(c.stats(3).probes, CAD_STATS_DECAY_PROBES);
         c.record_probe(3, true);
-        assert!(c.stats(3).probes == 0x7FF9 && c.stats(3).busy == 1);
+        assert!(c.stats(3).probes == 721 && c.stats(3).busy == 1);
         c.decay_stats();
-        assert!(c.stats(3).probes == 0x3FFC && c.stats(3).busy == 0);
+        assert!(c.stats(3).probes == 360 && c.stats(3).busy == 0);
+    }
+
+    /// The halving counts the probes of all levels, and starts over with the statistics.
+    #[test]
+    fn decay_counts_probes_over_all_levels() {
+        let mut c = ctl();
+        for i in 0..CAD_STATS_DECAY_PROBES {
+            c.record_probe(if i % 2 == 0 { 0 } else { 1 }, true);
+        }
+        assert_eq!((c.stats(0).probes, c.stats(1).probes), (720, 720));
+        c.record_probe(-1, false);
+        assert_eq!((c.stats(0).probes, c.stats(1).probes), (360, 360));
+        assert_eq!(c.stats(-1).probes, 1);
+        for _ in 0..CAD_STATS_DECAY_PROBES - 1 {
+            c.record_probe(2, false);
+        }
+        c.reset_stats();
+        for _ in 0..CAD_STATS_DECAY_PROBES {
+            c.record_probe(2, false);
+        }
+        assert_eq!(c.stats(2).probes, CAD_STATS_DECAY_PROBES);
+    }
+
+    /// Probes come at any interval: a neighbour gets a quarter of them and still reaches the
+    /// samples a step needs, so the optimiser steps.
+    #[test]
+    fn a_neighbour_level_warms_up_however_slowly_probes_come() {
+        let mut c = configured(true, 0, 0);
+        for _ in 0..4 * CAD_STATS_DECAY_PROBES {
+            let level = c.pick_probe_level();
+            c.record_probe(level, false);
+        }
+        for level in [-1, 1] {
+            assert!(c.stats(level).probes >= CAD_STEP_MIN_PROBES, "{level}");
+        }
+        c.staircase_step();
+        assert_eq!(c.offset(), -1);
     }
 
     #[test]

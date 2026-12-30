@@ -10,7 +10,10 @@
 #ifndef CAD_CONTROLLER_CPP
 #define CAD_CONTROLLER_CPP "../../../../../zephcore/zephcore/adapters/radio/CadController.cpp"
 #endif
+// `decayStats` is private from ZephCore 1.19.2 on; the `decay` op calls it.
+#define private public
 #include CAD_CONTROLLER_CPP
+#undef private
 
 using namespace mesh;
 
