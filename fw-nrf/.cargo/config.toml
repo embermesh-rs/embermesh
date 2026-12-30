@@ -1,5 +1,8 @@
 [build]
-target = "thumbv7em-none-eabihf"
+# The compiler's own target of this name, without the frame pointer it forces into every function (no
+# flag can turn that off): about 3 % less flash. tools/target_spec.py makes the file. To go back,
+# put "thumbv7em-none-eabihf" here; nothing else depends on it.
+target = "targets/thumbv7em-none-eabihf.json"
 
 [target.thumbv7em-none-eabihf]
 rustflags = [
@@ -36,6 +39,7 @@ rustflags = [
 panic = "immediate-abort"
 
 [unstable]
+json-target-spec = true
 profile-rustflags = true
 panic-immediate-abort = true
 build-std = ["core", "alloc"]

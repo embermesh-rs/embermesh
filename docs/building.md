@@ -117,11 +117,29 @@ Release firmware builds use these nightly-only options (debug builds do not):
 - `panic = "immediate-abort"`: a panic stops at once, with no message.
 - `build-std` (`core`, `alloc`, with `optimize_for_size`): the standard library is rebuilt for size.
 
-The result is 16 to 19% smaller images. The cost: a release panic prints nothing. It traps, the
+These make the images 16 to 19% smaller. The cost: a release panic prints nothing. It traps, the
 HardFault handler records it as `fault`, and `get pwrmgt.bootreason` shows `panic: fault` on the
 next boot. The MPSL assert, the SoftDevice Controller fault, a failed bond erase and a failed
 entropy source record their own label first (`mpsl assert`, `sdc fault`, `bond erase`,
 `rng fault`). Debug builds keep the panic message.
+
+### No frame pointer on the nRF52840
+
+The compiler's target `thumbv7em-none-eabihf` keeps a frame pointer in every function, and no flag turns that
+off. So the nRF52840 images are built for a copy of the target without it,
+`fw-nrf/targets/thumbv7em-none-eabihf.json`. That makes the node images about 3% smaller, and a signature check
+about 3% faster (calculated). The file has the name of the original, so output directories, build scripts and
+`CC_*` variables stay the same.
+
+- What a node reports after a crash is the same: the firmware never used the frame pointer. A debugger needs
+  the debug information of a debug build to show a backtrace. In a release image it can no longer follow the
+  frame pointers.
+- The nRF54L15 images keep the frame pointer. They have about 800 KiB or more of flash free, and their `-dev`
+  images are the ones used with a debug probe.
+- After a change of the pinned nightly, run `python3 -I tools/target_spec.py` in `fw-nrf`: it writes the file
+  again from the compiler's own target. CI checks that the two agree.
+- **To go back**, set `target = "thumbv7em-none-eabihf"` in `fw-nrf/.cargo/config.toml`. That one line gives the
+  same images as before.
 
 ## Build the images
 

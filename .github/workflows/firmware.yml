@@ -61,6 +61,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang
+      - name: Check that our nRF52840 target is the compiler's without the frame pointer
+        run: python3 -I tools/target_spec.py --check
       - name: clippy (lib and bins)
         run: cargo clippy --locked --lib --bins -- -D warnings
       - name: clippy (lib and bins, p256-selftest)

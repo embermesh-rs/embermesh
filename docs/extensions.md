@@ -452,7 +452,7 @@ copies the same as the originals when you update.
 | `[patch.crates-io]` and `[profile.release]` (with its `package` tables) | `fw-nrf/Cargo.toml` or `fw-esp/Cargo.toml`, with the paths changed |
 | `Cargo.lock`, to start with the tested versions | The same directory |
 | `rust-toolchain.toml` | The same directory |
-| `.cargo/config.toml` | The same directory, with the paths changed |
+| `.cargo/config.toml` | The same directory, with the paths changed. On the nRF52840 `build.target` is a path too: let it point to `fw-nrf/targets/thumbv7em-none-eabihf.json` |
 
 Dependencies, besides `embermesh` and `meshcore` (package `ember-meshcore`):
 

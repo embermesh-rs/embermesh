@@ -45,7 +45,9 @@ cargo clippy --lib --bins --target thumbv8m.main-none-eabihf --no-default-featur
 ```
 
 Toolchain: the firmware builds on the pinned nightly of `rust-toolchain.toml` (rust-src,
-llvm-tools, thumbv7em-none-eabihf). `.cargo/config.toml` adds, for release builds only,
+llvm-tools, thumbv7em-none-eabihf). The nRF52840 is built for `targets/thumbv7em-none-eabihf.json`, the
+compiler's target of that name without the frame pointer; `tools/target_spec.py` makes it from the
+compiler's own (docs/building.md). `.cargo/config.toml` adds, for release builds only,
 `-Zlocation-detail=none`, `-Zfmt-debug=none` (`{:?}` prints nothing), `panic = "immediate-abort"` and
 build-std (`core`, `alloc`, `optimize_for_size`); the release profile has no debug info. A release panic is
 a `udf` trap, which the HardFault handler records as `fault`; the MPSL assert, the SDC fault, a failed bond
