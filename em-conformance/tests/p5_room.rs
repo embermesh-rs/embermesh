@@ -29,6 +29,7 @@ const PUSH_WINDOW_MS: u64 = 1000;
 const LATE_PUSHES: usize = 8;
 /// How much later than ZephCore EmberMesh sends a CLI reply that floods (a deliberate difference,
 /// `docs/differences.md`, "Send queue"). A reply at ZephCore's time does not match.
+/// EmberMesh also waits before a direct reply to a flooded command; these vectors have none.
 const FLOOD_CLI_REPLY_WAIT_MS: u64 = 600;
 /// The flooded CLI replies in the vectors.
 const FLOOD_CLI_REPLIES: usize = 8;
