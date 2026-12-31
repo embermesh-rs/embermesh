@@ -68,6 +68,9 @@ pub struct BoardPage {
     pub check: Option<&'static str>,
     /// The board has a power amplifier: what to do about the antenna.
     pub antenna: Option<&'static str>,
+    /// The board has a built-in screen that no image drives yet: what the person sees. A change
+    /// that adds screen support for the board must set this back to `None`.
+    pub screen: Option<&'static str>,
     /// How to connect it, where that differs from other boards.
     pub connect: Option<&'static str>,
     /// How to put it in download mode by hand: completes "Could not connect (..., then retry)".
@@ -250,6 +253,12 @@ const ESP_CP2102: BoardPorts = esp_ports(CP210X_FILTERS);
 
 const PA_ANTENNA: &str = "Attach an antenna before you power the board. It has a power amplifier, which can be damaged without one.";
 
+/// For a board whose unused screen shows nothing.
+const SCREEN_DARK: &str =
+    "EmberMesh does not support this board's screen yet, so it stays dark. That is not a fault.";
+/// For a board whose unused screen may still show what the firmware before drew.
+const SCREEN_DARK_OR_OLD: &str = "EmberMesh does not support this board's screen yet. It stays dark, or keeps an old picture until the board is fully powered off. That is not a fault.";
+
 /// A page with a name and ports, and nothing else to say.
 const fn plain(title: &'static str, maker: &'static str, ports: BoardPorts) -> BoardPage {
     BoardPage {
@@ -258,6 +267,7 @@ const fn plain(title: &'static str, maker: &'static str, ports: BoardPorts) -> B
         aliases: "",
         check: None,
         antenna: None,
+        screen: None,
         connect: None,
         download_mode: None,
         ports,
@@ -420,6 +430,7 @@ pub const PAGES: &[(&str, BoardPage)] = &[
             connect: Some(
                 "The V3 shows up in the browser's list as CP2102 USB to UART Bridge. If it is not there, install the CP210x driver from Silicon Labs (some Windows and macOS systems need it). Unplug other devices with the same name.",
             ),
+            screen: Some(SCREEN_DARK),
             ..plain("Heltec WiFi LoRa 32 V3", "Heltec", ESP_CP2102)
         },
     ),
@@ -431,6 +442,7 @@ pub const PAGES: &[(&str, BoardPage)] = &[
                 "The V4 (2 MB PSRAM) and the V4-R8 (8 MB PSRAM) look alike but are wired differently: on the R8, GPIO33 to GPIO37 belong to its PSRAM. Make sure this is the V4, not the V4-R8.",
             ),
             antenna: Some(PA_ANTENNA),
+            screen: Some(SCREEN_DARK),
             ..plain("Heltec WiFi LoRa 32 V4", "Heltec", ESP_JTAG)
         },
     ),
@@ -442,6 +454,7 @@ pub const PAGES: &[(&str, BoardPage)] = &[
                 "The V4-R8 (8 MB PSRAM) and the V4 (2 MB PSRAM) look alike but are wired differently: on the R8, GPIO33 to GPIO37 belong to its PSRAM. Make sure this is the V4-R8, not the V4.",
             ),
             antenna: Some(PA_ANTENNA),
+            screen: Some(SCREEN_DARK),
             ..plain("Heltec WiFi LoRa 32 V4-R8", "Heltec", ESP_JTAG)
         },
     ),
@@ -485,6 +498,7 @@ pub const PAGES: &[(&str, BoardPage)] = &[
                 "With other firmware on it, the board may not show up in the browser's list: hold BOOT, press and release RST, then release BOOT. If it does not start after an action, press RST.",
             ),
             download_mode: Some("hold BOOT, press and release RST, then release BOOT"),
+            screen: Some(SCREEN_DARK_OR_OLD),
             ..plain("LilyGo T-Beam 1W", "LilyGo", ESP_JTAG)
         },
     ),
@@ -512,6 +526,7 @@ pub const PAGES: &[(&str, BoardPage)] = &[
         BoardPage {
             // Drive: OTAFIX src/boards/heltec_t114/board.h "HT-n5262".
             hints: Some(button("the T114's reset button", "T114_DFU", "HT-n5262")),
+            screen: Some(SCREEN_DARK),
             // The vendor filter: MeshCore's board file also lists 239a:0029 and 239a:002a.
             ..plain(
                 "Heltec Mesh Node T114",
@@ -532,6 +547,7 @@ pub const PAGES: &[(&str, BoardPage)] = &[
             shared_warning: Some(
                 "The Wio Tracker L1 1W is a different product and is not supported. Its stock bootloader looks the same, so the flasher cannot tell them apart. Do not go on with an L1 1W: its radio power and RF switch are wired differently.",
             ),
+            screen: Some(SCREEN_DARK_OR_OLD),
             ..plain(
                 "Seeed Wio Tracker L1",
                 "Seeed",
@@ -578,6 +594,7 @@ pub const PAGES: &[(&str, BoardPage)] = &[
                 "If the board does not connect, hold BOOT, press RESET, then release BOOT. If it does not start after an action, press RESET.",
             ),
             download_mode: Some("hold BOOT, press RESET, then release BOOT"),
+            screen: Some(SCREEN_DARK_OR_OLD),
             ..plain("B&Q Station G2", "B&Q Consulting", ESP_JTAG)
         },
     ),
@@ -592,6 +609,7 @@ pub const PAGES: &[(&str, BoardPage)] = &[
                 "If the board does not connect, hold BOOT, press RESET, then release BOOT. If it does not start after an action, press RESET.",
             ),
             download_mode: Some("hold BOOT, press RESET, then release BOOT"),
+            screen: Some(SCREEN_DARK_OR_OLD),
             ..plain("LilyGo T-Beam Supreme (SX1262)", "LilyGo", ESP_JTAG)
         },
     ),
@@ -691,6 +709,31 @@ mod tests {
             .map(|(name, _)| *name)
             .collect();
         assert_eq!(tested, ["xiao-nrf52840"]);
+    }
+
+    #[test]
+    fn these_boards_have_a_screen_that_is_not_driven() {
+        let with = |text: &str| -> Vec<&str> {
+            PAGES
+                .iter()
+                .filter(|(_, p)| p.screen == Some(text))
+                .map(|(name, _)| *name)
+                .collect()
+        };
+        assert_eq!(
+            with(SCREEN_DARK),
+            ["heltec-v3", "heltec-v4", "heltec-v4r8", "heltec-t114"]
+        );
+        assert_eq!(
+            with(SCREEN_DARK_OR_OLD),
+            [
+                "lilygo-tbeam-1w",
+                "seeed-wio-tracker-l1",
+                "station-g2",
+                "lilygo-tbeam-supreme"
+            ]
+        );
+        assert_eq!(PAGES.iter().filter(|(_, p)| p.screen.is_some()).count(), 8);
     }
 
     #[test]

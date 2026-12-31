@@ -184,7 +184,7 @@ test("boards: every board has a page", () => {
     assert.equal(typeof p.aliases, "string");
     assert.equal(typeof p.otafixTested, "boolean");
     assert.equal(p.gdfuTested, b.name === "xiao-nrf52840", b.name);
-    for (const k of ["check", "antenna", "connect", "downloadMode"]) {
+    for (const k of ["check", "antenna", "screen", "connect", "downloadMode"]) {
       assert.ok(p[k] === null || typeof p[k] === "string", `${b.name} ${k}`);
     }
     for (const k of ["app", "bootloader", "serialOnly", "maint"]) {
@@ -201,6 +201,22 @@ test("boards: every board has a page", () => {
     { vid: 0x239a, pid: 0x0071 },
     { vid: 0x239a, pid: null },
   ]);
+  assert.deepEqual(
+    list.filter((b) => b.page.screen !== null).map((b) => b.name).sort(),
+    [
+      "heltec-t114",
+      "heltec-v3",
+      "heltec-v4",
+      "heltec-v4r8",
+      "lilygo-tbeam-1w",
+      "lilygo-tbeam-supreme",
+      "seeed-wio-tracker-l1",
+      "station-g2",
+    ],
+  );
+  assert.match(by("heltec-v3").screen, /so it stays dark/);
+  assert.match(by("station-g2").screen, /keeps an old picture/);
+  assert.equal(by("lilygo-tdeck").screen, null);
   assert.deepEqual(by("xiao-nrf54l15").ports, { app: [], bootloader: [], serialOnly: [], maint: [] });
   assert.deepEqual(by("elecrow-thinknode-m3").hints.reset, null);
   assert.equal(by("elecrow-thinknode-m3").hints.stockDrive, "ELECROWBOOT");
