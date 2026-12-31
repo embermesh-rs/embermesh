@@ -53,7 +53,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::roles::server::telemetry::build_telemetry;
 pub use ext_host::{ExtHost, HostSlot, NoHost};
 pub use handler::{
-    CLI_REPLY_DELAY_MS, JOB_QUEUE_DEPTH, MAX_NEIGHBOURS, RepeaterMesh, SENSOR_READ_INTERVAL_SECS,
+    JOB_QUEUE_DEPTH, MAX_NEIGHBOURS, RepeaterMesh, SENSOR_READ_INTERVAL_SECS,
     SERVER_RESPONSE_DELAY_MS, TELEM_SUBSCRIBE_MAX_SECS, TXT_ACK_DELAY_MS,
 };
 

@@ -55,7 +55,7 @@ use crate::roles::repeater::{SERVER_RESPONSE_DELAY_MS, TXT_ACK_DELAY_MS};
 use crate::roles::server::low_batt::LowBattery;
 use crate::roles::server::owner::owner_info_reply;
 use crate::roles::server::pktlog::PacketLog;
-use crate::roles::server::scope::send_flood_scoped;
+use crate::roles::server::scope::{reply_delay_ms, send_flood_scoped};
 use crate::roles::server::{
     ClockAnchor, PwMatch, ReplyEchoGuard, ReplyScope, ScopeChoice, Secret, StatsInput, TsFlush,
     admin_last, choose_reply_scope, copy_path, is_due, is_own_reply, is_unscoped_flood,
@@ -1129,7 +1129,8 @@ impl<A: UplinkHook> RoomMesh<A> {
         }
     }
 
-    /// Sends the reply text of a CLI job (`TXT_TYPE_CLI_DATA`). The command got no ACK.
+    /// Sends the reply text of a CLI job (`TXT_TYPE_CLI_DATA`). The command got no ACK. The
+    /// reply goes out after [`reply_delay_ms`].
     pub(crate) fn send_cli_reply(&mut self, ctx: &mut MeshCtx<'_>, job: &Job, text: &str) {
         if text.is_empty() {
             return;
@@ -1170,7 +1171,7 @@ impl<A: UplinkHook> RoomMesh<A> {
                 ctx,
                 h,
                 out,
-                SERVER_RESPONSE_DELAY_MS,
+                reply_delay_ms(out.is_none()),
                 job.hash_size,
                 &job.scope,
             );

@@ -26,6 +26,7 @@ use crate::board::{Board, TelemetryLpp};
 use crate::cli::{CliCaps, OtaStart};
 use crate::datastore::ServerStore;
 use crate::prefs::{BuildDefaults, set_cstr};
+use crate::roles::server::scope::FLOOD_REPLY_DELAY_MS;
 use crate::roles::server::{ct_eq, fill_forgotten_marks};
 use crate::storage::ram::{RamStorage, block_on};
 use crate::testkit::{FakeBoard, ManualRtc, QueueRadio, Rig, XorShiftRng};
@@ -1575,7 +1576,12 @@ fn an_admin_runs_a_cli_command_and_the_reply_is_text_without_an_ack() {
     assert!(r.acks_since(t).is_empty(), "CLI replies are not ACKed");
     let got = r.replies_to(&a, t);
     assert_eq!(got.len(), 1);
-    assert!(got[0].0 - t <= 20, "sent at once");
+    // No path is known, so the reply floods.
+    assert!(
+        (FLOOD_REPLY_DELAY_MS..=FLOOD_REPLY_DELAY_MS + 20).contains(&(got[0].0 - t)),
+        "after {} ms",
+        got[0].0 - t
+    );
     let d = &got[0].1;
     assert_eq!(d[4] >> 2, TXT_TYPE_CLI_DATA);
     assert_ne!(
@@ -1586,6 +1592,26 @@ fn an_admin_runs_a_cli_command_and_the_reply_is_text_without_an_ack() {
     let end = d.iter().rposition(|&x| x != 0).unwrap() + 1;
     assert_eq!(&d[5..end], b"> room_server");
     assert_eq!(r.handler().num_posted(), 0, "a CLI text is not a post");
+}
+
+/// A CLI reply that goes by a known path has no wait.
+#[test]
+fn a_direct_cli_reply_is_sent_at_once() {
+    let (mut r, c) = room_with_admin();
+    let rep = r.rep();
+    let path = c.datagram(
+        &rep,
+        PAYLOAD_TYPE_PATH,
+        &[1, 0x33, 0xFF, 0],
+        ROUTE_TYPE_DIRECT,
+    );
+    r.send(&path, 100);
+    let t = r.t;
+    r.send(&c.txt(&rep, 101, TXT_TYPE_CLI_DATA, "get role"), 900);
+    let sent: Vec<_> = r.air.iter().filter(|f| f.0 >= t).collect();
+    assert_eq!(sent.len(), 1);
+    assert!(parse(&sent[0].1).is_route_direct());
+    assert!(sent[0].0 - t <= 20, "sent at once");
 }
 
 #[test]

@@ -30,6 +30,7 @@ use crate::cli::CliCaps;
 use crate::prefs::{BuildDefaults, set_cstr};
 use crate::role::{IdentitySource, Step, perform};
 use crate::roles::server::fill_forgotten_marks;
+use crate::roles::server::scope::FLOOD_REPLY_DELAY_MS;
 use crate::roles::server::telemetry::{
     copy_telem_without_gps, find_telem_value, has_gps_delta, telem_has_changed,
 };
@@ -645,7 +646,7 @@ fn admin_login_gets_the_alert_bits_and_the_upstream_reply() {
     assert_eq!(e.shared_secret, c.secret(&rep));
 }
 
-/// A reply has no delay of its own: it leaves within a few polls.
+/// A reply without a delay of its own leaves within a few polls.
 const AT_ONCE_MS: u32 = 20;
 
 #[test]
@@ -1795,6 +1796,32 @@ fn setperm_takes_both_formats_and_get_acl_lists_the_entries() {
     );
 }
 
+/// A CLI reply that goes by a known path has no wait.
+#[test]
+fn a_direct_cli_reply_is_sent_at_once() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    admin_login(&mut w, 0, &c, 100);
+    let path = c.datagram(
+        &rep,
+        PAYLOAD_TYPE_PATH,
+        &[1, 0x33, 0xFF, 0],
+        ROUTE_TYPE_DIRECT,
+    );
+    w.inject(0, &path);
+    w.run(100);
+    let t = w.t;
+    w.inject(
+        0,
+        &c.txt(&rep, T0_RTC + 10_000, TXT_TYPE_CLI_DATA, "get role"),
+    );
+    w.run(1_000);
+    let sent = w.frames_from(0, t);
+    assert_eq!(sent.len(), 1);
+    assert!(parse(&sent[0].2).is_route_direct());
+    assert!(sent[0].0 - t <= AT_ONCE_MS);
+}
+
 #[test]
 fn remote_cli_is_admin_only_and_strictly_newer() {
     let (mut w, c) = world_with_client();
@@ -1807,7 +1834,12 @@ fn remote_cli_is_admin_only_and_strictly_newer() {
     w.run(1_600);
     let r = replies_to(&w, 0, &c, t);
     assert_eq!(r.len(), 1);
-    assert!(r[0].0 - t <= AT_ONCE_MS, "after {} ms", r[0].0 - t);
+    // No path is known, so the reply floods.
+    assert!(
+        (FLOOD_REPLY_DELAY_MS..=FLOOD_REPLY_DELAY_MS + AT_ONCE_MS).contains(&(r[0].0 - t)),
+        "after {} ms",
+        r[0].0 - t
+    );
     assert_eq!(r[0].1[4] >> 2, TXT_TYPE_CLI_DATA);
     assert_eq!(c_str(&r[0].1[5..]), b"> sensor");
     assert_ne!(

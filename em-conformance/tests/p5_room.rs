@@ -27,6 +27,11 @@ const WINDOW_MS: u64 = 100;
 const PUSH_WINDOW_MS: u64 = 1000;
 /// Pushes matched only within `PUSH_WINDOW_MS`.
 const LATE_PUSHES: usize = 8;
+/// How much later than ZephCore EmberMesh sends a CLI reply that floods (a deliberate difference,
+/// `docs/differences.md`, "Send queue"). A reply at ZephCore's time does not match.
+const FLOOD_CLI_REPLY_WAIT_MS: u64 = 600;
+/// The flooded CLI replies in the vectors.
+const FLOOD_CLI_REPLIES: usize = 8;
 
 #[derive(Clone, Debug)]
 struct Frame {
@@ -121,6 +126,25 @@ impl Frame {
                 .as_ref()
                 .is_some_and(|p| p.len() > 5 && p[4] >> 2 == 2)
     }
+
+    /// A CLI reply sent as a flood.
+    fn is_flood_cli_reply(&self) -> bool {
+        self.ptype == 2
+            && self.raw[0] & 3 <= 1
+            && self
+                .plain
+                .as_ref()
+                .is_some_and(|p| p.len() > 5 && p[4] >> 2 == 1)
+    }
+
+    /// When EmberMesh sends this frame of ZephCore's.
+    fn due(&self) -> u64 {
+        if self.is_flood_cli_reply() {
+            self.t + FLOOD_CLI_REPLY_WAIT_MS
+        } else {
+            self.t
+        }
+    }
 }
 
 /// A difference found by the comparison.
@@ -172,8 +196,8 @@ impl Case<'_> {
     }
 }
 
-/// `late_pushes` counts the pushes outside `WINDOW_MS`.
-fn compare(c: &Case, late_pushes: &mut usize) -> Vec<Diff> {
+/// `late_pushes` counts the pushes outside `WINDOW_MS`, `flood_replies` ZephCore's flooded CLI replies.
+fn compare(c: &Case, late_pushes: &mut usize, flood_replies: &mut usize) -> Vec<Diff> {
     let id = c.id().to_string();
     let oev = c.v["expect"]["out"].as_array().unwrap();
     let (of, rf) = (c.frames(oev), c.frames(&c.run.out));
@@ -202,17 +226,18 @@ fn compare(c: &Case, late_pushes: &mut usize) -> Vec<Diff> {
     let mut ro: Vec<Option<Frame>> = rb.into_iter().map(Some).collect();
     let mut o_left = Vec::new();
     for f in ob {
+        *flood_replies += usize::from(f.is_flood_cli_reply());
         let hit = |window: u64| {
             ro.iter().position(|x| {
                 x.as_ref()
-                    .is_some_and(|x| x.canon == f.canon && x.t.abs_diff(f.t) <= window)
+                    .is_some_and(|x| x.canon == f.canon && x.t.abs_diff(f.due()) <= window)
             })
         };
         let late = || f.is_push().then(|| hit(PUSH_WINDOW_MS)).flatten();
         match hit(WINDOW_MS).or_else(late) {
             Some(k) => {
                 let r = ro[k].take().expect("a frame not matched yet");
-                *late_pushes += usize::from(r.t.abs_diff(f.t) > WINDOW_MS);
+                *late_pushes += usize::from(r.t.abs_diff(f.due()) > WINDOW_MS);
             }
             None => o_left.push(f),
         }
@@ -231,8 +256,8 @@ fn compare(c: &Case, late_pushes: &mut usize) -> Vec<Diff> {
         let k = r_left
             .iter()
             .enumerate()
-            .filter(|(_, x)| x.ptype == f.ptype && x.t.abs_diff(f.t) <= WINDOW_MS)
-            .min_by_key(|(_, x)| x.t.abs_diff(f.t))
+            .filter(|(_, x)| x.ptype == f.ptype && x.t.abs_diff(f.due()) <= WINDOW_MS)
+            .min_by_key(|(_, x)| x.t.abs_diff(f.due()))
             .map(|(k, _)| k);
         match k {
             Some(k) => pairs.push((Some(f), Some(r_left.remove(k)))),
@@ -572,7 +597,7 @@ fn room_transcripts_against_zephcore() {
             let doc = vectors();
             let mut report = String::new();
             let (mut bad, mut cases) = (0, 0);
-            let mut late_pushes = 0;
+            let (mut late_pushes, mut flood_replies) = (0, 0);
             let mut used = vec![0usize; ALLOW.len()];
             let mut used_unlogged = vec![0usize; UNLOGGED.len()];
             for v in doc["cases"].as_array().unwrap() {
@@ -617,7 +642,7 @@ fn room_transcripts_against_zephcore() {
                         }
                     }
                 }
-                for d in compare(&case, &mut late_pushes) {
+                for d in compare(&case, &mut late_pushes, &mut flood_replies) {
                     // Every allow entry that matches is tried; the first whose check passes accepts the difference.
                     let mut verdict = None;
                     let mut errs = Vec::new();
@@ -682,6 +707,7 @@ fn room_transcripts_against_zephcore() {
             }
             assert_eq!(bad, 0, "{bad} differences outside the allow-lists");
             assert_eq!(late_pushes, LATE_PUSHES, "pushes in another turn");
+            assert_eq!(flood_replies, FLOOD_CLI_REPLIES, "flooded CLI replies");
         })
         .unwrap()
         .join()

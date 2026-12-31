@@ -25,6 +25,7 @@ use super::*;
 use crate::cli::CliCaps;
 use crate::prefs::{BuildDefaults, set_cstr};
 use crate::role::{Driver, IdentitySource, Step, perform};
+use crate::roles::server::scope::FLOOD_REPLY_DELAY_MS;
 use crate::roles::server::{
     ReplyEchoGuard, ReplyRoute, ScopeChoice, choose_reply_route, choose_reply_scope,
     fill_forgotten_marks, hop_limit_exceeded, is_unscoped_flood,
@@ -822,7 +823,7 @@ fn transport_floods_follow_the_region_map() {
 // Login, requests, remote CLI
 // ---------------------------------------------------------------------------------------------
 
-/// A reply has no delay of its own: it leaves within a few polls.
+/// A reply without a delay of its own leaves within a few polls.
 const AT_ONCE_MS: u32 = 20;
 
 fn world_with_client() -> (World, Client) {
@@ -1170,7 +1171,7 @@ fn guest_may_query_status_but_not_the_acl_or_the_cli() {
 }
 
 #[test]
-fn remote_cli_round_trip_after_the_poll_without_a_delay() {
+fn remote_cli_round_trip_after_the_poll() {
     let (mut w, c) = world_with_client();
     let rep = w.nodes[0].pub_key();
     w.run(2);
@@ -1181,7 +1182,12 @@ fn remote_cli_round_trip_after_the_poll_without_a_delay() {
     let r = replies_to(&w, 0, &c, t);
     assert_eq!(r.len(), 1);
     let (at, d) = &r[0];
-    assert!(*at - t <= AT_ONCE_MS, "reply after {} ms", *at - t);
+    // No path is known, so the reply floods.
+    assert!(
+        (FLOOD_REPLY_DELAY_MS..=FLOOD_REPLY_DELAY_MS + AT_ONCE_MS).contains(&(*at - t)),
+        "after {} ms",
+        *at - t
+    );
     assert_eq!(d[4], TXT_TYPE_CLI_DATA << 2);
     assert_eq!(c_str(&d[5..]), b"1.18.2-zephcore (Build: 2026 Nov 24)");
     assert_ne!(
@@ -1219,6 +1225,29 @@ fn remote_cli_round_trip_after_the_poll_without_a_delay() {
     );
 }
 
+/// The wait of a flooded CLI reply is one of its packet in the queue: what is queued after it goes out
+/// before it.
+#[test]
+fn a_waiting_cli_reply_holds_up_no_other_traffic() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    let t = w.t;
+    w.inject(0, &c.txt(&rep, 300, TXT_TYPE_CLI_DATA, "ver"));
+    w.run(100);
+    assert!(w.frames_from(0, t).is_empty());
+    let g = Client::new(51);
+    let t_login = w.t;
+    w.inject(0, &g.login(&rep, 5, b"", ROUTE_TYPE_DIRECT));
+    w.run(1_000);
+    let login = replies_to(&w, 0, &g, t);
+    let reply = replies_to(&w, 0, &c, t);
+    assert_eq!((login.len(), reply.len()), (1, 1));
+    assert!(login[0].0 - t_login <= AT_ONCE_MS);
+    assert!(reply[0].0 - t >= FLOOD_REPLY_DELAY_MS);
+}
+
 /// A path to the client learnt between the ACK and the reply does not change the reply's route: as a
 /// direct packet it would overtake the flood ACK.
 #[test]
@@ -1248,13 +1277,22 @@ fn a_path_learnt_after_the_ack_does_not_move_the_reply_ahead_of_it() {
     let types: Vec<u8> = sent.iter().map(|a| World::type_of(&a.2)).collect();
     assert_eq!(types, [PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_TXT_MSG]);
     assert!(sent.iter().all(|a| parse(&a.2).is_route_flood()));
-    // The next command goes by the path.
+    // The neighbours forward the ACK: it goes at once, and the reply waits for them.
+    assert!(sent[0].0 - t <= AT_ONCE_MS);
+    assert!(
+        (FLOOD_REPLY_DELAY_MS..=FLOOD_REPLY_DELAY_MS + AT_ONCE_MS).contains(&(sent[1].0 - t)),
+        "after {} ms",
+        sent[1].0 - t
+    );
+    // The next command's ACK and reply go by the path, which needs no wait.
     let t = w.t;
     w.inject(0, &c.txt(&rep, 302, TXT_TYPE_PLAIN, "board"));
     w.run(1_000);
     let sent = w.frames_from(0, t);
-    assert_eq!(sent.len(), 2);
+    let types: Vec<u8> = sent.iter().map(|a| World::type_of(&a.2)).collect();
+    assert_eq!(types, [PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_TXT_MSG]);
     assert!(sent.iter().all(|a| parse(&a.2).is_route_direct()));
+    assert!(sent.iter().all(|a| a.0 - t <= 2 * AT_ONCE_MS));
 }
 
 #[test]

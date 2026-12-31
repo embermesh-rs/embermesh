@@ -23,6 +23,7 @@ use crate::extension::{
     Route, RouteType,
 };
 use crate::role::{Halt, REBOOT_DELAY_MS};
+use crate::roles::server::scope::FLOOD_REPLY_DELAY_MS;
 use crate::storage::Storage;
 
 const OFF_FILE: &str = "/x/off";
@@ -453,7 +454,7 @@ impl XNode {
         let rep = *self.d.role().identity();
         self.air();
         self.inject(&c.txt(&rep, ts, meshcore::txt::TXT_TYPE_CLI_COMMAND, line));
-        self.run(CLI_REPLY_DELAY_MS + 100);
+        self.run(FLOOD_REPLY_DELAY_MS + 100);
         self.reply_to(c)
     }
 
