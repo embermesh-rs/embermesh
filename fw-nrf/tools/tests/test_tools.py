@@ -4,6 +4,7 @@ The shell tools run against a stub `probe-rs` (the PROBE_RS seam): no probe is e
 """
 
 import importlib.util
+import json
 import os
 import stat
 import struct
@@ -29,6 +30,7 @@ guard = load("elf_guard", "elf-guard.py")
 w2b = load("words2bin", "words2bin.py")
 chk = load("check_uf2", "check_uf2.py")
 logo = load("logo2rs", "logo2rs.py")
+spec = load("target_spec", "target_spec.py")
 
 
 def run(script, *args, env=None, cwd=None):
@@ -977,6 +979,32 @@ class Shell(unittest.TestCase):
         for f in TOOLS.glob("nrf54-*.sh"):
             for line in f.read_text().splitlines():
                 self.assertNotRegex(line, r"(?<![\w-])python3 (?!-I)", f"{f.name}: {line}")
+
+
+class TargetSpec(unittest.TestCase):
+    """The nRF52840 target without a frame pointer. CI compares it with the compiler's own."""
+
+    def test_only_the_frame_pointer_and_the_description_change(self):
+        text = spec.without_frame_pointer(
+            {"arch": "arm", "frame-pointer": "always", "metadata": {"tier": 2}})
+        self.assertEqual(json.loads(text), {"arch": "arm", "frame-pointer": "may-omit"})
+
+    def test_a_target_that_forces_no_frame_pointer_is_reported(self):
+        for builtin in ({}, {"frame-pointer": "may-omit"}):
+            with self.assertRaises(SystemExit):
+                spec.without_frame_pointer(builtin)
+
+    def test_the_build_uses_the_file(self):
+        try:
+            import tomllib  # Python 3.11
+        except ImportError:
+            self.skipTest("needs Python 3.11 for tomllib")
+        fw = TOOLS.parent
+        config = tomllib.loads((fw / ".cargo" / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(fw / config["build"]["target"], spec.FILE)
+        self.assertEqual(json.loads(spec.FILE.read_text(encoding="utf-8"))["frame-pointer"], "may-omit")
+        # Its flags are under the name of the target, which is that of the file.
+        self.assertIn(spec.FILE.stem, config["target"])
 
 
 if __name__ == "__main__":
