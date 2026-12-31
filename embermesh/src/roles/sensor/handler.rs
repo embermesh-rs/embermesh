@@ -68,7 +68,7 @@ pub const ALERT_CRITICAL_V: f32 = 3.4;
 /// Below this the battery is low (low-priority alert), volts.
 pub const ALERT_LOW_V: f32 = 3.6;
 /// Delay of a reply to a request (`SERVER_RESPONSE_DELAY`). None: the dispatcher's channel
-/// access decides when it goes on air (ZephCore 1.19.2). A CLI reply that floods does wait
+/// access decides when it goes on air (ZephCore 1.19.2). A CLI reply can have to wait
 /// (`reply_delay_ms`).
 pub const SERVER_RESPONSE_DELAY_MS: u32 = 0;
 /// How long after a change the ACL is written (`LAZY_CONTACTS_WRITE_DELAY`).
@@ -978,7 +978,7 @@ impl SensorMesh {
                 ctx,
                 h,
                 out,
-                reply_delay_ms(out.is_none()),
+                reply_delay_ms(job.is_flood, out.is_none()),
                 job.hash_size,
                 &job.scope,
             );

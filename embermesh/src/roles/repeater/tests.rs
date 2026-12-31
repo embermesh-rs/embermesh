@@ -373,10 +373,22 @@ impl Client {
         self.datagram(rep, PAYLOAD_TYPE_REQ, &plain, ROUTE_TYPE_DIRECT)
     }
     fn txt(&self, rep: &Identity, ts: u32, flags: u8, text: &str) -> Vec<u8> {
+        self.txt_via(rep, ts, flags, text, ROUTE_TYPE_DIRECT)
+    }
+    fn txt_via(&self, rep: &Identity, ts: u32, flags: u8, text: &str, route: u8) -> Vec<u8> {
         let mut plain = ts.to_le_bytes().to_vec();
         plain.push(flags << 2);
         plain.extend_from_slice(text.as_bytes());
-        self.datagram(rep, PAYLOAD_TYPE_TXT_MSG, &plain, ROUTE_TYPE_DIRECT)
+        self.datagram(rep, PAYLOAD_TYPE_TXT_MSG, &plain, route)
+    }
+    /// A path return that gives `rep` a one-hop path to this client.
+    fn path(&self, rep: &Identity) -> Vec<u8> {
+        self.datagram(
+            rep,
+            PAYLOAD_TYPE_PATH,
+            &[1, 0x33, 0xFF, 0],
+            ROUTE_TYPE_DIRECT,
+        )
     }
     /// Decrypts a reply (RESPONSE, TXT_MSG or the PATH return around one) from `rep`.
     fn open(&self, rep: &Identity, frame: &[u8]) -> Option<Vec<u8>> {
@@ -1219,6 +1231,71 @@ fn remote_cli_round_trip_after_the_poll() {
     );
 }
 
+/// A CLI reply waits when the command came in by flood or when the reply floods: the neighbours are
+/// then forwarding a packet. Only a direct reply to a direct command goes at once.
+#[test]
+fn a_cli_reply_waits_when_the_command_or_the_reply_floods() {
+    for (route, path_known) in [
+        (ROUTE_TYPE_FLOOD, true),
+        (ROUTE_TYPE_FLOOD, false),
+        (ROUTE_TYPE_DIRECT, false),
+        (ROUTE_TYPE_DIRECT, true),
+    ] {
+        let (mut w, c) = world_with_client();
+        let rep = w.nodes[0].pub_key();
+        w.run(2);
+        admin_login(&mut w, 0, &c, 100);
+        if path_known {
+            w.inject(0, &c.path(&rep));
+            w.run(100);
+        }
+        let t = w.t;
+        w.inject(0, &c.txt_via(&rep, 300, TXT_TYPE_CLI_DATA, "board", route));
+        w.run(1_000);
+        let sent = w.frames_from(0, t);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(parse(&sent[0].2).is_route_direct(), path_known);
+        let wait = if route == ROUTE_TYPE_DIRECT && path_known {
+            0
+        } else {
+            FLOOD_REPLY_DELAY_MS
+        };
+        let after = sent[0].0 - t;
+        assert!(
+            (wait..=wait + AT_ONCE_MS).contains(&after),
+            "route {route}, path known {path_known}: after {after} ms"
+        );
+    }
+}
+
+/// The usual case of an app that floods its command to a repeater that knows the way back: both the
+/// ACK and the reply go direct, the ACK at once and the reply after the wait.
+#[test]
+fn a_flooded_command_gets_its_direct_ack_at_once_and_its_direct_reply_later() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    w.inject(0, &c.path(&rep));
+    w.run(100);
+    let t = w.t;
+    w.inject(
+        0,
+        &c.txt_via(&rep, 301, TXT_TYPE_PLAIN, "board", ROUTE_TYPE_FLOOD),
+    );
+    w.run(1_000);
+    let sent = w.frames_from(0, t);
+    let types: Vec<u8> = sent.iter().map(|a| World::type_of(&a.2)).collect();
+    assert_eq!(types, [PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_TXT_MSG]);
+    assert!(sent.iter().all(|a| parse(&a.2).is_route_direct()));
+    assert!(sent[0].0 - t <= AT_ONCE_MS);
+    assert!(
+        (FLOOD_REPLY_DELAY_MS..=FLOOD_REPLY_DELAY_MS + AT_ONCE_MS).contains(&(sent[1].0 - t)),
+        "after {} ms",
+        sent[1].0 - t
+    );
+}
+
 /// The wait of a flooded CLI reply is one of its packet in the queue: what is queued after it goes out
 /// before it.
 #[test]
@@ -1520,53 +1597,66 @@ fn reboot_request_goes_to_the_driver_with_the_delay() {
     assert!(matches!(step.halt, Some(crate::role::Halt::Reboot(_))));
 }
 
-/// A flooded reply to a remote command must start at least this long before the halt or the radio
+/// How a command arrives, and whether a path to the client is known, when the reply has to wait: a
+/// flooded command with a direct reply, both flooded, and a direct command with a flooded reply.
+const WAITING_REPLIES: [(u8, bool); 3] = [
+    (ROUTE_TYPE_FLOOD, true),
+    (ROUTE_TYPE_FLOOD, false),
+    (ROUTE_TYPE_DIRECT, false),
+];
+
+/// A reply to a remote command must start at least this long before the halt or the radio
 /// change that the command asked for. The tests see when a transmission starts, not its airtime: on
 /// a very slow preset the reply can take longer than this.
 const REPLY_START_MARGIN_MS: u32 = 1_000;
 
-/// A flooded reply waits [`FLOOD_REPLY_DELAY_MS`], and still starts well before the reboot it
-/// announces.
+/// A reply that waits [`FLOOD_REPLY_DELAY_MS`] still starts well before the reboot it announces.
 #[test]
-fn a_flooded_reply_to_a_remote_reboot_starts_well_before_the_halt() {
-    let (mut w, c) = world_with_client();
-    let rep = w.nodes[0].pub_key();
-    w.run(2);
-    admin_login(&mut w, 0, &c, 100);
-    let t = w.t;
-    w.inject(0, &c.txt(&rep, 300, TXT_TYPE_CLI_DATA, "reboot"));
-
-    // From here the driver runs the node, as on a board: it decides when to halt.
-    let Node { role, mut rig, .. } = *w.nodes.remove(0);
-    let mut d = Driver::new(role);
-    let mut sent: Vec<(u32, Vec<u8>)> = Vec::new();
-    let halted_at = (t + 1..t + 10_000).find(|&now| {
-        rig.clock.set(now);
-        let step = {
-            let mut sys = rig.sys();
-            d.step(MeshEvent::TIMER, &mut sys)
-        };
-        // A frame that starts in the very step that halts would be cut off, so it does not count.
-        if step.halt.is_none() {
-            while let Some(f) = d.role_mut().mesh_mut().radio().tx_log.pop_front() {
-                sent.push((now, f.to_vec()));
-            }
+fn a_waiting_reply_to_a_remote_reboot_starts_well_before_the_halt() {
+    for (route, path_known) in WAITING_REPLIES {
+        let (mut w, c) = world_with_client();
+        let rep = w.nodes[0].pub_key();
+        w.run(2);
+        admin_login(&mut w, 0, &c, 100);
+        if path_known {
+            w.inject(0, &c.path(&rep));
+            w.run(100);
         }
-        step.halt.is_some()
-    });
-    let halted_at = halted_at.expect("the node halts");
-    assert!(halted_at - t >= crate::role::REBOOT_DELAY_MS);
+        let t = w.t;
+        w.inject(0, &c.txt_via(&rep, 300, TXT_TYPE_CLI_DATA, "reboot", route));
 
-    assert_eq!(sent.len(), 1, "only the reply");
-    let (at, frame) = &sent[0];
-    assert!(parse(frame).is_route_flood());
-    let plain = c.open(&rep, frame).expect("a reply to the client");
-    assert_eq!(c_str(&plain[5..]), b"OK - rebooting");
-    assert!(at - t >= FLOOD_REPLY_DELAY_MS, "after {} ms", at - t);
-    assert!(
-        halted_at >= at + REPLY_START_MARGIN_MS,
-        "started at {at}, halted at {halted_at}"
-    );
+        // From here the driver runs the node, as on a board: it decides when to halt.
+        let Node { role, mut rig, .. } = *w.nodes.remove(0);
+        let mut d = Driver::new(role);
+        let mut sent: Vec<(u32, Vec<u8>)> = Vec::new();
+        let halted_at = (t + 1..t + 10_000).find(|&now| {
+            rig.clock.set(now);
+            let step = {
+                let mut sys = rig.sys();
+                d.step(MeshEvent::TIMER, &mut sys)
+            };
+            // A frame that starts in the very step that halts would be cut off, so it does not count.
+            if step.halt.is_none() {
+                while let Some(f) = d.role_mut().mesh_mut().radio().tx_log.pop_front() {
+                    sent.push((now, f.to_vec()));
+                }
+            }
+            step.halt.is_some()
+        });
+        let halted_at = halted_at.expect("the node halts");
+        assert!(halted_at - t >= crate::role::REBOOT_DELAY_MS);
+
+        assert_eq!(sent.len(), 1, "only the reply");
+        let (at, frame) = &sent[0];
+        assert_eq!(parse(frame).is_route_direct(), path_known);
+        let plain = c.open(&rep, frame).expect("a reply to the client");
+        assert_eq!(c_str(&plain[5..]), b"OK - rebooting");
+        assert!(at - t >= FLOOD_REPLY_DELAY_MS, "after {} ms", at - t);
+        assert!(
+            halted_at >= at + REPLY_START_MARGIN_MS,
+            "started at {at}, halted at {halted_at}"
+        );
+    }
 }
 
 #[test]
@@ -1685,38 +1775,44 @@ fn tempradio_applies_after_two_seconds_and_reverts() {
     assert_eq!(w.nodes[0].rig.radio.modem_cfg.unwrap().sf, 7);
 }
 
-/// The client listens on the old settings, so a flooded reply, which waits
-/// [`FLOOD_REPLY_DELAY_MS`], must start well before the radio changes.
+/// The client listens on the old settings, so a reply that waits [`FLOOD_REPLY_DELAY_MS`] must start
+/// well before the radio changes.
 #[test]
-fn a_flooded_reply_to_a_remote_tempradio_starts_well_before_the_radio_changes() {
-    let (mut w, c) = world_with_client();
-    let rep = w.nodes[0].pub_key();
-    w.run(2);
-    admin_login(&mut w, 0, &c, 100);
-    let before = w.nodes[0].rig.radio.modem_sets;
-    let t = w.t;
-    let line = "tempradio 869.525,250,11,5,1";
-    w.inject(0, &c.txt(&rep, 300, TXT_TYPE_CLI_DATA, line));
-    let mut changed_at = None;
-    while changed_at.is_none() && w.t - t < 10_000 {
-        w.run(1);
-        if w.nodes[0].rig.radio.modem_sets != before {
-            changed_at = Some(w.t);
+fn a_waiting_reply_to_a_remote_tempradio_starts_well_before_the_radio_changes() {
+    for (route, path_known) in WAITING_REPLIES {
+        let (mut w, c) = world_with_client();
+        let rep = w.nodes[0].pub_key();
+        w.run(2);
+        admin_login(&mut w, 0, &c, 100);
+        if path_known {
+            w.inject(0, &c.path(&rep));
+            w.run(100);
         }
-    }
-    let changed_at = changed_at.expect("the radio settings change");
-    assert_eq!(w.nodes[0].rig.radio.modem_cfg.unwrap().sf, 11);
+        let before = w.nodes[0].rig.radio.modem_sets;
+        let t = w.t;
+        let line = "tempradio 869.525,250,11,5,1";
+        w.inject(0, &c.txt_via(&rep, 300, TXT_TYPE_CLI_DATA, line, route));
+        let mut changed_at = None;
+        while changed_at.is_none() && w.t - t < 10_000 {
+            w.run(1);
+            if w.nodes[0].rig.radio.modem_sets != before {
+                changed_at = Some(w.t);
+            }
+        }
+        let changed_at = changed_at.expect("the radio settings change");
+        assert_eq!(w.nodes[0].rig.radio.modem_cfg.unwrap().sf, 11);
 
-    let frames = w.frames_from(0, t);
-    assert_eq!(frames.len(), 1, "only the reply");
-    assert!(parse(&frames[0].2).is_route_flood());
-    let (at, plain) = &replies_to(&w, 0, &c, t)[0];
-    assert!(c_str(&plain[5..]).starts_with(b"OK"));
-    assert!(at - t >= FLOOD_REPLY_DELAY_MS, "after {} ms", at - t);
-    assert!(
-        changed_at >= at + REPLY_START_MARGIN_MS,
-        "started at {at}, changed at {changed_at}"
-    );
+        let frames = w.frames_from(0, t);
+        assert_eq!(frames.len(), 1, "only the reply");
+        assert_eq!(parse(&frames[0].2).is_route_direct(), path_known);
+        let (at, plain) = &replies_to(&w, 0, &c, t)[0];
+        assert!(c_str(&plain[5..]).starts_with(b"OK"));
+        assert!(at - t >= FLOOD_REPLY_DELAY_MS, "after {} ms", at - t);
+        assert!(
+            changed_at >= at + REPLY_START_MARGIN_MS,
+            "started at {at}, changed at {changed_at}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

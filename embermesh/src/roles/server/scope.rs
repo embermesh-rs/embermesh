@@ -108,18 +108,24 @@ pub(crate) struct ReplyScope {
     pub(crate) unscoped_flood: bool,
 }
 
-/// How long a reply that floods waits in the send queue (MeshCore's `CLI_REPLY_DELAY_MILLIS`).
+/// How long a CLI reply waits in the send queue while the neighbours forward a flooded packet
+/// (MeshCore's `CLI_REPLY_DELAY_MILLIS`).
 pub(crate) const FLOOD_REPLY_DELAY_MS: u32 = 600;
 
-/// The queue delay of a CLI reply. ZephCore 1.19.2 has none. A reply that floods follows a packet
-/// that the neighbours forward: its own flooded ACK, or the flooded command. Sent right away, it
-/// collides with those forwards at the client, which cannot be heard from here. A direct reply has no
-/// delay.
+/// The queue delay of a CLI reply; ZephCore 1.19.2 has none. When the command came in by flood, the
+/// neighbours are still forwarding it. When the reply floods, so did its ACK, if the command got one,
+/// and they are forwarding that. A reply sent right away, by whichever route, can collide with those
+/// forwards at a receiver that this node cannot hear. A direct reply to a direct command has no delay.
 ///
+/// The wait runs from the moment the reply is queued, not from the end of the ACK's transmission.
 /// Only the reply waits: the queue passes over a packet that is not due, so an ACK (queued before
 /// it, with no delay) and all other traffic go out in the meantime.
-pub(crate) const fn reply_delay_ms(floods: bool) -> u32 {
-    if floods { FLOOD_REPLY_DELAY_MS } else { 0 }
+pub(crate) const fn reply_delay_ms(command_flooded: bool, reply_floods: bool) -> u32 {
+    if command_flooded || reply_floods {
+        FLOOD_REPLY_DELAY_MS
+    } else {
+        0
+    }
 }
 
 /// `sendFloodScoped`: a flood with the transport code of `scope`, or a plain flood when the

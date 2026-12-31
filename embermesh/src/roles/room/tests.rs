@@ -418,6 +418,15 @@ impl Client {
         plain.extend_from_slice(text.as_bytes());
         plain
     }
+    /// A path return that gives `rep` a one-hop path to this client.
+    fn path(&self, rep: &Identity) -> Vec<u8> {
+        self.datagram(
+            rep,
+            PAYLOAD_TYPE_PATH,
+            &[1, 0x33, 0xFF, 0],
+            ROUTE_TYPE_DIRECT,
+        )
+    }
     /// Decrypts a reply (RESPONSE, TXT_MSG or the PATH return around one) from `rep`.
     fn open(&self, rep: &Identity, frame: &[u8]) -> Option<Vec<u8>> {
         let p = parse(frame);
@@ -1594,24 +1603,38 @@ fn an_admin_runs_a_cli_command_and_the_reply_is_text_without_an_ack() {
     assert_eq!(r.handler().num_posted(), 0, "a CLI text is not a post");
 }
 
-/// A CLI reply that goes by a known path has no wait.
+/// A CLI reply waits when the command came in by flood or when the reply floods: the neighbours are
+/// then forwarding a packet. Only a direct reply to a direct command goes at once.
 #[test]
-fn a_direct_cli_reply_is_sent_at_once() {
-    let (mut r, c) = room_with_admin();
-    let rep = r.rep();
-    let path = c.datagram(
-        &rep,
-        PAYLOAD_TYPE_PATH,
-        &[1, 0x33, 0xFF, 0],
-        ROUTE_TYPE_DIRECT,
-    );
-    r.send(&path, 100);
-    let t = r.t;
-    r.send(&c.txt(&rep, 101, TXT_TYPE_CLI_DATA, "get role"), 900);
-    let sent: Vec<_> = r.air.iter().filter(|f| f.0 >= t).collect();
-    assert_eq!(sent.len(), 1);
-    assert!(parse(&sent[0].1).is_route_direct());
-    assert!(sent[0].0 - t <= 20, "sent at once");
+fn a_cli_reply_waits_when_the_command_or_the_reply_floods() {
+    for (route, path_known) in [
+        (ROUTE_TYPE_FLOOD, true),
+        (ROUTE_TYPE_FLOOD, false),
+        (ROUTE_TYPE_DIRECT, false),
+        (ROUTE_TYPE_DIRECT, true),
+    ] {
+        let (mut r, c) = room_with_admin();
+        let rep = r.rep();
+        if path_known {
+            r.send(&c.path(&rep), 100);
+        }
+        let t = r.t;
+        let plain = c.txt_plain(101, TXT_TYPE_CLI_DATA, "get role");
+        r.send(&c.datagram(&rep, PAYLOAD_TYPE_TXT_MSG, &plain, route), 900);
+        let sent: Vec<_> = r.air.iter().filter(|f| f.0 >= t).collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(parse(&sent[0].1).is_route_direct(), path_known);
+        let wait = if route == ROUTE_TYPE_DIRECT && path_known {
+            0
+        } else {
+            FLOOD_REPLY_DELAY_MS
+        };
+        let after = sent[0].0 - t;
+        assert!(
+            (wait..=wait + 20).contains(&after),
+            "route {route}, path known {path_known}: after {after} ms"
+        );
+    }
 }
 
 #[test]
