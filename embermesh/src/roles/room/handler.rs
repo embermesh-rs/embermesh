@@ -25,7 +25,7 @@ use meshcore::crypto::sha256_into;
 use meshcore::dispatcher::ERR_EVENT_DIAG1;
 use meshcore::envelope::Envelope;
 use meshcore::identity::{Identity, LocalIdentity};
-use meshcore::mesh::{MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
+use meshcore::mesh::{MAX_SEARCH_RESULTS, MeshCtx, MeshHandler, max_reply_len};
 use meshcore::packet::Packet;
 use meshcore::pool::PacketHandle;
 use meshcore::region::{MAX_REGION_ENTRIES, REGION_DENY_FLOOD, RegionEntry, RegionMap};
@@ -96,6 +96,8 @@ pub(crate) struct Job {
     pub(crate) hash_size: u8,
     pub(crate) path: [u8; MAX_PATH_SIZE],
     pub(crate) path_len: u8,
+    /// Most bytes the reply to a REQ may have ([`max_reply_len`] of the request).
+    pub(crate) reply_max: usize,
     pub(crate) scope: ReplyScope,
     /// REQ: the payload after the timestamp. CLI: the command text.
     pub(crate) data: Vec<u8, MAX_PACKET_PAYLOAD>,
@@ -1042,7 +1044,8 @@ impl<A: UplinkHook> RoomMesh<A> {
             REQ_TYPE_GET_TELEMETRY_DATA => {
                 // The first reserved byte is the inverse mask to apply to the permissions.
                 let mut mask = !payload.get(1).copied().unwrap_or(0);
-                let mut lpp = TelemetryLpp::with_max(MAX_PACKET_PAYLOAD - 4);
+                // Whole records that fit the reply after its timestamp.
+                let mut lpp = TelemetryLpp::with_max(job.reply_max.saturating_sub(4));
                 let _ = lpp.add_voltage(TELEM_CHANNEL_SELF, f32::from(st.battery_mv) / 1000.0);
                 if perms & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST {
                     mask = 0; // just the base telemetry
@@ -1064,7 +1067,7 @@ impl<A: UplinkHook> RoomMesh<A> {
                 }
                 let mut ofs = 4;
                 for c in self.acl.iter() {
-                    if ofs + 7 > MAX_PACKET_PAYLOAD - 4 {
+                    if ofs + 7 > job.reply_max {
                         break;
                     }
                     if c.permissions == 0 {
@@ -1077,13 +1080,9 @@ impl<A: UplinkHook> RoomMesh<A> {
                 }
                 ofs
             }
-            REQ_TYPE_GET_OWNER_INFO => owner_info_reply(
-                self.fw_version(),
-                &self.prefs,
-                job.is_flood,
-                job.path_len,
-                reply,
-            ),
+            REQ_TYPE_GET_OWNER_INFO => {
+                owner_info_reply(self.fw_version(), &self.prefs, job.reply_max, reply)
+            }
             _ => 0,
         }
     }
@@ -1353,6 +1352,7 @@ impl<A: UplinkHook> RoomMesh<A> {
             hash_size: p.path_hash_size(),
             path: [0; MAX_PATH_SIZE],
             path_len: p.path_len,
+            reply_max: max_reply_len(p),
             scope: self.reply_scope(p),
             data: Vec::new(),
         };

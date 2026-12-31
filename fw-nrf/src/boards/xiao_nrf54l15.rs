@@ -75,8 +75,6 @@ pub static SPEC: BoardSpec = BoardSpec {
     // Ignored on the nRF54L: embassy-nrf always enables the DC-DC and the chip falls back to the
     // LDO if it finds no inductor.
     nrf_dcdc_reg1: true,
-    // `&lfclk { k32src = "xtal"; k32src-accuracy-ppm = <20>; }`: the XIAO's own 32.768 kHz crystal.
-    lfxo_ppm: 20,
     // Upstream `xiao_nrf54l15` DTS: `&lfxo` and `&hfxo` `load-capacitors = "internal"`,
     // `load-capacitance-femtofarad = <16000>`; ZephCore overrides neither (checked on hardware).
     xtal: Some(XtalCaps {

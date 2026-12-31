@@ -10,6 +10,7 @@
 //! touch the CLI.
 
 use std::cell::Cell;
+use std::format;
 use std::string::{String as Str, ToString};
 use std::vec::Vec;
 
@@ -1961,13 +1962,21 @@ fn set_radio_commands() {
     );
     eq(&mut m, "set int.thresh 12", "OK");
     assert_eq!(m.prefs.interference_threshold, 12);
-    eq(&mut m, "set int.thresh 300", "OK"); // (uint8_t)300, as ZephCore
-    assert_eq!(m.prefs.interference_threshold, 44);
-    eq(
-        &mut m,
+    for bad in [
+        "set int.thresh 256",
+        "set int.thresh 300",
+        "set int.thresh -1",
         "set int.thresh x",
-        "Error: expected a number or default",
-    );
+        "set int.thresh 12x",
+        "set int.thresh ",
+    ] {
+        let (r, fx) = run(&mut m, bad, 0);
+        assert_eq!(r.as_str(), "Error: range 0-255, or default", "{bad}");
+        assert!(!saved(&fx) && m.prefs.interference_threshold == 12, "{bad}");
+    }
+    eq(&mut m, "set int.thresh 255", "OK");
+    eq(&mut m, "set int.thresh 0", "OK");
+    eq(&mut m, "set int.thresh default", "OK");
     eq(&mut m, "set rxduty on", "OK - rxduty=1 (reboot to apply)");
     eq(
         &mut m,
@@ -2254,7 +2263,48 @@ fn name_keys_and_owner() {
     eq(&mut m, "get lat", "> 47.123457");
     eq(&mut m, "set lon -122.5", "OK");
     eq(&mut m, "get lon", "> -122.500000");
-    eq(&mut m, "set lat bogus", "OK"); // atof("bogus") is 0, as ZephCore
+}
+
+#[test]
+fn set_lat_and_lon_refuse_what_is_not_a_position() {
+    let mut m = Mock::repeater();
+    eq(&mut m, "set lat  47.5 ", "OK");
+    eq(&mut m, "set lon -122.25", "OK");
+    for (name, limit, bad) in [
+        ("lat", "90", "bogus"),
+        ("lat", "90", ""),
+        ("lat", "90", "47.5N"),
+        ("lat", "90", "47,5"),
+        ("lat", "90", "90.000001"),
+        ("lat", "90", "-91"),
+        ("lat", "90", "nan"),
+        ("lat", "90", "inf"),
+        ("lat", "90", "defaults"),
+        ("lon", "180", "east"),
+        ("lon", "180", "180.000001"),
+        ("lon", "180", "-181"),
+        ("lon", "180", "1e308"),
+    ] {
+        let (r, fx) = run(&mut m, &format!("set {name} {bad}"), 0);
+        assert_eq!(
+            r.as_str(),
+            format!("Error: range -{limit} to {limit}, or default"),
+            "{name} {bad:?}"
+        );
+        assert!(!saved(&fx), "{name} {bad:?}");
+    }
+    assert_eq!((m.prefs.node_lat, m.prefs.node_lon), (47.5, -122.25));
+    for edge in [
+        "set lat 90",
+        "set lat -90",
+        "set lon 180",
+        "set lon -180",
+        "set lat 4.75e1",
+    ] {
+        eq(&mut m, edge, "OK");
+    }
+    m.prefs.node_lat = 1.0;
+    eq(&mut m, "set lat  default ", "OK");
     eq(&mut m, "get lat", "> 0.000000");
 }
 
@@ -2992,6 +3042,55 @@ fn screen_wake_is_local_and_needs_the_capability() {
 }
 
 #[test]
+fn companion_wifi_refuses_a_name_or_password_that_cannot_work() {
+    let mut m = Mock::companion();
+    m.caps.companion_wifi = true;
+    let ssid = "s".repeat(32);
+    let psk = "p".repeat(63);
+    let (_, fx) = run(&mut m, &format!("set wifi.ssid {ssid}"), 0);
+    assert!(saved(&fx));
+    let (_, fx) = run(&mut m, &format!("set wifi.pwd {psk}"), 0);
+    assert!(saved(&fx));
+    let kept = (m.prefs.wifi_ssid, m.prefs.wifi_pwd);
+    for (line, want) in [
+        (
+            format!("set wifi.ssid {ssid}s"),
+            "Error: SSID must be 1-32 characters",
+        ),
+        (
+            "set wifi.pwd 1234567".into(),
+            "Error: password must be 8-63 characters",
+        ),
+        (
+            format!("set wifi.pwd {psk}p"),
+            "Error: password must be 8-63 characters",
+        ),
+    ] {
+        let (r, fx) = run(&mut m, &line, 0);
+        assert_eq!(r.as_str(), want, "{line}");
+        assert!(!saved(&fx), "{line}");
+    }
+    assert_eq!((m.prefs.wifi_ssid, m.prefs.wifi_pwd), kept);
+    eq(
+        &mut m,
+        "set wifi.pwd 12345678",
+        "> wifi.pwd updated (reboot to apply)",
+    );
+    // An empty value still clears the field (an empty password: an open network).
+    eq(
+        &mut m,
+        "set wifi.pwd ",
+        "> wifi.pwd updated (reboot to apply)",
+    );
+    eq(
+        &mut m,
+        "set wifi.ssid ",
+        "> wifi.ssid is now  (set wifi.pwd too, then reboot)",
+    );
+    assert_eq!((m.prefs.wifi_ssid[0], m.prefs.wifi_pwd[0]), (0, 0));
+}
+
+#[test]
 fn companion_local() {
     let mut m = Mock::companion();
     m.caps.companion_wifi = true;
@@ -3127,15 +3226,15 @@ fn companion_local() {
     eq(&mut m, "get wifi.ssid", "> Home Net");
     eq(
         &mut m,
-        "set wifi.pwd s3cret",
+        "set wifi.pwd s3cretpw",
         "> wifi.pwd updated (reboot to apply)",
     );
-    eq(&mut m, "get wifi.pwd", "> s3cret");
+    eq(&mut m, "get wifi.pwd", "> s3cretpw");
     // A remote contact never reads it (upstream lets one): not among its commands.
     let (r, _) = run(&mut m, "get wifi.pwd", 1_715_770_400);
-    assert!(!r.contains("s3cret"), "{r}");
+    assert!(!r.contains("s3cretpw"), "{r}");
     let (r, _) = run(&mut m, "01|get wifi.pwd", 1_715_770_400);
-    assert!(!r.contains("s3cret"), "{r}");
+    assert!(!r.contains("s3cretpw"), "{r}");
     eq(&mut m, "get wifi.enabled", "> 1");
     eq(
         &mut m,

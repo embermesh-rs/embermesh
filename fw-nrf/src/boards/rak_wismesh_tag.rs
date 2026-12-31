@@ -116,7 +116,6 @@ pub static SPEC: BoardSpec = BoardSpec {
     display: None,
     // `&reg1 { regulator-initial-mode = <NRF5X_REG_MODE_DCDC>; }`.
     nrf_dcdc_reg1: true,
-    lfxo_ppm: 50,
     xtal: None,
     // reset-gpios = <&gpio1 6 GPIO_ACTIVE_LOW>.
     lora_nreset: (1, 6),

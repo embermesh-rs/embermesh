@@ -724,7 +724,7 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
             return;
         }
         h.next_read_ms = Some(now_ms.wrapping_add(SENSOR_READ_INTERVAL_SECS * 1000));
-        build_telemetry(&mut *sys.board, 0xFF, &mut h.telemetry);
+        build_telemetry(&mut *sys.board, 0xFF, usize::MAX, &mut h.telemetry);
         self.mesh.with_ctx(&mut self.zc, &mut sys.env, |zc, ctx| {
             zc.inner_mut().push_subscriptions(ctx, curr);
         });
@@ -744,7 +744,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
                     let mut entropy = [0u8; 2];
                     sys.env.rng.fill_bytes(&mut entropy);
                     if let Some(mask) = self.zc.inner().telemetry_mask(&job) {
-                        build_telemetry(&mut *sys.board, mask, &mut self.zc.inner_mut().telemetry);
+                        let max = job.reply_max.saturating_sub(4); // after the timestamp
+                        let lpp = &mut self.zc.inner_mut().telemetry;
+                        build_telemetry(&mut *sys.board, mask, max, lpp);
                     }
                     let mut reply = Zeroizing::new([0u8; meshcore::consts::MAX_PACKET_PAYLOAD]);
                     let n = self

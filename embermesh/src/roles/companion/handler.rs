@@ -233,10 +233,11 @@ impl OfflineQueue {
     }
 
     /// `addToOfflineQueue`. When full, the oldest channel message goes, else the oldest
-    /// message. With `keep_head` (the app was handed the head and has not confirmed it) the head
-    /// is never the one evicted, so the next confirm drops the message actually delivered.
-    pub(crate) fn push(&mut self, data: &[u8], keep_head: bool) {
-        self.push_quiet(data, keep_head);
+    /// message. `sync_pending` says the app was handed the head and has not confirmed it: it is
+    /// cleared when the head is the one dropped, so the next request does not confirm a message
+    /// the app never got.
+    pub(crate) fn push(&mut self, data: &[u8], sync_pending: &mut bool) {
+        self.push_quiet(data, sync_pending);
         self.total = self.total.wrapping_add(1);
         self.last_counted = if is_channel_message(data) {
             KIND_CHANNEL
@@ -248,12 +249,14 @@ impl OfflineQueue {
     /// [`push`](Self::push) without counting the message in [`total`](Self::total): the UI does
     /// not treat it as new mail (no screen wake, no melody). The v-contact's messages go this way,
     /// as ZephCore notifies its UI only for mesh messages.
-    pub(crate) fn push_quiet(&mut self, data: &[u8], keep_head: bool) {
+    pub(crate) fn push_quiet(&mut self, data: &[u8], sync_pending: &mut bool) {
         if self.count >= OFFLINE_QUEUE_SIZE {
-            let first = usize::from(keep_head);
-            let victim = (first..self.count)
+            let victim = (0..self.count)
                 .find(|&i| is_channel_message(self.q[self.slot(i)].bytes()))
-                .unwrap_or(first);
+                .unwrap_or(0);
+            if victim == 0 {
+                *sync_pending = false;
+            }
             self.remove_at(victim);
         }
         let n = data.len().min(QUEUED_FRAME_MAX);
@@ -1148,7 +1151,7 @@ impl CompanionHandler {
         };
         let mut frame = [0u8; MAX_FRAME_SIZE];
         if let Some(n) = msg.encode(&mut frame) {
-            self.offline.push(&frame[..n], self.sync_pending);
+            self.offline.push(&frame[..n], &mut self.sync_pending);
         }
         #[cfg(any(test, feature = "ui-tap"))]
         self.ui_tap.push_msg(
@@ -1237,7 +1240,7 @@ impl CompanionHandler {
         };
         let mut frame = [0u8; MAX_FRAME_SIZE];
         if let Some(n) = msg.encode(&mut frame) {
-            self.offline.push_quiet(&frame[..n], self.sync_pending);
+            self.offline.push_quiet(&frame[..n], &mut self.sync_pending);
         }
         // The text can be a CLI reply holding a key or a password: only the queue keeps it.
         frame.zeroize();
@@ -1296,15 +1299,15 @@ impl CompanionHandler {
         n
     }
 
-    /// Pushes `code, 0, data` truncated to `cap` bytes in all (`rsp[128]` / `MAX_FRAME_SIZE`).
-    fn push_prefixed(&mut self, code: u8, head: &[u8], data: &[u8], cap: usize) {
+    /// Pushes `code, 0, head, data`, `data` cut to what a companion frame holds.
+    fn push_prefixed(&mut self, code: u8, head: &[u8], data: &[u8]) {
         let mut rsp = [0u8; MAX_FRAME_SIZE];
         rsp[0] = code;
         rsp[1] = 0;
         let mut i = 2;
         rsp[i..i + head.len()].copy_from_slice(head);
         i += head.len();
-        let n = data.len().min(cap.min(MAX_FRAME_SIZE) - i);
+        let n = data.len().min(MAX_FRAME_SIZE - i);
         rsp[i..i + n].copy_from_slice(&data[..n]);
         i += n;
         self.push(&rsp[..i]);
@@ -1905,7 +1908,7 @@ impl ChatHandler for CompanionHandler {
         };
         let mut frame = [0u8; MAX_FRAME_SIZE];
         if let Some(n) = msg.encode(&mut frame) {
-            self.offline.push(&frame[..n], self.sync_pending);
+            self.offline.push(&frame[..n], &mut self.sync_pending);
         }
         let now = ctx.mesh().millis();
         self.push_msg_waiting(now);
@@ -1955,7 +1958,7 @@ impl ChatHandler for CompanionHandler {
         };
         let mut frame = [0u8; MAX_FRAME_SIZE];
         if let Some(n) = msg.encode(&mut frame) {
-            self.offline.push(&frame[..n], self.sync_pending);
+            self.offline.push(&frame[..n], &mut self.sync_pending);
         }
         let now = ctx.mesh().millis();
         self.push_msg_waiting(now);
@@ -2052,29 +2055,24 @@ impl ChatHandler for CompanionHandler {
 
         if self.pending.status != 0 && len > 4 && self.pending.status == key_prefix {
             self.pending.status = 0;
-            self.push_prefixed(PUSH_CODE_STATUS_RESPONSE, prefix6, &data[4..], 128);
+            self.push_prefixed(PUSH_CODE_STATUS_RESPONSE, prefix6, &data[4..]);
             return;
         }
 
         if len > 4 && tag == self.pending.telemetry {
             self.pending.telemetry = 0;
-            self.push_prefixed(PUSH_CODE_TELEMETRY_RESPONSE, prefix6, &data[4..], 128);
+            self.push_prefixed(PUSH_CODE_TELEMETRY_RESPONSE, prefix6, &data[4..]);
             return;
         }
 
         if len > 4 && tag == self.pending.req {
             self.pending.req = 0;
-            self.push_prefixed(
-                PUSH_CODE_BINARY_RESPONSE,
-                &tag.to_le_bytes(),
-                &data[4..],
-                MAX_FRAME_SIZE,
-            );
+            self.push_prefixed(PUSH_CODE_BINARY_RESPONSE, &tag.to_le_bytes(), &data[4..]);
             return;
         }
 
         // An unmatched response (e.g. pushed telemetry): tag and payload as they are.
-        self.push_prefixed(PUSH_CODE_BINARY_RESPONSE, &[], data, MAX_FRAME_SIZE);
+        self.push_prefixed(PUSH_CODE_BINARY_RESPONSE, &[], data);
     }
 
     fn send_flood_scoped_contact(

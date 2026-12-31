@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use em_radio::ModemConfig;
-use em_radio::cad::{CadState, PendingOutcome, format_cad_status};
+use em_radio::cad::{CAD_STATS_DECAY_PROBES, CadState, PendingOutcome, format_cad_status};
 use em_radio::lbt::{LbtCounters, format_lbt_counters};
 use em_radio::timing::{dc_window, lbt_cad_symbols_for, lbt_slot_ms};
 
@@ -230,6 +230,26 @@ fn zc_has_1_18_3_cad_fields() -> bool {
     })
 }
 
+/// Whether the ZephCore tree halves the CAD statistics every `CAD_STATS_DECAY_PROBES` probes
+/// (1.19.2), as the Rust controller does. An older tree does it by time, in `LoRaRadio`, which
+/// the harness does not run.
+fn zc_decays_by_probes() -> bool {
+    std::fs::read_to_string(zc().join("adapters/radio/radio_tuning.h"))
+        .expect("ZephCore tree")
+        .contains("CAD_STATS_DECAY_PROBES")
+}
+
+/// One `probe` line. Against an older tree a `reset` goes first whenever the next probe would
+/// halve the counters on the Rust side only (docs/differences.md).
+fn push_probe(sc: &mut String, probes: &mut u16, by_probes: bool, level: i64, busy: u64) {
+    if !by_probes && *probes >= CAD_STATS_DECAY_PROBES {
+        sc.push_str("reset\n");
+        *probes = 0;
+    }
+    *probes = probes.saturating_add(1);
+    let _ = writeln!(sc, "probe {level} {busy}");
+}
+
 fn check(script: &str, exe: &Path) {
     let out = run(exe, script);
     let mut s = CadState::new();
@@ -304,9 +324,11 @@ fn cad_status_directed_states_match_cpp() {
 #[test]
 fn cad_status_random_scripts_match_cpp() {
     let exe = cad_exe();
+    let by_probes = zc_decays_by_probes();
     let mut r = Lcg(0xCAD5_7A75);
     for _ in 0..60 {
         let mut sc = String::new();
+        let mut probes = 0;
         let base = [0u64, 2, 20, 22, 24, 30, 255][r.n(7) as usize];
         let _ = writeln!(
             sc,
@@ -327,7 +349,8 @@ fn cad_status_random_scripts_match_cpp() {
             let lvl = r.n(21) as i64 - 8;
             match r.n(16) {
                 0..=6 => {
-                    let _ = writeln!(sc, "probe {lvl} {}", r.n(2));
+                    let busy = r.n(2);
+                    push_probe(&mut sc, &mut probes, by_probes, lvl, busy);
                 }
                 7 => {
                     let _ = writeln!(sc, "pend {lvl} {}", r.n(1000));
@@ -371,7 +394,8 @@ fn cad_status_random_scripts_match_cpp() {
                 _ => {
                     // heavy probing then adapt, so the staircase and safety rungs move
                     for _ in 0..130 {
-                        let _ = writeln!(sc, "probe {lvl} {}", u64::from(r.n(100) < 30));
+                        let busy = u64::from(r.n(100) < 30);
+                        push_probe(&mut sc, &mut probes, by_probes, lvl, busy);
                     }
                     sc.push_str("adapt\n");
                 }

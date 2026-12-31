@@ -88,8 +88,6 @@ pub static SPEC: BoardSpec = BoardSpec {
     display: None,
     // Ignored on the nRF54L (embassy-nrf always enables the DC-DC); the DTS sets DCDC mode.
     nrf_dcdc_reg1: true,
-    // The XIAO's own 32.768 kHz crystal, as xiao_nrf54l15.
-    lfxo_ppm: 20,
     // `&lfxo` and `&hfxo`: `load-capacitors = "internal"`, `load-capacitance-femtofarad = <16000>`.
     xtal: Some(XtalCaps {
         hfxo_ff: Some(16_000),

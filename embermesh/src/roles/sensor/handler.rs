@@ -23,7 +23,7 @@ use meshcore::dispatcher::ERR_EVENT_DIAG1;
 use meshcore::envelope::Envelope;
 use meshcore::identity::{Identity, LocalIdentity};
 use meshcore::lpp::{LPP_VOLTAGE, LppData};
-use meshcore::mesh::{MAX_SEARCH_RESULTS, MeshCtx, MeshHandler};
+use meshcore::mesh::{MAX_SEARCH_RESULTS, MeshCtx, MeshHandler, max_reply_len};
 use meshcore::packet::Packet;
 use meshcore::pool::PacketHandle;
 use meshcore::region::{MAX_REGION_ENTRIES, REGION_DENY_FLOOD, RegionEntry, RegionMap};
@@ -113,6 +113,8 @@ pub(crate) struct Job {
     pub(crate) hash_size: u8,
     pub(crate) path: [u8; MAX_PATH_SIZE],
     pub(crate) path_len: u8,
+    /// Most bytes the reply to a REQ may have ([`max_reply_len`] of the request).
+    pub(crate) reply_max: usize,
     pub(crate) scope: ReplyScope,
     /// The id of the request's region when it arrived in a non-wildcard one, else 0.
     pub(crate) region_id: u16,
@@ -836,7 +838,7 @@ impl SensorMesh {
             REQ_TYPE_GET_ACCESS_LIST => {
                 let mut ofs = 4;
                 for c in self.acl.iter() {
-                    if ofs + 7 > MAX_PACKET_PAYLOAD - 4 {
+                    if ofs + 7 > job.reply_max {
                         break;
                     }
                     if c.permissions == 0 {
@@ -1055,6 +1057,7 @@ impl SensorMesh {
             hash_size: p.path_hash_size(),
             path: [0; MAX_PATH_SIZE],
             path_len: p.path_len,
+            reply_max: max_reply_len(p),
             scope,
             region_id,
             data: Vec::new(),

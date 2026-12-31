@@ -151,7 +151,6 @@ pub static SPEC: BoardSpec = BoardSpec {
     }),
     // `&reg1 { regulator-initial-mode = <NRF5X_REG_MODE_DCDC>; }` (heltec_t096_nrf52840.dts).
     nrf_dcdc_reg1: true,
-    lfxo_ppm: 50,
     xtal: None,
     // NRESET P0.16 (`reset-gpios`).
     lora_nreset: (0, 16),

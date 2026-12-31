@@ -165,9 +165,6 @@ pub struct BoardSpec {
     /// <NRF5X_REG_MODE_DCDC>; }`); set it for a new board only from its schematic or devicetree,
     /// because the chip browns out at boot without the inductor.
     pub nrf_dcdc_reg1: bool,
-    /// LFXO accuracy given to MPSL, ppm (nRF52 boards 50: Zephyr's
-    /// `CLOCK_CONTROL_NRF_K32SRC_50PPM` default).
-    pub lfxo_ppm: u16,
     /// Crystal load capacitance to program (nRF54L only; `None` on the nRF52 boards).
     pub xtal: Option<XtalCaps>,
     /// The LoRa chip's NRESET as `(port, pin)`, driven low directly before System OFF (ZephCore

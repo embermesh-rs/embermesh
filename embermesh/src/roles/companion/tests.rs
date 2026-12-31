@@ -10,7 +10,10 @@ use std::vec;
 use std::vec::Vec;
 
 use meshcore::companion::*;
+use meshcore::consts::{MAX_TRANS_UNIT, PAYLOAD_TYPE_RESPONSE, PH_TYPE_SHIFT, ROUTE_TYPE_DIRECT};
+use meshcore::crypto::encrypt_then_mac;
 use meshcore::identity::LocalIdentity;
+use meshcore::packet::Packet;
 use meshcore::rng::{CryptoRng, Rng};
 use meshcore::txt::TXT_TYPE_PLAIN;
 
@@ -799,6 +802,61 @@ fn status_request_round_trip_gives_binary_push_for_unknown_response() {
         a.one(&key_cmd(CMD_SEND_STATUS_REQ, &some_key(9))),
         [RESP_CODE_ERR, ERR_CODE_NOT_FOUND]
     );
+}
+
+/// A RESPONSE from `b` to `a`, as `b`'s role would send it over a zero-hop direct path.
+fn response_from(b: &Node, a: &Node, data: &[u8]) -> Vec<u8> {
+    let secret = b
+        .role
+        .mesh
+        .self_id()
+        .shared_secret(&a.pub_key())
+        .expect("curve key");
+    let mut payload = vec![a.pub_key()[0], b.pub_key()[0]];
+    let mut ct = [0u8; 200];
+    let n = encrypt_then_mac(secret.as_bytes(), &mut ct, data);
+    payload.extend_from_slice(&ct[..n]);
+    let mut p = Packet::new();
+    p.header = ROUTE_TYPE_DIRECT | (PAYLOAD_TYPE_RESPONSE << PH_TYPE_SHIFT);
+    p.payload[..payload.len()].copy_from_slice(&payload);
+    p.payload_len = payload.len() as u8;
+    let mut buf = [0u8; MAX_TRANS_UNIT];
+    let n = p.write_to(&mut buf);
+    buf[..n].to_vec()
+}
+
+#[test]
+fn long_status_and_telemetry_responses_fill_the_app_frame() {
+    for (command, push) in [
+        (CMD_SEND_STATUS_REQ, PUSH_CODE_STATUS_RESPONSE),
+        (CMD_SEND_TELEMETRY_REQ, PUSH_CODE_TELEMETRY_RESPONSE),
+    ] {
+        let (mut a, b) = pair();
+        let mut req = vec![command];
+        if command == CMD_SEND_TELEMETRY_REQ {
+            req.extend_from_slice(&[0, 0, 0]);
+        }
+        req.extend_from_slice(&b.pub_key());
+        let tag = SentFrame::decode(&a.one(&req)).expect("sent").tag;
+        let body: Vec<u8> = (0..172u8).collect();
+        let mut data = tag.to_le_bytes().to_vec();
+        data.extend_from_slice(&body);
+        let frame = response_from(&b, &a, &data);
+        a.radio().push_rx(&frame, 32, -60);
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            a.t += 10;
+            a.step();
+            got.extend(a.drain());
+        }
+        let r = got
+            .iter()
+            .find(|f| f[0] == push)
+            .unwrap_or_else(|| panic!("no push {push:02x} in {got:02x?}"));
+        assert_eq!(r.len(), MAX_FRAME_SIZE);
+        assert_eq!(&r[2..8], &b.pub_key()[..6]);
+        assert_eq!(&r[8..], &body[..MAX_FRAME_SIZE - 8]);
+    }
 }
 
 #[test]
@@ -1764,15 +1822,15 @@ fn wifi_commands_are_unknown_without_the_cap() {
 #[test]
 fn console_masks_the_wifi_password_echo_only() {
     let mut n = wifi_node(26);
-    n.rig.console.push_input(b"set wifi.pwd hunter2\r");
+    n.rig.console.push_input(b"set wifi.pwd hunter22\r");
     n.step();
     let out = n.rig.console.output_str();
     assert_eq!(
         out,
-        "set wifi.pwd *******\r\n  -> > wifi.pwd updated (reboot to apply)\r\n"
+        "set wifi.pwd ********\r\n  -> > wifi.pwd updated (reboot to apply)\r\n"
     );
     assert!(!out.contains("hunter2"));
-    assert_eq!(meshcore::txt::c_str(&n.role.prefs().wifi_pwd), b"hunter2");
+    assert_eq!(meshcore::txt::c_str(&n.role.prefs().wifi_pwd), b"hunter22");
 }
 
 /// Over TCP (an untrusted link) the key export and import answer `RESP_CODE_DISABLED`, as with
@@ -2118,7 +2176,7 @@ fn an_untrusted_network_change_turns_wifi_keyexport_off() {
     let mut n = wifi_node(46);
     for line in [
         "set wifi.ssid evil",
-        "set wifi.pwd evil",
+        "set wifi.pwd evilpass",
         "set wifi.enabled 1",
         "set wifi.clear",
     ] {
@@ -2149,7 +2207,7 @@ fn an_untrusted_network_change_turns_wifi_keyexport_off() {
 fn tcp_refuses_get_wifi_pwd() {
     let mut n = wifi_node(29);
     assert_eq!(
-        &n.one(b"\x42set wifi.pwd hunter2")[1..],
+        &n.one(b"\x42set wifi.pwd hunter22")[1..],
         b"> wifi.pwd updated (reboot to apply)"
     );
     n.rig.link.trust = crate::link::LinkTrust::Untrusted;
@@ -2160,17 +2218,17 @@ fn tcp_refuses_get_wifi_pwd() {
     let r = n.one(b"\x42  01|get wifi.pwd");
     assert!(!r.windows(7).any(|w| w == b"hunter2"), "{:?}", &r[1..]);
     assert_eq!(
-        &n.one(b"\x42set wifi.pwd s3cret")[1..],
+        &n.one(b"\x42set wifi.pwd s3cretpw")[1..],
         b"> wifi.pwd updated (reboot to apply)"
     );
     assert_eq!(&n.one(b"\x42get wifi.status")[1..], b"> disconnected");
 
     n.rig.link.trust = crate::link::LinkTrust::Trusted;
-    assert_eq!(&n.one(b"\x42get wifi.pwd")[1..], b"> s3cret");
+    assert_eq!(&n.one(b"\x42get wifi.pwd")[1..], b"> s3cretpw");
     // The USB console is physical access: not gated.
     n.rig.console.push_input(b"get wifi.pwd\r");
     n.step();
-    assert!(n.rig.console.output_str().contains("> s3cret"));
+    assert!(n.rig.console.output_str().contains("> s3cretpw"));
 }
 
 /// Replies that carry a secret, asked for over Bluetooth or USB, never reach a TCP client
@@ -2178,7 +2236,7 @@ fn tcp_refuses_get_wifi_pwd() {
 #[test]
 fn secrets_asked_over_bluetooth_never_reach_tcp() {
     let mut n = wifi_node(31);
-    n.one(b"\x42set wifi.pwd hunter2");
+    n.one(b"\x42set wifi.pwd hunter22");
     n.rig.link.tcp_listening = true;
     let r = n.one(&[CMD_EXPORT_PRIVATE_KEY]);
     assert_eq!(r[0], RESP_CODE_PRIVATE_KEY);
@@ -2186,7 +2244,7 @@ fn secrets_asked_over_bluetooth_never_reach_tcp() {
     let r = n.one(b"\x42get prv.key");
     assert!(r.len() > 64);
     assert!(n.rig.link.tcp_tx.is_empty(), "get prv.key went to TCP");
-    assert_eq!(&n.one(b"\x42get wifi.pwd")[1..], b"> hunter2");
+    assert_eq!(&n.one(b"\x42get wifi.pwd")[1..], b"> hunter22");
     assert!(
         n.rig.link.tcp_tx.is_empty(),
         "the WiFi password went to TCP"
@@ -2796,24 +2854,24 @@ fn factory_reset_formats_and_reboots() {
 #[test]
 fn offline_queue_drops_channel_messages_first() {
     let mut q = Box::new(OfflineQueue::new());
-    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0], false);
-    q.push(&[RESP_CODE_CHANNEL_MSG_RECV_V3, 1], false);
+    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0], &mut false);
+    q.push(&[RESP_CODE_CHANNEL_MSG_RECV_V3, 1], &mut false);
     for i in 2..OFFLINE_QUEUE_SIZE {
-        q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, i as u8], false);
+        q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, i as u8], &mut false);
     }
     assert_eq!(q.len(), OFFLINE_QUEUE_SIZE);
-    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xEE], false);
+    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xEE], &mut false);
     assert_eq!(q.len(), OFFLINE_QUEUE_SIZE);
     assert_eq!(q.peek(), Some(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0][..]));
     q.confirm();
     assert_eq!(q.peek(), Some(&[RESP_CODE_CONTACT_MSG_RECV_V3, 2][..]));
     // No channel message left: the oldest goes.
-    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xEF], false);
-    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xF0], false);
+    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xEF], &mut false);
+    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xF0], &mut false);
     assert_eq!(q.peek(), Some(&[RESP_CODE_CONTACT_MSG_RECV_V3, 3][..]));
     // Long frames are cut to the slot size.
     let mut q = Box::new(OfflineQueue::new());
-    q.push(&[7u8; MAX_FRAME_SIZE], false);
+    q.push(&[7u8; MAX_FRAME_SIZE], &mut false);
     assert_eq!(q.peek().map(<[u8]>::len), Some(QUEUED_FRAME_MAX));
     q.confirm();
     q.confirm();
@@ -2996,30 +3054,64 @@ fn key_switches_gate_app_cli_not_console() {
     assert!(r.len() > 64, "{:?}", &r[1..]);
 }
 
-/// A full queue never evicts the message the app was handed and has not confirmed.
+/// The app's mark on the head ends when a full queue drops the head, and only then.
 #[test]
-fn offline_queue_keeps_the_delivered_head() {
-    let mut q = Box::new(OfflineQueue::new());
-    for i in 0..OFFLINE_QUEUE_SIZE {
-        q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, i as u8], false);
+fn offline_queue_ends_the_sync_mark_with_the_head() {
+    const CONTACT: u8 = RESP_CODE_CONTACT_MSG_RECV_V3;
+    const CHANNEL: u8 = RESP_CODE_CHANNEL_MSG_RECV_V3;
+    let full = |head: u8, rest: u8| {
+        let mut q = Box::new(OfflineQueue::new());
+        q.push(&[head, 0], &mut false);
+        for i in 1..OFFLINE_QUEUE_SIZE {
+            q.push(&[rest, i as u8], &mut false);
+        }
+        q
+    };
+    // The head is dropped, as the oldest message or as the oldest channel message.
+    for (head, rest) in [(CONTACT, CONTACT), (CHANNEL, CONTACT), (CHANNEL, CHANNEL)] {
+        let mut q = full(head, rest);
+        let mut pending = true;
+        q.push(&[CONTACT, 0xEE], &mut pending);
+        assert!(!pending);
+        assert_eq!(q.peek(), Some(&[rest, 1][..]));
     }
-    let delivered = q.peek().map(<[u8]>::to_vec);
-    // The app holds the head (sync pending); a new message arrives with the queue full.
-    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xEE], true);
-    assert_eq!(q.peek().map(<[u8]>::to_vec), delivered);
-    q.confirm(); // the app confirms what it got
-    // The next one is the oldest survivor; message 1 was evicted instead of the head.
-    assert_eq!(q.peek(), Some(&[RESP_CODE_CONTACT_MSG_RECV_V3, 2][..]));
-    // A channel message still goes first, but never the head.
-    let mut q = Box::new(OfflineQueue::new());
-    q.push(&[RESP_CODE_CHANNEL_MSG_RECV_V3, 0], false);
-    for i in 1..OFFLINE_QUEUE_SIZE {
-        q.push(&[RESP_CODE_CHANNEL_MSG_RECV_V3, i as u8], false);
-    }
-    q.push(&[RESP_CODE_CONTACT_MSG_RECV_V3, 0xEE], true);
-    assert_eq!(q.peek(), Some(&[RESP_CODE_CHANNEL_MSG_RECV_V3, 0][..]));
+    // A later channel message goes instead: the head stays marked.
+    let mut q = full(CONTACT, CHANNEL);
+    let mut pending = true;
+    q.push_quiet(&[CONTACT, 0xEE], &mut pending);
+    assert!(pending);
+    assert_eq!(q.peek(), Some(&[CONTACT, 0][..]));
     q.confirm();
-    assert_eq!(q.peek(), Some(&[RESP_CODE_CHANNEL_MSG_RECV_V3, 2][..]));
+    assert_eq!(q.peek(), Some(&[CHANNEL, 2][..]));
+}
+
+/// A message that arrives over the mesh while the queue is full and the app has not confirmed
+/// the head takes the head's place: the next sync removes no other message.
+#[test]
+fn a_full_queue_loses_nothing_the_app_has_not_been_handed() {
+    let (mut a, mut b) = pair();
+    for i in 0..OFFLINE_QUEUE_SIZE {
+        b.role
+            .h()
+            .offline
+            .push(&[RESP_CODE_CONTACT_MSG_RECV_V3, i as u8], &mut false);
+    }
+    let code = RESP_CODE_CONTACT_MSG_RECV_V3;
+    assert_eq!(b.one(&[CMD_SYNC_NEXT_MESSAGE]), [code, 0]);
+    let total = b.role.handler().offline.total();
+    let to = b.pub_key();
+    a.cmd(&send_txt(&to, 0, T0_RTC + 100, b"over a full queue"));
+    run(&mut a, &mut b, 5000);
+    assert_eq!(b.role.handler().offline.total(), total + 1, "not queued");
+    for i in 1..OFFLINE_QUEUE_SIZE {
+        assert_eq!(b.one(&[CMD_SYNC_NEXT_MESSAGE]), [code, i as u8]);
+    }
+    let last = b.one(&[CMD_SYNC_NEXT_MESSAGE]);
+    assert!(last.ends_with(b"over a full queue"), "{last:02x?}");
+    assert_eq!(
+        b.one(&[CMD_SYNC_NEXT_MESSAGE]),
+        [RESP_CODE_NO_MORE_MESSAGES]
+    );
 }
 
 // ---- code review fixes -------------------------------------------------------------------------
@@ -4115,7 +4207,7 @@ fn vcontact_withholds_secrets_in_a_wifi_image() {
     vc_session(&mut n);
     n.cmd(&vc_chat(&n, 0, T0_RTC + 5, b"get prv.key"));
     assert_eq!(vc_messages(&mut n), [crate::cli::REFUSED_OVER_WIFI]);
-    n.cmd(&vc_chat(&n, 0, T0_RTC + 6, b"set wifi.pwd hunter2"));
+    n.cmd(&vc_chat(&n, 0, T0_RTC + 6, b"set wifi.pwd hunter22"));
     vc_messages(&mut n);
     n.cmd(&vc_chat(&n, 0, T0_RTC + 7, b"get wifi.pwd"));
     assert_eq!(vc_messages(&mut n), [crate::cli::REFUSED_OVER_WIFI]);
@@ -4475,7 +4567,7 @@ fn vcontact_reply_does_not_change_the_newest_kind() {
         b'h',
         b'i',
     ];
-    n.role.h().offline.push(&ch, false);
+    n.role.h().offline.push(&ch, &mut false);
     n.cmd(&vc_chat(&n, 0, T0_RTC + 1, b"get role"));
     n.role.ui_snapshot(&mut snap, T0_RTC);
     assert_eq!(
@@ -6580,4 +6672,90 @@ fn an_app_edit_keeps_sync_since() {
     assert_eq!(b.one(&key_cmd(CMD_REMOVE_CONTACT, &key)), [RESP_CODE_OK]);
     assert_eq!(b.one(&upd), [RESP_CODE_OK]);
     assert_eq!(sync_since(&mut b), 0);
+}
+
+/// A telemetry request over the longest paths is answered with a path return that holds the
+/// largest reading this node has: position and both environment sensors with every value.
+#[test]
+fn telemetry_requests_over_long_paths_are_answered() {
+    use crate::cli::{GpsInfo, GpsState};
+    use crate::environment::{EnvReading, EnvSlot};
+    use crate::roles::server::longpath::{PATHS, as_flood};
+    for (hash_size, hops, _) in PATHS {
+        let (mut a, mut b) = pair();
+        {
+            let prefs = &mut b.role.h().prefs;
+            prefs.telemetry_mode_base = 2;
+            prefs.telemetry_mode_loc = 2;
+            prefs.telemetry_mode_env = 2;
+        }
+        let g = fake_gps(&mut b);
+        g.available.set(true);
+        g.enabled.set(true);
+        g.info.set(Some(GpsInfo {
+            state: GpsState::Standby,
+            satellites: 8,
+            last_fix_age_s: 5,
+            next_search_s: 100,
+            acquiring_s: 0,
+            fix_live: false,
+            position_ndeg: Some((48_117_300_000, 11_516_666_667)),
+        }));
+        let slot = EnvSlot {
+            present: true,
+            last: Some((
+                EnvReading {
+                    temperature_c: Some(20.0),
+                    humidity_pct: Some(50.0),
+                    pressure_hpa: Some(1000.0),
+                    gas_ohm: Some(12_345),
+                },
+                u64::from(b.t),
+            )),
+        };
+        b.rig.board.env = Some([slot; 2]);
+        b.step();
+        let mut reading = [0u8; 200];
+        let n = b.role.h().self_telemetry(0xFF, &mut reading);
+        // Voltage, position, two sensors of five records each, MCU temperature.
+        assert_eq!(n, 4 + 11 + 2 * 21 + 4);
+
+        let mut f = vec![CMD_SEND_TELEMETRY_REQ, 0, 0, 0];
+        f.extend_from_slice(&b.pub_key());
+        a.one(&f);
+        let mut request = None;
+        for _ in 0..500 {
+            a.t += 10;
+            a.step();
+            if let Some(tx) = a.radio().tx_log.pop_front() {
+                request = Some(tx.to_vec());
+                break;
+            }
+        }
+        let request = as_flood(&request.expect("request sent"), hash_size, hops);
+        assert!(b.radio().push_rx(&request, 32, -60));
+        let mut answered = false;
+        let mut got = Vec::new();
+        for _ in 0..500 {
+            b.t += 10;
+            b.step();
+            while let Some(tx) = b.radio().tx_log.pop_front() {
+                let mut p = Packet::new();
+                assert!(p.read_from(&tx).is_ok());
+                answered |= p.payload_type() == meshcore::consts::PAYLOAD_TYPE_PATH;
+                a.radio().push_rx(&tx, 32, -60);
+            }
+            a.t += 10;
+            a.step();
+            got.extend(a.drain());
+        }
+        assert!(answered, "{hops} hops of {hash_size} bytes");
+        let r = got
+            .iter()
+            .find(|f| f[0] == PUSH_CODE_TELEMETRY_RESPONSE)
+            .unwrap_or_else(|| panic!("no telemetry after {hops} hops of {hash_size} bytes"));
+        // The whole reading, then only the cipher's zero padding.
+        assert_eq!(&r[8..8 + n], &reading[..n]);
+        assert!(r[8 + n..].iter().all(|&x| x == 0), "{r:02x?}");
+    }
 }

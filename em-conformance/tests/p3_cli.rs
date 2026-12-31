@@ -455,16 +455,38 @@ fn txt(hexs: &Value) -> String {
     String::from_utf8_lossy(&unhex(hexs.as_str().unwrap())).into_owned()
 }
 
+/// ZephCore 1.19.2 refuses a position out of range (docs/differences.md); the vectors are
+/// 1.19.1's, which stores it. The commands of theirs that do so, with the reply now given and
+/// the prefs field the oracle changed.
+const REFUSED_POSITIONS: [(&str, &str, &str); 2] = [
+    (
+        "set lat 95",
+        "Error: range -90 to 90, or default",
+        "lat:95.000000,",
+    ),
+    (
+        "set lon -190",
+        "Error: range -180 to 180, or default",
+        "lon:-190.000000,",
+    ),
+];
+
+/// The steps of `cli.json` the replay expects to be refused that way.
+const POSITION_REFUSALS: usize = 2;
+
 #[test]
 fn cli_vectors() {
     let doc = load("cli.json");
     let mut fails = vec![];
     let mut steps = 0;
+    let mut positions_refused = 0;
     for c in doc["cases"].as_array().unwrap() {
         let id = c["id"].as_str().unwrap();
         let mut h = Host::new(c);
         h.boot_guard();
         let guard_session = h.gps.is_some();
+        // The latitude and longitude the node had when it refused one the oracle stored.
+        let mut kept: [Option<f64>; 2] = [None, None];
         let results = c["expect"]["results"].as_array().unwrap();
         for (k, (st, want)) in c["input"]["steps"]
             .as_array()
@@ -478,6 +500,7 @@ fn cli_vectors() {
             let ts = st["sender_ts"].as_u64().unwrap() as u32;
             h.console.clear();
             let mut reply = heapless::String::<512>::new();
+            let before = [h.prefs.node_lat, h.prefs.node_lon];
             let fx = if let Some(r) = cmd
                 .starts_with('#')
                 .then(|| h.receiver_step(&cmd))
@@ -490,14 +513,38 @@ fn cli_vectors() {
             };
             let mut prefs: heapless::Vec<u8, 4096> = heapless::Vec::new();
             server_to_json(&h.prefs, &mut prefs, ServerJson { bridge: false }).unwrap();
+            let refused = REFUSED_POSITIONS.iter().position(|r| r.0 == cmd);
+            if let Some(i) = refused {
+                let now = [h.prefs.node_lat, h.prefs.node_lon];
+                assert_eq!(
+                    now[i], before[i],
+                    "{id} step {k}: {cmd} changed the position"
+                );
+                kept[i] = Some(before[i]);
+                positions_refused += 1;
+            } else if cmd.starts_with("set lat ") {
+                kept[0] = None;
+            } else if cmd.starts_with("set lon ") {
+                kept[1] = None;
+            }
+            let want_reply = refused.map_or_else(
+                || txt(&want["reply"]),
+                |i| REFUSED_POSITIONS[i].1.to_string(),
+            );
             for (field, exp, act) in [
-                ("reply", txt(&want["reply"]), reply.as_str().to_string()),
+                ("reply", want_reply, reply.as_str().to_string()),
                 ("console", txt(&want["console"]), h.console.clone()),
                 {
                     let act = String::from_utf8_lossy(&prefs).into_owned();
                     let mut exp = without_empty_ro_pass(&txt(&want["prefs"]), &act);
                     if guard_session {
                         exp = without_default_guard_keys(&exp, &act);
+                    }
+                    // The position the node kept, where the oracle holds the refused one.
+                    for ((_, _, held), value) in REFUSED_POSITIONS.iter().zip(kept) {
+                        if let Some(value) = value {
+                            exp = exp.replace(held, &format!("{}{value:.6},", &held[..4]));
+                        }
                     }
                     ("prefs", exp, act)
                 },
@@ -535,6 +582,7 @@ fn cli_vectors() {
         println!("{f}");
     }
     assert!(fails.is_empty(), "{} CLI divergences", fails.len());
+    assert_eq!(positions_refused, POSITION_REFUSALS, "position refusals");
 }
 
 // ---- companion `autoshutdown` and the shutdown-reason strings against real C++ ----------------

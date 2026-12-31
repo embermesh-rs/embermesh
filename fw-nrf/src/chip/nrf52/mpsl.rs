@@ -11,6 +11,7 @@ use static_cell::StaticCell;
 use super::irq::Irqs;
 use super::rng::SdcRng;
 use super::{MpslParts, SdcParts};
+use crate::pure::lfclk::LFXO_ACCURACY_PPM;
 
 /// Bytes reserved for the SoftDevice Controller (companion builds only). `build()` refuses a
 /// smaller buffer; a larger one is logged as a warning.
@@ -21,17 +22,13 @@ const SDC_ACL_COUNT: u8 = 3;
 /// Default BLE TX power (ZephCore `BLE_TX_POWER`).
 pub const BLE_TX_POWER_DBM: i8 = 8;
 
-/// Brings MPSL up with one timeslot session (the flash bridge's). `lfxo_ppm` is the LFXO accuracy
-/// given to MPSL (`BoardSpec::lfxo_ppm`; the nRF52 boards use 50, Zephyr's
-/// `CLOCK_CONTROL_NRF_K32SRC_50PPM` default).
+/// Brings MPSL up with one timeslot session (the flash bridge's). The sleep clock is the LFXO,
+/// declared [`LFXO_ACCURACY_PPM`] off at worst (ZephCore's `nrf_lfclk.overlay`).
 ///
 /// # Errors
 ///
 /// The MPSL error if `mpsl_init` or the timeslot setup fails.
-pub fn init(
-    parts: MpslParts,
-    lfxo_ppm: u16,
-) -> Result<&'static MultiprotocolServiceLayer<'static>, mpsl::Error> {
+pub fn init(parts: MpslParts) -> Result<&'static MultiprotocolServiceLayer<'static>, mpsl::Error> {
     static MPSL: StaticCell<MultiprotocolServiceLayer<'static>> = StaticCell::new();
     static SESSION_MEM: StaticCell<mpsl::SessionMem<1>> = StaticCell::new();
 
@@ -47,7 +44,7 @@ pub fn init(
         source: mpsl::raw::MPSL_CLOCK_LF_SRC_XTAL as u8,
         rc_ctiv: 0,
         rc_temp_ctiv: 0,
-        accuracy_ppm: lfxo_ppm,
+        accuracy_ppm: LFXO_ACCURACY_PPM,
         skip_wait_lfclk_started: false,
     };
     let m = MultiprotocolServiceLayer::with_timeslots(

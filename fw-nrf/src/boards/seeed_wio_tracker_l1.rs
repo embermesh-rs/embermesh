@@ -137,7 +137,6 @@ pub static SPEC: BoardSpec = BoardSpec {
     display: None,
     // Zephyr's board sets `&reg1` to DC-DC (MeshCore `NRF52BoardDCDC`).
     nrf_dcdc_reg1: true,
-    lfxo_ppm: 50,
     xtal: None,
     // reset-gpios = <&gpio1 7 GPIO_ACTIVE_LOW>.
     lora_nreset: (1, 7),

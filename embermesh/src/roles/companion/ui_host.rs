@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 
 use super::CliSource;
 use super::CompanionRole;
+use crate::cli::util::wifi_psk_ok;
 use crate::effects::Effects;
 use crate::role::{Role, Sys};
 use crate::ui_tap::{
@@ -415,7 +416,10 @@ impl<R: Radio, const C: usize, const CH: usize> UiRole for CompanionRole<R, C, C
         // Room for the text and its terminator, as the prefs file reads it back.
         let fits =
             |v: &[u8], field: usize, min: usize| (min..field).contains(&v.len()) && !v.contains(&0);
-        if !fits(ssid, p.wifi_ssid.len(), 1) || pwd.is_some_and(|w| !fits(w, p.wifi_pwd.len(), 0)) {
+        // The password rule is `set wifi.pwd`'s.
+        if !fits(ssid, p.wifi_ssid.len(), 1)
+            || pwd.is_some_and(|w| !fits(w, p.wifi_pwd.len(), 0) || !wifi_psk_ok(w))
+        {
             return false;
         }
         self.wifi_staged = true;
@@ -869,6 +873,22 @@ mod tests {
         assert_eq!(after.wifi_pwd, before.wifi_pwd);
         // The 32-byte name fits.
         assert!(n.role.ui_set_wifi(&[b's'; 32], None));
+    }
+
+    #[test]
+    fn a_wifi_password_that_cannot_work_is_refused_untouched() {
+        let mut n = Node::new(9);
+        assert!(n.role.ui_set_wifi(b"Home", Some(b"secret-1")));
+        n.step();
+        let before = n.role.prefs().clone();
+        for pwd in [&b"1"[..], b"1234567"] {
+            assert!(!n.role.ui_set_wifi(b"Lab", Some(pwd)));
+        }
+        assert!(!n.step().save.contains(SaveMask::PREFS), "nothing to save");
+        assert_eq!(n.role.prefs().wifi_ssid, before.wifi_ssid);
+        assert_eq!(n.role.prefs().wifi_pwd, before.wifi_pwd);
+        // An empty password is an open network.
+        assert!(n.role.ui_set_wifi(b"Lab", Some(b"")));
     }
 
     #[test]

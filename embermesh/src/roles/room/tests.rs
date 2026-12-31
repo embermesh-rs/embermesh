@@ -5,6 +5,7 @@ use std::boxed::Box;
 use std::vec;
 use std::vec::Vec;
 
+use crate::roles::server::longpath::{PATHS, as_flood, direct_max};
 use meshcore::acl::{
     ClientAcl, OUT_PATH_UNKNOWN, PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_WRITE,
     PERM_ACL_ROLE_MASK,
@@ -61,6 +62,8 @@ struct SensorBoard {
     masks: Vec<u8>,
     /// `start ota` reboots into the bootloader's BLE DFU mode, as on an nRF52.
     ble_dfu: bool,
+    /// Further temperature records, on channels 3 and up.
+    extra: u8,
 }
 
 impl Board for SensorBoard {
@@ -81,7 +84,11 @@ impl Board for SensorBoard {
     }
     fn query_sensors(&mut self, perm_mask: u8, out: &mut TelemetryLpp) -> bool {
         self.masks.push(perm_mask);
-        out.add_temperature(2, 20.0).is_ok()
+        let ok = out.add_temperature(2, 20.0).is_ok();
+        for i in 0..self.extra {
+            let _ = out.add_temperature(3 + i, 20.0);
+        }
+        ok
     }
     fn ota_start(&mut self) -> OtaStart {
         if self.ble_dfu {
@@ -1494,7 +1501,7 @@ fn owner_info_and_replay_window_for_requests() {
 /// reply is as ever.
 #[test]
 fn a_candidate_answers_an_owner_info_that_fits_the_finals_reply() {
-    for (firmware_version, hops, len, shown) in crate::roles::server::owner::LIMITS {
+    for (firmware_version, hops, len, shown) in crate::roles::server::owner::limits() {
         let cfg = BootCfg {
             firmware_version,
             ..cfg()
@@ -1520,10 +1527,9 @@ fn a_candidate_answers_an_owner_info_that_fits_the_finals_reply() {
             .iter()
             .map(|d| std::string::String::from_utf8_lossy(c_str(&d.1[4..])).into_owned())
             .collect();
-        let want: Vec<_> = shown
-            .iter()
-            .map(|v| std::format!("{v}\n{name}\n{owner}"))
-            .collect();
+        let want = [crate::roles::server::owner::limited_answer(
+            shown, hops, &name, &owner,
+        )];
         assert_eq!(got, want, "{firmware_version}, hops {hops:?}, {len} bytes");
     }
 }
@@ -2815,4 +2821,52 @@ fn an_open_room_counts_wrong_passwords_and_still_lets_guests_in() {
         assert_eq!(enter(&mut r, 50 + i, 300, b"guess"), Some(PERM_ACL_GUEST));
     }
     assert_eq!(enter(&mut r, 42, 300, b"club"), Some(PERM_ACL_GUEST));
+}
+
+/// The access list and telemetry hold what fits behind the path the request took.
+#[test]
+fn lists_are_cut_to_what_a_long_path_leaves() {
+    let (mut r, a) = room_with_admin();
+    let rep = r.rep();
+    for seed in 100..129 {
+        let id = Client::new(seed).id;
+        let acl = &mut r.handler().acl;
+        acl.put_client(id.identity(), 0).expect("room").permissions = PERM_ACL_READ_WRITE;
+    }
+    let acl: Vec<u8> = r
+        .handler()
+        .acl()
+        .iter()
+        .flat_map(|e| [&e.id.pub_key[..6], &[e.permissions]].concat())
+        .collect();
+    r.board.extra = 50;
+    let paths = PATHS.map(|(h, n, max)| (Some((h, n)), max));
+    let paths = paths.into_iter().chain([(None, direct_max())]);
+    for (ts, (path, max)) in (300..).step_by(10).zip(paths) {
+        for (k, body) in [&[0x05, 0, 0][..], &[0x03, 0]].into_iter().enumerate() {
+            let mut f = a.req(&rep, ts + k as u32, body);
+            if let Some((hash_size, hops)) = path {
+                f = as_flood(&f, hash_size, hops);
+            }
+            let t = r.t;
+            r.send(&f, 2500);
+            let got = r.replies_to(&a, t);
+            assert_eq!(got.len(), 1, "{body:?} over {path:?}");
+            let d = &got[0].1[4..];
+            let n = if body[0] == 0x05 {
+                let n = (max - 4) / 7 * 7;
+                assert_eq!(&d[..n], &acl[..n], "{path:?}");
+                n
+            } else {
+                // Voltage, the board's records, no room for more than whole ones.
+                let n = (max - 4) / 4 * 4;
+                assert_eq!(&d[..4], &[1, 0x74, 0x01, 0x90]);
+                for (i, rec) in d[4..n].chunks(4).enumerate() {
+                    assert_eq!(rec, [2 + i as u8, 0x67, 0, 200], "{path:?}");
+                }
+                n
+            };
+            assert!(d[n..].iter().all(|&b| b == 0), "{body:?} over {path:?}");
+        }
+    }
 }

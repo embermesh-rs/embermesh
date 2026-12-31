@@ -3042,7 +3042,7 @@ fn burst_counters_follow_the_samples() {
 }
 
 #[test]
-fn decay_halves_every_six_hours_while_probing() {
+fn the_statistics_do_not_fade_with_time() {
     let _c = clock();
     let Rig {
         shared,
@@ -3053,53 +3053,21 @@ fn decay_halves_every_six_hours_while_probing() {
     } = probe_rig(|s| s.rssi = -112);
     drive(service, async {
         until("ready", || port.is_radio_ready()).await;
-        // The first sample latches the decay clock.
         floor_sample(&fake, &mut port, 0).await;
         until("probed", || fake.count("cad_probe") == 1).await;
         settle().await;
         shared.cad.lock(|c| {
             let mut c = c.borrow_mut();
             for _ in 0..8 {
-                c.ctl.record_probe(0, true);
+                c.ctl.record_probe(2, true);
             }
         });
-        // Not yet.
-        advance_ms(u64::from(CAD_STATS_DECAY_MS) - 1000);
         port.maintenance(5);
         settle().await;
-        assert_eq!(level_stats(shared, 0).probes, 8);
-        advance_ms(2000);
-        port.maintenance(6);
-        until("decayed", || level_stats(shared, 0).probes == 4).await;
-        assert_eq!(level_stats(shared, 0).busy, 4);
-        // And not again at once.
-        port.maintenance(7);
-        settle().await;
-        assert_eq!(level_stats(shared, 0).probes, 4);
-    });
-}
-
-#[test]
-fn decay_is_off_without_probing() {
-    let _c = clock();
-    let Rig {
-        shared,
-        service,
-        port,
-        ..
-    } = rig();
-    let mut port = port;
-    drive(service, async {
-        until("ready", || port.is_radio_ready()).await;
-        shared
-            .cad
-            .lock(|c| c.borrow_mut().ctl.record_probe(0, true));
-        port.maintenance(5);
-        settle().await;
-        advance_ms(u64::from(CAD_STATS_DECAY_MS) + 1);
+        advance_ms(24 * 3600 * 1000);
         port.maintenance(6);
         settle().await;
-        assert_eq!(level_stats(shared, 0).probes, 1);
+        assert_eq!(level_stats(shared, 2).probes, 8);
     });
 }
 

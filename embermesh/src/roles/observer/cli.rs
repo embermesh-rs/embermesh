@@ -32,7 +32,9 @@ use zeroize::Zeroize;
 
 use super::{ObserverRole, modem_of};
 use crate::cli::OtaReply;
-use crate::cli::util::{atof, atoi, c_str, write_fixed};
+use crate::cli::util::{
+    WIFI_PSK_RANGE, WIFI_SSID_RANGE, atof, atoi, c_str, wifi_psk_ok, wifi_ssid_ok, write_fixed,
+};
 pub(super) use crate::cli_console::is_secret_entry;
 use crate::effects::{RebootKind, SaveMask};
 use crate::link::Console;
@@ -650,6 +652,10 @@ impl<R: Radio, U: UplinkPort> ObserverRole<R, U> {
             // The code goes into the topic: letters and digits only (ZephCore takes anything,
             // `/`, `+` and `#` included).
             r.bytes(b"ERR iata must be letters and digits");
+        } else if find_val(rest, b"wifi.ssid").is_some_and(|v| !wifi_ssid_ok(v)) {
+            let _ = write!(r, "ERR {WIFI_SSID_RANGE}");
+        } else if find_val(rest, b"wifi.psk").is_some_and(|v| !wifi_psk_ok(v)) {
+            let _ = write!(r, "ERR {WIFI_PSK_RANGE}");
         } else if let Some((key, field, shown, reconnect, val)) = TEXT
             .iter()
             .find_map(|&(k, f, s, rc)| find_val(rest, k).map(|v| (k, f, s, rc, v)))

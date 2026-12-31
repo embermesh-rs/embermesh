@@ -90,7 +90,6 @@ pub static SPEC: BoardSpec = BoardSpec {
     display: None,
     // `&reg1 { regulator-initial-mode = <NRF5X_REG_MODE_DCDC>; }` (rak3401_1watt.dts).
     nrf_dcdc_reg1: true,
-    lfxo_ppm: 50,
     xtal: None,
     // NRESET P0.04.
     lora_nreset: (0, 4),

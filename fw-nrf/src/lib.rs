@@ -859,7 +859,7 @@ where
     }
 
     // (7) MPSL, its task, the USB power task (and with it the HFXO), USB.
-    let mpsl = match mpsl::init(mpsl_parts, spec.lfxo_ppm) {
+    let mpsl = match mpsl::init(mpsl_parts) {
         Ok(m) => m,
         Err(e) => {
             error!("MPSL init failed: {e:?}");

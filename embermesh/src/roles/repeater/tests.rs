@@ -7,6 +7,7 @@ use std::boxed::Box;
 use std::vec;
 use std::vec::Vec;
 
+use crate::roles::server::longpath::{PATHS, as_flood, direct_max};
 use meshcore::acl::{PERM_ACL_ADMIN, PERM_ACL_GUEST, PERM_ACL_READ_ONLY, PERM_ACL_READ_WRITE};
 use meshcore::advert::{ADV_TYPE_REPEATER, AdvertDataBuilder};
 use meshcore::consts::*;
@@ -1019,7 +1020,7 @@ fn request_status_acl_and_replay() {
 /// reply is as ever.
 #[test]
 fn a_candidate_answers_an_owner_info_that_fits_the_finals_reply() {
-    for (firmware_version, hops, len, shown) in crate::roles::server::owner::LIMITS {
+    for (firmware_version, hops, len, shown) in crate::roles::server::owner::limits() {
         let cfg = BootCfg {
             firmware_version,
             ..cfg()
@@ -1046,10 +1047,9 @@ fn a_candidate_answers_an_owner_info_that_fits_the_finals_reply() {
             .iter()
             .map(|r| std::string::String::from_utf8_lossy(c_str(&r.1[4..])).into_owned())
             .collect();
-        let want: Vec<_> = shown
-            .iter()
-            .map(|v| std::format!("{v}\n{name}\n{owner}"))
-            .collect();
+        let want = [crate::roles::server::owner::limited_answer(
+            shown, hops, &name, &owner,
+        )];
         assert_eq!(got, want, "{firmware_version}, hops {hops:?}, {len} bytes");
     }
 }
@@ -2868,6 +2868,64 @@ fn a_reply_a_region_load_would_take_as_a_row_is_marked_as_a_command() {
     assert!(!find(reply_ts(&ordinary)).is_command());
 }
 
+/// An anonymous request (regions, owner or clock) sent straight to the repeater, `args` being
+/// its reply path. Returns the frames the repeater sends in answer.
+fn anon_request(kind: u8, args: &[u8]) -> Vec<(u8, usize)> {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    let mut plain = 100u32.to_le_bytes().to_vec();
+    plain.push(kind);
+    plain.extend_from_slice(args);
+    let mut payload = vec![rep.pub_key[0]];
+    payload.extend_from_slice(&c.pubk());
+    let mut ct = [0u8; 200];
+    let n = encrypt_then_mac(&c.secret(&rep), &mut ct, &plain);
+    payload.extend_from_slice(&ct[..n]);
+    let t = w.t;
+    w.inject(
+        0,
+        &build(
+            ROUTE_TYPE_DIRECT,
+            PAYLOAD_TYPE_ANON_REQ,
+            None,
+            &[],
+            &payload,
+        ),
+    );
+    w.run(500);
+    w.frames_from(0, t)
+        .iter()
+        .map(|a| {
+            let p = parse(&a.2);
+            (p.header & PH_ROUTE_MASK, usize::from(p.path_len))
+        })
+        .collect()
+}
+
+#[test]
+fn a_malformed_anonymous_request_is_not_answered() {
+    for kind in [
+        0x01, // regions
+        0x02, // owner
+        0x03, // clock
+    ] {
+        // Hash size 4 is reserved; 33 two-byte hashes exceed a path; 20 hashes and more bytes
+        // than the block holds were never received.
+        for bad in [&[0xC0u8][..], &[0x40 | 33], &[20]] {
+            assert_eq!(anon_request(kind, bad), [], "kind {kind} path {bad:02x?}");
+        }
+        // An empty path is valid, in every hash size: a zero-hop direct reply.
+        for good in [0x00u8, 0x40, 0x80] {
+            assert_eq!(
+                anon_request(kind, &[good]),
+                [(ROUTE_TYPE_DIRECT, usize::from(good))],
+                "kind {kind} path {good:02x}"
+            );
+        }
+    }
+}
+
 #[test]
 fn texts_and_passwords_must_be_text_then_zero_padding() {
     let (mut w, c) = world_with_client();
@@ -4166,4 +4224,212 @@ fn removing_a_guest_takes_no_other_clients_replay_marks() {
         assert_eq!(acl.len(), 0);
         assert!(others.iter().all(|k| acl.forgotten_timestamp(k) == 500));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replies to requests that came over a long path
+// ---------------------------------------------------------------------------------------------
+
+/// Sends the request body `body` as from `c` over `path` (hash size, hops; `None`: direct) and
+/// returns the one reply's plain text. A flood must be answered with a path return.
+fn ask(w: &mut World, c: &Client, ts: u32, body: &[u8], path: Option<(u8, u8)>) -> Vec<u8> {
+    let rep = w.nodes[0].pub_key();
+    let mut f = c.req(&rep, ts, body);
+    if let Some((hash_size, hops)) = path {
+        f = as_flood(&f, hash_size, hops);
+    }
+    let t = w.t;
+    w.inject(0, &f);
+    w.run(2500);
+    if path.is_some() {
+        // An advert timer may fire meanwhile.
+        let sent: Vec<_> = w
+            .frames_from(0, t)
+            .into_iter()
+            .map(|a| World::type_of(&a.2))
+            .filter(|&ty| ty != PAYLOAD_TYPE_ADVERT)
+            .collect();
+        assert_eq!(sent, [PAYLOAD_TYPE_PATH], "{path:?}");
+    }
+    let mut got = replies_to(w, 0, c, t);
+    assert_eq!(got.len(), 1, "{body:02x?} over {path:?}");
+    let reply = got.remove(0).1;
+    assert_eq!(&reply[..4], &ts.to_le_bytes());
+    reply
+}
+
+/// The paths of [`PATHS`] and a direct request, with the most bytes each reply may have.
+fn all_paths() -> impl Iterator<Item = (Option<(u8, u8)>, usize)> {
+    PATHS
+        .into_iter()
+        .map(|(h, n, max)| (Some((h, n)), max))
+        .chain([(None, direct_max())])
+}
+
+#[test]
+fn the_neighbour_list_holds_the_entries_that_fit_and_pages_on() {
+    let (mut w, c) = world_with_client();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    for (i, n) in w.nodes[0]
+        .role
+        .zc
+        .inner_mut()
+        .neighbours
+        .iter_mut()
+        .take(20)
+        .enumerate()
+    {
+        n.pub_key = [i as u8 + 1; 32];
+        n.heard_timestamp = i as u32 + 1;
+        n.snr = i as i8;
+    }
+    let mut ts = 200;
+    for (path, max) in all_paths() {
+        let mut offset = 0u16;
+        while offset < 20 {
+            ts += 1;
+            // Version 0, up to 255 entries from `offset`, oldest first, 4-byte key prefixes.
+            let [lo, hi] = offset.to_le_bytes();
+            let r = ask(&mut w, &c, ts, &[0x06, 0, 255, lo, hi, 1, 4], path);
+            let fit = (max - 8).min(130) / 9;
+            let sent = fit.min(usize::from(20 - offset));
+            assert_eq!(u16::from_le_bytes([r[4], r[5]]), 20, "total");
+            assert_eq!(
+                usize::from(u16::from_le_bytes([r[6], r[7]])),
+                sent,
+                "count over {path:?}"
+            );
+            for (k, e) in r[8..8 + 9 * sent].chunks(9).enumerate() {
+                let i = offset as u8 + k as u8;
+                assert_eq!(&e[..4], &[i + 1; 4]);
+                assert_eq!(e[8], i);
+            }
+            assert!(r[8 + 9 * sent..].iter().all(|&b| b == 0), "nothing more");
+            offset += sent as u16;
+        }
+    }
+}
+
+#[test]
+fn the_access_list_holds_the_entries_that_fit() {
+    let (mut w, c) = world_with_client();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    for seed in 100..129 {
+        let id = Client::new(seed).id;
+        let acl = &mut w.nodes[0].role.zc.inner_mut().acl;
+        acl.put_client(id.identity(), 0).expect("room").permissions = PERM_ACL_READ_WRITE;
+    }
+    let want: Vec<u8> = w.nodes[0]
+        .role
+        .handler()
+        .acl()
+        .iter()
+        .flat_map(|e| [&e.id.pub_key[..6], &[e.permissions]].concat())
+        .collect();
+    assert_eq!(want.len(), 30 * 7);
+    for (ts, (path, max)) in (200..).zip(all_paths()) {
+        let r = ask(&mut w, &c, ts, &[0x05, 0, 0], path);
+        let n = (max - 4) / 7 * 7;
+        assert_eq!(&r[4..4 + n], &want[..n], "{path:?}");
+        assert!(r[4 + n..].iter().all(|&b| b == 0), "{path:?}");
+    }
+}
+
+#[test]
+fn telemetry_holds_the_records_that_fit() {
+    let (mut w, c) = world_with_client();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    w.nodes[0].rig.board.extra_temperatures = 50;
+    for (ts, (path, max)) in (200..).zip(all_paths()) {
+        let r = ask(&mut w, &c, ts, &[0x03, 0], path);
+        // The voltage, then as many 4-byte temperature records as the rest holds.
+        let sensors = (max - 8) / 4;
+        assert_eq!(&r[4..8], &[1, LPP_VOLTAGE, 0x01, 0x90]);
+        for (i, rec) in r[8..8 + 4 * sensors].chunks(4).enumerate() {
+            assert_eq!(rec, [2 + i as u8, 103, 0, 200], "{path:?}");
+        }
+        assert!(r[8 + 4 * sensors..].iter().all(|&b| b == 0), "{path:?}");
+    }
+}
+
+#[test]
+fn a_long_owner_info_is_answered_over_every_path() {
+    let (mut w, c) = world_with_client();
+    w.run(2);
+    admin_login(&mut w, 0, &c, 100);
+    let prefs = &mut w.nodes[0].role.zc.inner_mut().prefs;
+    set_cstr(&mut prefs.node_name, &"n".repeat(31));
+    set_cstr(&mut prefs.owner_info, &"o".repeat(119));
+    let mut full = Vec::new();
+    for (ts, (path, max)) in (200..).zip(all_paths()) {
+        let r = ask(&mut w, &c, ts, &[0x07], path);
+        if full.is_empty() {
+            let version = w.nodes[0].role.handler().fw_version();
+            full = std::format!("{version}\n{}\n{}", "n".repeat(31), "o".repeat(119)).into_bytes();
+        }
+        let n = full.len().min(max - 4);
+        assert_eq!(&r[4..4 + n], &full[..n], "{path:?}");
+        assert!(r[4 + n..].iter().all(|&b| b == 0), "{path:?}");
+    }
+}
+
+/// The replies of a fixed size fit behind the longest path.
+#[test]
+fn fixed_size_replies_are_sent_over_every_path() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    for (ts, (hash_size, hops, _)) in (100..).step_by(10).zip(PATHS) {
+        let t = w.t;
+        let login = c.login(&rep, ts, b"password", ROUTE_TYPE_DIRECT);
+        w.inject(0, &as_flood(&login, hash_size, hops));
+        w.run(2500);
+        let r = replies_to(&w, 0, &c, t);
+        assert_eq!(r.len(), 1, "login over {hops} hops");
+        assert_eq!(r[0].1[6], 1);
+        let status = ask(&mut w, &c, ts + 1, &[0x01], Some((hash_size, hops)));
+        assert_eq!(u16::from_le_bytes([status[4], status[5]]), 4000);
+    }
+}
+
+/// An anonymous region list (direct requests only) holds the whole names that a datagram
+/// carries.
+#[test]
+fn a_long_region_list_is_answered_with_whole_names() {
+    let (mut w, c) = world_with_client();
+    let rep = w.nodes[0].pub_key();
+    w.run(2);
+    admin_login(&mut w, 0, &c, T0_RTC - 100);
+    let names: Vec<_> = (0..20).map(|i| std::format!("region{i:04}")).collect();
+    for name in &names {
+        console(&mut w, 0, &std::format!("region put {name}"));
+        console(&mut w, 0, &std::format!("region allowf {name}"));
+    }
+    let mut plain = T0_RTC.to_le_bytes().to_vec();
+    plain.extend_from_slice(&[0x01, 0]);
+    let mut payload = vec![rep.pub_key[0]];
+    payload.extend_from_slice(&c.pubk());
+    let mut ct = [0u8; 200];
+    let n = encrypt_then_mac(&c.secret(&rep), &mut ct, &plain);
+    payload.extend_from_slice(&ct[..n]);
+    let t = w.t;
+    let frame = build(
+        ROUTE_TYPE_DIRECT,
+        PAYLOAD_TYPE_ANON_REQ,
+        None,
+        &[],
+        &payload,
+    );
+    w.inject(0, &frame);
+    w.run(2500);
+    let r = replies_to(&w, 0, &c, t);
+    assert_eq!(r.len(), 1);
+    let list = core::str::from_utf8(c_str(&r[0].1[8..])).expect("text");
+    let got: Vec<_> = list.split(',').collect();
+    // `*` and 14 names of 10 bytes and a comma in the 159 bytes after the clock.
+    assert_eq!(got[0], "*");
+    assert_eq!(got[1..], names[..14]);
 }

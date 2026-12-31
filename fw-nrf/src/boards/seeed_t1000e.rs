@@ -114,7 +114,6 @@ pub static SPEC: BoardSpec = BoardSpec {
     display: None,
     // The nRF52840's REG1 runs in DC-DC mode (MeshCore `NRF52BoardDCDC`).
     nrf_dcdc_reg1: true,
-    lfxo_ppm: 50,
     xtal: None,
     // reset-gpios = <&gpio1 10 GPIO_ACTIVE_LOW>.
     lora_nreset: (1, 10),
