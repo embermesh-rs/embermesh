@@ -57,6 +57,18 @@ pub trait RepeaterExt {
     /// without an extension has [`NoHost`] there and so no byte of it.)
     type Host: HostSlot;
 
+    /// How the extension's command lines start whose rest is a secret, such as `b"my key "`. The
+    /// local console echoes `*` for the rest, also while the extension is off or left out of a
+    /// start. The extension gets such a line in [`Self::cli`], whole. If it does not take the line,
+    /// or is off, the reply is `Unknown command`: the repeater's own commands never see the line,
+    /// because some of their replies repeat it.
+    ///
+    /// Compared byte for byte, after leading spaces and a request tag. So take in
+    /// [`Self::cli`] only lines that are written exactly so, and choose a start that no command
+    /// of the repeater has. A start has at least two bytes, does not begin with a space and has no
+    /// `|` as its third byte: the build fails otherwise.
+    const SECRET_LINES: &'static [&'static [u8]] = &[];
+
     /// Before the radio and the role start: read the guard record, count the boot, write it.
     ///
     /// `unclean` is how many starts in a row failed before this one, as the platform counts them:
@@ -99,9 +111,9 @@ pub trait RepeaterExt {
     /// Offers a CLI line: the raw bytes, without leading spaces and without a request tag
     /// (`xy|`), which the role puts in front of the reply itself. The reply goes to `reply`; a
     /// remote admin gets as much of it as fits a packet
-    /// ([`REMOTE_REPLY_MAX`](crate::cli::REMOTE_REPLY_MAX)). Lines that hold a secret, and the
-    /// commands the owner needs to get the node back (`ext`, `reboot`, `erase` and others), are
-    /// never offered.
+    /// ([`REMOTE_REPLY_MAX`](crate::cli::REMOTE_REPLY_MAX)). Lines that hold a secret of the
+    /// repeater, and the commands the owner needs to get the node back (`ext`, `reboot`, `erase`
+    /// and others), are never offered.
     fn cli(&mut self, line: &[u8], from: Sender, reply: &mut String<LOCAL_REPLY_MAX>) -> ExtCli;
 
     /// Once per role step: process the queued input. Not while a [`Self::persist`] is
@@ -139,6 +151,20 @@ pub trait RepeaterExt {
     /// Not called when a start goes without the extension ([`crash`]): none of its hooks ran in
     /// that start, so its state is still the blank. Nor after a factory reset.
     fn on_switched_off(&mut self) {}
+}
+
+/// Whether every one of [`RepeaterExt::SECRET_LINES`] can match a command, and hides all that
+/// follows it. A tag is only seen in a line of five bytes, so behind a start of one byte the first
+/// character of the secret would show; and a `|` as the third byte reads as the end of a tag.
+pub(crate) const fn secret_lines_are_valid(lines: &[&[u8]]) -> bool {
+    let mut i = 0;
+    while i < lines.len() {
+        if matches!(lines[i], [] | [_] | [b' ', ..] | [_, _, b'|', ..]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// The build without an extension: zero size, and every hook does nothing.
@@ -687,6 +713,16 @@ mod tests {
         );
         assert_eq!(x.0, [(id.identity().pub_key, 77)]);
         x.on_switched_off();
+    }
+
+    #[test]
+    fn a_secret_line_must_start_with_something() {
+        assert!(secret_lines_are_valid(NoExt::SECRET_LINES));
+        assert!(secret_lines_are_valid(&[b"a ", b"key load "]));
+        assert!(!secret_lines_are_valid(&[b"a ", b""]));
+        assert!(!secret_lines_are_valid(&[b" a "]));
+        assert!(!secret_lines_are_valid(&[b"a"]));
+        assert!(!secret_lines_are_valid(&[b"ab|c "]));
     }
 
     #[test]

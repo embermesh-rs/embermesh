@@ -12,7 +12,8 @@
 //! Beyond ZephCore:
 //!
 //! * The value typed after a secret's `set` (see [`is_secret_entry`]) echoes as `*`, as on the
-//!   observer. ZephCore echoes it in clear.
+//!   observer. ZephCore echoes it in clear. In an image with an extension, so does the rest of a
+//!   line that starts as one of the extension's secret lines ([`CliConsole::poll_input_with`]).
 //! * While a CA paste runs ([`CliConsole::poll_input`] with `paste`), ESC or Ctrl-C aborts it,
 //!   and a CRLF or LFCR pair counts as one line end only once. In ZephCore's rule a terminator
 //!   right after a pair is the tail of another pair, so the lone CR a terminal sends after a
@@ -50,10 +51,7 @@ const SECRET_PREFIXES: [&[u8]; 9] = [
 /// `server_uplink::command` strips it) is skipped first. The observer's console and
 /// [`CliConsole`] both mask with it.
 pub fn is_secret_entry(line: &[u8]) -> bool {
-    let mut line = line.trim_ascii_start();
-    if line.len() > 4 && line[2] == b'|' {
-        line = &line[3..];
-    }
+    let line = without_tag(line);
     if SECRET_PREFIXES.iter().any(|p| line.starts_with(p)) {
         return true;
     }
@@ -64,6 +62,16 @@ pub fn is_secret_entry(line: &[u8]) -> bool {
             digits > 0 && r[digits..].starts_with(b".password ")
         })
         .unwrap_or(false)
+}
+
+/// The command in a line: without leading spaces and an `xx|` tag.
+fn without_tag(line: &[u8]) -> &[u8] {
+    let line = line.trim_ascii_start();
+    if line.len() > 4 && line[2] == b'|' {
+        &line[3..]
+    } else {
+        line
+    }
 }
 
 /// What [`CliConsole::poll_input`] found.
@@ -142,6 +150,18 @@ impl<const N: usize> CliConsole<N> {
     /// [`ConsoleInput::Abort`], and a terminator right after a collapsed CRLF or LFCR pair ends
     /// a line (the empty one that closes the paste) instead of being skipped as another tail.
     pub fn poll_input(&mut self, io: &mut dyn Console, paste: bool) -> Option<ConsoleInput<N>> {
+        self.poll_input_with(io, paste, &[])
+    }
+
+    /// As [`poll_input`](Self::poll_input), and what follows one of the line starts in `secret`
+    /// echoes as `*` too. They are found as those of [`is_secret_entry`] are: byte for byte, after
+    /// leading spaces and a tag. The line returned holds what was typed.
+    pub fn poll_input_with(
+        &mut self,
+        io: &mut dyn Console,
+        paste: bool,
+        secret: &[&[u8]],
+    ) -> Option<ConsoleInput<N>> {
         let mut one = [0u8; 1];
         while io.read(&mut one) == 1 {
             let byte = one[0];
@@ -174,7 +194,8 @@ impl<const N: usize> CliConsole<N> {
                     }
                 }
                 _ => {
-                    let secret = is_secret_entry(&self.buf);
+                    let secret = is_secret_entry(&self.buf)
+                        || secret.iter().any(|s| without_tag(&self.buf).starts_with(s));
                     if self.buf.len() < N.saturating_sub(1) && self.buf.push(byte).is_ok() {
                         io.write(if secret {
                             b"*"
@@ -318,6 +339,73 @@ mod tests {
         feed(&mut io, b"set mqtt.password ab\x7Fc\r");
         assert_eq!(&ed.poll_line(&mut io).unwrap()[..], b"set mqtt.password ac");
         assert_eq!(io.output_str(), "set mqtt.password **\x08 \x08*");
+    }
+
+    /// What the console shows of `typed`, and the line it returns.
+    fn typed_with(typed: &[u8], secret: &[&[u8]]) -> (std::string::String, Vec<u8>) {
+        let mut io = BufConsole::<512>::new();
+        let mut ed = CliConsole::<256>::new();
+        feed(&mut io, typed);
+        feed(&mut io, b"\r");
+        let Some(ConsoleInput::Line(l)) = ed.poll_input_with(&mut io, false, secret) else {
+            panic!("no line");
+        };
+        (io.output_str().into(), l.to_vec())
+    }
+
+    #[test]
+    fn lines_the_caller_calls_secret_echo_as_stars_too() {
+        let secret: &[&[u8]] = &[b"key load ", b"pin "];
+        for (typed, echo) in [
+            ("key load 1/3 aB|c", "key load ********"),
+            ("pin 1", "pin *"),
+            ("  key load ab", "  key load **"),
+            ("xy|key load ab", "xy|key load **"),
+            (" xy|pin ab", " xy|pin **"),
+            // A space after the start is a part of the secret.
+            ("pin  1", "pin **"),
+            // The ones every console knows stay.
+            ("password pw", "password **"),
+            // Not one of them. Commands are in lower case.
+            ("key loads ab", "key loads ab"),
+            ("key load", "key load"),
+            ("KEY LOAD ab", "KEY LOAD ab"),
+            ("xyz|pin ab", "xyz|pin ab"),
+            ("get pin ab", "get pin ab"),
+        ] {
+            let (shown, line) = typed_with(typed.as_bytes(), secret);
+            assert_eq!(shown, echo, "{typed}");
+            assert_eq!(line, typed.as_bytes());
+        }
+        assert_eq!(typed_with(b"pin 1", &[]).0, "pin 1");
+    }
+
+    #[test]
+    fn backspace_over_the_start_of_a_secret_line_ends_the_stars() {
+        // Two characters, then back over them and the space: `pin` alone is no secret line.
+        let (shown, line) = typed_with(b"pin ab\x7F\x7F\x7Fs c", &[b"pin "]);
+        assert_eq!(shown, "pin **\x08 \x08\x08 \x08\x08 \x08s c");
+        assert_eq!(line, b"pins c");
+        // And back into it.
+        let (shown, line) = typed_with(b"pin a\x08\x08 bc", &[b"pin "]);
+        assert_eq!(shown, "pin *\x08 \x08\x08 \x08 **");
+        assert_eq!(line, b"pin bc");
+    }
+
+    #[test]
+    fn a_secret_line_in_pieces_and_too_long_shows_nothing_of_the_secret() {
+        let mut io = BufConsole::<512>::new();
+        let mut ed = CliConsole::<8>::new();
+        for part in [&b"pi"[..], b"n", b" ", b"12", b"3456\r"] {
+            feed(&mut io, part);
+            if let Some(l) = ed.poll_input_with(&mut io, false, &[b"pin "]) {
+                assert_eq!(
+                    l,
+                    ConsoleInput::Line(heapless::Vec::from_slice(b"pin 123").unwrap())
+                );
+            }
+        }
+        assert_eq!(io.output_str(), "pin ***");
     }
 
     #[test]

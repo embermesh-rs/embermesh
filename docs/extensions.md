@@ -129,12 +129,33 @@ A node whose private key is not clamped gets a different result from its peer, s
 - Keep the results in a cache of a fixed size, and limit how often you ask, also for nodes on the list. Else a
   packet with a forged sender can keep the node busy.
 
+### Commands that carry a secret
+
+List how such a command starts, and the console echoes `*` for everything after it:
+
+```rust
+const SECRET_LINES: &'static [&'static [u8]] = &[b"my key "];
+```
+
+- You get the whole line in `cli`, as it was typed. Do not repeat the secret in a reply or a log, and wipe your
+  copies.
+- The start is compared byte for byte, after leading spaces and a request tag (`xy|`). **Take only lines that are
+  written exactly so.** The console shows a mistyped line, such as `My key ...` or `my  key ...`.
+- The stars also appear while the extension is off, left out of a start or during a `region load`. The answer is
+  then `Unknown command`, as when you return `NotMine`. The repeater's own commands never see the line, because
+  some of their errors repeat it. So choose a start that no command of the repeater has.
+- The fault console echoes nothing.
+- The stars hide the secret on the node's console only. A terminal program with local echo still shows it. A
+  remote admin's line arrives encrypted, and what the admin's app shows is up to the app. Refuse the line for
+  `Sender::Remote` if it must not travel by radio.
+- The build fails if a start has fewer than two characters, begins with a space or has `|` as its third character.
+
 ### Commands you never get
 
 These lines go straight to the repeater's own commands, with or without a request tag, from the
 console and from a remote admin:
 
-- Lines with a secret: `password <pw>`, `set guest.password`, `set ro.password`, `set prv.key`,
+- Lines with a secret of the repeater: `password <pw>`, `set guest.password`, `set ro.password`, `set prv.key`,
   `set bridge.secret`, and the WiFi and MQTT passwords. A mistyped line is not recognised, and you get
   it like any other: do not log or store lines you do not know.
 - What the owner needs to get the node back: every line that starts with `reboot`, `clkreboot`,
@@ -512,6 +533,7 @@ a bench image: it is never released or signed. Do not flash it to a node in use.
 | `probe overlay on`, `probe overlay off` | Turns the node's local adverts off, and gives the setting back |
 | `probe send` | Sends one packet to the nodes in range. The only thing it ever sends |
 | `probe restart` | Restarts the node |
+| `probe secret <text>` | Shows how many characters came. The console echoes `*` for the text |
 | `probe crash` | Crashes at once |
 | `probe crash-boot <1-5>` | Restarts. That many starts then crash, one after the other |
 | `probe hang-boot [1-5]` | The same, but the starts hang, and the watchdog ends each after 30 seconds. Without a number, one start |

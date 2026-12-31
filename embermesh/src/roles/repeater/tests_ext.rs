@@ -166,6 +166,9 @@ impl Probe {
 impl RepeaterExt for Probe {
     type Host = ExtHost;
 
+    // The second one starts like the CLI's own `set`, whose error repeats the line.
+    const SECRET_LINES: &'static [&'static [u8]] = &[b"mine key ", b"set mine.key "];
+
     async fn early_boot<S: Storage>(&mut self, _st: &mut ExtStore<'_, S>, unclean: u8) {
         self.note_store::<S>();
         self.s.borrow_mut().unclean = Some(unclean);
@@ -1287,6 +1290,74 @@ fn a_command_can_store_and_restart() {
     n.step(n.t + REBOOT_DELAY_MS);
     assert_eq!(n.halted, Some(Halt::Reboot(RebootKind::Normal)));
     assert_eq!(n.events().last().unwrap(), "halt OnRequest");
+}
+
+/// The console shows none of the secret, whatever state the extension is in, and neither does the
+/// reply if the extension does not take the line.
+#[test]
+fn a_secret_line_of_the_extension_never_shows() {
+    const SECRET: &str = "hunter2 B";
+    let stars = "*".repeat(SECRET.len());
+    let off = |n: &mut XNode| assert!(n.say("ext off").starts_with("OK"));
+    let left_out = || XNode::boot_after(LEAVE_OUT_AT, x_store(), Script::default()).quiet();
+    for start in ["mine key ", "set mine.key "] {
+        for tag in ["", "xy|"] {
+            let line = format!("{start}{SECRET}");
+            for state in ["on", "refused", "off", "left out", "load", "remote"] {
+                let mut n = if state == "left out" {
+                    left_out()
+                } else {
+                    XNode::new()
+                };
+                match state {
+                    "off" => off(&mut n),
+                    "load" => assert_eq!(n.say("region load"), ""),
+                    _ => {}
+                }
+                n.s.borrow_mut().claim = state == "on";
+                // `region load` was offered too.
+                n.s.borrow_mut().lines.clear();
+                let typed = format!("{tag}{line}");
+                let at = format!("{state}: {tag}{start}");
+                let before = n.rig.console.output.len();
+                let got = if state == "remote" {
+                    let c = n.login();
+                    n.remote(&c, 200, &typed).unwrap()
+                } else {
+                    let got = n.say(&format!("  {typed}"));
+                    let shown = &n.rig.console.output_str()[before..];
+                    assert!(
+                        shown.starts_with(&format!("  {tag}{start}{stars}\r\n")),
+                        "{at}: {shown:?}"
+                    );
+                    assert!(!shown.contains("hunter"), "{at}: {shown}");
+                    got
+                };
+                if state == "on" {
+                    assert!(got.contains("hijacked"), "{at}: {got}");
+                } else {
+                    assert_eq!(got, format!("{tag}Unknown command"), "{at}");
+                }
+                // It gets the whole line, but not while it is off.
+                let lines: Vec<_> = n.s.borrow().lines.iter().map(|l| l.0.clone()).collect();
+                if matches!(state, "on" | "refused" | "remote") {
+                    assert_eq!(lines, [line.as_bytes()], "{at}");
+                } else {
+                    assert!(lines.is_empty(), "{at}");
+                }
+            }
+        }
+    }
+    // A tag that is not text: the CLI gets the line.
+    let mut n = XNode::new();
+    n.rig.console.push_input(b"\xFF\xFE|set mine.key hunter2\r");
+    n.run(2);
+    let shown = &n.rig.console.output;
+    assert!(!shown.windows(6).any(|w| w == b"hunter"));
+    // A line that only starts like one goes on to the CLI, as before.
+    let mut n = XNode::new();
+    assert_eq!(n.say("set mine.keys a"), "unknown config: mine.keys a");
+    assert_eq!(n.say("set flood.max 9"), "OK");
 }
 
 /// What the owner needs to get the node back, and what holds a secret, never reaches an extension

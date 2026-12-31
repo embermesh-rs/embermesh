@@ -287,6 +287,16 @@ fn other_lines_are_not_taken_and_wrong_ones_are_explained() {
 }
 
 #[test]
+fn a_secret_is_counted_and_not_repeated() {
+    let mut x = ExtProbe::blank();
+    let mut reply = String::new();
+    let line = b"probe secret ab c";
+    assert!(ExtProbe::SECRET_LINES.iter().any(|s| line.starts_with(s)));
+    x.cli(line, Sender::Local, &mut reply);
+    assert_eq!(reply, "> 4 characters");
+}
+
+#[test]
 fn the_longest_replies_are_whole() {
     let most = Cell::new(u32::MAX);
     let mut x = ExtProbe {

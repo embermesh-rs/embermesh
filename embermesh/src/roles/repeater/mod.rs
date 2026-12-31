@@ -72,6 +72,7 @@ use crate::ext::timesync::MeshTimeSync;
 use crate::extension::crash::Start;
 use crate::extension::{
     ExtCli, ExtEnv, FwdCounters, HaltCause, NoExt, RepeaterExt, SendResult, Sender,
+    secret_lines_are_valid,
 };
 use crate::policy::ZcPolicy;
 use crate::prefs::{NodePrefs, cstr_bytes};
@@ -101,6 +102,8 @@ const INITIAL_ADVERT_SEND_DELAY_MS: u32 = 500;
 const TEMP_RADIO_DELAY_MS: u32 = 2000;
 /// Longest `tempradio` timeout, in minutes (the CLI refuses a longer one).
 const MAX_TEMP_RADIO_MINS: u32 = crate::effects::TEMPRADIO_MAX_MINS;
+/// The CLI's reply to a line that is no command.
+const UNKNOWN_COMMAND: &str = "Unknown command";
 /// The dead-pair filter's hourly tick: forgets old pairs and halves the rates.
 const FILTER_TICK_MS: u64 = 60 * 60 * 1000;
 /// A pair that died or revived is saved this long after the change.
@@ -230,6 +233,10 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
             assert!(
                 !X::PRESENT || (!A::PRESENT && B::KIND.is_none()),
                 "an extension cannot be combined with an uplink or a bridge"
+            );
+            assert!(
+                secret_lines_are_valid(X::SECRET_LINES),
+                "a start in SECRET_LINES is too short, begins with a space or looks like a tag"
             );
             assert!(
                 X::PRESENT == X::Host::PRESENT,
@@ -520,7 +527,10 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
     fn service_console(&mut self, sys: &mut Sys<'_>) {
         loop {
             let paste = server_uplink::pasting(&self.zc.inner().uplink);
-            let Some(input) = self.console.poll_input(&mut *sys.console, paste) else {
+            let input = self
+                .console
+                .poll_input_with(&mut *sys.console, paste, X::SECRET_LINES);
+            let Some(input) = input else {
                 break;
             };
             begin_reply(&mut *sys.console);
@@ -824,6 +834,9 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
     /// answers itself so that they work whatever the extension does. A line with a secret or a
     /// command the owner needs to get the node back is not offered ([`owner_only`]). Not during a
     /// region load, which takes every line. The request tag is reflected as for every other command.
+    ///
+    /// One of [`RepeaterExt::SECRET_LINES`] that the extension does not take ends here too, also in
+    /// a region load: some replies of the CLI repeat the line.
     fn ext_command<const N: usize>(
         &mut self,
         cmd: &[u8],
@@ -831,10 +844,15 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
         reply: &mut String<N>,
         sys: &mut Sys<'_>,
     ) -> Option<Effects> {
-        if !X::PRESENT || self.zc.inner().regions.load.is_active() {
+        if !X::PRESENT {
             return None;
         }
         let (tag, line) = server_uplink::split_tag(cmd)?;
+        let loading = self.zc.inner().regions.load.is_active();
+        let secret = X::SECRET_LINES.iter().any(|s| line.starts_with(s)) && !owner_only(line);
+        if loading && !secret {
+            return None;
+        }
         let answer = |reply: &mut String<N>, text: &str| {
             reply.clear();
             for part in [tag, text] {
@@ -851,8 +869,12 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
             b"ext on" => false,
             b"ext off" => true,
             _ => {
-                if !self.zc.inner().ext_active() || owner_only(line) {
-                    return None;
+                if loading || !self.zc.inner().ext_active() || owner_only(line) {
+                    if !secret {
+                        return None;
+                    }
+                    answer(reply, UNKNOWN_COMMAND);
+                    return Some(fx);
                 }
                 let mut text = String::<{ cli::LOCAL_REPLY_MAX }>::new();
                 let done = self.zc.inner_mut().ext.cli(line, from, &mut text);
@@ -862,10 +884,12 @@ impl<R: Radio, A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterRole<R, A, 
                         fx.save = self.want_persist();
                     }
                     self.ext_restart(restart);
+                } else if secret {
+                    answer(reply, UNKNOWN_COMMAND);
                 }
                 // It can echo a secret, as every reply.
                 wipe(text);
-                return (done != ExtCli::NotMine).then_some(fx);
+                return (secret || done != ExtCli::NotMine).then_some(fx);
             }
         };
         if from == Sender::Remote && !REMOTE_MAY_SWITCH {

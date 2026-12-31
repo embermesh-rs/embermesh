@@ -44,7 +44,7 @@ const GUARD_LEN: usize = 5;
 const HANG: u8 = 0x80;
 
 const USAGE: &str = "Error: probe [store|env|commit|overlay on|overlay off|send|restart|crash|\
-                     crash-boot <1-5>|hang-boot [1-5]]";
+                     crash-boot <1-5>|hang-boot [1-5]|secret <text>]";
 const LOCAL_ONLY: &str = "Error: only on the local console";
 
 // The usage text and the parser take one digit.
@@ -323,6 +323,10 @@ impl ExtProbe {
                 reply.write_str("OK - restarting")
             }
             b"crash" => panic!("ext-probe: crash asked for"),
+            // It came whole although the console showed stars. Never the text itself.
+            [b's', b'e', b'c', b'r', b'e', b't', b' ', text @ ..] => {
+                write!(reply, "> {} characters", text.len())
+            }
             _ => match failing_starts(cmd) {
                 Some((n, how)) => {
                     self.want_crashes = n | how;
@@ -456,6 +460,8 @@ fn count(c: &Cell<u32>) {
 
 impl RepeaterExt for ExtProbe {
     type Host = ExtHost;
+
+    const SECRET_LINES: &'static [&'static [u8]] = &[b"probe secret "];
 
     async fn early_boot<S: Storage>(&mut self, st: &mut ExtStore<'_, S>, unclean: u8) {
         self.unclean = unclean;
