@@ -11,7 +11,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
 import zlib
 from pathlib import Path
@@ -996,6 +995,10 @@ class TargetSpec(unittest.TestCase):
                 spec.without_frame_pointer(builtin)
 
     def test_the_build_uses_the_file(self):
+        try:
+            import tomllib  # Python 3.11
+        except ImportError:
+            self.skipTest("needs Python 3.11 for tomllib")
         fw = TOOLS.parent
         config = tomllib.loads((fw / ".cargo" / "config.toml").read_text(encoding="utf-8"))
         self.assertEqual(fw / config["build"]["target"], spec.FILE)
