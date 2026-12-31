@@ -193,13 +193,15 @@ makes the pair live again at once. A refused request waits at most an hour for t
 one, so a target that comes back is found.
 
 **Sweepers.** A requester that asks many targets, each only now and then, never builds a dead pair.
-The repeater also follows each requester across all its targets. One with **16 requests to at least
-8 different targets over at least 2 hours** and no reply to it in that time is a sweeper: the
+The repeater also follows each requester across all its targets. One with **16 requests to about 8
+or more different targets over at least 2 hours** and no reply to it in that time is a sweeper: the
 repeater forwards one of its requests per hour, whatever the target. Requests to a target that has
 answered it (and whose pair is not dead) still pass. A reply to it from one of the targets it asked
-ends this at once; a reply from any other node, such as traffic to another node with the same
-1-byte hash, does not. 16 requesters are followed, in RAM only: a restart forgets them, and one not
-heard for 24 hours is forgotten.
+ends this at once. A reply from another node, such as traffic to another node with the same 1-byte
+hash as the requester, usually does not. Both are approximate, because the repeater tells targets
+apart by only 5 bits of their hash, so by 32 values: two targets with the same value count as one,
+and a reply from a node with the same value as a target it asked ends this too. 16 requesters are
+followed, in RAM only: a restart forgets them, and one not heard for 24 hours is forgotten.
 
 The filter knows a requester only by the bytes in the packet (1 byte of a request's sender, 4 of a
 login's), and anyone can forge those. So a sender nearby can make somebody else look like a sweeper

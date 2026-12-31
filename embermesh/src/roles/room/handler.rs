@@ -1171,7 +1171,7 @@ impl<A: UplinkHook> RoomMesh<A> {
                 ctx,
                 h,
                 out,
-                reply_delay_ms(out.is_none()),
+                reply_delay_ms(job.is_flood, out.is_none()),
                 job.hash_size,
                 &job.scope,
             );

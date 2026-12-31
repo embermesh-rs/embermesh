@@ -440,10 +440,22 @@ impl Client {
         self.datagram(rep, PAYLOAD_TYPE_REQ, &plain, ROUTE_TYPE_DIRECT)
     }
     fn txt(&self, rep: &Identity, ts: u32, flags: u8, text: &str) -> Vec<u8> {
+        self.txt_via(rep, ts, flags, text, ROUTE_TYPE_DIRECT)
+    }
+    fn txt_via(&self, rep: &Identity, ts: u32, flags: u8, text: &str, route: u8) -> Vec<u8> {
         let mut plain = ts.to_le_bytes().to_vec();
         plain.push(flags << 2);
         plain.extend_from_slice(text.as_bytes());
-        self.datagram(rep, PAYLOAD_TYPE_TXT_MSG, &plain, ROUTE_TYPE_DIRECT)
+        self.datagram(rep, PAYLOAD_TYPE_TXT_MSG, &plain, route)
+    }
+    /// A path return that gives `rep` a one-hop path to this client.
+    fn path(&self, rep: &Identity) -> Vec<u8> {
+        self.datagram(
+            rep,
+            PAYLOAD_TYPE_PATH,
+            &[1, 0x33, 0xFF, 0],
+            ROUTE_TYPE_DIRECT,
+        )
     }
     /// Decrypts a reply (RESPONSE, TXT_MSG or the PATH return around one) from `rep`.
     fn open(&self, rep: &Identity, frame: &[u8]) -> Option<Vec<u8>> {
@@ -1796,30 +1808,44 @@ fn setperm_takes_both_formats_and_get_acl_lists_the_entries() {
     );
 }
 
-/// A CLI reply that goes by a known path has no wait.
+/// A CLI reply waits when the command came in by flood or when the reply floods: the neighbours are
+/// then forwarding a packet. Only a direct reply to a direct command goes at once.
 #[test]
-fn a_direct_cli_reply_is_sent_at_once() {
-    let (mut w, c) = world_with_client();
-    let rep = w.nodes[0].pub_key();
-    admin_login(&mut w, 0, &c, 100);
-    let path = c.datagram(
-        &rep,
-        PAYLOAD_TYPE_PATH,
-        &[1, 0x33, 0xFF, 0],
-        ROUTE_TYPE_DIRECT,
-    );
-    w.inject(0, &path);
-    w.run(100);
-    let t = w.t;
-    w.inject(
-        0,
-        &c.txt(&rep, T0_RTC + 10_000, TXT_TYPE_CLI_DATA, "get role"),
-    );
-    w.run(1_000);
-    let sent = w.frames_from(0, t);
-    assert_eq!(sent.len(), 1);
-    assert!(parse(&sent[0].2).is_route_direct());
-    assert!(sent[0].0 - t <= AT_ONCE_MS);
+fn a_cli_reply_waits_when_the_command_or_the_reply_floods() {
+    for (route, path_known) in [
+        (ROUTE_TYPE_FLOOD, true),
+        (ROUTE_TYPE_FLOOD, false),
+        (ROUTE_TYPE_DIRECT, false),
+        (ROUTE_TYPE_DIRECT, true),
+    ] {
+        let (mut w, c) = world_with_client();
+        let rep = w.nodes[0].pub_key();
+        admin_login(&mut w, 0, &c, 100);
+        if path_known {
+            w.inject(0, &c.path(&rep));
+            w.run(100);
+        }
+        let t = w.t;
+        let ts = T0_RTC + 10_000;
+        w.inject(
+            0,
+            &c.txt_via(&rep, ts, TXT_TYPE_CLI_DATA, "get role", route),
+        );
+        w.run(1_000);
+        let sent = w.frames_from(0, t);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(parse(&sent[0].2).is_route_direct(), path_known);
+        let wait = if route == ROUTE_TYPE_DIRECT && path_known {
+            0
+        } else {
+            FLOOD_REPLY_DELAY_MS
+        };
+        let after = sent[0].0 - t;
+        assert!(
+            (wait..=wait + AT_ONCE_MS).contains(&after),
+            "route {route}, path known {path_known}: after {after} ms"
+        );
+    }
 }
 
 #[test]

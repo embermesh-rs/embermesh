@@ -82,8 +82,8 @@ pub const MAX_NEIGHBOURS: usize = 50;
 /// Remote requests and commands queued between two polls.
 pub const JOB_QUEUE_DEPTH: usize = 4;
 /// Delay of a reply to a request (`SERVER_RESPONSE_DELAY`). None, as with the ACK below: the
-/// dispatcher's channel access decides when a reply goes on air (ZephCore 1.19.2). A CLI reply that
-/// floods does wait (`reply_delay_ms`).
+/// dispatcher's channel access decides when a reply goes on air (ZephCore 1.19.2). A CLI reply can
+/// have to wait (`reply_delay_ms`).
 pub const SERVER_RESPONSE_DELAY_MS: u32 = 0;
 /// Delay of the ACK of a legacy plain-text command (`TXT_ACK_DELAY`).
 pub const TXT_ACK_DELAY_MS: u32 = 0;
@@ -1405,7 +1405,7 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
             &temp[..5 + n],
             Envelope::V1,
         ) {
-            let delay = reply_delay_ms(out.is_none());
+            let delay = reply_delay_ms(job.is_flood, out.is_none());
             self.send_to_client(ctx, h, out, delay, job.hash_size, &job.scope);
         }
         temp.zeroize();

@@ -670,6 +670,94 @@ fn an_answered_span_survives_the_clock_wrap() {
     assert_eq!(f.num_dead(), 1);
 }
 
+/// A live pair whose streak began more than 65,535 minutes ago: the restart must not make it look
+/// young. Asked every 6.5 days, so it is never forgotten and has its eighth request after 45 days.
+#[test]
+fn a_latched_span_survives_a_restart_after_the_clock_wrap() {
+    const GAP: u16 = 9_360;
+    for answered in [false, true] {
+        let mut f = DeadPairFilter::new();
+        let p = req(0x80, 0xB1);
+        let mut t = 0u16;
+        if answered {
+            f.on_request(&p, t, true, SELF, true);
+            let r = reply(PAYLOAD_TYPE_RESPONSE, 0xB1, 0x80, ROUTE_TYPE_DIRECT);
+            f.note_reply(&r, t);
+        }
+        burst(&mut f, &p, &mut t, 8, GAP, true);
+        assert_eq!((f.slot(0).streak, f.num_dead()), (8, 0));
+        assert_ne!(f.slot(0).flags & F_SPAN, 0);
+        let span = if answered {
+            ANSWERED_SPAN_MIN
+        } else {
+            SPAN_MIN
+        };
+        // The streak is 7 gaps old: 15 minutes before the wrap, and 5 and 105 minutes after it.
+        for (since_last, true_age) in [(0, 65_520), (21, 5), (121, 105)] {
+            let now = t.wrapping_sub(GAP).wrapping_add(since_last);
+            assert_eq!(age(now, f.slot(0).t_streak), true_age);
+            let mut g = DeadPairFilter::new();
+            assert!(g.load_from_slice(&save(&f, now), 0));
+            assert_eq!(age(0, g.slot(0).t_streak), span);
+            g.hourly(60);
+            // The next request finds the pair dead, as it does without the restart.
+            g.on_request(&p, 70, true, SELF, true);
+            assert_eq!(g.num_dead(), 1, "answered {answered}, age {true_age}");
+        }
+    }
+}
+
+/// Runs of less than an hour, each with a save, never latch the span: the stored age must not creep
+/// past the wrap over them.
+#[test]
+fn short_runs_do_not_carry_a_streak_age_past_the_wrap() {
+    for answered in [false, true] {
+        let mut f = DeadPairFilter::new();
+        let p = req(0x80, 0xB1);
+        let mut t = 0u16;
+        if answered {
+            f.on_request(&p, t, true, SELF, true);
+            let r = reply(PAYLOAD_TYPE_RESPONSE, 0xB1, 0x80, ROUTE_TYPE_DIRECT);
+            f.note_reply(&r, t);
+        }
+        burst(&mut f, &p, &mut t, 7, 9_360, true);
+        assert_eq!((f.slot(0).streak, f.num_dead()), (7, 0));
+        // Fifteen minutes before an age that is stored as the span.
+        let mut blob = save(&f, WRAP_NEAR_MIN - 15);
+        for _ in 0..4 {
+            let mut g = DeadPairFilter::new();
+            assert!(g.load_from_slice(&blob, 0));
+            assert_eq!(g.slot(0).flags & F_SPAN, 0);
+            blob = save(&g, 50);
+        }
+        let mut g = DeadPairFilter::new();
+        assert!(g.load_from_slice(&blob, 0));
+        // The eighth unanswered request, then the one that finds the pair dead.
+        g.on_request(&p, 1, true, SELF, true);
+        g.on_request(&p, 2, true, SELF, true);
+        assert_eq!(g.num_dead(), 1, "answered {answered}");
+    }
+}
+
+/// Every other streak age is stored as it is.
+#[test]
+fn a_streak_age_the_clock_still_holds_is_stored_as_it_is() {
+    let mut f = DeadPairFilter::new();
+    let p = req(0x80, 0xB1);
+    f.on_request(&p, 0, true, SELF, true);
+    let stored = |f: &DeadPairFilter, now| {
+        let b = save(f, now);
+        u16::from_le_bytes([b[HDR_SIZE + 9], b[HDR_SIZE + 10]])
+    };
+    assert_eq!(stored(&f, 50), 50);
+    f.hourly(130);
+    assert_ne!(f.slot(0).flags & F_SPAN, 0);
+    for now in [130, 5_000, WRAP_NEAR_MIN - 1] {
+        assert_eq!(stored(&f, now), now);
+    }
+    assert_eq!(stored(&f, WRAP_NEAR_MIN), SPAN_MIN);
+}
+
 /// One request each to `n` targets from `first`, `gap` minutes apart from `*t`; returns how many
 /// were refused.
 fn sweep_targets(

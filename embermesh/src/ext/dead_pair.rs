@@ -68,6 +68,9 @@ pub const BLOB_MAX: usize = HDR_SIZE + SLOTS * REC_SIZE;
 /// Capacity of a CLI reply of this filter, terminator included (`CLI_REMOTE_REPLY_SIZE`).
 pub const REPLY_CAP: usize = 161;
 
+/// From this age on, a stored streak could wrap before the first hourly tick after a load.
+const WRAP_NEAR_MIN: u16 = u16::MAX - 2 * 60;
+
 const BLOB_MAGIC: u8 = b'F';
 const BLOB_VERSION: u8 = 3;
 
@@ -80,7 +83,8 @@ pub const F_DEAD: u8 = 4;
 /// A reply has been heard. Stored with the pair.
 pub const F_ANSWERED: u8 = 8;
 /// The unanswered requests have already spanned the pair's time (latched before the clock
-/// wraps). Not stored: a dead pair has it, a live one meets its span again from the stored age.
+/// wraps). Not stored: a dead pair has it, a live one meets its span again from the stored age
+/// ([`Slot::stored_streak_age`]).
 pub const F_SPAN: u8 = 16;
 
 /// One tracked pair. 16 bytes.
@@ -138,17 +142,33 @@ impl Requester {
 }
 
 impl Slot {
-    /// The pair's unanswered requests are spread over long enough for it to die.
-    fn span_met(&self, now: u16) -> bool {
-        if self.flags & F_SPAN != 0 {
-            return true;
-        }
-        let span = if self.flags & F_ANSWERED != 0 {
+    /// How long the pair's unanswered requests have to be spread over for it to die.
+    const fn span(&self) -> u16 {
+        if self.flags & F_ANSWERED != 0 {
             ANSWERED_SPAN_MIN
         } else {
             SPAN_MIN
-        };
-        self.streak > 0 && age(now, self.t_streak) >= span
+        }
+    }
+
+    /// The pair's unanswered requests are spread over long enough for it to die.
+    fn span_met(&self, now: u16) -> bool {
+        self.flags & F_SPAN != 0 || (self.streak > 0 && age(now, self.t_streak) >= self.span())
+    }
+
+    /// The age of the streak to store. The file has no [`F_SPAN`], so a live pair that has met its
+    /// span must not look young when it is loaded: once the minute clock has wrapped past the
+    /// streak's start, or would before the first hourly tick after a load latches the span again,
+    /// its span is stored instead. Near the wrap this does not need the latch, which a run shorter
+    /// than an hour never sets. ZephCore stores the age as the clock has it.
+    fn stored_streak_age(&self, now: u16) -> u16 {
+        let age = age(now, self.t_streak);
+        let live = self.flags & F_DEAD == 0;
+        if live && self.span_met(now) && !(self.span()..WRAP_NEAR_MIN).contains(&age) {
+            self.span()
+        } else {
+            age
+        }
     }
 }
 
@@ -1143,7 +1163,7 @@ pub struct SaveSource<'a> {
 
 impl SaveSource<'_> {
     /// Record: key[4], dst, flags (bits of ANON, DEAD, ANSWERED) | streak << 3, rate, refused, then
-    /// the ages of the three times, all little-endian.
+    /// the ages of the three times ([`Slot::stored_streak_age`] for the first), all little-endian.
     fn record(&self, s: &Slot) -> [u8; REC_SIZE] {
         let mut r = [0u8; REC_SIZE];
         r[0..4].copy_from_slice(&s.key);
@@ -1151,7 +1171,7 @@ impl SaveSource<'_> {
         r[5] = ((s.flags >> 1) & 0x07) | ((s.streak & 0x1F) << 3);
         r[6] = s.rate;
         r[7..9].copy_from_slice(&s.refused.to_le_bytes());
-        r[9..11].copy_from_slice(&age(self.now, s.t_streak).to_le_bytes());
+        r[9..11].copy_from_slice(&s.stored_streak_age(self.now).to_le_bytes());
         r[11..13].copy_from_slice(&age(self.now, s.t_fwd).to_le_bytes());
         r[13..15].copy_from_slice(&age(self.now, s.t_use).to_le_bytes());
         r

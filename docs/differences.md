@@ -563,8 +563,9 @@ Stock MeshCore has nothing like it. Room servers and sensors do not forward, so 
   over at least 2 hours, the pair is dead: one request per hour is relayed (the probe) and the rest
   are refused. A pair that has been answered is dead only after 7 days without a reply. Any
   `RESPONSE`, `PATH` or `TXT_MSG` from the target to the requester, flood or direct, makes the pair
-  live again. A requester with 16 requests to at least 8 targets over at least 2 hours and no reply
-  is a sweeper and gets one request per hour relayed, except to targets that have answered it; 16
+  live again. A requester with 16 requests to at least 8 targets (told apart by 5 bits of the
+  hash, as in ZephCore) over at least 2 hours and no reply is a sweeper and gets one request per
+  hour relayed, except to targets that have answered it; 16
   requesters are followed, in RAM only. Only flood requests can be refused; requests addressed to this
   repeater are not tracked at all. 128 pairs; a full table drops one-off pairs before busy or dead
   ones; a pair not heard for 7 days is forgotten. `filter off` only stops refusing; the table keeps
@@ -576,6 +577,12 @@ Stock MeshCore has nothing like it. Room servers and sensors do not forward, so 
 - **The clock is minutes of uptime**, as ZephCore's (a 16-bit count, 45 days to a wrap, which the
   rules allow for); a change of the wall clock does not touch it. The table is saved as ages, so
   time the node was off does not count.
+- **A restart does not make an old pair young.** A pair that is asked only every few days can go
+  without a reply for more than 45 days before its 8th request. The saved age has then wrapped.
+  ZephCore saves the wrapped age, so after a restart it can take up to 7 more days (2 hours for a
+  pair that was never answered) until the pair is dead. EmberMesh saves the time the pair needs
+  (2 hours or 7 days) in place of such an age, so its next request after a restart finds it dead.
+  The file format is the same, and ZephCore reads it.
 - **Saved to `/lfs/repeater/filter`** (version 3, at most 1,924 bytes, written whole and atomically)
   within a minute after a pair dies or revives, at the first hourly tick 6 hours after the last
   save for other changes, and at once for `filter clear`: about 4 routine writes a day, as ZephCore.
@@ -2034,14 +2041,16 @@ that comes in needs a free place in the same pool.
   PATH packet, which also tells the client the way to the node, and PATH packets are not exempt. So
   on a node that has used up its duty cycle a flooded login gets its answer only when there is
   airtime again; a login or request sent along a known path is answered at once.
-- **A flooded reply to an admin command waits 600 ms** on a repeater, room server and sensor.
-  ZephCore 1.19.2 sends every reply at once; before that it waited, and MeshCore still does. A reply
-  floods when the node knows no path to the admin. The neighbours are then still repeating the packet
-  before it, which is the node's flooded ACK or the flooded command, and a reply sent at once can be lost
-  to a collision with them. In a bench test with other repeaters close by, 10 of 80 replies were lost
-  without any wait, none when the neighbours did not repeat, and 1 of 80 with the waits of before
-  1.19.2. The ACK still goes at
-  once, a reply over a known path does not wait, and other packets go out while the reply waits.
+- **A reply to an admin command waits 600 ms when the command or the reply floods**, on a repeater,
+  room server and sensor. ZephCore 1.19.2 sends every reply at once; before that it waited, and
+  MeshCore still does. In the usual case only the command floods: the node knows the way back from
+  the login and answers direct, while its neighbours are still repeating the command. If the node
+  knows no way back, its ACK and its reply flood too, and the neighbours repeat the ACK. In both
+  cases a reply sent at once can be lost to a collision with those repeats. In bench tests with two
+  other repeaters close by, 14 of 80, 10 of 80 and 6 of 80 replies were lost without a wait, and
+  1 of 80 with the waits of before 1.19.2. The ACK still goes at once, a direct reply to a command
+  that came in direct does not wait, and other packets go out while the reply waits. Answers to
+  logins and requests do not wait, as in ZephCore.
 - **What you see.** A dropped forward is a failed transmission in the packet log, a repeated ACK
   too. With no place left this is noted before the forwarding rules (hop limit, regions, filters)
   are asked, so a packet they would have refused can be among them. There is no
@@ -2326,7 +2335,7 @@ These changes of ZephCore 1.19.2 are in EmberMesh. What is left out is under
 | Taking a packet back out of the list of packets already seen removes every copy of it (upstream MeshCore 1.19.0 removes one) | The same |
 | A backoff before a transmit pauses while a frame is received and then runs on, instead of being drawn again, so a node that has waited long goes first | The same. The start of a reception is its end less its airtime. It is not known after a damaged frame, or while the frame is still being read from the radio; then the wait is drawn again, as there |
 | A packet whose transmit fails is sent once more | The same. As in ZephCore, a transmit the radio did not finish uses none of the duty cycle, although part or all of it may have been on the air. So a node whose radio keeps failing can send up to two frames per packet that its duty cycle does not count, and go over the limit. The packet log shows such a transmit as failed; the airtime counters leave it out |
-| The fixed waits before a reply are gone: message ACKs, answers to logins and requests, and CLI replies are queued at once (were 200, 300, 600 and 1000 ms). The second of two ACKs (`multi.acks`) still follows 300 ms after the first | The same, except that a repeater, room server or sensor still waits 600 ms before a CLI reply that floods (see [Send queue](#send-queue)). A CLI reply leaves after the ACK of its command. If that ACK was flooded, the reply is flooded too, even when a path to the admin was learnt in between, because a direct packet would overtake the ACK; ZephCore sends it direct |
+| The fixed waits before a reply are gone: message ACKs, answers to logins and requests, and CLI replies are queued at once (were 200, 300, 600 and 1000 ms). The second of two ACKs (`multi.acks`) still follows 300 ms after the first | The same, except that a repeater, room server or sensor still waits 600 ms before a CLI reply when the command came in by flood or the reply floods (see [Send queue](#send-queue)). A CLI reply leaves after the ACK of its command. If that ACK was flooded, the reply is flooded too, even when a path to the admin was learnt in between, because a direct packet would overtake the ACK; ZephCore sends it direct |
 | Only the node's own admin packets pass a spent duty cycle; a repeated one waits like any forward | The same; EmberMesh did this before. See [Send queue](#send-queue) |
 | A flood that has already gone 63 hops is not repeated (upstream MeshCore 1.19.0 repeats it) | The same |
 | The app's setting for extra ACKs is read as off unless it is 0 or 1 | The same |
