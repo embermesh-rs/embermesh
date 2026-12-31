@@ -434,7 +434,7 @@ fn s6_never_forwards_even_with_repeat_on() {
 }
 
 #[test]
-fn remote_cli_is_admin_only_and_answered_at_once() {
+fn remote_cli_is_admin_only_and_a_flooded_reply_waits() {
     big_stack(|| {
         let mut s = S::new();
         let c = s.client("c", 50);
@@ -445,7 +445,8 @@ fn remote_cli_is_admin_only_and_answered_at_once() {
         s.send(&c, &f, 2_000);
         let r = c.replies(&s.sim, s.sn, &s.sk, t);
         assert_eq!(r.len(), 1);
-        assert_at_once(&s.sim, c.node, t, r[0].0);
+        // No path to the client is known.
+        assert_after(&s.sim, c.node, t, r[0].0, 600);
         let d = &r[0].1;
         let end = d.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
         assert_eq!(&d[5..end], b"> sensor");

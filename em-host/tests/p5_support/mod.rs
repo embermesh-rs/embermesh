@@ -75,14 +75,19 @@ pub fn frames_from(sim: &Sim, src: NodeId, from_ms: u64) -> Vec<(u64, Vec<u8>)> 
 /// Panics unless the answer that started at `at` left within 20 ms of the end of the first frame
 /// `client` sent at or after `from_ms`: there is no fixed wait before an answer.
 pub fn assert_at_once(sim: &Sim, client: NodeId, from_ms: u64, at: u64) {
+    assert_after(sim, client, from_ms, at, 0);
+}
+
+/// As [`assert_at_once`], for an answer with a fixed wait of `wait_ms`.
+pub fn assert_after(sim: &Sim, client: NodeId, from_ms: u64, at: u64, wait_ms: u64) {
     let asked = sim
         .air_log()
         .into_iter()
         .find(|f| f.src == client && f.start_ms >= from_ms)
         .expect("the client sent a frame");
     assert!(
-        (asked.end_ms..=asked.end_ms + 20).contains(&at),
-        "asked until {}, answered at {at}",
+        (asked.end_ms + wait_ms..=asked.end_ms + wait_ms + 20).contains(&at),
+        "asked until {}, answered at {at}, wait {wait_ms}",
         asked.end_ms
     );
 }

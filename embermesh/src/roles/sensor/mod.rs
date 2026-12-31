@@ -34,8 +34,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub use alerts::{ALERT_ACK_EXPIRY_MS, AlertPriority, Alerts, MAX_CONCURRENT_ALERTS, Trigger};
 pub use handler::{
     ALERT_CRITICAL_V, ALERT_LOW_V, BATTERY_SERIES_INTERVAL_SECS, BATTERY_SERIES_SLOTS,
-    JOB_QUEUE_DEPTH, SENSOR_CLI_REPLY_DELAY_MS, SENSOR_READ_INTERVAL_SECS, SensorMesh,
-    TELEM_CHANNEL_SELF,
+    JOB_QUEUE_DEPTH, SENSOR_READ_INTERVAL_SECS, SensorMesh, TELEM_CHANNEL_SELF,
 };
 pub use series::{MinMaxAvg, TimeSeries};
 

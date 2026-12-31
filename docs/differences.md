@@ -2034,6 +2034,14 @@ that comes in needs a free place in the same pool.
   PATH packet, which also tells the client the way to the node, and PATH packets are not exempt. So
   on a node that has used up its duty cycle a flooded login gets its answer only when there is
   airtime again; a login or request sent along a known path is answered at once.
+- **A flooded reply to an admin command waits 600 ms** on a repeater, room server and sensor.
+  ZephCore 1.19.2 sends every reply at once; before that it waited, and MeshCore still does. A reply
+  floods when the node knows no path to the admin. The neighbours are then still repeating the packet
+  before it, which is the node's flooded ACK or the flooded command, and a reply sent at once can be lost
+  to a collision with them. In a bench test with other repeaters close by, 10 of 80 replies were lost
+  without any wait, none when the neighbours did not repeat, and 1 of 80 with the waits of before
+  1.19.2. The ACK still goes at
+  once, a reply over a known path does not wait, and other packets go out while the reply waits.
 - **What you see.** A dropped forward is a failed transmission in the packet log, a repeated ACK
   too. With no place left this is noted before the forwarding rules (hop limit, regions, filters)
   are asked, so a packet they would have refused can be among them. There is no
@@ -2285,7 +2293,7 @@ These changes of ZephCore 1.19.2 are in EmberMesh. What is left out is under
 | Taking a packet back out of the list of packets already seen removes every copy of it (upstream MeshCore 1.19.0 removes one) | The same |
 | A backoff before a transmit pauses while a frame is received and then runs on, instead of being drawn again, so a node that has waited long goes first | The same. The start of a reception is its end less its airtime, and is not known after a damaged frame; then the wait is drawn again, as there |
 | A packet whose transmit fails is sent once more | The same. As in ZephCore, a transmit the radio did not finish uses none of the duty cycle, although part or all of it may have been on the air. So a node whose radio keeps failing can send up to two frames per packet that its duty cycle does not count, and go over the limit. The packet log shows such a transmit as failed; the airtime counters leave it out |
-| The fixed waits before a reply are gone: message ACKs, answers to logins and requests, and CLI replies are queued at once (were 200, 300, 600 and 1000 ms). The second of two ACKs (`multi.acks`) still follows 300 ms after the first | The same. A CLI reply leaves after the ACK of its command. If that ACK was flooded, the reply is flooded too, even when a path to the admin was learnt in between, because a direct packet would overtake the ACK; ZephCore sends it direct |
+| The fixed waits before a reply are gone: message ACKs, answers to logins and requests, and CLI replies are queued at once (were 200, 300, 600 and 1000 ms). The second of two ACKs (`multi.acks`) still follows 300 ms after the first | The same, except that a repeater, room server or sensor still waits 600 ms before a CLI reply that floods (see [Send queue](#send-queue)). A CLI reply leaves after the ACK of its command. If that ACK was flooded, the reply is flooded too, even when a path to the admin was learnt in between, because a direct packet would overtake the ACK; ZephCore sends it direct |
 | Only the node's own admin packets pass a spent duty cycle; a repeated one waits like any forward | The same; EmberMesh did this before. See [Send queue](#send-queue) |
 | A flood that has already gone 63 hops is not repeated (upstream MeshCore 1.19.0 repeats it) | The same |
 | The app's setting for extra ACKs is read as off unless it is 0 or 1 | The same |

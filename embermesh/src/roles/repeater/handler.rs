@@ -66,7 +66,7 @@ use crate::prefs::{LOOP_DETECT_MINIMAL, LOOP_DETECT_MODERATE, NodePrefs, cstr_by
 use crate::role::Slot;
 use crate::roles::server::owner::owner_info_reply;
 use crate::roles::server::pktlog::PacketLog;
-use crate::roles::server::scope::send_flood_scoped;
+use crate::roles::server::scope::{reply_delay_ms, send_flood_scoped};
 use crate::roles::server::telemetry;
 pub use crate::roles::server::telemetry::TELEM_SUBSCRIBE_MAX_SECS;
 use crate::roles::server::{
@@ -80,14 +80,12 @@ use crate::uplink::addon::{NoUplink, UplinkHook};
 pub const MAX_NEIGHBOURS: usize = 50;
 /// Remote requests and commands queued between two polls.
 pub const JOB_QUEUE_DEPTH: usize = 4;
-/// Delay of a reply to a request (`SERVER_RESPONSE_DELAY`). None, as with the two below: the
-/// dispatcher's channel access decides when a reply goes on air (ZephCore 1.19.2).
+/// Delay of a reply to a request (`SERVER_RESPONSE_DELAY`). None, as with the ACK below: the
+/// dispatcher's channel access decides when a reply goes on air (ZephCore 1.19.2). A CLI reply that
+/// floods does wait (`reply_delay_ms`).
 pub const SERVER_RESPONSE_DELAY_MS: u32 = 0;
 /// Delay of the ACK of a legacy plain-text command (`TXT_ACK_DELAY`).
 pub const TXT_ACK_DELAY_MS: u32 = 0;
-/// Delay of a CLI reply (`CLI_REPLY_DELAY_MILLIS`). It is queued after its ACK, by the same route
-/// and so at the same priority, and equal priorities leave oldest first.
-pub const CLI_REPLY_DELAY_MS: u32 = 0;
 /// `FIRMWARE_VER_LEVEL` in the login reply.
 const FIRMWARE_VER_LEVEL: u8 = 2;
 
@@ -1359,7 +1357,8 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
         }
     }
 
-    /// Sends the reply text of a CLI job (`TXT_TYPE_CLI_DATA`).
+    /// Sends the reply text of a CLI job (`TXT_TYPE_CLI_DATA`), after [`reply_delay_ms`]. It is queued
+    /// after its ACK, by the same route and so at the same priority, and is due no earlier.
     pub(crate) fn send_cli_reply(&mut self, ctx: &mut MeshCtx<'_>, job: &Job, text: &str) {
         if text.is_empty() {
             return;
@@ -1397,7 +1396,8 @@ impl<A: UplinkHook, B: BridgeHook, X: RepeaterExt> RepeaterMesh<A, B, X> {
             &temp[..5 + n],
             Envelope::V1,
         ) {
-            self.send_to_client(ctx, h, out, CLI_REPLY_DELAY_MS, job.hash_size, &job.scope);
+            let delay = reply_delay_ms(out.is_none());
+            self.send_to_client(ctx, h, out, delay, job.hash_size, &job.scope);
         }
         temp.zeroize();
     }
