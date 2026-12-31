@@ -563,8 +563,9 @@ Stock MeshCore has nothing like it. Room servers and sensors do not forward, so 
   over at least 2 hours, the pair is dead: one request per hour is relayed (the probe) and the rest
   are refused. A pair that has been answered is dead only after 7 days without a reply. Any
   `RESPONSE`, `PATH` or `TXT_MSG` from the target to the requester, flood or direct, makes the pair
-  live again. A requester with 16 requests to at least 8 targets over at least 2 hours and no reply
-  is a sweeper and gets one request per hour relayed, except to targets that have answered it; 16
+  live again. A requester with 16 requests to at least 8 targets (told apart by 5 bits of the
+  hash, as in ZephCore) over at least 2 hours and no reply is a sweeper and gets one request per
+  hour relayed, except to targets that have answered it; 16
   requesters are followed, in RAM only. Only flood requests can be refused; requests addressed to this
   repeater are not tracked at all. 128 pairs; a full table drops one-off pairs before busy or dead
   ones; a pair not heard for 7 days is forgotten. `filter off` only stops refusing; the table keeps
@@ -576,6 +577,12 @@ Stock MeshCore has nothing like it. Room servers and sensors do not forward, so 
 - **The clock is minutes of uptime**, as ZephCore's (a 16-bit count, 45 days to a wrap, which the
   rules allow for); a change of the wall clock does not touch it. The table is saved as ages, so
   time the node was off does not count.
+- **A restart does not make an old pair young.** A pair that is asked only every few days can go
+  without a reply for more than 45 days before its 8th request. The saved age has then wrapped.
+  ZephCore saves the wrapped age, so after a restart it can take up to 7 more days (2 hours for a
+  pair that was never answered) until the pair is dead. EmberMesh saves the time the pair needs
+  (2 hours or 7 days) in place of such an age, so its next request after a restart finds it dead.
+  The file format is the same, and ZephCore reads it.
 - **Saved to `/lfs/repeater/filter`** (version 3, at most 1,924 bytes, written whole and atomically)
   within a minute after a pair dies or revives, at the first hourly tick 6 hours after the last
   save for other changes, and at once for `filter clear`: about 4 routine writes a day, as ZephCore.
