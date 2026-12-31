@@ -78,7 +78,8 @@ fn a_dead_pair_is_held_to_one_request_an_hour() {
     assert_eq!(got, [t, t, t, t, t, t, t, t, f, f, f, t, f]);
     assert_eq!(
         say(&mut w, "filter"),
-        "> on, pairs 1/128, dead 1, refused req:4 anon:0, probes 1, timed out 0"
+        "> on, pairs 1/128, dead 1, refused req:4 anon:0, probes 1, timed out 0, sweepers on 0, \
+         refused 0"
     );
     assert_eq!(
         say(&mut w, "filter dead"),
@@ -197,11 +198,12 @@ fn filter_clear_forgets_pairs_and_counters_and_clear_stats_zeroes_the_counters()
     assert!(w.fx.iter().any(|(_, f)| f.save.contains(SaveMask::FILTER)));
     assert_eq!(
         say(&mut w, "filter"),
-        "> on, pairs 0/128, dead 0, refused req:0 anon:0, probes 0, timed out 0"
+        "> on, pairs 0/128, dead 0, refused req:0 anon:0, probes 0, timed out 0, sweepers on 0, \
+         refused 0"
     );
     assert_eq!(
         say(&mut w, "filter nonsense"),
-        "Err - filter [on|off|status|dead|top|clear]"
+        "Err - filter [on|off|status|dead|top|clear|sweepers on|off]"
     );
     assert_eq!(say(&mut w, "filter  top "), "> (none)");
 }
@@ -225,6 +227,70 @@ fn a_remote_admin_gets_the_same_replies_with_the_request_tag() {
         b"OK - filter off"
     );
     assert_eq!(w.nodes[0].role.prefs().fwd_filter, 0);
+}
+
+// ---- Sweepers ----
+
+/// One request from `src` to each of 16 targets, 10 minutes apart from minute 1: a sweeper.
+fn sweep(w: &mut World, src: u8) -> u8 {
+    let me = me_hash(w);
+    let mut targets = (1..=255u8).filter(|&d| d != me);
+    for i in 0..16u32 {
+        let dst = targets.next().unwrap();
+        assert!(send_at(w, 1 + i * 10, &flood_req(dst, src, i as u8)));
+    }
+    targets.next().unwrap()
+}
+
+#[test]
+fn a_sweeper_is_held_and_its_refusal_gives_the_token_back() {
+    let mut w = world();
+    let (_, src) = others(&w);
+    let next = sweep(&mut w, src);
+    // The last forward was at minute 151. 25 requests of one kind, more than the rate
+    // limiter's burst of 20: all reach the filter only if each refusal gives its token back.
+    at_minute(&mut w, 161);
+    for n in 100..125u8 {
+        assert!(!send_now(&mut w, &flood_req(next, src, n)), "{n}");
+    }
+    assert_eq!(
+        say(&mut w, "filter"),
+        "> on, pairs 17/128, dead 0, refused req:0 anon:0, probes 0, timed out 0, sweepers on 1, \
+         refused 25"
+    );
+    assert_eq!(
+        say(&mut w, "filter dead"),
+        std::format!("> {src:02x}>* u41 0m")
+    );
+    assert!(say(&mut w, "filter rate").ends_with("refused req:0 anon:0"));
+    // An hour after the last forward one passes again.
+    assert!(send_at(&mut w, 212, &flood_req(next, src, 200)));
+    // clear stats zeroes the refusals; the sweeper stays one.
+    console(&mut w, 0, "clear stats");
+    assert!(say(&mut w, "filter").ends_with("sweepers on 1, refused 0"));
+}
+
+#[test]
+fn the_sweeper_switch_is_a_pref_of_its_own() {
+    let mut w = world();
+    let (_, src) = others(&w);
+    w.fx.clear();
+    assert_eq!(say(&mut w, "filter sweepers on"), "OK - sweepers on");
+    assert!(
+        !w.fx.iter().any(|(_, f)| f.save.contains(SaveMask::PREFS)),
+        "already on"
+    );
+    assert_eq!(say(&mut w, "filter sweepers off"), "OK - sweepers off");
+    assert!(w.fx.iter().any(|(_, f)| f.save.contains(SaveMask::PREFS)));
+    let prefs = w.nodes[0].role.prefs();
+    assert_eq!((prefs.fwd_filter, prefs.fwd_sweep), (1, 0));
+    let next = sweep(&mut w, src);
+    assert!(send_at(&mut w, 161, &flood_req(next, src, 100)));
+    assert!(say(&mut w, "filter").ends_with("sweepers off 1, refused 0"));
+    // Switched on again, it acts on what it learned.
+    assert_eq!(say(&mut w, "filter sweepers on"), "OK - sweepers on");
+    assert!(!send_at(&mut w, 162, &flood_req(next, src, 101)));
+    assert_eq!(w.nodes[0].role.prefs().fwd_sweep, 1);
 }
 
 // ---- The request rate limiter ----
@@ -463,7 +529,8 @@ fn the_table_survives_a_restart_with_its_ages() {
     assert_eq!(say(&mut w2, "filter dead"), before);
     assert_eq!(
         say(&mut w2, "filter"),
-        "> on, pairs 1/128, dead 1, refused req:0 anon:0, probes 0, timed out 0"
+        "> on, pairs 1/128, dead 1, refused req:0 anon:0, probes 0, timed out 0, sweepers on 0, \
+         refused 0"
     );
     // Still held after the restart, 5 minutes after a forward that was 20 minutes ago.
     assert!(!send_at(&mut w2, 5, &flood_req(dst, src, 99)));
@@ -516,14 +583,14 @@ fn the_file_is_zephcores_and_a_junk_file_is_rewritten_empty() {
     };
     let file = w2.nodes[0].store.get(FILTER).expect("written").to_vec();
     assert_eq!(file.len(), HDR_SIZE_TEST + REC_SIZE_TEST);
-    assert_eq!(&file[..4], &[b'F', 2, 1, 0]);
+    assert_eq!(&file[..4], &[b'F', 3, 1, 0]);
     assert_eq!(&file[4..9], &[src, 0, 0, 0, dst]);
 
     // A file in any other format is replaced by an empty table at boot, once.
     let mut store = configured_store();
     store.put(FILTER, b"F\x01\0\0\0\0").unwrap();
     let (n, _) = Node::boot_on(5, store, 0);
-    assert_eq!(n.store.get(FILTER).unwrap(), [b'F', 2, 0, 0]);
+    assert_eq!(n.store.get(FILTER).unwrap(), [b'F', 3, 0, 0]);
     // No file at all: none is written until there is something to say.
     let (n, _) = Node::boot_on(5, configured_store(), 0);
     assert!(n.store.get(FILTER).is_none());
@@ -534,7 +601,7 @@ const REC_SIZE_TEST: usize = crate::ext::dead_pair::REC_SIZE;
 
 /// A stored table of `count` records as the header says, with `bytes` of record data.
 fn stored(count: u8, bytes: usize) -> Vec<u8> {
-    let mut v = vec![b'F', 2, count, 0];
+    let mut v = vec![b'F', 3, count, 0];
     for i in 0..bytes {
         v.push(if i % 15 == 0 { 7 } else { 0 });
     }
@@ -568,10 +635,24 @@ fn a_file_cut_off_is_unusable_mid_record_and_at_a_record_boundary() {
     let (got, f) = load_file(&stored(2, REC_SIZE_TEST));
     assert_eq!((got, f.num_used()), (Loaded::Unusable, 0));
     // Cut inside the header, and longer than the header says.
-    let (got, f) = load_file(&[b'F', 2, 1]);
+    let (got, f) = load_file(&[b'F', 3, 1]);
     assert_eq!((got, f.num_used()), (Loaded::Unusable, 0));
     let (got, f) = load_file(&stored(1, 2 * REC_SIZE_TEST));
     assert_eq!((got, f.num_used()), (Loaded::Unusable, 0));
+}
+
+#[test]
+fn a_version_2_file_is_not_read_and_is_rewritten_empty_at_boot() {
+    use super::super::filter_store::Loaded;
+    // A whole, well-formed version 2 table of one pair.
+    let mut v2 = stored(1, REC_SIZE_TEST);
+    v2[1] = 2;
+    let (got, f) = load_file(&v2);
+    assert_eq!((got, f.num_used()), (Loaded::Unusable, 0));
+    let mut store = configured_store();
+    store.put(FILTER, &v2).unwrap();
+    let (n, _) = Node::boot_on(5, store, 0);
+    assert_eq!(n.store.get(FILTER).unwrap(), [b'F', 3, 0, 0]);
 }
 
 #[test]
@@ -579,5 +660,5 @@ fn a_cut_off_file_is_rewritten_empty_at_boot() {
     let mut store = configured_store();
     store.put(FILTER, &stored(2, REC_SIZE_TEST + 7)).unwrap();
     let (n, _) = Node::boot_on(5, store, 0);
-    assert_eq!(n.store.get(FILTER).unwrap(), [b'F', 2, 0, 0]);
+    assert_eq!(n.store.get(FILTER).unwrap(), [b'F', 3, 0, 0]);
 }

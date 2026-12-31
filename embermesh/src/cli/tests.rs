@@ -1065,7 +1065,8 @@ fn filter_command_of_the_repeater() {
     let mut m = Mock::repeater();
     assert!(m.prefs.fwd_filter == 0 || m.prefs.fwd_filter == 1);
     m.prefs.fwd_filter = 1;
-    let status = "> on, pairs 0/128, dead 0, refused req:0 anon:0, probes 0, timed out 0";
+    let status = "> on, pairs 0/128, dead 0, refused req:0 anon:0, probes 0, timed out 0, sweepers \
+                  on 0, refused 0";
     eq(&mut m, "filter", status);
     eq(&mut m, "filter status", status);
     eq_remote(&mut m, "filter", status);
@@ -1074,7 +1075,7 @@ fn filter_command_of_the_repeater() {
     eq(
         &mut m,
         "filter bogus",
-        "Err - filter [on|off|status|dead|top|clear]",
+        "Err - filter [on|off|status|dead|top|clear|sweepers on|off]",
     );
     // The request tag leads the reply, and the reply has the room of a remote one less the tag.
     eq_remote(&mut m, "ab|filter dead", "ab|> (none)");
@@ -1093,6 +1094,17 @@ fn filter_command_of_the_repeater() {
     let (r, fx) = run(&mut m, "filter on", 0);
     assert_eq!(r, "OK - filter on");
     assert!(saved(&fx) && m.prefs.fwd_filter == 1);
+
+    // The sweeper switch: its own pref, saved only when it changes.
+    m.prefs.fwd_sweep = 1;
+    let (r, fx) = run(&mut m, "filter sweepers off", 0);
+    assert_eq!(r, "OK - sweepers off");
+    assert!(saved(&fx) && m.prefs.fwd_sweep == 0 && m.prefs.fwd_filter == 1);
+    assert!(say(&mut m, "filter").ends_with("sweepers off 0, refused 0"));
+    let (_, fx) = run(&mut m, "filter sweepers off", 0);
+    assert!(!saved(&fx));
+    eq_remote(&mut m, "ab|filter sweepers on", "ab|OK - sweepers on");
+    assert_eq!(m.prefs.fwd_sweep, 1);
 
     let (r, fx) = run(&mut m, "filter clear", 0);
     assert_eq!(r, "OK");
@@ -1146,18 +1158,19 @@ fn filter_rate_of_the_repeater() {
     eq(
         &mut m,
         "filter",
-        "> on, pairs 0/128, dead 0, refused req:0 anon:0, probes 0, timed out 0",
+        "> on, pairs 0/128, dead 0, refused req:0 anon:0, probes 0, timed out 0, sweepers on 0, \
+         refused 0",
     );
     eq(&mut m, "filter dead", "> (none)");
     eq(
         &mut m,
         "filter ratex",
-        "Err - filter [on|off|status|dead|top|clear]",
+        "Err - filter [on|off|status|dead|top|clear|sweepers on|off]",
     );
     eq(
         &mut m,
         "filter rat",
-        "Err - filter [on|off|status|dead|top|clear]",
+        "Err - filter [on|off|status|dead|top|clear|sweepers on|off]",
     );
     eq(&mut m, "filters", "Unknown command");
     eq(&mut m, "filters rate", "Unknown command");
@@ -1193,7 +1206,8 @@ fn filter_lists_fit_a_local_reply_buffer_of_160_characters() {
             p.payload[0] = dst;
             p.payload[1] = 0x55;
             p.payload_len = 20;
-            f.on_request(&p, k * 15, true, 0xEE);
+            // The sweeper rule off, so that every pair dies; the requester is listed all the same.
+            f.on_request(&p, k * 15, true, 0xEE, false);
         }
     }
     let r = say(&mut m, "filter dead");

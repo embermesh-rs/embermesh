@@ -274,8 +274,8 @@ protocol. It applies to the nRF52840, nRF54L15 and ESP32-S3 companions.
   minutes of newly heard adverts (the next advert of each contact stores it again). The reason
   is flash wear: with more contacts than slots, every advert was a block erase on the internal
   flash of a board without external flash.
-- **The repeater's dead-pair table** is `/lfs/repeater/filter`, ZephCore 1.19.1's file and format
-  (see [Repeater request filter](#repeater-request-filter-zephcore-1191)). A file in any other format
+- **The repeater's dead-pair table** is `/lfs/repeater/filter`, ZephCore 1.19.2's file and format
+  (see [Repeater request filter](#repeater-request-filter-zephcore-1192)). A file in any other format
   is replaced by an empty table at boot, once, as ZephCore does.
 - **KISS has its own identity** (`/kiss/_main.id`) instead of sharing the server one.
 - **Old prefs files** (`new_prefs`, `repeater/prefs`) are read only if `prefs.json` is unusable.
@@ -549,20 +549,24 @@ Steps and limits: [ota.md](ota.md). What differs from ZephCore:
 | Observer | Listen only; never transmits. See [Observer](#observer) |
 | Room server | The login reply sends `FIRMWARE_VER_LEVEL` 2, as ZephCore (stock MeshCore 1.19 sends 1). Request dropped before the replay window advances when the job queue is busy, so a client retry works. A request at the same timestamp as the last one is not answered again, as ZephCore 1.19.0. Can have the MQTT uplink (ZephCore's room server has none). See [Repeater and room server uplink](#repeater-and-room-server-uplink) |
 
-## Repeater request filter (ZephCore 1.19.1)
+## Repeater request filter (ZephCore 1.19.2)
 
 Automated pollers and login loops whose target never answers flood the mesh with requests. The
 repeater (the bridge and uplink repeater images too) learns when a requester's requests to a target
-go unanswered, and then relays one of them per hour. This is ZephCore 1.19.1's dead-pair filter,
-ported rule for rule: the commands and their reply texts are in the [CLI reference](cli.md#request-filter).
+go unanswered, and then relays one of them per hour; it holds back a requester that many targets
+leave unanswered (a sweeper) the same way. This is ZephCore 1.19.2's filter, ported rule for rule: the commands and their reply texts are in the [CLI reference](cli.md#request-filter).
 Stock MeshCore has nothing like it. Room servers and sensors do not forward, so they have no filter
 (`filter` there is an unknown command, as in ZephCore).
 
 - **The rules.** A flood `REQ` is tracked by (source byte, destination byte) and a flood `ANON_REQ`
   by (first 4 bytes of the sender key, destination byte). After 8 requests with no reply, spread
   over at least 2 hours, the pair is dead: one request per hour is relayed (the probe) and the rest
-  are refused. Any `RESPONSE`, `PATH` or `TXT_MSG` from the target to the requester, flood or
-  direct, makes the pair live again. Only flood requests can be refused; requests addressed to this
+  are refused. A pair that has been answered is dead only after 7 days without a reply. Any
+  `RESPONSE`, `PATH` or `TXT_MSG` from the target to the requester, flood or direct, makes the pair
+  live again. A requester with 16 requests to at least 8 targets (told apart by 5 bits of the
+  hash, as in ZephCore) over at least 2 hours and no reply is a sweeper and gets one request per
+  hour relayed, except to targets that have answered it; 16
+  requesters are followed, in RAM only. Only flood requests can be refused; requests addressed to this
   repeater are not tracked at all. 128 pairs; a full table drops one-off pairs before busy or dead
   ones; a pair not heard for 7 days is forgotten. `filter off` only stops refusing; the table keeps
   growing. The check runs last, after the hop limit, the region map, `loop.detect`, `flood.advert.gap`
@@ -573,12 +577,22 @@ Stock MeshCore has nothing like it. Room servers and sensors do not forward, so 
 - **The clock is minutes of uptime**, as ZephCore's (a 16-bit count, 45 days to a wrap, which the
   rules allow for); a change of the wall clock does not touch it. The table is saved as ages, so
   time the node was off does not count.
-- **Saved to `/lfs/repeater/filter`** (version 2, at most 1,924 bytes, written whole and atomically)
+- **A restart does not make an old pair young.** A pair that is asked only every few days can go
+  without a reply for more than 45 days before its 8th request. The saved age has then wrapped.
+  ZephCore saves the wrapped age, so after a restart it can take up to 7 more days (2 hours for a
+  pair that was never answered) until the pair is dead. EmberMesh saves the time the pair needs
+  (2 hours or 7 days) in place of such an age, so its next request after a restart finds it dead.
+  The file format is the same, and ZephCore reads it.
+- **Saved to `/lfs/repeater/filter`** (version 3, at most 1,924 bytes, written whole and atomically)
   within a minute after a pair dies or revives, at the first hourly tick 6 hours after the last
   save for other changes, and at once for `filter clear`: about 4 routine writes a day, as ZephCore.
-- **`filter on|off` is the `zc.fwd_filter` pref** in `prefs.json`, default on. Written after `twin`
-  on or off, as ZephCore 1.19.1 does, and always read. A file without the key reads as on, which is
-  also what ZephCore does.
+  As in ZephCore, a version 2 table (ZephCore 1.19.1, or an earlier EmberMesh) is not read: it is
+  rewritten empty at boot, and the pairs are learned again. The same happens to the version 3 table
+  on a node moved back to such a version.
+- **`filter on|off` is the `zc.fwd_filter` pref** in `prefs.json` and **`filter sweepers on|off` is
+  `zc.fwd_sweep`**, both default on. Written after `twin`, in that order, on or off, as ZephCore
+  1.19.2 does, and always read. A file without a key reads as on, which is also what ZephCore does.
+  Room server files carry both keys too, as ZephCore's do.
 - **Replies are heard from the receive log, not the dispatcher.** ZephCore resets a pair in
   `onRecvPacket`, after the receive delay a flood waits; EmberMesh does it when the frame is
   received, which is up to that delay earlier (a fraction of a second to a few seconds). A reply
@@ -592,7 +606,7 @@ Stock MeshCore has nothing like it. Room servers and sensors do not forward, so 
 - **No `DEAD` and `FLT` console lines.** ZephCore's packet-logging builds print a line for every
   refusal, every tracked request and every change of a pair, and the table hourly. EmberMesh has no
   such build; `filter dead` and `filter top` show the same state.
-- The 1.19.1 filter replaces ZephCore 1.19.0's unannounced one (an `idkfa`-locked blacklist with a
+- The filter of ZephCore 1.19.1 and later replaces ZephCore 1.19.0's unannounced one (an `idkfa`-locked blacklist with a
   per-pair hourly limit); EmberMesh never had that one.
 
 ## Repeater twin guard (ZephCore 1.19.1)
@@ -651,7 +665,7 @@ changes what a repeater forwards compared with ZephCore.
   `flood.rate` and before the dead-pair filter. A request an earlier rule refuses costs no token. A
   request the limiter drops never reaches the dead-pair filter, so it does not count as one of the
   pair's requests and does not use up the pair's hourly probe. A request the dead-pair filter then
-  refuses gets its token back.
+  refuses, by either of its rules, gets its token back.
 - **32 kinds are tracked**, 10 bytes each. A new kind takes a free slot, else the one with the most
   tokens (the first among equals); a kind that is being limited is evicted last. A kind idle
   for 10 minutes is forgotten. The clock is seconds of uptime on a 16-bit counter.

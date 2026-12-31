@@ -28,10 +28,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  # The ZephCore tree the host oracle tests compile C++ from (the same pin as ember-meshcore's
-  # conformance workflow; the repository is public).
+  # The ZephCore tree the host oracle tests compile C++ from: the release this firmware follows.
+  # ember-meshcore's conformance workflow has its own pin, which may lag behind. The repository is
+  # public.
   ZEPHCORE_URL: https://github.com/liquidraver/zephcore
-  ZEPHCORE_SHA: e6da09fa619fb4dcc12b84a7ca6d89b840e9c42d # 1.19.1-zephcore
+  ZEPHCORE_SHA: c35dfe13b83ae2c943dded55d729d19f939f210e # 1.19.2-zephcore
 
 # Layout: both repositories side by side, because the crates depend on ../../ember-meshcore:
 #   $GITHUB_WORKSPACE/embermesh        (this repository)
@@ -97,7 +98,7 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-root-
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      # em-radio p5c_oracle and em-conformance p3_cli compile pieces of ZephCore's C++ with g++.
+      # em-radio p5c_oracle and em-conformance p3_cli and dead_pair_oracle compile pieces of ZephCore's C++ with g++.
       - name: Fetch the pinned ZephCore tree
         run: .github/scripts/fetch-zephcore.sh "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: cargo test

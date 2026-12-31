@@ -72,6 +72,22 @@ fn without_default_guard_keys(oracle: &str, ours: &str) -> String {
     }
 }
 
+/// The oracle text with `fwd_sweep:1` added after `fwd_filter`, where a ZephCore older than 1.19.2
+/// wrote it: 1.19.2 always writes the key, and these vectors are from 1.19.1. Every other byte still
+/// has to match.
+fn with_fwd_sweep(oracle: &str) -> String {
+    if oracle.contains("fwd_sweep:") {
+        return oracle.to_string();
+    }
+    let after = oracle
+        .find(",fwd_filter:")
+        .and_then(|i| oracle[i + 1..].find(',').map(|j| i + 1 + j));
+    match after {
+        Some(at) => format!("{},fwd_sweep:1{}", &oracle[..at], &oracle[at..]),
+        None => oracle.to_string(),
+    }
+}
+
 /// `ro_pass:""` as ZephCore 1.19.0 / MeshCore 1.19 write it (always, right after `guest`).
 const RO_PASS_EMPTY: &str = "ro_pass:\"\",";
 
@@ -173,7 +189,7 @@ fn prefs_vectors() {
         let want = if role == "companion" {
             want
         } else {
-            without_empty_ro_pass(&lossy(&want), &lossy(&text)).into_bytes()
+            without_empty_ro_pass(&with_fwd_sweep(&lossy(&want)), &lossy(&text)).into_bytes()
         };
         let want = if i["gps_guard"].as_bool() == Some(true) {
             without_default_guard_keys(&lossy(&want), &lossy(&text)).into_bytes()
@@ -251,7 +267,11 @@ fn allow_list_rationales_hold() {
             !ours.contains("ro_pass"),
             "{id}: EmberMesh omits an empty ro_pass"
         );
-        assert_eq!(without_empty_ro_pass(&out, &ours), ours, "{id}");
+        assert_eq!(
+            without_empty_ro_pass(&with_fwd_sweep(&out), &ours),
+            ours,
+            "{id}"
+        );
     }
     // The guard normalization: a guard build writes the default keys, EmberMesh does not.
     for role in ["companion", "repeater", "room"] {

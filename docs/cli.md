@@ -185,30 +185,43 @@ A successful `set` of any of the new commands replies `OK` and is saved.
 Repeater only. Automated tools that poll or log in to a node that never answers keep flooding the
 mesh with requests. The repeater tracks flood requests (`REQ`) and logins (`ANON_REQ`) per pair of
 requester and target. When a pair has had **8 requests with no reply over at least 2 hours**, it is
-*dead*: the repeater forwards **one of its requests per hour** and refuses the rest. Any reply from
-the target to the requester (a response, a path return or a message, flooded or direct) makes the pair
-live again at once. A refused request waits at most an hour for the next forwarded one, so a target
-that comes back is found.
+*dead*: the repeater forwards **one of its requests per hour** and refuses the rest. A pair that has
+been answered before is dead only after **7 days** without a reply (and at least 8 requests). Any
+reply from the target to the requester (a response, a path return or a message, flooded or direct)
+makes the pair live again at once. A refused request waits at most an hour for the next forwarded
+one, so a target that comes back is found.
+
+**Sweepers.** A requester that asks many targets, each only now and then, never builds a dead pair.
+The repeater also follows each requester across all its targets. One with **16 requests to about 8
+or more different targets over at least 2 hours** and no reply to it in that time is a sweeper: the
+repeater forwards one of its requests per hour, whatever the target. Requests to a target that has
+answered it (and whose pair is not dead) still pass. A reply to it from one of the targets it asked
+ends this at once. A reply from another node, such as traffic to another node with the same 1-byte
+hash as the requester, usually does not. Both are approximate, because the repeater tells targets
+apart by only 5 bits of their hash, so by 32 values: two targets with the same value count as one,
+and a reply from a node with the same value as a target it asked ends this too. 16 requesters are
+followed, in RAM only: a restart forgets them, and one not heard for 24 hours is forgotten.
 
 Direct messages, channel messages, ACKs, path returns, adverts, direct-routed packets and requests
 addressed to this repeater are never refused. Requests are matched on what the packet shows: a
 request's 1-byte source and destination hashes, a login's first 4 bytes of the sender key and the
-destination hash. Same commands and replies as ZephCore 1.19.1; stock MeshCore has none.
+destination hash. Same commands and replies as ZephCore 1.19.2; stock MeshCore has none.
 
 | Command | Reply or effect |
 |---|---|
-| `filter`, `filter status` | `> on, pairs 43/128, dead 7, refused req:1000 anon:234, probes 56, timed out 3`: the switch, pairs tracked, dead pairs, requests and logins refused, requests of dead pairs forwarded (probes), pairs forgotten after 7 days unheard. Counters since boot, `clear stats` or `filter clear` |
-| `filter on`, `filter off` | `OK - filter on`, `OK - filter off`. Default **on**. Off only stops the refusals: the pairs are still tracked, and switched on again the filter acts on what it has learned. Saved in `prefs.json` |
-| `filter dead` | Dead pairs, most refused first: `> b1>80 r47 5m 3e2fc4ff>af r812 2h`: the pair (requester `>` target; a login shows 4 bytes of the sender key), its refused requests and the time since it was last heard (`m`, `h`, `d`). `> (none)` with no dead pair |
+| `filter`, `filter status` | `> on, pairs 43/128, dead 7, refused req:1000 anon:234, probes 56, timed out 3, sweepers on 1, refused 87`: the switch, pairs tracked, dead pairs, requests and logins refused by the dead-pair rule, requests of dead pairs forwarded (probes), pairs forgotten after 7 days unheard, then the sweeper switch, the sweepers now and their requests refused. Counters since boot, `clear stats` or `filter clear` |
+| `filter on`, `filter off` | `OK - filter on`, `OK - filter off`. Default **on**. Off only stops the refusals (both rules): pairs and requesters are still tracked, and switched on again the filter acts on what it has learned. Saved in `prefs.json` |
+| `filter sweepers on`, `filter sweepers off` | `OK - sweepers on`, `OK - sweepers off`. Default **on**. The sweeper rule alone: off, sweepers are still tracked and listed, and only the dead-pair rule refuses. Saved in `prefs.json` |
+| `filter dead` | Sweepers first, then dead pairs, most refused first: `> bf>* u212 3m b1>80 r47 5m 3e2fc4ff>af r812 2h`. A sweeper is the requester and `>*`, its requests since the last reply to it and the time since it was last heard (`m`, `h`, `d`). A pair is requester `>` target (a login shows 4 bytes of the sender key), its refused requests and the time since it was last heard. `> (none)` with neither |
 | `filter top` | Pairs by request rate, answered ones included: `> 22>67 40/h dead ec>bc 12/h 5f>80 2/h u5`. `dead`, or `u<n>`: n requests without a reply so far. The rate is an estimate that decays by half every hour; `128+/h` means at least that. `> (none)` with no pair |
-| `filter clear` | `OK`. Forgets every pair and zeroes the counters; the switch stays as it is |
+| `filter clear` | `OK`. Forgets every pair and requester and zeroes the counters; the switches stay as they are |
 
-Any other argument replies `Err - filter [on|off|status|dead|top|clear]`. A list that does not fit
-the reply (160 characters less a request tag, for a local command too) ends in `+`. 128 pairs are
-tracked; when the table is full, a one-off pair makes room before a busy or dead one. A pair not
-heard for 7 days is forgotten. The table is kept in `/lfs/repeater/filter`, so a repeater that
-restarts keeps what it learned; time switched off does not count. On any other role `filter` is an
-unknown command. See [differences.md](differences.md#repeater-request-filter-zephcore-1191).
+Any other argument replies `Err - filter [on|off|status|dead|top|clear|sweepers on|off]`. A list that
+does not fit the reply (160 characters less a request tag, for a local command too) ends in `+`. 128
+pairs are tracked; when the table is full, a one-off pair makes room before a busy or dead one. A
+pair not heard for 7 days is forgotten. The table is kept in `/lfs/repeater/filter`, so a repeater
+that restarts keeps what it learned; time switched off does not count. On any other role `filter` is
+an unknown command. See [differences.md](differences.md#repeater-request-filter-zephcore-1192).
 
 ### Request rate limit
 
@@ -912,6 +925,6 @@ avoid having two servers whose public keys start with the same byte.
 | Repeater `loop.detect` | `moderate` |
 | `flood.retry` | 1 on a companion; 0 (off) on repeater, room server, sensor |
 | `flood.retry.wait`, `flood.advert.gap`, `flood.rate` | auto, 0 (off), 0 (off) |
-| Repeater `filter`, `filter rate`, `twin.guard` | on, on, on |
+| Repeater `filter`, `filter sweepers`, `filter rate`, `twin.guard` | on, on, on, on |
 | `cad.auto`, `cad.offset`, `cad.busycap`, `cad.ceiling`, `probe.interval` | on, 0, 15, 15, 15 |
 | `rxduty`, `meshtimesync` | 0, off |

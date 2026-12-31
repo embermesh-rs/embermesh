@@ -173,6 +173,9 @@ cargo build --locked -p em-flashrules --target wasm32-unknown-unknown
 cargo xtask build all 2>&1 | tee /tmp/xtask.log; ! grep WARN /tmp/xtask.log
 ```
 
+The `em-conformance` test `dead_pair_oracle` needs a ZephCore 1.19.2 tree when one is present
+(`ZEPHCORE_UPSTREAM`, else `../zephcore`); it fails on an older one.
+
 CI builds the ESP32-S3 images with a fixed CI-only stand-in OTA public key (`CI_SIZE_GATE_OTA_PUBKEY`
 in `.github/workflows/build.yml`; nobody holds its private half), because the release builds them
 with the release key, which makes them 0.05 to 0.75 KiB larger than the keyless images of the
