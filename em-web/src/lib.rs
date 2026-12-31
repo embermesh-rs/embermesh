@@ -105,6 +105,8 @@ export interface BoardPage {
   aliases: string;
   check: string | null;
   antenna: string | null;
+  /** The board has a built-in screen that EmberMesh does not support yet: what the person sees. */
+  screen: string | null;
   connect: string | null;
   downloadMode: string | null;
   /** All empty for nRF54L15 (WebUSB probe). */
@@ -399,6 +401,7 @@ fn board_page_value(p: &BoardPage) -> Object {
     set(&o, "aliases", p.aliases);
     set(&o, "check", text_or_null(p.check));
     set(&o, "antenna", text_or_null(p.antenna));
+    set(&o, "screen", text_or_null(p.screen));
     set(&o, "connect", text_or_null(p.connect));
     set(&o, "downloadMode", text_or_null(p.download_mode));
     set(&o, "ports", board_ports(&p.ports));

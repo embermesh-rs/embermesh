@@ -235,6 +235,8 @@ To make a board development and test only, add it to that exclusion. To release 
    board lists in `.github/workflows/release.yml` and `.github/workflows/build.yml`. Search for
    `heltec_t096` in `.github/` to find each one.
 4. Check the board's page in `em-web/src/board_page.rs` and its status in `em_web::BOARD_STATUS`.
+   A board with a built-in screen that no image drives needs `screen` text on its page; a change
+   that adds screen support clears it.
    An ESP32-S3 board also needs its USB and PSRAM entry in `board_usb` (`em-web/src/lib.rs`). That is
    all the web flasher needs: it lives in the separate `embermesh-rs/flasher` repository and reads
    every board from `em-web`. The `em-web` tests require a marker and a
